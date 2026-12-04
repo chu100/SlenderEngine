@@ -54,13 +54,13 @@ using strata::models::gemma4::G4Rope;
 int g_fail = 0;
 int g_checks = 0;
 
-std::vector<int> parse_ids_c(const std::string& s) {
-    std::vector<int> v;
+std::vector<int32_t> parse_ids_c(const std::string& s) {
+    std::vector<int32_t> v;
     for (const char* p = s.c_str(); *p;) {
         char* end = nullptr;
         const long x = std::strtol(p, &end, 10);
         if (end == p) break;
-        v.push_back((int) x);
+        v.push_back((int32_t) x);
         p = end;
         while (*p == ',' || *p == ' ') ++p;
     }
@@ -485,8 +485,8 @@ int main(int argc, char** argv) {
     int n_gen = 8, ctx = 512, gpu_layers = 15, reserve_mib = 1024;
     [[maybe_unused]] int repeat = 1;
     double host_cap = 0.0;
-    bool tier = false, slru = true, fast = false, fast_exp = false, fast_dense = false, graph = true, dev_router = false,
-         bench_gemv = false;
+    bool tier = false, slru = true, fast = false, fast_exp = false, fast_dense = false, graph = true,
+         batch_prefill = true, dev_router = false, bench_gemv = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -517,13 +517,15 @@ int main(int argc, char** argv) {
         else if (a == "--no-tier") tier = false;
         else if (a == "--slru") slru = true;
         else if (a == "--no-slru") slru = false;
-        else if (a == "--exact" || a == "--exact-dense") { tier = false; slru = false; fast = false; fast_exp = false; fast_dense = false; graph = false; attn = "exact"; }
+        else if (a == "--exact" || a == "--exact-dense") { tier = false; slru = false; fast = false; fast_exp = false; fast_dense = false; graph = false; batch_prefill = false; attn = "exact"; }
         else if (a == "--fast") { fast = true; fast_dense = false; }
         else if (a == "--fast-experts") { fast_exp = true; fast = false; }
         else if (a == "--fast-dense") { fast_dense = true; fast = false; }
         else if (a == "--graph") graph = true;
         else if (a == "--no-graph") graph = false;
-        else if (a == "--m1" || a == "--m3" || a == "--m4") { tier = true; slru = true; fast_exp = true; fast_dense = true; fast = false; attn = "flash"; }
+        else if (a == "--batch-prefill") batch_prefill = true;
+        else if (a == "--no-batch-prefill") batch_prefill = false;
+        else if (a == "--m1" || a == "--m3" || a == "--m4" || a == "--m5") { tier = true; slru = true; fast_exp = true; fast_dense = true; fast = false; attn = "flash"; }
         else if (a == "--dev-router") dev_router = true;
         else if (a == "--bench-gemv") bench_gemv = true;
         else if (a == "-h" || a == "--help") {
@@ -533,7 +535,7 @@ int main(int argc, char** argv) {
             std::printf("usage: g4_test_parity --model <gemma4 GGUF> [--dump F] [--ref F] [--bench-gemv]\n"
                         "                      [--tokens IDS] [--n K] [--ctx C] [--kv T] [--attn A]\n"
                         "                      [--exact] [--tier] [--no-tier] [--slru] [--no-slru] [--profile F|none]\n"
-                        "                      [--fast] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--m1|--m3|--m4] [--dev-router]\n");
+                        "                      [--fast] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--batch-prefill] [--no-batch-prefill] [--m1|--m3|--m4|--m5] [--dev-router]\n");
             return 2;
         }
     }
@@ -850,14 +852,17 @@ int main(int argc, char** argv) {
         o.fast_experts_only = fast_exp;
         o.fast_dense_fp32 = fast_dense;
         o.graph = graph;
+        o.batch_prefill = batch_prefill;
         o.dev_router = dev_router;
-        const std::vector<int> prompt = parse_ids_c(tokens);
+        const std::vector<int32_t> prompt = parse_ids_c(tokens);
         std::string err;
         std::printf("\ng4_test_parity: E2 - forward, %zu prompt tokens x %d greedy steps, ctx %d, kv %s, "
-                    "attn %s, %d expert layers on card, tier %s, dense %s, experts %s, graph %s, profile %s, dev router %s\n",
+                    "attn %s, %d expert layers on card, tier %s, dense %s, experts %s, graph %s, batch_prefill %s, "
+                    "profile %s, dev router %s\n",
                     prompt.size(), n_gen, ctx, kv.c_str(), attn.c_str(), gpu_layers, tier ? "on" : "off",
                     fast ? "dp4a" : (fast_dense ? "fp32" : "exact"), (fast || fast_exp || tier) ? "dp4a" : "exact",
-                    graph ? "on" : "off", profile.empty() ? "default" : profile.c_str(), dev_router ? "on" : "off");
+                    graph ? "on" : "off", batch_prefill ? "on" : "off",
+                    profile.empty() ? "default" : profile.c_str(), dev_router ? "on" : "off");
         const auto t0 = std::chrono::steady_clock::now();
         g4::G4Engine* e = g4::g4_open(model, o, err);
         if (!e) {
@@ -869,15 +874,34 @@ int main(int argc, char** argv) {
         std::vector<int> gen;
         int next = 0;
         const int total = (int) prompt.size() + n_gen - 1;
-        for (int i = 0; i < total; ++i) {
-            g4::g4_step(e, i < (int) prompt.size() ? prompt[(size_t) i] : next);
-            if (i + 1 >= (int) prompt.size()) {
-                std::vector<float> row((size_t) V);
-                g4::g4_copy_logits(e, row.data(), V);
-                const int a = g4::g4_argmax(e);
-                rows.push_back(std::move(row));
-                gen.push_back(a);
-                next = a;
+        if (batch_prefill && prompt.size() > 1 && n_gen >= 1) {
+            g4::g4_prefill(e, prompt.data(), (int) prompt.size());
+            std::vector<float> row((size_t) V);
+            g4::g4_copy_logits(e, row.data(), V);
+            const int a = g4::g4_argmax(e);
+            rows.push_back(std::move(row));
+            gen.push_back(a);
+            next = a;
+            for (int g = 1; g < n_gen; ++g) {
+                g4::g4_step(e, next);
+                std::vector<float> r2((size_t) V);
+                g4::g4_copy_logits(e, r2.data(), V);
+                const int a2 = g4::g4_argmax(e);
+                rows.push_back(std::move(r2));
+                gen.push_back(a2);
+                next = a2;
+            }
+        } else {
+            for (int i = 0; i < total; ++i) {
+                g4::g4_step(e, i < (int) prompt.size() ? (int) prompt[(size_t) i] : next);
+                if (i + 1 >= (int) prompt.size()) {
+                    std::vector<float> row((size_t) V);
+                    g4::g4_copy_logits(e, row.data(), V);
+                    const int a = g4::g4_argmax(e);
+                    rows.push_back(std::move(row));
+                    gen.push_back(a);
+                    next = a;
+                }
             }
         }
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

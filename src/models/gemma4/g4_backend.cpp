@@ -53,6 +53,7 @@ struct Cli {
     bool fast_experts_only = true;   // dp4a experts, exact dense GEMV when fast_dense_fp32=false
     bool fast_dense_fp32 = true;     // coalesced FP32-activation GEMV for dense, router, head (M1 default)
     bool graph = true;               // M2: capture full decode step into bucketed CUDA Graphs
+    bool batch_prefill = true;       // M5: chunked batched prefill
 };
 
 std::string arg(int argc, char** argv, const char* name) {
@@ -105,6 +106,7 @@ Cli parse(int argc, char** argv) {
             c.fast_experts_only = false;
             c.fast_dense_fp32 = false;
             c.graph = false;
+            c.batch_prefill = false;
         } else if (a == "--attn" && i + 1 < argc) {
             c.attn = argv[++i];
         } else if (a == "--fast") {
@@ -122,6 +124,10 @@ Cli parse(int argc, char** argv) {
             c.graph = true;
         } else if (a == "--no-graph") {
             c.graph = false;
+        } else if (a == "--batch-prefill") {
+            c.batch_prefill = true;
+        } else if (a == "--no-batch-prefill") {
+            c.batch_prefill = false;
         }
     }
     c.kv = strata::runtime::kv_name_for(c.kv);
@@ -139,10 +145,10 @@ public:
     void set_ctx(int64_t c) { ctx_ = c; }
 
     bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
-        for (int64_t i = 0; i < n; ++i) {
-            if (position() >= ctx_) return false;
-            strata::models::gemma4::g4_step(e_, (int) ids[i]);
-            held_.push_back(ids[i]);
+        if (n < 0 || position() + n > ctx_) return false;
+        if (n > 0) {
+            strata::models::gemma4::g4_prefill(e_, ids, (int) n);
+            held_.insert(held_.end(), ids, ids + n);
         }
         // the first pick after a read is the logits of its last token, exactly as a step's would be: the plain modes
         // (and the serve loop) pick before the first step, so a stale value here would be the whole answer's first token
@@ -229,6 +235,7 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.fast_experts_only = c.fast_experts_only;
     o.fast_dense_fp32 = c.fast_dense_fp32;
     o.graph = c.graph;
+    o.batch_prefill = c.batch_prefill;
     G4Engine* e = strata::models::gemma4::g4_open(c.model, o, err);
     if (!e) return nullptr;
     return std::make_unique<G4Backend>(e, c.ctx);

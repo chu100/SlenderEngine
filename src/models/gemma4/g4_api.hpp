@@ -39,6 +39,7 @@ struct G4Opts {
     bool fast_experts_only = true;    // dp4a experts, exact dense GEMV and head (G1b-2 baseline when fast_dense_fp32=false)
     bool fast_dense_fp32 = true;      // coalesced warp-per-row FP32-activation GEMV for dense, router, head (M1 default)
     bool graph = true;                // M2: capture full decode step into bucketed CUDA Graphs
+    bool batch_prefill = true;        // M5: chunked batched prefill (Tensor-Core FA2 + cuBLAS/q8tc + MMQ)
     bool capture_layers = false;      // allocate per-layer residual capture buffer (only needed for g4_copy_layer_states)
     bool dev_router = false;          // the router's top-k on the device (opt-in: a 1-ulp exp gap vs the host's libm)
     bool fast_attn = false;           // lane 1's split attention (row-invariant; a different summation tree)
@@ -58,6 +59,9 @@ void g4_reset(G4Engine* e);
 
 /// One position: the token's embedding through all layers; the logits are ready when this returns.
 void g4_step(G4Engine* e, int tok);
+/// Batched chunked prefill of `n` prompt tokens; leaves logits & argmax ready for the final token `toks[n - 1]`.
+/// Falls back transparently to single-token `g4_step` when `n <= 4` or `!batch_prefill` or `--exact` or `--dump-layers`/`--dump-picks`.
+void g4_prefill(G4Engine* e, const int32_t* toks, int n);
 /// Debug/gate only: append one (layer, expert) two-byte record an expert pick to `path`, so a routing profile can be
 /// fitted from a real run.  Called before the first step; an empty path is a no-op.
 void g4_set_picks_file(G4Engine* e, const char* path);

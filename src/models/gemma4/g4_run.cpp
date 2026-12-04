@@ -29,13 +29,13 @@ double ms_since(const std::chrono::steady_clock::time_point& t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-std::vector<int> parse_ids(const std::string& s) {
-    std::vector<int> v;
+std::vector<int32_t> parse_ids(const std::string& s) {
+    std::vector<int32_t> v;
     for (const char* p = s.c_str(); *p;) {
         char* end = nullptr;
         const long x = std::strtol(p, &end, 10);
         if (end == p) break;
-        v.push_back((int) x);
+        v.push_back((int32_t) x);
         p = end;
         while (*p == ',' || *p == ' ') ++p;
     }
@@ -47,7 +47,8 @@ std::vector<int> parse_ids(const std::string& s) {
 int main(int argc, char** argv) {
     std::string model, tokens, force, dump_full, dump_layers, dump_picks, profile;
     int tier_h = -1;
-    bool tier = true, slru = true, fast = false, fast_exp = true, fast_dense = true, graph = true, dev_router = false;
+    bool tier = true, slru = true, fast = false, fast_exp = true, fast_dense = true, graph = true, batch_prefill = true,
+         dev_router = false;
     int n_gen = 32, ctx = 4096, gpu_layers = -1, reserve_mib = 1024, bench_pp = 0, bench_tg = 0, repeat = 1;
     double host_cap = 0.0;
     std::string kv = "f32", attn = "flash";
@@ -89,11 +90,13 @@ int main(int argc, char** argv) {
         else if (a == "--repeat") repeat = std::atoi(next().c_str());
         // ---- G1b-2 / M1: the tier, the fast lanes and the router
         else if (a == "--fast") { fast = true; fast_dense = false; }
-        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; fast_dense = false; graph = false; slru = false; attn = "exact"; }   // the oracle lane
+        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; fast_dense = false; graph = false; batch_prefill = false; slru = false; attn = "exact"; }   // the oracle lane
         else if (a == "--fast-experts") { fast_exp = true; fast = false; fast_dense = false; }   // G1b-2 baseline: dp4a experts, exact dense GEMV
         else if (a == "--fast-dense") { fast = false; fast_dense = true; }   // M1: coalesced FP32-activation GEMV for dense, router, head
         else if (a == "--graph") graph = true;
         else if (a == "--no-graph") graph = false;
+        else if (a == "--batch-prefill") batch_prefill = true;
+        else if (a == "--no-batch-prefill") batch_prefill = false;
         else if (a == "--slru") slru = true;
         else if (a == "--no-slru") slru = false;
         else if (a == "--no-tier") tier = false;
@@ -107,7 +110,7 @@ int main(int argc, char** argv) {
                          "usage: g4_run --model GGUF --tokens ID,ID,... | --bench-pp N [--n 32] [--ctx 4096] [--force IDS]\n"
                          "              [--dump-full-logits F] [--kv f32|f16|fp8|q8_0] [--attn exact|split|mma|flash] [--repeat K]\n"
                          "              [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]\n"
-                         "              [--fast] [--exact] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--slru] [--no-slru]\n"
+                         "              [--fast] [--exact] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--batch-prefill] [--no-batch-prefill] [--slru] [--no-slru]\n"
                          "              [--no-tier] [--tier-h H] [--profile F|none] [--dev-router] [--dump-picks F]\n");
             return 2;
         }
@@ -132,6 +135,7 @@ int main(int argc, char** argv) {
     o.fast_experts_only = fast_exp;
     o.fast_dense_fp32 = fast_dense;
     o.graph = graph;
+    o.batch_prefill = batch_prefill;
     o.capture_layers = !dump_layers.empty();
     o.dev_router = dev_router;
 
@@ -148,23 +152,23 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "g4_run: cudaMemGetInfo: %.1f MiB free of %.1f MiB; pinned host experts %.2f GiB; vocab %d\n",
                  (double) free_b / (1 << 20), (double) total_b / (1 << 20), pinned, strata::models::gemma4::g4_vocab(e));
 
-    const std::vector<int> prompt = parse_ids(tokens);
-    const std::vector<int> forced = parse_ids(force);
+    const std::vector<int32_t> prompt = parse_ids(tokens);
+    const std::vector<int32_t> forced = parse_ids(force);
     const int V = strata::models::gemma4::g4_vocab(e);
     std::vector<float> lg((size_t) V);
 
     if (bench_pp > 0 || bench_tg > 0) {
         // the same bench the runtime driver runs: a seeded random prompt, then greedy decode
-        std::vector<int> ids((size_t) (bench_pp > 0 ? bench_pp : 1));
+        std::vector<int32_t> ids((size_t) (bench_pp > 0 ? bench_pp : 1));
         unsigned s = 1234;
         for (auto& t : ids) {
             s = s * 1664525u + 1013904223u;
-            t = (int) ((s >> 8) % 200000u);
+            t = (int32_t) ((s >> 8) % 200000u);
         }
         for (int rep = 0; rep < 3; ++rep) {
             strata::models::gemma4::g4_reset(e);
             const auto t0 = std::chrono::steady_clock::now();
-            for (int t : ids) strata::models::gemma4::g4_step(e, t);
+            strata::models::gemma4::g4_prefill(e, ids.data(), (int) ids.size());
             int nx = strata::models::gemma4::g4_argmax(e);
             const double pp = ms_since(t0);
             const auto t1 = std::chrono::steady_clock::now();
@@ -212,24 +216,46 @@ int main(int argc, char** argv) {
         }
         const auto t0 = std::chrono::steady_clock::now();
         double pp_ms = 0;
-        for (int i = 0; i < total; ++i) {
-            const int tok = i < (int) prompt.size() ? prompt[(size_t) i] : next;
-            const auto ts = std::chrono::steady_clock::now();
-            strata::models::gemma4::g4_step(e, tok);
-            if (fl) {
-                strata::models::gemma4::g4_copy_layer_states(e, lstate.data());
-                std::fwrite(lstate.data(), 4, lstate.size(), fl);
+        if (!fl && n_gen >= 1) {
+            strata::models::gemma4::g4_prefill(e, prompt.data(), (int) prompt.size());
+            const int a0 = strata::models::gemma4::g4_argmax(e);
+            pp_ms = ms_since(t0);
+            if (ff) {
+                strata::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
+                std::fwrite(lg.data(), 4, lg.size(), ff);
             }
-            if (i + 1 >= (int) prompt.size()) {
+            next = gen.size() < forced.size() ? (int) forced[gen.size()] : a0;
+            gen.push_back(a0);
+            for (int g = 1; g < n_gen; ++g) {
+                strata::models::gemma4::g4_step(e, next);
                 const int a = strata::models::gemma4::g4_argmax(e);
-                if (i + 1 == (int) prompt.size()) pp_ms = ms_since(t0);
                 if (ff) {
                     strata::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
                     std::fwrite(lg.data(), 4, lg.size(), ff);
                 }
-                next = gen.size() < forced.size() ? forced[gen.size()] : a;
+                next = gen.size() < forced.size() ? (int) forced[gen.size()] : a;
                 gen.push_back(a);
-                (void) ts;
+            }
+        } else {
+            for (int i = 0; i < total; ++i) {
+                const int tok = i < (int) prompt.size() ? (int) prompt[(size_t) i] : next;
+                const auto ts = std::chrono::steady_clock::now();
+                strata::models::gemma4::g4_step(e, tok);
+                if (fl) {
+                    strata::models::gemma4::g4_copy_layer_states(e, lstate.data());
+                    std::fwrite(lstate.data(), 4, lstate.size(), fl);
+                }
+                if (i + 1 >= (int) prompt.size()) {
+                    const int a = strata::models::gemma4::g4_argmax(e);
+                    if (i + 1 == (int) prompt.size()) pp_ms = ms_since(t0);
+                    if (ff) {
+                        strata::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
+                        std::fwrite(lg.data(), 4, lg.size(), ff);
+                    }
+                    next = gen.size() < forced.size() ? (int) forced[gen.size()] : a;
+                    gen.push_back(a);
+                    (void) ts;
+                }
             }
         }
         const double sec = ms_since(t0) / 1000.0;
@@ -239,9 +265,10 @@ int main(int argc, char** argv) {
         std::printf("\n");
         std::fprintf(stderr,
                      "g4_run: pass %d: %zu prompt + %zu generated positions in %.2f s (prefill %.1f tok/s, decode %.2f "
-                     "tok/s, one row at a time)\n",
+                     "tok/s, %s)\n",
                      pass, prompt.size(), gen.size(), sec, prompt.size() / (pp_ms / 1000.0),
-                     gen.size() > 1 ? (gen.size() - 1) / ((sec - pp_ms / 1000.0)) : 0.0);
+                     gen.size() > 1 ? (gen.size() - 1) / ((sec - pp_ms / 1000.0)) : 0.0,
+                     (!fl && batch_prefill) ? "batched prefill" : "one row at a time");
     }
     if (ff) std::fclose(ff);
     if (fl) std::fclose(fl);

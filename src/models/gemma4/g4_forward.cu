@@ -45,6 +45,7 @@
 #include "g4_common.hpp"
 #include "g4_fast.hpp"
 #include "g4_kernels.hpp"
+#include "g4_prefill.hpp"
 #include "g4_profile.hpp"
 #include "g4_tier.hpp"
 
@@ -557,9 +558,12 @@ struct G4State {
     bool dense_fp32 = false;   // !o.fast && o.fast_dense_fp32: coalesced FP32-activation GEMV for dense, router, head
     bool dev_router = false;   // the router's top-k on the device
     bool use_graph_opt = true; // M2: capture full decode step into bucketed CUDA Graphs
+    bool batch_prefill = true; // M5: chunked batched prefill
     bool capture_layers = false;
     bool last_on_stream = false;
     bool has_gpu_argmax = false;
+    size_t reserve_bytes = (size_t) 1024 << 20;
+    G4PrefillWorkspace prefill_ws;
     // ---- M2/M3: dedicated non-blocking stream, device step args, GPU argmax scratch, FlashDecoding partial scratch,
     //      2-table RoPE lookup tables, and bucketed CUDA Graphs (up to 256K ctx for attn == 3)
     static constexpr int kArgsRing = 16384;
@@ -611,6 +615,8 @@ struct G4State {
 
     bool init(const G4Model& model, const G4Opts& o, std::string& err);
     void forward(int tok);
+    /// M5: chunked batched prefill of `n` prompt tokens; leaves logits & argmax ready for `toks[n - 1]`.
+    void prefill(const int32_t* toks, int n);
     /// M2: full 30-layer fused forward + LM head + softcap + argmax on `stream` reading `d_args`.
     void forward_fused_body(int n_bucket);
     /// M4: 2-stream overlapped PCIe DMA behind Dense FFN for high-miss regimes (`rolling_rho < 0.94`).
@@ -625,6 +631,7 @@ struct G4State {
 };
 
 G4State::~G4State() {
+    prefill_ws.release();
     if (stream) cudaStreamSynchronize(stream);
     if (copy_stream) cudaStreamSynchronize(copy_stream);
     for (int i = 0; i < kNumBuckets; ++i)
@@ -674,7 +681,9 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     dense_fp32 = !o.fast && o.fast_dense_fp32;
     dev_router = o.dev_router;
     use_graph_opt = o.graph;
+    batch_prefill = o.batch_prefill;
     capture_layers = o.capture_layers;
+    reserve_bytes = o.reserve_bytes;
     G4CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     G4CK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
     G4CK(cudaEventCreateWithFlags(&ev_router_done, cudaEventDisableTiming));
@@ -797,6 +806,12 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
         G4CK(cudaMalloc(&ent_tok, (size_t) K * sizeof(int32_t)));
         G4CK(cudaMalloc(&grp_start, (size_t) (K + 1) * sizeof(int32_t)));
         G4CK(cudaMalloc(&n_groups, sizeof(int32_t)));
+    }
+    if (batch_prefill && dense_fp32 && attn == 3) {
+        std::string warm_err;
+        if (!prefill_ws.warm_handles(stream, copy_stream, warm_err)) {
+            std::fprintf(stderr, "g4: prefill cuBLAS warm_handles skipped: %s\n", warm_err.c_str());
+        }
     }
     size_t fr = 0, tot = 0;
     G4CK(cudaMemGetInfo(&fr, &tot));
@@ -1316,6 +1331,83 @@ void G4State::forward(int tok) {
     ++pos;   // one position per call, after all 30 layers (g4ref's forward() increments once at the end)
 }
 
+void G4State::prefill(const int32_t* toks, int n) {
+    if (n <= 0 || !toks) return;
+    if (!batch_prefill || !dense_fp32 || attn != 3 || n <= 4 || capture_layers || picks ||
+        !rope_tab_swa.lo || !rope_tab_full.lo) {
+        for (int i = 0; i < n; ++i) forward((int) toks[i]);
+        return;
+    }
+    if (last_on_stream) {
+        G4CK(cudaStreamSynchronize(stream));
+        last_on_stream = false;
+    }
+    const G4Model& mm = *m;
+    G4PrefillModelView mv;
+    mv.n_layers = mm.n_layers;
+    mv.N = mm.N;
+    mv.n_head = mm.n_head;
+    mv.n_expert = mm.n_expert;
+    mv.top_k = mm.top_k;
+    mv.n_ff = mm.n_ff;
+    mv.n_ff_exp = mm.n_ff_exp;
+    mv.n_vocab = mm.n_vocab;
+    mv.window = mm.window;
+    mv.hd_full = mm.hd_full;
+    mv.hd_swa = mm.hd_swa;
+    mv.eps = mm.eps;
+    mv.softcap = mm.softcap;
+    mv.n_kv = mm.n_kv.data();
+    mv.swa = mm.swa.data();
+    mv.wq = mm.wq.data();
+    mv.wk = mm.wk.data();
+    mv.wv = mm.wv.data();
+    mv.wo = mm.wo.data();
+    mv.ffn_gate = mm.ffn_gate.data();
+    mv.ffn_up = mm.ffn_up.data();
+    mv.ffn_down = mm.ffn_down.data();
+    mv.gate_inp = mm.gate_inp.data();
+    mv.attn_norm = mm.attn_norm.data();
+    mv.post_attn_norm = mm.post_attn_norm.data();
+    mv.q_norm = mm.q_norm.data();
+    mv.k_norm = mm.k_norm.data();
+    mv.ffn_norm = mm.ffn_norm.data();
+    mv.post_ffw_norm = mm.post_ffw_norm.data();
+    mv.post_ffw_norm_1 = mm.post_ffw_norm_1.data();
+    mv.post_ffw_norm_2 = mm.post_ffw_norm_2.data();
+    mv.pre_ffw_norm_2 = mm.pre_ffw_norm_2.data();
+    mv.gate_inp_scale = mm.gate_inp_scale.data();
+    mv.down_scale = mm.down_scale.data();
+    mv.out_scale = mm.out_scale.data();
+    mv.out_norm = mm.out_norm;
+    mv.embd = mm.embd;
+    mv.head = mm.head;
+    mv.gu_type = mm.gu_type.data();
+    mv.d_type = mm.d_type.data();
+    mv.exp_bytes = mm.exp_bytes.data();
+    mv.tier = mm.tier.get();
+    mv.gate_up = mm.gate_up.data();
+    mv.down = mm.down.data();
+
+    std::string err;
+    const bool ok = prefill_ws.run(mv, kv.data(),
+                                   rope_tab_swa.lo, rope_tab_swa.hi, rope_tab_swa.n_pairs,
+                                   rope_tab_full.lo, rope_tab_full.hi, rope_tab_full.n_pairs,
+                                   toks, n, pos, x, reserve_bytes, stream, copy_stream, err);
+    if (!ok) {
+        std::fprintf(stderr, "g4: batched prefill fallback to single-token (%s)\n", err.c_str());
+        for (int i = 0; i < n; ++i) forward((int) toks[i]);
+        return;
+    }
+    pos += n;
+    const int N = mm.N;
+    gpu::rms_fast(x, mm.out_norm, h, N, 1, mm.eps, stream);
+    gpu::fp32_gemv(mm.head.type, mm.head.d, mm.head.row_bytes, h, logits, mm.head.n_in, mm.head.n_out, stream);
+    gpu::softcap_and_argmax_fast(logits, mm.softcap, mm.n_vocab, d_blk_val, d_blk_idx, d_argmax, stream);
+    last_on_stream = true;
+    has_gpu_argmax = true;
+}
+
 G4State* new_state(const G4Model& m, const G4Opts& o, std::string& err) {
     auto* st = new G4State();
     if (!st->init(m, o, err)) {
@@ -1359,6 +1451,7 @@ void g4_reset(G4Engine* e) {
 const float* g4_logits(const G4Engine* e) { return e->state->logits; }
 
 void g4_step(G4Engine* e, int tok) { e->state->forward(tok); }
+void g4_prefill(G4Engine* e, const int32_t* toks, int n) { e->state->prefill(toks, n); }
 
 void g4_set_picks_file(G4Engine* e, const char* path) {
     if (!path || !*path) return;
