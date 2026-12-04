@@ -1,6 +1,9 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "strata/prefill/moe_nvfp4_tc.hpp"
+#endif
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
@@ -1225,6 +1228,7 @@ struct Prefill::Impl {
     // row map, the group bounds, the group buffers of gathered experts
     void *Xq = nullptr, *Hq = nullptr;
     float* H = nullptr;
+    size_t h_bytes = 0, xq_bytes = 0, gu_bytes = 0;
     int32_t *ids_identity = nullptr, *bounds_dev = nullptr;
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
     float *Xscale = nullptr, *Hscale = nullptr, *grp_tail = nullptr;   // NVFP4: activation scales, expert tails
@@ -2190,6 +2194,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MmqPlan& mp = mmq_plan();
         m.Xs = fp16_bufs(mp) ? c.take<uint16_t>(T * K * N, ok) : nullptr;
         m.GU = c.take<float>(mb.gu, ok);
+        m.gu_bytes = mb.gu * sizeof(float);
         m.Hh = fp16_bufs(mp) ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
         m.Dm = c.take<float>(T * K * N, ok);
         m.sgate = c.take<float>(T * FF, ok); m.sup = c.take<float>(T * FF, ok); m.sh_h = c.take<uint16_t>(T * FF, ok);
@@ -2197,6 +2202,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (mp.any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
+            m.xq_bytes = mb.xq;
+            m.h_bytes = mb.h * sizeof(float);
             m.Hq = c.take<uint8_t>(mb.hq, ok);
             m.Xscale = c.take<float>(T * K, ok); m.Hscale = c.take<float>(T * K, ok);
             m.grp_tail = c.take<float>(MMQ_GROUP * 4, ok);
@@ -4838,7 +4845,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool fused_geom = (N == 2560 && FF == 640);
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
                                            fused_nat_geom(N, FF) && fused::native_supported(mmq_gt, mmq_dt, (int) N, (int) FF);
-                    const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat;
+#if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    const bool nvfp4_tc_l = stream_all && no_peer && lay.native && !had_gu && !had_d &&
+                                            nvfp4_tc::available() && nvfp4_tc::supported((int) N, (int) FF, mmq_gt, mmq_dt) &&
+                                            m.Xq != nullptr && m.GU != nullptr && m.H != nullptr &&
+                                            m.xq_bytes >= nvfp4_tc::act_bytes((int) T, (int) N) &&
+                                            m.gu_bytes >= nvfp4_tc::plan_bytes((int) m.g->n_expert) &&
+                                            m.h_bytes >= nvfp4_tc::batch_work_bytes((int) (T * K), (int) FF, std::min<int>((int) m.g->n_expert, nvfp4_tc::kMaxBatchExperts));
+#else
+                    const bool nvfp4_tc_l = false;
+#endif
+                    const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat || nvfp4_tc_l;
                     // Only the router needs to finish before readback. Queue the shared expert afterwards on the
                     // host-grouped path (both staged and stream_all) so it overlaps CPU grouping and streaming DMA
                     // (shared_expert only reads constant mixed_h/mixed_bf and writes dedicated sgate/sup/sh_h/shared/sg
@@ -4880,14 +4897,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (fused_l) {
                         if (static bool said = false; !said) {
                             said = true;
-                            std::fprintf(stderr, "strata: prompt experts on the fused int8 kernels (STRATA_PF_FUSED=1, "
-                                                 "#136)\n");
+                            std::fprintf(stderr, "strata: prompt experts on the %s\n",
+                                         nvfp4_tc_l ? "NVFP4 Tensor Core grouped kernel (STRATA_PF_NVFP4_TC=1)"
+                                                    : "fused int8 kernels (STRATA_PF_FUSED=1, #136)");
                         }
                         pt.mark(kPfGather, cs);
                         // the layer's input to int8 once per token; the rows of each expert from the router's ids
-                        if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
-                        else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
-                        fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+#if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                        if (nvfp4_tc_l) {
+                            nvfp4_tc::prepare_act(m.mixed, (int) T, (int) N, m.Xq, m.cs);
+                            nvfp4_tc::plan_from_ids(m.ids, (int) T, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+                        } else
+#endif
+                        {
+                            if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                            else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                            fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+                        }
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
@@ -4932,6 +4958,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 wait_copied(k - 1, (k - 1) % (size_t) m.ring);
                             }
                             pt.mark(kPfGemmGU, cs);
+#if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                            if (nvfp4_tc_l) {
+                                nvfp4_tc::ExpertBatch nb;
+                                nb.e0 = b.e0; nb.e1 = b.e1;
+                                const int nb_n = std::min<int>(b.e1 - b.e0, nvfp4_tc::kMaxBatchExperts);
+                                std::memcpy(nb.blob, blob, (size_t) nb_n * sizeof(const uint8_t*));
+                                const auto& f = lay.fmt[(size_t) l];
+                                nvfp4_tc::run_batch_dm(nb, (int) m.g->n_expert, (int) T, (int) K, (int) N, (int) FF,
+                                                       f.up_off, f.down_off, m.GU, m.Xq, m.src_dev, m.H, m.h_bytes, m.Dm, m.cs);
+                            } else
+#endif
                             if (fused_nat) {
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, (int) N, (int) FF};

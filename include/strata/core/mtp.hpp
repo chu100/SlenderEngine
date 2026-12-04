@@ -155,6 +155,49 @@ public:
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, DraftResult* result = nullptr);
 
+    /// Item D4 (--batch-mtp): register the per-slot drafters (each owning its private QsaState KV cache and
+    /// sharing weights with this primary drafter) so draft_batch() can resolve slot_ids[i] -> per-slot KV cache.
+    void set_batch_slots(MtpDrafter* const* slots, int n_slots);
+
+    /// Item D4: draft 1 token for `n_slots` concurrent batch slots in ONE batched pass (chunked by up to 8 rows),
+    /// batching fc_embedding, fc_hidden, qkv, wo, shared_expert, router, grouped MoE, final mixer, and lm_head
+    /// across `n_slots` columns instead of `n_slots` serial calls while reading/writing each slot's own KV cache.
+    bool draft_batch(int n_slots, const int* slot_ids, const int32_t* last_tokens,
+                     const float* const* last_R_dev, const int64_t* pos, int32_t* out_drafts,
+                     std::string& err, float* out_probs = nullptr);
+
+    /// Convenience wrapper for --batch-mtp windows where slots have 1 row (rejected/first) or >=2 rows (accepted:
+    /// leading rows caught up into K/V in a batched front pass, then the final row drafted via draft_batch()).
+    struct BatchDraftSlot {
+        int slot_id = 0;
+        const float* R_rows = nullptr;    ///< device pointer to `n_rows` contiguous [hc * n_embd] rows
+        const int32_t* tokens = nullptr;  ///< host pointer to `n_rows` tokens
+        int64_t pos0 = 0;                 ///< KV cell / RoPE position of row 0
+        int n_rows = 1;                   ///< 1 or more rows; rows 0..n_rows-2 caught up, row n_rows-1 drafted
+    };
+    bool draft_batch_windows(const BatchDraftSlot* slots, int n_slots, int32_t* out_drafts,
+                             std::string& err, float* out_probs = nullptr);
+
+    /// Item D5: optional lightweight per-draft-step speculative PLE / NVMe Engram prefetch callback invoked right
+    /// after the anchor token and each drafted token k is sampled inside draft() / draft_long() / draft_batch(),
+    /// overlapping background NVMe prefetching for token k with GPU drafting of token k+1.
+    void set_ple_prefetch(std::function<void(int32_t tok)> fn) { ple_prefetch_cb_ = std::move(fn); }
+
+    /// Item D5: dynamic OOV conversation-token draft vocabulary support (gated by STRATA_MTP_DYNAMIC_VOCAB,
+    /// default 1 when a pruned draft vocabulary such as draft_vocab_en.bin is active).
+    /// Reserves up to kMaxDynamicVocab = 512 dynamic tail rows in the draft head at bind() time so CUDA graphs
+    /// never need re-capture.
+    static constexpr int kMaxDynamicVocab = 512;
+    /// Track prompt/conversation tokens absent from the base draft vocab and stage up to kMaxDynamicVocab frequent
+    /// OOV rows into the draft head's dynamic tail slice before the next draft.
+    void note_context_tokens(const int32_t* tokens, int n);
+    /// Reset dynamic OOV tail slots between independent conversations/requests.
+    void reset_context_tokens();
+    /// Currently tracked dynamic OOV tokens (insertion order, size <= kMaxDynamicVocab).
+    const std::vector<int32_t>& extra_oov_tokens() const { return dyn_oov_tokens_; }
+    /// Dynamic tail capacity active on this drafter's draft head (0 if full head or disabled).
+    int dynamic_vocab_capacity() const { return (int) n_dvocab_cap_; }
+
     /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
     /// sampling.  A sampled request (temperature > 0, not greedy) then drafts by SAMPLING with the target's chain and
     /// the target's Philox draw for the verifying row, and `probs` is the draft's probability under that chain; a
@@ -395,6 +438,53 @@ private:
     uint16_t* x_bf16_ = nullptr;
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;
+    // Item D4: batched draft_batch() transient arena (lazily allocated on first draft_batch call; 0 B when unused)
+    struct BatchArena {
+        static constexpr int kMaxB = 8;
+        void* mem = nullptr;
+        uint64_t bytes = 0;
+        int64_t head_nv = 0;
+        int32_t *tok = nullptr, *step = nullptr, *pos = nullptr, *out_ids = nullptr;
+        float *Rin = nullptr, *R = nullptr, *emb = nullptr, *en = nullptr, *e2 = nullptr;
+        float *hn = nullptr, *h2 = nullptr, *mixed = nullptr, *inj = nullptr, *inj2 = nullptr;
+        float *lo = nullptr, *rs = nullptr, *bo = nullptr, *xn = nullptr;
+        uint8_t *xq = nullptr, *xil = nullptr, *sh_xq = nullptr;
+        float *qfull = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr, *attn = nullptr, *attn32 = nullptr;
+        float *logits = nullptr, *w = nullptr, *shared = nullptr, *parts = nullptr, *y = nullptr, *sample = nullptr;
+        float *probs = nullptr, *sh_gate = nullptr, *sh_up = nullptr, *sh_g = nullptr;
+        int32_t *ids = nullptr, *hit_slot = nullptr, *hit_dst = nullptr, *grp_start = nullptr, *grp_counts = nullptr;
+        unsigned long long* grp_ptr = nullptr;
+        uint8_t *nat_xq = nullptr, *nat_scratch = nullptr, *hit_xq = nullptr, *hit_scratch = nullptr;
+        float* hit_xs = nullptr;
+        uint16_t* x_bf16 = nullptr;
+        float* head_logits = nullptr;
+        uint8_t *arg_scratch = nullptr, *top_scratch = nullptr;
+        float* dummy_inj = nullptr;
+        int32_t *h_tok = nullptr, *h_step = nullptr, *h_pos = nullptr, *h_out = nullptr;
+        float* h_prob = nullptr;
+        int32_t* ident = nullptr;
+        bool ident_dirty = false;
+        cudaEvent_t ev_h2d = nullptr;
+        bool ev_h2d_armed = false;
+    };
+    bool ensure_batch_arena(std::string& err);
+    void free_batch_arena();
+    bool batch_front_kv(int B, MtpDrafter* const* slot_ptrs, const float* const* R_ptrs,
+                        const int32_t* tokens, const int64_t* pos, bool with_q, std::string& err);
+    void flush_dynamic_vocab(cudaStream_t cs);
+
+    std::vector<MtpDrafter*> batch_slots_;
+    BatchArena ba_;
+    // Item D5: per-draft-step PLE prefetch callback & dynamic OOV draft vocab state
+    std::function<void(int32_t)> ple_prefetch_cb_;
+    int64_t n_dvocab_base_ = 0;
+    int64_t n_dvocab_cap_ = 0;
+    int64_t dyn_flushed_ = 0;
+    int32_t* dyn_ids_dev_ = nullptr;
+    std::vector<uint8_t> in_base_vocab_;
+    std::vector<uint8_t> in_dyn_vocab_;
+    std::vector<int32_t> dyn_oov_tokens_;
+    std::vector<int32_t> dyn_pending_;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
 };
 

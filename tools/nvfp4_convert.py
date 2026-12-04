@@ -1,6 +1,6 @@
-"""tools/nvfp4_convert.py - a ModelOpt NVFP4 Qwen3.8-Flash-Next checkpoint -> a GGUF Strata can pack.
+"""tools/nvfp4_convert.py - a ModelOpt NVFP4 Qwen3.8-Flash-Next / Qwen4-35B-A3B checkpoint -> a GGUF Strata can pack.
 
-    python tools/nvfp4_convert.py --model <ModelOpt NVFP4 dir> --outfile <model.gguf>
+    python tools/nvfp4_convert.py --model <ModelOpt NVFP4 dir> --outfile <model.gguf> [--dense-quant q6_K|q8_0]
 
 This is llama.cpp's own converter (third_party/llama.cpp at the commit setup.py pins), run with the type policy
 Strata's engine needs. The converter already repacks ModelOpt NVFP4 experts into ggml's block_nvfp4 without loss
@@ -10,10 +10,12 @@ Strata's engine needs. The converter already repacks ModelOpt NVFP4 experts into
   * the small projections the residual, router, GDN, QSA and PLE kernels read as BF16 (iq_pack.BF16_PROJECTIONS)
     must be BF16 - the converter would otherwise write routers and indexer projections as F32, which iq_pack
     refuses, and the rest as the --outtype;
-  * everything the engine serves natively (attention, ssm_out, shared experts, output) goes to Q8_0: the native
-    GEMV has no BF16 path, and Q8_0 is the closest to the checkpoint's BF16 it has;
-  * token_embd goes to Q8_0 too. The abliteration edited embed_tokens, so another model's table cannot be reused,
-    and gguf-py cannot write the IQ types the native embedding reads today - the engine learns Q8_0 instead;
+  * everything the engine serves natively on GPU (attention, ssm_out, shared experts, output) goes to --dense-quant:
+    `q6_K` by default on Qwen4-35B-A3B (`n_embd == 2048`), saving ~325 MiB VRAM + ~340 MB/tok of decode read
+    bandwidth over `q8_0` so NVFP4 beats UD-Q4_K_M on both RTX 5060 Ti 16 GB and RTX 4070 Ti 12 GB, and `q8_0` by
+    default on other models (e.g. Qwen3.8-Flash-Next, `n_embd == 2560`). Pass `--dense-quant q6_K` or `q8_0` to
+    override explicitly;
+  * token_embd stays Q8_0 (host-RAM lookup only, zero VRAM/decode-bandwidth cost);
   * the 51.2B-parameter PLE n-gram table is left out. The engine only reads it as IQ4_NL (ngram.cpp), and
     dequantizing the checkpoint's FP8 copy would need ~205 GB of RAM. The abliteration did not touch this table,
     so the engine is pointed at ISTA-DASLab's IQ4_NL shard 2 with --ple-gguf. The PLE hash constants and the
@@ -50,11 +52,41 @@ BF16_SUFFIXES = (
 )
 F16_SUFFIXES = ("ple_conv1d.weight",)
 Q8_NAMES = {"token_embd.weight", "output.weight"}
+DENSE_QUANT_CHOICES = ("q6_K", "q8_0")
+A3B_N_EMBD = 2048
 
 dropped_ple: list[str] = []
 
 
-def install_policy() -> None:
+def detect_n_embd(model_dir: pathlib.Path) -> int | None:
+    """Read hidden_size (n_embd) from config.json (handles both plain and VL text_config schemas)."""
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    val = tc.get("hidden_size") if isinstance(tc, dict) else None
+    return int(val) if isinstance(val, int) else None
+
+
+def resolve_dense_quant(requested: str | None, n_embd: int | None) -> tuple[str, bool]:
+    """Return (dense_quant, auto_selected). Defaults to q6_K for Qwen4-35B-A3B (n_embd == 2048), else q8_0."""
+    if requested is not None:
+        if requested not in DENSE_QUANT_CHOICES:
+            raise ValueError("unsupported --dense-quant %r (expected one of %s)" % (requested, DENSE_QUANT_CHOICES))
+        return requested, False
+    if n_embd == A3B_N_EMBD:
+        return "q6_K", True
+    return "q8_0", True
+
+
+def install_policy(dense_quant: str = "q8_0", n_embd: int | None = None) -> None:
+    if dense_quant not in DENSE_QUANT_CHOICES:
+        raise ValueError("unsupported dense_quant %r (expected one of %s)" % (dense_quant, DENSE_QUANT_CHOICES))
+    dense_type = T.Q6_K if dense_quant == "q6_K" else T.Q8_0
     cls = Q4.Qwen4ExpTextModel
     base_force = cls.tensor_force_quant
 
@@ -64,9 +96,23 @@ def install_policy() -> None:
                 return T.BF16
             if new_name.endswith(F16_SUFFIXES):
                 return T.F16
-            if new_name in Q8_NAMES:
+            if new_name == "token_embd.weight":
                 return T.Q8_0
-        return base_force(self, name, new_name, bid, n_dims)
+            if new_name == "output.weight":
+                return dense_type
+        base_q = base_force(self, name, new_name, bid, n_dims)
+        if base_q is not None:
+            return base_q
+        if n_dims >= 2 and dense_quant == "q6_K":
+            # Never override routed NVFP4 experts or 1D/conv/scale tensors.
+            if "_exps." not in new_name and not new_name.endswith(
+                ("ssm_conv1d.weight", "conv1d.weight", ".scale", ".input_scale")
+            ):
+                # Qwen3.8-Flash-Next (n_embd=2560) shared expert down has K=640 (not a multiple of Q6_K's 256).
+                if new_name.endswith("ffn_down_shexp.weight") and n_embd == 2560:
+                    return T.Q8_0
+                return T.Q6_K
+        return None
 
     def place_ple_shard(self, data_torch, name):
         # Record the shard so the parts check in prepare_tensors still holds, and the row width for the
@@ -85,15 +131,42 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True, help="the ModelOpt NVFP4 checkpoint directory")
     ap.add_argument("--outfile", required=True)
+    ap.add_argument("--dense-quant", choices=DENSE_QUANT_CHOICES, default=None,
+                    help="dense trunk quant (q6_K or q8_0; default: q6_K for Qwen4-35B-A3B n_embd=2048, q8_0 otherwise)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     model = pathlib.Path(a.model)
     out = pathlib.Path(a.outfile)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    install_policy()
+    n_embd = detect_n_embd(model)
+    dense_quant, auto_picked = resolve_dense_quant(a.dense_quant, n_embd)
+    src_note = "auto" if auto_picked else "explicit"
+    if dense_quant == "q6_K":
+        print(
+            "nvfp4_convert: dense trunk = q6_K (%s, n_embd=%s) -- saves ~325 MiB VRAM + ~340 MB/tok decode read "
+            "on Qwen4-35B-A3B vs q8_0 so NVFP4 beats UD-Q4_K_M on RTX 5060 Ti 16 GB and RTX 4070 Ti 12 GB "
+            "(pass --dense-quant q8_0 to keep Q8_0 dense)." % (src_note, n_embd if n_embd is not None else "unknown"),
+            flush=True,
+        )
+    elif n_embd == A3B_N_EMBD:
+        print(
+            "nvfp4_convert: dense trunk = q8_0 (explicit, n_embd=2048) -- note: default q6_K saves ~325 MiB VRAM + "
+            "~340 MB/tok decode read on Qwen4-35B-A3B.",
+            flush=True,
+        )
+    else:
+        print(
+            "nvfp4_convert: dense trunk = q8_0 (%s, n_embd=%s; pass --dense-quant q6_K for smaller dense trunk)."
+            % (src_note, n_embd if n_embd is not None else "unknown"),
+            flush=True,
+        )
+
+    install_policy(dense_quant=dense_quant, n_embd=n_embd)
     import convert_hf_to_gguf as C  # noqa: E402  (after the policy is installed on the class)
 
+    # Keep llama.cpp's --outtype at q8_0 (convert_hf_to_gguf does not accept q6_K as --outtype);
+    # dense Q6_K selection is applied per-tensor in tensor_force_quant above.
     argv = [str(model), "--outtype", "q8_0", "--outfile", str(out)]
     if a.dry_run:
         argv.append("--dry-run")
@@ -108,11 +181,20 @@ def main() -> int:
         commit = ""
     if not commit and (LLAMA / "COMMIT").exists():
         commit = (LLAMA / "COMMIT").read_text(encoding="utf-8").strip()
+    q8_kept = ["token_embd.weight"] if dense_quant == "q6_K" else sorted(Q8_NAMES)
     manifest = {
         "source": str(model),
+        "n_embd": n_embd,
         "llama_cpp_commit": commit,
-        "policy": {"bf16": list(BF16_SUFFIXES), "f16": list(F16_SUFFIXES), "q8_0": sorted(Q8_NAMES),
-                   "default_2d": "Q8_0", "experts": "NVFP4 (lossless repack) + per-expert F32 .scale"},
+        "policy": {
+            "bf16": list(BF16_SUFFIXES),
+            "f16": list(F16_SUFFIXES),
+            "q8_0": q8_kept,
+            "dense_quant": dense_quant,
+            "dense_quant_auto": auto_picked,
+            "default_2d": dense_quant.upper(),
+            "experts": "NVFP4 (lossless repack) + per-expert F32 .scale",
+        },
         "ple_table": {"written": False, "shards_dropped": len(dropped_ple),
                       "use": "--ple-gguf with an IQ4_NL per_layer_token_embd (ISTA-DASLab shard 2)"},
         "mtp": "dropped here; pack with tools/mtp_pack.py",
@@ -120,7 +202,7 @@ def main() -> int:
     }
     if not a.dry_run:
         out.with_suffix(".manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print("nvfp4_convert: done in %.0f s, PLE shards dropped: %d" % (took, len(dropped_ple)))
+    print("nvfp4_convert: done in %.0f s, dense_quant=%s, PLE shards dropped: %d" % (took, dense_quant, len(dropped_ple)))
     return rc or 0
 
 

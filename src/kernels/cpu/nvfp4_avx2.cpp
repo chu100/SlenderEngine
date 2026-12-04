@@ -8,6 +8,7 @@
 //
 // Needs AVX2, FMA and F16C - what cpu_avx2_ok() checks before anything here is called.
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -162,6 +163,12 @@ bool nvfp4_256_fits(int n) { return n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlo
 
 void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                        float* const* ff, int r0, int r1, float s_gate, float s_up) {
+#if (defined(STRATA_HAVE_AVX_VNNI) && STRATA_HAVE_AVX_VNNI) || (defined(STRATA_AVXVNNI) && STRATA_AVXVNNI)
+    if (cpu_avxvnni_ok()) {
+        nvfp4_avx2_vnni_gu_rows(blob, gu_row, up_off, n, act, nt, ff, r0, r1, s_gate, s_up);
+        return;
+    }
+#endif
     slices(nt, [&](int t0, int w) {
         const Acts a(act + t0, w, n / QK_NVFP4);
         float* const* f = ff + t0;
@@ -180,6 +187,12 @@ void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 
 void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1, float scale) {
+#if (defined(STRATA_HAVE_AVX_VNNI) && STRATA_HAVE_AVX_VNNI) || (defined(STRATA_AVXVNNI) && STRATA_AVXVNNI)
+    if (cpu_avxvnni_ok()) {
+        nvfp4_avx2_vnni_rows(w, row_bytes, n, act, nt, out, r0, r1, scale);
+        return;
+    }
+#endif
     slices(nt, [&](int t0, int k) {
         const Acts a(act + t0, k, n / QK_NVFP4);
         float* const* o = out + t0;

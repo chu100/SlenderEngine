@@ -507,6 +507,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/elementwise.cu
                           src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
+                          src/kernels/cuda/q80_bitplane_head.cu
                           src/kernels/cuda/native_bf16.cu
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu
@@ -538,6 +539,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_pattn.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
+                          src/kernels/cuda/q80_screen.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/p2p_allreduce.cu
                           src/kernels/ngram.cpp
@@ -630,6 +632,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(qsa_scores_parity PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME qsa_scores_parity COMMAND qsa_scores_parity)
     set_tests_properties(qsa_scores_parity PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_SCORES_THREAD=1")
+    add_executable(q80_bitplane_head_test src/kernels/q80_bitplane_head_test.cpp)
+    target_include_directories(q80_bitplane_head_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(q80_bitplane_head_test PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME q80_bitplane_head_test COMMAND q80_bitplane_head_test)
+    set_tests_properties(q80_bitplane_head_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(q80_screen_test src/kernels/q80_screen_test.cpp)
+    target_include_directories(q80_screen_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(q80_screen_test PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME q80_screen_test COMMAND q80_screen_test)
+    set_tests_properties(q80_screen_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
   # QSAROWS (docs/QSAROWS.md): what the T rows of a verification window cost in a QSA layer's decode kernels at a long
   # context (block scores, top-k, attention over each row's selection, indexer append), row by row; GPU, synthetic, no
@@ -683,6 +695,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/native_flash_attn.cu
       src/kernels/cuda/native_qsa_indexer.cu
       src/kernels/cuda/native_qsa_score.cu
+      src/kernels/cuda/q80_bitplane_head.cu
+      src/kernels/cuda/q80_screen.cu
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   elseif(STRATA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
@@ -858,6 +872,27 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    set(_strata_moe_nvfp4_tc_archs ${CMAKE_CUDA_ARCHITECTURES})
+    if(_strata_moe_nvfp4_tc_archs STREQUAL "native" AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
+      set(_strata_moe_nvfp4_tc_archs ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+    endif()
+    list(TRANSFORM _strata_moe_nvfp4_tc_archs REPLACE "^(12[0-9])$" "\\1a")
+    list(TRANSFORM _strata_moe_nvfp4_tc_archs REPLACE "^(12[0-9])-(real|virtual)$" "\\1a-\\2")
+    add_library(strata_moe_nvfp4_tc STATIC src/prefill/moe_nvfp4_tc.cu)
+    set_target_properties(strata_moe_nvfp4_tc PROPERTIES CUDA_ARCHITECTURES "${_strata_moe_nvfp4_tc_archs}")
+    target_include_directories(strata_moe_nvfp4_tc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                               PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(strata_moe_nvfp4_tc PUBLIC ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_prefill PUBLIC strata_moe_nvfp4_tc)
+    if(STRATA_BUILD_TESTS)
+      add_executable(moe_nvfp4_tc_test src/prefill/moe_nvfp4_tc_test.cpp)
+      target_include_directories(moe_nvfp4_tc_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+      target_link_libraries(moe_nvfp4_tc_test PRIVATE strata_moe_nvfp4_tc CUDA::cudart)
+      add_test(NAME moe_nvfp4_tc_test COMMAND moe_nvfp4_tc_test)
+      set_tests_properties(moe_nvfp4_tc_test PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+  endif()
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
@@ -2397,6 +2432,16 @@ if(STRATA_NATIVE_EXPERTS)
                                              src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
                                              src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
                                              src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
+    if(STRATA_HAVE_AVXVNNI_INTRINSICS)
+      target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/nvfp4_avx2_vnni.cpp)
+      if(MSVC)
+        set_source_files_properties(src/kernels/cpu/nvfp4_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      else()
+        set_source_files_properties(src/kernels/cpu/nvfp4_avx2_vnni.cpp
+                                    PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
+      endif()
+      set_property(SOURCE src/kernels/cpu/nvfp4_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAVE_AVX_VNNI=1)
+    endif()
   else()
     # the trellis dispatcher alone (the DeepSeek engine's CPU lane and Gyro): tq_cpu.cpp runs its scalar rows when the x86 units are
     # not compiled (the Metal build does the same)

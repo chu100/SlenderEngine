@@ -1,15 +1,16 @@
-// include/strata/core/dflash2.hpp - the DFlash2 drafter for Qwen3.8-Flash-Next on the GPU (CUDA and HIP).
+// include/strata/core/dflash2.hpp - the DFlash2 block drafter on the GPU (CUDA and HIP) for Flash-Next (N=2560) and Qwen4-35B-A3B (N=2048).
 //
-// incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0) is a block drafter: 5 transformer layers of hidden 2560 that read the target's hidden
-// states (the mean of the 4 hyper-connection streams after layers 5, 15, 25, 35, 45) as context and, from the last accepted token plus
-// 7 mask tokens, produce 7 draft tokens in one forward pass.  A candidate selector (the head's top-16 per row, a rank-256 bilinear
-// score between the previous pick and each candidate) picks the path left to right.  tools/dflash2_pack.py packs it as Q8_0.
+// Supports both Flash-Next (`incoai/Qwen3.8-Flash-Next-DFlash2`: N=2560, NH=32, NKV=8, HD=128, non-causal) and
+// Qwen4-35B-A3B (`RadixArk/Qwen4-35B-A3B-Dflash2`: N=2048, NH=16, NKV=2/4/8, HD=128/256, 5 taps, 7-tok causal block),
+// loading from DF2P packs (tools/dflash2_pack.py), HuggingFace safetensors directories (config.json + model.safetensors),
+// or standalone GGUF drafter files.  When the bound target head is Q8_0 and STRATA_DF2_SCREEN != 0 (default on CUDA sm_80+
+// when VRAM headroom allows), a load-time 2-bit proxy screens all V rows and rescores top-K_cand rows with 0-ULP exact Q8_0.
 //
-//   context    taps (5 x 2560 per accepted row) -> fc (12800 -> 2560) -> hidden_norm -> per layer K (norm + rope) and V -> ring slot pos % R
+//   context    taps (n_taps x N per accepted row) -> fc (n_taps*N -> N) -> hidden_norm -> per layer K (norm + rope) and V -> ring slot pos % R
 //   block      8 rows: embed(anchor), embed(mask) x 7; per layer
 //                rms -> dynamic 2-tap conv (prepare) -> q, k, v -> q/k norm + rope -> attention over the ring + the block's own keys
 //                -> o -> conv (finish) + residual -> rms -> conv (prepare) -> gate/up -> silu*up -> down -> conv (finish) + residual
-//   selector   final norm -> head over the draft vocabulary (rows 1..7) -> top-16 -> walk
+//   selector   final norm -> head (full or 2-bit screened Q8_0) over the draft vocabulary (rows 1..7) -> top-16 -> walk
 //
 // The ring holds only COMMITTED rows (an accepted window row's taps arrive after the verify window), and the block's keys stay outside
 // it, so a rejected draft leaves nothing to roll back.  One CUDA graph per context-row count n = 1..8 holds the context update and the
@@ -126,12 +127,18 @@ public:
     uint64_t ring_scratch_bytes() const { return rb_bytes_; }   ///< VRAM of the rebuild scratch (0 until the first rebuild)
     /// Serve: rows [pos0, pos0 + n) were committed with these tokens (a prompt chunk, a prompt window, a decode window's accepted rows).
     void note_rows(const int32_t* toks, int64_t n, int64_t pos0);
-    /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
+    /// Context rows without a draft: `n` rows of taps (device, [n][n_taps * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// The same without the wait: the rows are queued on the drafter's stream (n <= kRows) and a later context_wait() (or the next draft / context call, which
     /// waits first) finds them done.  The taps must stay as they are until then.  --draft auto keeps the idle drafter current this way, overlapped with the other's draft.
     bool context_async(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     bool context_wait(std::string& err);
+    /// Batched multi-slot context update for c >= 2 batch slots: queues context updates across all active slots in parallel on their own streams
+    /// (chunked in kRows slices when any slot has n[i] > kRows) and synchronizes them together.
+    static bool update_slots(Dflash2Drafter* const* slots, const float* const* taps_dev, const int64_t* n, const int64_t* pos0, int count, std::string& err);
+    static bool append_context_batch(Dflash2Drafter* const* slots, const float* const* taps_dev, const int64_t* n, const int64_t* pos0, int count, std::string& err) {
+        return update_slots(slots, taps_dev, n, pos0, count, err);
+    }
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
@@ -158,7 +165,7 @@ public:
     bool park(std::string& err);
     bool unpark(std::string& err);
     bool parked() const { return parked_; }
-    uint64_t park_bytes() const { return blob_bytes_ + (dhead_shared_ ? 0 : dhead_bytes_); }
+    uint64_t park_bytes() const { return blob_bytes_ + (dhead_shared_ ? 0 : dhead_bytes_) + (screen_shared_ ? 0 : screen_bytes_); }
     double ms_park = 0, ms_unpark = 0;
     int64_t n_parks = 0, n_recaptures = 0;
 
@@ -182,6 +189,14 @@ public:
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
+    int n_layers() const { return L_; }
+    int n_heads() const { return NH_; }
+    int n_kv_heads() const { return NKV_; }
+    int head_dim() const { return HD_; }
+    int n_ff() const { return I_; }
+    bool is_causal() const { return causal_; }
+    bool head_screened() const { return screen_ != nullptr; }
+    int screen_k() const { return screen_k_; }
     int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
     const std::vector<int>& tap_layers() const { return taps_; }
     cudaStream_t stream() const { return cs_; }
@@ -203,6 +218,11 @@ private:
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
+    bool load_df2p(const std::string& path, std::string& err);
+    bool load_safetensors(const std::string& path, std::string& err);
+    bool load_gguf(const std::string& path, std::string& err);
+    bool validate_shape(std::string& err) const;
+    void init_screen();
     bool alloc(std::string& err);
     struct Prof;
     Prof* prof_ = nullptr;
@@ -231,6 +251,8 @@ private:
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int top_k_ = 16;
+    bool causal_ = false;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
@@ -245,6 +267,15 @@ private:
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
     bool bound_ = false;
+
+    // 2-bit proxy head screener (kernels/q80_screen.hpp, Q8_0 head only)
+    void* screen_ = nullptr;        ///< 2-bit proxy weights + scales (owned unless screen_shared_)
+    void* screen_scr_ = nullptr;    ///< Stage 1 -> Stage 2 candidate scratch [ndraft * tiles * 8 * float2]
+    void* last_screen_ = nullptr;   ///< address captured in round graphs (park/unpark recapture check)
+    uint64_t screen_bytes_ = 0;
+    bool screen_shared_ = false;
+    bool screen_was_on_ = false;
+    int screen_k_ = 256;            ///< STRATA_DF2_SCREEN_K (default 256, 32..512)
 
     // device buffers
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
@@ -284,7 +315,7 @@ private:
         bool logged(int64_t pos) const;
         uint64_t bytes() const;
         void truncate(int64_t keep);                      ///< forget the rows of positions >= keep
-        LogChunk& writable(size_t chunk);                 ///< the chunk, allocated or un-shared first
+        LogChunk& writable(size_t chunk, int n_embd);     ///< the chunk, allocated or un-shared first
     };
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last

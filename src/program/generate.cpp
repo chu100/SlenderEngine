@@ -6098,11 +6098,19 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp") {   // (unset or none)
-        if ((o.mtp.empty() && o.mtp_draft_vocab.empty()) || o.spec < 2 || o.draft_model.empty()) {   // --mtp-draft-vocab FILE alone is enough: no MTP folder is needed
+        const bool df2_screen_ok = [] {
+            const char* v = std::getenv("STRATA_DF2_SCREEN");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
+        if (o.spec < 2 || o.draft_model.empty()) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 needs --draft-model PACK and --spec 2 or more\n");
+            return 2;
+        }
+        if (o.mtp.empty() && o.mtp_draft_vocab.empty() && !strata::core::Dflash2Drafter::head_native() && !df2_screen_ok) {
             std::fprintf(stderr, "strata generate: --draft dflash2 drafts without the MTP layer (--draft-fallback mtp loads it too) and needs --draft-model PACK, --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR, for DIR/draft_vocab.bin)\n");
             return 2;
         }
-        if (!strata::core::Dflash2Drafter::head_native()) {   // without the vocabulary subset the DFlash2 would run its head over all of the target's rows (+0.7 ms a round measured on Metal) without a word.
+        if (!strata::core::Dflash2Drafter::head_native() && !(o.mtp.empty() && o.mtp_draft_vocab.empty() && df2_screen_ok)) {   // without the vocabulary subset the DFlash2 runs its 2-bit screened full Q8_0 head (q80_screen) when enabled.
             // Metal alone has a packaged default subset to fall back to (the Mac's MTP folder is empty by design); everywhere else a missing file is the error.
             std::string packaged;
             bool whole_head_ok = false;
@@ -7939,6 +7947,10 @@ int main(int argc, char** argv) {
                 slot_mtp.push_back(std::move(d));
             }
             if (!slot_mtp.empty()) {
+                std::vector<strata::core::MtpDrafter*> slot_ptrs;
+                slot_ptrs.reserve(slot_mtp.size());
+                for (auto& d : slot_mtp) slot_ptrs.push_back(d.get());
+                mtp.set_batch_slots(slot_ptrs.data(), (int) slot_ptrs.size());
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
                 std::fprintf(stderr, "strata generate: --batch-mtp: %d slot drafters on CUDA%d (%.0f MiB of private K/V "
@@ -16043,6 +16055,12 @@ int main(int argc, char** argv) {
                 bt_accepted += keep[active[a]] - 1;
             }
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
+            std::vector<strata::core::MtpDrafter::BatchDraftSlot> mtp_batch_slots;
+            static const bool mtp_batch_grouped = [] {
+                const char* v = std::getenv("STRATA_BATCH_MTP_GROUPED");
+                return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+            }();
+            const bool use_mtp_grouped = mtp_batch_grouped && batch_mtp && !batch_df2 && !piped_mtp && slot_mtp.size() >= 2;
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
@@ -16113,20 +16131,44 @@ int main(int argc, char** argv) {
                 }
 #endif
                 if (batch_mtp && !batch_df2 && sl.active) {
-                    // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
-                    // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
-                    // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
-                    const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                    if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
-                                        ver.final_R_all() + (size_t) first[t] * stride,
-                                        2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                        slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                        !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
-                                                    sl.draft.data(), err)) {
-                        std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
-                        return false;
+                    if (use_mtp_grouped) {
+                        strata::core::MtpDrafter::BatchDraftSlot bds;
+                        bds.slot_id = b;
+                        bds.R_rows = ver.final_R_all() + (size_t) first[t] * stride;
+                        bds.tokens = outb + first[t];
+                        bds.pos0 = pos[first[t]];
+                        bds.n_rows = keep[b];
+                        mtp_batch_slots.push_back(bds);
+                    } else {
+                        // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
+                        // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
+                        // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
+                        const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
+                        if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
+                                            ver.final_R_all() + (size_t) first[t] * stride,
+                                            2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                            slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
+                            !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
+                                                        sl.draft.data(), err)) {
+                            std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                            return false;
+                        }
+                        sl.draft_ready = true;
                     }
+                }
+            }
+            if (!mtp_batch_slots.empty()) {
+                const strata::core::OnDevice on_batch_mtp(mtp.device());
+                std::vector<int32_t> batch_drafts(mtp_batch_slots.size(), 0);
+                if (!mtp.draft_batch_windows(mtp_batch_slots.data(), (int) mtp_batch_slots.size(),
+                                             batch_drafts.data(), err)) {
+                    std::printf("ERR batch MTP grouped: %s\n", err.c_str());
+                    return false;
+                }
+                for (size_t bi = 0; bi < mtp_batch_slots.size(); ++bi) {
+                    BSlot& sl = bs[(size_t) mtp_batch_slots[bi].slot_id];
+                    sl.draft[0] = batch_drafts[bi];
                     sl.draft_ready = true;
                 }
             }

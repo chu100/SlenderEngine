@@ -26,6 +26,24 @@ public:
     bool to_host(std::string& err);
     bool on_host() const { return host_ != nullptr; }
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
+    /// Item D2: 2-stage mathematically 0-ULP exact bit-plane Q8_0 LM head (N=2048 or N=2560, CUDA sm_80+).
+    /// Gated by STRATA_Q80_BP_HEAD (default 1 on CUDA sm_80+ when type_ == Q8_0 and n_in in {2048, 2560}).
+    /// By default keeps `weights_` intact as standard GGUF Q8_0 so verify.cpp / mtp.cpp / dflash2.cpp continue
+    /// working unmodified, allocating only the 26 B/block hi_plane when >= 512 MiB VRAM headroom is free.
+    bool bitplane_ready() const { return bp_hi_ != nullptr || bp_inplace_; }
+    bool bitplane_inplace() const { return bp_inplace_; }
+    uint64_t bitplane_vram_bytes() const { return bp_vram_bytes_; }
+    /// Zero-extra-VRAM mode: frees any separate hi_plane and repacks `weights_` IN PLACE (34 B/block, 0 extra VRAM).
+    /// Call only after raw-Q8_0 gather callers (MtpDrafter::bind / Dflash2Drafter::bind) have finished and when
+    /// callers use run_argmax_bitplane*() / run() rather than raw native_mmvq(weights()).
+    bool enable_bitplane_inplace(std::string& err);
+    /// Fast 2-stage 0-ULP exact greedy argmax over `ncols` (1..8) FP32 hidden rows `mixed` ([ncols, n_in]).
+    /// Writes device `out_ids` ([ncols]) and optional exact winning logits `out_logits` ([ncols], may be nullptr).
+    bool run_argmax_bitplane(const float* mixed, int ncols, int32_t* out_ids, float* out_logits,
+                             void* stream, std::string& err) const;
+    /// Same as run_argmax_bitplane, accepting pre-quantized Q8_1 activations `x_q8_1` ([ncols, n_in/32] blocks).
+    bool run_argmax_bitplane_q8_1(const void* x_q8_1, int ncols, int32_t* out_ids, float* out_logits,
+                                  void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
     bool loaded() const { return weights_ != nullptr; }
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.
@@ -50,6 +68,11 @@ private:
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
+    void* bp_hi_ = nullptr;        // Item D2: 26 B/block hi_plane (weights_ stays intact GGUF Q8_0)
+    void* bp_scratch_ = nullptr;   // Item D2: Stage-1/2 argmax scratch
+    void* bp_xq_ = nullptr;        // Item D2: Q8_1 activation scratch for ncols up to kQ80BpMaxCols
+    uint64_t bp_vram_bytes_ = 0;
+    bool bp_inplace_ = false;      // true when weights_ itself is repacked in-place as bit-planes
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;

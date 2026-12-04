@@ -3,6 +3,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/q80_bitplane_head.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -126,6 +127,14 @@ NativeHead::~NativeHead() {
 }
 
 void NativeHead::unload() {
+    if (bp_hi_) cudaFree(bp_hi_);
+    if (bp_scratch_) cudaFree(bp_scratch_);
+    if (bp_xq_) cudaFree(bp_xq_);
+    bp_hi_ = nullptr;
+    bp_scratch_ = nullptr;
+    bp_xq_ = nullptr;
+    bp_vram_bytes_ = 0;
+    bp_inplace_ = false;
     if (weights_) strata::kernels::native_q6_k_unpack(weights_);
     if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
     if (scratch_) cudaFree(scratch_);
@@ -238,6 +247,76 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        // Item D2: 2-stage 0-ULP exact Q8_0 bit-plane LM head (default ON on CUDA sm_80+ for N=2048 or N=2560).
+        // Keeps `weights_` intact as standard GGUF Q8_0 so verify.cpp / mtp.cpp / dflash2.cpp stay compatible,
+        // allocating only the 26 B/block hi_plane + scratch when >= 512 MiB VRAM headroom remains.
+        {
+            const char* bp_env = std::getenv("STRATA_Q80_BP_HEAD");
+            const bool bp_explicit = (bp_env != nullptr && bp_env[0] != '\0');
+            const bool bp_wanted = bp_explicit ? (std::atoi(bp_env) != 0) : true;
+            if (bp_wanted && type_ == 8 && host_ == nullptr && std::getenv("STRATA_Q8_SM60") == nullptr &&
+                strata::kernels::q80_bp_supported(n_in_, 1)) {
+                cudaDeviceProp prop{};
+                int dev = device_ >= 0 ? device_ : 0;
+                const bool sm80_plus = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 8);
+                if (!sm80_plus) (void) cudaGetLastError();
+                if (sm80_plus) {
+                    const size_t hi_b = strata::kernels::q80_bp_hi_bytes(n_in_, n_out_);
+                    const size_t sc_b = strata::kernels::q80_bp_scratch_bytes(n_out_, strata::kernels::kQ80BpMaxCols);
+                    const size_t xq_b = strata::kernels::native_q8_1_bytes(n_in_, strata::kernels::kQ80BpMaxCols);
+                    const uint64_t need = (uint64_t) hi_b + (uint64_t) sc_b + (uint64_t) xq_b;
+                    size_t free_b = 0, total_b = 0;
+                    const bool have_free = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+                    // Only allocate the 393-492 MiB sidecar automatically on >= 22 GiB GPUs (or when explicitly
+                    // requested via STRATA_Q80_BP_HEAD=1) so 8/12/16 GB GPUs never lose expert cache slots.
+                    const bool vram_ok = bp_explicit ? ((uint64_t) free_b > need + ((uint64_t) 512 << 20))
+                                                     : ((uint64_t) total_b >= ((uint64_t) 22 << 30) &&
+                                                        (uint64_t) free_b > need + ((uint64_t) 1024 << 20));
+                    if (have_free && vram_ok) {
+                        void* hi = nullptr;
+                        void* sc = nullptr;
+                        void* xq = nullptr;
+                        if (cudaMalloc(&hi, hi_b) == cudaSuccess &&
+                            cudaMalloc(&sc, sc_b) == cudaSuccess &&
+                            cudaMalloc(&xq, xq_b) == cudaSuccess) {
+                            try {
+                                strata::kernels::q80_bp_pack_hi(weights_, hi, n_in_, n_out_, nullptr);
+                                if (cudaDeviceSynchronize() == cudaSuccess) {
+                                    bp_hi_ = hi;
+                                    bp_scratch_ = sc;
+                                    bp_xq_ = xq;
+                                    bp_vram_bytes_ = need;
+                                    std::fprintf(stderr,
+                                                 "strata: native head: 2-stage exact Q8_0 bit-plane ready "
+                                                 "(N=%d, V=%d, %.1f MiB hi-plane, 76.5%% Stage-1 traffic)\n",
+                                                 n_in_, n_out_, (double) hi_b / 1048576.0);
+                                } else {
+                                    (void) cudaGetLastError();
+                                    cudaFree(hi); cudaFree(sc); cudaFree(xq);
+                                }
+                            } catch (const std::exception&) {
+                                (void) cudaGetLastError();
+                                cudaFree(hi); cudaFree(sc); cudaFree(xq);
+                            }
+                        } else {
+                            (void) cudaGetLastError();
+                            if (hi) cudaFree(hi);
+                            if (sc) cudaFree(sc);
+                            if (xq) cudaFree(xq);
+                        }
+                    } else {
+                        (void) cudaGetLastError();
+                        if (bp_env != nullptr && bp_env[0] == '1') {
+                            std::fprintf(stderr,
+                                         "strata: native head: STRATA_Q80_BP_HEAD=1 skipped (%.0f MiB free, needs %.0f MiB + 512 MiB headroom)\n",
+                                         have_free ? (double) free_b / 1048576.0 : 0.0, (double) need / 1048576.0);
+                        }
+                    }
+                }
+            }
+        }
+#endif
         return true;
     } catch (const std::exception& error) {
         err = std::string("native head: ") + error.what();
@@ -246,8 +325,12 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 bool NativeHead::to_host(std::string& err) {
-    if (weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked in place: those stay in VRAM)
+    if (weights_ == nullptr || host_ != nullptr || bp_inplace_ || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked in place: those stay in VRAM)
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
+    if (bp_hi_) { cudaFree(bp_hi_); bp_hi_ = nullptr; }
+    if (bp_scratch_) { cudaFree(bp_scratch_); bp_scratch_ = nullptr; }
+    if (bp_xq_) { cudaFree(bp_xq_); bp_xq_ = nullptr; }
+    bp_vram_bytes_ = 0;
     void* hp = nullptr;
     void* dp = nullptr;
     if (cudaHostAlloc(&hp, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
@@ -290,7 +373,7 @@ bool head_mmvq_il_on() {
 }  // namespace
 
 uint8_t* NativeHead::room_base() const {
-    if (weights_ == nullptr || host_ != nullptr || shards_.empty()) return nullptr;
+    if (weights_ == nullptr || host_ != nullptr || shards_.empty() || bp_inplace_) return nullptr;
     if ((type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return nullptr;   // repacked in place
     return (uint8_t*) weights_;
 }
@@ -327,6 +410,18 @@ bool NativeHead::room_reclaim(std::string& err) {
         return false;
     }
     if (cudaDeviceSynchronize() != cudaSuccess) { err = std::string("native head room: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (bp_hi_ != nullptr) {
+        try {
+            strata::kernels::q80_bp_pack_hi(weights_, bp_hi_, n_in_, n_out_, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = std::string("native head room: bit-plane repack failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        } catch (const std::exception& e) {
+            err = std::string("native head room: bit-plane repack failed: ") + e.what();
+            return false;
+        }
+    }
     room_lent_ = false;
     ms_room_reclaim += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (room_verify()) {
@@ -348,7 +443,10 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         return false;
     }
     try {
-        if (head_mmvq_il_on() && strata::kernels::native_mmvq_il_supported(type_, 1, n_out_)) {
+        if (bp_inplace_) {
+            strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
+            strata::kernels::q80_bp_mmvq_inplace(weights_, scratch_, logits, n_in_, n_out_, 1, stream);
+        } else if (head_mmvq_il_on() && strata::kernels::native_mmvq_il_supported(type_, 1, n_out_)) {
             // T == 1 reads plain q8_1 blocks directly from scratch_ (no interleave buffer needed; 0-ULP bitwise native_mmvq).
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
             strata::kernels::native_mmvq_il(type_, weights_, scratch_, scratch_, logits, n_in_, n_out_, 1, stream);
@@ -365,6 +463,110 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
     const cudaError_t status = cudaPeekAtLastError();
     if (status != cudaSuccess) {
         err = std::string("native head launch: ") + cudaGetErrorString(status);
+        return false;
+    }
+    return true;
+}
+
+bool NativeHead::enable_bitplane_inplace(std::string& err) {
+    if (!loaded() || host_ != nullptr || room_lent_) {
+        err = "native head bitplane inplace: requires VRAM-resident unlent weights";
+        return false;
+    }
+    if (bp_inplace_) return true;
+    if (type_ != 8 || !strata::kernels::q80_bp_supported(n_in_, 1)) {
+        err = "native head bitplane inplace: requires Q8_0 with N=2048 or N=2560";
+        return false;
+    }
+    if (std::getenv("STRATA_Q8_SM60") != nullptr) {
+        err = "native head bitplane inplace: incompatible with STRATA_Q8_SM60";
+        return false;
+    }
+    const size_t sc_b = strata::kernels::q80_bp_scratch_bytes(n_out_, strata::kernels::kQ80BpMaxCols);
+    const size_t xq_b = strata::kernels::native_q8_1_bytes(n_in_, strata::kernels::kQ80BpMaxCols);
+    if (bp_hi_ != nullptr) {
+        cudaFree(bp_hi_);
+        bp_hi_ = nullptr;
+        bp_vram_bytes_ = (bp_scratch_ ? sc_b : 0) + (bp_xq_ ? xq_b : 0);
+    }
+    if (bp_scratch_ == nullptr && cudaMalloc(&bp_scratch_, sc_b) != cudaSuccess) {
+        err = std::string("native head bitplane inplace: scratch alloc failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (bp_xq_ == nullptr && cudaMalloc(&bp_xq_, xq_b) != cudaSuccess) {
+        err = std::string("native head bitplane inplace: xq alloc failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    try {
+        strata::kernels::q80_bp_pack_inplace(weights_, n_in_, n_out_, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            err = std::string("native head bitplane inplace: pack sync failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    } catch (const std::exception& e) {
+        err = std::string("native head bitplane inplace: ") + e.what();
+        return false;
+    }
+    bp_inplace_ = true;
+    bp_vram_bytes_ = (uint64_t) sc_b + (uint64_t) xq_b;
+    std::fprintf(stderr,
+                 "strata: native head: Q8_0 bit-plane repacked IN PLACE (N=%d, V=%d, 0 extra weight VRAM, %.1f MiB scratch)\n",
+                 n_in_, n_out_, (double) bp_vram_bytes_ / 1048576.0);
+    return true;
+}
+
+bool NativeHead::run_argmax_bitplane(const float* mixed, int ncols, int32_t* out_ids, float* out_logits,
+                                     void* stream, std::string& err) const {
+    if (!loaded() || !bitplane_ready() || !mixed || !out_ids || !stream) {
+        err = "native head bitplane: requires loaded bit-plane head, device buffers, and an explicit stream";
+        return false;
+    }
+    if (room_lent_) {
+        err = "native head bitplane: called while head is lent to a prompt (STRATA_DF2_ROOM_HEAD)";
+        return false;
+    }
+    if (!strata::kernels::q80_bp_supported(n_in_, ncols)) {
+        err = "native head bitplane: unsupported ncols or n_in";
+        return false;
+    }
+    try {
+        strata::kernels::native_quantize_q8_1(mixed, bp_xq_, n_in_, ncols, stream);
+    } catch (const std::exception& error) {
+        err = std::string("native head bitplane quantize: ") + error.what();
+        return false;
+    }
+    return run_argmax_bitplane_q8_1(bp_xq_, ncols, out_ids, out_logits, stream, err);
+}
+
+bool NativeHead::run_argmax_bitplane_q8_1(const void* x_q8_1, int ncols, int32_t* out_ids, float* out_logits,
+                                          void* stream, std::string& err) const {
+    if (!loaded() || !bitplane_ready() || !x_q8_1 || !out_ids || !stream) {
+        err = "native head bitplane: requires loaded bit-plane head, device buffers, and an explicit stream";
+        return false;
+    }
+    if (room_lent_) {
+        err = "native head bitplane: called while head is lent to a prompt (STRATA_DF2_ROOM_HEAD)";
+        return false;
+    }
+    if (!strata::kernels::q80_bp_supported(n_in_, ncols)) {
+        err = "native head bitplane: unsupported ncols or n_in";
+        return false;
+    }
+    try {
+        if (bp_inplace_) {
+            strata::kernels::q80_bp_argmax_inplace(weights_, x_q8_1, n_in_, n_out_, ncols, bp_scratch_,
+                                                   out_ids, out_logits, stream);
+        } else {
+            strata::kernels::q80_bp_argmax_with_q80(bp_hi_, weights_, x_q8_1, n_in_, n_out_, ncols, bp_scratch_,
+                                                    out_ids, out_logits, stream);
+        }
+    } catch (const std::exception& error) {
+        err = std::string("native head bitplane launch: ") + error.what();
+        return false;
+    }
+    const cudaError_t status = cudaPeekAtLastError();
+    if (status != cudaSuccess) {
+        err = std::string("native head bitplane launch: ") + cudaGetErrorString(status);
         return false;
     }
     return true;

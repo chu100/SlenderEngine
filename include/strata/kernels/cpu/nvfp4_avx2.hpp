@@ -23,4 +23,14 @@ void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1, float scale = 1.f);
 
+/// 256-bit AVX-VNNI (`vpdpbusd`) multi-token NVFP4 rows (defined in src/kernels/cpu/nvfp4_avx2_vnni.cpp).
+/// Bit-identical to `nvfp4_256_*`; call only when `cpu_avxvnni_ok()` holds (dispatched automatically by
+/// `nvfp4_256_*` when built with `STRATA_HAVE_AVX_VNNI=1` or `STRATA_AVXVNNI=1`).
+void nvfp4_avx2_vnni_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                             float* const* ff, int r0, int r1, float s_gate, float s_up);
+
+/// Plain rows [r0, r1) with 256-bit AVX-VNNI (`vpdpbusd`).
+void nvfp4_avx2_vnni_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                          int r0, int r1, float scale = 1.f);
+
 }  // namespace strata::kernels::cpu
