@@ -33,6 +33,12 @@ void G4Tier::free_all() {
     pinned_.clear();
     if (stage_) cudaFree(stage_);
     stage_ = nullptr;
+    if (d_slot_ptrs_) cudaFree(d_slot_ptrs_);
+    d_slot_ptrs_ = nullptr;
+    if (d_is_cold_) cudaFree(d_is_cold_);
+    d_is_cold_ = nullptr;
+    if (d_stats_) cudaFree(d_stats_);
+    d_stats_ = nullptr;
 }
 
 bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& gu_type, const std::vector<int>& d_type,
@@ -120,10 +126,12 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
             const int32_t rk = profile_.rank[(size_t) idx];
             if (rk >= 0 && rk < h) {
                 s.dev = arena_ + lay_off[(size_t) l] + (size_t) r * blob_[(size_t) l];
+                s.dev_mapped = nullptr;
                 ++r;
             } else {
                 // cold: its own pinned byte, `c` slabs in
                 s.host = pinned_host_[(size_t) l] + (size_t) c * blob_[(size_t) l];
+                s.dev_mapped = pinned_[(size_t) l] + (size_t) c * blob_[(size_t) l];
                 ++c;
             }
         }
@@ -151,6 +159,30 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
     cold_slab_host_.assign((size_t) 16, 0);
     for (size_t i = 0; i < cold_slab_host_.size(); ++i) cold_slab_host_[i] = (uint64_t) (stage_ + i * stage_stride_);
 
+    // ---- M2: pre-uploaded per-layer device pointer table + cold mask + GPU stats counters (zero host round-trips).
+    if (d_slot_ptrs_) TCK(cudaFree(d_slot_ptrs_));
+    if (d_is_cold_) TCK(cudaFree(d_is_cold_));
+    if (d_stats_) TCK(cudaFree(d_stats_));
+    d_slot_ptrs_ = nullptr;
+    d_is_cold_ = nullptr;
+    d_stats_ = nullptr;
+    {
+        const size_t n_slots = (size_t) n_layers * (size_t) n_expert;
+        std::vector<uint64_t> h_ptrs(n_slots, 0);
+        std::vector<uint8_t> h_cold(n_slots, 0);
+        for (size_t idx = 0; idx < n_slots; ++idx) {
+            const G4TierSlot& s = slots_[idx];
+            h_ptrs[idx] = s.dev ? (uint64_t) s.dev : (uint64_t) s.dev_mapped;
+            h_cold[idx] = s.dev ? 0u : 1u;
+        }
+        TCK(cudaMalloc((void**) &d_slot_ptrs_, n_slots * sizeof(uint64_t)));
+        TCK(cudaMemcpy(d_slot_ptrs_, h_ptrs.data(), n_slots * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        TCK(cudaMalloc((void**) &d_is_cold_, n_slots * sizeof(uint8_t)));
+        TCK(cudaMemcpy(d_is_cold_, h_cold.data(), n_slots * sizeof(uint8_t), cudaMemcpyHostToDevice));
+        TCK(cudaMalloc((void**) &d_stats_, 3 * sizeof(unsigned long long)));
+        TCK(cudaMemset(d_stats_, 0, 3 * sizeof(unsigned long long)));
+    }
+
     on_ = true;
     arena_gib_ = (double) arena_bytes / (double) (1 << 30);
     cold_gib_ = cold_gib;
@@ -175,6 +207,20 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
     return true;
 }
 
+
+G4TierStats G4Tier::combined_stats(void* stream) const {
+    G4TierStats out = stats_;
+    if (d_stats_) {
+        if (stream) TCK(cudaStreamSynchronize((cudaStream_t) stream));
+        unsigned long long gpu[3] = {0, 0, 0};
+        TCK(cudaMemcpy(gpu, d_stats_, sizeof(gpu), cudaMemcpyDeviceToHost));
+        out.picks += (long long) gpu[0];
+        out.cold += (long long) gpu[1];
+        out.resident += (long long) (gpu[0] - gpu[1]);
+        out.dma_bytes += (long long) gpu[2];
+    }
+    return out;
+}
 
 std::string G4Tier::line() const {
     char b[640];

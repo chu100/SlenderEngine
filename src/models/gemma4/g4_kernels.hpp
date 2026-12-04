@@ -64,6 +64,12 @@ void attn_exact(const G4KvLayer& kv, const float* q, float* out, int n_head, int
 void attn_split(const G4KvLayer& kv, const float* q, float* out, int pos, int n, int n_head, int D, const float* kd,
                 int kd_stride, int kd_off);
 
+/// M2 device-arg wrappers for graph capture on `stream`: `n` and `pos` read from `d_args` on device.
+void kv_derive_range_dev(const G4KvLayer& kv, const float* k_norm, const G4Rope& rope, float* kd, int kd_stride,
+                         const G4StepArgs* d_args, int n_bucket, void* stream);
+void attn_exact_dev(const G4KvLayer& kv, const float* q, float* out, int n_head, int D, int window, bool swa,
+                    const float* kd, int kd_stride, const G4StepArgs* d_args, int n_bucket, void* stream);
+
 // ---- g4_attn_mma.cu -----------------------------------------------------------------------------------------------
 /// The same decode attention on fp16 tensor cores (fp32 scores, the query as two fp16 terms, probabilities fp16 -
 /// basalt's choice for keeping the rounding small), with the split/merge structure above.

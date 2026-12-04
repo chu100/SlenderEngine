@@ -28,8 +28,9 @@ namespace strata::models::gemma4 {
 
 /// Where one expert lives: a device slot in the arena, or a pinned host byte range that is DMA-staged on use.
 struct G4TierSlot {
-    const uint8_t* dev = nullptr;   // the arena slot (resident) or null
-    const uint8_t* host = nullptr;  // the pinned copy (cold) or null - the HOST pointer, the one cudaMemcpyAsync takes
+    const uint8_t* dev = nullptr;        // the arena slot (resident) or null
+    const uint8_t* host = nullptr;       // the pinned copy (cold) or null - the HOST pointer, the one cudaMemcpyAsync takes
+    const uint8_t* dev_mapped = nullptr; // device-mapped pointer of the pinned copy (cold) or null
 };
 
 /// The counters a run reports: the wire bytes are the tier's whole result.
@@ -92,6 +93,16 @@ public:
     }
     G4TierStats& stats() { return stats_; }
     const G4TierStats& stats() const { return stats_; }
+    /// M2: pre-uploaded per-layer device pointer table (`s.dev ? s.dev : s.dev_mapped`), cold flags, and GPU counters.
+    const uint64_t* d_slot_ptrs(int layer) const {
+        return d_slot_ptrs_ ? d_slot_ptrs_ + (size_t) layer * (size_t) n_expert_ : nullptr;
+    }
+    const uint8_t* d_is_cold(int layer) const {
+        return d_is_cold_ ? d_is_cold_ + (size_t) layer * (size_t) n_expert_ : nullptr;
+    }
+    unsigned long long* d_stats() const { return d_stats_; }
+    /// Host stats combined with GPU device counters (synced on `stream` if non-null), without mutating host counters.
+    G4TierStats combined_stats(void* stream = nullptr) const;
     double arena_gib() const { return arena_gib_; }
     double cold_gib() const { return cold_gib_; }
     /// MiB the reserve was short by, as measured after the open (0 when it was met).  A non-zero value means the caller
@@ -123,6 +134,9 @@ private:
     size_t shortfall_mib_ = 0, shrink_mib_ = 0;
     size_t slot_bytes_max_ = 0;
     G4TierStats stats_;
+    uint64_t* d_slot_ptrs_ = nullptr;
+    uint8_t* d_is_cold_ = nullptr;
+    unsigned long long* d_stats_ = nullptr;
 };
 
 }  // namespace strata::models::gemma4

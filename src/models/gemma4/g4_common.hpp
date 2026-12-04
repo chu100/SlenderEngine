@@ -32,6 +32,14 @@ inline constexpr int kMaxPairs = 256;     // hd / 2 of that head
 inline constexpr int kMaxExperts = 128;
 inline constexpr int kMaxTopK = 16;
 
+/// Per-step dynamic arguments read on the device so captured CUDA Graphs stay invariant across (tok, pos).
+struct G4StepArgs {
+    int32_t tok;
+    int32_t pos;
+    int32_t pad0;
+    int32_t pad1;
+};
+
 /// The tanh form of GELU, the expression g4ref.cu's gelu() and llama.cpp use: 0.5 x (1 + tanh(sqrt(2/pi)(x + 0.044715x^3))).
 /// __host__ __device__ so one expression is both the host oracle and the kernel (g4ref's k_gelu_mul is the GPU copy);
 /// a plain C++ translation unit (g4_run.cpp) sees an ordinary inline function.

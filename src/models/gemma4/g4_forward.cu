@@ -540,6 +540,22 @@ struct G4State {
     bool dense_dp4a = false;   // o.fast: dp4a for dense GEMVs + head
     bool dense_fp32 = false;   // !o.fast && o.fast_dense_fp32: coalesced FP32-activation GEMV for dense, router, head
     bool dev_router = false;   // the router's top-k on the device
+    bool use_graph_opt = true; // M2: capture full decode step into bucketed CUDA Graphs
+    bool capture_layers = false;
+    bool last_on_stream = false;
+    bool has_gpu_argmax = false;
+    // ---- M2: dedicated non-blocking stream, device step args, GPU argmax scratch, and bucketed CUDA Graphs
+    static constexpr int kArgsRing = 16384;
+    static constexpr int kNumBuckets = 8;
+    cudaStream_t stream = nullptr;
+    G4StepArgs* h_args = nullptr;
+    G4StepArgs* d_args = nullptr;
+    int args_idx = 0;
+    float* d_blk_val = nullptr;
+    int32_t* d_blk_idx = nullptr;
+    int32_t* d_argmax = nullptr;
+    int32_t* h_argmax = nullptr;
+    cudaGraphExec_t graph_exec[kNumBuckets] = {};
     float* kderived = nullptr; // [n_kv][ctx][max head] when keqv_cells
     int kderived_stride = 0;
     float *x = nullptr, *x1 = nullptr, *h = nullptr, *y = nullptr, *q = nullptr, *k = nullptr, *v = nullptr,
@@ -565,6 +581,8 @@ struct G4State {
 
     bool init(const G4Model& model, const G4Opts& o, std::string& err);
     void forward(int tok);
+    /// M2: full 30-layer fused forward + LM head + softcap + argmax on `stream` reading `d_args`.
+    void forward_fused_body(int n_bucket);
     /// The tier's expert pass for one layer: pick the 8 blobs (a resident arena slot, or a cold expert staged into the
     /// staging buffer), DMA what is cold, and run the grouped gate/up + GeGLU + down.  `hq` holds the experts' quantized
     /// input; the result lands in `ey` ([top_k][N]).
@@ -575,6 +593,16 @@ struct G4State {
 };
 
 G4State::~G4State() {
+    if (stream) cudaStreamSynchronize(stream);
+    for (int i = 0; i < kNumBuckets; ++i)
+        if (graph_exec[i]) cudaGraphExecDestroy(graph_exec[i]);
+    if (stream) cudaStreamDestroy(stream);
+    if (d_args) cudaFree(d_args);
+    if (d_blk_val) cudaFree(d_blk_val);
+    if (d_blk_idx) cudaFree(d_blk_idx);
+    if (d_argmax) cudaFree(d_argmax);
+    if (h_args) cudaFreeHost(h_args);
+    if (h_argmax) cudaFreeHost(h_argmax);
     float** ps[] = {&x, &x1, &h, &y, &q, &k, &v, &att, &dg, &du, &dh, &dy, &rt, &rl, &he, &egu, &eh, &ey, &my, &wts,
                     &logits, &act};
     for (auto* p : ps)
@@ -604,6 +632,17 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     dense_dp4a = o.fast;
     dense_fp32 = !o.fast && o.fast_dense_fp32;
     dev_router = o.dev_router;
+    use_graph_opt = o.graph;
+    capture_layers = o.capture_layers;
+    G4CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    G4CK(cudaHostAlloc(&h_args, (size_t) kArgsRing * sizeof(G4StepArgs), cudaHostAllocDefault));
+    G4CK(cudaMalloc(&d_args, sizeof(G4StepArgs)));
+    G4CK(cudaMemset(d_args, 0, sizeof(G4StepArgs)));
+    G4CK(cudaMalloc(&d_blk_val, 256 * sizeof(float)));
+    G4CK(cudaMalloc(&d_blk_idx, 256 * sizeof(int32_t)));
+    G4CK(cudaMalloc(&d_argmax, sizeof(int32_t)));
+    G4CK(cudaHostAlloc(&h_argmax, sizeof(int32_t), cudaHostAllocDefault));
+    *h_argmax = 0;
     const int N = model.N, K = model.top_k, FE = model.n_ff_exp;
     // A tier ALWAYS runs its experts through the grouped dp4a path (a tier's arena has per-layer slot sizes, which the
     // whole-layer `gate_up` / `down` views cannot express), so the grouped buffers are allocated whenever either is on.
@@ -776,11 +815,122 @@ void G4State::experts(int l) {
                          mm.n_ff_exp, mm.N, mm.gu_type[(size_t) l], mm.d_type[(size_t) l], xq, escr, ey, nullptr);
 }
 
+/// M2: full 30-layer fused forward + LM head + softcap + GPU argmax on `stream` reading `d_args` (graph-capturable).
+void G4State::forward_fused_body(int n_bucket) {
+    const G4Model& mm = *m;
+    const int N = mm.N, K = mm.top_k;
+    gpu::embed_row_dev(mm.embd, d_args, std::sqrt((float) N), x, stream);
+    for (int l = 0; l < mm.n_layers; ++l) {
+        const bool sw = mm.swa[(size_t) l] != 0;
+        const int H = mm.n_head, D = mm.hd(l);
+        const G4Rope rope = mm.rope(l);
+        const G4KvLayer& c = kv[(size_t) l];
+        const bool has_v = mm.wv[(size_t) l].d != nullptr;
+        // ---- attention
+        gpu::rms_fast(x, mm.attn_norm[(size_t) l], h, N, 1, mm.eps, stream);
+        const gpu::W& wq = mm.wq[(size_t) l];
+        const gpu::W& wk = mm.wk[(size_t) l];
+        gpu::fp32_gemv(wq.type, wq.d, wq.row_bytes, h, q, wq.n_in, wq.n_out, stream);
+        gpu::fp32_gemv(wk.type, wk.d, wk.row_bytes, h, k, wk.n_in, wk.n_out, stream);
+        if (has_v) {
+            const gpu::W& wv = mm.wv[(size_t) l];
+            gpu::fp32_gemv(wv.type, wv.d, wv.row_bytes, h, v, wv.n_in, wv.n_out, stream);
+        }
+        gpu::q_norm_rope_dev(q, mm.q_norm[(size_t) l], H, D, rope, d_args, mm.eps, stream);
+        gpu::kv_norm_rope_store_dev(k, v, mm.k_norm[(size_t) l], c, rope, d_args, !has_v, mm.eps, stream);
+        const float* kd = nullptr;
+        int kd_stride = 0;
+        if (!has_v) {
+            gpu::kv_derive_range_dev(c, mm.k_norm[(size_t) l], rope, kderived, kderived_stride, d_args, n_bucket, stream);
+            kd = kderived;
+            kd_stride = kderived_stride;
+        }
+        gpu::attn_exact_dev(c, q, att, H, D, mm.window, sw, kd, kd_stride, d_args, n_bucket, stream);
+        const gpu::W& wo = mm.wo[(size_t) l];
+        gpu::fp32_gemv(wo.type, wo.d, wo.row_bytes, att, y, wo.n_in, wo.n_out, stream);
+        // ---- fused post-attn norm + residual + dense/router/expert pre-norms (6 -> 1 launch)
+        gpu::post_attn_and_pre_ffn_fast(x, y, mm.post_attn_norm[(size_t) l], mm.ffn_norm[(size_t) l],
+                                        mm.gate_inp_scale[(size_t) l], mm.pre_ffw_norm_2[(size_t) l], x1, h, rt, he, N,
+                                        mm.eps, stream);
+        // ---- dense FFN
+        const gpu::W& fg = mm.ffn_gate[(size_t) l];
+        const gpu::W& fu = mm.ffn_up[(size_t) l];
+        if (fg.type == fu.type && fg.row_bytes == fu.row_bytes && fg.n_in == fu.n_in && fg.n_out == fu.n_out) {
+            gpu::fp32_gemv_pair(fg.type, fg.d, fu.d, fg.row_bytes, h, dg, du, fg.n_in, fg.n_out, stream);
+        } else {
+            gpu::fp32_gemv(fg.type, fg.d, fg.row_bytes, h, dg, fg.n_in, fg.n_out, stream);
+            gpu::fp32_gemv(fu.type, fu.d, fu.row_bytes, h, du, fu.n_in, fu.n_out, stream);
+        }
+        gpu::gelu_mul_fast(dg, du, dh, mm.n_ff, stream);
+        const gpu::W& fd = mm.ffn_down[(size_t) l];
+        gpu::fp32_gemv(fd.type, fd.d, fd.row_bytes, dh, dy, fd.n_in, fd.n_out, stream);
+        gpu::rms_fast(dy, mm.post_ffw_norm_1[(size_t) l], dy, N, 1, mm.eps, stream);
+        // ---- zero-doorbell device router + grouping + pointer resolution + grouped experts
+        const gpu::W& gi = mm.gate_inp[(size_t) l];
+        gpu::fp32_gemv(gi.type, gi.d, gi.row_bytes, rt, rl, gi.n_in, gi.n_out, stream);
+        gpu::route_and_plan(rl, mm.down_scale[(size_t) l], mm.tier->d_slot_ptrs(l), mm.tier->d_is_cold(l),
+                            (uint64_t) mm.exp_bytes[(size_t) l], mm.tier->d_stats(), mm.n_expert, K,
+                            reinterpret_cast<int32_t*>(ids), wts, grp_start, n_groups, ent_dst, ent_tok, eptr, stream);
+        gpu::act_q8(he, xq, N, stream);
+        gpu::experts_grouped(reinterpret_cast<const void* const*>(eptr), grp_start, n_groups, ent_dst, ent_tok, K,
+                             mm.n_ff_exp, N, mm.gu_type[(size_t) l], mm.d_type[(size_t) l], xq, escr, ey, stream);
+        // ---- fused MoE weighted sum + post_ffw_norm_2 + add2 + post_ffw_norm + residual scale (5 -> 1 launch)
+        gpu::post_moe_combine_fast(x1, dy, ey, wts, mm.post_ffw_norm_2[(size_t) l], mm.post_ffw_norm[(size_t) l],
+                                   mm.out_scale[(size_t) l], x, N, K, mm.eps, stream);
+    }
+    gpu::rms_fast(x, mm.out_norm, h, N, 1, mm.eps, stream);
+    gpu::fp32_gemv(mm.head.type, mm.head.d, mm.head.row_bytes, h, logits, mm.head.n_in, mm.head.n_out, stream);
+    gpu::softcap_and_argmax_fast(logits, mm.softcap, mm.n_vocab, d_blk_val, d_blk_idx, d_argmax, stream);
+}
+
 /// One position, all 30 layers, exactly as src/gemma4/g4ref.cu's forward().  One row at a time, so a decode step and a
 /// prompt token take the identical path.
 void G4State::forward(int tok) {
     const G4Model& mm = *m;
     const int N = mm.N, K = mm.top_k;
+    static constexpr int kBuckets[kNumBuckets] = {128, 256, 512, 1024, 2048, 4096, 8192, 12000};
+    const bool can_fused_stream = dense_fp32 && mm.tier != nullptr && attn == 0 && !capture_layers && !picks && pos < 12000;
+    if (can_fused_stream) {
+        G4StepArgs* slot = &h_args[args_idx];
+        args_idx = (args_idx + 1) & (kArgsRing - 1);
+        slot->tok = tok;
+        slot->pos = pos;
+        slot->pad0 = 0;
+        slot->pad1 = 0;
+        if (use_graph_opt) {
+            int bidx = kNumBuckets - 1;
+            for (int i = 0; i < kNumBuckets; ++i) {
+                if (kBuckets[i] >= pos + 1) {
+                    bidx = i;
+                    break;
+                }
+            }
+            const int B = std::min(kBuckets[bidx], ctx);
+            if (!graph_exec[bidx]) {
+                G4CK(cudaStreamSynchronize(stream));
+                G4CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                forward_fused_body(B);
+                cudaGraph_t g = nullptr;
+                G4CK(cudaStreamEndCapture(stream, &g));
+                G4CK(cudaGraphInstantiate(&graph_exec[bidx], g, nullptr, nullptr, 0));
+                G4CK(cudaGraphDestroy(g));
+            }
+            G4CK(cudaMemcpyAsync(d_args, slot, sizeof(G4StepArgs), cudaMemcpyHostToDevice, stream));
+            G4CK(cudaGraphLaunch(graph_exec[bidx], stream));
+        } else {
+            G4CK(cudaMemcpyAsync(d_args, slot, sizeof(G4StepArgs), cudaMemcpyHostToDevice, stream));
+            forward_fused_body(pos + 1);
+        }
+        last_on_stream = true;
+        has_gpu_argmax = true;
+        ++pos;
+        return;
+    }
+    if (last_on_stream) {
+        G4CK(cudaStreamSynchronize(stream));
+        last_on_stream = false;
+    }
+    has_gpu_argmax = false;
     gpu::embed_row(mm.embd, tok, std::sqrt((float) N), x);
     for (int l = 0; l < mm.n_layers; ++l) {
         const bool sw = mm.swa[(size_t) l] != 0;
@@ -969,6 +1119,12 @@ void g4_set_picks_file(G4Engine* e, const char* path) {
 }
 
 int g4_argmax(const G4Engine* e) {
+    if (e->state->has_gpu_argmax) {
+        G4CK(cudaMemcpyAsync(e->state->h_argmax, e->state->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost,
+                             e->state->stream));
+        G4CK(cudaStreamSynchronize(e->state->stream));
+        return (int) *e->state->h_argmax;
+    }
     static thread_local std::vector<float> lg;
     lg.resize((size_t) e->model.n_vocab);
     G4CK(cudaMemcpy(lg.data(), e->state->logits, lg.size() * 4, cudaMemcpyDeviceToHost));
@@ -980,12 +1136,19 @@ int g4_argmax(const G4Engine* e) {
 
 bool g4_copy_logits(const G4Engine* e, float* dst, int64_t n) {
     if (n < (int64_t) e->model.n_vocab) return false;
-    G4CK(cudaMemcpy(dst, e->state->logits, (size_t) e->model.n_vocab * 4, cudaMemcpyDeviceToHost));
+    if (e->state->last_on_stream) {
+        G4CK(cudaMemcpyAsync(dst, e->state->logits, (size_t) e->model.n_vocab * 4, cudaMemcpyDeviceToHost,
+                             e->state->stream));
+        G4CK(cudaStreamSynchronize(e->state->stream));
+    } else {
+        G4CK(cudaMemcpy(dst, e->state->logits, (size_t) e->model.n_vocab * 4, cudaMemcpyDeviceToHost));
+    }
     return true;
 }
 
 bool g4_copy_layer_states(const G4Engine* e, float* dst) {
     if (!e || !e->state || !e->state->layers) return false;
+    if (e->state->last_on_stream) G4CK(cudaStreamSynchronize(e->state->stream));
     const size_t n = (size_t) e->model.n_layers * (size_t) e->model.N;
     G4CK(cudaMemcpy(dst, e->state->layers, n * 4, cudaMemcpyDeviceToHost));
     return true;
@@ -1000,7 +1163,7 @@ void g4_memory(const G4Engine* e, size_t* free_bytes, size_t* total_bytes, doubl
 
 bool g4_tier_stats(const G4Engine* e, double* rho, long long* picks, long long* cold, double* wire_gib) {
     if (!e->model.tier) return false;
-    const G4TierStats& s = e->model.tier->stats();
+    const G4TierStats s = e->model.tier->combined_stats(e->state->last_on_stream ? e->state->stream : nullptr);
     if (rho) *rho = s.rho();
     if (picks) *picks = s.picks;
     if (cold) *cold = s.cold;

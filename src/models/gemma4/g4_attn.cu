@@ -85,11 +85,12 @@ __global__ void k_store(const float* k, const float* v, void* kc, void* vc, int 
             }
         }
         return;
-    }
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        const size_t at = row * (size_t) D + i;
-        if (kc) kv_set(T, kc, at, k[(size_t) h * D + i]);
-        if (vc && v) kv_set(T, vc, at, v[(size_t) h * D + i]);
+    } else {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) {
+            const size_t at = row * (size_t) D + i;
+            if (kc) kv_set(T, kc, at, k[(size_t) h * D + i]);
+            if (vc && v) kv_set(T, vc, at, v[(size_t) h * D + i]);
+        }
     }
 }
 
@@ -276,6 +277,90 @@ __global__ void k_merge(const float* part, float* out, int n_chunks, int D) {
     }
 }
 
+// ---- M2: device-arg kernels for CUDA Graph capture (read pos/n from d_args on device) ------------------------------
+
+__global__ void k_derive_range_dev(const G4KvLayer kv, const float* __restrict__ k_norm, float base, int n_rot,
+                                   const float* __restrict__ ff, int n_factor, float* __restrict__ kdst, int kd_stride,
+                                   const G4StepArgs* __restrict__ d_args) {
+    const int n = d_args->pos + 1;
+    const int j = (int) blockIdx.y;
+    if (j >= n) return;
+    const int h = (int) blockIdx.x;
+    const int cell = j % kv.cap;
+    float* kd = kdst + ((size_t) h * kd_stride + j) * kv.hd;
+    const size_t at = ((size_t) h * kv.cap + cell) * kv.hd;
+    for (int i = (int) threadIdx.x; i < kv.hd; i += (int) blockDim.x) kd[i] = kv_get(kv.type, kv.v, at + i) * k_norm[i];
+    __syncthreads();
+    const int half = n_rot / 2;
+    const float theta_scale = powf(base, -2.0f / (float) n_rot);
+    for (int i = (int) threadIdx.x; i < half; i += (int) blockDim.x) {
+        const float f = (ff && i < n_factor) ? ff[i] : 1.0f;
+        if (f > 1e20f) continue;   // exact identity for the 192 masked global pairs
+        const float theta = (float) j * powf(theta_scale, (float) i) / f;
+        const float cs = cosf(theta), sn = sinf(theta);
+        const float a = kd[i], b = kd[i + half];
+        kd[i] = a * cs - b * sn;
+        kd[i + half] = a * sn + b * cs;
+    }
+}
+
+template <KvType T>
+__global__ void k_attn_exact_dev(const G4KvLayer kv, const float* __restrict__ q, float* __restrict__ out, int n_head,
+                                 int D, int window, bool swa, const float* __restrict__ kd, int kd_stride,
+                                 const G4StepArgs* __restrict__ d_args) {
+    extern __shared__ float sc[];
+    __shared__ float sh_max[4];
+    __shared__ float sh_sum[4];
+    const int pos = d_args->pos;
+    const int first = swa ? max(0, pos - window + 1) : 0;
+    const int n = pos - first + 1;
+    const int h = (int) blockIdx.x;
+    const int kvh = h / (n_head / kv.n_kv);
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* qh = q + (size_t) h * D;
+    for (int j = tid; j < n; j += (int) blockDim.x) {
+        float s = 0.f;
+        if (kd) {
+            const float* kp = kd + ((size_t) kvh * kd_stride + j) * D;
+            for (int i = 0; i < D; ++i) s += qh[i] * kp[i];
+        } else {
+            const int cell = (first + j) % kv.cap;
+            const size_t at = ((size_t) kvh * kv.cap + cell) * D;
+            for (int i = 0; i < D; ++i) s += qh[i] * kv_get(T, kv.k, at + i);
+        }
+        sc[j] = s;
+    }
+    __syncthreads();
+    float mx = -INFINITY;
+    for (int j = tid; j < n; j += (int) blockDim.x) mx = fmaxf(mx, sc[j]);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) sh_max[warp] = mx;
+    __syncthreads();
+    mx = fmaxf(fmaxf(sh_max[0], sh_max[1]), fmaxf(sh_max[2], sh_max[3]));
+    float sum = 0.f;
+    for (int j = tid; j < n; j += (int) blockDim.x) {
+        const float e = expf(sc[j] - mx);
+        sc[j] = e;
+        sum += e;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) sh_sum[warp] = sum;
+    __syncthreads();
+    sum = (sh_sum[0] + sh_sum[1]) + (sh_sum[2] + sh_sum[3]);
+    for (int i = tid; i < D; i += (int) blockDim.x) {
+        float acc = 0.f;
+        for (int j = 0; j < n; ++j) {
+            const int cell = (first + j) % kv.cap;
+            acc += sc[j] * kv_get(T, kv.v, ((size_t) kvh * kv.cap + cell) * D + i);
+        }
+        out[(size_t) h * D + i] = acc / sum;
+    }
+}
+
 }  // namespace
 
 void rope_apply(float* v, int heads, int D, const G4Rope& rope, int pos) {
@@ -354,6 +439,37 @@ void attn_split(const G4KvLayer& kv, const float* q, float* out, int pos, int n,
     k_merge<<<n_head, kThreads>>>(part, out, n_chunks, D);
     G4ACK(cudaGetLastError());
     G4ACK(cudaFree(part));
+}
+
+void kv_derive_range_dev(const G4KvLayer& kv, const float* k_norm, const G4Rope& rope, float* kdst, int kd_stride,
+                         const G4StepArgs* d_args, int n_bucket, void* stream) {
+    if (n_bucket <= 0) return;
+    k_derive_range_dev<<<dim3((unsigned) kv.n_kv, (unsigned) n_bucket), kThreads, 0, (cudaStream_t) stream>>>(
+        kv, k_norm, rope.base, rope.n_rot, rope.factor, rope.n_factor, kdst, kd_stride, d_args);
+    G4ACK(cudaGetLastError());
+}
+
+void attn_exact_dev(const G4KvLayer& kv, const float* q, float* out, int n_head, int D, int window, bool swa,
+                    const float* kd, int kd_stride, const G4StepArgs* d_args, int n_bucket, void* stream) {
+    const int eff_bucket = swa ? std::min(n_bucket, window) : n_bucket;
+    if (eff_bucket <= 0) return;
+    const size_t shbytes = (size_t) eff_bucket * sizeof(float);
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (kv.type) {
+    case KvType::F32:
+        k_attn_exact_dev<KvType::F32><<<n_head, kThreads, shbytes, s>>>(kv, q, out, n_head, D, window, swa, kd, kd_stride, d_args);
+        break;
+    case KvType::F16:
+        k_attn_exact_dev<KvType::F16><<<n_head, kThreads, shbytes, s>>>(kv, q, out, n_head, D, window, swa, kd, kd_stride, d_args);
+        break;
+    case KvType::Fp8:
+        k_attn_exact_dev<KvType::Fp8><<<n_head, kThreads, shbytes, s>>>(kv, q, out, n_head, D, window, swa, kd, kd_stride, d_args);
+        break;
+    case KvType::Q8_0:
+        k_attn_exact_dev<KvType::Q8_0><<<n_head, kThreads, shbytes, s>>>(kv, q, out, n_head, D, window, swa, kd, kd_stride, d_args);
+        break;
+    }
+    G4ACK(cudaGetLastError());
 }
 
 }  // namespace strata::models::gemma4::gpu

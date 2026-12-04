@@ -68,5 +68,43 @@ void router(int n_expert, int top_k, const float* logits, const float* scale, in
 void group_picks(const int32_t* ids, int n_sel, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst,
                  int32_t* ent_tok, int32_t* ent_sel, void* stream);
 
+// ---- M2: zero-doorbell device router, fused norm/RoPE/KV/combine kernels, and GPU argmax ---------------------------
+
+/// Single-warp zero-spill device router + grouping + expert pointer resolution + GPU tier stats update.
+void route_and_plan(const float* logits, const float* down_scale, const uint64_t* d_slot_ptrs_l,
+                    const uint8_t* d_is_cold_l, uint64_t blob_bytes, unsigned long long* d_stats,
+                    int n_expert, int top_k, int32_t* ids, float* wts, int32_t* grp_start, int32_t* n_groups,
+                    int32_t* ent_dst, int32_t* ent_tok, uint64_t* eptr, void* stream);
+
+/// Device-arg embedding row gather (`tok = d_args->tok`), coalesced, zero stack/local spill.
+void embed_row_dev(const W& w, const G4StepArgs* d_args, float scale, float* out, void* stream);
+
+/// Fast RMSNorm (128 threads, warp shuffle + 4-float SMEM, rsqrtf) on `stream`.
+void rms_fast(const float* x, const float* w, float* y, int n, int groups, float eps, void* stream);
+
+/// Fused per-head Q RMSNorm + NEOX RoPE (`pos = d_args->pos`), skipping masked >1e20 pairs.
+void q_norm_rope_dev(float* q, const float* q_norm, int H, int D, const G4Rope& rope,
+                     const G4StepArgs* d_args, float eps, void* stream);
+
+/// Fused K/V per-head norm + K RoPE + KV cache store (`pos = d_args->pos`; handles both SWA and k_eq_v).
+void kv_norm_rope_store_dev(const float* k, const float* v, const float* k_norm, const G4KvLayer& c,
+                            const G4Rope& rope, const G4StepArgs* d_args, bool k_eq_v, float eps, void* stream);
+
+/// Fused post-attn norm + residual add + dense ffn_norm + router pre-norm/scale + expert pre-norm (6 -> 1 launch).
+void post_attn_and_pre_ffn_fast(const float* x, const float* y, const float* post_attn_norm,
+                                const float* ffn_norm, const float* gate_inp_scale, const float* pre_ffw_norm_2,
+                                float* x1, float* h, float* rt, float* he, int N, float eps, void* stream);
+
+/// Fast tanh GeGLU on `stream`.
+void gelu_mul_fast(const float* dg, const float* du, float* dh, int n, void* stream);
+
+/// Fused MoE weighted sum + post_ffw_norm_2 + add2 + post_ffw_norm + residual scale (5 -> 1 launch).
+void post_moe_combine_fast(const float* x1, const float* dy, const float* ey, const float* wts,
+                           const float* post_ffw_norm_2, const float* post_ffw_norm, const float* out_scale,
+                           float* x, int N, int K, float eps, void* stream);
+
+/// Fused in-place logit softcap + 2-stage GPU argmax (tie-break to lower index).
+void softcap_and_argmax_fast(float* logits, float cap, int n_vocab, float* d_block_val, int32_t* d_block_idx,
+                             int32_t* d_argmax, void* stream);
 
 }  // namespace strata::models::gemma4::gpu

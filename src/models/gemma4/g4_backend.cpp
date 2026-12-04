@@ -51,6 +51,7 @@ struct Cli {
     bool fast = false;               // dp4a dense + head too: FAILS Q-STD, opt-in only
     bool fast_experts_only = true;   // dp4a experts, exact dense GEMV when fast_dense_fp32=false
     bool fast_dense_fp32 = true;     // coalesced FP32-activation GEMV for dense, router, head (M1 default)
+    bool graph = true;               // M2: capture full decode step into bucketed CUDA Graphs
 };
 
 std::string arg(int argc, char** argv, const char* name) {
@@ -96,6 +97,7 @@ Cli parse(int argc, char** argv) {
             c.fast = false;
             c.fast_experts_only = false;
             c.fast_dense_fp32 = false;
+            c.graph = false;
         } else if (a == "--fast") {
             c.fast = true;
             c.fast_experts_only = false;
@@ -107,6 +109,10 @@ Cli parse(int argc, char** argv) {
         } else if (a == "--fast-dense") {
             c.fast = false;
             c.fast_dense_fp32 = true;
+        } else if (a == "--graph") {
+            c.graph = true;
+        } else if (a == "--no-graph") {
+            c.graph = false;
         }
     }
     c.kv = strata::runtime::kv_name_for(c.kv);
@@ -212,6 +218,7 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.fast = c.fast;
     o.fast_experts_only = c.fast_experts_only;
     o.fast_dense_fp32 = c.fast_dense_fp32;
+    o.graph = c.graph;
     G4Engine* e = strata::models::gemma4::g4_open(c.model, o, err);
     if (!e) return nullptr;
     return std::make_unique<G4Backend>(e, c.ctx);

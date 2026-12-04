@@ -485,7 +485,8 @@ int main(int argc, char** argv) {
     int n_gen = 8, ctx = 512, gpu_layers = 15, reserve_mib = 1024;
     [[maybe_unused]] int repeat = 1;
     double host_cap = 7.5;
-    bool tier = false, fast = false, fast_exp = false, fast_dense = false, dev_router = false, bench_gemv = false;
+    bool tier = false, fast = false, fast_exp = false, fast_dense = false, graph = true, dev_router = false,
+         bench_gemv = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -514,10 +515,12 @@ int main(int argc, char** argv) {
         // ---- G1b-2 / M1: the tier, the dp4a / fp32-dense lanes and the device router, matching g4_run
         else if (a == "--tier") tier = true;
         else if (a == "--no-tier") tier = false;
-        else if (a == "--exact" || a == "--exact-dense") { tier = false; fast = false; fast_exp = false; fast_dense = false; }
+        else if (a == "--exact" || a == "--exact-dense") { tier = false; fast = false; fast_exp = false; fast_dense = false; graph = false; }
         else if (a == "--fast") { fast = true; fast_dense = false; }
         else if (a == "--fast-experts") { fast_exp = true; fast = false; }
         else if (a == "--fast-dense") { fast_dense = true; fast = false; }
+        else if (a == "--graph") graph = true;
+        else if (a == "--no-graph") graph = false;
         else if (a == "--m1") { tier = true; fast_exp = true; fast_dense = true; fast = false; }
         else if (a == "--dev-router") dev_router = true;
         else if (a == "--bench-gemv") bench_gemv = true;
@@ -528,7 +531,7 @@ int main(int argc, char** argv) {
             std::printf("usage: g4_test_parity --model <gemma4 GGUF> [--dump F] [--ref F] [--bench-gemv]\n"
                         "                      [--tokens IDS] [--n K] [--ctx C] [--kv T] [--attn A]\n"
                         "                      [--exact] [--tier] [--no-tier] [--profile F]\n"
-                        "                      [--fast] [--fast-experts] [--fast-dense] [--m1] [--dev-router]\n");
+                        "                      [--fast] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--m1] [--dev-router]\n");
             return 2;
         }
     }
@@ -843,14 +846,15 @@ int main(int argc, char** argv) {
         o.fast = fast;
         o.fast_experts_only = fast_exp;
         o.fast_dense_fp32 = fast_dense;
+        o.graph = graph;
         o.dev_router = dev_router;
         const std::vector<int> prompt = parse_ids_c(tokens);
         std::string err;
         std::printf("\ng4_test_parity: E2 - forward, %zu prompt tokens x %d greedy steps, ctx %d, kv %s, "
-                    "attn %s, %d expert layers on card, tier %s, dense %s, experts %s, profile %s, dev router %s\n",
+                    "attn %s, %d expert layers on card, tier %s, dense %s, experts %s, graph %s, profile %s, dev router %s\n",
                     prompt.size(), n_gen, ctx, kv.c_str(), attn.c_str(), gpu_layers, tier ? "on" : "off",
                     fast ? "dp4a" : (fast_dense ? "fp32" : "exact"), (fast || fast_exp || tier) ? "dp4a" : "exact",
-                    profile.empty() ? "default" : profile.c_str(), dev_router ? "on" : "off");
+                    graph ? "on" : "off", profile.empty() ? "default" : profile.c_str(), dev_router ? "on" : "off");
         const auto t0 = std::chrono::steady_clock::now();
         g4::G4Engine* e = g4::g4_open(model, o, err);
         if (!e) {

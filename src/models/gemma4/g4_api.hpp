@@ -37,6 +37,7 @@ struct G4Opts {
     bool fast = false;                // the whole lane (dense + head dp4a too): FAILS Q-STD, opt-in only
     bool fast_experts_only = true;    // dp4a experts, exact dense GEMV and head (G1b-2 baseline when fast_dense_fp32=false)
     bool fast_dense_fp32 = true;      // coalesced warp-per-row FP32-activation GEMV for dense, router, head (M1 default)
+    bool graph = true;                // M2: capture full decode step into bucketed CUDA Graphs
     bool capture_layers = false;      // allocate per-layer residual capture buffer (only needed for g4_copy_layer_states)
     bool dev_router = false;          // the router's top-k on the device (opt-in: a 1-ulp exp gap vs the host's libm)
     bool fast_attn = false;           // lane 1's split attention (row-invariant; a different summation tree)
