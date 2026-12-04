@@ -207,7 +207,7 @@ public:
     }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
-    void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+    void set_next(Verifier* next, void* next_user);
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
 
@@ -297,10 +297,11 @@ public:
     }
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
-    /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
-    /// the same stream and the drafter reads nothing it writes, so it overlaps the draft. Whoever reads or writes
-    /// the session from another stream or the host afterwards (a new request, a checkpoint, a snapshot, the prompt
-    /// path, the end of a run) calls wait_commit() first.  STRATA_COMMIT_SYNC=1 keeps the wait.
+    /// commit() returns without waiting for its graph (single-GPU and multi-GPU): each stage's next window follows it
+    /// on the same stream (FIFO order) and the drafter reads nothing it writes, so all stages commit in parallel while
+    /// the drafter runs. Whoever reads or writes the session from another stream or the host afterwards (a new request,
+    /// a checkpoint, a snapshot, the prompt path, the end of a run) calls wait_commit() first.  STRATA_COMMIT_ASYNC=0
+    /// or STRATA_COMMIT_SYNC=1 keeps the wait.
     static void set_commit_async(bool on);
     /// Waits for the last commit graph when commit() did not (an event recorded after it, not the whole device);
     /// false with `err` when it failed.  Free when nothing is pending.
@@ -573,6 +574,9 @@ private:
     int handoff_rows_ = 0;               ///< set_handoff_rows (0: kVerifyNarrowT)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
+    float* p2p_hand_buf_ = nullptr;      ///< device-resident P2P hand-off buffer owned by this (receiving) stage
+    const float* p2p_hand_in_ = nullptr; ///< non-owning alias of p2p_hand_buf_ when P2P hand-off from prev_ is active
+    float* p2p_hand_out_ = nullptr;      ///< non-owning alias of next_->p2p_hand_buf_ when P2P hand-off to next_ is active
     uint32_t* hflag_in_h_ = nullptr;     ///< set_handoff_flags: the incoming hand-off's ready word (host / device)
     uint32_t* hflag_in_d_ = nullptr;
     uint32_t* hflag_out_h_ = nullptr;    ///< ... and the outgoing one's
@@ -588,8 +592,13 @@ private:
     /// flag); `run` then only serves the host side.  Called on a helper thread while the previous stage runs.
     bool prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
     bool chain_overlap() const;          ///< this stage hands off through a flag to a next stage that waits on it
+    Verifier* prev_ = nullptr;
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
+    bool has_captured_graphs() const;
+    void attach_p2p_handoff();
+    bool commit_enqueue(int n_keep, std::string& err);
+    bool commit_slot_prefixes_enqueue(const int* keep, std::string& err);
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;

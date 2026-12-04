@@ -655,6 +655,26 @@ struct ExpertDispatch {
     /// Plan v0.3 P6: decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),
     /// which the driver uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
+    /// Opt-in deferred usage tallying: when true (and `usage` is non-empty), `expert_pool_dispatch_multi`
+    /// records each layer's routed expert ids into reusable host buffers instead of incrementing `usage`
+    /// immediately, so speculative verify windows can tally ONLY committed rows once the verdict is known.
+    /// Default false preserves immediate tallying for callers that do not opt in.
+    bool defer_usage = false;
+    struct DeferredUsageLayer {
+        int32_t layer = 0;
+        int32_t n_tok = 0;
+        int32_t k = 0;
+        size_t offset = 0;
+    };
+    std::vector<DeferredUsageLayer> deferred_usage_layers;
+    std::vector<int32_t> deferred_usage_ids;
+
+    /// Tally recorded deferred usage into `usage` for rows `0 .. min(n_committed, rec_nt) - 1`,
+    /// ranks `0 .. min(k_per_tok, rec_k) - 1` (bounds-checked against `n_expert` and `usage.size()`),
+    /// then clear the recorded list while retaining buffer capacity.
+    void tally_committed_usage(int64_t n_committed, int64_t k_per_tok, float weight = 1.0f);
+    /// Discard any recorded deferred usage without modifying `usage` (retaining buffer capacity).
+    void clear_deferred_usage();
     /// The adaptive tier's evictions reach the device's table before the next window, not when the round's copies
     /// land: until then doorbell_publish_res can skip a layer's activation while the pool computes an evicted expert
     /// from the one published before.  The driver sets it where the tier does not wait for its copies

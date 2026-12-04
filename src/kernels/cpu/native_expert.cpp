@@ -198,7 +198,7 @@ bool iq256_supported(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
 }
 
-bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
+bool kq256_supported(int type) noexcept { return type == 12 || type == 13 || type == 14 || type == 7 || type == 8; }
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
@@ -474,10 +474,13 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     }
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
     const bool singleton_iq = Arithmetic == NativeArithmetic::WindowInvariant && mt_min > 1;
-    // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
-    // size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no faster in the engine (a window's expert groups hold
-    // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
-    static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
+    // K-quant & legacy multi-token AVX2 kernels (Q4_K=12, Q5_K=13, Q6_K=14, Q5_1=7): unpack each weight block once
+    // across all nt tokens, bit-exact against ggml-cpu's AVX2 vec_dot (any group size, no #152 rule).  Default ON on
+    // AVX2 unless STRATA_KQ256=0 is explicitly set (nt == 1 stays on ggml's dot below: same bits, less overhead).
+    static const bool kq = [] {
+        const char* v = std::getenv("STRATA_KQ256");
+        return cpu_avx2_ok() && (v == nullptr || std::atoi(v) != 0);
+    }();
     // Q8_0 (type 8) multi-token verify (nt >= 2): enabled by default on AVX2 (STRATA_NO_KQ256_Q8=1 disables) so
     // CPU-offloaded Q8_0 experts are read from RAM once across all verify tokens instead of nt times; bit-exact
     // against ggml's AVX2 vec_dot_q8_0_q8_0 (nt == 1 stays on ggml's dot below).
@@ -486,7 +489,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return cpu_avx2_ok() && (v == nullptr || std::atoi(v) == 0);
     }();
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
-    if (((kq && f.gu_type == 12) || (kq_q8 && f.gu_type == 8)) && nt >= 2 &&
+    const bool gu_kq = (kq && (f.gu_type == 12 || f.gu_type == 13 || f.gu_type == 14 || f.gu_type == 7)) ||
+                       (kq_q8 && f.gu_type == 8);
+    if (gu_kq && nt >= 2 &&
         (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // one token: ggml's own dot below (the same bits, less overhead)
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
@@ -497,11 +502,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         tq_gu_rows(tq_isa(), f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
-    // A format with only an AVX-2 kernel (IQ4_XS, #415) takes it on AVX-2 CPUs only: an AVX-512 CPU keeps ggml-cpu for
-    // it, as before (its rows would round differently).  Each kernel only for the formats it implements: falling
-    // through an empty switch would leave ff unwritten instead of falling back to ggml-cpu.
-    static const bool cpu512 = cpu_avx512_ok();
-    if (nt >= mt_min && (iq512_supported(f.gu_type) || (!cpu512 && iq256_supported(f.gu_type)))) {
+    // Each kernel runs only for the formats it implements: AVX-512 first when supported, falling back to AVX-2
+    // whenever iq512_supported(f.gu_type) is false (e.g. IQ4_XS type 23) or AVX-512 is unavailable/disabled.
+    if (nt >= mt_min && (iq512_supported(f.gu_type) || iq256_supported(f.gu_type))) {
         if (singleton_iq) {
 #if defined(__x86_64__) || defined(_M_X64)
             if (avx512 && ggml_cpu_has_avx2() && ggml_cpu_has_fma() &&
@@ -577,7 +580,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
     static const int mt_min = [] { const char* e = std::getenv("STRATA_IQ_MT_MIN"); return e ? std::atoi(e) : 2; }();
-    static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool kq = [] {
+        const char* v = std::getenv("STRATA_KQ256");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     static const bool kq_q8 = [] {
         const char* v = std::getenv("STRATA_NO_KQ256_Q8");
         return v == nullptr || std::atoi(v) == 0;
@@ -589,8 +595,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         tq_rows(tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    if (cpu_avx2_ok() && nt >= 2 && ((kq && f.d_type == 7) || (kq_q8 && f.d_type == 8)) &&
-        (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // Q5_1 / Q8_0 down: bit-exact, any group size
+    const bool d_kq = (kq && (f.d_type == 12 || f.d_type == 13 || f.d_type == 14 || f.d_type == 7)) ||
+                      (kq_q8 && f.d_type == 8);
+    if (cpu_avx2_ok() && nt >= 2 && d_kq &&
+        (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0 down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }

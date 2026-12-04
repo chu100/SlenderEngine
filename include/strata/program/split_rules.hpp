@@ -101,6 +101,7 @@ struct Placement {
     std::vector<int64_t> cuts;
     double ms = 0.0;
     int64_t min_spare = 0;
+    double max_stage_ms = 0.0;
 };
 
 /// The index of the plain pick (the first with the lowest time) in `c`, or 0 when `c` is empty.
@@ -126,6 +127,43 @@ inline size_t pick_with_headroom(const std::vector<Placement>& c, double tol) {
     return pick;
 }
 
+/// Balanced tie-breaker among placements within max(tol_ms, best_ms * tol_frac) of the fastest total decode time:
+///   1) minimize `max_stage_ms` (the slowest stage's layer + miss time, balancing pipeline throughput across cards),
+///   2) maximize `min_spare` (minimum stage VRAM headroom after experts, within a small 0.5%/0.02ms band on max_stage_ms),
+///   3) minimize `max_stage_ms`, then total `ms`.
+/// Order-independent and returns 0 when `c` is empty.
+inline size_t pick_balanced(const std::vector<Placement>& c, double tol_frac = 0.015, double tol_ms = 0.3) {
+    if (c.empty()) return 0;
+    const size_t best = fastest(c);
+    const double slack = std::max(tol_ms > 0.0 ? tol_ms : 0.0, c[best].ms * (tol_frac > 0.0 ? tol_frac : 0.0));
+    const double ms_limit = c[best].ms + slack;
+    double min_max = 1e300;
+    for (size_t i = 0; i < c.size(); ++i) {
+        if (c[i].ms <= ms_limit && c[i].max_stage_ms < min_max) min_max = c[i].max_stage_ms;
+    }
+    const double max_limit = min_max + std::max(0.02, min_max * 0.005);
+    constexpr double kEps = 1e-6;
+    size_t pick = best;
+    bool have_pick = false;
+    for (size_t i = 0; i < c.size(); ++i) {
+        if (c[i].ms > ms_limit || c[i].max_stage_ms > max_limit) continue;
+        if (!have_pick) {
+            pick = i;
+            have_pick = true;
+            continue;
+        }
+        if (c[i].min_spare > c[pick].min_spare) {
+            pick = i;
+        } else if (c[i].min_spare == c[pick].min_spare) {
+            if (c[i].max_stage_ms < c[pick].max_stage_ms - kEps ||
+                (c[i].max_stage_ms <= c[pick].max_stage_ms + kEps && c[i].ms < c[pick].ms - kEps)) {
+                pick = i;
+            }
+        }
+    }
+    return pick;
+}
+
 // ---- #2007: the miss cost of a stage on a narrower link.  0.1.41 scaled each stage's miss term by 20 GB/s / its probed
 // link (clamped to 1..64), for 2x 4090 D with CUDA1 on a physical x1 link (1.6 GB/s: x12, auto K 22 -> 38, prompt
 // ~350 -> ~1400 tok/s).  The same scale moved 2x Tesla T10 from K=23 to K=14: prompt -23%, decode -15% (xiake-1).
@@ -133,7 +171,7 @@ inline size_t pick_with_headroom(const std::vector<Placement>& c, double tol) {
 // its link speed) and applies only from kLinkScaleMin on (a narrow riser or a chipset x1/x4 slot against an x16 one);
 // below that the probe's noise and the formula's fit are the larger effects.
 
-constexpr double kLinkScaleMin = 4.0;
+constexpr double kLinkScaleMin = 1.5;
 
 /// Per stage: the factor on its miss term, from the probed H2D GB/s of each stage (<= 0: not probed -> 1.0).
 inline std::vector<double> link_miss_scale(const std::vector<double>& gbps, double min_ratio = kLinkScaleMin) {

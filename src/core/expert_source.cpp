@@ -6016,7 +6016,52 @@ TailAlt* tail_alt() {
     }();
     return t;
 }
+
+float adapt_usage_tail_weight() {
+    static const float w = [] {
+        const char* v = std::getenv("STRATA_ADAPT_TAIL_WEIGHT");
+        return v != nullptr ? (float) std::atof(v) : 1.0f;
+    }();
+    return w;
+}
 }  // namespace
+
+void ExpertDispatch::clear_deferred_usage() {
+    deferred_usage_layers.clear();
+    deferred_usage_ids.clear();
+}
+
+void ExpertDispatch::tally_committed_usage(int64_t n_committed, int64_t k_per_tok, float weight) {
+    if (usage.empty() || n_committed <= 0 || k_per_tok <= 0 || n_expert <= 0) {
+        clear_deferred_usage();
+        return;
+    }
+    const float usage_tail_w = adapt_usage_tail_weight();
+    const int usage_tail = usage_tail_w != 1.0f ? tail_skip_rank() : 0;
+    const size_t usage_n = usage.size();
+    const size_t ids_n = deferred_usage_ids.size();
+    for (const DeferredUsageLayer& rec : deferred_usage_layers) {
+        if (rec.layer < 0 || rec.n_tok <= 0 || rec.k <= 0) continue;
+        const size_t base = (size_t) rec.layer * (size_t) n_expert;
+        if (base >= usage_n) continue;
+        const int64_t rows = std::min<int64_t>(n_committed, (int64_t) rec.n_tok);
+        const int64_t kk = std::min<int64_t>(k_per_tok, (int64_t) rec.k);
+        const size_t rec_stride = (size_t) rec.k;
+        if (rec.offset + (size_t) rows * rec_stride > ids_n) continue;
+        const int32_t* rec_ids = deferred_usage_ids.data() + rec.offset;
+        for (int64_t t = 0; t < rows; ++t) {
+            const int32_t* row = rec_ids + (size_t) t * rec_stride;
+            for (int64_t r = 0; r < kk; ++r) {
+                const int32_t id = row[r];
+                if (id >= 0 && id < n_expert && base + (size_t) id < usage_n) {
+                    const float w = (usage_tail > 0 && r >= usage_tail) ? (weight * usage_tail_w) : weight;
+                    usage[base + (size_t) id] += w;
+                }
+            }
+        }
+    }
+    clear_deferred_usage();
+}
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
@@ -6089,12 +6134,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     // STRATA_ADAPT_TAIL_WEIGHT=W (opt-in, default 1): what a route at the skip rank or lower counts for the caches.  Missed there it
     // costs nothing (STRATA_ROUTE_TAIL_SKIP), so a slot it holds saves no CPU time.  Below 1 changes the output, as the skip does.
-    static const float usage_tail_w = [] { const char* v = std::getenv("STRATA_ADAPT_TAIL_WEIGHT"); return v != nullptr ? (float) std::atof(v) : 1.0f; }();
+    const float usage_tail_w = adapt_usage_tail_weight();
     if (!d.usage.empty()) {
-        const int usage_tail = usage_tail_w != 1.0f ? tail_skip_rank() : 0;
-        for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert)
-                d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += usage_tail > 0 && i % k >= usage_tail ? usage_tail_w : 1.0f;
+        if (d.defer_usage) {
+            if (d.layers >= 0) {
+                const size_t off = d.deferred_usage_ids.size();
+                d.deferred_usage_layers.push_back({(int32_t) d.layers, (int32_t) n_tok, (int32_t) k, off});
+                d.deferred_usage_ids.insert(d.deferred_usage_ids.end(), ids, ids + (size_t) (n_tok * k));
+            }
+        } else {
+            const int usage_tail = usage_tail_w != 1.0f ? tail_skip_rank() : 0;
+            for (int64_t i = 0; i < n_tok * k; ++i)
+                if (ids[i] >= 0 && ids[i] < d.n_expert)
+                    d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += usage_tail > 0 && i % k >= usage_tail ? usage_tail_w : 1.0f;
+        }
     }
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.

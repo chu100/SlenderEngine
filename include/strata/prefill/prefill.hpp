@@ -23,6 +23,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
@@ -112,14 +113,15 @@ public:
     /// when that is today's split or not 3% better than it. A function of its arguments only.
     static int64_t pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio);
     /// --prefill-pipe for this run: 0 off (the buffers' chunks), 1 today's chunk count evened out (STRATA_PREFILL_EQUAL's
-    /// rule), a number > 1 the rig's b/a in tokens (setup's --calibrate measures it). Default: STRATA_PREFILL_PIPE, else 0.
+    /// rule), a number > 1 the rig's b/a in tokens (setup's --calibrate measures it), < 0 auto (enabled automatically on
+    /// multi-GPU layer splits when STRATA_PREFILL_PIPE is unset; STRATA_PREFILL_PIPE=0 restores legacy single-chunk).
     static void set_pipe(double value);
     /// The same for the next prompts only (the `pipe=` request key, setup's calibration); < 0 = the run's own value.
     static void set_pipe_request(double value);
-    /// The --prefill-pipe value in force (the request's, else the run's).
+    /// The --prefill-pipe value in force (the request's, else the run's; < 0 = auto).
     static double pipe_setting();
-    /// What a --prefill-pipe value plans by: -1 off, 0 today's chunk count evened out, else b/a in whole tokens (two
-    /// spellings of one value, e.g. a request key and the flag, compare equal).
+    /// What a --prefill-pipe value plans by: -2 auto, -1 off, 0 today's chunk count evened out, else b/a in whole tokens
+    /// (two spellings of one value, e.g. a request key and the flag, compare equal).
     static int64_t pipe_key(double value);
     /// The stages of the prompt path from this one on (1 without a layer split).
     int stage_count() const;
@@ -255,6 +257,10 @@ public:
     /// 149-prefetch (STRATA_RAM_ADAPT2): a layer's routed expert ids (T x k, -1 = none) after the prompt path downloaded them
     /// for its grouping on the host; a policy may count them. Not called on the paths that keep the ids on the GPU.
     std::function<void(int64_t layer, const int32_t* ids, int64_t n)> on_routes;
+    /// Per-layer expert routing counts accumulated across the last Prefill::run() / run_multi() call, indexed as
+    /// [layer * n_expert + expert]. Populated with zero extra D2H overhead in both chunk-major and layer-major prefill.
+    const std::vector<uint32_t>& last_prompt_counts() const { return last_prompt_counts_; }
+    void clear_prompt_counts() { last_prompt_counts_.clear(); }
     int64_t stopped_at() const { return stopped_at_; }
     /// KVA: the end of the positions the last run approximated (they are a prefix: chunks from the run's first position
     /// on), i.e. the first position whose final rows are real; 0 when that run approximated nothing.  Raised chunk by
@@ -370,11 +376,20 @@ private:
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)
     bool force_single_ = false, force_planned_ = false;
     bool bind_stage_helper(int64_t T);  // binds the helper's buffers for a one-chunk prompt of T tokens
-    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (pinned host, or device when hand_p2p_)
     /// STRATA_HANDOFF_PIPE: the previous stage's per-piece "landed in hand_in_" events (cudaEvent_t[hand_pieces_],
     /// on its device) when it copies the chunk in pieces without a host wait; null with the one-copy hand-off
     const void* hand_ev_ = nullptr;
     int hand_pieces_ = 0;
+    /// Direct P2P stage hand-off (CUDA, when p2p_verified): hand_in_ is a device buffer on this stage's GPU.
+    bool hand_p2p_ = false;
+    const void* hand_p2p_ready_ = nullptr;    ///< cudaEvent_t on prev stage's GPU: peer copy into hand_in_ completed
+    void* hand_p2p_consumed_ = nullptr;       ///< cudaEvent_t on this stage's GPU: this stage finished reading hand_in_
+
+    std::vector<uint32_t> last_prompt_counts_;
+    void reset_prompt_counts_chain();
+    void merge_prompt_counts_chain();
+    double chain_residency() const;
 
     std::string next_err_;
     std::future<bool> next_run_;

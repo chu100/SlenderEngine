@@ -49,6 +49,7 @@
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/p2p.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/layout.hpp"
@@ -970,7 +971,8 @@ struct Options {
     int adapt_warm_every = 0;         ///< dflash2-kern: > 0: the interval for the first adapt_warm_rounds verify rounds of a speculative run
     int64_t adapt_warm_rounds = 0;
     int adapt_iv(int64_t rounds) const { return adapt_warm_every > 0 && rounds < adapt_warm_rounds ? adapt_warm_every : adapt_every; }   ///< the interval in force at verify round `rounds`
-    float adapt_decay = 0.7f;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
+    float adapt_decay = 0.90f;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay, STRATA_ADAPT_DECAY)
+    bool adapt_decay_given = false;
     /// an expert is swapped into the VRAM tier only when its decayed routing count beats the one it replaces by more than
     /// this (--adapt-min-gain; both the blocking and the asynchronous tier)
     float adapt_min_gain = 1.5f;
@@ -2714,16 +2716,24 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
                              "the layout stays all\n");
         return cpu::PoolAffinity::All;
     }
+    int64_t max_embd = 0;
+    for (int64_t l = 0; l < nl; ++l) {
+        const int64_t h = lay.fmt[(size_t) l].n_embd > 0 ? lay.fmt[(size_t) l].n_embd : (int64_t) cpu::H;
+        if (h > max_embd) max_embd = h;
+    }
+    if (max_embd <= 0) max_embd = (int64_t) cpu::H;
     std::vector<uint8_t> nact((size_t) nl * kTok * cpu::kNativeActBytes);
     std::vector<cpu::ActQ> qact((size_t) nl * kTok);
-    std::vector<float> x((size_t) cpu::H), out((size_t) kExperts * kTok * cpu::H);
-    for (int64_t l = 0; l < nl; ++l)
+    std::vector<float> x((size_t) max_embd), out((size_t) kExperts * kTok * (size_t) max_embd);
+    for (int64_t l = 0; l < nl; ++l) {
+        const int64_t h = lay.fmt[(size_t) l].n_embd > 0 ? lay.fmt[(size_t) l].n_embd : (int64_t) cpu::H;
         for (int t = 0; t < kTok; ++t) {
-            for (int i = 0; i < cpu::H; ++i) x[(size_t) i] = std::sin((float) (i + 13 * t + 7 * (int) l) * 0.031f);
+            for (int64_t i = 0; i < h; ++i) x[(size_t) i] = std::sin((float) (i + 13 * t + 7 * (int) l) * 0.031f);
             const size_t at = (size_t) l * kTok + (size_t) t;
-            if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), cpu::H, qact[at]);
+            if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), (int) h, qact[at]);
             else cpu::native_quant_act(lay.fmt[(size_t) l], x.data(), nact.data() + at * cpu::kNativeActBytes);
         }
+    }
     int n_workers[2] = {0, 0};
     auto block = [&](cpu::PoolAffinity aff, int which) -> double {
         cpu::ExpertPool pool(workers, /*pin=*/true, host_works, aff, tasks);
@@ -2735,6 +2745,7 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
         double ms = 0.0;
         for (int r = -1; r < kRounds; ++r)   // round -1 is not timed: the workers start and the rows are touched
             for (int64_t l = 0; l < nl; ++l) {
+                const int64_t h = lay.fmt[(size_t) l].n_embd > 0 ? lay.fmt[(size_t) l].n_embd : (int64_t) cpu::H;
                 for (int j = 0; j < kExperts; ++j) {
                     jobs[j].blob = blobs[(size_t) l * kExperts + (size_t) j];
                     jobs[j].nt = kTok;
@@ -2742,7 +2753,7 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
                         const size_t at = (size_t) l * kTok + (size_t) t;
                         jobs[j].act[t] = &qact[at];
                         jobs[j].nact[t] = nact.data() + at * cpu::kNativeActBytes;
-                        jobs[j].out[t] = out.data() + ((size_t) j * kTok + (size_t) t) * cpu::H;
+                        jobs[j].out[t] = out.data() + ((size_t) j * kTok + (size_t) t) * (size_t) h;
                     }
                 }
                 const Clock::time_point t0 = Clock::now();
@@ -3823,7 +3834,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--adapt-every") { o.adapt_every = std::atoi(next("--adapt-every")); o.adapt_every_given = true; }
-        else if (a == "--adapt-decay") o.adapt_decay = strata::program::adapt_decay_checked(std::atof(next("--adapt-decay")));   // #1284: outside 0..1 -> 0.7, said
+        else if (a == "--adapt-decay") { o.adapt_decay = strata::program::adapt_decay_checked(std::atof(next("--adapt-decay"))); o.adapt_decay_given = true; }   // #1284: outside 0..1 -> default, said
         else if (a == "--adapt-min-gain") o.adapt_min_gain = (float) std::atof(next("--adapt-min-gain"));
         else if (a == "--adapt-async") { o.adapt_async = std::atoi(next("--adapt-async")) != 0 ? 1 : 0; o.adapt_async_given = o.adapt_async; }
         else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
@@ -4361,8 +4372,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts\n");
         return 2;
     }
-    if (o.resident_cpu_experts && (!o.mmap_experts || o.expert_profile.empty())) {
-        std::fprintf(stderr, "strata generate: --resident-cpu-experts requires --mmap-experts and a static --expert-profile\n");
+    const bool auto_profile_elig = o.expert_cache != 0 && o.spec >= 2 && !o.cpu_oracle_q8_0 && !o.no_pool;
+    if (o.resident_cpu_experts && (!o.mmap_experts || (o.expert_profile.empty() && !auto_profile_elig))) {
+        std::fprintf(stderr, "strata generate: --resident-cpu-experts requires --mmap-experts and either a static --expert-profile or an auto-synthesized profile (--expert-cache != 0, --spec >= 2)\n");
         return 2;
     }
     const bool remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
@@ -4387,8 +4399,8 @@ int main(int argc, char** argv) {
         for (; k < 3; ++k) remote_dev[k] = -1;
     }
     if (multi_gpu) {
-        if (o.expert_profile.empty()) {
-            std::fprintf(stderr, "strata generate: a layer split across GPUs needs --expert-profile\n");
+        if (o.expert_profile.empty() && !auto_profile_elig) {
+            std::fprintf(stderr, "strata generate: a layer split across GPUs needs --expert-profile (or --expert-cache != 0 and --spec >= 2 for auto-synthesized placement)\n");
             return 2;
         }
         // A STAGE'S PROMPT PATH BORROWS FROM THAT STAGE'S OWN EXPERT CACHE.  This used to set
@@ -4481,7 +4493,6 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    const bool auto_profile_elig = o.expert_cache != 0 && o.spec >= 2 && !o.cpu_oracle_q8_0 && !o.no_pool;
     if (o.prefill_auto && (o.no_prefill_borrow || (o.expert_profile.empty() && !auto_profile_elig))) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         // 0.2.8 Strix Halo: the gfx1151 rule above chose a chunk that fits this box; the "keep them small" 2048 would throw
@@ -4573,12 +4584,22 @@ int main(int argc, char** argv) {
     // 2-5 tokens, so the adaptive tier (one swap round per adapt_every VERIFY rounds) learned the text 2-5 times slower per
     // token.  For the first STRATA_SPEC_ADAPT_WARM rounds it swaps every STRATA_SPEC_ADAPT_EVERY rounds (set per card by
     // nv_defaults, where measured); later the normal interval.  An explicit --adapt-every is kept as it is.
+    if (!o.adapt_decay_given) {
+        if (const char* ad = std::getenv("STRATA_ADAPT_DECAY"); ad != nullptr && ad[0] != '\0') {
+            const double dv = std::atof(ad);
+            if (std::isfinite(dv) && dv >= 0.0 && dv <= 1.0) o.adapt_decay = (float) dv;
+        }
+    }
     if (!o.adapt_every_given && o.spec >= 2 && o.adapt_every > 0) {
         const char* e = std::getenv("STRATA_SPEC_ADAPT_EVERY");
         const char* w = std::getenv("STRATA_SPEC_ADAPT_WARM");
         const int n = e ? std::atoi(e) : 0;
         const long long wr = w ? std::atoll(w) : 0;
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
+        if (o.expert_profile.empty() && (o.adapt_warm_every <= 0 || o.adapt_warm_every > 2)) {
+            o.adapt_warm_every = std::min(o.adapt_every, 2);
+            o.adapt_warm_rounds = std::max<int64_t>(o.adapt_warm_rounds, 48);
+        }
     }
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
@@ -5215,9 +5236,45 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (native_pack) skip.insert("token_embd.weight");
-        // STRATA_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        // 8-12 GB VRAM cards (totalGlobalMem <= 13 GiB) on CUDA (single- or multi-GPU) with a native pack whose GGUF
+        // hyper-connection projections are natively Q8_0 (g.n_embd == 2048, e.g. Qwen4-35B-A3B): auto-enable
+        // STRATA_HC_Q8=1 before the first hc_q8_requested() query when unset/auto, freeing BF16 HC VRAM for
+        // the expert cache.  An explicit STRATA_HC_Q8=0 keeps BF16.
+        {
+            const char* hc_env = std::getenv("STRATA_HC_Q8");
+            if (native_pack && !o.native_dense_gguf.empty() && g.n_embd == 2048 &&
+                (hc_env == nullptr || hc_env[0] == '\0' || std::strcmp(hc_env, "auto") == 0)) {
+                size_t min_vram = 0;
+                std::vector<int> hc_devs{primary_device};
+                if (multi_gpu)
+                    for (const int d : split_devs)
+                        if (std::find(hc_devs.begin(), hc_devs.end(), d) == hc_devs.end()) hc_devs.push_back(d);
+                for (const int d : hc_devs) {
+                    cudaDeviceProp hcp{};
+                    if (cudaGetDeviceProperties(&hcp, d) == cudaSuccess && hcp.totalGlobalMem > 0) {
+                        if (min_vram == 0 || hcp.totalGlobalMem < min_vram) min_vram = hcp.totalGlobalMem;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+                if (min_vram > 0 && min_vram <= (13ull << 30)) {
+#if defined(_WIN32)
+                    _putenv_s("STRATA_HC_Q8", "1");
+#else
+                    setenv("STRATA_HC_Q8", "1", 1);
+#endif
+                    std::fprintf(stderr, "strata generate: GPU has %.1f GiB VRAM (<= 12 GB class): auto-enabling "
+                                         "STRATA_HC_Q8=1 to keep native Q8_0 hyper-connection weights and free VRAM "
+                                         "for the expert cache (STRATA_HC_Q8=0 keeps BF16)\n",
+                                 (double) min_vram / 1073741824.0);
+                }
+            }
+        }
+#endif
+        // STRATA_HC_Q8=1: the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
         // quantizes them from the pack file), so their bf16 copy is not loaded
-        if (!o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested())
+        if (!o.native_dense_gguf.empty() && strata::core::NativeDense::hc_q8_requested())
             strata::core::NativeDense::add_hc_skip(o.pack, skip);
     }
     // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere).
@@ -5225,11 +5282,12 @@ int main(int argc, char** argv) {
     // expert cache wants.  Opt-in, STRATA_STAGE_TRIM=1, on HIP and CUDA alike: measured on 2x MI50 (PR #639),
     // and the default waits for its author's re-run of the release branch on his cards.
     const std::set<std::string> skip_base = skip;
-    // --trim-stage-weights (PR #559) is the same switch as STRATA_STAGE_TRIM=1 (PR #639)
-    bool trim_asked = o.trim_stage_weights || [] {
-        const char* v = std::getenv("STRATA_STAGE_TRIM");
-        return v != nullptr && v[0] != 0 && std::string(v) != "0";
-    }();
+    // --trim-stage-weights (PR #559) is the same switch as STRATA_STAGE_TRIM=1 (PR #639).
+    // Default ON in --layer-split unless STRATA_STAGE_TRIM=0 is explicitly set (applied right after the early
+    // spill walk below so short-VRAM 8 GB cards can still trim CUDA0 as well under --layer-split auto).
+    const char* stage_trim_env = std::getenv("STRATA_STAGE_TRIM");
+    const bool stage_trim_off = stage_trim_env != nullptr && std::string(stage_trim_env) == "0";
+    bool trim_asked = o.trim_stage_weights || (stage_trim_env != nullptr && stage_trim_env[0] != 0 && !stage_trim_off);
     // ---- THE LAYER SPLIT'S SPILL WALK, STEP 1 (include/strata/program/split_walk.hpp), EARLY: THE TRIM FOR EVERY CARD, CUDA0 TOO.  Under `--layer-split auto` CUDA0's weights load before the
     // search has chosen the split, so it could not be trimmed.  When the cards in the split are short (two 8 GB cards: every card would carry a 3.5 GiB copy of the dense set beside its
     // session, head, drafter, a working cache and the prompt buffers, and 6 of 6 starts failed in 0.2.10), the split is chosen here, before anything is loaded, from what each card has
@@ -5333,6 +5391,10 @@ int main(int argc, char** argv) {
     // the device with the most room, and on the 4-way IQ3_S rig the trim buys it 4598 -> 4608 slots.  The VRAM
     // is on the later cards (CUDA2 1241 -> 2485, CUDA3 533 -> 1772), and THEIR weights load after the search,
     // so they trim under `auto` too - see the block past it.
+    if (multi_gpu && !stage_trim_off && !trim_asked) {
+        trim_asked = true;
+        o.trim_stage_weights = true;
+    }
     const bool stage_trim = trim_asked && multi_gpu && !split_auto && !split_at.empty();
     if (o.trim_stage_weights && !multi_gpu)
         std::fprintf(stderr, "strata generate: --trim-stage-weights needs a layer split across GPUs (ignored)\n");
@@ -5911,7 +5973,11 @@ int main(int argc, char** argv) {
             }
         }
     }
-    strata::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
+    {
+        const char* ca = std::getenv("STRATA_COMMIT_ASYNC");
+        const bool commit_async = (ca == nullptr || ca[0] == '\0') ? true : (std::atoi(ca) != 0);
+        strata::core::Verifier::set_commit_async(commit_async);   // see Verifier::set_commit_async
+    }
     // --draft-fallback none: the MTP layer is not loaded and every "is there an MTP" test below sees --mtp as absent; DFlash2 drafts alone.  The draft
     // vocabulary file is taken from the --mtp directory first.  Anything DFlash2 cannot do here is an error at start (below), never a silent MTP.
     bool df2_solo = false;
@@ -6144,6 +6210,38 @@ int main(int argc, char** argv) {
         }
     }
     GpuStage* const last_st = stages.empty() ? nullptr : stages.back().get();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    if (multi_gpu && !stages.empty()) {
+        std::vector<int> p2p_devs;
+        p2p_devs.push_back(primary_device);
+        for (const auto& st : stages)
+            if (std::find(p2p_devs.begin(), p2p_devs.end(), st->dev) == p2p_devs.end())
+                p2p_devs.push_back(st->dev);
+        if (p2p_devs.size() >= 2) {
+            auto p2p_mat = strata::core::enable_p2p_matrix(p2p_devs, true);
+            const size_t nd = p2p_devs.size();
+            const size_t total_pairs = nd * (nd - 1) / 2;
+            size_t ok_pairs = 0;
+            std::string detail;
+            for (size_t i = 0; i < nd; ++i) {
+                for (size_t j = i + 1; j < nd; ++j) {
+                    if (p2p_mat.can((int) i, (int) j)) {
+                        ++ok_pairs;
+                        const double bw = 0.5 * (p2p_mat.gbps[i][j] + p2p_mat.gbps[j][i]);
+                        char buf[64];
+                        std::snprintf(buf, sizeof buf, "%s%d<->%d %.1f GB/s",
+                                      detail.empty() ? "" : ", ", p2p_devs[i], p2p_devs[j], bw);
+                        detail += buf;
+                    }
+                }
+            }
+            if (ok_pairs > 0)
+                std::fprintf(stderr, "strata p2p: %zu/%zu GPU pairs enabled (%s)\n", ok_pairs, total_pairs, detail.c_str());
+            else
+                std::fprintf(stderr, "strata p2p: 0/%zu GPU pairs enabled (using host-staged transfers)\n", total_pairs);
+        }
+    }
+#endif
     // 0.1.44: the drafter on the FIRST stage's card, for a two-stage pipelined decode.  Its chain then runs while that card is idle
     // (stage 0 has finished the window the chain follows), not beside the last stage's window on the last card, where the two
     // streams share the card and each takes ~2x as long (stage-1 window 11 -> 25 ms, chain 7 -> 21 ms, 2x R9700).  The chain's
@@ -6217,6 +6315,14 @@ int main(int argc, char** argv) {
     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     if (!o.expert_profile_save.empty()) profile_loaded = profile;
+    // Per-(layer, expert) rank from startup profile (0 = hottest, larger = colder tail; INT32_MAX = unranked).
+    // Used by the adaptive tier to break zero/tied-usage victim ties by evicting the lowest-ranked tail experts first.
+    std::vector<int32_t> profile_rank((size_t) (g.n_layers * g.n_expert), INT32_MAX);
+    for (size_t r = 0; r < profile.size(); ++r) {
+        const int64_t l = profile[r].first, e = profile[r].second;
+        if (l >= 0 && l < g.n_layers && e >= 0 && e < g.n_expert)
+            profile_rank[(size_t) (l * g.n_expert + e)] = (int32_t) r;
+    }
     // ---- layer split across GPUs: "auto" places the split points by a cost model of one decode window, measured on
     // the 5080 + 3090 rig (bench/results/2026-09-29-layer-split):
     //   - every layer costs its GPU a time inversely proportional to SMs x clock (0.33 ms on an RTX 5080, 0.50 on a
@@ -6345,26 +6451,56 @@ int main(int argc, char** argv) {
             return cap[(size_t) i] - (int64_t) strata::core::session_bytes(g, o.max_context, K, lb, le) -
                    (i == 0 ? 0 : (int64_t) carve_bytes(lb, le));
         };
+        auto probe_vram_d2d_gbps = [](int dev) -> double {
+            const strata::core::OnDevice on(dev);
+            constexpr size_t kBytes = 32ull << 20;   // 32 MiB D2D copy probe (< 0.5 ms)
+            void* src_p = nullptr;
+            void* dst_p = nullptr;
+            cudaStream_t st = nullptr;
+            double gbps = 0.0;
+            if (cudaMalloc(&src_p, kBytes) == cudaSuccess && cudaMalloc(&dst_p, kBytes) == cudaSuccess &&
+                cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess) {
+                cudaMemsetAsync(src_p, 1, kBytes, st);
+                for (int w = 0; w < 2; ++w) cudaMemcpyAsync(dst_p, src_p, kBytes, cudaMemcpyDeviceToDevice, st);
+                cudaStreamSynchronize(st);
+                constexpr int kIters = 4;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < kIters; ++it) cudaMemcpyAsync(dst_p, src_p, kBytes, cudaMemcpyDeviceToDevice, st);
+                if (cudaStreamSynchronize(st) == cudaSuccess) {
+                    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    // D2D memcpy reads kBytes and writes kBytes = 2 * kBytes of DRAM traffic per copy
+                    if (sec > 1e-6) gbps = ((double) (2ull * kBytes * kIters) / 1e9) / sec;
+                }
+            }
+            if (st) cudaStreamDestroy(st);
+            if (dst_p) cudaFree(dst_p);
+            if (src_p) cudaFree(src_p);
+            cudaGetLastError();
+            return gbps;
+        };
         std::vector<double> layer_ms((size_t) ns);
         for (int i = 0; i < ns; ++i) {
             const int dev = i == 0 ? 0 : stages[(size_t) i - 1]->dev;
             cap[(size_t) i] = stage_room(i == 0 ? -1 : dev, i > 0, (mtp_first || df2_first) ? i == 0 : i + 1 == ns, true);
-            int sms = 0, khz = 0;
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, dev) != cudaSuccess || khz <= 0) khz = 1800000;
-            cudaGetLastError();
-            double speed = std::max(1.0, (double) sms * (double) khz / 1e6);   // SMs x GHz
+            double bw_gbps = probe_vram_d2d_gbps(dev);
+            if (bw_gbps <= 1.0) {
+                int sms = 0, khz = 0;
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+                if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, dev) != cudaSuccess || khz <= 0) khz = 1800000;
+                cudaGetLastError();
+                bw_gbps = std::max(10.0, (double) sms * (double) khz / 1e6 * (820.0 / (84.0 * 2.617)));
+            }
             // STRATA_SPLIT_SPEED_SCALE="1,0.55": each stage's speed times this factor (a test seam: an unequal pair, e.g. the
             // 4060 Ti + 3060 of #2644, on two equal cards); unset = nothing changes.
             if (const char* sc = std::getenv("STRATA_SPLIT_SPEED_SCALE"); sc != nullptr && *sc) {
                 const char* p = sc;
                 for (int k = 0; k < i && p != nullptr; ++k) { p = std::strchr(p, ','); if (p) ++p; }
                 const double f = p != nullptr ? std::atof(p) : 0.0;
-                if (f > 0.0) speed = std::max(1.0, speed * f);
+                if (f > 0.0) bw_gbps = std::max(1.0, bw_gbps * f);
             }
-            layer_ms[(size_t) i] = 0.33 * (84.0 * 2.617) / speed;
-            std::fprintf(stderr, "strata generate: layer split auto: CUDA%d %d SMs at %.2f GHz -> %.2f ms per layer, "
-                                 "%.2f GiB free before its session carve\n", dev, sms, khz / 1e6, layer_ms[(size_t) i],
+            layer_ms[(size_t) i] = 0.33 * 820.0 / bw_gbps;
+            std::fprintf(stderr, "strata generate: layer split auto: CUDA%d VRAM BW %.0f GB/s -> %.2f ms per layer, "
+                                 "%.2f GiB free before its session carve\n", dev, bw_gbps, layer_ms[(size_t) i],
                          (double) cap[(size_t) i] / 1073741824.0);
         }
         // The per-stage link, measured here (the stage-setup probes are skipped when --pcie-frac is given, and the
@@ -6436,7 +6572,35 @@ int main(int argc, char** argv) {
             return native_pack ? strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard)
                                : (int64_t) lay.max_blob;
         };
-        // the predicted window time (ms) of a placement, and the routed mass its caches hold
+        // Prefix sums for per-stage total expert bytes (VRAM headroom tie-breaker) and per-stage routed mass (4-GPU link_scale).
+        std::vector<int64_t> need_prefix((size_t) g.n_layers + 1, 0);
+        std::vector<double> layer_mass_prefix((size_t) g.n_layers + 1, 0.0);
+        {
+            std::vector<int64_t> lneed((size_t) g.n_layers, 0);
+            std::vector<double> lmass((size_t) g.n_layers, 0.0);
+            for (size_t r = 0; r < profile.size(); ++r) {
+                const int64_t l = profile[r].first;
+                if (l >= 0 && l < g.n_layers) {
+                    lneed[(size_t) l] += cost(l);
+                    lmass[(size_t) l] += mass[r];
+                }
+            }
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                need_prefix[(size_t) l + 1] = need_prefix[(size_t) l] + lneed[(size_t) l];
+                layer_mass_prefix[(size_t) l + 1] = layer_mass_prefix[(size_t) l] + lmass[(size_t) l];
+            }
+        }
+        auto min_spare_of = [&](const std::vector<int64_t>& cuts) -> int64_t {
+            int64_t lo = INT64_MAX;
+            for (int i = 0; i < ns; ++i) {
+                const int64_t lb = i == 0 ? 0 : cuts[(size_t) i - 1];
+                const int64_t le = i + 1 < ns ? cuts[(size_t) i] : g.n_layers;
+                const int64_t spare = stage_left(i, lb, le) - (need_prefix[(size_t) le] - need_prefix[(size_t) lb]);
+                if (spare < lo) lo = spare;
+            }
+            return lo;
+        };
+        // the predicted window time (ms) of a placement, its slowest stage time (layer + link-scaled miss), and the routed mass its caches hold
         std::vector<int64_t> held_cnt((size_t) ns, 0);   // per-stage fill count, for the startability gate
         const int64_t kAutoLendPct = [] {
             const char* v = std::getenv("STRATA_PREFILL_LEND_PCT");
@@ -6444,7 +6608,7 @@ int main(int argc, char** argv) {
                      : g_lend_keep != 128 ? (int64_t) 100   // a card too short for the usual loan (see the cache sizing) lends what it must: the cap is for cards with room
                      : (int64_t) (strata::prefill::Prefill::pinned_share() >= 0.9 || strata::platform::g_fork_pack_defaults ? 90 : 85);   // fork default: 90 (SIXPASS)
         }();
-        auto predict = [&](const std::vector<int64_t>& at, double& held_mass, int64_t& held) -> double {
+        auto predict = [&](const std::vector<int64_t>& at, double& held_mass, int64_t& held, double& max_stage_ms) -> double {
             // THE CARVE, PRICED: a placement gives stage i the layers [lb, le), and that range's session is a
             // real cost on its device - subtracted here so the search knows what it leaves for experts.  This
             // is why the sessions are allocated after the search: `session_bytes` is pure arithmetic.
@@ -6473,38 +6637,29 @@ int main(int argc, char** argv) {
                 ++held;
                 ++held_cnt[(size_t) st];
             }
-            held_mass /= std::max(total_mass, 1e-9);
+            const double denom = std::max(total_mass, 1e-9);
+            held_mass /= denom;
             // Each stage's misses on its own link (link_scale; 1.0 everywhere = the fitted single-constant formula).
             double ms = 0.0;
-            for (int i = 0; i < ns; ++i)
-                ms += miss_ms * link_scale[(size_t) i] * std::max(0.0, mass_i[(size_t) i] - held_i[(size_t) i]) /
-                      std::max(total_mass, 1e-9);
+            max_stage_ms = 0.0;
             for (int i = 0; i < ns; ++i) {
                 const int64_t lb = i == 0 ? 0 : at[(size_t) i - 1], le = i + 1 < ns ? at[(size_t) i] : g.n_layers;
-                ms += (double) (le - lb) * layer_ms[(size_t) i];
+                const double st_ms = (double) (le - lb) * layer_ms[(size_t) i] +
+                                     miss_ms * link_scale[(size_t) i] * std::max(0.0, mass_i[(size_t) i] - held_i[(size_t) i]) / denom;
+                ms += st_ms;
+                if (st_ms > max_stage_ms) max_stage_ms = st_ms;
             }
             return ms;
         };
         std::vector<int64_t> best, at((size_t) ns - 1);
         double best_ms = 1e30, best_mass = 0;
         int64_t best_held = 0, tried = 0;
-        // TIES GO TO THE BALANCED PLACEMENT.  When every placement holds the whole profile (the model fits the cards,
-        // as IQ3_S does on two or more 32 GB cards) the predicted decode window is the same for all of them - the
-        // layers' times just add - and which one "won" was floating-point noise in the sum: 3 layers on the first
-        // card, 30 on the second.  A prompt flows through the stages as a pipeline, so its speed is the slowest stage's:
-        // measured on 4x R9700 with --trim-stage-weights, 6,36,41 read a 32K prompt at 1,750 tok/s and 12,24,36 at 2,780,
-        // same decode speed, same tokens.  Among placements whose window time agrees to 1e-6 ms the one with the
-        // smallest slowest stage (layers x ms per layer) is kept; an earlier one stays on a second tie.
+        // NEAR-TIES GO TO THE BALANCED PLACEMENT (2-, 3- and 4-GPU alike): within max(0.3 ms, 1.5%) of the fastest
+        // total decode time, break ties by minimizing max_stage_ms (the slowest stage's layer+miss time, e.g. 10,10,10,10
+        // on 4 identical cards), and then maximizing minimum stage VRAM headroom (min_spare).
         double best_max = 1e30;
-        auto stage_max = [&](const std::vector<int64_t>& cuts) {
-            double m = 0;
-            for (int i = 0; i < ns; ++i) {
-                const int64_t lb = i == 0 ? 0 : cuts[(size_t) i - 1], le = i + 1 < ns ? cuts[(size_t) i] : g.n_layers;
-                m = std::max(m, (double) (le - lb) * layer_ms[(size_t) i]);
-            }
-            return m;
-        };
-        const double tie_eps = 1e-6;
+        constexpr double kBalTolFrac = 0.015;
+        constexpr double kBalTolMs = 0.3;
         // ---- LAYER SPLIT STARTABILITY GATE (LAYER 1).  The search must not price placements only by decode time:
         // a split is usable only if the prompt path can start, which requires (serve, `fits_one` 5625-5636 + own_fits
         // 5855-5869): every participant must lend a chunk, or else afford its own prompt buffers with the serve-time
@@ -6627,23 +6782,33 @@ int main(int argc, char** argv) {
         // #1428: 2 and 3 GPUs - every placement priced, kept (a few hundred) so the near-tie warning below can name the
         // best placement that is really a different one (not the neighbour one layer over)
         std::vector<std::pair<double, std::vector<int64_t>>> priced;
+        // Startable placements within the near-tie band of the current minimum `ms`, resolved order-independently by
+        // `split_rules::pick_balanced` at the end of `search()`.
+        struct ScoredMeta { double held_mass = 0.0; int64_t held = 0; };
+        std::vector<strata::program::split_rules::Placement> cand_pl;
+        std::vector<ScoredMeta> cand_meta;
+        double min_startable_ms = 1e30;
+        auto within_cand_band = [&](double ms) -> bool {
+            if (min_startable_ms >= 1e29) return true;
+            return ms <= min_startable_ms + std::max(kBalTolMs, min_startable_ms * kBalTolFrac);
+        };
         auto consider = [&]() {
             if (min_stage_layers > 1 && strata::program::split_rules::smallest_stage(at, g.n_layers) < min_stage_layers)
                 return;
             if (!stage_floors.empty() && strata::program::split_rules::below_floors(at, g.n_layers, stage_floors))
                 return;
-            double hm = 0;
+            double hm = 0, mx = 0;
             int64_t held = 0;
-            const double ms = predict(at, hm, held);
+            const double ms = predict(at, hm, held, mx);
             ++tried;
             if (ns <= 3) priced.emplace_back(ms, at);
-            const double mx = stage_max(at);
-            if (ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps)) {
-                // feasibility gate: mirrors the serve path (`fits_one` + own_fits) for the 512-token last resort;
-                // a placement the prompt path cannot start is not chosen (#1094) - unless nothing can start, below
-                if (gate_on && !can_start(parts_of(at))) return;
-                best = at; best_ms = std::min(ms, best_ms); best_mass = hm; best_held = held; best_max = mx;
-            }
+            if (!within_cand_band(ms)) return;
+            // feasibility gate: mirrors the serve path (`fits_one` + own_fits) for the 512-token last resort;
+            // a placement the prompt path cannot start is not chosen (#1094) - unless nothing can start, below
+            if (gate_on && !can_start(parts_of(at))) return;
+            if (ms < min_startable_ms) min_startable_ms = ms;
+            cand_pl.push_back({at, ms, min_spare_of(at), mx});
+            cand_meta.push_back({hm, held});
         };
         const int64_t L = g.n_layers;
         // share the layers in proportion to speed: the fallback beyond four GPUs, and the only placement a
@@ -6661,35 +6826,21 @@ int main(int argc, char** argv) {
         };
         auto search = [&]() {
         priced.clear();
+        cand_pl.clear();
+        cand_meta.clear();
+        min_startable_ms = 1e30;
         if (ns == 2) {
             for (int64_t k = 2; k < L; ++k) { at[0] = k; consider(); }
             // a model with fewer than three layers enumerates nothing: keep the proportional guess rather than
             // leave `best` empty (an empty split would read split_at[i] out of bounds at the stage lb/le loop)
-            if (best.empty()) proportional();
+            if (cand_pl.empty()) proportional();
         } else if (ns == 3) {
             for (int64_t k1 = 2; k1 + 1 < L; ++k1)
                 for (int64_t k2 = k1 + 1; k2 < L; ++k2) { at[0] = k1; at[1] = k2; consider(); }
-            if (best.empty()) proportional();
+            if (cand_pl.empty()) proportional();
         } else if (ns == 4) {
-            // ---- EVERY FOUR-WAY PLACEMENT IS TRIED.  This branch used to share the layers in proportion to
-            // speed and score that ONE candidate, and that formula reads only `layer_ms` - never the free VRAM.
-            // So on a four-GPU rig cache capacity did not influence the placement AT ALL, and the card with
-            // the most room left could be handed the fewest layers: on the 3060/3060/5060/5060 box CUDA1 ended
-            // up with 1,841 MiB no cache could use while CUDA2 ran 15 layers it could only hold a third of.
-            // All C(L-3,3) placements - 15,180 at 48 layers - are now scored.
-            //
-            // A STAGE'S FILL DEPENDS ONLY ON ITS OWN RANGE AND ITS OWN FREE VRAM.  `predict` hands each ranked
-            // pair to the one stage that owns its layer and each stage stops at its first pair that does not
-            // fit, so the four fills are independent and a placement's held mass is a SUM over its four
-            // ranges.  That is what makes this affordable: each distinct range is walked once and memoised,
-            // 1,121 walks instead of 15,180 - measured at 14 ms against 740 ms, for the same answer.
-            // `le` runs to L inclusive, so a row is L+1 wide - keying on a stride of L would put the last
-            // stage's [lb, L) one past the end of the vector.
-            //
-            // NOTE: on v0.1.39 the search only runs under `--layer-split auto`, where every card still holds
-            // the whole model's dense weights, so `cap[i]` is already net of them and the stage's room is what
-            // `predict` subtracts - the session.  (On the branch this came from the carve reached `auto` too,
-            // and each stage's own weight bytes were taken off here as well.)
+            // ---- EVERY FOUR-WAY PLACEMENT IS TRIED.  All C(L-3,3) placements are scored using per-stage memoized
+            // fills, per-stage link_scale miss costs, and the balanced tie-breaker (max_stage_ms, then min_spare).
             const size_t stride = (size_t) L + 1;
             std::vector<double> held_mass_at((size_t) ns * (size_t) L * stride, -1.0);
             std::vector<int64_t> held_at(held_mass_at.size(), 0);
@@ -6719,18 +6870,24 @@ int main(int argc, char** argv) {
             for (int64_t k1 = 2; k1 + 2 < L; ++k1)
                 for (int64_t k2 = k1 + 1; k2 + 1 < L; ++k2)
                     for (int64_t k3 = k2 + 1; k3 < L; ++k3) {
-                        const size_t a = range_hold(0, 0, k1), b = range_hold(1, k1, k2);
-                        const size_t c = range_hold(2, k2, k3), d = range_hold(3, k3, L);
-                        const double hm = held_mass_at[a] + held_mass_at[b] + held_mass_at[c] + held_mass_at[d];
-                        const double ms = miss_ms * (1.0 - hm / denom) +
-                                          (double) k1 * layer_ms[0] + (double) (k2 - k1) * layer_ms[1] +
-                                          (double) (k3 - k2) * layer_ms[2] + (double) (L - k3) * layer_ms[3];
                         if (min_stage_layers > 1 &&
                             strata::program::split_rules::smallest_stage({k1, k2, k3}, L) < min_stage_layers) continue;
                         if (!stage_floors.empty() && strata::program::split_rules::below_floors({k1, k2, k3}, L, stage_floors)) continue;
+                        const size_t a = range_hold(0, 0, k1), b = range_hold(1, k1, k2);
+                        const size_t c = range_hold(2, k2, k3), d = range_hold(3, k3, L);
+                        const double hm = held_mass_at[a] + held_mass_at[b] + held_mass_at[c] + held_mass_at[d];
+                        const double miss0 = std::max(0.0, (layer_mass_prefix[(size_t) k1] - layer_mass_prefix[0]) - held_mass_at[a]);
+                        const double miss1 = std::max(0.0, (layer_mass_prefix[(size_t) k2] - layer_mass_prefix[(size_t) k1]) - held_mass_at[b]);
+                        const double miss2 = std::max(0.0, (layer_mass_prefix[(size_t) k3] - layer_mass_prefix[(size_t) k2]) - held_mass_at[c]);
+                        const double miss3 = std::max(0.0, (layer_mass_prefix[(size_t) L]  - layer_mass_prefix[(size_t) k3]) - held_mass_at[d]);
+                        const double s0 = (double) k1 * layer_ms[0] + miss_ms * link_scale[0] * miss0 / denom;
+                        const double s1 = (double) (k2 - k1) * layer_ms[1] + miss_ms * link_scale[1] * miss1 / denom;
+                        const double s2 = (double) (k3 - k2) * layer_ms[2] + miss_ms * link_scale[2] * miss2 / denom;
+                        const double s3 = (double) (L - k3) * layer_ms[3] + miss_ms * link_scale[3] * miss3 / denom;
+                        const double ms = s0 + s1 + s2 + s3;
                         ++tried;
-                        const double mx = stage_max({k1, k2, k3});
-                        if (!(ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps))) continue;
+                        if (!within_cand_band(ms)) continue;
+                        const double mx = std::max(std::max(s0, s1), std::max(s2, s3));
                         if (gate_on) {   // the same startability gate as `consider`, over the memoised fills
                             const int64_t lbs[4] = {0, k1, k2, k3};
                             const int64_t les[4] = {k1, k2, k3, L};
@@ -6745,19 +6902,26 @@ int main(int argc, char** argv) {
                             }
                             if (!can_start(parts)) continue;
                         }
-                        best = {k1, k2, k3};
-                        best_ms = std::min(ms, best_ms);
-                        best_max = mx;
-                        best_mass = hm / denom;
-                        best_held = held_at[a] + held_at[b] + held_at[c] + held_at[d];
+                        if (ms < min_startable_ms) min_startable_ms = ms;
+                        std::vector<int64_t> cuts = {k1, k2, k3};
+                        cand_pl.push_back({cuts, ms, min_spare_of(cuts), mx});
+                        cand_meta.push_back({hm / denom, held_at[a] + held_at[b] + held_at[c] + held_at[d]});
                     }
             // Four stages into fewer than five layers: nothing was enumerated, so keep the old guess rather
             // than leave `best` empty - an empty split would leave every stage's lb/le unset.
-            if (best.empty()) proportional();
+            if (cand_pl.empty()) proportional();
         } else {
             // Beyond four GPUs the placements outnumber any budget worth spending at startup (C(46,4) is
             // 163,185 at five).  Nothing on this rig reaches it.
             proportional();
+        }
+        if (!cand_pl.empty()) {
+            const size_t pick = strata::program::split_rules::pick_balanced(cand_pl, kBalTolFrac, kBalTolMs);
+            best = cand_pl[pick].cuts;
+            best_ms = cand_pl[pick].ms;
+            best_max = cand_pl[pick].max_stage_ms;
+            best_mass = cand_meta[pick].held_mass;
+            best_held = cand_meta[pick].held;
         }
         };
         search();
@@ -7756,6 +7920,38 @@ int main(int argc, char** argv) {
             env_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
         return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
     }();
+    // Skip loading the 30+ GiB host RAM expert arena when all experts fit comfortably in multi-GPU VRAM across
+    // the stages (combined estimated expert-cache VRAM > 1.05 * alay.total): open via --mmap-experts in 0s instead
+    // of copying tens of GiB into host RAM that decode will never read.  STRATA_FORCE_ARENA=1 overrides.
+    bool all_vram_skip_arena = false;
+    {
+        const char* fa = std::getenv("STRATA_FORCE_ARENA");
+        const bool force_arena = fa != nullptr && std::atoi(fa) != 0;
+        const auto& alay = strata::kernels::cpu::expert_layout();
+        if (multi_gpu && !stages.empty() && !o.mmap_experts && !force_arena &&
+            o.shared_expert_arena.empty() && o.expert_cache != 0 && alay.total > 0) {
+            uint64_t total_vram_cap = 0;
+            const int ns_cap = (int) stages.size() + 1;
+            for (int i = 0; i < ns_cap; ++i) {
+                const int dev = i == 0 ? primary_device : stages[(size_t) i - 1]->dev;
+                const strata::core::OnDevice on_c(dev);
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                const int64_t res_mib = (i > 0 && o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib) +
+                                        split_pf_mib + kPipeWindowMib +
+                                        (i > 0 ? strata::program::stage_reserve::kWindowMib + strata::program::split_walk::kStageLateAllocMib : 0);
+                const int64_t avail = (int64_t) fb - (res_mib << 20);
+                if (avail > 0) total_vram_cap += (uint64_t) avail;
+            }
+            if ((double) total_vram_cap > (double) alay.total * 1.05) {
+                o.mmap_experts = true;
+                all_vram_skip_arena = true;
+                std::fprintf(stderr, "strata generate: all experts fit in multi-GPU VRAM (%.2f GiB available across %d GPUs vs %.2f GiB experts); "
+                                     "skipping host RAM expert arena (STRATA_FORCE_ARENA=1 overrides)\n",
+                             (double) total_vram_cap / 1073741824.0, ns_cap, (double) alay.total / 1073741824.0);
+            }
+        }
+    }
     for (bool again = true; again;) {
     again = false;
     if (o.mmap_experts) {
@@ -7769,12 +7965,12 @@ int main(int argc, char** argv) {
         if (const char* v = std::getenv("STRATA_FETCH_THREADS"); v != nullptr && std::atoi(v) > 0)
             src.set_fetch_threads(std::atoi(v));
         if (!src.open(o.pack, g.n_layers, g.n_expert, err)) {
-            if (ram_fallback_taken) {   // #4846: the file cannot be opened either; the arena, loaded the old way, is what is left
-                std::fprintf(stderr, "strata generate: the experts cannot be read from the file either (%s): loading the expert arena "
-                                     "as before, short of RAM\n", err.c_str());
+            if (ram_fallback_taken || all_vram_skip_arena) {   // #4846 / multi-GPU skip: fall back to loading the arena
+                std::fprintf(stderr, "strata generate: the experts cannot be read from the file (%s): loading the expert arena\n", err.c_str());
                 o.mmap_experts = false;
                 if (ram_fallback_resident) { o.resident_cpu_experts = o.resident_pin = o.resident_soft = ram_fallback_resident = false; o.resident_budget = 0; }
                 ram_fallback_taken = false;
+                all_vram_skip_arena = false;
                 ram_fallback_failed = true;
                 again = true;
                 continue;
@@ -7783,7 +7979,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::fprintf(stderr, "strata generate: experts via mmap (%s; %s)\n",
-                     ram_fallback_taken ? "not enough RAM for the expert arena: the same source as --mmap-experts" : "--mmap-experts",
+                     all_vram_skip_arena ? "all experts fit in multi-GPU VRAM; skipped host RAM expert arena"
+                     : ram_fallback_taken ? "not enough RAM for the expert arena: the same source as --mmap-experts" : "--mmap-experts",
                      src.gguf_mode() ? "the GGUF shards in place, no experts.bin" : "the A/B arm of R2.1");
         // #286: with a RAM budget the hottest experts live in it, and the rest are read from the drive unbuffered
         // when the file cache could not keep them beside the budget anyway (a 32 GB PC) - the mapped reads' page
@@ -7983,12 +8180,55 @@ int main(int argc, char** argv) {
                                  "STRATA_RESIDENT_HEADROOM_GIB decides when set)\n",
                          (double) o.ram_keep / 1073741824.0, (double) o.ram_keep / 1073741824.0, (double) ram_fallback_headroom / 1073741824.0,
                          (double) strata::core::fallback_safety_headroom(kWindowsHost) / 1073741824.0);
-        const bool arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, pin_limit,
-                                             o.shared_expert_arena);
+        // When the arena plus --ram-keep-gib exceeds total physical RAM (or the tighter host/cgroup/flag memory cap),
+        // it can never fit even on a completely idle machine: skip the 20 s STRATA_ARENA_RAM_WAIT_S stall and fall back
+        // immediately unless the user explicitly set STRATA_ARENA_RAM_WAIT_S.
+        bool instant_ram_short = false;
+        if (arena_src.fall_back_when_ram_short && o.shared_expert_arena.empty()) {
+            const char* wait_env = std::getenv("STRATA_ARENA_RAM_WAIT_S");
+            const bool wait_env_set = wait_env != nullptr && wait_env[0] != '\0';
+#if defined(_WIN32)
+            constexpr bool arena_mmap = false;
+#else
+            const char* am_env = std::getenv("STRATA_ARENA_MMAP");
+            const bool arena_mmap = am_env != nullptr && am_env[0] == '1';
+#endif
+            const auto& alay = strata::kernels::cpu::expert_layout();
+            if (!wait_env_set && !arena_mmap && alay.total > 0 &&
+                alay.n_layers == g.n_layers && alay.n_expert == g.n_expert) {
+                uint64_t phys_cap = strata::platform::total_physical_memory();
+                const auto hm_cap = strata::core::sample_host_memory();
+                if (hm_cap && hm_cap->limit > 0 && (phys_cap == 0 || hm_cap->limit < phys_cap))
+                    phys_cap = hm_cap->limit;
+                const uint64_t explicit_cap = strata::core::memory_limit_bytes();
+                if (explicit_cap > 0 && (phys_cap == 0 || explicit_cap < phys_cap))
+                    phys_cap = explicit_cap;
+                const uint64_t arena_bytes = strata::core::arena_need_with_keep(alay.total, (uint64_t) alay.max_blob);
+                const uint64_t need_bytes = strata::core::arena_need_with_keep(arena_bytes, o.ram_keep);
+                if (phys_cap > 0 && need_bytes > phys_cap) {
+                    if (arena_src.give_back_ram) (void) arena_src.give_back_ram();
+                    char buf[320];
+                    char keep_note[96] = "";
+                    if (o.ram_keep > 0)
+                        std::snprintf(keep_note, sizeof keep_note, ", with the %.2f GiB --ram-keep-gib asks to leave free",
+                                      (double) o.ram_keep / 1073741824.0);
+                    std::snprintf(buf, sizeof buf,
+                                  "it needs %.2f GiB%s, above this host's %.2f GiB RAM capacity "
+                                  "(skipping the 20 s wait; STRATA_ARENA_RAM_WAIT_S overrides)",
+                                  (double) need_bytes / 1073741824.0, keep_note, (double) phys_cap / 1073741824.0);
+                    err = buf;
+                    instant_ram_short = true;
+                }
+            }
+        }
+        const bool arena_ok = instant_ram_short
+                                  ? false
+                                  : arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, pin_limit,
+                                                   o.shared_expert_arena);
         strata::core::pin_note_arena(arena_src.pinned_arena_bytes());
         strata::core::pin_sim_report("after the expert arena");
         strata::core::pin_reserve_release_soft();
-        if (!arena_ok && arena_src.ram_short()) {
+        if (!arena_ok && (arena_src.ram_short() || instant_ram_short)) {
             // one plain line, one next step; the numbers are in err
             std::fprintf(stderr, "strata generate: not enough RAM for the expert arena (%s): this run reads the experts from the "
                                  "file, like --mmap-experts (slower; the answers are the same). To get the arena back, free that RAM "
@@ -10515,11 +10755,14 @@ int main(int argc, char** argv) {
         aa.peer = peer.valid();
         aa.remote_opt = remote_opt != nullptr;
         aa.adapt_overlap = adapt_overlap();
+        aa.resident_cpu_experts = o.resident_cpu_experts;
         o.adapt_async_self = strata::core::adapt_async_self_decides(aa);
-        if (!o.adapt_async_self && o.batch_groups <= 1 && strata::core::adapt_async_batch_default(aa)) {
+        if (!o.adapt_async_self && o.batch_groups <= 1 &&
+            strata::core::adapt_async_batch_default(aa, nullptr, o.resident_cpu_experts)) {
             o.adapt_async = 1;
-            std::fprintf(stderr, "strata generate: --adapt-async 1 on by default for single-GPU resident-arena --batch "
-                                 "(--adapt-async 0 or STRATA_ADAPT_ASYNC=0 disables)\n");
+            std::fprintf(stderr, "strata generate: --adapt-async 1 on by default for single-GPU %s --batch "
+                                 "(--adapt-async 0 or STRATA_ADAPT_ASYNC=0 disables)\n",
+                         o.resident_cpu_experts ? "resident-experts" : "resident-arena");
         }
     }
     if (o.adapt_async) {
@@ -10745,7 +10988,7 @@ int main(int argc, char** argv) {
         // the file cache keeps those, and every refill after a prompt read the drive instead).  Windows and Linux: the
         // unbuffered reads exist there
 #if defined(_WIN32) || defined(__linux__)
-        if (o.mmap_experts && o.resident_budget > 0 && !startup_kept) {
+        if (o.mmap_experts && (o.resident_budget > 0 || (o.resident_soft && resident_ok && !whole_err.empty())) && !startup_kept) {
             std::string why;
             const bool was = src.unbuffered();
             const bool ub = src.recheck_unbuffered(why);
@@ -11814,16 +12057,19 @@ int main(int argc, char** argv) {
                 }
                 std::memset(hh, 0, hb);
             }
-            // STRATA_SPLIT_OVERLAP=1 (opt-in; measured on 2x RX 7900 XTX only): a ready word per hand-off, raised by the
-            // writing stage's GPU, so the next stage's window is launched early and the host never syncs between
+            // STRATA_SPLIT_OVERLAP=1 (default ON on CUDA multi-GPU unless STRATA_SPLIT_OVERLAP=0): a ready word per hand-off,
+            // raised by the writing stage's GPU, so the next stage's window is launched early and the host never syncs between
             // stages (Verifier::set_handoff_flags).  Not for --split-device 0 (both stages on one GPU).
-            const bool overlap_asked = [] {
-                const char* v = std::getenv("STRATA_SPLIT_OVERLAP");
-                return v != nullptr && std::atoi(v) != 0;
-            }();
+            const char* overlap_env = std::getenv("STRATA_SPLIT_OVERLAP");
+            const bool overlap_explicit = overlap_env != nullptr && overlap_env[0] != '\0';
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            const bool overlap_asked = overlap_explicit ? (std::atoi(overlap_env) != 0) : true;
+#else
+            const bool overlap_asked = overlap_explicit && std::atoi(overlap_env) != 0;
+#endif
             // --pipeline-windows (#859) runs its own overlapped loop with its own hand-offs: the two do not mix
             const bool overlap = overlap_asked && !split_same && o.pipeline_windows == 0;
-            if (overlap_asked && o.pipeline_windows > 0)
+            if (overlap_explicit && overlap_asked && o.pipeline_windows > 0)
                 std::fprintf(stderr, "strata serve: STRATA_SPLIT_OVERLAP is off beside --pipeline-windows %d "
                                      "(that loop overlaps the stages itself)\n", o.pipeline_windows);
             std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr), hflag_d((size_t) n_stages - 1, nullptr);
@@ -12330,10 +12576,24 @@ int main(int argc, char** argv) {
                     }
                 }
                 o.conversation_cache_mib = strata::core::auto_conversation_cache_mib(cache_room, o.conversation_cache_min_free_mib);
+                constexpr uint64_t kLowRamConvCapThresh = 40ull << 30;
+                constexpr int64_t kLowRamConvCapMib = 1024;
+                const auto hm_cap = strata::core::sample_host_memory();
+                uint64_t total_ram = hm_cap ? hm_cap->limit : strata::platform::total_physical_memory();
+                if (const uint64_t lim = strata::core::memory_limit_bytes(); lim > 0 && (total_ram == 0 || lim < total_ram))
+                    total_ram = lim;
+                const bool cap_conv_cache = o.resident_cpu_experts || (total_ram > 0 && total_ram <= kLowRamConvCapThresh);
+                bool conv_cache_capped = false;
+                if (cap_conv_cache && o.conversation_cache_mib > kLowRamConvCapMib) {
+                    o.conversation_cache_mib = kLowRamConvCapMib;
+                    conv_cache_capped = true;
+                }
                 if (o.conversation_cache_mib > 0)
-                    std::fprintf(stderr, "strata serve: conversation cache sized from the free RAM: %lld MiB for up to %d parked "
+                    std::fprintf(stderr, "strata serve: conversation cache sized from the free RAM: %lld MiB%s for up to %d parked "
                                          "conversations, so an agent's next turn reuses its prompt (--conversation-cache-mib N sets it, 0 turns it off)\n",
-                                 (long long) o.conversation_cache_mib, o.conversation_cache_slots);
+                                 (long long) o.conversation_cache_mib,
+                                 conv_cache_capped ? " (capped at 1024 MiB to keep RAM for resident experts)" : "",
+                                 o.conversation_cache_slots);
                 else
                     std::fprintf(stderr, "strata serve: conversation cache off: not enough free RAM to park conversations "
                                          "(--conversation-cache-mib N asks for one anyway)\n");
@@ -12902,10 +13162,20 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        // STRATA_SPLIT_MTP_BATCH=1 (default off): the layer split's drafter is on the last stage, so E-9 (Prefill::draft_kv)
-        // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
-        // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
-        static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+        // STRATA_SPLIT_MTP_BATCH=1 (default ON on CUDA multi-GPU unless STRATA_SPLIT_MTP_BATCH=0 or STRATA_PIPED_CONCURRENT=1):
+        // the layer split's drafter is on the last stage, so E-9 (Prefill::draft_kv) runs there, on the Prefill that ran the chunk,
+        // instead of the drafter's own per-8-row pass.  The drafts' K/V come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may
+        // differ, the target's tokens never.
+        static const bool split_mtp_batch = [] {
+            const char* v = std::getenv("STRATA_SPLIT_MTP_BATCH");
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            if (v == nullptr || v[0] == '\0') {
+                const char* pc = std::getenv("STRATA_PIPED_CONCURRENT");
+                return !(pc != nullptr && std::atoi(pc) != 0);
+            }
+#endif
+            return strata::program::draft_kv::split_env_on(v);
+        }();
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
             // nor read (the floor rises before the cells are built, so they are skipped)
@@ -13453,34 +13723,104 @@ int main(int argc, char** argv) {
         // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
         std::function<void()> adapt_fence;
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
+        // Window-normalized adaptive thresholds & cold-start burst state (shared by blocking adapt() and async adapt_tick()).
+        float win_tok_ema = std::max(1.0f, (float) (o.batch > 0 ? o.batch : std::max(1, o.spec)));
+        auto note_win_tokens = [&](int n_tok) {
+            win_tok_ema = 0.85f * win_tok_ema + 0.15f * (float) std::max(1, n_tok);
+        };
+        int64_t adapt_rounds_seen = 0;
+        int64_t adapt_prev_hits = drive.d.cache_hits;
+        int64_t adapt_prev_cpu = drive.d.multi_entries;
+        int64_t adapt_prev_off = drive.d.offload_entries;
+        double adapt_recent_hr = 1.0;
+        auto adapt_sample_cold_burst = [&]() -> bool {
+            const int64_t dh = drive.d.cache_hits - adapt_prev_hits;
+            const int64_t dm = (drive.d.multi_entries - adapt_prev_cpu) + (drive.d.offload_entries - adapt_prev_off);
+            adapt_prev_hits = drive.d.cache_hits;
+            adapt_prev_cpu = drive.d.multi_entries;
+            adapt_prev_off = drive.d.offload_entries;
+            if (dh + dm >= 64) adapt_recent_hr = (double) dh / (double) (dh + dm);
+            const bool burst = (adapt_rounds_seen < 24) || (dh + dm >= 64 && adapt_recent_hr < 0.65);
+            ++adapt_rounds_seen;
+            return burst;
+        };
+        auto adapt_eff_every = [&](int64_t rnds) -> int {
+            if (!o.adapt_every_given && o.expert_profile.empty() && o.adapt_every > 2 &&
+                (adapt_rounds_seen < 24 || adapt_recent_hr < 0.65))
+                return 2;
+            return o.adapt_iv(rnds);
+        };
+        static const bool cross_layer_adapt = [] {
+            const char* v = std::getenv("STRATA_ADAPT_CROSS_LAYER");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
-            if (remote_opt && !remote_opt->adapt(drive.d.usage, host_res, pending, o.adapt_swaps, *srcp)) return false;
-            struct Swap { float gain; int32_t layer, in, out; };
+            const bool cold_burst = adapt_sample_cold_burst();
+            const float cand_floor = std::max(1.0f, 0.55f * win_tok_ema);
+            const float eff_min_gain = o.adapt_min_gain * std::max(0.5f, win_tok_ema / 2.5f);
+            const int eff_swaps = cold_burst ? std::max(o.adapt_swaps, 256) : o.adapt_swaps;
+            if (remote_opt && !remote_opt->adapt(drive.d.usage, host_res, pending, eff_swaps, *srcp)) return false;
+            struct Swap { float gain; int32_t layer, in, out, out_layer; };
+            struct Entry { float u; int32_t rank, layer, e; };
             std::vector<Swap> swaps;
-            std::vector<std::pair<float, int32_t>> cand, vict;
-            for (int64_t l = 0; l < g.n_layers; ++l) {
+            std::vector<Entry> cand, vict;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            const bool allow_cross = cross_layer_adapt && !src.complement_ready() && !aov;
+            auto score_pool = [&](const std::vector<int32_t>& layers, const strata::core::ExpertCache* xc_st, uint64_t min_room) {
                 cand.clear();
                 vict.clear();
-                const float* u = drive.d.usage.data() + l * g.n_expert;
-                const int32_t* r = host_res.data() + l * g.n_expert;
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
+                for (const int32_t l : layers) {
+                    const size_t base = (size_t) l * (size_t) g.n_expert;
+                    const float* u = drive.d.usage.data() + base;
+                    const int32_t* r = host_res.data() + base;
+                    for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                        const int32_t rk = profile_rank[base + (size_t) e];
+                        if (r[e] < 0) {
+                            if (u[e] >= cand_floor && !(peer.valid() && peer.has(l, e)) &&
+                                !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e))
+                                cand.push_back({u[e], rk, l, e});
+                        } else if (!allow_cross || xc_st->slot_room(r[e]) >= min_room) {
+                            vict.push_back({u[e], rk, l, e});
+                        }
+                    }
                 }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                if (cand.empty() || vict.empty()) return;
+                std::sort(cand.begin(), cand.end(), [](const Entry& a, const Entry& b) {
+                    return a.u != b.u ? a.u > b.u : a.rank < b.rank;
+                });
                 const size_t nc = std::min(cand.size(), vict.size());
                 std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
+                                  [](const Entry& a, const Entry& b) {
+                                      return a.u != b.u ? a.u < b.u : a.rank > b.rank;
+                                  });
                 for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    if (cand[i].u < vict[i].u + eff_min_gain) break;
+                    swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});
+                }
+            };
+            if (allow_cross) {
+                std::map<std::pair<int, uint64_t>, std::vector<int32_t>> pools;
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const int stn = multi_gpu ? stage_of(l) : 0;
+                    pools[{stn, (uint64_t) lay.blob_bytes(l)}].push_back((int32_t) l);
+                }
+                for (const auto& [key, layers] : pools) {
+                    const strata::core::ExpertCache* xc_st = (multi_gpu && key.first > 0) ? &stages[(size_t) key.first - 1]->cache : &xcache;
+                    score_pool(layers, xc_st, key.second + (uint64_t) xc_st->slot_guard());
+                }
+            } else {
+                std::vector<int32_t> one(1);
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    one[0] = (int32_t) l;
+                    const int stn = multi_gpu ? stage_of(l) : 0;
+                    const strata::core::ExpertCache* xc_st = (multi_gpu && stn > 0) ? &stages[(size_t) stn - 1]->cache : &xcache;
+                    score_pool(one, xc_st, 0);
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if ((int) swaps.size() > eff_swaps) swaps.resize((size_t) eff_swaps);
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -13514,7 +13854,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> fenced_slots;
             if (adapt_fence && !swaps.empty()) {
                 for (const Swap& s : swaps) {
-                    const size_t out = (size_t) s.layer * g.n_expert + s.out;
+                    const size_t out = (size_t) s.out_layer * g.n_expert + s.out;
                     fenced_slots.push_back(host_res[out]);
                     host_res[out] = strata::core::kNotResident;
                 }
@@ -13536,7 +13876,7 @@ int main(int argc, char** argv) {
                     if (slow_us > 0)
                         cudaLaunchHostFunc(adapt_stream, [](void* p) { std::this_thread::sleep_for(std::chrono::microseconds(*(int*) p)); }, &slow_arg);
                 }
-                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
+                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.out_layer * g.n_expert + s.out;
                 const int32_t slot = fenced_slots.empty() ? host_res[out] : fenced_slots[si];
                 const uint8_t* b = srcp->blob_stable(s.layer, s.in);
                 nib::guard_raw(s.layer, "the adaptive tier's copy in");
@@ -13549,7 +13889,7 @@ int main(int argc, char** argv) {
                     cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
                     main_live = true;
                     host_res[out] = strata::core::kNotResident;
-                    srcp->prefetch(s.layer, s.out);
+                    srcp->prefetch(s.out_layer, s.out);
                     pending.emplace_back((int32_t) in, slot);
                     continue;
                 }
@@ -13564,7 +13904,7 @@ int main(int argc, char** argv) {
                 if (gs) gs->adapt_live = true;
                 else main_live = true;
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
-                srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
+                srcp->prefetch(s.out_layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
                 if (aov && (si + 1 == swaps.size() || swaps[si + 1].layer != s.layer) &&
                     (agate.hland != nullptr
@@ -13580,7 +13920,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
+                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.out_layer * g.n_expert + s.out));
                 drive.d.res_dirty = true;
             }
             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
@@ -13668,7 +14008,7 @@ int main(int argc, char** argv) {
         // read the expert cache - so a slot whose expert was marked non-resident here may be overwritten right away;
         // and the job thread never touches host_res or drive.d.usage (it works on the snapshots a_usage / a_res).
         // Anything that gives a slot to something else (kvg_ensure's quiesce, a prompt's lend) calls adapt_quiesce first.
-        struct ASwap { int32_t layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from; };
+        struct ASwap { int32_t layer, out_layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from; };
         struct AHome { strata::core::ExpertCache* cache; cudaStream_t stream; cudaEvent_t ev; int dev; bool used; };
         enum class AState { Idle, Pick, CopyBack, SwapIn, RamFence, Commit };
         AState astate = AState::Idle;
@@ -13741,40 +14081,77 @@ int main(int argc, char** argv) {
             h.used = true;
         };
         static const float a_ssd_boost = [] { const char* v = std::getenv("STRATA_ADAPT_SSD_BOOST"); return v != nullptr ? (float) std::atof(v) : 1.0f; }();
+        // Snapshotted per async round on the main thread before posting a_pick (zero data races).
+        float a_cand_floor = 1.0f;
+        float a_eff_min_gain = o.adapt_min_gain;
+        int64_t a_eff_cap = a_cap;
         auto a_pick = [&]() {   // step 1's choice (host work)
-            struct C { float gain; int32_t layer, in, out; };
+            struct C { float gain; int32_t layer, out_layer, in, out; };
+            struct Entry { float u; int32_t rank, layer, e; };
             std::vector<C> all;
-            std::vector<std::pair<float, int32_t>> cand, vict;
-            for (int64_t l = 0; l < g.n_layers; ++l) {
+            std::vector<Entry> cand, vict;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            const bool allow_cross = cross_layer_adapt && !src.complement_ready();
+            auto score_pool = [&](const std::vector<int32_t>& layers, const strata::core::ExpertCache* xc_st, uint64_t min_room) {
                 cand.clear();
                 vict.clear();
-                const float* u = a_usage.data() + l * g.n_expert;
-                const int32_t* r = a_res.data() + l * g.n_expert;
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    // STRATA_ADAPT_SSD_BOOST=B (opt-in, default 1): a candidate the RAM copy lacks counts B times, as each of its misses is a file read
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(a_ssd_boost != 1.0f && !src.has_resident(l, e) ? u[e] * a_ssd_boost : u[e], e); }
-                    else vict.emplace_back(u[e], e);
+                for (const int32_t l : layers) {
+                    const size_t base = (size_t) l * (size_t) g.n_expert;
+                    const float* u = a_usage.data() + base;
+                    const int32_t* r = a_res.data() + base;
+                    for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                        const int32_t rk = profile_rank[base + (size_t) e];
+                        // STRATA_ADAPT_SSD_BOOST=B (opt-in, default 1): a candidate the RAM copy lacks counts B times, as each of its misses is a file read
+                        if (r[e] < 0) {
+                            if (u[e] >= a_cand_floor && !helper_holds(l, e))
+                                cand.push_back({a_ssd_boost != 1.0f && !src.has_resident(l, e) ? u[e] * a_ssd_boost : u[e], rk, l, e});
+                        } else if (!allow_cross || xc_st->slot_room(r[e]) >= min_room) {
+                            vict.push_back({u[e], rk, l, e});
+                        }
+                    }
                 }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                if (cand.empty() || vict.empty()) return;
+                std::sort(cand.begin(), cand.end(), [](const Entry& a, const Entry& b) {
+                    return a.u != b.u ? a.u > b.u : a.rank < b.rank;
+                });
                 const size_t nc = std::min(cand.size(), vict.size());
                 std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
+                                  [](const Entry& a, const Entry& b) {
+                                      return a.u != b.u ? a.u < b.u : a.rank > b.rank;
+                                  });
                 for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
-                    all.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    if (cand[i].u < vict[i].u + a_eff_min_gain) break;
+                    all.push_back({cand[i].u - vict[i].u, cand[i].layer, vict[i].layer, cand[i].e, vict[i].e});
+                }
+            };
+            if (allow_cross) {
+                std::map<std::pair<int, uint64_t>, std::vector<int32_t>> pools;
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const int stn = multi_gpu ? stage_of(l) : 0;
+                    pools[{stn, (uint64_t) lay.blob_bytes(l)}].push_back((int32_t) l);
+                }
+                for (const auto& [key, layers] : pools) {
+                    const strata::core::ExpertCache* xc_st = ahomes[(size_t) key.first].cache;
+                    score_pool(layers, xc_st, key.second + (uint64_t) xc_st->slot_guard());
+                }
+            } else {
+                std::vector<int32_t> one(1);
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    one[0] = (int32_t) l;
+                    const int stn = multi_gpu ? stage_of(l) : 0;
+                    score_pool(one, ahomes[(size_t) stn].cache, 0);
                 }
             }
             std::sort(all.begin(), all.end(), [](const C& a, const C& b) { return a.gain > b.gain; });
             aswaps.clear();
             for (const C& c : all) {
-                if ((int64_t) aswaps.size() >= a_cap) break;
-                const int32_t slot = a_res[(size_t) c.layer * g.n_expert + c.out];
+                if ((int64_t) aswaps.size() >= a_eff_cap) break;
+                const int32_t slot = a_res[(size_t) c.out_layer * g.n_expert + c.out];
                 if (slot < 0) continue;
                 // an exchange (as resident_stage_swaps): `in` from the RAM copy, `out` held by its slot alone takes its
                 // place there; otherwise `out` is in the copy already (the lend region) or `in` is not (a RAM budget)
-                const bool x = !a_arena && src.has_resident(c.layer, c.in) && !src.has_resident(c.layer, c.out);
-                aswaps.push_back({c.layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) aswaps.size(), x,
+                const bool x = !a_arena && src.has_resident(c.layer, c.in) && !src.has_resident(c.out_layer, c.out);
+                aswaps.push_back({c.layer, c.out_layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) aswaps.size(), x,
                                   nullptr});
             }
         };
@@ -13912,12 +14289,16 @@ int main(int argc, char** argv) {
                 if (a_err.load()) return false;
                 switch (astate) {
                 case AState::Idle:
-                    if (drain || a_win - a_last < (int64_t) o.adapt_every) return true;
+                    if (drain || a_win - a_last < (int64_t) adapt_eff_every(a_win)) return true;
                     a_last = a_win;
                     ++a_rounds;
                     a_t0 = Clock::now();
                     {
                         const AtT at{at_snap};
+                        const bool cold_burst = adapt_sample_cold_burst();
+                        a_cand_floor = std::max(1.0f, 0.55f * win_tok_ema);
+                        a_eff_min_gain = o.adapt_min_gain * std::max(0.5f, win_tok_ema / 2.5f);
+                        a_eff_cap = (a_arena && cold_burst) ? std::max<int64_t>(a_cap, 256) : a_cap;
                         a_usage = drive.d.usage;
                         a_res = host_res;
                         // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
@@ -13955,7 +14336,7 @@ int main(int argc, char** argv) {
                     size_t k = 0;
                     for (size_t i = 0; i < aswaps.size(); ++i) {
                         const ASwap w = aswaps[i];
-                        const size_t out = (size_t) w.layer * g.n_expert + w.out;
+                        const size_t out = (size_t) w.out_layer * g.n_expert + w.out;
                         if (host_res[out] != w.slot) continue;   // the table moved since the snapshot: not this one
                         if (w.exchange && !src.stage_exchange(w.layer, w.in, w.out, w.j)) {
                             std::fprintf(stderr, "strata serve: adaptive tier: stage_exchange refused layer %d in %d out %d\n",
@@ -13963,7 +14344,7 @@ int main(int argc, char** argv) {
                             return false;
                         }
                         host_res[out] = strata::core::kNotResident;   // the CPU computes it from the next window on
-                        srcp->prefetch(w.layer, w.out);
+                        srcp->prefetch(w.out_layer, w.out);
                         aswaps[k++] = w;
                     }
                     aswaps.resize(k);
@@ -15021,11 +15402,13 @@ int main(int argc, char** argv) {
                 ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
             }
             const Clock::time_point w0 = Clock::now();
+            drive.d.defer_usage = false;
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
             }
             const Clock::time_point w1 = Clock::now();
+            note_win_tokens(S);
             if (!in_prompt_read) pcie_auto_step(o.pcie_frac);
             else pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);
             // The adaptive VRAM tier, as the solo loop runs it: every --adapt-every windows, on a thread beside the commit and
@@ -15039,8 +15422,11 @@ int main(int argc, char** argv) {
                 bool ok = true;
                 ~AdaptRun() { if (th.joinable()) th.join(); }   // an error return below still joins it
             } adapt_run;
-            if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
-                adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
+            if (!drive.d.usage.empty() && !ajob && !in_prompt_read) {
+                const int64_t bw = ++ba_window;
+                if ((bw % adapt_eff_every(bw)) == 0 && pending.empty())
+                    adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
+            }
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
@@ -15646,9 +16032,11 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     drive.d.failed = false;
+                    drive.d.defer_usage = false;
                     apply_pending(false);
                 }
                 PGroup& G = pg[(size_t) pick];
+                if (k == 0) note_win_tokens(G.S);
                 strata::core::progress().busy.store(true);
                 if (batch_telemetry_enabled) stage_in_flight.launch(k, Clock::now());
                 if (k == 0) {   // the penalised slots' reply tails for the group's rows (the last stage draws them)
@@ -17409,6 +17797,7 @@ int main(int argc, char** argv) {
             };
             // tokens [a, b) through the windows: commit all of them, then give the draft layer their residuals
             auto read_windows = [&](int64_t a, int64_t b, std::string& e) -> bool {
+                drive.d.defer_usage = false;
                 // STRATA_DF2_ROOM_MIN / _HEAD: the room closes before the first window runs (a window reads the output head; its rows follow the held ones)
                 if (df2_room_open && !df2_room_finish("windows", true, e)) return false;
                 if (mtp_room_open && pr_chunk_on && !mtp_room_finish("windows", e)) return false;   // STRATA_MTP_ROOM_CHUNK
@@ -17441,6 +17830,7 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
+                    drive.d.defer_usage = false;
                     if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
@@ -17498,6 +17888,64 @@ int main(int argc, char** argv) {
             static const bool refill_parts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
             auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
                 tr("refill start", (long long) p.lent.size());
+                // Smart lent-slot refill (0.0 ms extra latency): if prefill routing counts show a hotter non-resident
+                // expert in the SAME layer (matching blob_bytes / slot_room 100%), DMA it directly into the lent slot
+                // instead of restoring the stale pre-prompt expert.  Preserves complement RAM invariants.
+                static const bool prefill_warm_on = [] {
+                    const char* v = std::getenv("STRATA_PREFILL_WARM");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                if (prefill_warm_on && !p.lent.empty() && !drive.d.usage.empty() &&
+                    o.adapt_every > 0 && o.adapt_every < 10000 && o.adapt_swaps > 0 && !p.cache->sealed()) {
+                    const auto& pcounts = !p.sp->last_prompt_counts().empty() ? p.sp->last_prompt_counts() : sp.last_prompt_counts();
+                    if (pcounts.size() == (size_t) (g.n_layers * g.n_expert)) {
+                        const bool check_comp = (srcp == &src && src.complement_ready());
+                        std::map<int64_t, std::vector<size_t>> by_layer;
+                        for (size_t li = 0; li < p.lent.size(); ++li)
+                            by_layer[(int64_t) p.lent[li].first / g.n_expert].push_back(li);
+                        std::vector<uint8_t> in_lent((size_t) g.n_expert, 0);
+                        std::vector<size_t> pool;
+                        std::vector<int32_t> hot_nonres;
+                        for (const auto& [l, idxs] : by_layer) {
+                            if (l < p.lb || l >= p.le) continue;
+                            const size_t base = (size_t) (l * g.n_expert);
+                            std::fill(in_lent.begin(), in_lent.end(), 0);
+                            pool.clear();
+                            for (const size_t li : idxs) {
+                                const int32_t e_old = (int32_t) (p.lent[li].first % g.n_expert);
+                                in_lent[(size_t) e_old] = 1;
+                                if (!check_comp || src.has_resident(l, e_old)) pool.push_back(li);
+                            }
+                            if (pool.empty()) continue;
+                            hot_nonres.clear();
+                            for (int32_t ex = 0; ex < (int32_t) g.n_expert; ++ex) {
+                                if (in_lent[(size_t) ex] || host_res[base + (size_t) ex] >= 0) continue;
+                                if (pcounts[base + (size_t) ex] == 0) continue;
+                                if ((peer.valid() && peer.has(l, ex)) || (remote_opt && remote_opt->owns(l, ex)) ||
+                                    helper_holds(l, ex)) continue;
+                                hot_nonres.push_back(ex);
+                            }
+                            if (hot_nonres.empty()) continue;
+                            std::sort(pool.begin(), pool.end(), [&](size_t a, size_t b) {
+                                const size_t ia = (size_t) p.lent[a].first, ib = (size_t) p.lent[b].first;
+                                if (pcounts[ia] != pcounts[ib]) return pcounts[ia] < pcounts[ib];
+                                return profile_rank[ia] > profile_rank[ib];
+                            });
+                            std::sort(hot_nonres.begin(), hot_nonres.end(), [&](int32_t a, int32_t b) {
+                                const size_t ia = base + (size_t) a, ib = base + (size_t) b;
+                                if (pcounts[ia] != pcounts[ib]) return pcounts[ia] > pcounts[ib];
+                                return profile_rank[ia] < profile_rank[ib];
+                            });
+                            const size_t nswap = std::min(pool.size(), hot_nonres.size());
+                            for (size_t j = 0; j < nswap; ++j) {
+                                const size_t i_old = (size_t) p.lent[pool[j]].first;
+                                const size_t i_hot = base + (size_t) hot_nonres[j];
+                                if (pcounts[i_hot] <= pcounts[i_old]) break;
+                                p.lent[pool[j]].first = (int32_t) i_hot;
+                            }
+                        }
+                    }
+                }
                 const strata::core::OnDevice on(p.dev);
                 if (refill_pinned_threads() > 0 && !refill_parts && !refill_blocking() && pf_parts.size() == 1 &&
                     srcp == &src) {   // STRATA_REFILL_PINNED (fork): see refill_pinned
@@ -18728,6 +19176,37 @@ int main(int argc, char** argv) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
+            // Seed adaptive usage with normalized prefill heat from each stage's prompt routing counts, then clear.
+            if (!drive.d.usage.empty()) {
+                static const bool prefill_warm_on = [] {
+                    const char* v = std::getenv("STRATA_PREFILL_WARM");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                if (prefill_warm_on) {
+                    auto seed_range = [&](const std::vector<uint32_t>& cnts, int64_t lb, int64_t le) {
+                        if (cnts.size() != (size_t) (g.n_layers * g.n_expert)) return;
+                        for (int64_t l = lb; l < le; ++l) {
+                            const size_t base = (size_t) (l * g.n_expert);
+                            uint32_t max_c = 0;
+                            for (int64_t ex = 0; ex < g.n_expert; ++ex)
+                                if (cnts[base + (size_t) ex] > max_c) max_c = cnts[base + (size_t) ex];
+                            if (max_c == 0) continue;
+                            const float scale = 3.0f / std::max(1.0f, (float) max_c);
+                            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                                const uint32_t c = cnts[base + (size_t) ex];
+                                if (c > 0) drive.d.usage[base + (size_t) ex] += std::min(4.0f, (float) c * scale);
+                            }
+                        }
+                    };
+                    seed_range(sp.last_prompt_counts(), 0, multi_gpu ? split_at[0] : g.n_layers);
+                    for (const auto& st : stages) {
+                        const auto& sc = !st->sp.last_prompt_counts().empty() ? st->sp.last_prompt_counts() : sp.last_prompt_counts();
+                        seed_range(sc, st->lb, st->le);
+                    }
+                }
+            }
+            sp.clear_prompt_counts();
+            for (auto& st : stages) st->sp.clear_prompt_counts();
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
             if (df2_room_open && df2_room_close("prompt done", true) != 0) return 1;
             if (head_restore() != 0) return 1;
@@ -19063,7 +19542,7 @@ int main(int argc, char** argv) {
                     }
                     if (pl_adapt_thr.joinable()) return true;   // still adapting
                     pl_apply();
-                    if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
+                    if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % adapt_eff_every(rounds)) == 0 && pending.empty() &&
                         !exch_wait) {
                         pl_adapt_done = false;
                         pl_adapt_thr = std::thread([&] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(); pl_adapt_done = true; });
@@ -19110,6 +19589,7 @@ int main(int argc, char** argv) {
                     }
                 };
                 const Clock::time_point pl_t0 = Clock::now();
+                drive.d.defer_usage = false;
                 for (int st = 0; st < 2; ++st)
                     for (int par = 0; par < 2; ++par) g_pl_diag.v[st][par] = PV[st][par];
                 strata::core::diag_pipeline_fn().store(&pl_diag_print);
@@ -19901,6 +20381,8 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+                drive.d.defer_usage = (o.spec >= 2 && !drive.d.usage.empty());
+                if (drive.d.defer_usage) drive.d.clear_deferred_usage();
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
@@ -19931,6 +20413,8 @@ int main(int argc, char** argv) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     }) - 1;
 #endif
+                if (drive.d.defer_usage) drive.d.tally_committed_usage(a + 1, g.n_expert_used);
+                note_win_tokens(a + 1);
                 // STRATA_WINDOW_TRACE=<path> (measurement only): one text line per decode window, in the order of STRATA_ROUTE_TRACE's
                 // layer-0 records: microseconds, 1 for a request's first window, merged, T, accepted, the input tokens, the output after them
                 static std::FILE* wtrace = [] {
@@ -19956,7 +20440,7 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !ajob && ((rounds + 1) % o.adapt_iv(rounds)) == 0)
+                if (!drive.d.usage.empty() && !ajob && ((rounds + 1) % adapt_eff_every(rounds)) == 0)
                     adapt_thr = std::thread([&] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
@@ -20718,6 +21202,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- plan v0.3 P5: the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop
+    std::vector<uint32_t> prompt_counts_saved;
     // then starts at the last prompt position, whose prediction is the first generated token.
     int64_t pos_start = 0;
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
@@ -20860,9 +21345,65 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        prompt_counts_saved = prefill.last_prompt_counts();
+        prefill.clear_prompt_counts();
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
+            // Smart lent-slot refill (0.0 ms extra latency): replace cold lent experts with hotter non-resident
+            // experts in the SAME layer from prefill routing counts, preserving complement RAM invariants.
+            static const bool prefill_warm_on = [] {
+                const char* v = std::getenv("STRATA_PREFILL_WARM");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (prefill_warm_on && o.adapt_every > 0 && o.adapt_every < 10000 && o.adapt_swaps > 0 &&
+                !xcache.sealed() && prompt_counts_saved.size() == (size_t) (g.n_layers * g.n_expert)) {
+                const bool check_comp = (srcp == &src && src.complement_ready());
+                std::map<int64_t, std::vector<size_t>> by_layer;
+                for (size_t li = 0; li < lent.size(); ++li)
+                    by_layer[(int64_t) lent[li].first / g.n_expert].push_back(li);
+                std::vector<uint8_t> in_lent((size_t) g.n_expert, 0);
+                std::vector<size_t> pool;
+                std::vector<int32_t> hot_nonres;
+                for (const auto& [l, idxs] : by_layer) {
+                    const size_t base = (size_t) (l * g.n_expert);
+                    std::fill(in_lent.begin(), in_lent.end(), 0);
+                    pool.clear();
+                    for (const size_t li : idxs) {
+                        const int32_t e_old = (int32_t) (lent[li].first % g.n_expert);
+                        in_lent[(size_t) e_old] = 1;
+                        if (!check_comp || src.has_resident(l, e_old)) pool.push_back(li);
+                    }
+                    if (pool.empty()) continue;
+                    hot_nonres.clear();
+                    for (int32_t ex = 0; ex < (int32_t) g.n_expert; ++ex) {
+                        if (in_lent[(size_t) ex] || host_res[base + (size_t) ex] >= 0) continue;
+                        if (prompt_counts_saved[base + (size_t) ex] == 0) continue;
+                        if (helper_holds(l, ex)) continue;
+                        hot_nonres.push_back(ex);
+                    }
+                    if (hot_nonres.empty()) continue;
+                    std::sort(pool.begin(), pool.end(), [&](size_t a, size_t b) {
+                        const size_t ia = (size_t) lent[a].first, ib = (size_t) lent[b].first;
+                        if (prompt_counts_saved[ia] != prompt_counts_saved[ib])
+                            return prompt_counts_saved[ia] < prompt_counts_saved[ib];
+                        return profile_rank[ia] > profile_rank[ib];
+                    });
+                    std::sort(hot_nonres.begin(), hot_nonres.end(), [&](int32_t a, int32_t b) {
+                        const size_t ia = base + (size_t) a, ib = base + (size_t) b;
+                        if (prompt_counts_saved[ia] != prompt_counts_saved[ib])
+                            return prompt_counts_saved[ia] > prompt_counts_saved[ib];
+                        return profile_rank[ia] < profile_rank[ib];
+                    });
+                    const size_t nswap = std::min(pool.size(), hot_nonres.size());
+                    for (size_t j = 0; j < nswap; ++j) {
+                        const size_t i_old = (size_t) lent[pool[j]].first;
+                        const size_t i_hot = base + (size_t) hot_nonres[j];
+                        if (prompt_counts_saved[i_hot] <= prompt_counts_saved[i_old]) break;
+                        lent[pool[j]].first = (int32_t) i_hot;
+                    }
+                }
+            }
             for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
                 const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
@@ -21234,7 +21775,27 @@ int main(int argc, char** argv) {
         const int64_t files0 = src.file_reads(), ram0 = src.ram_reads();
         const uint64_t fbytes0 = src.file_blob_bytes(), fall0 = src.file_read_bytes();
         const double fms0 = src.file_ms();
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (o.adapt_every > 0 && o.adapt_swaps > 0) {
+            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+            static const bool prefill_warm_on = [] {
+                const char* v = std::getenv("STRATA_PREFILL_WARM");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (prefill_warm_on && prompt_counts_saved.size() == (size_t) (g.n_layers * g.n_expert)) {
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const size_t base = (size_t) (l * g.n_expert);
+                    uint32_t max_c = 0;
+                    for (int64_t ex = 0; ex < g.n_expert; ++ex)
+                        if (prompt_counts_saved[base + (size_t) ex] > max_c) max_c = prompt_counts_saved[base + (size_t) ex];
+                    if (max_c == 0) continue;
+                    const float scale = 3.0f / std::max(1.0f, (float) max_c);
+                    for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                        const uint32_t c = prompt_counts_saved[base + (size_t) ex];
+                        if (c > 0) drive.d.usage[base + (size_t) ex] += std::min(4.0f, (float) c * scale);
+                    }
+                }
+            }
+        }
         // before every window: the device's table follows the host's (the tier's evictions while its copies are in
         // flight - see the serve path); the hook's captures live in this block, so it is taken off the verifier when the
         // block ends
@@ -21330,9 +21891,28 @@ int main(int argc, char** argv) {
                 drive.d.res_dirty_idx.clear();
             }
         };
-        // Plan v0.3 P6: the VRAM tier follows the conversation.  Candidates are missing experts routed at least
-        // twice (decayed); each is paired with its layer's least-routed resident expert and swapped when it was
-        // routed clearly more often.  Copies run between rounds, when the GPU is idle.
+        // Plan v0.3 P6: the VRAM tier follows the conversation.  Window-normalized candidate floor and gain threshold,
+        // cold-start burst swaps, profile-rank victim tie-breaking, and cross-layer size-class pooling (when not in
+        // complement RAM exchange mode).
+        float win_tok_ema = std::max(1.0f, (float) std::max(1, o.spec));
+        auto note_win_tokens = [&](int n_tok) {
+            win_tok_ema = 0.85f * win_tok_ema + 0.15f * (float) std::max(1, n_tok);
+        };
+        int64_t adapt_rounds_seen = 0;
+        int64_t adapt_prev_hits = drive.d.cache_hits;
+        int64_t adapt_prev_cpu = drive.d.multi_entries;
+        int64_t adapt_prev_off = drive.d.offload_entries;
+        double adapt_recent_hr = 1.0;
+        auto adapt_eff_every = [&](int64_t rnds) -> int {
+            if (!o.adapt_every_given && o.expert_profile.empty() && o.adapt_every > 2 &&
+                (adapt_rounds_seen < 24 || adapt_recent_hr < 0.65))
+                return 2;
+            return o.adapt_iv(rnds);
+        };
+        static const bool cross_layer_adapt = [] {
+            const char* v = std::getenv("STRATA_ADAPT_CROSS_LAYER");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
         auto adapt = [&]() -> bool {
             const Clock::time_point ta = Clock::now();
             ++adapt_rounds;
@@ -21347,30 +21927,68 @@ int main(int argc, char** argv) {
                 return true;   // the previous swaps are still in flight
             }
             if (trace_adapt) std::fprintf(stderr, "strata: ADAPT round=%lld considering\n", (long long) adapt_rounds);
-            struct Swap { float gain; int32_t layer, in, out; };
+            const int64_t dh = drive.d.cache_hits - adapt_prev_hits;
+            const int64_t dm = (drive.d.multi_entries - adapt_prev_cpu) + (drive.d.offload_entries - adapt_prev_off);
+            adapt_prev_hits = drive.d.cache_hits;
+            adapt_prev_cpu = drive.d.multi_entries;
+            adapt_prev_off = drive.d.offload_entries;
+            if (dh + dm >= 64) adapt_recent_hr = (double) dh / (double) (dh + dm);
+            const bool cold_burst = (adapt_rounds_seen < 24) || (dh + dm >= 64 && adapt_recent_hr < 0.65);
+            ++adapt_rounds_seen;
+            const float cand_floor = std::max(1.0f, 0.55f * win_tok_ema);
+            const float eff_min_gain = o.adapt_min_gain * std::max(0.5f, win_tok_ema / 2.5f);
+            const int eff_swaps = cold_burst ? std::max(o.adapt_swaps, 256) : o.adapt_swaps;
+            struct Swap { float gain; int32_t layer, in, out, out_layer; };
+            struct Entry { float u; int32_t rank, layer, e; };
             std::vector<Swap> swaps;
-            std::vector<std::pair<float, int32_t>> cand, vict;
-            for (int64_t l = 0; l < g.n_layers; ++l) {
+            std::vector<Entry> cand, vict;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            const bool allow_cross = cross_layer_adapt && !src.complement_ready();
+            auto score_pool = [&](const std::vector<int32_t>& layers, uint64_t min_room) {
                 cand.clear();
                 vict.clear();
-                const float* u = drive.d.usage.data() + l * g.n_expert;
-                const int32_t* r = host_res.data() + l * g.n_expert;
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
+                for (const int32_t l : layers) {
+                    const size_t base = (size_t) l * (size_t) g.n_expert;
+                    const float* u = drive.d.usage.data() + base;
+                    const int32_t* r = host_res.data() + base;
+                    for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                        const int32_t rk = profile_rank[base + (size_t) e];
+                        if (r[e] < 0) {
+                            if (u[e] >= cand_floor && !helper_holds(l, e)) cand.push_back({u[e], rk, l, e});
+                        } else if (!allow_cross || xcache.slot_room(r[e]) >= min_room) {
+                            vict.push_back({u[e], rk, l, e});
+                        }
+                    }
                 }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                if (cand.empty() || vict.empty()) return;
+                std::sort(cand.begin(), cand.end(), [](const Entry& a, const Entry& b) {
+                    return a.u != b.u ? a.u > b.u : a.rank < b.rank;
+                });
                 const size_t nc = std::min(cand.size(), vict.size());
                 std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
+                                  [](const Entry& a, const Entry& b) {
+                                      return a.u != b.u ? a.u < b.u : a.rank > b.rank;
+                                  });
                 for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + 1.5f) break;
-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    if (cand[i].u < vict[i].u + eff_min_gain) break;
+                    swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});
+                }
+            };
+            if (allow_cross) {
+                std::map<uint64_t, std::vector<int32_t>> pools;
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    pools[(uint64_t) lay.blob_bytes(l)].push_back((int32_t) l);
+                for (const auto& [bb, layers] : pools)
+                    score_pool(layers, bb + (uint64_t) xcache.slot_guard());
+            } else {
+                std::vector<int32_t> one(1);
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    one[0] = (int32_t) l;
+                    score_pool(one, 0);
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if ((int) swaps.size() > eff_swaps) swaps.resize((size_t) eff_swaps);
             // this (non-serve) path refills CUDA0's cache only, so its copies back read CUDA0's cache too
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps,
                                       [&](int64_t) -> SwapHome { return {&xcache, adapt_stream, -1}; })) {
@@ -21391,7 +22009,7 @@ int main(int argc, char** argv) {
             std::vector<const void*> cp_src;
             std::vector<size_t> cp_bytes;
             for (const Swap& s : swaps) {
-                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
+                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.out_layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
                 const uint8_t* b = srcp->blob_stable(s.layer, s.in);
                 nib::guard_raw(s.layer, "the adaptive refill's copy in");
@@ -21410,11 +22028,11 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
-                srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
+                srcp->prefetch(s.out_layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
             }
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
+                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.out_layer * g.n_expert + s.out));
                 drive.d.res_dirty = true;
             }
             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
@@ -21734,6 +22352,8 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
+            drive.d.defer_usage = (o.spec >= 2 && !drive.d.usage.empty());
+            if (drive.d.defer_usage) drive.d.clear_deferred_usage();
             if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
@@ -21773,6 +22393,8 @@ int main(int argc, char** argv) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            if (drive.d.defer_usage) drive.d.tally_committed_usage(a + 1, g.n_expert_used);
+            note_win_tokens(a + 1);
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
                 first_window = false;
@@ -21792,7 +22414,7 @@ int main(int argc, char** argv) {
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             std::thread adapt_thr;
             bool adapt_ok = true;
-            if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0)
+            if (!drive.d.usage.empty() && ((rounds + 1) % adapt_eff_every(rounds)) == 0)
                 adapt_thr = std::thread([&] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
             strata::core::progress_at("spec loop: commit", (int64_t) T);
             if (!ver.commit(a + 1, err)) {

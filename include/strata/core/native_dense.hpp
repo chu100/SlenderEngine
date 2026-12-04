@@ -42,6 +42,9 @@ public:
     static bool keep_unquantized_ple_key(const std::string& pack_dir, std::set<std::string>& skip, std::string& err);
     /// STRATA_HC_Q8=1: the hyper-connection down / up projections of the layers live only as Q8_0 (the bf16 copy is not
     /// loaded: `add_hc_skip` puts their rows in the arena's skip set, `load` quantizes them from the pack file).
+    /// `set_hc_q8_auto` sets the programmatic default when STRATA_HC_Q8 is unset / "auto" (STRATA_HC_Q8=0 always
+    /// forces off; STRATA_HC_Q8=1 always forces on).
+    static void set_hc_q8_auto(bool on);
     static bool hc_q8_requested();
     static bool add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip);
     /// A projection's bf16 values for a path that has no Q8 kernel (the prompt path's GEMMs, the single-token read): the
@@ -63,7 +66,9 @@ private:
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
-    void* arena_ = nullptr;          // STRATA_DENSE_ARENA=1: one allocation the matrices are carved from (weights_ holds pointers into it)
+    void* arena_ = nullptr;          // STRATA_DENSE_ARENA (default ON on CUDA): one allocation the matrices are carved from (weights_ holds pointers into it)
     uint64_t arena_bytes_ = 0;
+    void* hc_arena_ = nullptr;       // STRATA_HC_Q8: one contiguous allocation all hc_q8 weights and dequant scratches are carved from
+    uint64_t hc_arena_bytes_ = 0;
 };
 } // namespace strata::core

@@ -10,9 +10,9 @@
 // the serial windows with the slots' drafts (the 0.1.42/0.1.43 behaviour).  A number or `auto` given on the command line
 // is honoured as before.
 //
-// The pipelined path starts no round of the adaptive VRAM tier on its own (the serial batch windows start one every
-// `--adapt-every` windows): opt-in, STRATA_PIPE_ADAPT_EVERY=N lets it run one after every N group windows, once the groups
-// in flight have finished (pipe_adapt_every / pipe_adapt_due below).
+// The pipelined path runs an adaptive VRAM tier round after every STRATA_PIPE_ADAPT_EVERY group windows (default 8;
+// opt-out via STRATA_PIPE_ADAPT_EVERY=0), once the groups in flight have finished (pipe_adapt_every / pipe_adapt_due
+// below).
 //
 // Pure (no GPU, no environment read): generate.cpp passes in what it knows.
 #pragma once
@@ -21,10 +21,13 @@
 
 namespace strata::program::batch_groups {
 
-/// STRATA_PIPE_ADAPT_EVERY's value -> the interval in group windows; 0 (off: the pipelined path adapts nothing, as before)
-/// when unset, empty, not a number, 0 or negative.
+/// Default interval in group windows for pipelined multi-GPU batch adaptation when STRATA_PIPE_ADAPT_EVERY is unset.
+inline constexpr int kDefaultPipeAdaptEvery = 8;
+
+/// STRATA_PIPE_ADAPT_EVERY's value -> the interval in group windows; defaults to kDefaultPipeAdaptEvery (8) when unset
+/// or empty, and 0 (off) when explicitly set to 0, negative, or non-numeric (e.g. "0" or "off").
 inline int pipe_adapt_every(const char* value) {
-    if (value == nullptr) return 0;
+    if (value == nullptr || value[0] == '\0') return kDefaultPipeAdaptEvery;
     const int n = std::atoi(value);
     return n > 0 ? n : 0;
 }

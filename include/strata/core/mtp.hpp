@@ -80,6 +80,8 @@ public:
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
+    /// The VRAM held by this drafter's own draft head subset (`dhead_`), in bytes (0 if unowned / full head).
+    uint64_t draft_head_bytes() const { return owns_draft_head_ ? dhead_bytes_ : 0; }
 
     /// THE PROMPT ROOM (STRATA_MTP_ROOM_MIN).  The layer's 512 routed experts (708 MB) are read by the DECODE alone:
     /// `record_rest` is their only reader, and every prompt pass - the capture's K/V (record_front) and the prompt
@@ -252,7 +254,7 @@ private:
     cudaGraphExec_t step_exec_[9] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
-    bool setup_coupled(std::string& err);
+    bool setup_coupled(std::string& err, const MtpDrafter* shared = nullptr);
     cudaGraphExec_t round_exec_c_[9] = {};
     cudaGraphExec_t step_exec_c_[9] = {};
     bool coupled_ok_ = false, coupled_active_ = false;
@@ -284,8 +286,10 @@ private:
     std::string vocab_file() const { return dvocab_path_.empty() ? rt_dir_ + "/draft_vocab.bin" : dvocab_path_; }
     /// a projection's weights for the draft layer's own pass: the Q4_0 copy under --mtp-q4, else the Q8_0 original
     const void* wq(const char* name, int& type) const;
+    bool upload_dense(const std::vector<uint8_t>& blob, std::string& err);
     bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);
-    bool make_q4_head(std::string& err);
+    bool build_q4_head(const NativeHead* head, const std::vector<uint8_t>& raw, std::string& err);
+    void copy_arena_from(const MtpDrafter& src);
     void record_top2(int j);
     std::vector<int32_t> top2_, dvocab_host_;
     std::vector<float> lg_host_;
@@ -327,10 +331,19 @@ private:
     void* experts_host_ = nullptr;
     uint64_t experts_host_bytes_ = 0;
     bool experts_lent_ = false;
-    // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
+    // Slot drafters borrow immutable weights, head, and (when running sequentially on the same stream) transient scratch.
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;
+    bool owns_arena_ = true;
+    bool owns_stream_ = true;
+    bool owns_head_logits_ = true;
+    bool owns_dinv_ = true;
+    bool ident_shared_mutable_ = false;      ///< shared->ident_ is mutated by window_ids while this drafter has window_ == 0
     bool dhead_plain_ = false;               ///< the subset is the main head's rows as gathered (no Q4_0 copy, no repack)
+    uint64_t dense_bytes_ = 0;
+    uint64_t dense4_bytes_ = 0;
+    uint64_t dhead_bytes_ = 0;
+    int64_t head_logits_nv_ = 0;
     void* state_arena_ = nullptr;
     QsaState st_;
     void* arena_ = nullptr;

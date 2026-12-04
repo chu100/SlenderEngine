@@ -209,8 +209,10 @@ int main() {
     }
 
     // STRATA_PIPE_ADAPT_EVERY
-    check(bg::pipe_adapt_every(nullptr) == 0 && bg::pipe_adapt_every("") == 0 && bg::pipe_adapt_every("0") == 0,
-          "pipe adapt: unset, empty or 0 is off");
+    check(bg::pipe_adapt_every(nullptr) == bg::kDefaultPipeAdaptEvery &&
+          bg::pipe_adapt_every("") == bg::kDefaultPipeAdaptEvery &&
+          bg::pipe_adapt_every("0") == 0,
+          "pipe adapt: unset/empty uses default (8); 0 is off");
     check(bg::pipe_adapt_every("-5") == 0 && bg::pipe_adapt_every("off") == 0, "pipe adapt: negative or not a number is off");
     check(bg::pipe_adapt_every("128") == 128 && bg::pipe_adapt_every("1") == 1, "pipe adapt: a positive number is the interval");
     {

@@ -29,6 +29,7 @@ struct AdaptAsyncAuto {
     bool peer = false;           ///< --peer-device
     bool remote_opt = false;     ///< --remote-expert-opt
     bool adapt_overlap = false;  ///< the opt-in STRATA_ADAPT_OVERLAP tier, which excludes the asynchronous one
+    bool resident_cpu_experts = false;  ///< --resident-experts / --resident-cpu-experts (RAM complement mode)
 };
 
 /// STRATA_ADAPT_ASYNC as the process sees it (-1 unset).
@@ -55,18 +56,20 @@ inline bool adapt_async_self_decides(const AdaptAsyncAuto& a, const char** why_n
     return true;
 }
 
-/// true: single-GPU CUDA `--serve --batch` with the resident expert arena defaults `--adapt-async 1` on directly.
+/// true: single-GPU CUDA `--serve --batch` with the resident expert arena or `--resident-experts` (RAM complement)
+/// defaults `--adapt-async 1` on directly.
 /// Measured in `--batch 12` (and `--batch-mtp`): blocking adapt stalls ~5.7 ms/window (~12% of wall time), whereas
 /// asynchronous adapt drops adapt wait to ~0.07 ms/window while maintaining 84-87% VRAM hits.
 /// Off switches: `--adapt-async 0`, `STRATA_ADAPT_ASYNC=0`.
-inline bool adapt_async_batch_default(const AdaptAsyncAuto& a, const char** why_not = nullptr) {
+inline bool adapt_async_batch_default(const AdaptAsyncAuto& a, const char** why_not = nullptr,
+                                      bool resident_cpu_experts = false) {
     auto no = [&](const char* why) { if (why_not != nullptr) *why_not = why; return false; };
     if (a.flag >= 0) return no("--adapt-async was given");
     if (a.env == 0) return no("STRATA_ADAPT_ASYNC=0");
     if (!a.cuda) return no("not a CUDA build");
     if (!a.serve) return no("it needs --serve");
     if (!a.adaptive) return no("the adaptive tier is off");
-    if (!a.arena) return no("not the expert arena");
+    if (!a.arena && !a.resident_cpu_experts && !resident_cpu_experts) return no("not the expert arena or --resident-experts");
     if (a.multi_gpu) return no("a layer split");
     if (a.pipeline_windows) return no("--pipeline-windows");
     if (!a.batch) return no("not --batch");

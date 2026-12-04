@@ -53,6 +53,7 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/routed_stream.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/p2p.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm120_series.hpp"
 
@@ -505,9 +506,16 @@ static void handoff_piece(int64_t T, int P, int i, int64_t& r0, int64_t& nr) {
 // (std::async started a thread per chunk: ~1 ms from the hand-off to the next stage's first call, measured with nsys).
 // The futures are the same (run_impl's result, or what it threw), so the chain's waits do not change.
 // (STRATA_HANDOFF_PIPE_WORKER=0: a thread per chunk again, for an A/B of the two halves.)
-static bool handoff_pipe_worker() {
+static bool handoff_worker_enabled() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HANDOFF_PIPE_WORKER"); return !e || std::atoi(e) != 0; }();
-    return handoff_pipe_pieces() > 0 && v;
+    return v;
+}
+static bool handoff_pipe_worker() {
+    return handoff_pipe_pieces() > 0 && handoff_worker_enabled();
+}
+static bool p2p_prefill_disabled() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_NO_P2P_PREFILL"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
 }
 struct HandWorker {
     std::mutex mu;
@@ -1298,6 +1306,17 @@ struct Prefill::Impl {
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
     float* hand[2] = {};
+    // direct P2P stage hand-off (CUDA, when p2p_verified(device, next->device) and VRAM allows; opt-out STRATA_NO_P2P_PREFILL=1):
+    // double-buffered device-resident hand-off buffers allocated on p2p_dst_dev so Stage i copies via cudaMemcpyPeerAsync
+    // instead of bouncing D2H + H2D through pinned host memory.
+    int p2p_dst_dev = -1;
+    int64_t p2p_hand_rows = 0;            // capacity of each p2p_hand[b] in rows (D floats per row)
+    bool p2p_hand_tried = false;          // attempted one-time setup for this stage -> next_ hop
+    float* p2p_hand[2] = {};              // device pointers on p2p_dst_dev
+    cudaEvent_t p2p_ready[2] = {};        // on `device`: peer copy into p2p_hand[b] completed
+    cudaEvent_t p2p_compute_done[2] = {}; // on `device`: chunk compute completed before peer copy (for on_stage_chunk)
+    cudaEvent_t p2p_consumed[2] = {};     // on `p2p_dst_dev`: next_ finished reading p2p_hand[b]
+    bool p2p_consumed_live[2] = {false, false};
     // STRATA_HANDOFF_PIPE: per hand-off buffer, "the chunk's work is done" and one "landed" event per piece
     int hand_pieces = 0;
     cudaEvent_t hand_done[2] = {};
@@ -1421,6 +1440,10 @@ void Prefill::reset() {
     release();
     impl_.reset(new Impl);
     stats_ = PrefillStats{};
+    last_prompt_counts_.clear();
+    hand_p2p_ = false;
+    hand_p2p_ready_ = nullptr;
+    hand_p2p_consumed_ = nullptr;
 }
 
 void Prefill::release() {
@@ -1433,6 +1456,22 @@ void Prefill::release() {
     for (int i = 0; i < RING_MAX; ++i) {
         if (impl_->copied[i]) cudaEventDestroy(impl_->copied[i]);
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
+    }
+    if (impl_->p2p_dst_dev >= 0) {
+        const core::OnDevice on_dst(impl_->p2p_dst_dev);
+        for (int b = 0; b < 2; ++b) {
+            if (impl_->p2p_hand[b]) { cudaFree(impl_->p2p_hand[b]); impl_->p2p_hand[b] = nullptr; }
+            if (impl_->p2p_consumed[b]) { cudaEventDestroy(impl_->p2p_consumed[b]); impl_->p2p_consumed[b] = nullptr; }
+        }
+        impl_->p2p_dst_dev = -1;
+        impl_->p2p_hand_rows = 0;
+    }
+    if (impl_->device >= 0) {
+        const core::OnDevice on_src(impl_->device);
+        for (int b = 0; b < 2; ++b) {
+            if (impl_->p2p_ready[b]) { cudaEventDestroy(impl_->p2p_ready[b]); impl_->p2p_ready[b] = nullptr; }
+            if (impl_->p2p_compute_done[b]) { cudaEventDestroy(impl_->p2p_compute_done[b]); impl_->p2p_compute_done[b] = nullptr; }
+        }
     }
     for (int b = 0; b < 2; ++b) {
         if (impl_->hand[b]) cudaFreeHost(impl_->hand[b]);
@@ -1543,6 +1582,18 @@ bool pf_wmma() {
     return on;
 #endif
 }
+// Whether gemm_iq_f16_grouped covers a native layer's gate/up (n_out = 2*n_ff, K = n_embd) and down (n_out = n_embd, K = n_ff).
+// Q2_0 (42) and IQ4_NL (20) have WK=128 paths (K % 128 == 0, e.g. n_ff = 640); every other dq_dispatch type (iq_supported:
+// IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0, ...) uses the WK=256 superblock path (K % 256 == 0, e.g. n_embd = 2048, n_ff = 512).
+bool wmma_layer_fits(int gt, int dt, int64_t n_embd, int64_t n_ff, size_t tail_off) {
+    if (tail_off != 0 || n_embd <= 0 || n_ff <= 0 || n_embd % 128 != 0 || (2 * n_ff) % 128 != 0) return false;
+    auto ok = [](int t, int64_t k) {
+        const bool small_k = (t == 42 || t == 20);
+        if (small_k ? (k % 128 != 0) : (k % 256 != 0 || !strata::kernels::iq_supported(t))) return false;
+        return strata::kernels::iq_row_bytes(t, k) > 0;
+    };
+    return ok(gt, n_embd) && ok(dt, n_ff);
+}
 const MmqPlan& mmq_plan() {
     static std::mutex mu;
     static MmqPlan plan;
@@ -1570,8 +1621,8 @@ const MmqPlan& mmq_plan() {
         const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
         // #420: a tile on every GPU for these shapes (gate+up: 2*n_ff rows, down: n_embd rows), else the FP16 path
         if (!mmq::fits(gt, n_ff2) || !mmq::fits(dt, n_embd)) {
-            // pf_wmma: a format dq_dispatch takes (IQ1_M, an IQ4_NL down) rides the MMQ grouping, computed by the WMMA tiles only
-            if (pf_wmma() && lay.native && (dt == 42 || dt == 20) && strata::kernels::iq_row_bytes(gt, n_embd) > 0) {
+            // pf_wmma: a format dq_dispatch takes (IQ1_M, Q2_0/IQ4_NL down, or any iq_supported format with K % 256 == 0) rides the MMQ grouping on WMMA tiles
+            if (pf_wmma() && lay.native && wmma_layer_fits(gt, dt, n_embd, n_ff, lay.fmt[(size_t) l].tail_off)) {
                 p.layer[(size_t) l] = 1;
                 p.wmma_only[(size_t) l] = 1;
                 p.any = true;
@@ -2809,14 +2860,14 @@ int64_t Prefill::stream_all_min_tokens() { return stream_all_min(); }
 // one only the experts it routes to: a tail of a few tokens is nearly free, and evening it out would add a full pass
 // (two RTX 4090, a prompt 25 tokens past 8192: 25% slower).  --calibrate tries it like the other values.
 namespace {
-double g_pipe = -1.0;       // --prefill-pipe; < 0: not given (STRATA_PREFILL_PIPE, else 0)
+double g_pipe = -1.0;       // --prefill-pipe; < 0: not given (STRATA_PREFILL_PIPE, else auto on multi-GPU)
 double g_pipe_req = -1.0;   // the `pipe=` request key; < 0: none
 double pipe_value() {
     if (g_pipe_req >= 0.0) return g_pipe_req;
     if (g_pipe >= 0.0) return g_pipe;
     static const double env = [] {
         const char* v = std::getenv("STRATA_PREFILL_PIPE");
-        return v != nullptr && v[0] != '\0' ? std::max(0.0, std::atof(v)) : 0.0;
+        return v != nullptr && v[0] != '\0' ? std::max(0.0, std::atof(v)) : -1.0;
     }();
     return env;
 }
@@ -2828,7 +2879,10 @@ namespace {
 // b/a in whole tokens: 0 for none (or NaN), at most 2^20 (llround of an infinity is undefined - `pipe=inf` parses)
 int64_t ratio_tokens(double ratio) { return ratio > 0.0 ? (int64_t) std::llround(std::min(ratio, 1048576.0)) : 0; }
 }  // namespace
-int64_t Prefill::pipe_key(double value) { return !(value > 0.0) ? -1 : value <= 1.0 ? 0 : ratio_tokens(value); }
+int64_t Prefill::pipe_key(double value) {
+    if (value < 0.0) return -2;   // auto multi-GPU pipeline balancing
+    return !(value > 0.0) ? -1 : value <= 1.0 ? 0 : ratio_tokens(value);
+}
 // In whole tokens (r rounded): integer sums and a 97/100 test, so a near-tie cannot fall one way in one build and the
 // other way in another (the same chunks as the double version for every whole r: an exact 97% is not better).
 int64_t Prefill::pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio) {
@@ -2866,10 +2920,40 @@ int Prefill::stage_count() const {
     for (const Prefill* p = next_; p != nullptr; p = p->next_) ++stages;
     return stages;
 }
+double Prefill::chain_residency() const {
+    int64_t total = 0, res = 0;
+    for (const Prefill* p = this; p != nullptr; p = p->next_) {
+        if (!p->impl_ || !p->impl_->g) continue;
+        const Impl& pm = *p->impl_;
+        const int64_t ne = pm.g->n_expert;
+        const int64_t lb = std::max<int64_t>(0, p->stage_lb_);
+        const int64_t le = p->stage_le_ > 0 ? std::min<int64_t>(pm.g->n_layers, p->stage_le_) : pm.g->n_layers;
+        for (int64_t l = lb; l < le; ++l) {
+            total += ne;
+            if (pm.src == nullptr) {
+                res += ne;
+            } else if (pm.host_res && pm.cache) {
+                const int32_t* row = pm.host_res + (size_t) l * (size_t) ne;
+                for (int64_t e = 0; e < ne; ++e)
+                    if (row[e] >= 0) ++res;
+            }
+        }
+    }
+    return total > 0 ? (double) res / (double) total : 0.0;
+}
 int64_t Prefill::plan_chunk(int64_t n) const {
     const double pipe = pipe_value();
     const int stages = stage_count();
-    if (pipe <= 0.0 || hand_in_ != nullptr || stages < 2) return 0;
+    if (hand_in_ != nullptr || stages < 2 || !impl_) return 0;
+    if (pipe == 0.0 || std::isnan(pipe)) return 0;   // explicitly disabled (--prefill-pipe 0 / STRATA_PREFILL_PIPE=0)
+    if (pipe < 0.0) {
+        // Auto-enabled multi-GPU pipeline chunk balancing when n_stages >= 2 and STRATA_PREFILL_PIPE is unset.
+        // Clamped to >= 512 tokens inside pipeline_chunk() so Tensor Core GEMMs stay saturated.
+        if (n < 1024) return 0;
+        const double res = chain_residency();
+        const double r_auto = 200.0 + 3000.0 * (1.0 - res);
+        return pipeline_chunk(n, impl_->T, stages, r_auto);
+    }
     return pipeline_chunk(n, impl_->T, stages, pipe > 1.0 ? pipe : 0.0);
 }
 void Prefill::force_chunk(int64_t chunk, bool single, bool planned) {
@@ -2881,8 +2965,9 @@ void Prefill::log_plan(int64_t n, int64_t chunk, int stages) {
     const double pipe = pipe_value();
     std::fprintf(stderr, "strata prefill: %lld tokens in %lld-token chunks over %d stages (--prefill-pipe %s)\n",
                  (long long) n, (long long) chunk, stages,
-                 pipe > 1.0 ? (std::to_string((long long) ratio_tokens(pipe)) + ": b/a").c_str()
-                            : "1: today's chunk count, evened out");
+                 pipe < 0.0 ? "auto"
+                            : pipe > 1.0 ? (std::to_string((long long) ratio_tokens(pipe)) + ": b/a").c_str()
+                                         : "1: today's chunk count, evened out");
 }
 int64_t Prefill::chain_experts_streamed() const {
     int64_t sum = 0;
@@ -3522,7 +3607,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const auto tsetup = Clock::now();
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
         // previous stage handed on
-        if (hand_in_ != nullptr && hand_ev_ != nullptr) {
+        if (hand_in_ != nullptr && hand_p2p_) {
+            // Direct P2P hand-off: hand_in_ is already resident on this stage's GPU.
+            // Wait for the previous stage's cudaMemcpyPeerAsync event, copy D2D into m.R, and release the slot.
+            bool ok = true;
+            if (c0 == 0 && hand_p2p_ready_ != nullptr)
+                ok = cudaStreamWaitEvent(m.cs, static_cast<cudaEvent_t>(const_cast<void*>(hand_p2p_ready_)), 0) == cudaSuccess;
+            if (ok)
+                ok = cudaMemcpyAsync(m.R, hand_in_ + (size_t) c0 * D, (size_t) T * D * 4,
+                                     cudaMemcpyDeviceToDevice, m.cs) == cudaSuccess;
+            if (ok && c0 + T >= n && hand_p2p_consumed_ != nullptr)
+                ok = cudaEventRecord(static_cast<cudaEvent_t>(hand_p2p_consumed_), m.cs) == cudaSuccess;
+            if (!ok) {
+                err = std::string("prefill: the layer split's P2P hand-off receive failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        } else if (hand_in_ != nullptr && hand_ev_ != nullptr) {
             // STRATA_HANDOFF_PIPE: each piece's upload waits on the GPU for its download on the stage before.  The
             // stage before split the chunk it handed on (n rows); one chunk here is all of it, otherwise (a smaller
             // chunk here) every piece is waited for before the one copy.
@@ -4940,6 +5041,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
                             ++m.cnt[(size_t) e];
                         }
+                        if (const size_t base = (size_t) l * (size_t) m.g->n_expert;
+                            base + (size_t) m.g->n_expert <= last_prompt_counts_.size()) {
+                            for (int32_t e = 0; e < m.g->n_expert; ++e)
+                                last_prompt_counts_[base + (size_t) e] += (uint32_t) m.cnt[(size_t) e];
+                        }
                         // STRATA_PREFILL_ROUTED_STREAM: this layer's routing to the issuer (it drops the unrouted entries
                         // it has not issued yet; the walk below gives every unrouted entry back without reading it)
                         if (rs_on) rs_gate.publish(l, m.cnt.data());
@@ -5146,12 +5252,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return true;
                             });
                         }
-                        // pf_wmma: this layer's groups on the FP16 tensor-core tiles (single GPU, native pack, Q2_0 / IQ4_NL down)
+                        // pf_wmma: this layer's groups on the FP16 tensor-core tiles (single GPU, native pack, Q2_0 / IQ4_NL or iq_supported with K % 256 == 0)
                         const bool wmma_l = use_mmq && pf_wmma() && !fused_l && on_peer.empty() && lay.native &&
-                                            (mmq_dt == 42 || mmq_dt == 20) && !lay.fmt[(size_t) l].tail_off &&
-                                            strata::kernels::iq_row_bytes(mmq_gt, N) > 0;
+                                            wmma_layer_fits(mmq_gt, mmq_dt, N, FF, lay.fmt[(size_t) l].tail_off);
                         if (use_mmq && mmq_plan().wmma_only[(size_t) l] && !wmma_l) {
-                            err = "prefill: an IQ1_M layer in the MMQ grouping needs the WMMA tiles, which this chunk cannot take";
+                            err = "prefill: a layer in the MMQ grouping needs the WMMA tiles, which this chunk cannot take";
                             return false;
                         }
                         const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, FF2, N) : 0;
@@ -6192,6 +6297,147 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         pt.mark(kPfStart, cs);
         if (next_ != nullptr) {
+#if STRATA_HAS_CUDA_P2P
+            if (!m.p2p_hand_tried) {
+                m.p2p_hand_tried = true;
+                if (next_->impl_ && !p2p_prefill_disabled()) {
+                    const int src_dev = m.device;
+                    const int dst_dev = next_->impl_->device;
+                    const size_t row_bytes = (size_t) D * sizeof(float);
+                    if (src_dev >= 0 && dst_dev >= 0 && row_bytes > 0 && m.T_max > 0 &&
+                        strata::core::p2p_verified(src_dev, dst_dev)) {
+                        constexpr size_t kHeadroom = 256ull << 20;  // keep >= 256 MiB free on dst_dev
+                        size_t fb = 0, tb = 0;
+                        bool mem_ok = false;
+                        {
+                            const core::OnDevice on_dst(dst_dev);
+                            mem_ok = cudaMemGetInfo(&fb, &tb) == cudaSuccess;
+                            if (!mem_ok) (void) cudaGetLastError();
+                        }
+                        if (mem_ok && fb > kHeadroom) {
+                            const size_t avail = fb - kHeadroom;
+                            const int64_t fit_rows = (int64_t) (avail / (2 * row_bytes));
+                            const int64_t min_rows = std::min<int64_t>(m.T_max, 256);
+                            int64_t alloc_rows = std::min<int64_t>(m.T_max, fit_rows);
+                            if (alloc_rows < m.T_max && alloc_rows >= 256)
+                                alloc_rows = (alloc_rows / 256) * 256;
+                            if (alloc_rows >= min_rows) {
+                                const size_t slot_bytes = (size_t) alloc_rows * row_bytes;
+                                bool ok = true;
+                                {
+                                    const core::OnDevice on_dst(dst_dev);
+                                    for (int b = 0; ok && b < 2; ++b) {
+                                        if (cudaMalloc((void**) &m.p2p_hand[b], slot_bytes) != cudaSuccess) ok = false;
+                                        if (ok && cudaEventCreateWithFlags(&m.p2p_consumed[b], cudaEventDisableTiming) != cudaSuccess) ok = false;
+                                    }
+                                    if (!ok) {
+                                        (void) cudaGetLastError();
+                                        for (int b = 0; b < 2; ++b) {
+                                            if (m.p2p_hand[b]) { cudaFree(m.p2p_hand[b]); m.p2p_hand[b] = nullptr; }
+                                            if (m.p2p_consumed[b]) { cudaEventDestroy(m.p2p_consumed[b]); m.p2p_consumed[b] = nullptr; }
+                                        }
+                                    }
+                                }
+                                if (ok) {
+                                    const core::OnDevice on_src(src_dev);
+                                    for (int b = 0; ok && b < 2; ++b) {
+                                        if (cudaEventCreateWithFlags(&m.p2p_ready[b], cudaEventDisableTiming) != cudaSuccess) ok = false;
+                                        if (ok && cudaEventCreateWithFlags(&m.p2p_compute_done[b], cudaEventDisableTiming) != cudaSuccess) ok = false;
+                                    }
+                                    if (!ok) {
+                                        (void) cudaGetLastError();
+                                        for (int b = 0; b < 2; ++b) {
+                                            if (m.p2p_ready[b]) { cudaEventDestroy(m.p2p_ready[b]); m.p2p_ready[b] = nullptr; }
+                                            if (m.p2p_compute_done[b]) { cudaEventDestroy(m.p2p_compute_done[b]); m.p2p_compute_done[b] = nullptr; }
+                                        }
+                                        const core::OnDevice on_dst(dst_dev);
+                                        for (int b = 0; b < 2; ++b) {
+                                            if (m.p2p_hand[b]) { cudaFree(m.p2p_hand[b]); m.p2p_hand[b] = nullptr; }
+                                            if (m.p2p_consumed[b]) { cudaEventDestroy(m.p2p_consumed[b]); m.p2p_consumed[b] = nullptr; }
+                                        }
+                                    }
+                                }
+                                if (ok) {
+                                    m.p2p_dst_dev = dst_dev;
+                                    m.p2p_hand_rows = alloc_rows;
+                                    m.p2p_consumed_live[0] = m.p2p_consumed_live[1] = false;
+                                    std::fprintf(stderr, "strata prefill: GPU %d -> GPU %d direct P2P hand-off enabled "
+                                                         "(2 x %lld rows = %zu MiB on GPU %d)\n",
+                                                 src_dev, dst_dev, (long long) alloc_rows, (2 * slot_bytes) >> 20, dst_dev);
+                                } else {
+                                    std::fprintf(stderr, "strata prefill: GPU %d -> GPU %d P2P hand-off allocation failed; "
+                                                         "falling back to pinned host\n", src_dev, dst_dev);
+                                }
+                            } else {
+                                std::fprintf(stderr, "strata prefill: GPU %d -> GPU %d P2P hand-off skipped "
+                                                     "(%zu MiB free on GPU %d); using pinned host\n",
+                                             src_dev, dst_dev, fb >> 20, dst_dev);
+                            }
+                        } else if (mem_ok) {
+                            std::fprintf(stderr, "strata prefill: GPU %d -> GPU %d P2P hand-off skipped "
+                                                 "(only %zu MiB free on GPU %d); using pinned host\n",
+                                         src_dev, dst_dev, fb >> 20, dst_dev);
+                        }
+                    }
+                }
+            }
+            const bool use_p2p = m.p2p_hand[hand_buf_] != nullptr && T <= m.p2p_hand_rows;
+#else
+            constexpr bool use_p2p = false;
+#endif
+            if (use_p2p) {
+#if STRATA_HAS_CUDA_P2P
+                // Direct P2P hand-off over PLX/NVLink into double-buffered p2p_hand[hand_buf_] on dst_dev.
+                // Ensure Stage i+1 has finished reading this slot from two chunks ago before overwriting it.
+                float* dst_p = m.p2p_hand[hand_buf_];
+                bool ok = true;
+                if (m.p2p_consumed_live[hand_buf_])
+                    ok = cudaStreamWaitEvent(m.cs, m.p2p_consumed[hand_buf_], 0) == cudaSuccess;
+                if (ok && on_stage_chunk)
+                    ok = cudaEventRecord(m.p2p_compute_done[hand_buf_], m.cs) == cudaSuccess;
+                if (ok)
+                    ok = cudaMemcpyPeerAsync(dst_p, m.p2p_dst_dev, m.R, m.device, (size_t) T * D * 4, m.cs) == cudaSuccess;
+                if (ok)
+                    ok = cudaEventRecord(m.p2p_ready[hand_buf_], m.cs) == cudaSuccess;
+                if (!ok) {
+                    err = std::string("prefill: the layer split's P2P hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                if (on_stage_chunk) {
+                    if (cudaEventSynchronize(m.p2p_compute_done[hand_buf_]) != cudaSuccess) {
+                        err = std::string("prefill: the layer split's P2P hand-off sync: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    if (!on_stage_chunk(p0 + T, err)) return false;
+                }
+                if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
+                next_err_.clear();
+                next_->hand_in_ = dst_p;
+                next_->hand_ev_ = nullptr;
+                next_->hand_pieces_ = 0;
+                next_->hand_p2p_ = true;
+                next_->hand_p2p_ready_ = static_cast<const void*>(m.p2p_ready[hand_buf_]);
+                next_->hand_p2p_consumed_ = static_cast<void*>(m.p2p_consumed[hand_buf_]);
+                m.p2p_consumed_live[hand_buf_] = true;
+                next_->single_chunk_ = single_chunk;
+                next_->pipe_chunked_ = pipe_chunked;
+                if (handoff_worker_enabled()) {
+                    if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
+                    next_run_ = m.hand_worker->submit(std::packaged_task<bool()>([this, tokens, c0, T, p0] {
+                        const bool r = next_->run_impl(tokens + c0, T, p0, next_err_);
+                        (void) cudaGetLastError();   // clear what a thread's end cleared (std::async)
+                        return r;
+                    }));
+                } else {
+                    next_run_ = std::async(std::launch::async, [this, tokens, c0, T, p0] {
+                        strata::aux_cpus::pin_current_thread();
+                        return next_->run_impl(tokens + c0, T, p0, next_err_);
+                    });
+                }
+                hand_buf_ ^= 1;
+                continue;   // the last stage reports the chunk (on_chunk)
+#endif
+            }
             // The current hand-off slot was used two chunks ago.
             float* h = m.hand[hand_buf_];
             const int hp = m.hand_pieces;
@@ -6224,6 +6470,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             next_->hand_in_ = h;
             next_->hand_ev_ = hp > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_]) : nullptr;
             next_->hand_pieces_ = hp;
+            next_->hand_p2p_ = false;
+            next_->hand_p2p_ready_ = nullptr;
+            next_->hand_p2p_consumed_ = nullptr;
             next_->single_chunk_ = single_chunk;
             next_->pipe_chunked_ = pipe_chunked;
             if (handoff_pipe_worker()) {
@@ -6694,6 +6943,9 @@ int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why) {
         p->hand_in_ = nullptr;
         p->hand_ev_ = nullptr;
         p->hand_pieces_ = 0;
+        p->hand_p2p_ = false;
+        p->hand_p2p_ready_ = nullptr;
+        p->hand_p2p_consumed_ = nullptr;
     }
     int64_t cap = 0;
     for (int round = 0; round < 4; ++round) {
@@ -6765,12 +7017,14 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = true;
     struct ForceOff { Prefill* h; ~ForceOff() { for (Prefill* q = h; q != nullptr; q = q->next_) q->lm_force_ = false; } } force_off{this};
     if (lm_prepare_chain(total, why) <= 0) { err = "prefill: multi-prompt read declined: " + why; return false; }
+    reset_prompt_counts_chain();
     bool ok = lm_run(segs, 0, nullptr, err);
     std::string drain_err;
     if (!drain_pipeline(drain_err) && ok) {
         ok = false;
         err = drain_err;
     }
+    merge_prompt_counts_chain();
     for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_mid_ = false;
     lm_release_chain();
     return ok;
@@ -6972,11 +7226,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const auto th1 = Clock::now();
         const int32_t* ids_h = idsw;
         const float* w_h = (const float*) (idsw + rows);
+        if (on_routes) on_routes(l, ids_h, rows);
         std::vector<int32_t> cnt((size_t) NE, 0), off((size_t) NE + 1, 0);
         for (int64_t i = 0; i < rows; ++i) {
             const int32_t e = ids_h[(size_t) i];
             if (e < 0 || e >= NE) { err = "prefill (layer-major): routed id out of range"; return false; }
             ++cnt[(size_t) e];
+        }
+        if (const size_t base = (size_t) l * (size_t) NE;
+            base + (size_t) NE <= last_prompt_counts_.size()) {
+            for (int32_t e = 0; e < NE; ++e)
+                last_prompt_counts_[base + (size_t) e] += (uint32_t) cnt[(size_t) e];
         }
         for (int32_t e = 0; e < NE; ++e) off[(size_t) e + 1] = off[(size_t) e] + cnt[(size_t) e];
         auto resident = [&](int32_t e) { return m.host_res && m.cache && m.host_res[(size_t) l * NE + e] >= 0; };
@@ -7962,7 +8222,39 @@ bool Prefill::drain_pipeline(std::string& err) {
         }
     }
 
+    if (impl_) {
+        impl_->p2p_consumed_live[0] = false;
+        impl_->p2p_consumed_live[1] = false;
+    }
+
     return ok;
+}
+
+void Prefill::reset_prompt_counts_chain() {
+    for (Prefill* p = this; p != nullptr; p = p->next_) {
+        if (p->impl_ && p->impl_->g) {
+            p->last_prompt_counts_.assign(
+                (size_t) p->impl_->g->n_layers * (size_t) p->impl_->g->n_expert, 0u);
+        } else {
+            p->last_prompt_counts_.clear();
+        }
+    }
+}
+
+void Prefill::merge_prompt_counts_chain() {
+    if (!impl_ || !impl_->g || last_prompt_counts_.empty()) return;
+    const size_t ne = (size_t) impl_->g->n_expert;
+    const int64_t nl = impl_->g->n_layers;
+    for (const Prefill* p = next_; p != nullptr; p = p->next_) {
+        if (p->last_prompt_counts_.size() != last_prompt_counts_.size()) continue;
+        const int64_t lb = std::max<int64_t>(0, p->stage_lb_);
+        const int64_t le = p->stage_le_ > 0 ? std::min<int64_t>(nl, p->stage_le_) : nl;
+        for (int64_t l = lb; l < le; ++l) {
+            const size_t off = (size_t) l * ne;
+            for (size_t e = 0; e < ne; ++e)
+                last_prompt_counts_[off + e] += p->last_prompt_counts_[off + e];
+        }
+    }
 }
 
 bool Prefill::reserve_uploads(int64_t T) {
@@ -8004,6 +8296,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #else
     constexpr bool lm_hip = false;
 #endif
+    reset_prompt_counts_chain();
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
     // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
     if (hand_in_ == nullptr && impl_ &&
@@ -8027,6 +8320,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 ok = false;
                 err = drain_err;
             }
+            merge_prompt_counts_chain();
             for (Prefill* p = this; p != nullptr; p = p->next_) p->lm_mid_ = false;
             lm_release_chain();
             return ok;
@@ -8042,6 +8336,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);
+    merge_prompt_counts_chain();
 
     if (!body_ok) return false;
     if (!drain_ok) {

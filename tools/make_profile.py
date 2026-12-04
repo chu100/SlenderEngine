@@ -19,7 +19,7 @@ carries the measured hit rates that say how far off that goes (94.9% claimed aga
 held, on the IQ3_S 4-way rig).
 
     python tools/make_profile.py [TRACE ...] [--base data/expert-profile.bin | --no-base] [--reorder] [--out PATH]
-                                 [--n-expert 256]      (a pruned model: GSQ-RCO Coder keeps 256 of 512)
+                                 [--n-layer 48] [--n-expert 256] [--pack DIR]
 
 A routing trace comes from a one-shot engine run with `--dump-routing FILE` (a prompt typical of your use; the
 routed experts of every layer and position are written).  Point the model config's `--expert-profile` at the result.
@@ -34,17 +34,46 @@ N_LAYER, N_EXPERT = 48, 512
 MAGIC, VERSION = b"STRP", 1
 
 
-def read_profile(path, n_expert=N_EXPERT):
+def read_pack_blob_bytes(pack_dir, n_layer=None):
+    """Read per-layer expert blob sizes in bytes from `<pack_dir>/native_experts.txt`."""
+    p = Path(pack_dir)
+    path = p if p.is_file() else (p / "native_experts.txt")
+    if not path.is_file() and (p / "pack" / "native_experts.txt").is_file():
+        path = p / "pack" / "native_experts.txt"
+    if not path.is_file():
+        raise SystemExit(f"{pack_dir}: native_experts.txt not found")
+    blob_bytes = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            raise SystemExit(f"{path}: malformed line: {line}")
+        layer, b = int(parts[0]), int(parts[4])
+        if b <= 0:
+            raise SystemExit(f"{path}: non-positive blob_bytes for layer {layer}: {b}")
+        blob_bytes[layer] = b
+    if not blob_bytes:
+        raise SystemExit(f"{path}: no layer entries found")
+    if n_layer is not None:
+        missing = [l for l in range(n_layer) if l not in blob_bytes]
+        if missing:
+            raise SystemExit(f"{path}: missing blob_bytes for layer(s) {missing[:5]}")
+    return blob_bytes
+
+
+def read_profile(path, n_expert=N_EXPERT, n_layer=N_LAYER):
     blob = Path(path).read_bytes()
     if blob[:4] != MAGIC:
         raise SystemExit(f"{path}: not a Strata profile")
     ver, nl, ne, slots, n = struct.unpack_from("<5I", blob, 4)
-    if (nl, ne) != (N_LAYER, n_expert):
-        raise SystemExit(f"{path}: {nl}x{ne}, not {N_LAYER}x{n_expert}")
+    if (nl, ne) != (n_layer, n_expert):
+        raise SystemExit(f"{path}: {nl}x{ne}, not {n_layer}x{n_expert}")
     return [struct.unpack_from("<HH", blob, 24 + 4 * i) for i in range(n)]
 
 
-def read_trace(path, n_expert=N_EXPERT):
+def read_trace(path, n_expert=N_EXPERT, n_layer=N_LAYER):
     """(layer, k, k expert ids, k weights) records, as `--dump-routing` writes them."""
     blob = Path(path).read_bytes()
     off, freq = 0, defaultdict(int)
@@ -52,30 +81,33 @@ def read_trace(path, n_expert=N_EXPERT):
         layer, k = struct.unpack_from("<ii", blob, off)
         off += 8
         for e in struct.unpack_from("<%di" % k, blob, off):
-            if 0 <= layer < N_LAYER and 0 <= e < n_expert:
+            if 0 <= layer < n_layer and 0 <= e < n_expert:
                 freq[(layer, e)] += 1
         off += 8 * k                                    # the ids and the weights
     return freq
 
 
-def write_profile(path, ranked, n_expert=N_EXPERT):
-    table = [[-1] * n_expert for _ in range(N_LAYER)]
+def write_profile(path, ranked, n_expert=N_EXPERT, n_layer=N_LAYER):
+    table = [[-1] * n_expert for _ in range(n_layer)]
     for slot, (layer, e) in enumerate(ranked):
         table[layer][e] = slot
     with open(path, "wb") as f:
-        f.write(MAGIC + struct.pack("<5I", VERSION, N_LAYER, n_expert, len(ranked), len(ranked)))
+        f.write(MAGIC + struct.pack("<5I", VERSION, n_layer, n_expert, len(ranked), len(ranked)))
         for layer, e in ranked:
             f.write(struct.pack("<HH", layer, e))
-        for layer in range(N_LAYER):
+        for layer in range(n_layer):
             f.write(struct.pack("<%di" % n_expert, *table[layer]))
 
 
-def rank_profile(base_pairs, trace_freq, n_expert=N_EXPERT, no_base=False, reorder=False):
+def rank_profile(base_pairs, trace_freq, n_expert=N_EXPERT, no_base=False, reorder=False,
+                 n_layer=N_LAYER, layer_blob_bytes=None):
     """The ranked (layer, expert) list and the counts it was built from (`base`, `trace`, `fill`).
 
     Default: the base's order, then the traces' pairs most frequent first, then the fill.  With `reorder` (or
     `no_base`) the traces' pairs come first, so a base that already ranks every pair no longer hides them; the base
-    (unless `no_base`) and then the fill follow.  A base is never reordered against itself - it only ever fills."""
+    (unless `no_base`) and then the fill follow.  A base is never reordered against itself - it only ever fills.
+    When `layer_blob_bytes` is given (per-layer blob sizes from `native_experts.txt`), trace pairs are ranked by
+    `count / blob_bytes` (hits per byte of VRAM) for mixed-quant packs."""
     ranked, seen, counts = [], set(), defaultdict(int)
 
     def take(pairs, key):
@@ -86,14 +118,22 @@ def rank_profile(base_pairs, trace_freq, n_expert=N_EXPERT, no_base=False, reord
                 ranked.append(p)
                 counts[key] += 1
 
-    trace_pairs = [p for p, _ in sorted(trace_freq.items(), key=lambda kv: (-kv[1], kv[0]))]
+    if layer_blob_bytes is not None:
+        trace_pairs = [
+            p for p, _ in sorted(
+                trace_freq.items(),
+                key=lambda kv: (-(kv[1] / float(layer_blob_bytes[kv[0][0]])), -kv[1], kv[0]),
+            )
+        ]
+    else:
+        trace_pairs = [p for p, _ in sorted(trace_freq.items(), key=lambda kv: (-kv[1], kv[0]))]
     if no_base or reorder:
         take(trace_pairs, "trace")
     if not no_base:
         take(base_pairs, "base")
     if not (no_base or reorder):
         take(trace_pairs, "trace")
-    take(((layer, e) for e in range(n_expert) for layer in range(N_LAYER)), "fill")
+    take(((layer, e) for e in range(n_expert) for layer in range(n_layer)), "fill")
     return ranked, counts
 
 
@@ -106,20 +146,29 @@ def main():
                     help="rank the traces' pairs before the base's (the base, then the fill, follow); needed with a "
                          "base that already ranks every pair, where --base alone cannot change the order")
     ap.add_argument("--out", default=str(ROOT / "data" / "expert-profile.bin"))
+    ap.add_argument("--n-layer", type=int, default=N_LAYER, help="transformer layers (default 48)")
     ap.add_argument("--n-expert", type=int, default=N_EXPERT, help="experts per layer (default 512)")
+    ap.add_argument("--pack", default=None,
+                    help="pack directory containing native_experts.txt; rank trace pairs by count / blob_bytes "
+                         "(hits per byte of VRAM) for mixed-quant packs")
     a = ap.parse_args()
 
-    ne = a.n_expert
+    nl, ne = a.n_layer, a.n_expert
+    layer_blob_bytes = read_pack_blob_bytes(a.pack, n_layer=nl) if a.pack else None
     freq = defaultdict(int)
     for t in a.traces:
-        for p, c in read_trace(t, ne).items():
+        for p, c in read_trace(t, ne, nl).items():
             freq[p] += c
-    base_pairs = [] if a.no_base else read_profile(a.base, ne)
-    ranked, counts = rank_profile(base_pairs, freq, ne, no_base=a.no_base, reorder=a.reorder)
-    write_profile(a.out, ranked, ne)
-    assert read_profile(a.out, ne) == ranked, "the profile did not survive the round trip"
-    print(f"wrote {a.out}: {len(ranked)} ranked pairs ({counts['base']} from the base, {counts['trace']} from the "
-          f"traces, {counts['fill']} filled in)")
+    base_pairs = [] if a.no_base else read_profile(a.base, ne, nl)
+    ranked, counts = rank_profile(
+        base_pairs, freq, ne, no_base=a.no_base, reorder=a.reorder, n_layer=nl,
+        layer_blob_bytes=layer_blob_bytes,
+    )
+    write_profile(a.out, ranked, ne, nl)
+    assert read_profile(a.out, ne, nl) == ranked, "the profile did not survive the round trip"
+    rank_note = f", freq/byte from {a.pack}" if a.pack else ""
+    print(f"wrote {a.out}: {len(ranked)} ranked pairs ({nl}x{ne}, {counts['base']} from the base, "
+          f"{counts['trace']} from the traces, {counts['fill']} filled in{rank_note})")
 
 
 if __name__ == "__main__":
