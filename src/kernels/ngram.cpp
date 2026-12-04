@@ -16,8 +16,13 @@
 #include <fstream>
 #include <limits>
 #if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -388,6 +393,299 @@ std::string ple_format_list() {
 
 static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES_FP8, "row buffers too small");
 
+namespace {
+
+#if !defined(_WIN32)
+constexpr uint64_t kPleShmHeaderBytes = 4096;
+constexpr char kPleShmMagic[16] = "STRATA-PLE-V1\0\0";
+constexpr uint32_t kPleShmVersion = 1;
+constexpr uint32_t kPleShmStateEmpty = 0;
+constexpr uint32_t kPleShmStateReady = 1;
+
+struct PleShmHeader {
+    char magic[16];
+    uint32_t version;
+    uint32_t header_bytes;
+    uint32_t state;
+    uint32_t format_id;
+    uint32_t head_dim;
+    uint32_t row_bytes;
+    uint64_t n_rows;
+    uint64_t table_bytes;
+    uint64_t fingerprint;
+    uint32_t scale_bits;
+    uint32_t reserved0;
+    uint64_t reserved[4];
+};
+static_assert(sizeof(PleShmHeader) <= kPleShmHeaderBytes, "PleShmHeader must fit in one 4 KiB page");
+
+uint64_t fnv1a_mix(uint64_t h, const void* ptr, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(ptr);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t) p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+uint64_t ple_table_fingerprint(const uint8_t* data, uint64_t table_bytes, uint64_t n_rows, uint32_t rb,
+                               int head_dim, PleFormat fmt, uint32_t scale_bits, uint64_t file_size,
+                               uint64_t table_offset) {
+    uint64_t h = 14695981039346656037ull;
+    const uint32_t fmt_u = (uint32_t) fmt;
+    const uint32_t hd_u = (uint32_t) head_dim;
+    h = fnv1a_mix(h, &n_rows, sizeof n_rows);
+    h = fnv1a_mix(h, &rb, sizeof rb);
+    h = fnv1a_mix(h, &hd_u, sizeof hd_u);
+    h = fnv1a_mix(h, &fmt_u, sizeof fmt_u);
+    h = fnv1a_mix(h, &scale_bits, sizeof scale_bits);
+    h = fnv1a_mix(h, &file_size, sizeof file_size);
+    h = fnv1a_mix(h, &table_offset, sizeof table_offset);
+    if (data != nullptr && table_bytes > 0) {
+        constexpr uint64_t kSample = 4096;
+        const uint64_t n0 = std::min<uint64_t>(table_bytes, kSample);
+        h = fnv1a_mix(h, data, (size_t) n0);
+        if (table_bytes > kSample) {
+            const uint64_t mid = (table_bytes - kSample) / 2;
+            h = fnv1a_mix(h, data + mid, (size_t) kSample);
+            h = fnv1a_mix(h, data + (table_bytes - kSample), (size_t) kSample);
+        }
+    }
+    return h == 0 ? 1ull : h;
+}
+#endif
+
+bool eq_ci(const std::string& s, const char* lit) {
+    size_t i = 0;
+    while (i < s.size() && lit[i] != '\0') {
+        char a = s[i];
+        char b = lit[i];
+        if (a >= 'A' && a <= 'Z') a = (char) (a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char) (b - 'A' + 'a');
+        if (a != b) return false;
+        ++i;
+    }
+    return i == s.size() && lit[i] == '\0';
+}
+
+std::string trim_ws(const char* raw) {
+    if (raw == nullptr) return {};
+    std::string s(raw);
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+std::string normalize_shm_path(const std::string& p) {
+    if (p.empty()) return {};
+    if (p[0] == '/') return p;
+    return std::string("/dev/shm/") + p;
+}
+
+bool parse_ple_shm_env(std::string& path_out) {
+    const std::string v = trim_ws(std::getenv("STRATA_PLE_SHM"));
+    if (v.empty() || eq_ci(v, "0") || eq_ci(v, "false") || eq_ci(v, "off") || eq_ci(v, "no")) {
+        path_out.clear();
+        return false;
+    }
+    if (eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "on") || eq_ci(v, "yes") || eq_ci(v, "auto")) {
+        path_out.clear();
+        return true;
+    }
+    path_out = normalize_shm_path(v);
+    return true;
+}
+
+#if !defined(_WIN32)
+std::string default_ple_shm_path(uint64_t fingerprint) {
+    char buf[128];
+    std::snprintf(buf, sizeof buf, "/dev/shm/strata-ple-%u-%016llx.bin",
+                  (unsigned) getuid(), (unsigned long long) fingerprint);
+    return buf;
+}
+
+bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_data, uint64_t need,
+                              uint64_t n_rows, uint32_t rb, int head_dim, PleFormat fmt,
+                              uint32_t scale_bits, uint64_t fingerprint, const char* fmt_name,
+                              void*& out_map, uint64_t& out_map_bytes) {
+    out_map = nullptr;
+    out_map_bytes = 0;
+    if (need > std::numeric_limits<uint64_t>::max() - kPleShmHeaderBytes) {
+        std::fprintf(stderr, "strata: warning: PLE /dev/shm (%s) size overflows header; falling back to mmap\n",
+                     shm_path.c_str());
+        return false;
+    }
+    const uint64_t file_bytes = kPleShmHeaderBytes + need;
+    const int fd = ::open(shm_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        std::fprintf(stderr, "strata: warning: cannot open PLE /dev/shm file %s (%s); falling back to mmap\n",
+                     shm_path.c_str(), std::strerror(errno));
+        return false;
+    }
+    while (::flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        const int e = errno;
+        ::close(fd);
+        std::fprintf(stderr, "strata: warning: flock failed on PLE /dev/shm file %s (%s); falling back to mmap\n",
+                     shm_path.c_str(), std::strerror(e));
+        return false;
+    }
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        const int e = errno;
+        (void) ::flock(fd, LOCK_UN);
+        ::close(fd);
+        std::fprintf(stderr, "strata: warning: fstat failed on PLE /dev/shm file %s (%s); falling back to mmap\n",
+                     shm_path.c_str(), std::strerror(e));
+        return false;
+    }
+
+    const bool created_empty = (st.st_size == 0);
+    bool already_ready = false;
+    if (st.st_size >= (off_t) sizeof(PleShmHeader) && (uint64_t) st.st_size == file_bytes) {
+        PleShmHeader hdr{};
+        if (::pread(fd, &hdr, sizeof hdr, 0) == (ssize_t) sizeof hdr) {
+            already_ready =
+                std::memcmp(hdr.magic, kPleShmMagic, sizeof hdr.magic) == 0 &&
+                hdr.version == kPleShmVersion &&
+                hdr.header_bytes == kPleShmHeaderBytes &&
+                hdr.state == kPleShmStateReady &&
+                hdr.format_id == (uint32_t) fmt &&
+                hdr.head_dim == (uint32_t) head_dim &&
+                hdr.row_bytes == rb &&
+                hdr.n_rows == n_rows &&
+                hdr.table_bytes == need &&
+                hdr.fingerprint == fingerprint &&
+                hdr.scale_bits == scale_bits;
+        }
+    }
+
+    if (!already_ready) {
+        // Check available tmpfs/filesystem room before allocating so a tight /dev/shm never crashes with SIGBUS.
+        struct statvfs sv{};
+        if (::fstatvfs(fd, &sv) == 0 && sv.f_frsize > 0) {
+            const uint64_t avail = (uint64_t) sv.f_bavail * (uint64_t) sv.f_frsize;
+            const uint64_t have_blocks = st.st_blocks > 0 ? (uint64_t) st.st_blocks * 512ull : 0ull;
+            const uint64_t extra_need = file_bytes > have_blocks ? file_bytes - have_blocks : 0ull;
+            if (extra_need > avail) {
+                std::fprintf(stderr,
+                             "strata: warning: PLE /dev/shm (%s) needs %.2f GiB but only %.2f GiB is free; "
+                             "falling back to mmap\n",
+                             shm_path.c_str(), (double) extra_need / (1ull << 30), (double) avail / (1ull << 30));
+                if (created_empty) (void) ::unlink(shm_path.c_str());
+                (void) ::flock(fd, LOCK_UN);
+                ::close(fd);
+                return false;
+            }
+        }
+        if (::ftruncate(fd, (off_t) file_bytes) != 0) {
+            const int e = errno;
+            std::fprintf(stderr, "strata: warning: ftruncate failed on PLE /dev/shm %s (%.2f GiB, %s); falling back to mmap\n",
+                         shm_path.c_str(), (double) file_bytes / (1ull << 30), std::strerror(e));
+            if (created_empty) (void) ::unlink(shm_path.c_str());
+            (void) ::flock(fd, LOCK_UN);
+            ::close(fd);
+            return false;
+        }
+#if defined(__linux__)
+        const int fe = ::posix_fallocate(fd, 0, (off_t) file_bytes);
+        if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
+            std::fprintf(stderr,
+                         "strata: warning: PLE /dev/shm %s lacks space for %.2f GiB (%s); falling back to mmap\n",
+                         shm_path.c_str(), (double) file_bytes / (1ull << 30), std::strerror(fe));
+            if (created_empty) {
+                (void) ::ftruncate(fd, 0);
+                (void) ::unlink(shm_path.c_str());
+            }
+            (void) ::flock(fd, LOCK_UN);
+            ::close(fd);
+            return false;
+        }
+#endif
+        void* rw_map = ::mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (rw_map == MAP_FAILED) {
+            const int e = errno;
+            std::fprintf(stderr, "strata: warning: mmap(RW) failed on PLE /dev/shm %s (%s); falling back to mmap\n",
+                         shm_path.c_str(), std::strerror(e));
+            if (created_empty) (void) ::unlink(shm_path.c_str());
+            (void) ::flock(fd, LOCK_UN);
+            ::close(fd);
+            return false;
+        }
+
+        // Write header with state=Empty while populating so any crash leaves an invalid marker.
+        std::memset(rw_map, 0, (size_t) kPleShmHeaderBytes);
+        PleShmHeader hdr{};
+        std::memcpy(hdr.magic, kPleShmMagic, sizeof hdr.magic);
+        hdr.version = kPleShmVersion;
+        hdr.header_bytes = (uint32_t) kPleShmHeaderBytes;
+        hdr.state = kPleShmStateEmpty;
+        hdr.format_id = (uint32_t) fmt;
+        hdr.head_dim = (uint32_t) head_dim;
+        hdr.row_bytes = rb;
+        hdr.n_rows = n_rows;
+        hdr.table_bytes = need;
+        hdr.fingerprint = fingerprint;
+        hdr.scale_bits = scale_bits;
+        std::memcpy(rw_map, &hdr, sizeof hdr);
+
+        // One-time leader copy from source GGUF mapping into /dev/shm (parallelized for large tables).
+        if (need > 0 && src_data != nullptr) {
+            uint8_t* dst = static_cast<uint8_t*>(rw_map) + kPleShmHeaderBytes;
+            constexpr uint64_t kChunk = 64ull << 20;
+            if (need <= kChunk) {
+                std::memcpy(dst, src_data, (size_t) need);
+            } else {
+                const uint64_t chunks = (need + kChunk - 1) / kChunk;
+                const unsigned n_threads =
+                    std::max(1u, std::min<unsigned>(8u, std::min<unsigned>((unsigned) chunks, std::thread::hardware_concurrency())));
+                std::atomic<uint64_t> next{0};
+                auto worker = [&] {
+                    for (uint64_t c; (c = next.fetch_add(1)) < chunks;) {
+                        const uint64_t off = c * kChunk;
+                        const size_t len = (size_t) std::min<uint64_t>(kChunk, need - off);
+                        std::memcpy(dst + off, src_data + off, len);
+                    }
+                };
+                std::vector<std::thread> pool;
+                pool.reserve(n_threads);
+                for (unsigned t = 0; t < n_threads; ++t) pool.emplace_back(worker);
+                for (auto& t : pool) t.join();
+            }
+        }
+
+        std::atomic_thread_fence(std::memory_order_release);
+        hdr.state = kPleShmStateReady;
+        std::memcpy(rw_map, &hdr, sizeof hdr);
+        ::munmap(rw_map, (size_t) file_bytes);
+        std::fprintf(stderr, "strata: PLE table populated into shared /dev/shm %s (%.2f GiB, %s)\n",
+                     shm_path.c_str(), (double) need / (1ull << 30), fmt_name);
+    } else {
+        std::fprintf(stderr, "strata: PLE table attached to shared /dev/shm %s (%.2f GiB, %s, zero RAM duplication)\n",
+                     shm_path.c_str(), (double) need / (1ull << 30), fmt_name);
+    }
+
+    (void) ::flock(fd, LOCK_UN);
+    void* ro_map = ::mmap(nullptr, (size_t) file_bytes, PROT_READ, MAP_SHARED, fd, 0);
+    const int map_err = errno;
+    ::close(fd);
+    if (ro_map == MAP_FAILED) {
+        std::fprintf(stderr, "strata: warning: mmap(RO) failed on PLE /dev/shm %s (%s); falling back to mmap\n",
+                     shm_path.c_str(), std::strerror(map_err));
+        return false;
+    }
+    (void) ::madvise(ro_map, (size_t) file_bytes, MADV_RANDOM);
+    out_map = ro_map;
+    out_map_bytes = file_bytes;
+    return true;
+}
+#endif
+
+}  // namespace
+
 struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
@@ -418,6 +716,9 @@ struct PleTable::Impl {
     // values are not plausible and compare the bytes the direct reader delivered with the file's own
     std::string path;
     uint64_t table_offset = 0;
+    void* shm_base = nullptr;
+    uint64_t shm_map_bytes = 0;
+    std::string shm_path;
     mutable int check_reports = 0;
     static bool check_on() {
         static const bool on = [] { const char* v = std::getenv("STRATA_PLE_CHECK"); return v != nullptr && std::atoi(v) != 0; }();
@@ -467,6 +768,15 @@ struct PleTable::Impl {
 
 PleTable::PleTable() : impl_(new Impl) {}
 PleTable::~PleTable() { close(); delete impl_; }
+
+bool PleTable::open_shared(const std::string& gguf_path, const std::string& shm_path, std::string& err,
+                           bool lock, int expected_n_embd) {
+    PleIoOptions io;
+    io.mode = PleIo::Shm;
+    io.shm_path = shm_path;
+    io.lock = lock;
+    return open(gguf_path, err, io, expected_n_embd);
+}
 
 bool PleTable::open(const std::string& gguf_path, std::string& err) {
     return open(gguf_path, err, PleIoOptions{}, 0);
@@ -577,7 +887,40 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         return false;
     }
     impl_->data = impl_->file->tensor_data(*t);        // only a table that fits the file is mapped
-    if (io.mode == PleIo::Direct) {
+    std::string env_shm_path;
+    const bool env_shm_on = parse_ple_shm_env(env_shm_path);
+    const bool want_shm = (io.mode == PleIo::Shm) || !io.shm_path.empty() || env_shm_on;
+    PleIo effective_mode = want_shm ? PleIo::Shm : io.mode;
+    if (effective_mode == PleIo::Shm) {
+#if defined(_WIN32)
+        std::fprintf(stderr, "strata: warning: PLE /dev/shm sharing is only supported on Linux/POSIX; falling back to mmap\n");
+        effective_mode = PleIo::Mmap;
+#else
+        uint32_t scale_bits = 0;
+        std::memcpy(&scale_bits, &impl_->scale, sizeof scale_bits);
+        const uint64_t table_offset = impl_->file->data_start() + t->offset;
+        const uint64_t fp = ple_table_fingerprint(impl_->data, need, impl_->n_rows, impl_->rb, impl_->head_dim,
+                                                  impl_->fmt->id, scale_bits, impl_->file->file_size(), table_offset);
+        std::string target_shm = !io.shm_path.empty() ? normalize_shm_path(io.shm_path) : env_shm_path;
+        if (target_shm.empty()) target_shm = default_ple_shm_path(fp);
+        void* shm_map = nullptr;
+        uint64_t shm_bytes = 0;
+        if (open_or_populate_ple_shm(target_shm, impl_->data, need, impl_->n_rows, impl_->rb, impl_->head_dim,
+                                     impl_->fmt->id, scale_bits, fp, impl_->fmt->name, shm_map, shm_bytes)) {
+            impl_->path = gguf_path;
+            impl_->table_offset = table_offset;
+            delete impl_->file;
+            impl_->file = nullptr;
+            impl_->shm_base = shm_map;
+            impl_->shm_map_bytes = shm_bytes;
+            impl_->shm_path = std::move(target_shm);
+            impl_->data = static_cast<const uint8_t*>(shm_map) + kPleShmHeaderBytes;
+        } else {
+            effective_mode = PleIo::Mmap;
+        }
+#endif
+    }
+    if (effective_mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
@@ -595,7 +938,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
         impl_->n_rows = n_rows;
     }
-    if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
+    if ((effective_mode == PleIo::Mmap || effective_mode == PleIo::Shm) && io.lock && impl_->data != nullptr) {
 #if defined(_WIN32)
         // Windows has no mlock: the platform helper raises the process's minimum working set and
         // VirtualLocks the mapped table instead (ordinary accounts hold the privilege). A failure
@@ -673,7 +1016,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         }
 #endif
     }
-    impl_->mode = io.mode;
+    impl_->mode = effective_mode;
     return true;
 }
 
@@ -724,6 +1067,14 @@ void PleTable::close() {
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
     impl_->mode = PleIo::Mmap;
+#if !defined(_WIN32)
+    if (impl_->shm_base != nullptr) {
+        ::munmap(impl_->shm_base, (size_t) impl_->shm_map_bytes);
+        impl_->shm_base = nullptr;
+        impl_->shm_map_bytes = 0;
+    }
+#endif
+    impl_->shm_path.clear();
     delete impl_->file;
     impl_->file = nullptr;
     impl_->data = nullptr;
@@ -745,6 +1096,10 @@ bool PleTable::unlock() {
     return true;
 }
 const char* PleTable::format() const { return impl_->fmt->name; }
+PleFormat PleTable::format_id() const { return impl_->fmt->id; }
+float PleTable::scale() const { return impl_->scale; }
+const uint8_t* PleTable::raw_data() const { return impl_->data; }
+const std::string& PleTable::shm_path() const { return impl_->shm_path; }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 int PleTable::head_dim() const { return impl_->head_dim; }

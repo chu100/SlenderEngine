@@ -392,4 +392,190 @@ template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int 
     else k_hc<T, false, false><<<grid, H_DT, 0, st>>>(a);
 }
 
+// ---------------- HC Sequence Parallel (reduce-scatter / all-gather / sharded write)
+// Scatters the 4-stream Hyper-Connections residual D = HC * N (or single-stream N) across NCARD ranks so
+// each rank reduces and holds only its owned slice (N instead of 4 * N on 4 cards -> up to 4x fewer bytes).
+// Works identically over P2P device mailboxes (HIP fine-grained peer push) and mapped page-locked host
+// mailboxes (non-P2P host-staged fallback): zero peer-enable API calls here.
+__host__ __device__ constexpr bool hc_sp_stream_sharded() { return (HC % NCARD) == 0; }
+
+__host__ __device__ constexpr int hc_sp_col_lo(int card, int total_cols) {
+    if (NCARD <= 1 || total_cols <= 0) return 0;
+    const int nvec = total_cols / 4;
+    if ((nvec % NCARD) == 0) return card * (total_cols / NCARD);
+    return (nvec >= NCARD) ? (nvec * card / NCARD) * 4 : (total_cols * card) / NCARD;
+}
+
+__host__ __device__ constexpr int hc_sp_col_hi(int card, int total_cols) {
+    if (NCARD <= 1 || total_cols <= 0) return total_cols > 0 ? total_cols : 0;
+    if (card == NCARD - 1) return total_cols;
+    return hc_sp_col_lo(card + 1, total_cols);
+}
+
+__host__ __device__ constexpr int hc_sp_col_len(int card, int total_cols) {
+    return hc_sp_col_hi(card, total_cols) - hc_sp_col_lo(card, total_cols);
+}
+
+__host__ __device__ constexpr int hc_sp_max_shard_cols(int total_cols) {
+    int m = 0;
+    for (int c = 0; c < NCARD; ++c) {
+        const int len = hc_sp_col_len(c, total_cols);
+        if (len > m) m = len;
+    }
+    return m;
+}
+
+struct HcSpExchange {
+    int card = 0;
+    unsigned long long* peer_mail[NCARD] = {};  // per-card mailbox: [2 sets][NCARD senders][rows * max_shard_cols]
+    unsigned* err = nullptr;                    // bit 1: peer timeout, bit 2: non-finite addend
+    bool p2p = false;                           // true: device P2P mailbox, false: mapped host-staged fallback
+    int rows = MAXT;
+};
+
+constexpr size_t hc_sp_mail_words(int max_rows, int total_cols) {
+    return (size_t) 2 * (size_t) NCARD * (size_t) max_rows * (size_t) hc_sp_max_shard_cols(total_cols);
+}
+
+__device__ __forceinline__ float hc_sp_take(const unsigned long long* p, unsigned tag, unsigned* err) {
+    const long long t0 = clock64();
+    for (;;) {
+        const unsigned long long w = *reinterpret_cast<const volatile unsigned long long*>(p);
+        if (static_cast<unsigned>(w >> 32) == tag) return __uint_as_float(static_cast<unsigned>(w & 0xffffffffu));
+        if (clock64() - t0 > 4000000000LL) {
+            if (err) atomicOr(err, 1u);
+            return 0.0f;
+        }
+        __nanosleep(32);
+    }
+}
+
+// Reduce-scatter over [T, total_cols] (e.g. total_cols = N or D = HC * N):
+// Each card pushes tagged FP32 words ONLY to each peer's owned slice, then reduces ONLY its own slice
+// [col_lo(card), col_hi(card)) from its local mailbox in deterministic card order 0..NCARD-1.
+__global__ void k_hc_sp_reduce_scatter(HcSpExchange ex, const float* __restrict__ in, float* __restrict__ out_shard,
+                                       int T, int total_cols, const unsigned* __restrict__ tagp, int call) {
+    const unsigned tag = *tagp * 256u + static_cast<unsigned>(call) + 1u;
+    const int g = ex.card;
+    const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    const size_t slot = (size_t) ex.rows * (size_t) hc_sp_max_shard_cols(total_cols);
+    const size_t set_off = (size_t) (tag & 1u) * (size_t) NCARD * slot;
+
+    // 1. Push each peer d's owned slice of `in` into peer d's mailbox slot [sender = g].
+#pragma unroll
+    for (int d = 0; d < NCARD; ++d) {
+        if (d == g) continue;
+        const int clo = hc_sp_col_lo(d, total_cols);
+        const int slen = hc_sp_col_len(d, total_cols);
+        const int tot = T * slen;
+        unsigned long long* dst = ex.peer_mail[d] + set_off + (size_t) g * slot;
+        for (int e = tid; e < tot; e += stride) {
+            const int t = e / slen, lc = e - t * slen;
+            const float v = in[(size_t) t * total_cols + clo + lc];
+            if (!isfinite(v) && ex.err) atomicOr(ex.err, 2u);
+            const unsigned long long word = (static_cast<unsigned long long>(tag) << 32) | __float_as_uint(v);
+            *reinterpret_cast<volatile unsigned long long*>(dst + e) = word;
+        }
+    }
+    __threadfence_system();
+
+    // 2. Reduce ONLY this card's owned slice [my_lo, my_lo + my_len) in card order 0..NCARD-1.
+    const int my_lo = hc_sp_col_lo(g, total_cols);
+    const int my_len = hc_sp_col_len(g, total_cols);
+    const int my_tot = T * my_len;
+    const unsigned long long* mine = ex.peer_mail[g] + set_off;
+    for (int e = tid; e < my_tot; e += stride) {
+        if (ex.err && (*reinterpret_cast<const volatile unsigned*>(ex.err) & 1u)) return;
+        const int t = e / my_len, lc = e - t * my_len;
+        float sum = 0.0f;
+#pragma unroll
+        for (int src = 0; src < NCARD; ++src) {
+            const float w = (src == g) ? in[(size_t) t * total_cols + my_lo + lc]
+                                       : hc_sp_take(mine + (size_t) src * slot + e, tag, ex.err);
+            sum = (src == 0) ? w : (sum + w);
+        }
+        out_shard[e] = sum;
+    }
+}
+
+// All-gather over [T, total_cols]: each card pushes its owned shard [T, my_len] to every peer's mailbox
+// and gathers every peer's shard into `out_full` ([T, total_cols]).
+__global__ void k_hc_sp_all_gather(HcSpExchange ex, const float* __restrict__ in_shard, float* __restrict__ out_full,
+                                   int T, int total_cols, const unsigned* __restrict__ tagp, int call) {
+    const unsigned tag = *tagp * 256u + static_cast<unsigned>(call) + 1u;
+    const int g = ex.card;
+    const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    const size_t slot = (size_t) ex.rows * (size_t) hc_sp_max_shard_cols(total_cols);
+    const size_t set_off = (size_t) (tag & 1u) * (size_t) NCARD * slot;
+
+    const int my_lo = hc_sp_col_lo(g, total_cols);
+    const int my_len = hc_sp_col_len(g, total_cols);
+    const int my_tot = T * my_len;
+    for (int e = tid; e < my_tot; e += stride) {
+        const int t = e / my_len, lc = e - t * my_len;
+        const float v = in_shard[e];
+        out_full[(size_t) t * total_cols + my_lo + lc] = v;
+        const unsigned long long word = (static_cast<unsigned long long>(tag) << 32) | __float_as_uint(v);
+#pragma unroll
+        for (int d = 0; d < NCARD; ++d) {
+            if (d == g) continue;
+            *reinterpret_cast<volatile unsigned long long*>(ex.peer_mail[d] + set_off + (size_t) g * slot + e) = word;
+        }
+    }
+    __threadfence_system();
+
+    const unsigned long long* mine = ex.peer_mail[g] + set_off;
+#pragma unroll
+    for (int src = 0; src < NCARD; ++src) {
+        if (src == g) continue;
+        const int clo = hc_sp_col_lo(src, total_cols);
+        const int slen = hc_sp_col_len(src, total_cols);
+        const int tot = T * slen;
+        for (int e = tid; e < tot; e += stride) {
+            if (ex.err && (*reinterpret_cast<const volatile unsigned*>(ex.err) & 1u)) return;
+            const int t = e / slen, lc = e - t * slen;
+            out_full[(size_t) t * total_cols + clo + lc] = hc_sp_take(mine + (size_t) src * slot + e, tag, ex.err);
+        }
+    }
+}
+
+// Sequence-parallel HC residual update operating ONLY on this card's owned slice [col_lo, col_lo + my_len) of D = HC * N.
+__global__ void k_hc_sp_write_shard(float* __restrict__ R_shard, const float* __restrict__ bo,
+                                    const float* __restrict__ inj, int T, int col_lo, int my_len) {
+    const int tot = T * my_len;
+    for (int e = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); e < tot;
+         e += static_cast<int>(gridDim.x * blockDim.x)) {
+        const int t = e / my_len;
+        const int lc = e - t * my_len;
+        const int gcol = col_lo + lc;
+        const int c = gcol / N;
+        const int col = gcol - c * N;
+        R_shard[e] = fmaf(bo[(size_t) t * N + col], 2.0f * sigm(inj[t * HC + c] / (float) HC), R_shard[e]);
+    }
+}
+
+inline void hc_sp_reduce_scatter(const HcSpExchange& ex, const float* in, float* out_shard, int T, int total_cols,
+                                 const unsigned* tag, int call, cudaStream_t st) {
+    const int max_e = T * hc_sp_max_shard_cols(total_cols);
+    const int grid = max_e > 0 ? std::min(40, std::max(1, (max_e + 255) / 256)) : 1;
+    k_hc_sp_reduce_scatter<<<grid, 256, 0, st>>>(ex, in, out_shard, T, total_cols, tag, call);
+}
+
+inline void hc_sp_all_gather(const HcSpExchange& ex, const float* in_shard, float* out_full, int T, int total_cols,
+                             const unsigned* tag, int call, cudaStream_t st) {
+    const int max_e = T * hc_sp_max_shard_cols(total_cols);
+    const int grid = max_e > 0 ? std::min(40, std::max(1, (max_e + 255) / 256)) : 1;
+    k_hc_sp_all_gather<<<grid, 256, 0, st>>>(ex, in_shard, out_full, T, total_cols, tag, call);
+}
+
+inline void hc_sp_write_shard(float* R_shard, const float* bo, const float* inj, int T, int card, cudaStream_t st) {
+    const int clo = hc_sp_col_lo(card, D);
+    const int len = hc_sp_col_len(card, D);
+    const int tot = T * len;
+    if (tot <= 0) return;
+    k_hc_sp_write_shard<<<std::min(64, (tot + 255) / 256), 256, 0, st>>>(R_shard, bo, inj, T, clo, len);
+}
+
 }  // namespace

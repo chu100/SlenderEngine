@@ -1,0 +1,24 @@
+{
+  "//": "SlenderEngine Qwen4-35B-A3B 2-GPU preset (2x 16 GB+ VRAM / 128K context): auto layer split, strictly int8 KV cache, auto BF16 GDN state, 4 batched slots with pipelined MTP Q4 head + English draft vocab, NVMe Engram direct I/O, and resident CPU expert complement.",
+  "//usage": "slenderengine --config examples/config.qwen4-2gpu.json --gpu 0,1 --pack path/to/pack --native path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --mtp path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "//notes": "Plug-and-play 2-GPU setup: pass --gpu 0,1 (or set CUDA_VISIBLE_DEVICES=0,1); no manual --split-device flag needed. Auto-detects P2P vs non-P2P transport at startup and seamlessly falls back to pinned-host staging on consumer motherboards / ACS / WDDM without P2P. KV cache is strictly int8 (never q4). STRATA_PIPED_MTP defaults ON for multi-GPU --batch-mtp (set STRATA_PIPED_MTP=0 to disable).",
+
+  "pack": "models/Qwen4-35B-A3B-Q8_0/pack",
+  "native": "models/Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "layer-split": "auto",
+  "expert-cache": "auto",
+  "resident-experts": true,
+  "ple-io": "direct",
+  "max-context": 131072,
+  "kv": "int8",
+  "gdn-state": "auto",
+  "prefill": "auto",
+  "batch": 4,
+  "batch-mtp": true,
+  "mtp": "models/Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "mtp-q4": "head",
+  "mtp-draft-vocab": "en",
+  "spec": 4,
+  "vision": true,
+  "serve": true
+}

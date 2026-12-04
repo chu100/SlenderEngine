@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #if defined(STRATA_USE_CUDA) || (!defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL))
@@ -23,6 +24,76 @@ struct P2PMatrix {
 
     bool can(int i, int j) const {
         return i >= 0 && j >= 0 && (size_t) i < ok.size() && (size_t) j < ok[i].size() && ok[i][j];
+    }
+
+    bool p2p_can(int i, int j) const { return can(i, j); }
+
+    int total_links() const {
+        const size_t n = devs.size();
+        return n < 2 ? 0 : static_cast<int>(n * (n - 1));
+    }
+
+    int non_p2p_links() const {
+        const size_t n = devs.size();
+        if (n < 2) return 0;
+        int miss = 0;
+        for (size_t i = 0; i < n; ++i)
+            for (size_t j = 0; j < n; ++j)
+                if (i != j && !can(static_cast<int>(i), static_cast<int>(j))) ++miss;
+        return miss;
+    }
+
+    bool all_p2p() const {
+        return devs.size() >= 2 && non_p2p_links() == 0;
+    }
+
+    double min_gbps() const {
+        const size_t n = devs.size();
+        if (n < 2) return 0.0;
+        double mn = 1e300;
+        bool any = false;
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t j = 0; j < n; ++j) {
+                if (i == j) continue;
+                any = true;
+                const double bw = (can(static_cast<int>(i), static_cast<int>(j)) &&
+                                   i < gbps.size() && j < gbps[i].size())
+                                      ? gbps[i][j]
+                                      : 0.0;
+                if (bw < mn) mn = bw;
+            }
+        }
+        return any ? mn : 0.0;
+    }
+
+    std::string transport_summary() const {
+        const int nd = static_cast<int>(devs.size());
+        const int tot = total_links();
+        const int non_p2p = non_p2p_links();
+        const int p2p = tot - non_p2p;
+        char buf[192];
+        if (nd < 2) {
+            std::snprintf(buf, sizeof(buf), "single-GPU (%d GPU, no inter-GPU links)", nd);
+            return std::string(buf);
+        }
+        if (non_p2p == 0) {
+            const double mn = min_gbps();
+            if (mn > 0.0)
+                std::snprintf(buf, sizeof(buf), "P2P direct (%d GPUs, %d/%d links, min %.1f GB/s)",
+                              nd, p2p, tot, mn);
+            else
+                std::snprintf(buf, sizeof(buf), "P2P direct (%d GPUs, %d/%d links)", nd, p2p, tot);
+            return std::string(buf);
+        }
+        if (p2p == 0) {
+            std::snprintf(buf, sizeof(buf), "host-staged fallback (%d GPUs, 0/%d P2P links, %d host-staged)",
+                          nd, tot, non_p2p);
+            return std::string(buf);
+        }
+        std::snprintf(buf, sizeof(buf),
+                      "mixed -> host-staged fallback (%d GPUs, %d/%d P2P direct, %d host-staged)",
+                      nd, p2p, tot, non_p2p);
+        return std::string(buf);
     }
 };
 

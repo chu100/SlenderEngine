@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -140,6 +141,14 @@ const char* finish_name(Finish f) {
 Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, std::shared_ptr<ConvCache> cache, int lane)
     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), turn_(turn), lane_(lane), cache_(std::move(cache)) {
     speculate = env_int("FNX_SPECULATE", 1) != 0;   // 0: one row a window, no drafts (the reference a speculative run must equal; tests)
+    // Opt-in BF16 GDN recurrent state storage (defaults to false for full backward compatibility).
+    if (std::getenv("FNX_GDN_BF16") != nullptr) {
+        gdn_bf16 = env_int("FNX_GDN_BF16", 0) != 0;
+    } else if (const char* gs = std::getenv("STRATA_GDN_STATE"); gs != nullptr && std::strcmp(gs, "bf16") == 0) {
+        gdn_bf16 = true;
+    } else {
+        gdn_bf16 = false;
+    }
     if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
     if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
     if (!cache_) throw std::runtime_error("session: no cache");

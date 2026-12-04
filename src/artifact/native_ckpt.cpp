@@ -29,6 +29,7 @@
 #include <system_error>
 
 #include "strata/artifact/json.hpp"
+#include "strata/kernels/fp8_block_gemm.hpp"
 
 namespace fs = std::filesystem;
 
@@ -101,6 +102,56 @@ const LayerRule kGlobal[] = {
     {"model.llm.attn_res.output_query", "output_res_query.weight", Tx::Direct},
 };
 
+// HuggingFace Qwen4-35B-A3B-FP8 / Qwen3.5/Qwen4 safetensors naming table (additive; checked after Inkling 2's).
+const LayerRule kHfLayer[] = {
+    {"self_attn.q_proj.weight", "attn_q.weight", Tx::Transpose},
+    {"self_attn.k_proj.weight", "attn_k.weight", Tx::Transpose},
+    {"self_attn.v_proj.weight", "attn_v.weight", Tx::Transpose},
+    {"self_attn.o_proj.weight", "attn_output.weight", Tx::Transpose},
+    {"self_attn.q_norm.weight", "attn_q_norm.weight", Tx::Direct},
+    {"self_attn.k_norm.weight", "attn_k_norm.weight", Tx::Direct},
+    {"linear_attn.in_proj_qkv.weight", "attn_qkv.weight", Tx::Transpose},
+    {"linear_attn.in_proj_qkvz.weight", "attn_qkv.weight", Tx::Transpose},
+    {"linear_attn.in_proj_z.weight", "attn_gate.weight", Tx::Transpose},
+    {"linear_attn.out_proj.weight", "ssm_out.weight", Tx::Transpose},
+    {"linear_attn.conv1d.weight", "ssm_conv1d.weight", Tx::Conv},
+    {"linear_attn.A_log", "ssm_a", Tx::Direct},
+    {"linear_attn.dt_bias", "ssm_dt.bias", Tx::Direct},
+    {"linear_attn.norm.weight", "ssm_norm.weight", Tx::Direct},
+    {"linear_attn.in_proj_a.weight", "ssm_alpha.weight", Tx::Transpose},
+    {"linear_attn.in_proj_b.weight", "ssm_beta.weight", Tx::Transpose},
+    {"input_layernorm.weight", "attn_norm.weight", Tx::Direct},
+    {"post_attention_layernorm.weight", "post_attention_norm.weight", Tx::Direct},
+    {"mlp.gate.weight", "ffn_gate_inp.weight", Tx::Transpose},
+    {"mlp.shared_expert_gate.weight", "ffn_gate_inp_shexp.weight", Tx::Transpose},
+    {"mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight", Tx::Transpose},
+    {"mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight", Tx::Transpose},
+    {"mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight", Tx::Transpose},
+    {"mlp.gate_proj.weight", "ffn_gate.weight", Tx::Transpose},
+    {"mlp.up_proj.weight", "ffn_up.weight", Tx::Transpose},
+    {"mlp.down_proj.weight", "ffn_down.weight", Tx::Transpose},
+};
+
+const LayerRule kHfGlobal[] = {
+    {"model.embed_tokens.weight", "token_embd.weight", Tx::Direct},
+    {"model.language_model.embed_tokens.weight", "token_embd.weight", Tx::Direct},
+    {"model.norm.weight", "output_norm.weight", Tx::Direct},
+    {"model.language_model.norm.weight", "output_norm.weight", Tx::Direct},
+    {"lm_head.weight", "output.weight", Tx::Direct},
+};
+
+constexpr int kMaxHfLayers = 256;
+constexpr const char* kScaleInvSuffix = "_scale_inv";
+
+bool ends_with(const std::string& s, const char* suf) {
+    const size_t n = std::strlen(suf);
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+}
+
+bool iequals_fp8(const std::string& s) {
+    return s == "fp8" || s == "FP8" || s == "fp8_block" || s == "FP8_BLOCK";
+}
+
 std::string layer_prefix(int phys) { return "model.llm.layers." + std::to_string(phys) + "."; }
 
 /// The engine's name for a per-layer checkpoint suffix; "" when this table has no counterpart.
@@ -111,6 +162,75 @@ std::string layer_engine(int phys, const std::string& src, Tx* tx) {
             return "blk." + std::to_string(phys) + "." + r.dst;
         }
     return {};
+}
+
+std::string hf_layer_engine(int phys, const std::string& src, Tx* tx) {
+    for (const LayerRule& r : kHfLayer)
+        if (src == r.src) {
+            *tx = r.tx;
+            return "blk." + std::to_string(phys) + "." + r.dst;
+        }
+    return {};
+}
+
+/// Map a checkpoint tensor name (Inkling 2 or HuggingFace Qwen4/Qwen3.5) to an engine tensor name.
+std::string map_ckpt_name(const std::string& ckname, Tx* tx) {
+    *tx = Tx::Direct;
+    if (ckname.rfind("model.llm.layers.", 0) == 0) {
+        const size_t dot = ckname.find('.', 17);
+        if (dot == std::string::npos) return {};
+        const int phys = std::atoi(ckname.substr(17, dot - 17).c_str());
+        if (phys < 0 || phys >= kInkNPhys) return {};
+        return layer_engine(phys, ckname.substr(dot + 1), tx);
+    }
+    if (ckname.rfind("model.llm.attn_res.", 0) == 0) {
+        const std::string rest = ckname.substr(19);
+        int which = -1;
+        int64_t idx = -1;
+        if (rest.rfind("attn_queries.", 0) == 0) {
+            which = 0;
+            idx = std::atoll(rest.c_str() + 13);
+        } else if (rest.rfind("mlp_queries.", 0) == 0) {
+            which = 1;
+            idx = std::atoll(rest.c_str() + 12);
+        }
+        const int64_t layer = which == 0 ? idx + 1 : idx;
+        if (which >= 0 && layer >= 0 && layer < kInkNPhys)
+            return "blk." + std::to_string(layer) +
+                   (which == 0 ? ".attn_res_query.weight" : ".ffn_res_query.weight");
+        return {};
+    }
+    for (const LayerRule& r : kGlobal)
+        if (ckname == r.src) {
+            *tx = r.tx;
+            return r.dst;
+        }
+    // HuggingFace Qwen4-35B-A3B-FP8 / Qwen3.5/Qwen4 safetensors paths
+    const char* hf_pfx = nullptr;
+    if (ckname.rfind("model.layers.", 0) == 0) hf_pfx = "model.layers.";
+    else if (ckname.rfind("model.language_model.layers.", 0) == 0) hf_pfx = "model.language_model.layers.";
+    if (hf_pfx != nullptr) {
+        const size_t pfx_len = std::strlen(hf_pfx);
+        const size_t dot = ckname.find('.', pfx_len);
+        if (dot == std::string::npos) return {};
+        const int phys = std::atoi(ckname.substr(pfx_len, dot - pfx_len).c_str());
+        if (phys < 0 || phys >= kMaxHfLayers) return {};
+        return hf_layer_engine(phys, ckname.substr(dot + 1), tx);
+    }
+    for (const LayerRule& r : kHfGlobal)
+        if (ckname == r.src) {
+            *tx = r.tx;
+            return r.dst;
+        }
+    return {};
+}
+
+const strata::json::Value* find_quant_config(const strata::json::Value& root, const strata::json::Value& tc) {
+    if (const strata::json::Value* q = root.get("quantization_config"); q && q->is_obj()) return q;
+    if (&tc != &root) {
+        if (const strata::json::Value* q = tc.get("quantization_config"); q && q->is_obj()) return q;
+    }
+    return nullptr;
 }
 
 }  // namespace
@@ -158,36 +278,18 @@ void NativeCheckpoint::load_shards(const std::string& path) {
 
     for (size_t s = 0; s < shards_.size(); ++s) {
         for (const auto& [ckname, t] : shards_[s]->tensors()) {
-            std::string engine;
             Tx tx = Tx::Direct;
-            if (ckname.rfind("model.llm.layers.", 0) == 0) {
-                const size_t dot = ckname.find('.', 17);
-                if (dot == std::string::npos) continue;
-                const int phys = std::atoi(ckname.substr(17, dot - 17).c_str());
-                if (phys < 0 || phys >= kInkNPhys) continue;
-                engine = layer_engine(phys, ckname.substr(dot + 1), &tx);
-            } else if (ckname.rfind("model.llm.attn_res.", 0) == 0) {
-                const std::string rest = ckname.substr(19);
-                int which = -1;
-                int64_t idx = -1;
-                if (rest.rfind("attn_queries.", 0) == 0) {
-                    which = 0;
-                    idx = std::atoll(rest.c_str() + 13);
-                } else if (rest.rfind("mlp_queries.", 0) == 0) {
-                    which = 1;
-                    idx = std::atoll(rest.c_str() + 12);
+            std::string engine = map_ckpt_name(ckname, &tx);
+            if (engine.empty() && ends_with(ckname, kScaleInvSuffix)) {
+                // Pair `<tensor>_scale_inv` (e.g. `weight_scale_inv`, including `model.embed_tokens.weight_scale_inv`)
+                // with its base engine tensor name so Block-FP8 weights and scales resolve together.
+                const std::string base = ckname.substr(0, ckname.size() - std::strlen(kScaleInvSuffix));
+                Tx base_tx = Tx::Direct;
+                const std::string base_eng = map_ckpt_name(base, &base_tx);
+                if (!base_eng.empty()) {
+                    engine = base_eng + kScaleInvSuffix;
+                    tx = Tx::Direct;
                 }
-                const int64_t layer = which == 0 ? idx + 1 : idx;
-                if (which >= 0 && layer >= 0 && layer < kInkNPhys)
-                    engine = "blk." + std::to_string(layer) +
-                             (which == 0 ? ".attn_res_query.weight" : ".ffn_res_query.weight");
-            } else {
-                for (const LayerRule& r : kGlobal)
-                    if (ckname == r.src) {
-                        engine = r.dst;
-                        tx = r.tx;
-                        break;
-                    }
             }
             if (engine.empty()) continue;   // the vision tower, the padded rows' companions, the drafter: not read
             engine_of_ckpt_[ckname] = engine;
@@ -211,10 +313,16 @@ void NativeCheckpoint::load_config() {
     const std::string text = read_text(cfg);
     config_ = strata::json::parse(text.data(), text.size(), "config.json");
     if (!config_.is_obj()) throw std::runtime_error("config.json: not a JSON object");
-    if (const strata::json::Value* q = config_.get("quantization_config")) {
-        if (q->is_obj()) {
-            if (const strata::json::Value* algo = q->get("quant_algo"))
-                if (algo->is_str()) quant_algo_ = algo->string;
+    const strata::json::Value& tc = text_config();
+    if (const strata::json::Value* q = find_quant_config(config_, tc)) {
+        if (const strata::json::Value* algo = q->get("quant_algo"))
+            if (algo->is_str()) quant_algo_ = algo->string;
+        if (quant_algo_.empty()) {
+            if (const strata::json::Value* method = q->get("quant_method"); method && method->is_str() && iequals_fp8(method->string)) {
+                const strata::json::Value* wbs = q->get("weight_block_size");
+                if (wbs && wbs->is_arr() && wbs->array.size() == 2) quant_algo_ = "FP8_BLOCK";
+                else quant_algo_ = "FP8";
+            }
         }
     }
     std::error_code ec;
@@ -224,7 +332,12 @@ void NativeCheckpoint::load_config() {
         hf_quant_ = strata::json::parse(t.data(), t.size(), "hf_quant_config.json");
         has_hf_quant_ = true;
     }
-    expert_kind_.assign((size_t) kInkNPhys, "none");
+    int64_t cfg_layers = kInkNPhys;
+    if (const strata::json::Value* nl = tc.get("num_hidden_layers"); nl && nl->integer(cfg_layers)) {
+        if (cfg_layers < kInkNPhys) cfg_layers = kInkNPhys;
+        if (cfg_layers > kMaxHfLayers) cfg_layers = kMaxHfLayers;
+    }
+    expert_kind_.assign((size_t) cfg_layers, "none");
     if (has_hf_quant_) {
         const strata::json::Value* model = hf_quant_.get("model");
         const strata::json::Value* groups = model ? model->get("parameter_groups") : nullptr;
@@ -241,9 +354,25 @@ void NativeCheckpoint::load_config() {
                     const size_t at = t.string.find(".layers.");
                     if (at == std::string::npos) continue;
                     const int phys = std::atoi(t.string.c_str() + at + 8);
-                    if (phys < 0 || phys >= kInkNPhys) continue;
+                    if (phys < 0 || phys >= (int) expert_kind_.size()) continue;
                     // an nvfp4 / mxfp8 group wins over the dense one (a layer may appear in both, once per tensor)
                     if (k != "dense" || expert_kind_[(size_t) phys] == "none") expert_kind_[(size_t) phys] = k;
+                }
+            }
+        }
+    }
+    // Block-FP8 checkpoints (e.g. Qwen4-35B-A3B-FP8): detect per-layer F8_E4M3 experts paired with *_scale_inv.
+    if (quant_algo_ == "FP8_BLOCK" || quant_algo_ == "FP8") {
+        for (size_t s = 0; s < shards_.size(); ++s) {
+            for (const auto& [ckname, t] : shards_[s]->tensors()) {
+                if (t.dtype != StDtype::F8_E4M3 || ckname.find(".mlp.experts.") == std::string::npos) continue;
+                const size_t at = ckname.find(".layers.");
+                if (at == std::string::npos) continue;
+                const int phys = std::atoi(ckname.c_str() + at + 8);
+                if (phys < 0 || phys >= (int) expert_kind_.size()) continue;
+                CkTensor scale_t;
+                if (find_ckpt(ckname + kScaleInvSuffix, scale_t) && scale_t.dtype == StDtype::F32) {
+                    if (expert_kind_[(size_t) phys] == "none") expert_kind_[(size_t) phys] = "fp8_block";
                 }
             }
         }
@@ -282,15 +411,24 @@ void NativeCheckpoint::check_geometry(std::string& err) const {
         const strata::json::Value* v = tc.get(k);
         return v && v->integer(out);
     };
+    auto num_any = [&](const char* k1, const char* k2, int64_t& out) { return num(k1, out) || num(k2, out); };
     int64_t h = 0, layers = 0, heads = 0, kv = 0, hd = 0, nff = 0, nexp = 0, topk = 0, vocab = 0;
     if (!num("hidden_size", h) || !num("num_hidden_layers", layers) || !num("num_attention_heads", heads) ||
-        !num("num_key_value_heads", kv) || !num("head_dim", hd) || !num("intermediate_size", nff) ||
-        !num("n_routed_experts", nexp) || !num("num_experts_per_tok", topk) || !num("unpadded_vocab_size", vocab)) {
+        !num("num_key_value_heads", kv) || !num("head_dim", hd) ||
+        !num_any("moe_intermediate_size", "intermediate_size", nff) ||
+        !num_any("n_routed_experts", "num_experts", nexp) || !num("num_experts_per_tok", topk) ||
+        !num_any("unpadded_vocab_size", "vocab_size", vocab)) {
         err = "config.json: the text geometry keys the engine reads are missing";
         return;
     }
     if (h == kInkNEmb && layers == kInkNPhys && heads == 24 && kv == 8 && hd == 128 && nff == kInkNFF &&
         nexp == kInkExperts && topk == 8 && vocab == kInkNVocab)
+        return;
+    // Qwen4-35B-A3B (`kQwen435BGeometry`: 40L, N=2048, 16Q/2KV x 256, 256 experts top-8 of 512)
+    if (h == 2048 && layers == 40 && heads == 16 && kv == 2 && hd == 256 && nff == 512 && nexp == 256 && topk == 8)
+        return;
+    // Qwen3.8-Flash-Next (`kCompiledGeometry`: 48L, N=2560, 24Q/2KV x 256, 512 experts top-10 of 640)
+    if (h == 2560 && layers == 48 && heads == 24 && kv == 2 && hd == 256 && nff == 640 && nexp == 512 && topk == 10)
         return;
     err = "config.json: a geometry this engine has no kernels for (hidden " + std::to_string(h) + ", layers " +
           std::to_string(layers) + ", experts " + std::to_string(nexp) + " top " + std::to_string(topk) + " of " +
@@ -392,5 +530,115 @@ bool NativeCheckpoint::expert_scales(int phys, std::vector<float>& s_gu, std::ve
 
 std::string NativeCheckpoint::tokenizer_path() const { return dir_ + "/tokenizer.json"; }
 std::string NativeCheckpoint::tokenizer_config_path() const { return dir_ + "/tokenizer_config.json"; }
+
+// --------------------------------------------------------------------------------------- Block-FP8 helpers
+NativeFp8BlockConfig native_ckpt_fp8_block_config(const NativeCheckpoint& ck) {
+    NativeFp8BlockConfig cfg;
+    const strata::json::Value* q = find_quant_config(ck.config(), ck.text_config());
+    if (q != nullptr) {
+        const strata::json::Value* method = q->get("quant_method");
+        const strata::json::Value* algo = q->get("quant_algo");
+        if ((method && method->is_str() && iequals_fp8(method->string)) ||
+            (algo && algo->is_str() && iequals_fp8(algo->string))) {
+            cfg.enabled = true;
+        }
+        if (const strata::json::Value* wbs = q->get("weight_block_size"); wbs && wbs->is_arr() && wbs->array.size() == 2) {
+            int64_t bn = 0, bk = 0;
+            if (wbs->array[0].integer(bn) && wbs->array[1].integer(bk) && bn > 0 && bk > 0) {
+                cfg.block_n = (int) bn;
+                cfg.block_k = (int) bk;
+                if (cfg.enabled || ck.quant_algo() == "FP8_BLOCK") cfg.enabled = true;
+            }
+        }
+        for (const char* key : {"modules_to_not_convert", "ignore"}) {
+            if (const strata::json::Value* arr = q->get(key); arr && arr->is_arr()) {
+                for (const auto& item : arr->array)
+                    if (item.is_str()) cfg.ignored_modules.push_back(item.string);
+            }
+        }
+    }
+    if (ck.quant_algo() == "FP8_BLOCK") cfg.enabled = true;
+
+    // Propagate quant_config to embed_tokens / model.embed_tokens.weight (per vLLM commit 33dce9b7):
+    // recognize FP8-quantized embeddings paired with weight_scale_inv instead of crashing or forcing BF16.
+    const char* embed_candidates[] = {
+        "token_embd.weight",
+        "model.embed_tokens.weight",
+        "model.language_model.embed_tokens.weight",
+        "model.llm.embed.weight",
+    };
+    for (const char* ename : embed_candidates) {
+        CkTensor wt, st;
+        const bool has_w = ck.find(ename, wt) || ck.find_ckpt(ename, wt);
+        if (!has_w || wt.dtype != StDtype::F8_E4M3) continue;
+        const std::string sname = std::string(ename) + kScaleInvSuffix;
+        bool has_s = ck.find(sname, st) || ck.find_ckpt(sname, st);
+        if (!has_s) {
+            const std::string ck_base = ck.ckpt_name(ename);
+            if (!ck_base.empty()) has_s = ck.find_ckpt(ck_base + kScaleInvSuffix, st);
+        }
+        if (has_s && st.dtype == StDtype::F32) {
+            cfg.embed_tokens_fp8 = true;
+            cfg.enabled = true;
+            break;
+        }
+    }
+    return cfg;
+}
+
+bool native_ckpt_find_fp8_block(const NativeCheckpoint& ck, const std::string& name, NativeFp8TensorPair& out,
+                                std::string* err) {
+    CkTensor wt;
+    bool from_engine = ck.find(name, wt);
+    if (!from_engine && !ck.find_ckpt(name, wt)) {
+        if (err) *err = "native_ckpt_find_fp8_block: tensor '" + name + "' not found";
+        return false;
+    }
+    if (wt.dtype != StDtype::F8_E4M3) {
+        if (err) *err = "native_ckpt_find_fp8_block: tensor '" + name + "' is " + st_dtype_name(wt.dtype) + ", not F8_E4M3";
+        return false;
+    }
+    CkTensor st;
+    const std::string sname = name + kScaleInvSuffix;
+    bool has_s = ck.find(sname, st) || ck.find_ckpt(sname, st);
+    if (!has_s && from_engine) {
+        const std::string ck_base = ck.ckpt_name(name);
+        if (!ck_base.empty()) has_s = ck.find_ckpt(ck_base + kScaleInvSuffix, st);
+    }
+    if (!has_s) {
+        if (err) *err = "native_ckpt_find_fp8_block: missing paired '" + sname + "' for F8_E4M3 tensor '" + name + "'";
+        return false;
+    }
+    if (st.dtype != StDtype::F32) {
+        if (err) *err = "native_ckpt_find_fp8_block: scale '" + sname + "' is " + st_dtype_name(st.dtype) + ", expected F32";
+        return false;
+    }
+    const NativeFp8BlockConfig cfg = native_ckpt_fp8_block_config(ck);
+    int bn = cfg.block_n > 0 ? cfg.block_n : 128;
+    int bk = cfg.block_k > 0 ? cfg.block_k : 128;
+    const int64_t exp_rows = (wt.rows + bn - 1) / bn;
+    const int64_t exp_ne0 = (wt.ne0 + bk - 1) / bk;
+    if (st.rows == 1 && st.ne0 == 1 && (exp_rows != 1 || exp_ne0 != 1)) {
+        // Per-tensor scalar weight_scale_inv fallback
+        bn = (int) wt.rows;
+        bk = (int) wt.ne0;
+    } else if (st.rows != exp_rows || st.ne0 != exp_ne0) {
+        if (err) {
+            *err = "native_ckpt_find_fp8_block: scale '" + sname + "' shape [" + std::to_string(st.rows) + ", " +
+                   std::to_string(st.ne0) + "] does not match weight [" + std::to_string(wt.rows) + ", " +
+                   std::to_string(wt.ne0) + "] with block [" + std::to_string(bn) + ", " + std::to_string(bk) + "]";
+        }
+        return false;
+    }
+    out.weight_data = wt.data;
+    out.scale_inv_data = reinterpret_cast<const float*>(st.data);
+    out.rows = wt.rows;
+    out.ne0 = wt.ne0;
+    out.scale_rows = st.rows;
+    out.scale_ne0 = st.ne0;
+    out.block_n = bn;
+    out.block_k = bk;
+    return true;
+}
 
 }  // namespace strata

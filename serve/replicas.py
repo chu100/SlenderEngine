@@ -100,6 +100,11 @@ ARENA_MIN_RAM = 8 << 30              # a memfd arena: at least this much free RA
 ARENA_MIN_FREE = 8 << 30             # /dev/shm must have at least this much free to try (the engine reserves the real size)
 ARENA_INCOMPATIBLE = ("--mmap-experts", "--resident-experts", "--shared-expert-arena", "--resident-budget-gib")
 
+PLE_SHM_PREFIX = "strata-ple-"
+PLE_SHM_MIN_FREE = 1 << 30           # minimum free /dev/shm bytes to try auto-named shared PLE (engine validates exact size)
+_TRUTHY_SHM = ("1", "true", "on", "yes", "auto")
+_FALSY_SHM = ("", "0", "false", "off", "no")
+
 
 def _pid_alive(pid: int) -> bool:
     try:
@@ -242,6 +247,150 @@ def remove_arena(path: str | None) -> None:
         pass
 
 
+def _normalize_ple_shm_path(raw: str, shm: str = "/dev/shm") -> str:
+    p = str(raw).strip()
+    if not p:
+        return ""
+    if os.path.isabs(p) or p.startswith("/"):
+        return p
+    return os.path.join(shm, p)
+
+
+def add_ple_shm_arg(parser) -> None:
+    """Attach the optional `--ple-shm PATH` flag to an argparse parser."""
+    parser.add_argument(
+        "--ple-shm",
+        dest="ple_shm",
+        default=None,
+        metavar="PATH",
+        help="Shared /dev/shm backing path (propagated as STRATA_PLE_SHM) so multi-GPU replicas share one PLE table in RAM",
+    )
+
+
+def extract_ple_shm_arg(args) -> tuple[str | None, list[str]]:
+    """Extract optional `--ple-shm PATH` or `--ple-shm=PATH` from `args`, returning `(path, remaining_args)`."""
+    if not args:
+        return None, []
+    out: list[str] = []
+    found: str | None = None
+    items = [str(a) for a in args]
+    i = 0
+    while i < len(items):
+        tok = items[i]
+        if tok == "--ple-shm":
+            if i + 1 >= len(items):
+                raise ReplicaConfigError("--ple-shm requires a path argument")
+            found = items[i + 1].strip()
+            i += 2
+            continue
+        if tok.startswith("--ple-shm="):
+            found = tok.split("=", 1)[1].strip()
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return (found or None), out
+
+
+def sweep_stale_ple_shm(shm: str = "/dev/shm", uid: int | None = None) -> list[str]:
+    """Remove auto-named `/dev/shm` PLE files of servers that no longer run (dead PIDs only)."""
+    if uid is None:
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+    gone: list[str] = []
+    try:
+        names = os.listdir(shm)
+    except OSError:
+        return gone
+    head = f"{PLE_SHM_PREFIX}{uid}-"
+    for n in names:
+        if not (n.startswith(head) and n.endswith(".bin")):
+            continue
+        try:
+            pid = int(n[len(head):-4])
+        except ValueError:
+            continue
+        if _pid_alive(pid):
+            continue
+        try:
+            os.unlink(os.path.join(shm, n))
+            gone.append(n)
+        except OSError:
+            pass
+    return gone
+
+
+def remove_ple_shm(path: str | None) -> None:
+    """Unlink a server-owned `/dev/shm` PLE backing file; replicas that still map it keep their pages."""
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def shared_ple_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", platform: str | None = None,
+                    environ=None, free_bytes=None) -> tuple[str | None, str]:
+    """`(path_for_STRATA_PLE_SHM or None, log_note)` for sharing ONE `/dev/shm` PLE table across replicas.
+
+    Activated by `--ple-shm PATH` in `cfg["args"]`, `"ple_shm": PATH|true` in `cfg`, or `STRATA_PLE_SHM` in the
+    environment / `cfg["env"]`.  On non-Linux platforms or when `/dev/shm` is unavailable, returns `(None, note)`
+    and replicas fall back cleanly to their normal PLE mode.
+    """
+    environ = os.environ if environ is None else environ
+    platform = sys.platform if platform is None else platform
+
+    raw_spec: str | bool | None = None
+    arg_val, _ = extract_ple_shm_arg(cfg.get("args"))
+    if arg_val:
+        raw_spec = arg_val
+    elif "ple_shm" in cfg and cfg.get("ple_shm") is not None:
+        raw_spec = cfg.get("ple_shm")
+    else:
+        cfg_env = cfg.get("env") or {}
+        if "STRATA_PLE_SHM" in cfg_env:
+            raw_spec = str(cfg_env["STRATA_PLE_SHM"])
+        elif "STRATA_PLE_SHM" in environ:
+            raw_spec = str(environ["STRATA_PLE_SHM"])
+
+    if raw_spec is None or raw_spec is False:
+        return None, ""
+    if isinstance(raw_spec, str):
+        low = raw_spec.strip().lower()
+        if low in _FALSY_SHM:
+            return None, ""
+        auto_name = low in _TRUTHY_SHM
+        explicit_path = None if auto_name else raw_spec.strip()
+    elif isinstance(raw_spec, bool):
+        auto_name = raw_spec
+        explicit_path = None
+    else:
+        raise ReplicaConfigError(f'"ple_shm" must be a path string or boolean, not {raw_spec!r}')
+
+    if auto_name and n_replicas < 2:
+        return None, ""
+    if not platform.startswith("linux"):
+        return None, "shared PLE table: Linux /dev/shm only; each replica uses its own PLE mapping"
+
+    if explicit_path:
+        path = _normalize_ple_shm_path(explicit_path, shm=shm)
+        parent = os.path.dirname(path) or shm
+        if not (os.path.isdir(parent) and os.access(parent, os.W_OK)):
+            return None, f"shared PLE table: {parent} is not writable; each replica falls back to mmap"
+        return path, f"one shared /dev/shm PLE table for {n_replicas} replicas ({path}): Engram table in RAM once"
+
+    if not (os.path.isdir(shm) and os.access(shm, os.W_OK)):
+        return None, f"shared PLE table: {shm} is not usable; each replica falls back to mmap"
+    free = free_bytes if free_bytes is not None else _free(shm)
+    if free < PLE_SHM_MIN_FREE:
+        return None, (f"shared PLE table: {shm} has only {free / 2**30:.1f} GiB free; "
+                      "each replica falls back to mmap")
+    sweep_stale_ple_shm(shm)
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    path = os.path.join(shm, f"{PLE_SHM_PREFIX}{uid}-{os.getpid()}.bin")
+    return path, f"one shared /dev/shm PLE table for {n_replicas} replicas ({path}): Engram table in RAM once"
+
+
 def _suffixed(path, i: int):
     if not isinstance(path, str) or not path:
         return path
@@ -249,12 +398,17 @@ def _suffixed(path, i: int):
     return f"{root}.r{i}{ext}"
 
 
-def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
-    """The config of replica i: its own cards, log and learned-profile file; the entry's "env" and "args" added."""
+def replica_cfg(cfg: dict, i: int, gpus: list[int], *, ple_shm: str | None = None) -> dict:
+    """The config of replica i: its own cards, log and learned-profile file; the entry's "env" and "args" added.
+
+    Propagates optional `--ple-shm PATH` / `cfg["ple_shm"]` / `STRATA_PLE_SHM` into `c["env"]["STRATA_PLE_SHM"]`
+    (stripping `--ple-shm` from `c["args"]`) so spawned multi-GPU replica workers share ONE `/dev/shm` PLE table.
+    """
     c = copy.deepcopy(cfg)
     spec = cfg.get("replicas")
     entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
     c.pop("replicas", None)
+    cfg_ple_shm = c.pop("ple_shm", None)
     c["gpu"] = gpus if len(gpus) > 1 else gpus[0]
     c.pop("hip_ordinal", None)                 # a one-card config's Windows ordinal: not for a group
     c["log"] = _suffixed(cfg.get("log"), i)
@@ -262,8 +416,40 @@ def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], i)
     if entry.get("env"):
         c["env"] = {**(c.get("env") or {}), **{str(k): str(v) for k, v in entry["env"].items()}}
+    base_ple_shm: str | None = None
+    if "args" in c and c["args"] is not None:
+        base_ple_shm, c["args"] = extract_ple_shm_arg(c["args"])
+    entry_ple_shm: str | None = None
     if entry.get("args"):
-        c["args"] = list(c["args"]) + [str(x) for x in entry["args"]]
+        entry_ple_shm, clean_entry_args = extract_ple_shm_arg(entry["args"])
+        c["args"] = list(c.get("args") or []) + clean_entry_args
+
+    # Resolve shared /dev/shm PLE path (explicit arg/kwarg > entry > cfg > env) and propagate via STRATA_PLE_SHM.
+    resolved_shm: str | None = None
+    if ple_shm is not None and str(ple_shm).strip().lower() not in _FALSY_SHM:
+        resolved_shm = str(ple_shm).strip()
+    elif entry_ple_shm:
+        resolved_shm = entry_ple_shm
+    elif base_ple_shm:
+        resolved_shm = base_ple_shm
+    elif isinstance(cfg_ple_shm, str) and cfg_ple_shm.strip().lower() not in _FALSY_SHM:
+        resolved_shm = cfg_ple_shm.strip()
+    elif cfg_ple_shm is True:
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        resolved_shm = os.path.join("/dev/shm", f"{PLE_SHM_PREFIX}{uid}-{os.getpid()}.bin")
+    else:
+        env_val = (c.get("env") or {}).get("STRATA_PLE_SHM") or os.environ.get("STRATA_PLE_SHM")
+        if env_val is not None and str(env_val).strip().lower() not in _FALSY_SHM:
+            resolved_shm = str(env_val).strip()
+
+    if resolved_shm:
+        low = resolved_shm.lower()
+        if low in _TRUTHY_SHM:
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            resolved_shm = os.path.join("/dev/shm", f"{PLE_SHM_PREFIX}{uid}-{os.getpid()}.bin")
+        else:
+            resolved_shm = _normalize_ple_shm_path(resolved_shm)
+        c["env"] = {**(c.get("env") or {}), "STRATA_PLE_SHM": resolved_shm}
     return c
 
 
@@ -506,6 +692,7 @@ class ReplicaEngine:
             except BaseException as x:           # noqa: BLE001
                 err = err or x
         remove_arena(self.__dict__.get("arena_file"))   # (an engine that still maps it keeps its pages)
+        remove_ple_shm(self.__dict__.get("ple_shm_file"))
         if err:
             raise err
 

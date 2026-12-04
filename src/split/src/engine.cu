@@ -20,12 +20,126 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #if FNX_HIP
 #include "hip/peer.h"
 #include "hip/rccl.h"
 #endif
 
 namespace fnx {
+
+namespace {
+
+// Self-contained RecoverSSM per-card scratch for src/split (opt-in via FNX_RECOVER_SSM=1):
+// replaces the ~360-810 MiB FP32 full-matrix GDN snapshot (`snap_block`) with tiny per-step
+// (corr, k_norm, decay) vectors (~4.5-9 MiB/card, ~90x smaller) plus a zero-barrier outer-product
+// commit kernel matching gdn_core's [nv][HS][HS] layout.
+struct SplitRecoverSsmScratch {
+    float* corr = nullptr;    // [n_rec][MAXT][nv][HS]
+    float* k_norm = nullptr;  // [n_rec][MAXT][nk][HS]
+    float* decay = nullptr;   // [n_rec][MAXT][nv]
+    int n_rec = 0;
+    int nk = 0;
+    int nv = 0;
+    size_t bytes = 0;
+};
+
+struct SplitRecoverSsmRegistry {
+    std::mutex mu;
+    std::unordered_map<const CardBuf*, SplitRecoverSsmScratch> by_card;
+};
+
+SplitRecoverSsmRegistry& recover_ssm_reg() {
+    static SplitRecoverSsmRegistry reg;
+    return reg;
+}
+
+// Zero-barrier outer-product GDN RecoverSSM commit kernel (portable CUDA sm_80/89/120 & HIP).
+// Updates S ([nv][HS][HS], FP32) from committed pre-window S_0 over `n_acc` accepted tokens:
+//   S <- (prod_{j=0}^{n-1} g_j) * S + sum_{t=0}^{n-1} (prod_{j=t+1}^{n-1} g_j) * k_t * corr_t^T
+__global__ void __launch_bounds__(128)
+k_split_gdn_recover_commit(float* __restrict__ S, const float* __restrict__ corr,
+                           const float* __restrict__ k_norm, const float* __restrict__ decay,
+                           const int* __restrict__ vmap, int nk, int nv, int n_acc) {
+    if (n_acc <= 0) return;
+    const int n = n_acc > MAXT ? MAXT : n_acc;
+    const int lv = static_cast<int>(blockIdx.x);
+    const int r0 = static_cast<int>(blockIdx.y) * 32;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane_c = tid & 15;   // 16 col-lanes x 8 cols = 128 cols (HS)
+    const int row_g = tid >> 4;    // 8 row-groups x 4 rows = 32 rows/block
+    const int col0 = lane_c * 8;
+    const int kh = vmap[lv] & 255;
+
+    __shared__ float sk[MAXT][32];
+    __shared__ float sc[MAXT][HS];
+    __shared__ float s_dec[MAXT];
+    __shared__ float s_gtotal;
+
+    if (tid == 0) {
+        float prod = 1.0f;
+        for (int t = n - 1; t >= 0; --t) {
+            s_dec[t] = prod;
+            prod *= decay[(size_t) t * nv + lv];
+        }
+        s_gtotal = prod;
+    }
+    for (int p = tid; p < n * 32; p += 128) {
+        const int t = p >> 5, rr = p & 31;
+        sk[t][rr] = k_norm[((size_t) t * nk + kh) * HS + r0 + rr];
+    }
+    for (int p = tid; p < n * HS; p += 128) {
+        const int t = p >> 7, cc = p & 127;
+        sc[t][cc] = corr[((size_t) t * nv + lv) * HS + cc];
+    }
+    __syncthreads();
+
+    float* base = S + ((size_t) lv * HS + r0 + row_g * 4) * HS + col0;
+    const float g_total = s_gtotal;
+    float s[4][8];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float4 v0 = *reinterpret_cast<const float4*>(base + (size_t) r * HS);
+        const float4 v1 = *reinterpret_cast<const float4*>(base + (size_t) r * HS + 4);
+        s[r][0] = v0.x * g_total; s[r][1] = v0.y * g_total;
+        s[r][2] = v0.z * g_total; s[r][3] = v0.w * g_total;
+        s[r][4] = v1.x * g_total; s[r][5] = v1.y * g_total;
+        s[r][6] = v1.z * g_total; s[r][7] = v1.w * g_total;
+    }
+
+    for (int t = 0; t < n; ++t) {
+        const float dt = s_dec[t];
+        const float4 c0 = *reinterpret_cast<const float4*>(&sc[t][col0]);
+        const float4 c1 = *reinterpret_cast<const float4*>(&sc[t][col0 + 4]);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float kr = sk[t][row_g * 4 + r] * dt;
+            s[r][0] = fmaf(kr, c0.x, s[r][0]); s[r][1] = fmaf(kr, c0.y, s[r][1]);
+            s[r][2] = fmaf(kr, c0.z, s[r][2]); s[r][3] = fmaf(kr, c0.w, s[r][3]);
+            s[r][4] = fmaf(kr, c1.x, s[r][4]); s[r][5] = fmaf(kr, c1.y, s[r][5]);
+            s[r][6] = fmaf(kr, c1.z, s[r][6]); s[r][7] = fmaf(kr, c1.w, s[r][7]);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        *reinterpret_cast<float4*>(base + (size_t) r * HS) = make_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
+        *reinterpret_cast<float4*>(base + (size_t) r * HS + 4) = make_float4(s[r][4], s[r][5], s[r][6], s[r][7]);
+    }
+}
+
+[[maybe_unused]] inline void split_gdn_recover_commit(float* S, const SplitRecoverSsmScratch& sc, int rec_idx,
+                                                      const int* vmap, int n_acc, cudaStream_t st) {
+    if (n_acc <= 0 || !sc.corr || !sc.k_norm || !sc.decay || rec_idx < 0 || rec_idx >= sc.n_rec) return;
+    const size_t corr_stride = (size_t) MAXT * sc.nv * HS;
+    const size_t k_stride = (size_t) MAXT * sc.nk * HS;
+    const size_t dec_stride = (size_t) MAXT * sc.nv;
+    k_split_gdn_recover_commit<<<dim3((unsigned) sc.nv, 4u), 128, 0, st>>>(
+        S, sc.corr + (size_t) rec_idx * corr_stride, sc.k_norm + (size_t) rec_idx * k_stride,
+        sc.decay + (size_t) rec_idx * dec_stride, vmap, sc.nk, sc.nv, n_acc);
+}
+
+}  // namespace
 
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
@@ -120,6 +234,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
     bool peer_on = false;
     int peer_parts = 0;
+    bool peer_alloc_ok = true;
 #if FNX_HIP
     {
         std::vector<int> devs;
@@ -143,14 +258,29 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         pf_peer_ = peer_on && !rccl_on_ && env_int("FNX_PF_PEER", 1) != 0;
         if (pf_peer_) std::fprintf(stderr, "fnx: peer push: the prompt chunk sums are pushed into the peers' device memory\n");
     }
-    auto pxalloc = [&](size_t bytes) -> void* {
+    // Non-throwing fine-grained peer mailbox allocator: if any card fails allocation, gracefully fall back
+    // to mapped host-staged exchange (hxalloc) across all cards instead of crashing or hanging.
+    auto try_pxalloc = [&](size_t bytes) -> void* {
         void* p = nullptr;
-        if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess) throw std::runtime_error("FNX_PEER: fine-grained device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
-        ck(FNX_ZERO_DEV(p, bytes), "peer mailbox clear");
+        if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess || !p) {
+            hipGetLastError();
+            return nullptr;
+        }
+        if (FNX_ZERO_DEV(p, bytes) != hipSuccess) {
+            hipGetLastError();
+            hipFree(p);
+            return nullptr;
+        }
         own_dev(p);
         return p;
     };
+#else
+    if (const char* p = std::getenv("FNX_PEER"); p != nullptr && std::strcmp(p, "0") != 0)
+        std::fprintf(stderr, "fnx: FNX_PEER requested on HOSTRING build: falling back cleanly to page-locked host-staged exchange "
+                             "(use strata::kernels::P2pAllReduceContext for CUDA PLX P2P)\n");
 #endif
+    const bool recover_ssm = env_flag("FNX_RECOVER_SSM");
+    const bool recover_skip_snap = recover_ssm && (env_flag("FNX_RECOVER_SSM_NO_SNAP") || env_int("FNX_SPECULATE", 1) == 0);
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[c];
         CardBuf* b = new CardBuf();
@@ -259,15 +389,53 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
         int n_rec = 0;
         for (int l = 0; l < NL; ++l) n_rec += is_attn(l) ? 0 : 1;
-        b->snap_block = dalloc<float>(snap_floats * n_rec);
-        b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
+        if (recover_ssm) {
+            SplitRecoverSsmScratch sc{};
+            sc.n_rec = n_rec;
+            sc.nk = w.nk;
+            sc.nv = w.nv();
+            const size_t corr_f = (size_t) n_rec * MAXT * w.nv() * HS;
+            const size_t k_f = (size_t) n_rec * MAXT * w.nk * HS;
+            const size_t dec_f = (size_t) n_rec * MAXT * w.nv();
+            sc.corr = dalloc<float>(corr_f);
+            sc.k_norm = dalloc<float>(k_f);
+            sc.decay = dalloc<float>(dec_f);
+            sc.bytes = (corr_f + k_f + dec_f) * sizeof(float);
+            {
+                auto& reg = recover_ssm_reg();
+                std::lock_guard<std::mutex> lk(reg.mu);
+                reg.by_card[b] = sc;
+            }
+            own([b] {
+                auto& reg = recover_ssm_reg();
+                std::lock_guard<std::mutex> lk(reg.mu);
+                reg.by_card.erase(b);
+            });
+            const double snap_mib = (double) (snap_floats * n_rec * sizeof(float)) / (1024.0 * 1024.0);
+            const double rec_mib = (double) sc.bytes / (1024.0 * 1024.0);
+            if (recover_skip_snap) {
+                b->snap_block = nullptr;
+                b->snap_block_bytes = 0;
+                std::fprintf(stderr, "fnx: RecoverSSM: card %d: allocated %.2f MiB (corr, k_norm, decay) scratch, skipped %.1f MiB snap_block\n",
+                             c, rec_mib, snap_mib);
+            } else {
+                b->snap_block = dalloc<float>(snap_floats * n_rec);
+                b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
+                std::fprintf(stderr, "fnx: RecoverSSM: card %d: allocated %.2f MiB (corr, k_norm, decay) scratch (keeping %.1f MiB snap_block for speculative T>1)\n",
+                             c, rec_mib, snap_mib);
+            }
+        } else {
+            b->snap_block = dalloc<float>(snap_floats * n_rec);
+            b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
+        }
         for (int l = 0, k = 0; l < NL; ++l) {
             if (is_attn(l)) {
                 b->qsa_ring[l] = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);
             } else {
                 b->S[l] = dalloc<float>((size_t) w.nv() * HS * HS);
                 b->chist[l] = dalloc<float>((size_t) 2 * 3 * w.conv_ch());
-                b->snap[l] = b->snap_block + snap_floats * k++;
+                b->snap[l] = b->snap_block ? (b->snap_block + snap_floats * k) : nullptr;
+                ++k;
                 b->hsnap[l] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
             }
         }
@@ -282,15 +450,36 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
 #if FNX_HIP
-        if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
-        b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
-                                                     : hxalloc<unsigned long long>(att_ring_words());
+        if (peer_on && peer_alloc_ok && (peer_parts & 1)) {
+            b->ring.pk = try_pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
+            if (!b->ring.pk) peer_alloc_ok = false;
+        }
+        if (peer_on && peer_alloc_ok && (peer_parts & 2)) {
+            b->att_ring.in = (unsigned long long*) try_pxalloc(att_ring_words() * sizeof(unsigned long long));
+            if (!b->att_ring.in) {
+                peer_alloc_ok = false;
+                b->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
+            }
+        } else {
+            b->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
+        }
 #else
         b->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
 #endif
         b->att_ring.err = b->ring.err;
         cb_.push_back(b);
     }
+#if FNX_HIP
+    if (peer_on && !peer_alloc_ok) {
+        std::fprintf(stderr, "fnx: peer mailbox allocation failed on at least one card: falling back to host-staged exchange for all %d cards\n", NCARD);
+        peer_on = false;
+        pf_peer_ = false;
+        for (int c = 0; c < NCARD; ++c) {
+            cb_[c]->ring.pk = nullptr;
+            if (peer_parts & 2) cb_[c]->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
+        }
+    }
+#endif
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
     std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
@@ -307,8 +496,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         // FNX_ONEHOP=2 (screen): the one-hop sum on two cards too (each card adds the two fp16-rounded addends in fp32: one host round trip instead of two; the sums differ in the last bits)
         const bool onehop = (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
         cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
-        for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
-        cb_[c]->ring.peer = onehop && cb_[c]->ring.pk != nullptr;
+        bool all_pk = peer_on;
+        for (int d = 0; d < NCARD; ++d) {
+            cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
+            if (!cb_[d]->ring.pk) all_pk = false;
+        }
+        cb_[c]->ring.peer = onehop && all_pk;
     }
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
@@ -1021,6 +1214,8 @@ void Engine::enqueue(int T, bool dumps) {
                     dense(L.qkvz, b.xq, b.qkvz, b, T);
                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
                 }
+                if (T > 1 && !b.snap[l])
+                    throw std::runtime_error("FNX_RECOVER_SSM: multi-row speculative window (T > 1) requires snap_block (unset FNX_RECOVER_SSM_NO_SNAP / enable FNX_SPECULATE=1)");
                 gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
                          b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
@@ -1167,6 +1362,8 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 dense(L.qkvz, b.xq, b.qkvz, b, T);
                 float** rec = b.lane_gdn[(size_t) T];
                 for (const RowGroup& g : sg.groups) {
+                    if (g.count > 1 && !b.snap[l])
+                        throw std::runtime_error("FNX_RECOVER_SSM: multi-row speculative verify_rows (count > 1) requires snap_block (unset FNX_RECOVER_SSM_NO_SNAP / enable FNX_SPECULATE=1)");
                     const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) T] + g.s0,
                                       b.seg_row0[(size_t) T] + g.s0, b.snap[l], b.hsnap[l]};
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,

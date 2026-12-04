@@ -166,12 +166,14 @@ void nvfp4_row_dequant(const uint8_t* row, float scale, float* out, int head_dim
 
 /// How the table's rows are read (plan v0.3 P2). `Direct` is the default: unbuffered 4 KiB reads from the SSD,
 /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the
-/// A/B arm; it returns the same bytes.
+/// A/B arm; it returns the same bytes. `Shm` maps ONE shared `/dev/shm` backing file (Linux/POSIX) populated once
+/// under `flock`, so multiple workers/replicas share a single physical RAM copy of the Engram table; it falls back
+/// cleanly to `Mmap` on Windows or when `/dev/shm` lacks space.
 ///
 /// NEVER KEEP THE SHARD MAPPED WHILE READING IT DIRECT: a live section on the same file serializes the unbuffered
 /// reads (311 -> 1,575 us per token, bench/results/2026-09-23-p2-ssd-direct). Direct mode drops its own mapping
 /// after the header parse; nothing else in the process may hold one.
-enum class PleIo { Direct, Mmap };
+enum class PleIo { Direct, Mmap, Shm };
 
 struct PleIoOptions {
     PleIo mode = PleIo::Direct;
@@ -179,7 +181,7 @@ struct PleIoOptions {
     uint64_t cache_rows = 1u << 20;  ///< bounded row cache, in ROWS: 1,048,576 x 90 B ~ 95 MB (IQ4_NL), ~160 MB (FP8),
                                      ///< ~335 MB (BF16); 0 disables
     bool io_thread = true;           ///< reads submitted by a worker thread, not the caller
-    /// Mmap mode only (`--ple-io ram`): lock the whole mapped table in RAM at open, so no SSD read ever sits on
+    /// Mmap / Shm mode (`--ple-io ram`): lock the whole mapped table in RAM at open, so no SSD read ever sits on
     /// the prompt or token path. Needs RAM for the full table (28.8 GB IQ4_NL, 51.2 GB FP8). mlock on POSIX,
     /// the process working-set minimum plus VirtualLock on Windows; `locked()` reports the outcome.
     bool lock = false;
@@ -188,6 +190,9 @@ struct PleIoOptions {
     /// (see PleReader::set_keepalive).
     double keepalive_ms = 0;
     double keepalive_window_s = 60;
+    /// Optional `/dev/shm` backing path for `PleIo::Shm` (Linux/POSIX). When empty and `STRATA_PLE_SHM` is set in the
+    /// environment, `PleTable::open` uses that path (or auto-names a `/dev/shm/strata-ple-...` file for `"1"`/`"auto"`).
+    std::string shm_path;
 };
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag `<windows.h>` into every
@@ -228,6 +233,11 @@ public:
     /// plausible IQ4_NL, which is why the reader takes the offset from a real GGUF parse (`GgufFile`, the
     /// project's validated reader) and checks that the tensor exactly fills the rest of the file.
     bool open(const std::string& gguf_path, std::string& err);
+    /// Open the PLE table backed by a single shared `/dev/shm` file (Linux/POSIX) so multiple workers/replicas
+    /// share ONE physical RAM copy with zero duplication. Populated once under an exclusive `flock` with a
+    /// magic+fingerprint header; falls back cleanly to `PleIo::Mmap` on Windows or when `/dev/shm` lacks space.
+    bool open_shared(const std::string& gguf_path, const std::string& shm_path, std::string& err,
+                     bool lock = false, int expected_n_embd = 0);
     void close();
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the OS lock succeeded (false: pages only pre-touched).
@@ -248,6 +258,14 @@ public:
     uint64_t table_bytes() const;
     /// "IQ4_NL" or "F8_E4M3" (a GGUF from tools/ple_fp8_pack.py: type I8, strata.ple.format = f8_e4m3).
     const char* format() const;
+    /// Format enum id for the opened table.
+    PleFormat format_id() const;
+    /// Scale factor for FP8/NVFP4 tables (1.0f for block-scaled formats).
+    float scale() const;
+    /// Pointer to the raw mapped table bytes (`Mmap` / `Shm` modes), or nullptr in `Direct` mode / when closed.
+    const uint8_t* raw_data() const;
+    /// Backing `/dev/shm` path when opened in `PleIo::Shm` mode (empty otherwise).
+    const std::string& shm_path() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
     /// occupy `out[h*160, (h+1)*160)`, which is what `ggml_get_rows` does and what makes the result a plain

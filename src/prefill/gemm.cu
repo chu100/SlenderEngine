@@ -1,6 +1,7 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/fp8_block_gemm.hpp"
 #include "strata/kernels/q8_tc_gemm.hpp"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/moe_mmq.hpp"
@@ -1383,6 +1384,75 @@ void Gemm::layer_cache_release() {
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx) {
+    if (ggml_type == strata::kernels::fp8blk::kGgmlTypeFp8Block) {
+        if (T <= 0 || N <= 0 || K <= 0) return;
+        if (ldx > 0 && ldx != K) {
+            const uint16_t* Xu = unpad_x(X, T, K, ldx);
+            if (Xu != nullptr) {
+                native(Xu, ggml_type, W_blocks, Y, T, N, K, ldy, beta, 0);
+                return;
+            }
+            std::fprintf(stderr, "prefill gemm: fp8_block padded X (ldx %lld, K %lld) could not be copied unpadded\n",
+                         (long long) ldx, (long long) K);
+            std::exit(1);
+        }
+#if defined(__HIPCC__)
+        std::fprintf(stderr, "prefill gemm: Block-FP8 (F8_E4M3) GEMM is CUDA-only in this build\n");
+        std::exit(1);
+#else
+        const auto* desc = static_cast<const strata::kernels::fp8blk::BlockFp8Weight*>(W_blocks);
+        if (desc == nullptr || desc->w_fp8 == nullptr || desc->scale_inv == nullptr || desc->block_n <= 0 ||
+            desc->block_k <= 0 || N > INT_MAX || K > INT_MAX) {
+            std::fprintf(stderr, "prefill gemm: invalid BlockFp8Weight descriptor (N=%lld K=%lld)\n", (long long) N,
+                         (long long) K);
+            std::exit(1);
+        }
+        const int64_t ldy_eff = ldy > 0 ? ldy : N;
+        // Direct 0-spill decode GEMV for small T <= 8 (reads 1 B/weight, zero scratch & zero persistent VRAM).
+        if (T <= 8 && ldy_eff <= INT_MAX && strata::kernels::fp8blk::available()) {
+            strata::kernels::fp8blk::gemv_fp8_block_f16(desc->w_fp8, desc->scale_inv, X, Y, (int) T, (int) N, (int) K,
+                                                        (int) ldy_eff, beta, desc->block_n, desc->block_k, stream_);
+            return;
+        }
+        // Prefill path: dequantize Block-FP8 into reusable scratch_ + cuBLAS FP16 Tensor-Core GEMM (zero persistent VRAM).
+        if (scratch_ == nullptr || scratch_elems_ <= 0) {
+            std::fprintf(stderr, "prefill gemm: fp8_block requires non-empty dequant scratch\n");
+            std::exit(1);
+        }
+        if (N * K > scratch_elems_) {
+            const int64_t rows = scratch_elems_ / K;
+            if (rows <= 0) {
+                std::fprintf(stderr, "prefill gemm: scratch too small for fp8_block K=%lld\n", (long long) K);
+                std::exit(1);
+            }
+            for (int64_t r0 = 0; r0 < N; r0 += rows) {
+                const int64_t n = (N - r0 < rows) ? (N - r0) : rows;
+                strata::kernels::fp8blk::dequant_fp8_block_rows_to_f16(
+                    desc->w_fp8, desc->scale_inv, scratch_, (int) r0, (int) n, (int) N, (int) K, desc->block_n,
+                    desc->block_k, stream_);
+                f16(X, scratch_, Y + r0, T, n, K, ldy_eff, beta);
+            }
+            if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+            return;
+        }
+        if (side_scratch_) {
+            uint16_t* const s = side_cur_ == 0 ? scratch_ : side_scratch_;
+            (void) cudaStreamWaitEvent((cudaStream_t) side_stream_, (cudaEvent_t) side_free_[side_cur_], 0);
+            strata::kernels::fp8blk::dequant_fp8_block_to_f16(desc->w_fp8, desc->scale_inv, s, (int) N, (int) K,
+                                                              desc->block_n, desc->block_k, side_stream_);
+            (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) side_stream_);
+            (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[side_cur_], 0);
+            f16(X, s, Y, T, N, K, ldy_eff, beta);
+            (void) cudaEventRecord((cudaEvent_t) side_free_[side_cur_], (cudaStream_t) stream_);
+            side_cur_ ^= 1;
+            return;
+        }
+        strata::kernels::fp8blk::dequant_fp8_block_to_f16(desc->w_fp8, desc->scale_inv, scratch_, (int) N, (int) K,
+                                                          desc->block_n, desc->block_k, stream_);
+        f16(X, scratch_, Y, T, N, K, ldy_eff, beta);
+        return;
+#endif
+    }
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
@@ -1607,6 +1677,16 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+}
+
+void gemm_fp8_block(Gemm& g, const uint16_t* X, const uint8_t* W_fp8, const float* scale_inv, float* Y, int64_t T,
+                    int64_t N, int64_t K, int block_n, int block_k, int64_t ldy, float beta) {
+    strata::kernels::fp8blk::BlockFp8Weight desc;
+    desc.w_fp8 = W_fp8;
+    desc.scale_inv = scale_inv;
+    desc.block_n = block_n;
+    desc.block_k = block_k;
+    g.native(X, strata::kernels::fp8blk::kGgmlTypeFp8Block, &desc, Y, T, N, K, ldy, beta, 0);
 }
 
 }  // namespace strata::prefill

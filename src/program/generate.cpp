@@ -1000,6 +1000,8 @@ struct Options {
     /// --serve, multi-GPU layer split: "K" or "K1,K2,.." (the first layer of each later stage) or "auto" (placed
     /// from each GPU's free VRAM); empty = one GPU
     std::string layer_split;
+    /// --gpu LIST (comma-separated GPU indices, e.g. "0,1" or "0,1,2,3"; applied at startup to CUDA/HIP_VISIBLE_DEVICES)
+    std::string gpu_list;
     /// the later stages' devices "D1,D2,.." (default: the next visible GPUs; "0" with one K: both stages on this
     /// GPU, sharing everything - the bit-exact A/B of the hand-off)
     std::string split_device;
@@ -3571,6 +3573,11 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--gpu") { gpu_arg = argv[i + 1]; ++i; }
         }
         if (gpu_arg != nullptr) {
+            // Strip optional whitespace around commas (e.g. --gpu "0, 1, 2, 3") so CUDA/HIP_VISIBLE_DEVICES parses cleanly.
+            std::string gpu_clean;
+            for (const char* p = gpu_arg; *p != '\0'; ++p)
+                if (*p != ' ' && *p != '\t') gpu_clean.push_back(*p);
+            const char* gpu_val = gpu_clean.c_str();
             // The caller's own environment is overridden, so say so (a stale CUDA_VISIBLE_DEVICES from a launcher
             // would otherwise silently lose to the flag).
             const char* envname = "CUDA_VISIBLE_DEVICES";
@@ -3578,14 +3585,14 @@ int main(int argc, char** argv) {
             envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
 #endif
             const char* prev = std::getenv(envname);
-            if (prev && prev[0] && std::string(prev) != gpu_arg)
-                std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", gpu_arg, envname, prev);
+            if (prev && prev[0] && std::string(prev) != gpu_val)
+                std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", gpu_val, envname, prev);
 #if defined(_WIN32)
             _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-            _putenv_s(envname, gpu_arg);
+            _putenv_s(envname, gpu_val);
 #else
             setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
-            setenv(envname, gpu_arg, 1);
+            setenv(envname, gpu_val, 1);
 #endif
         }
     }
@@ -3646,7 +3653,7 @@ int main(int argc, char** argv) {
         };
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
-        else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
+        else if (a == "--gpu") { o.gpu_list = next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
@@ -4305,6 +4312,21 @@ int main(int argc, char** argv) {
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
     bool split_auto = false, split_same = false;
+    // Easy multi-GPU ergonomics: if the user explicitly passed a comma-separated multi-GPU list via --gpu (e.g.
+    // --gpu 0,1 or --gpu 0,1,2,3) with --serve and did not ask for --peer-device or --expert-cache-remote, auto-enable
+    // --layer-split auto across all visible devices without requiring manual --split-device flags.
+    if (o.layer_split.empty() && o.serve && o.split_device.empty() && o.peer_device < 0 &&
+        o.expert_cache_remote[0] <= 0 && o.expert_cache_remote[1] <= 0 && o.expert_cache_remote[2] <= 0 &&
+        o.gpu_list.find(',') != std::string::npos) {
+        int n_vis_gpu = 1;
+        if (cudaGetDeviceCount(&n_vis_gpu) != cudaSuccess || n_vis_gpu < 1) n_vis_gpu = 1;
+        cudaGetLastError();
+        if (n_vis_gpu >= 2) {
+            o.layer_split = "auto";
+            std::fprintf(stderr, "strata generate: --gpu %s with --serve: auto-enabling --layer-split auto across %d GPUs\n",
+                         o.gpu_list.c_str(), n_vis_gpu);
+        }
+    }
     if (!o.layer_split.empty()) {
         int n_dev = 1;
         if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) n_dev = 1;
@@ -4326,7 +4348,9 @@ int main(int argc, char** argv) {
         bool ok = o.serve && (split_auto || ints(o.layer_split, split_at));
         if (ok && !o.split_device.empty()) ok = ints(o.split_device, split_devs);
         else if (ok)
-            for (int d = 1; d < n_dev && (split_auto || split_devs.size() < split_at.size()); ++d) split_devs.push_back(d);
+            for (int d = 1; d < n_dev && (split_auto || split_devs.size() < split_at.size()) &&
+                 split_devs.size() + 1 < (size_t) SplitDrive::kMax; ++d)
+                split_devs.push_back(d);
         if (ok && !split_auto && split_devs.empty() && split_at.size() == 1) split_devs.push_back(0);   // one GPU
         split_same = ok && split_devs.size() == 1 && split_devs[0] == 0 && !split_auto;
         if (split_same && o.conversation_cache_mib > 0 && o.conversation_cache_slots > 0 && o.prompt_cache > 0) {
@@ -6290,7 +6314,35 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata p2p: %zu/%zu GPU pairs enabled (%s)\n", ok_pairs, total_pairs, detail.c_str());
             else
                 std::fprintf(stderr, "strata p2p: 0/%zu GPU pairs enabled (using host-staged transfers)\n", total_pairs);
+            // Crystal-clear 1-line multi-GPU transport summary over adjacent pipeline stage links:
+            // non-P2P links automatically fall back to pinned-host staging without error.
+            const size_t stage_links = nd - 1;
+            size_t non_p2p_links = 0;
+            double min_stage_bw = 1e30;
+            for (size_t i = 0; i < stage_links; ++i) {
+                if (p2p_mat.can((int) i, (int) (i + 1))) {
+                    const double fwd = p2p_mat.gbps[i][i + 1];
+                    const double rev = p2p_mat.gbps[i + 1][i];
+                    const double bw = (fwd > 0.0 && rev > 0.0) ? std::min(fwd, rev) : std::max(fwd, rev);
+                    if (bw < min_stage_bw) min_stage_bw = bw;
+                } else {
+                    ++non_p2p_links;
+                }
+            }
+            if (non_p2p_links == 0) {
+                std::fprintf(stderr, "strata generate: multi-GPU transport: P2P direct enabled across %zu GPUs (min %.1f GB/s)\n",
+                             nd, min_stage_bw < 1e29 ? min_stage_bw : 0.0);
+            } else {
+                std::fprintf(stderr, "strata generate: multi-GPU transport: non-P2P pinned-host staging active on %zu/%zu links (works without P2P)\n",
+                             non_p2p_links, stage_links);
+            }
         }
+    }
+#elif defined(STRATA_USE_HIP)
+    if (multi_gpu && !stages.empty()) {
+        const size_t stage_links = stages.size();
+        std::fprintf(stderr, "strata generate: multi-GPU transport: non-P2P pinned-host staging active on %zu/%zu links (works without P2P)\n",
+                     stage_links, stage_links);
     }
 #endif
     // 0.1.44: the drafter on the FIRST stage's card, for a two-stage pipelined decode.  Its chain then runs while that card is idle
@@ -6530,8 +6582,15 @@ int main(int argc, char** argv) {
             return gbps;
         };
         std::vector<double> layer_ms((size_t) ns);
+        std::vector<int64_t> total_vram((size_t) ns, 0);
         for (int i = 0; i < ns; ++i) {
             const int dev = i == 0 ? 0 : stages[(size_t) i - 1]->dev;
+            {
+                const strata::core::OnDevice on_v(dev);
+                size_t fb_v = 0, tb_v = 0;
+                if (cudaMemGetInfo(&fb_v, &tb_v) == cudaSuccess) total_vram[(size_t) i] = (int64_t) tb_v;
+                else (void) cudaGetLastError();
+            }
             cap[(size_t) i] = stage_room(i == 0 ? -1 : dev, i > 0, (mtp_first || df2_first) ? i == 0 : i + 1 == ns, true);
             double bw_gbps = probe_vram_d2d_gbps(dev);
             if (bw_gbps <= 1.0) {
@@ -7092,6 +7151,54 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        // Stage-3 lm_head + MTP drafter rebalance: on 4+ equal-VRAM/speed GPUs (e.g. 4x 16 GB running 40-layer Qwen4),
+        // when the last stage carries BOTH output.weight (lm_head) and the MTP drafter (~950 MiB extra VRAM + compute),
+        // shift 1 layer off the last stage (10/10/10/10 -> 10/10/11/9) unless STRATA_SPLIT_REBALANCE_LAST=0.
+        // Leaves 2-GPU (20/20) and 3-GPU (14/13/13 or VRAM-balanced) placements untouched.
+        {
+            const char* rebal_env = std::getenv("STRATA_SPLIT_REBALANCE_LAST");
+            const bool rebal_on = rebal_env == nullptr || rebal_env[0] == '\0' || rebal_env[0] != '0';
+            const bool last_holds_head_and_mtp = !o.mtp.empty() && o.spec >= 2 && !mtp_first && !df2_solo;
+            const double lo_lms = *std::min_element(layer_ms.begin(), layer_ms.end());
+            const double hi_lms = *std::max_element(layer_ms.begin(), layer_ms.end());
+            const bool equal_gpus = strata::program::split_rules::equal_vram_gpus(total_vram) &&
+                                    (lo_lms > 0.0 && hi_lms <= lo_lms * 1.20);
+            std::vector<int64_t> rebal = best;
+            if (rebal_on &&
+                strata::program::split_rules::rebalance_last_stage(rebal, g.n_layers, last_holds_head_and_mtp, equal_gpus)) {
+                double r_hm = 0.0, r_mx = 0.0;
+                int64_t r_held = 0;
+                const double r_ms = predict(rebal, r_hm, r_held, r_mx);
+                const bool r_startable = !gate_on || can_start(parts_of(rebal));
+                const double r_limit = best_ms + std::max(kBalTolMs, best_ms * kBalTolFrac);
+                if (r_startable && r_ms <= r_limit) {
+                    auto fmt_cuts = [](const std::vector<int64_t>& v) {
+                        std::string s;
+                        for (const int64_t k : v) s += (s.empty() ? "" : ",") + std::to_string(k);
+                        return s;
+                    };
+                    auto fmt_counts = [&](const std::vector<int64_t>& v) {
+                        std::string s;
+                        int64_t prev = 0;
+                        for (const int64_t k : v) {
+                            s += (s.empty() ? "" : "/") + std::to_string(k - prev);
+                            prev = k;
+                        }
+                        s += (s.empty() ? "" : "/") + std::to_string(g.n_layers - prev);
+                        return s;
+                    };
+                    std::fprintf(stderr, "strata generate: layer split auto: rebalanced last stage (lm_head + MTP drafter): "
+                                         "K=%s (%s) -> K=%s (%s)\n",
+                                 fmt_cuts(best).c_str(), fmt_counts(best).c_str(),
+                                 fmt_cuts(rebal).c_str(), fmt_counts(rebal).c_str());
+                    best = std::move(rebal);
+                    best_ms = r_ms;
+                    best_max = r_mx;
+                    best_mass = r_hm;
+                    best_held = r_held;
+                }
+            }
+        }
         split_at = best;
         std::string ks;
         for (const int64_t k : split_at) ks += (ks.empty() ? "" : ",") + std::to_string(k);
@@ -7339,7 +7446,11 @@ int main(int argc, char** argv) {
         bin.nv_serial_faster = strata::program::batch_groups::nv_serial_wanted(std::getenv("STRATA_BATCH_GROUPS_NV_SERIAL"),
                                                                               strata::qwen_defaults_026());
 #endif
-        { const char* mp = std::getenv("STRATA_PIPED_MTP"); bin.mtp_piped = mp != nullptr && mp[0] != '\0' && mp[0] != '0'; }
+        {
+            const char* mp = std::getenv("STRATA_PIPED_MTP");
+            if (mp != nullptr && mp[0] != '\0') bin.mtp_piped = mp[0] != '0';
+            else bin.mtp_piped = multi_gpu && o.batch_mtp && mtp_on && !o.mtp.empty();
+        }
         return strata::program::batch_groups::resolve(bin);
     };
     // DFlash2 slot drafts (the default for --draft dflash2 with --batch; STRATA_BATCH_DF2=0 turns them off): every batch slot gets its own drafter (the pack,
@@ -7395,7 +7506,9 @@ int main(int argc, char** argv) {
     // one while the draft layer is at least --spec-min-p sure of it, as the solo path extends its windows
     int pm_drafts = 0;
     if (piped_mtp) {
-        pm_drafts = std::clamp(std::atoi(std::getenv("STRATA_PIPED_MTP")), 1,
+        const char* mp = std::getenv("STRATA_PIPED_MTP");
+        const int mp_val = (mp != nullptr && mp[0] != '\0') ? std::atoi(mp) : 1;
+        pm_drafts = std::clamp(mp_val, 1,
                                std::max(1, std::min(o.spec - 1, (int) strata::kernels::kVerifyNarrowT - 1)));
     }
     // The verifiers' window: the solo path's drafts (--spec rows), the plain batch windows (the slots) and, with

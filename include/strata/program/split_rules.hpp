@@ -202,4 +202,37 @@ inline int64_t min_spare(const std::vector<int64_t>& cuts, int64_t n_layers, con
     return lo;
 }
 
+/// True when all stages have matching total VRAM within `max_ratio` (e.g. 4x equal 16 GB cards).
+inline bool equal_vram_gpus(const std::vector<int64_t>& total_vram_bytes, double max_ratio = 1.15) {
+    if (total_vram_bytes.size() < 2) return false;
+    int64_t lo = total_vram_bytes[0], hi = total_vram_bytes[0];
+    for (const int64_t v : total_vram_bytes) {
+        if (v <= 0) return false;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    return (double) hi <= (double) lo * max_ratio;
+}
+
+/// Stage-3 lm_head + MTP drafter rebalance for 4+ equal-VRAM GPUs: when the last stage carries both `output.weight`
+/// (lm_head) and the MTP drafter (~950 MiB extra VRAM + compute) and currently owns at least as many layers as the
+/// penultimate stage (e.g. 10/10/10/10 on 40-layer Qwen4), shift 1 layer off the last stage onto the penultimate stage
+/// (10/10/10/10 -> 10/10/11/9), freeing ~350 MiB VRAM and balancing last-stage latency.
+/// Keeps 2-GPU (20/20) and 3-GPU (14/13/13 or VRAM-balanced) placements untouched, and never drops any stage below
+/// `kMinStageLayers`.  Returns true when `cuts` was shifted.
+inline bool rebalance_last_stage(std::vector<int64_t>& cuts, int64_t n_layers, bool last_holds_head_and_mtp,
+                                 bool equal_gpus = true) {
+    if (!last_holds_head_and_mtp || !equal_gpus) return false;
+    // Only 4+ stages (cuts.size() >= 3); 2-GPU and 3-GPU splits stay untouched.
+    if (cuts.size() < 3) return false;
+    const size_t last_cut = cuts.size() - 1;
+    const int64_t penult_len = cuts[last_cut] - cuts[last_cut - 1];
+    const int64_t last_len = n_layers - cuts[last_cut];
+    if (last_len < penult_len) return false;
+    if (last_len - 1 < kMinStageLayers) return false;
+    if (cuts[last_cut] + 1 >= n_layers) return false;
+    ++cuts[last_cut];
+    return true;
+}
+
 }  // namespace strata::program::split_rules

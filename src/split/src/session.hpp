@@ -115,6 +115,9 @@ public:
     std::shared_ptr<Engine::SeqState> unload();
     void reload(const Engine::SeqState& s);
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
+    bool gdn_bf16 = false;   // true: store GDN recurrent state in BF16 (FNX_GDN_BF16=1 / STRATA_GDN_STATE=bf16; recurrence math stays FP32; default false for backward compatibility)
+    bool gdn_state_bf16() const { return gdn_bf16; }
+    void set_gdn_bf16(bool on) { gdn_bf16 = on; }
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last
     Finish generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,

@@ -1236,14 +1236,115 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
 
 Mtp::~Mtp() { free_mtp_cards(cards); }
 
+// Block-FP8 (F8_E4M3 + FP32 weight_scale_inv) tensor-type and metadata recognition (non-breaking; preserves all
+// existing GGUF/IQ/Q8 paths).  Matches strata::kernels::fp8blk::kGgmlTypeFp8Block (43) and raw 1-byte I8 (24)
+// paired with `<name>_scale_inv`.
+namespace {
+constexpr uint32_t kGgmlTypeI8Raw = 24;
+constexpr uint32_t kGgmlTypeFp8Block = 43;
+
+bool is_fp8_scale_inv_name(const std::string& name) {
+    constexpr const char* kSuf = "_scale_inv";
+    constexpr size_t kLen = 10;
+    return name.size() >= kLen && name.compare(name.size() - kLen, kLen, kSuf) == 0;
+}
+
+bool is_fp8_e4m3_tensor(const Tensor& t, const Gguf& g) {
+    if (t.type == kGgmlTypeFp8Block) return true;
+    if (t.type == kGgmlTypeI8Raw) {
+        const Tensor* s = g.find(t.name + "_scale_inv");
+        if (s != nullptr && s->type == T_F32) return true;
+    }
+    return false;
+}
+
+struct Fp8BlockMeta {
+    bool detected = false;
+    int block_n = 128;
+    int block_k = 128;
+    size_t weight_tensors = 0;
+    size_t scale_inv_tensors = 0;
+    bool embed_tokens_fp8 = false;
+};
+
+Fp8BlockMeta detect_fp8_block_meta(const Gguf& g) {
+    Fp8BlockMeta meta;
+    auto read_dim = [&](const char* k1, const char* k2, int& dst) {
+        for (const char* k : {k1, k2}) {
+            if (!g.has(k)) continue;
+            try {
+                const int64_t v = g.i(k);
+                if (v > 0 && v <= 4096) {
+                    dst = (int) v;
+                    return;
+                }
+            } catch (const std::exception&) {
+            }
+        }
+    };
+    read_dim("general.quantization_block_n", "quantization.fp8.block_n", meta.block_n);
+    read_dim("general.quantization_block_k", "quantization.fp8.block_k", meta.block_k);
+
+    for (const auto& kv : g.tensors()) {
+        const std::string& name = kv.first;
+        const Tensor& t = kv.second;
+        if (is_fp8_scale_inv_name(name)) {
+            if (t.type == T_F32) ++meta.scale_inv_tensors;
+            continue;
+        }
+        if (is_fp8_e4m3_tensor(t, g)) {
+            ++meta.weight_tensors;
+            if (name == "token_embd.weight" || name == "model.embed_tokens.weight" ||
+                name == "model.language_model.embed_tokens.weight") {
+                meta.embed_tokens_fp8 = true;
+            }
+            if (const Tensor* sc = g.find(name + "_scale_inv"); sc != nullptr) {
+                if (sc->type != T_F32) {
+                    throw std::runtime_error("fnx: Block-FP8 scale tensor " + sc->name + " is ggml type " +
+                                             std::to_string(sc->type) + ", expected F32");
+                }
+                const int64_t exp_k = (t.ne[0] + meta.block_k - 1) / meta.block_k;
+                const int64_t exp_n = (t.ne[1] + meta.block_n - 1) / meta.block_n;
+                const bool scalar_ok = (sc->ne[0] == 1 && sc->ne[1] == 1);
+                const bool block_ok = (sc->ne[0] == exp_k && sc->ne[1] == exp_n && sc->ne[2] == t.ne[2]);
+                if (!scalar_ok && !block_ok) {
+                    throw std::runtime_error("fnx: Block-FP8 scale tensor " + sc->name + " shape [" +
+                                             std::to_string(sc->ne[0]) + ", " + std::to_string(sc->ne[1]) +
+                                             "] does not match F8_E4M3 weight " + name + " [" +
+                                             std::to_string(t.ne[0]) + ", " + std::to_string(t.ne[1]) +
+                                             "] with block [" + std::to_string(meta.block_n) + ", " +
+                                             std::to_string(meta.block_k) + "]");
+                }
+            }
+        }
+    }
+    meta.detected = (meta.weight_tensors > 0 || meta.scale_inv_tensors > 0);
+    return meta;
+}
+}  // namespace
+
 // A file whose routed experts the engine has no kernel for is refused here, in one plain line, before anything is read into RAM or placed on
 // the cards (the app's rule, strata_control/split_engine.py, refuses it earlier; this is the same check for a start that skipped the rule). The
 // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
 static void check_supported(const Gguf& g) {
+    const Fp8BlockMeta fp8 = detect_fp8_block_meta(g);
+    if (fp8.detected) {
+        std::fprintf(stderr,
+                     "fnx: detected Block-FP8 F8_E4M3 metadata (%zu weight tensors, %zu weight_scale_inv tensors, "
+                     "block [%d, %d], embed_fp8=%d)\n",
+                     fp8.weight_tensors, fp8.scale_inv_tensors, fp8.block_n, fp8.block_k,
+                     fp8.embed_tokens_fp8 ? 1 : 0);
+    }
     const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
     for (const auto& kv : g.tensors()) {
         const std::string& n = kv.first;
+        if (is_fp8_scale_inv_name(n)) continue;
         if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;
+        if (is_fp8_e4m3_tensor(kv.second, g)) {
+            throw std::runtime_error("the all-cards split engine detected Block-FP8 F8_E4M3 routed experts (" + n +
+                                     ", block [" + std::to_string(fp8.block_n) + ", " + std::to_string(fp8.block_k) +
+                                     "]); use the normal layer split Block-FP8 path");
+        }
         if (std::find(std::begin(ok), std::end(ok), kv.second.type) == std::end(ok))
             throw std::runtime_error("the all-cards split engine does not read this model's routed experts (" + n + " is ggml type " +
                                      std::to_string(kv.second.type) + "); use the normal layer split");
