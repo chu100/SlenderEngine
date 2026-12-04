@@ -126,6 +126,8 @@ int G4Profile::resident_in_layer(int layer, int h) const {
 G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& per_layer, const std::vector<int32_t>& rank,
                         size_t vram_free, size_t reserve_bytes, size_t staging_bytes, double host_cap_gib, int want_h,
                         int want_slots) {
+    (void) staging_bytes;
+    (void) want_slots;
     G4TierPlan p;
     p.vram_free_gib = (double) vram_free / (double) (1 << 30);
     size_t mn = (size_t) -1, mx = 0;
@@ -204,8 +206,6 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
     std::vector<int> lh, lh_up;
     const int h_start = std::min(h_max, want_h > 0 ? want_h : h_max);
     int h = h_start;
-    size_t stage_bytes = 0;
-    bool want_fit = false;
     auto try_h = [&](int hh, double& a, double& c, int& r, size_t& stg) {
         lay_h(hh, lh);
         cost(lh, a, c, r, stg);
@@ -217,11 +217,7 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
         double a = 0, c = 0;
         int r = 0;
         size_t stg = 0;
-        if (try_h(h, a, c, r, stg)) {
-            stage_bytes = stg;
-            want_fit = (h == h_start);
-            break;
-        }
+        if (try_h(h, a, c, r, stg)) break;
     }
     if (h < 0) {   // not even h = 0 fits: report it, with the numbers that made it impossible
         lay_h(0, lh);
@@ -263,7 +259,7 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
     std::snprintf(b, sizeof b,
                   "h %d of %d (%s; arena %.2f of %.2f GiB, cold-set staging %.1f MiB, %zu MiB reserve; cold %.2f of "
                   "%.2f GiB pinned; slot %.2f-%.2f MiB)",
-                  h, n_expert,
+                  h, n_layers * n_expert,
                   vram_bound ? (host_bound ? "bound by VRAM and pinned RAM" : "bound by VRAM")
                              : (host_bound ? "bound by pinned RAM" : "fits both budgets"),
                   a, (double) room_at_h / (double) (1 << 30), (double) stg / 1048576.0, reserve_bytes >> 20, c, host_cap,

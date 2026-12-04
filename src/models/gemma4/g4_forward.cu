@@ -30,6 +30,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include <psapi.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -59,11 +62,12 @@ void ck(cudaError_t e, const char* what, int line) {
 }
 #define G4CK(x) ck((x), #x, __LINE__)
 
-/// One dense projection in the lane the run chose: the module's exact GEMV, or the dp4a one on the q8_1 image of `x`.
-/// `xq` is `x`'s image, quantized once by the caller so a layer's seven projections share one conversion.  `act` /
-/// `act_cap` are the exact lane's own q8 rounding scratch and must be the state's (the GEMV refuses a short one).
-void proj(bool fast, const gpu::W& w, const float* x, const void* xq, float* y, float* act, size_t act_cap) {
-    if (fast) gpu::mmvq(w.type, w.d, xq, y, w.n_in, w.n_out, nullptr);
+/// One dense projection in the lane the run chose: dp4a on `xq`, coalesced FP32-activation GEMV (`fp32_gemv`), or
+/// the exact oracle GEMV (`g4_glue.cu::k_gemv`).
+void proj(bool dense_dp4a, bool dense_fp32, const gpu::W& w, const float* x, const void* xq, float* y, float* act,
+          size_t act_cap) {
+    if (dense_dp4a) gpu::mmvq(w.type, w.d, xq, y, w.n_in, w.n_out, nullptr);
+    else if (dense_fp32) gpu::fp32_gemv(w.type, w.d, w.row_bytes, x, y, w.n_in, w.n_out, nullptr);
     else gpu::gemv(w, x, y, nullptr, 1, 0, true, act, act_cap);
 }
 
@@ -78,6 +82,10 @@ void trim(const uint8_t* p, size_t n) {
 #if defined(_WIN32)
     const uintptr_t pg = 4096, a = ((uintptr_t) p + pg - 1) & ~(pg - 1), b = ((uintptr_t) p + n) & ~(pg - 1);
     if (b > a) (void) VirtualUnlock((LPVOID) a, (SIZE_T) (b - a));
+#elif defined(__linux__)
+    const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(pg - 1), b = ((uintptr_t) p + n) & ~(pg - 1);
+    if (b > a) (void) madvise((void*) a, (size_t) (b - a), MADV_DONTNEED);
 #else
     (void) p;
     (void) n;
@@ -99,8 +107,9 @@ float* dalloc(size_t n) {
 
 struct G4State;   // defined below (the cache, the buffers and the derived-key scratch)
 struct G4Model;
-/// Creates and sizes the state; defined after G4State, so the loader can hold a pointer while the type is incomplete.
+/// Creates/destroys the state; defined after G4State, so the loader can hold a pointer while the type is incomplete.
 G4State* new_state(const G4Model& m, const G4Opts& o, std::string& err);
+void delete_state(G4State* p);
 
 struct G4Model {
     int n_layers = 0, N = 0, n_head = 0, n_expert = 0, top_k = 0, n_ff = 0, n_ff_exp = 0, n_vocab = 0;
@@ -117,7 +126,8 @@ struct G4Model {
     std::map<std::string, W> t;
     std::map<std::string, const float*> f32;
     std::shared_ptr<strata::GgufModel> file;
-    std::vector<void*> owned;   // device blocks this model allocated (freed with it)
+    std::vector<void*> owned;        // device blocks this model allocated (freed with it)
+    std::vector<void*> owned_host;   // pinned host blocks this model allocated (freed via cudaFreeHost)
     double gpu_gib = 0, host_gib = 0;
     int gpu_exp_layers = 0;
     /// G1b-2: the per-expert tier, when `--tier` (the default) is on.  Its arena and pinned cold set replace the
@@ -159,6 +169,7 @@ struct G4Model {
     bool load(const std::string& path, const G4Opts& o, std::string& err, G4State** out_state);
     ~G4Model() {
         for (void* p : owned) cudaFree(p);
+        for (void* p : owned_host) cudaFreeHost(p);
     }
 };
 
@@ -309,7 +320,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
     // complete only below, so this is a function call.)
     G4State* state = new_state(*this, o, err);
     if (!state) return false;
-    std::unique_ptr<G4State, void (*)(G4State*)> state_guard(state, [](G4State* p) { delete p; });
+    std::unique_ptr<G4State, void (*)(G4State*)> state_guard(state, &delete_state);
 
     // pass 2: the routed experts.  Two placements, and only one of them is ever live:
     //
@@ -412,7 +423,6 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         }
         const size_t gu_e = strata::tensor_payload_bytes(*tgu_ti) / (size_t) n_expert;
         const size_t dn_e = strata::tensor_payload_bytes(*tdn_ti) / (size_t) n_expert;
-        const size_t align = 256;
         const size_t gu_pad = gu_pad_v2[(size_t) l];
         const size_t st = exp_bytes[(size_t) l];
         const size_t total = st * (size_t) n_expert + 4096;
@@ -491,6 +501,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         if (on_card) {
             G4CK(cudaMalloc(&d, total));
             G4CK(cudaMemcpy(d, b.data(), total, cudaMemcpyHostToDevice));
+            owned.push_back(d);
             bytes += total;
             ++gpu_exp_layers;
         } else {
@@ -498,6 +509,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
             G4CK(cudaHostAlloc((void**) &hp, total, cudaHostAllocMapped));
             std::memcpy(hp, b.data(), total);
             G4CK(cudaHostGetDevicePointer((void**) &d, hp, 0));
+            owned_host.push_back(hp);
             host_gib += (double) total / (1 << 30);
         }
         blob[(size_t) l] = d;
@@ -525,8 +537,8 @@ struct G4State {
     int ctx = 4096, pos = 0;
     int attn = 0;   // 0 the exact lane (g4ref's kernel), 1 the row-invariant split lane, 2 the tensor-core lane
     bool keqv_cells = false;   // the global layers: one cell per position (V stored, K derived per read)
-    bool fast = false;         // the dp4a lane (dense GEMV, the head, the experts)
-    bool fast_exp = false;     // the dp4a expert pass only, the dense GEMV exact (a lane between the two)
+    bool dense_dp4a = false;   // o.fast: dp4a for dense GEMVs + head
+    bool dense_fp32 = false;   // !o.fast && o.fast_dense_fp32: coalesced FP32-activation GEMV for dense, router, head
     bool dev_router = false;   // the router's top-k on the device
     float* kderived = nullptr; // [n_kv][ctx][max head] when keqv_cells
     int kderived_stride = 0;
@@ -536,10 +548,8 @@ struct G4State {
           *act = nullptr;
     // ---- the fast lane's own buffers
     void* xq = nullptr;        // the q8_1 image of the sublayer's input (one quantize a sublayer, shared by its GEMVs)
-    void* hq = nullptr;        // the q8_1 image of the experts' hidden state
     void* escr = nullptr;      // native_expert_grouped's gate/up/h scratch
     size_t escr_bytes = 0;
-    uint64_t* grp = nullptr;   // native_expert_grouped's group pointers (device)
     uint64_t* eptr = nullptr;  // the per-selection expert blob pointers (device)
     int32_t* ent_dst = nullptr;
     int32_t* ent_tok = nullptr;
@@ -573,9 +583,7 @@ G4State::~G4State() {
     if (layers) cudaFree(layers);
     if (kderived) cudaFree(kderived);
     if (xq) cudaFree(xq);
-    if (hq) cudaFree(hq);
     if (escr) cudaFree(escr);
-    if (grp) cudaFree(grp);
     if (eptr) cudaFree(eptr);
     if (ent_dst) cudaFree(ent_dst);
     if (ent_tok) cudaFree(ent_tok);
@@ -593,15 +601,14 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     ctx = o.ctx;
     attn = o.attn;
     keqv_cells = o.kv_derive;
-    fast = o.fast || o.fast_experts_only;   // the dp4a expert pass
-    fast_exp = o.fast;                      // ... and the dp4a dense GEMV + head on top of it
+    dense_dp4a = o.fast;
+    dense_fp32 = !o.fast && o.fast_dense_fp32;
     dev_router = o.dev_router;
     const int N = model.N, K = model.top_k, FE = model.n_ff_exp;
     // A tier ALWAYS runs its experts through the grouped dp4a path (a tier's arena has per-layer slot sizes, which the
     // whole-layer `gate_up` / `down` views cannot express), so the grouped buffers are allocated whenever either is on.
     // The tier is built by the loader AFTER the state, so the switch is `o.tier` (the request), not `model.tier`.
-    const bool grp_bufs = fast || o.tier || model.tier != nullptr;
-    fast = grp_bufs;
+    const bool grp_bufs = dense_dp4a || o.fast_experts_only || o.tier || model.tier != nullptr;
     const int HDQ = model.n_head * std::max(model.hd_full, model.hd_swa);
     x = dalloc(N);
     x1 = dalloc(N);
@@ -627,7 +634,7 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     act_cap = (size_t) K * (size_t) N + (size_t) N;
     act = dalloc(act_cap);
     G4CK(cudaMalloc(&ids, (size_t) K * sizeof(int)));
-    G4CK(cudaMalloc(&layers, (size_t) model.n_layers * (size_t) N * 4));
+    if (o.capture_layers) G4CK(cudaMalloc(&layers, (size_t) model.n_layers * (size_t) N * 4));
     for (int l = 0; l < model.n_layers; ++l) {
         G4KvLayer c;
         c.n_kv = model.n_kv[(size_t) l];
@@ -669,25 +676,17 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
         G4CK(cudaMalloc(&kderived, n * 4));
         G4CK(cudaMemset(kderived, 0, n * 4));
     }
-    if (fast) {
-        // The q8_1 images and the grouped expert path's own buffers.  `xq` holds the widest sublayer input (N values);
-        // `hq` the experts' hidden state (n_ff_exp); `escr` native_expert_grouped's gate/up/h scratch for one layer's
-        // picks; the pointer/group arrays are top_k entries because that is how many selections a step makes.
-        // `xq` holds the widest sublayer input: the residual (N), the dense FFN's hidden (n_ff) and the ATTENTION OUTPUT
-        // (n_head * hd, up to 8,192 on this model - wider than N).  Sizing it by N alone let the `wo` quantize write past
-        // the end of the buffer.
+    if (grp_bufs) {
+        // The q8_1 image and the grouped expert path's own buffers.  `xq` holds the widest sublayer input: the residual
+        // (N), the dense FFN's hidden (n_ff) and the ATTENTION OUTPUT (n_head * hd, up to 8,192 on this model - wider
+        // than N).  `escr` holds native_expert_grouped's gate/up/h/q8_1 scratch for one layer's picks; the pointer/group
+        // arrays are top_k entries because that is how many selections a step makes.
         const size_t xq_b = gpu::q8_1_bytes(std::max(std::max(N, model.n_ff), HDQ));
         G4CK(cudaMalloc(&xq, xq_b));
         G4CK(cudaMemset(xq, 0, xq_b));
-        // `hq` is the experts' INPUT (the normed residual, N wide) - native_expert_grouped quantizes the hidden state
-        // itself between gate/up and down.  Sizing it by n_ff_exp would be an overflow of N's q8_1 image.
-        const size_t hq_b = gpu::q8_1_bytes(N);
-        G4CK(cudaMalloc(&hq, hq_b));
-        G4CK(cudaMemset(hq, 0, hq_b));
         escr_bytes = gpu::experts_scratch_bytes(K, FE);
         G4CK(cudaMalloc(&escr, escr_bytes));
         G4CK(cudaMemset(escr, 0, escr_bytes));
-        G4CK(cudaMalloc(&grp, (size_t) K * sizeof(uint64_t)));
         G4CK(cudaMalloc(&eptr, (size_t) K * sizeof(uint64_t)));
         G4CK(cudaMalloc(&ent_dst, (size_t) K * sizeof(int32_t)));
         G4CK(cudaMalloc(&ent_tok, (size_t) K * sizeof(int32_t)));
@@ -791,15 +790,15 @@ void G4State::forward(int tok) {
         const size_t sz_kv = (size_t) HKV * (size_t) D;
         // ---- attention
         gpu::rms(x, mm.attn_norm[(size_t) l], h, N, 1, mm.eps);
-        if (fast_exp) gpu::act_q8(h, xq, N, nullptr);
-        proj(fast_exp, mm.wq[(size_t) l], h, xq, q, act, act_cap);
-        proj(fast_exp, mm.wk[(size_t) l], h, xq, k, act, act_cap);
+        if (dense_dp4a) gpu::act_q8(h, xq, N, nullptr);
+        proj(dense_dp4a, dense_fp32, mm.wq[(size_t) l], h, xq, q, act, act_cap);
+        proj(dense_dp4a, dense_fp32, mm.wk[(size_t) l], h, xq, k, act, act_cap);
         if (mm.wv[(size_t) l].d)
-            proj(fast_exp, mm.wv[(size_t) l], h, xq, v, act, act_cap);
+            proj(dense_dp4a, dense_fp32, mm.wv[(size_t) l], h, xq, v, act, act_cap);
         else
             G4CK(cudaMemcpy(v, k, sz_kv * 4, cudaMemcpyDeviceToDevice));   // k_eq_v: V = K (before its norm)
         gpu::rms(q, mm.q_norm[(size_t) l], q, D, H, mm.eps);
-        gpu::rms(k, mm.k_norm[(size_t) l], k, D, HKV, mm.eps);
+        if (mm.wv[(size_t) l].d) gpu::rms(k, mm.k_norm[(size_t) l], k, D, HKV, mm.eps);
         gpu::rms(v, nullptr, v, D, HKV, mm.eps);
         gpu::rope_apply(q, H, D, rope, pos);
         if (mm.wv[(size_t) l].d) {
@@ -826,23 +825,37 @@ void G4State::forward(int tok) {
             gpu::attn_exact(c, q, att, H, D, p0, n, kd, kd_stride, kd_off);
         else
             gpu::attn_split(c, q, att, pos, n, H, D, kd, kd_stride, kd_off);
-        if (fast_exp) gpu::act_q8(att, xq, H * D, nullptr);
-        proj(fast_exp, mm.wo[(size_t) l], att, xq, y, act, act_cap);
+        if (dense_dp4a) gpu::act_q8(att, xq, H * D, nullptr);
+        proj(dense_dp4a, dense_fp32, mm.wo[(size_t) l], att, xq, y, act, act_cap);
         gpu::rms(y, mm.post_attn_norm[(size_t) l], y, N, 1, mm.eps);
         gpu::add2(x, y, x1, N);
         // ---- dense FFN
         gpu::rms(x1, mm.ffn_norm[(size_t) l], h, N, 1, mm.eps);
-        if (fast_exp) gpu::act_q8(h, xq, N, nullptr);
-        proj(fast_exp, mm.ffn_gate[(size_t) l], h, xq, dg, act, act_cap);
-        proj(fast_exp, mm.ffn_up[(size_t) l], h, xq, du, act, act_cap);
+        if (dense_dp4a) gpu::act_q8(h, xq, N, nullptr);
+        if (dense_fp32 && mm.ffn_gate[(size_t) l].type == mm.ffn_up[(size_t) l].type &&
+            mm.ffn_gate[(size_t) l].row_bytes == mm.ffn_up[(size_t) l].row_bytes &&
+            mm.ffn_gate[(size_t) l].n_in == mm.ffn_up[(size_t) l].n_in &&
+            mm.ffn_gate[(size_t) l].n_out == mm.ffn_up[(size_t) l].n_out) {
+            const gpu::W& fg = mm.ffn_gate[(size_t) l];
+            const gpu::W& fu = mm.ffn_up[(size_t) l];
+            gpu::fp32_gemv_pair(fg.type, fg.d, fu.d, fg.row_bytes, h, dg, du, fg.n_in, fg.n_out, nullptr);
+        } else {
+            proj(dense_dp4a, dense_fp32, mm.ffn_gate[(size_t) l], h, xq, dg, act, act_cap);
+            proj(dense_dp4a, dense_fp32, mm.ffn_up[(size_t) l], h, xq, du, act, act_cap);
+        }
         gpu::gelu_mul(dg, du, dh, mm.n_ff);
-        if (fast_exp) gpu::act_q8(dh, xq, mm.n_ff, nullptr);
-        proj(fast_exp, mm.ffn_down[(size_t) l], dh, xq, dy, act, act_cap);
+        if (dense_dp4a) gpu::act_q8(dh, xq, mm.n_ff, nullptr);
+        proj(dense_dp4a, dense_fp32, mm.ffn_down[(size_t) l], dh, xq, dy, act, act_cap);
         gpu::rms(dy, mm.post_ffw_norm_1[(size_t) l], dy, N, 1, mm.eps);
         // ---- router: the softmax over 128, top-8 (order part of the result), renormalised, times the down scale
         gpu::rms(x1, nullptr, rt, N, 1, mm.eps);
         gpu::scale_mul(rt, 1.0f / std::sqrt((float) N), mm.gate_inp_scale[(size_t) l], N);
-        gpu::gemv(mm.gate_inp[(size_t) l], rt, rl, nullptr, 1, 0, false, act, act_cap);
+        if (dense_fp32) {
+            const gpu::W& gi = mm.gate_inp[(size_t) l];
+            gpu::fp32_gemv(gi.type, gi.d, gi.row_bytes, rt, rl, gi.n_in, gi.n_out, nullptr);
+        } else {
+            gpu::gemv(mm.gate_inp[(size_t) l], rt, rl, nullptr, 1, 0, false, act, act_cap);
+        }
         if (dev_router) {
             // G1b-2: the same curve on the device, so a step has no 30 host round trips.  g4_test_parity's
             // `--router-parity` runs the two against each other on real logits.
@@ -892,9 +905,11 @@ void G4State::forward(int tok) {
         if (layers) G4CK(cudaMemcpy(layers + (size_t) l * N, x, (size_t) N * 4, cudaMemcpyDeviceToDevice));
     }
     gpu::rms(x, mm.out_norm, h, N, 1, mm.eps);
-    if (fast_exp) {
+    if (dense_dp4a) {
         gpu::act_q8(h, xq, N, nullptr);
         gpu::mmvq(mm.head.type, mm.head.d, xq, logits, mm.head.n_in, mm.head.n_out, nullptr);
+    } else if (dense_fp32) {
+        gpu::fp32_gemv(mm.head.type, mm.head.d, mm.head.row_bytes, h, logits, mm.head.n_in, mm.head.n_out, nullptr);
     } else {
         gpu::gemv(mm.head, h, logits, nullptr, 1, 0, true, act, act_cap);
     }
@@ -911,6 +926,8 @@ G4State* new_state(const G4Model& m, const G4Opts& o, std::string& err) {
     }
     return st;
 }
+
+void delete_state(G4State* p) { delete p; }
 // ----------------------------------------------------------------------------------------------------------- the API
 
 struct G4Engine {
@@ -968,6 +985,7 @@ bool g4_copy_logits(const G4Engine* e, float* dst, int64_t n) {
 }
 
 bool g4_copy_layer_states(const G4Engine* e, float* dst) {
+    if (!e || !e->state || !e->state->layers) return false;
     const size_t n = (size_t) e->model.n_layers * (size_t) e->model.N;
     G4CK(cudaMemcpy(dst, e->state->layers, n * 4, cudaMemcpyDeviceToHost));
     return true;

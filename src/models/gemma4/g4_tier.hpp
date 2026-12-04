@@ -119,7 +119,6 @@ private:
     size_t stage_bytes_ = 0;
     size_t stage_stride_ = 0;
     std::vector<uint64_t> cold_slab_host_;  // the staging slabs' device addresses, one per cold expert of the widest layer
-    uint64_t* cold_slab_ = nullptr;
     double arena_gib_ = 0, cold_gib_ = 0;
     size_t shortfall_mib_ = 0, shrink_mib_ = 0;
     size_t slot_bytes_max_ = 0;

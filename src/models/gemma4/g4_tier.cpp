@@ -40,6 +40,8 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
                   double host_cap_gib, int want_h, const std::string& profile_path, std::string& err) {
     // The blob geometry comes from the SAME helper the grouped kernels use, so the arena slot and the kernel's idea of an
     // expert cannot disagree: gate/up rows, then down rows, each row the type's own block layout.
+    (void) gu_type;
+    (void) d_type;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     n_ff_ = n_ff;
@@ -148,10 +150,6 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
     // stages entry `e` into slab `e` and then hands the grouped kernel that address.
     cold_slab_host_.assign((size_t) 16, 0);
     for (size_t i = 0; i < cold_slab_host_.size(); ++i) cold_slab_host_[i] = (uint64_t) (stage_ + i * stage_stride_);
-    if (cold_slab_) TCK(cudaFree(cold_slab_));
-    cold_slab_ = nullptr;
-    TCK(cudaMalloc((void**) &cold_slab_, cold_slab_host_.size() * sizeof(uint64_t)));
-    TCK(cudaMemcpy(cold_slab_, cold_slab_host_.data(), cold_slab_host_.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
 
     on_ = true;
     arena_gib_ = (double) arena_bytes / (double) (1 << 30);

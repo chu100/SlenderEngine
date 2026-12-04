@@ -17,7 +17,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>`r`n#include <cstdio>`r`n#include <cstdlib>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 #include "g4_kernels.hpp"
 

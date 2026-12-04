@@ -47,7 +47,7 @@ std::vector<int> parse_ids(const std::string& s) {
 int main(int argc, char** argv) {
     std::string model, tokens, force, dump_full, dump_layers, dump_picks, profile;
     int tier_h = -1;
-    bool tier = true, fast = false, fast_exp = true, dev_router = false;
+    bool tier = true, fast = false, fast_exp = true, fast_dense = true, dev_router = false;
     int n_gen = 32, ctx = 4096, gpu_layers = -1, reserve_mib = 1024, bench_pp = 0, bench_tg = 0, repeat = 1;
     double host_cap = 7.5;
     std::string kv = "f32", attn = "exact";
@@ -87,10 +87,11 @@ int main(int argc, char** argv) {
         else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
         else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
         else if (a == "--repeat") repeat = std::atoi(next().c_str());
-        // ---- G1b-2: the tier, the fast lane and the router
-        else if (a == "--fast") fast = true;
-        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; }   // the oracle lane
-        else if (a == "--fast-experts") { fast_exp = true; fast = false; }   // dp4a experts, exact dense GEMV (the default)
+        // ---- G1b-2 / M1: the tier, the fast lanes and the router
+        else if (a == "--fast") { fast = true; fast_dense = false; }
+        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; fast_dense = false; }   // the oracle lane
+        else if (a == "--fast-experts") { fast_exp = true; fast = false; fast_dense = false; }   // G1b-2 baseline: dp4a experts, exact dense GEMV
+        else if (a == "--fast-dense") { fast = false; fast_dense = true; }   // M1: coalesced FP32-activation GEMV for dense, router, head
         else if (a == "--no-tier") tier = false;
         else if (a == "--tier") tier = true;
         else if (a == "--tier-h") tier_h = std::atoi(next().c_str());
@@ -102,7 +103,7 @@ int main(int argc, char** argv) {
                          "usage: g4_run --model GGUF --tokens ID,ID,... | --bench-pp N [--n 32] [--ctx 4096] [--force IDS]\n"
                          "              [--dump-full-logits F] [--kv f32|f16|fp8|q8_0] [--attn exact|split|mma] [--repeat K]\n"
                          "              [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]\n"
-                         "              [--fast] [--exact] [--fast-experts] [--no-tier] [--tier-h H] [--profile F]\n"
+                         "              [--fast] [--exact] [--fast-experts] [--fast-dense] [--no-tier] [--tier-h H] [--profile F]\n"
                          "              [--dev-router] [--dump-picks F]\n");
             return 2;
         }
@@ -124,6 +125,8 @@ int main(int argc, char** argv) {
     o.profile = profile;
     o.fast = fast;
     o.fast_experts_only = fast_exp;
+    o.fast_dense_fp32 = fast_dense;
+    o.capture_layers = !dump_layers.empty();
     o.dev_router = dev_router;
 
     std::string err;
@@ -171,6 +174,14 @@ int main(int argc, char** argv) {
         strata::models::gemma4::g4_memory(e, &free_b, &total_b, &pinned);
         std::fprintf(stderr, "g4_run: after bench: %.1f MiB free, pinned host %.2f GiB\n", (double) free_b / (1 << 20),
                      pinned);
+        const char* tline = strata::models::gemma4::g4_tier_line(e);
+        if (tline && *tline) std::fprintf(stderr, "g4_run: %s\n", tline);
+        double rho = 0, wire_gib = 0;
+        long long picks = 0, cold = 0;
+        if (strata::models::gemma4::g4_tier_stats(e, &rho, &picks, &cold, &wire_gib)) {
+            std::fprintf(stderr, "g4_run: tier stats: rho=%.4f (%lld picks, %lld cold, wire=%.2f GiB)\n",
+                         rho, picks, cold, wire_gib);
+        }
         strata::models::gemma4::g4_close(e);
         return 0;
     }

@@ -5,6 +5,7 @@
 // and the router is this file's one small kernel plus `native_router_topk`'s arithmetic, kept in the router's own float
 // order.  The file exists because the Gemma 4 module's tensors are GGUF views (`W`), not the engine's `Mat`, and the
 // bridge between them is worth exactly one translation unit.
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -29,9 +30,437 @@ namespace strata::models::gemma4::gpu {
     } while (0)
 
 namespace {
-constexpr int kThreads = 256;
 constexpr int kMaxTopK = 16;
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ float ld_f16(const uint8_t* p) {
+    return __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(p)));
+}
+
+__device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// ---- M1: coalesced warp-per-row FP32-activation GEMV kernels (4 warps/CTA, warp-shuffle reduction) ----------------
+
+template <bool Pair>
+__global__ void k_fp32_gemv_q8_0(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
+                                 const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
+                                 int n_in, int n_out) {
+    const int lane = (int) threadIdx.x;
+    const int row = (int) blockIdx.x * 4 + (int) threadIdx.y;
+    if (row >= n_out) return;
+    const uint8_t* r0 = w0 + (size_t) row * row_bytes;
+    const uint8_t* r1 = Pair ? (w1 + (size_t) row * row_bytes) : nullptr;
+    const int nb = n_in / 32;
+    const int sub = lane & 7;
+    const int blk0 = lane >> 3;
+    float acc0 = 0.f, acc1 = 0.f;
+    for (int b = blk0; b < nb; b += 4) {
+        const float4 xv = reinterpret_cast<const float4*>(x + b * 32)[sub];
+        {
+            const uint8_t* bp = r0 + (size_t) b * 34;
+            const float d = ld_f16(bp);
+            const uint16_t* qp = reinterpret_cast<const uint16_t*>(bp + 2 + sub * 4);
+            const uint16_t q01 = qp[0];
+            const uint16_t q23 = qp[1];
+            float dot4 = (float) (int8_t) (q01 & 0xFFu) * xv.x;
+            dot4 = fmaf((float) (int8_t) (q01 >> 8), xv.y, dot4);
+            dot4 = fmaf((float) (int8_t) (q23 & 0xFFu), xv.z, dot4);
+            dot4 = fmaf((float) (int8_t) (q23 >> 8), xv.w, dot4);
+            acc0 = fmaf(d, dot4, acc0);
+        }
+        if constexpr (Pair) {
+            const uint8_t* bp = r1 + (size_t) b * 34;
+            const float d = ld_f16(bp);
+            const uint16_t* qp = reinterpret_cast<const uint16_t*>(bp + 2 + sub * 4);
+            const uint16_t q01 = qp[0];
+            const uint16_t q23 = qp[1];
+            float dot4 = (float) (int8_t) (q01 & 0xFFu) * xv.x;
+            dot4 = fmaf((float) (int8_t) (q01 >> 8), xv.y, dot4);
+            dot4 = fmaf((float) (int8_t) (q23 & 0xFFu), xv.z, dot4);
+            dot4 = fmaf((float) (int8_t) (q23 >> 8), xv.w, dot4);
+            acc1 = fmaf(d, dot4, acc1);
+        }
+    }
+    acc0 = warp_sum(acc0);
+    if (lane == 0) y0[row] = acc0;
+    if constexpr (Pair) {
+        acc1 = warp_sum(acc1);
+        if (lane == 0) y1[row] = acc1;
+    }
+}
+
+template <bool Pair>
+__global__ void k_fp32_gemv_q4_k(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
+                                 const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
+                                 int n_in, int n_out) {
+    const int lane = (int) threadIdx.x;
+    const int row = (int) blockIdx.x * 4 + (int) threadIdx.y;
+    if (row >= n_out) return;
+    const uint8_t* r0 = w0 + (size_t) row * row_bytes;
+    const uint8_t* r1 = Pair ? (w1 + (size_t) row * row_bytes) : nullptr;
+    const int nsb = n_in / 256;
+    const int j = lane >> 3;
+    const int q = lane & 7;
+    const int qs_off = 16 + 32 * j + 4 * q;
+    float acc0 = 0.f, acc1 = 0.f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const float4 xl = reinterpret_cast<const float4*>(x + sb * 256 + 64 * j)[q];
+        const float4 xh = reinterpret_cast<const float4*>(x + sb * 256 + 64 * j + 32)[q];
+        const float sum_l = (xl.x + xl.y) + (xl.z + xl.w);
+        const float sum_h = (xh.x + xh.y) + (xh.z + xh.w);
+        auto accum = [&](const uint8_t* bp, float& acc) {
+            const float d = ld_f16(bp);
+            const float dmin = ld_f16(bp + 2);
+            int sc0, m0, sc1, m1;
+            scale_min_k4(2 * j, bp + 4, sc0, m0);
+            scale_min_k4(2 * j + 1, bp + 4, sc1, m1);
+            const uint32_t qs4 = *reinterpret_cast<const uint32_t*>(bp + qs_off);
+            float dot_l = (float) (qs4 & 0xFu) * xl.x;
+            dot_l = fmaf((float) ((qs4 >> 8) & 0xFu), xl.y, dot_l);
+            dot_l = fmaf((float) ((qs4 >> 16) & 0xFu), xl.z, dot_l);
+            dot_l = fmaf((float) ((qs4 >> 24) & 0xFu), xl.w, dot_l);
+            float dot_h = (float) ((qs4 >> 4) & 0xFu) * xh.x;
+            dot_h = fmaf((float) ((qs4 >> 12) & 0xFu), xh.y, dot_h);
+            dot_h = fmaf((float) ((qs4 >> 20) & 0xFu), xh.z, dot_h);
+            dot_h = fmaf((float) ((qs4 >> 28) & 0xFu), xh.w, dot_h);
+            acc = fmaf(d * (float) sc0, dot_l, acc);
+            acc = fmaf(-dmin * (float) m0, sum_l, acc);
+            acc = fmaf(d * (float) sc1, dot_h, acc);
+            acc = fmaf(-dmin * (float) m1, sum_h, acc);
+        };
+        accum(r0 + (size_t) sb * 144, acc0);
+        if constexpr (Pair) accum(r1 + (size_t) sb * 144, acc1);
+    }
+    acc0 = warp_sum(acc0);
+    if (lane == 0) y0[row] = acc0;
+    if constexpr (Pair) {
+        acc1 = warp_sum(acc1);
+        if (lane == 0) y1[row] = acc1;
+    }
+}
+
+template <bool Pair>
+__global__ void k_fp32_gemv_q5_1(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
+                                 const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
+                                 int n_in, int n_out) {
+    const int lane = (int) threadIdx.x;
+    const int row = (int) blockIdx.x * 4 + (int) threadIdx.y;
+    if (row >= n_out) return;
+    const uint8_t* r0 = w0 + (size_t) row * row_bytes;
+    const uint8_t* r1 = Pair ? (w1 + (size_t) row * row_bytes) : nullptr;
+    const int nb = n_in / 32;
+    const int sub = lane & 3;
+    const int blk0 = lane >> 2;
+    float acc0 = 0.f, acc1 = 0.f;
+    for (int b = blk0; b < nb; b += 8) {
+        const float4 xl = reinterpret_cast<const float4*>(x + b * 32)[sub];
+        const float4 xh = reinterpret_cast<const float4*>(x + b * 32 + 16)[sub];
+        const float sum = ((xl.x + xl.y) + (xl.z + xl.w)) + ((xh.x + xh.y) + (xh.z + xh.w));
+        auto accum = [&](const uint8_t* bp, float& acc) {
+            const float d = ld_f16(bp);
+            const float m = ld_f16(bp + 2);
+            const uint32_t qh = *reinterpret_cast<const uint32_t*>(bp + 4);
+            const uint32_t qs4 = *reinterpret_cast<const uint32_t*>(bp + 8 + sub * 4);
+            const uint32_t qh_lo = qh >> (sub * 4);
+            const uint32_t qh_hi = qh >> (16 + sub * 4);
+            const uint32_t l0 = (qs4 & 0x0Fu) | ((qh_lo << 4) & 0x10u);
+            const uint32_t l1 = ((qs4 >> 8) & 0x0Fu) | ((qh_lo << 3) & 0x10u);
+            const uint32_t l2 = ((qs4 >> 16) & 0x0Fu) | ((qh_lo << 2) & 0x10u);
+            const uint32_t l3 = ((qs4 >> 24) & 0x0Fu) | ((qh_lo << 1) & 0x10u);
+            const uint32_t h0 = ((qs4 >> 4) & 0x0Fu) | ((qh_hi << 4) & 0x10u);
+            const uint32_t h1 = ((qs4 >> 12) & 0x0Fu) | ((qh_hi << 3) & 0x10u);
+            const uint32_t h2 = ((qs4 >> 20) & 0x0Fu) | ((qh_hi << 2) & 0x10u);
+            const uint32_t h3 = ((qs4 >> 28) & 0x0Fu) | ((qh_hi << 1) & 0x10u);
+            float dot = (float) l0 * xl.x;
+            dot = fmaf((float) l1, xl.y, dot);
+            dot = fmaf((float) l2, xl.z, dot);
+            dot = fmaf((float) l3, xl.w, dot);
+            dot = fmaf((float) h0, xh.x, dot);
+            dot = fmaf((float) h1, xh.y, dot);
+            dot = fmaf((float) h2, xh.z, dot);
+            dot = fmaf((float) h3, xh.w, dot);
+            acc = fmaf(d, dot, fmaf(m, sum, acc));
+        };
+        accum(r0 + (size_t) b * 24, acc0);
+        if constexpr (Pair) accum(r1 + (size_t) b * 24, acc1);
+    }
+    acc0 = warp_sum(acc0);
+    if (lane == 0) y0[row] = acc0;
+    if constexpr (Pair) {
+        acc1 = warp_sum(acc1);
+        if (lane == 0) y1[row] = acc1;
+    }
+}
+
+template <bool Pair>
+__global__ void k_fp32_gemv_q6_k(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
+                                 const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
+                                 int n_in, int n_out) {
+    const int lane = (int) threadIdx.x;
+    const int row = (int) blockIdx.x * 4 + (int) threadIdx.y;
+    if (row >= n_out) return;
+    const uint8_t* r0 = w0 + (size_t) row * row_bytes;
+    const uint8_t* r1 = Pair ? (w1 + (size_t) row * row_bytes) : nullptr;
+    const int nsb = n_in / 256;
+    const int n = lane >> 4;
+    const int l = lane & 15;
+    float acc0 = 0.f, acc1 = 0.f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const float* xs = x + sb * 256 + 128 * n + l;
+        const float x0 = xs[0], x1 = xs[16], x2 = xs[32], x3 = xs[48];
+        const float x4 = xs[64], x5 = xs[80], x6 = xs[96], x7 = xs[112];
+        auto accum = [&](const uint8_t* bp, float& acc) {
+            const uint8_t* ql = bp + 64 * n;
+            const uint8_t* qh = bp + 128 + 32 * n;
+            const int8_t* sc = reinterpret_cast<const int8_t*>(bp + 192) + 8 * n;
+            const float d = ld_f16(bp + 208);
+            const uint8_t ql0 = ql[l];
+            const uint8_t ql1 = ql[l + 16];
+            const uint8_t ql2 = ql[l + 32];
+            const uint8_t ql3 = ql[l + 48];
+            const uint8_t qh0 = qh[l];
+            const uint8_t qh1 = qh[l + 16];
+            const int q00 = (int) ((ql0 & 0xFu) | (((qh0 >> 0) & 3u) << 4)) - 32;
+            const int q01 = (int) ((ql1 & 0xFu) | (((qh1 >> 0) & 3u) << 4)) - 32;
+            const int q10 = (int) ((ql2 & 0xFu) | (((qh0 >> 2) & 3u) << 4)) - 32;
+            const int q11 = (int) ((ql3 & 0xFu) | (((qh1 >> 2) & 3u) << 4)) - 32;
+            const int q20 = (int) ((ql0 >> 4) | (((qh0 >> 4) & 3u) << 4)) - 32;
+            const int q21 = (int) ((ql1 >> 4) | (((qh1 >> 4) & 3u) << 4)) - 32;
+            const int q30 = (int) ((ql2 >> 4) | (((qh0 >> 6) & 3u) << 4)) - 32;
+            const int q31 = (int) ((ql3 >> 4) | (((qh1 >> 6) & 3u) << 4)) - 32;
+            float s = (float) (sc[0] * q00) * x0;
+            s = fmaf((float) (sc[1] * q01), x1, s);
+            s = fmaf((float) (sc[2] * q10), x2, s);
+            s = fmaf((float) (sc[3] * q11), x3, s);
+            s = fmaf((float) (sc[4] * q20), x4, s);
+            s = fmaf((float) (sc[5] * q21), x5, s);
+            s = fmaf((float) (sc[6] * q30), x6, s);
+            s = fmaf((float) (sc[7] * q31), x7, s);
+            acc = fmaf(d, s, acc);
+        };
+        accum(r0 + (size_t) sb * 210, acc0);
+        if constexpr (Pair) accum(r1 + (size_t) sb * 210, acc1);
+    }
+    acc0 = warp_sum(acc0);
+    if (lane == 0) y0[row] = acc0;
+    if constexpr (Pair) {
+        acc1 = warp_sum(acc1);
+        if (lane == 0) y1[row] = acc1;
+    }
+}
+
+template <bool Pair>
+__global__ void k_fp32_gemv_f16(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
+                                const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
+                                int n_in, int n_out) {
+    const int lane = (int) threadIdx.x;
+    const int row = (int) blockIdx.x * 4 + (int) threadIdx.y;
+    if (row >= n_out) return;
+    const uint8_t* r0 = w0 + (size_t) row * row_bytes;
+    const uint8_t* r1 = Pair ? (w1 + (size_t) row * row_bytes) : nullptr;
+    const uint16_t* h0 = reinterpret_cast<const uint16_t*>(r0);
+    const uint16_t* h1 = Pair ? reinterpret_cast<const uint16_t*>(r1) : nullptr;
+    float acc0 = 0.f, acc1 = 0.f;
+    const bool aligned16 = ((((uintptr_t) r0 | (uintptr_t) x | (Pair ? (uintptr_t) r1 : 0u)) & 15u) == 0u);
+    if (aligned16) {
+        const int n8 = n_in / 8;
+        const uint4* u0 = reinterpret_cast<const uint4*>(r0);
+        const uint4* u1 = Pair ? reinterpret_cast<const uint4*>(r1) : nullptr;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        for (int i = lane; i < n8; i += 32) {
+            const float4 xa = x4[2 * i];
+            const float4 xb = x4[2 * i + 1];
+            auto accum_u4 = [&](const uint4 u, float& acc) {
+                acc = fmaf(__half2float(__ushort_as_half((uint16_t) (u.x & 0xFFFFu))), xa.x, acc);
+                acc = fmaf(__half2float(__ushort_as_half((uint16_t) (u.x >> 16))), xa.y, acc);
+                acc = fmaf(__half2float(__ushort_as_half((uint16_t) (u.y & 0xFFFFu))), xa.z, acc);
+                acc = fmaf(__half2float(__ushort_as_half((uint16_t) (u.y >> 16))), xa.w, acc);
+                acc = fmaf(__half2float(__ushort_as_half((uint16_t) (u.z & 0xFFFFu))), xb.x, acc);
+                acc = fmaf(__half2float(__ushort_as_half((uint16_t) (u.z >> 16))), xb.y, acc);
+                acc = fmaf(__half2float(__ushort_as_half((uint16_t) (u.w & 0xFFFFu))), xb.z, acc);
+                acc = fmaf(__half2float(__ushort_as_half((uint16_t) (u.w >> 16))), xb.w, acc);
+            };
+            accum_u4(u0[i], acc0);
+            if constexpr (Pair) accum_u4(u1[i], acc1);
+        }
+        for (int i = n8 * 8 + lane; i < n_in; i += 32) {
+            const float xv = x[i];
+            acc0 = fmaf(__half2float(__ushort_as_half(h0[i])), xv, acc0);
+            if constexpr (Pair) acc1 = fmaf(__half2float(__ushort_as_half(h1[i])), xv, acc1);
+        }
+    } else {
+        for (int i = lane; i < n_in; i += 32) {
+            const float xv = x[i];
+            acc0 = fmaf(__half2float(__ushort_as_half(h0[i])), xv, acc0);
+            if constexpr (Pair) acc1 = fmaf(__half2float(__ushort_as_half(h1[i])), xv, acc1);
+        }
+    }
+    acc0 = warp_sum(acc0);
+    if (lane == 0) y0[row] = acc0;
+    if constexpr (Pair) {
+        acc1 = warp_sum(acc1);
+        if (lane == 0) y1[row] = acc1;
+    }
+}
+
+template <bool Pair>
+__global__ void k_fp32_gemv_bf16(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
+                                 const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
+                                 int n_in, int n_out) {
+    const int lane = (int) threadIdx.x;
+    const int row = (int) blockIdx.x * 4 + (int) threadIdx.y;
+    if (row >= n_out) return;
+    const uint8_t* r0 = w0 + (size_t) row * row_bytes;
+    const uint8_t* r1 = Pair ? (w1 + (size_t) row * row_bytes) : nullptr;
+    const uint16_t* h0 = reinterpret_cast<const uint16_t*>(r0);
+    const uint16_t* h1 = Pair ? reinterpret_cast<const uint16_t*>(r1) : nullptr;
+    float acc0 = 0.f, acc1 = 0.f;
+    const bool aligned16 = ((((uintptr_t) r0 | (uintptr_t) x | (Pair ? (uintptr_t) r1 : 0u)) & 15u) == 0u);
+    if (aligned16) {
+        const int n8 = n_in / 8;
+        const uint4* u0 = reinterpret_cast<const uint4*>(r0);
+        const uint4* u1 = Pair ? reinterpret_cast<const uint4*>(r1) : nullptr;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        for (int i = lane; i < n8; i += 32) {
+            const float4 xa = x4[2 * i];
+            const float4 xb = x4[2 * i + 1];
+            auto accum_u4 = [&](const uint4 u, float& acc) {
+                acc = fmaf(__uint_as_float(u.x << 16), xa.x, acc);
+                acc = fmaf(__uint_as_float(u.x & 0xFFFF0000u), xa.y, acc);
+                acc = fmaf(__uint_as_float(u.y << 16), xa.z, acc);
+                acc = fmaf(__uint_as_float(u.y & 0xFFFF0000u), xa.w, acc);
+                acc = fmaf(__uint_as_float(u.z << 16), xb.x, acc);
+                acc = fmaf(__uint_as_float(u.z & 0xFFFF0000u), xb.y, acc);
+                acc = fmaf(__uint_as_float(u.w << 16), xb.z, acc);
+                acc = fmaf(__uint_as_float(u.w & 0xFFFF0000u), xb.w, acc);
+            };
+            accum_u4(u0[i], acc0);
+            if constexpr (Pair) accum_u4(u1[i], acc1);
+        }
+        for (int i = n8 * 8 + lane; i < n_in; i += 32) {
+            const float xv = x[i];
+            acc0 = fmaf(__uint_as_float((uint32_t) h0[i] << 16), xv, acc0);
+            if constexpr (Pair) acc1 = fmaf(__uint_as_float((uint32_t) h1[i] << 16), xv, acc1);
+        }
+    } else {
+        for (int i = lane; i < n_in; i += 32) {
+            const float xv = x[i];
+            acc0 = fmaf(__uint_as_float((uint32_t) h0[i] << 16), xv, acc0);
+            if constexpr (Pair) acc1 = fmaf(__uint_as_float((uint32_t) h1[i] << 16), xv, acc1);
+        }
+    }
+    acc0 = warp_sum(acc0);
+    if (lane == 0) y0[row] = acc0;
+    if constexpr (Pair) {
+        acc1 = warp_sum(acc1);
+        if (lane == 0) y1[row] = acc1;
+    }
+}
+
+template <bool Pair>
+__global__ void k_fp32_gemv_f32(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
+                                const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
+                                int n_in, int n_out) {
+    const int lane = (int) threadIdx.x;
+    const int row = (int) blockIdx.x * 4 + (int) threadIdx.y;
+    if (row >= n_out) return;
+    const uint8_t* r0 = w0 + (size_t) row * row_bytes;
+    const uint8_t* r1 = Pair ? (w1 + (size_t) row * row_bytes) : nullptr;
+    const float* f0 = reinterpret_cast<const float*>(r0);
+    const float* f1 = Pair ? reinterpret_cast<const float*>(r1) : nullptr;
+    float acc0 = 0.f, acc1 = 0.f;
+    const bool aligned16 = ((((uintptr_t) r0 | (uintptr_t) x | (Pair ? (uintptr_t) r1 : 0u)) & 15u) == 0u);
+    if (aligned16) {
+        const int n4 = n_in / 4;
+        const float4* v0 = reinterpret_cast<const float4*>(r0);
+        const float4* v1 = Pair ? reinterpret_cast<const float4*>(r1) : nullptr;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        for (int i = lane; i < n4; i += 32) {
+            const float4 xv = x4[i];
+            const float4 a = v0[i];
+            acc0 = fmaf(a.x, xv.x, acc0);
+            acc0 = fmaf(a.y, xv.y, acc0);
+            acc0 = fmaf(a.z, xv.z, acc0);
+            acc0 = fmaf(a.w, xv.w, acc0);
+            if constexpr (Pair) {
+                const float4 b = v1[i];
+                acc1 = fmaf(b.x, xv.x, acc1);
+                acc1 = fmaf(b.y, xv.y, acc1);
+                acc1 = fmaf(b.z, xv.z, acc1);
+                acc1 = fmaf(b.w, xv.w, acc1);
+            }
+        }
+        for (int i = n4 * 4 + lane; i < n_in; i += 32) {
+            const float xv = x[i];
+            acc0 = fmaf(f0[i], xv, acc0);
+            if constexpr (Pair) acc1 = fmaf(f1[i], xv, acc1);
+        }
+    } else {
+        for (int i = lane; i < n_in; i += 32) {
+            const float xv = x[i];
+            acc0 = fmaf(f0[i], xv, acc0);
+            if constexpr (Pair) acc1 = fmaf(f1[i], xv, acc1);
+        }
+    }
+    acc0 = warp_sum(acc0);
+    if (lane == 0) y0[row] = acc0;
+    if constexpr (Pair) {
+        acc1 = warp_sum(acc1);
+        if (lane == 0) y1[row] = acc1;
+    }
+}
+
+template <bool Pair>
+void launch_fp32_gemv(int type, const void* w0, const void* w1, size_t row_bytes, const float* x,
+                      float* y0, float* y1, int n_in, int n_out, void* stream) {
+    if (n_out <= 0) return;
+    const dim3 block(32, 4);
+    const dim3 grid((unsigned) ((n_out + 3) / 4));
+    const cudaStream_t s = (cudaStream_t) stream;
+    const uint8_t* p0 = static_cast<const uint8_t*>(w0);
+    const uint8_t* p1 = static_cast<const uint8_t*>(w1);
+    switch (type) {
+    case T_F32:  k_fp32_gemv_f32<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_F16:  k_fp32_gemv_f16<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_Q5_1: k_fp32_gemv_q5_1<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_Q8_0: k_fp32_gemv_q8_0<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_Q4_K: k_fp32_gemv_q4_k<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_Q6_K: k_fp32_gemv_q6_k<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_BF16: k_fp32_gemv_bf16<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    default:
+        std::fprintf(stderr, "g4: fp32_gemv: unsupported ggml type %d\n", type);
+        std::exit(1);
+    }
+    FCK(cudaGetLastError());
+}
+
 }  // namespace
+
+void fp32_gemv(int type, const void* w, size_t row_bytes, const float* x, float* y, int n_in, int n_out, void* stream) {
+    launch_fp32_gemv<false>(type, w, nullptr, row_bytes, x, y, nullptr, n_in, n_out, stream);
+}
+
+void fp32_gemv_pair(int type, const void* w0, const void* w1, size_t row_bytes, const float* x,
+                    float* y0, float* y1, int n_in, int n_out, void* stream) {
+    if (!w1 || !y1) {
+        fp32_gemv(type, w0, row_bytes, x, y0, n_in, n_out, stream);
+        return;
+    }
+    launch_fp32_gemv<true>(type, w0, w1, row_bytes, x, y0, y1, n_in, n_out, stream);
+}
 
 size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
 

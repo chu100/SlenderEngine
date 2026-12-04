@@ -48,8 +48,9 @@ struct Cli {
     bool tier = true;          // G1b-2: per-expert hot/cold placement instead of whole layers
     int tier_h = -1;           // -1: size h from both budgets
     std::string profile;       // a G4P1 / basalt expert profile; empty = the built-in layer order
-    bool fast = false;         // dp4a dense + head too: FAILS Q-STD, opt-in only
-    bool fast_experts_only = true;   // dp4a experts, exact dense GEMV and head: the Q-STD-clean lane, the default
+    bool fast = false;               // dp4a dense + head too: FAILS Q-STD, opt-in only
+    bool fast_experts_only = true;   // dp4a experts, exact dense GEMV when fast_dense_fp32=false
+    bool fast_dense_fp32 = true;     // coalesced FP32-activation GEMV for dense, router, head (M1 default)
 };
 
 std::string arg(int argc, char** argv, const char* name) {
@@ -94,12 +95,18 @@ Cli parse(int argc, char** argv) {
             c.tier = false;
             c.fast = false;
             c.fast_experts_only = false;
+            c.fast_dense_fp32 = false;
         } else if (a == "--fast") {
             c.fast = true;
             c.fast_experts_only = false;
+            c.fast_dense_fp32 = false;
         } else if (a == "--fast-experts") {
             c.fast = false;
             c.fast_experts_only = true;
+            c.fast_dense_fp32 = false;
+        } else if (a == "--fast-dense") {
+            c.fast = false;
+            c.fast_dense_fp32 = true;
         }
     }
     c.kv = strata::runtime::kv_name_for(c.kv);
@@ -204,6 +211,7 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.profile = c.profile;
     o.fast = c.fast;
     o.fast_experts_only = c.fast_experts_only;
+    o.fast_dense_fp32 = c.fast_dense_fp32;
     G4Engine* e = strata::models::gemma4::g4_open(c.model, o, err);
     if (!e) return nullptr;
     return std::make_unique<G4Backend>(e, c.ctx);

@@ -29,6 +29,8 @@
 //   record: int32 pos, int32 kind (0 sliding / 1 global), int32 n_head, int32 D, float32 v[n_head][D]
 //
 // Exit code 0: PASS.  1: a gate failed (the reason is printed above).  2: usage or file error.
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -42,6 +44,8 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "g4_api.hpp"
 #include "g4_common.hpp"
+#include "g4_fast.hpp"
+#include "g4_kernels.hpp"
 
 namespace {
 
@@ -108,7 +112,7 @@ void fill_head(float* v, int D, int seed) {
 /// Arm B - the independent recomputation.  Nothing here is shared with G4Rope: the mask is evaluated from the
 /// checkpoint's numbers as "a factor above 1e20 means the pair is off", and the turned pairs are rotated with the
 /// closed-form HF angle.  `hd` is the head width the pairing uses.
-void arm_b_rotate(float* v, int n_rot, int pos, float base, const float* ff, int n_ff) {
+[[maybe_unused]] void arm_b_rotate(float* v, int n_rot, int pos, float base, const float* ff, int n_ff) {
     const int pairs = n_rot / 2, half = n_rot / 2;
     for (int i = 0; i < pairs; ++i) {
         const bool off = ff != nullptr && i < n_ff && (double) ff[i] > 1e20;
@@ -122,7 +126,7 @@ void arm_b_rotate(float* v, int n_rot, int pos, float base, const float* ff, int
 }
 
 /// Arm C - the rejected reading: all `n_rot/2` pairs turn, factors ignored.
-void arm_c_rotate(float* v, int n_rot, int pos, float base) {
+[[maybe_unused]] void arm_c_rotate(float* v, int n_rot, int pos, float base) {
     const int half = n_rot / 2;
     for (int i = 0; i < half; ++i) {
         const double theta = (double) pos * std::pow((double) base, -2.0 * (double) i / (double) n_rot);
@@ -192,13 +196,296 @@ bool read_dump(const std::string& path, std::vector<Rec>& recs, std::string& err
     return true;
 }
 
+void ck_cuda(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::printf("FAIL  CUDA %s: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+template <class Fn>
+double bench_cuda_ms(int warmup, int iters, Fn&& fn) {
+    for (int i = 0; i < warmup; ++i) fn();
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    ck_cuda(cudaEventCreate(&ev0), "cudaEventCreate");
+    ck_cuda(cudaEventCreate(&ev1), "cudaEventCreate");
+    ck_cuda(cudaEventRecord(ev0), "cudaEventRecord");
+    for (int i = 0; i < iters; ++i) fn();
+    ck_cuda(cudaEventRecord(ev1), "cudaEventRecord");
+    ck_cuda(cudaEventSynchronize(ev1), "cudaEventSynchronize");
+    float ms = 0.f;
+    ck_cuda(cudaEventElapsedTime(&ms, ev0, ev1), "cudaEventElapsedTime");
+    ck_cuda(cudaEventDestroy(ev0), "cudaEventDestroy");
+    ck_cuda(cudaEventDestroy(ev1), "cudaEventDestroy");
+    return (double) ms / (double) iters;
+}
+
+bool mmvq_supports_type(int type) {
+    return type == strata::models::gemma4::gpu::T_Q5_1 || type == strata::models::gemma4::gpu::T_Q8_0 ||
+           type == strata::models::gemma4::gpu::T_Q4_K || type == strata::models::gemma4::gpu::T_Q6_K;
+}
+
+const char* ggml_type_label(int type) {
+    switch (type) {
+    case 0: return "F32";
+    case 1: return "F16";
+    case 7: return "Q5_1";
+    case 8: return "Q8_0";
+    case 12: return "Q4_K";
+    case 14: return "Q6_K";
+    case 30: return "BF16";
+    default: return "?";
+    }
+}
+
+void run_bench_gemv(const strata::GgufModel& gm) {
+    namespace gpu = strata::models::gemma4::gpu;
+    std::printf("\ng4_test_parity: --bench-gemv (unit parity max|fp32_gemv - k_gemv| + CUDA event micro-benchmark)\n");
+    std::printf("  %-22s %-5s %14s %7s  %10s  %17s  %17s  %17s  %6s\n",
+                "tensor", "type", "shape", "MiB", "max|d|", "k_gemv ms(GB/s)", "iq_mmvq ms(GB/s)",
+                "fp32_g ms(GB/s)", "speed");
+
+    auto bench_tensor = [&](const char* label, const uint8_t* h_w, int type, int n_in, int n_out, size_t row_bytes,
+                            int iters) {
+        const size_t nbytes = row_bytes * (size_t) n_out;
+        uint8_t* d_w = nullptr;
+        float *d_x = nullptr, *d_y_ref = nullptr, *d_y_fp32 = nullptr, *d_y_mmvq = nullptr, *d_act = nullptr;
+        void* d_xq = nullptr;
+        ck_cuda(cudaMalloc(&d_w, nbytes), "cudaMalloc d_w");
+        ck_cuda(cudaMemcpy(d_w, h_w, nbytes, cudaMemcpyHostToDevice), "cudaMemcpy d_w");
+        std::vector<float> h_x((size_t) n_in);
+        for (int i = 0; i < n_in; ++i)
+            h_x[(size_t) i] = 0.5f * std::sin(0.13f * (float) i) + 0.25f * std::cos(0.07f * (float) i);
+        ck_cuda(cudaMalloc(&d_x, (size_t) n_in * sizeof(float)), "cudaMalloc d_x");
+        ck_cuda(cudaMemcpy(d_x, h_x.data(), (size_t) n_in * sizeof(float), cudaMemcpyHostToDevice), "cudaMemcpy d_x");
+        ck_cuda(cudaMalloc(&d_y_ref, (size_t) n_out * sizeof(float)), "cudaMalloc d_y_ref");
+        ck_cuda(cudaMalloc(&d_y_fp32, (size_t) n_out * sizeof(float)), "cudaMalloc d_y_fp32");
+        ck_cuda(cudaMalloc(&d_y_mmvq, (size_t) n_out * sizeof(float)), "cudaMalloc d_y_mmvq");
+        ck_cuda(cudaMalloc(&d_act, (size_t) n_in * sizeof(float)), "cudaMalloc d_act");
+        const size_t xq_bytes = gpu::q8_1_bytes(n_in);
+        if (xq_bytes > 0) ck_cuda(cudaMalloc(&d_xq, xq_bytes), "cudaMalloc d_xq");
+
+        const gpu::W w{d_w, type, n_in, n_out, row_bytes, 0};
+        // Parity against k_gemv with FP32 activations (act_q8=false)
+        gpu::gemv(w, d_x, d_y_ref, nullptr, 1, 0, false, d_act, (size_t) n_in);
+        gpu::fp32_gemv(type, d_w, row_bytes, d_x, d_y_fp32, n_in, n_out, nullptr);
+        ck_cuda(cudaDeviceSynchronize(), "sync parity");
+
+        std::vector<float> h_ref((size_t) n_out), h_fp32((size_t) n_out);
+        ck_cuda(cudaMemcpy(h_ref.data(), d_y_ref, (size_t) n_out * sizeof(float), cudaMemcpyDeviceToHost), "cpy ref");
+        ck_cuda(cudaMemcpy(h_fp32.data(), d_y_fp32, (size_t) n_out * sizeof(float), cudaMemcpyDeviceToHost), "cpy fp32");
+        double max_abs = 0.0, max_ref = 0.0;
+        for (int i = 0; i < n_out; ++i) {
+            max_abs = std::max(max_abs, std::fabs((double) h_fp32[(size_t) i] - (double) h_ref[(size_t) i]));
+            max_ref = std::max(max_ref, std::fabs((double) h_ref[(size_t) i]));
+        }
+        const double tol = 1e-3 * std::max(1.0, max_ref);
+        ok(max_abs <= tol, fmt("bench-gemv %s (%s %dx%d): fp32_gemv == k_gemv", label, ggml_type_label(type), n_out, n_in).c_str(),
+           fmt("max|d| %.3g (max_ref %.3g, tol %.3g)", max_abs, max_ref, tol).c_str());
+
+        const bool quant = type != 0 && type != 1 && type != 30;
+        const double ms_k = bench_cuda_ms(5, iters, [&]() {
+            gpu::gemv(w, d_x, d_y_ref, nullptr, 1, 0, quant, d_act, (size_t) n_in);
+        });
+        const double bw_k = (double) nbytes / (ms_k * 1e6);
+
+        double ms_mmvq = -1.0, bw_mmvq = 0.0;
+        if (mmvq_supports_type(type) && d_xq) {
+            gpu::act_q8(d_x, d_xq, n_in, nullptr);
+            ms_mmvq = bench_cuda_ms(5, iters, [&]() {
+                gpu::mmvq(type, d_w, d_xq, d_y_mmvq, n_in, n_out, nullptr);
+            });
+            bw_mmvq = (double) nbytes / (ms_mmvq * 1e6);
+        }
+
+        const double ms_fp32 = bench_cuda_ms(5, iters, [&]() {
+            gpu::fp32_gemv(type, d_w, row_bytes, d_x, d_y_fp32, n_in, n_out, nullptr);
+        });
+        const double bw_fp32 = (double) nbytes / (ms_fp32 * 1e6);
+
+        const std::string shape = fmt("%dx%d", n_out, n_in);
+        const std::string mmvq_s = ms_mmvq > 0.0 ? fmt("%6.3f(%6.1f)", ms_mmvq, bw_mmvq) : std::string("       n/a       ");
+        std::printf("  %-22s %-5s %14s %7.2f  %10.3g  %6.3f(%6.1f)    %17s  %6.3f(%6.1f)   %5.2fx\n",
+                    label, ggml_type_label(type), shape.c_str(), (double) nbytes / (1024.0 * 1024.0), max_abs,
+                    ms_k, bw_k, mmvq_s.c_str(), ms_fp32, bw_fp32, ms_k / ms_fp32);
+
+        cudaFree(d_w);
+        cudaFree(d_x);
+        cudaFree(d_y_ref);
+        cudaFree(d_y_fp32);
+        cudaFree(d_y_mmvq);
+        cudaFree(d_act);
+        if (d_xq) cudaFree(d_xq);
+    };
+
+    struct Target {
+        const char* label;
+        const char* name;
+        const char* fallback;
+        int iters;
+        bool slice0;
+    };
+    const Target targets[] = {
+        {"wq (blk.0)", "blk.0.attn_q.weight", nullptr, 50, false},
+        {"wo (blk.0)", "blk.0.attn_output.weight", nullptr, 50, false},
+        {"ffn_gate (blk.0)", "blk.0.ffn_gate.weight", nullptr, 50, false},
+        {"ffn_up (blk.0)", "blk.0.ffn_up.weight", nullptr, 50, false},
+        {"ffn_down (blk.0)", "blk.0.ffn_down.weight", nullptr, 50, false},
+        {"gate_inp (blk.0)", "blk.0.ffn_gate_inp.weight", nullptr, 50, false},
+        {"head", "output.weight", "token_embd.weight", 15, false},
+        {"exp_gu[0] (blk.0)", "blk.0.ffn_gate_up_exps.weight", nullptr, 50, true},
+        {"exp_dn[0] (blk.0)", "blk.0.ffn_down_exps.weight", nullptr, 50, true},
+    };
+    bool seen_type[32] = {};
+    for (const Target& tgt : targets) {
+        size_t sh = 0;
+        const strata::TensorInfo* ti = gm.find(tgt.name, &sh);
+        if (!ti && tgt.fallback) ti = gm.find(tgt.fallback, &sh);
+        if (!ti || ti->shape.size() < 2) continue;
+        const int type = (int) ti->type;
+        const int n_in = (int) ti->shape[0];
+        const int n_out = (int) ti->shape[1];
+        int be = 0, bb = 0;
+        if (!strata::block_geometry((uint32_t) type, be, bb)) continue;
+        const size_t row_bytes = (size_t) (n_in / be) * (size_t) bb;
+        const uint8_t* ptr = gm.shard(sh).tensor_data(*ti);
+        bench_tensor(tgt.label, ptr, type, n_in, n_out, row_bytes, tgt.iters);
+        if (type >= 0 && type < 32) seen_type[type] = true;
+    }
+
+    // Fused pair check + benchmark on blk.0.ffn_gate + blk.0.ffn_up
+    {
+        size_t sh0 = 0, sh1 = 0;
+        const strata::TensorInfo* t0 = gm.find("blk.0.ffn_gate.weight", &sh0);
+        const strata::TensorInfo* t1 = gm.find("blk.0.ffn_up.weight", &sh1);
+        if (t0 && t1 && t0->type == t1->type && t0->shape == t1->shape && t0->shape.size() >= 2) {
+            const int type = (int) t0->type;
+            const int n_in = (int) t0->shape[0];
+            const int n_out = (int) t0->shape[1];
+            int be = 0, bb = 0;
+            if (strata::block_geometry((uint32_t) type, be, bb)) {
+                const size_t row_bytes = (size_t) (n_in / be) * (size_t) bb;
+                const size_t nbytes = row_bytes * (size_t) n_out;
+                uint8_t *d_w0 = nullptr, *d_w1 = nullptr;
+                float *d_x = nullptr, *d_y0_ref = nullptr, *d_y1_ref = nullptr, *d_y0 = nullptr, *d_y1 = nullptr;
+                ck_cuda(cudaMalloc(&d_w0, nbytes), "cudaMalloc pair w0");
+                ck_cuda(cudaMalloc(&d_w1, nbytes), "cudaMalloc pair w1");
+                ck_cuda(cudaMemcpy(d_w0, gm.shard(sh0).tensor_data(*t0), nbytes, cudaMemcpyHostToDevice), "cpy pair w0");
+                ck_cuda(cudaMemcpy(d_w1, gm.shard(sh1).tensor_data(*t1), nbytes, cudaMemcpyHostToDevice), "cpy pair w1");
+                std::vector<float> h_x((size_t) n_in);
+                for (int i = 0; i < n_in; ++i)
+                    h_x[(size_t) i] = 0.5f * std::sin(0.13f * (float) i) + 0.25f * std::cos(0.07f * (float) i);
+                ck_cuda(cudaMalloc(&d_x, (size_t) n_in * sizeof(float)), "cudaMalloc pair x");
+                ck_cuda(cudaMemcpy(d_x, h_x.data(), (size_t) n_in * sizeof(float), cudaMemcpyHostToDevice), "cpy pair x");
+                ck_cuda(cudaMalloc(&d_y0_ref, (size_t) n_out * sizeof(float)), "cudaMalloc pair y0r");
+                ck_cuda(cudaMalloc(&d_y1_ref, (size_t) n_out * sizeof(float)), "cudaMalloc pair y1r");
+                ck_cuda(cudaMalloc(&d_y0, (size_t) n_out * sizeof(float)), "cudaMalloc pair y0");
+                ck_cuda(cudaMalloc(&d_y1, (size_t) n_out * sizeof(float)), "cudaMalloc pair y1");
+
+                gpu::fp32_gemv(type, d_w0, row_bytes, d_x, d_y0_ref, n_in, n_out, nullptr);
+                gpu::fp32_gemv(type, d_w1, row_bytes, d_x, d_y1_ref, n_in, n_out, nullptr);
+                gpu::fp32_gemv_pair(type, d_w0, d_w1, row_bytes, d_x, d_y0, d_y1, n_in, n_out, nullptr);
+                ck_cuda(cudaDeviceSynchronize(), "sync pair");
+                std::vector<float> hy0r((size_t) n_out), hy1r((size_t) n_out), hy0((size_t) n_out), hy1((size_t) n_out);
+                ck_cuda(cudaMemcpy(hy0r.data(), d_y0_ref, (size_t) n_out * sizeof(float), cudaMemcpyDeviceToHost), "cpy y0r");
+                ck_cuda(cudaMemcpy(hy1r.data(), d_y1_ref, (size_t) n_out * sizeof(float), cudaMemcpyDeviceToHost), "cpy y1r");
+                ck_cuda(cudaMemcpy(hy0.data(), d_y0, (size_t) n_out * sizeof(float), cudaMemcpyDeviceToHost), "cpy y0");
+                ck_cuda(cudaMemcpy(hy1.data(), d_y1, (size_t) n_out * sizeof(float), cudaMemcpyDeviceToHost), "cpy y1");
+                double dpair = 0.0;
+                for (int i = 0; i < n_out; ++i) {
+                    dpair = std::max(dpair, std::fabs((double) hy0[(size_t) i] - (double) hy0r[(size_t) i]));
+                    dpair = std::max(dpair, std::fabs((double) hy1[(size_t) i] - (double) hy1r[(size_t) i]));
+                }
+                ok(dpair <= 1e-5, "bench-gemv ffn_gate+up: fp32_gemv_pair == 2x fp32_gemv",
+                   fmt("max|d| %.3g", dpair).c_str());
+
+                const double ms_2x = bench_cuda_ms(5, 50, [&]() {
+                    gpu::fp32_gemv(type, d_w0, row_bytes, d_x, d_y0_ref, n_in, n_out, nullptr);
+                    gpu::fp32_gemv(type, d_w1, row_bytes, d_x, d_y1_ref, n_in, n_out, nullptr);
+                });
+                const double ms_pair = bench_cuda_ms(5, 50, [&]() {
+                    gpu::fp32_gemv_pair(type, d_w0, d_w1, row_bytes, d_x, d_y0, d_y1, n_in, n_out, nullptr);
+                });
+                const double bw_2x = (double) (2 * nbytes) / (ms_2x * 1e6);
+                const double bw_pair = (double) (2 * nbytes) / (ms_pair * 1e6);
+                std::printf("  %-22s %-5s %14s %7.2f  %10.3g  2x_fp32 %5.3f(%5.1f)  pair %6.3f(%6.1f)  %5.2fx\n",
+                            "ffn_gate+up (pair)", ggml_type_label(type), fmt("2x%dx%d", n_out, n_in).c_str(),
+                            (double) (2 * nbytes) / (1024.0 * 1024.0), dpair, ms_2x, bw_2x, ms_pair, bw_pair,
+                            ms_2x / ms_pair);
+
+                cudaFree(d_w0);
+                cudaFree(d_w1);
+                cudaFree(d_x);
+                cudaFree(d_y0_ref);
+                cudaFree(d_y1_ref);
+                cudaFree(d_y0);
+                cudaFree(d_y1);
+            }
+        }
+    }
+
+    // Synthetic unit parity for any of the 7 types not seen in the checkpoint's tensors above (e.g. F16, BF16, F32, Q6_K)
+    const int all_types[] = {0, 1, 7, 8, 12, 14, 30};
+    for (int type : all_types) {
+        if (seen_type[type]) continue;
+        int be = 0, bb = 0;
+        if (!strata::block_geometry((uint32_t) type, be, bb)) continue;
+        const int n_in = 512, n_out = 131;   // non-multiple-of-4 n_out tests warp boundary guard
+        const size_t row_bytes = (size_t) (n_in / be) * (size_t) bb;
+        std::vector<uint8_t> h_w(row_bytes * (size_t) n_out);
+        uint32_t s = 0x12345678u + (uint32_t) type * 997u;
+        for (size_t i = 0; i < h_w.size(); ++i) {
+            s = s * 1664525u + 1013904223u;
+            h_w[i] = (uint8_t) (s >> 24);
+        }
+        // Keep FP16/BF16/F32 exponents in a well-behaved finite range (no NaN/Inf)
+        if (type == 0) {
+            float* fp = reinterpret_cast<float*>(h_w.data());
+            for (size_t i = 0; i < (size_t) n_in * (size_t) n_out; ++i) {
+                s = s * 1664525u + 1013904223u;
+                fp[i] = ((float) (int32_t) (s >> 8) / 8388608.0f) - 1.0f;
+            }
+        } else if (type == 1 || type == 30) {
+            uint16_t* hp = reinterpret_cast<uint16_t*>(h_w.data());
+            for (size_t i = 0; i < (size_t) n_in * (size_t) n_out; ++i) {
+                s = s * 1664525u + 1013904223u;
+                const uint16_t sign = (uint16_t) ((s >> 31) << 15);
+                if (type == 1) {
+                    const uint16_t exp = (uint16_t) (10 + ((s >> 24) & 7));   // 2^-5 .. 2^2
+                    hp[i] = (uint16_t) (sign | (exp << 10) | ((s >> 14) & 0x3FFu));
+                } else {
+                    const uint16_t exp = (uint16_t) (122 + ((s >> 24) & 7));  // 2^-5 .. 2^2
+                    hp[i] = (uint16_t) (sign | (exp << 7) | ((s >> 17) & 0x7Fu));
+                }
+            }
+        } else {
+            // Set fp16 scales at known offsets to finite ~0.0625 (0x2C00) so synthetic blocks have no NaN/Inf
+            const uint16_t half_scale = 0x2C00u;
+            for (int r = 0; r < n_out; ++r) {
+                uint8_t* rp = h_w.data() + (size_t) r * row_bytes;
+                for (int b = 0; b < n_in / be; ++b) {
+                    uint8_t* bp = rp + (size_t) b * (size_t) bb;
+                    if (type == 8) std::memcpy(bp, &half_scale, 2);
+                    else if (type == 7 || type == 12) {
+                        std::memcpy(bp, &half_scale, 2);
+                        std::memcpy(bp + 2, &half_scale, 2);
+                    } else if (type == 14) std::memcpy(bp + 208, &half_scale, 2);
+                }
+            }
+        }
+        bench_tensor(fmt("synth_%s", ggml_type_label(type)).c_str(), h_w.data(), type, n_in, n_out, row_bytes, 20);
+    }
+    std::printf("g4_test_parity: --bench-gemv %s (%d checks, %d failed)\n", g_fail == 0 ? "PASS" : "FAIL", g_checks, g_fail);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model, dump_path, ref_path, tokens, kv = "f32", attn = "exact", dump_logits, ref_logits, text;
-    int n_gen = 8, ctx = 512, gpu_layers = 15, reserve_mib = 1024, repeat = 1;
+    std::string model, dump_path, ref_path, tokens, kv = "f32", attn = "exact", dump_logits, ref_logits, text, profile;
+    int n_gen = 8, ctx = 512, gpu_layers = 15, reserve_mib = 1024;
+    [[maybe_unused]] int repeat = 1;
     double host_cap = 7.5;
-    bool tier = false, fast = false, fast_exp = false, dev_router = false;
+    bool tier = false, fast = false, fast_exp = false, fast_dense = false, dev_router = false, bench_gemv = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -223,17 +510,25 @@ int main(int argc, char** argv) {
         else if (a == "--reserve-mib") reserve_mib = std::atoi(next().c_str());
         else if (a == "--repeat") repeat = std::atoi(next().c_str());
         else if (a == "--text") text = next();
-        // ---- G1b-2: the tier, the dp4a lane and the device router, the same spellings g4_run uses
+        else if (a == "--profile") profile = next();
+        // ---- G1b-2 / M1: the tier, the dp4a / fp32-dense lanes and the device router, matching g4_run
         else if (a == "--tier") tier = true;
         else if (a == "--no-tier") tier = false;
-        else if (a == "--fast") fast = true;
-        else if (a == "--fast-experts") fast_exp = true;
+        else if (a == "--exact" || a == "--exact-dense") { tier = false; fast = false; fast_exp = false; fast_dense = false; }
+        else if (a == "--fast") { fast = true; fast_dense = false; }
+        else if (a == "--fast-experts") { fast_exp = true; fast = false; }
+        else if (a == "--fast-dense") { fast_dense = true; fast = false; }
+        else if (a == "--m1") { tier = true; fast_exp = true; fast_dense = true; fast = false; }
         else if (a == "--dev-router") dev_router = true;
+        else if (a == "--bench-gemv") bench_gemv = true;
         else if (a == "-h" || a == "--help") {
             model.clear();
             break;
         } else {
-            std::printf("usage: g4_test_parity --model <gemma4 GGUF> [--dump F] [--ref F]\n");
+            std::printf("usage: g4_test_parity --model <gemma4 GGUF> [--dump F] [--ref F] [--bench-gemv]\n"
+                        "                      [--tokens IDS] [--n K] [--ctx C] [--kv T] [--attn A]\n"
+                        "                      [--exact] [--tier] [--no-tier] [--profile F]\n"
+                        "                      [--fast] [--fast-experts] [--fast-dense] [--m1] [--dev-router]\n");
             return 2;
         }
     }
@@ -530,6 +825,8 @@ int main(int argc, char** argv) {
 
     std::printf("g4_test_parity: E1 %s (%d checks, %d failed)\n", g_fail == 0 ? "PASS" : "FAIL", g_checks, g_fail);
 
+    if (bench_gemv) run_bench_gemv(gm);
+
     // ---- E2 / E2b / E3: the forward, against a dump ---------------------------------------------------------------
     if (e2) {
         namespace g4 = strata::models::gemma4;
@@ -540,17 +837,20 @@ int main(int argc, char** argv) {
         o.gpu_exp_layers = gpu_layers;
         o.host_cap_gib = host_cap;
         o.reserve_bytes = (size_t) reserve_mib << 20;
-        // G1b-2: the same lane switches g4_run has, so the gate can compare exact / tier / dp4a at one command shape.
+        // G1b-2 / M1: the same lane switches g4_run has, so the gate can compare exact / tier / dp4a / fp32-dense.
         o.tier = tier;
+        o.profile = profile;
         o.fast = fast;
         o.fast_experts_only = fast_exp;
+        o.fast_dense_fp32 = fast_dense;
         o.dev_router = dev_router;
         const std::vector<int> prompt = parse_ids_c(tokens);
         std::string err;
-        std::printf("\ng4_test_parity: E2 - the %.1f B forward, %zu prompt tokens x %d greedy steps, ctx %d, kv %s, "
-                    "attn %s, %d expert layers on the card, tier %s, fast %s, dev router %s\n",
-                    (double) 0, prompt.size(), n_gen, ctx, kv.c_str(), attn.c_str(), gpu_layers, tier ? "on" : "off",
-                    fast ? (fast_exp ? "experts" : "full") : "off", dev_router ? "on" : "off");
+        std::printf("\ng4_test_parity: E2 - forward, %zu prompt tokens x %d greedy steps, ctx %d, kv %s, "
+                    "attn %s, %d expert layers on card, tier %s, dense %s, experts %s, profile %s, dev router %s\n",
+                    prompt.size(), n_gen, ctx, kv.c_str(), attn.c_str(), gpu_layers, tier ? "on" : "off",
+                    fast ? "dp4a" : (fast_dense ? "fp32" : "exact"), (fast || fast_exp || tier) ? "dp4a" : "exact",
+                    profile.empty() ? "default" : profile.c_str(), dev_router ? "on" : "off");
         const auto t0 = std::chrono::steady_clock::now();
         g4::G4Engine* e = g4::g4_open(model, o, err);
         if (!e) {
@@ -620,10 +920,14 @@ int main(int argc, char** argv) {
                         if (d > dmax) dmax = d, dmax_at = (int) (i / (size_t) V);
                     }
                 }
-                const bool exact = attn == "exact" && kv == "f32";
-                ok(diff == 0, exact ? "E2: the logits are the reference's, byte for byte"
-                                    : "E2b: the lane's logits against the reference (not an exactness claim)",
-                   fmt("%zu of %zu floats differ, max |d| %.3g at row %d", diff, want, dmax, dmax_at).c_str());
+                const bool exact = attn == "exact" && kv == "f32" && !tier && !fast && !fast_exp && !fast_dense;
+                if (exact) {
+                    ok(diff == 0, "E2: the logits are the reference's, byte for byte",
+                       fmt("%zu of %zu floats differ, max |d| %.3g at row %d", diff, want, dmax, dmax_at).c_str());
+                } else {
+                    report("E2b logit diff vs exact reference",
+                           fmt("%zu of %zu floats differ, max |d| %.3g at row %d", diff, want, dmax, dmax_at));
+                }
                 // KL and top-1, the numbers the report quotes whichever lane this is
                 double kl_mean = 0, kl_max = 0;
                 size_t top1 = 0;
@@ -654,6 +958,11 @@ int main(int argc, char** argv) {
                 kl_mean /= (double) R;
                 std::printf("  KL(reference || this lane): mean %.6g, max %.6g; top-1 agreement %.3f\n", kl_mean, kl_max,
                             (double) top1 / (double) R);
+                if (!exact) {
+                    ok(kl_mean < 0.05 && (double) top1 / (double) R >= 0.95,
+                       "Q-STD: KL < 0.05 and top-1 >= 0.95 against exact reference",
+                       fmt("KL mean %.6g, max %.6g, top-1 %.3f", kl_mean, kl_max, (double) top1 / (double) R).c_str());
+                }
             }
         }
         // E3: coherent text, printed for the report (the model's own tokens, greedy, thinking on)

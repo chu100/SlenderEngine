@@ -35,6 +35,14 @@ void act_q8(const float* x, void* xq, int n, void* stream);
 /// rows are `iq_row_bytes(type, n_in)` apart and `n_out` of them.
 void mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, void* stream);
 
+/// Coalesced warp-per-row FP32-activation GEMV (M1): no q8_1 activation quantization, hardware FP16->FP32 conversion,
+/// warp-shuffle reduction.  Supports F32 (0), F16 (1), Q5_1 (7), Q8_0 (8), Q4_K (12), Q6_K (14), BF16 (30).
+void fp32_gemv(int type, const void* w, size_t row_bytes, const float* x, float* y, int n_in, int n_out, void* stream);
+
+/// Fused pair FP32-activation GEMV (e.g. ffn_gate + ffn_up): reads `x` once into registers for both `w0` and `w1`.
+void fp32_gemv_pair(int type, const void* w0, const void* w1, size_t row_bytes, const float* x,
+                    float* y0, float* y1, int n_in, int n_out, void* stream);
+
 
 /// The grouped expert pass: gate/up, GeGLU into a q8_1 image, then down, for the selections of one layer.  `ptrs` is a
 /// device array of the `n_sel` selections' expert blobs (one pointer each, `n_sel` entries), and `grp_start` / `n_groups`
