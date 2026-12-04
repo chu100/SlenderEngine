@@ -63,7 +63,7 @@ void say(const std::string& line) {
 }
 
 struct Args {
-    std::string gguf, mtp_dir, draft_vocab;
+    std::string gguf, ple_gguf, mtp_dir, draft_vocab;
     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
@@ -81,8 +81,21 @@ Args parse_args(int argc, char** argv) {
         };
         if (k == "--serve") serve = true;
         else if (k == "--native") a.gguf = val();
+        else if (k == "--ple-gguf") a.ple_gguf = val();
         else if (k == "--mtp") a.mtp_dir = val();
-        else if (k == "--draft-vocab") a.draft_vocab = val();
+        else if (k == "--draft-vocab" || k == "--mtp-draft-vocab") a.draft_vocab = val();
+        else if (k == "--kv") {
+            const std::string kv = val();
+            if (kv == "int8" || kv == "q8" || kv == "q8_0") {
+                ::setenv("FNX_KV8", "1", 1);
+                ::setenv("FNX_KV_Q8", "1", 1);
+            } else if (kv == "f16" || kv == "fp16") {
+                ::setenv("FNX_KV8", "0", 1);
+                ::setenv("FNX_KV_Q8", "0", 1);
+            } else {
+                throw std::runtime_error("--kv takes int8 or f16, got '" + kv + "'");
+            }
+        }
         else if (k == "--draft") a.draft = val();
         else if (k == "--draft-model") a.draft_model = val();
         else if (k == "--max-context") a.max_ctx = std::stoi(val());
@@ -1117,7 +1130,7 @@ int main(int argc, char** argv) {
     std::optional<fnx::df2::Bridge> df2;
     std::optional<fnx::Engine> e;
     try {
-        m.emplace(a.gguf.c_str());
+        m.emplace(a.gguf.c_str(), fnx::Load::PLAIN, nullptr, nullptr, a.ple_gguf);
         if (a.draft == "dflash2") {
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards

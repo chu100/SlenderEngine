@@ -81,9 +81,20 @@ public:
     bool init(const uint8_t* host_table, uint64_t total_rows, int head_dim, PleQuantFormat fmt,
               const PleP2pConfig& cfg, std::string& err, const strata::core::P2PMatrix* p2p = nullptr);
 
-    /// Convenience initializer from an already-opened mapped/shm `PleTable` (`table.raw_data() != nullptr`).
+    /// Convenience initializer from an already-opened `PleTable`.
+    /// - When `table.raw_data() != nullptr` (`PleIo::Mmap` / `PleIo::Shm`), uploads directly from the mapped bytes.
+    /// - When `table.raw_data() == nullptr` (`PleIo::Direct`), streams 16 MiB chunks directly from `gguf_path`
+    ///   into GPU VRAM shards with zero full-table host RAM spike (requires `gguf_path` non-empty and full residency).
     bool init_from_table(const PleTable& table, const PleP2pConfig& cfg, std::string& err,
-                         const strata::core::P2PMatrix* p2p = nullptr);
+                         const strata::core::P2PMatrix* p2p = nullptr,
+                         const std::string& gguf_path = {});
+
+    /// Stream quantized PLE rows directly from a GGUF file in 16 MiB chunks into multi-GPU VRAM shards
+    /// with zero full-table host RAM spike. Supports `Q8_0`, `IQ4_NL`, and `BF16` at any valid `head_dim`.
+    /// When `host_fallback == nullptr`, forces full-table VRAM residency (`allow_partial = false`).
+    bool init_from_gguf(const std::string& gguf_path, const PleP2pConfig& cfg, std::string& err,
+                        const strata::core::P2PMatrix* p2p = nullptr,
+                        const uint8_t* host_fallback = nullptr);
 
     /// Release all device shards, staging buffers, streams, and events.
     void reset();

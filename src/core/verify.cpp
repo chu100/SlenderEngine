@@ -51,6 +51,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #if !defined(STRATA_GPU_METAL)
+#include "strata/kernels/ple_p2p.hpp"
 #include "strata/kernels/q80_bitplane_head.hpp"
 #endif
 #include "strata/core/dispatch_stats.hpp"
@@ -1049,6 +1050,8 @@ Verifier::~Verifier() {
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (pcie_cs_) cudaStreamDestroy(pcie_cs_);
+    if (ple_p2p_stream_) { cudaStreamSynchronize(ple_p2p_stream_); cudaStreamDestroy(ple_p2p_stream_); }
+    if (d_ple_p2p_) cudaFree(d_ple_p2p_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (side_) cudaStreamDestroy(side_);
     if (side2_) cudaStreamDestroy(side2_);
@@ -1620,6 +1623,26 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     cudaMemset(arena_, 0, count.used);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    // Queue 12 (Item M5): Zero-host-bounce Layer 1 PLE buffer + high-priority helper stream on stage 0.
+    if (ple_stage() && ss.ple.ready() && ss.ple.p2p_pool != nullptr && ss.ple.p2p_pool->valid()) {
+        int lo_p = 0, hi_p = 0;
+        const cudaError_t pe = cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p);
+        const cudaError_t se_p = (pe == cudaSuccess && hi_p < lo_p)
+                                     ? cudaStreamCreateWithPriority(&ple_p2p_stream_, cudaStreamNonBlocking, hi_p)
+                                     : cudaStreamCreateWithFlags(&ple_p2p_stream_, cudaStreamNonBlocking);
+        if (se_p == cudaSuccess &&
+            cudaMalloc((void**) &d_ple_p2p_, (size_t) T * (size_t) N * sizeof(float)) == cudaSuccess) {
+            cudaMemset(d_ple_p2p_, 0, (size_t) T * (size_t) N * sizeof(float));
+            ple_p2p_on_ = true;
+        } else {
+            (void) cudaGetLastError();
+            if (d_ple_p2p_ != nullptr) { cudaFree(d_ple_p2p_); d_ple_p2p_ = nullptr; }
+            if (ple_p2p_stream_ != nullptr) { cudaStreamDestroy(ple_p2p_stream_); ple_p2p_stream_ = nullptr; }
+            ple_p2p_on_ = false;
+        }
+    }
+#endif
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
         if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
         cudaMemset(hcount_d_, 0, 64);
@@ -1966,6 +1989,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             (long) zero_doorbell, (long) narrow_blocks);
     strata::dispatch::notef("win pdl=%ld side_mixer=%ld side_proj=%ld", (long) (G == 1 && pdl_supported() && (std::getenv("STRATA_DF_PDL") != nullptr || (ar_on() && !batch_rec_))), (long) side_mixer_mode, (long) side_proj);
     strata::dispatch::notef("win df_branch=%ld sh_stream=%ld prof=%ld", (long) (df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer), (long) sh_stream_on(), (long) prof_on_);
+    strata::dispatch::notef("win ple_p2p=%ld", (long) ple_p2p_on_);
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input runs on a side stream inside the graph.  fork(i)
     // makes side i depend on everything captured on `cs` so far, join(i) makes `cs` depend on everything captured on
     // side i: a branch never races with what came before its fork or after its join.  Not in a split or batch window,
@@ -2065,7 +2089,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (l == 1 && ple_on) {
             if (grp == 0) {
                 if (ar_on() || zero_doorbell || device_plan_) wait_flag_ge(m_flag_, 1, cs);
-                copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+                copy_from_mapped(ple_, ple_p2p_on_ ? d_ple_p2p_ : m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes((int) N));
             static const bool ple_batch_env = [] {
@@ -4298,6 +4322,46 @@ bool Verifier::handoff_failed(std::string& err) const {
     return true;
 }
 
+bool Verifier::launch_ple_p2p(const uint32_t* ple_rows, int n_tok, std::string& err) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (!ple_p2p_on_ || ss_ == nullptr || ss_->ple.p2p_pool == nullptr) {
+        err = "verify: PLE P2P pool not active";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    if (!ss_->ple.p2p_pool->gather_dequant(device_, ple_rows,
+                                           (int64_t) n_tok * strata::kernels::PLE_N_HEADS,
+                                           d_ple_p2p_, ple_p2p_stream_)) {
+        err = "verify: PLE P2P gather_dequant failed";
+        return false;
+    }
+    ple_p2p_pending_ = true;
+    return true;
+#else
+    (void) ple_rows;
+    (void) n_tok;
+    err = "verify: PLE P2P unsupported on this backend";
+    return false;
+#endif
+}
+
+bool Verifier::wait_ple_p2p(std::string& err) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (!ple_p2p_pending_) return true;
+    ple_p2p_pending_ = false;
+    const OnDevice on_device(device_);
+    const cudaError_t ce = cudaStreamSynchronize(ple_p2p_stream_);
+    if (ce != cudaSuccess) {
+        err = std::string("verify: PLE P2P sync failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+#else
+    (void) err;
+    return true;
+#endif
+}
+
 bool Verifier::chain_overlap() const {
     return next_ != nullptr && hflag_out_h_ != nullptr && hflag_out_d_ != nullptr && hcount_d_ != nullptr &&
            next_->hflag_in_h_ == hflag_out_h_ && next_->device_ != device_ && !next_->ple_stage();
@@ -4384,11 +4448,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
     if (!capture(T, err) || !capture_commit(err)) return false;
     const bool chain = chain_overlap();
-    if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
-        const OnDevice on_next(next_->device_);
-        next_->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
-        next_->sel_long_ = sel_long_;
-        if (!next_->capture(T, err) || !next_->capture_commit(err)) return false;
+    if (!pre && chain) {   // capture every downstream overlapped stage up front on this thread before Stage 0 launches
+        for (Verifier* cur = this; cur->chain_overlap(); cur = cur->next_) {
+            Verifier* nx = cur->next_;
+            const OnDevice on_next(nx->device_);
+            nx->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
+            nx->sel_long_ = sel_long_;
+            if (!nx->capture(T, err) || !nx->capture_commit(err)) return false;
+        }
     }
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
@@ -4402,8 +4469,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+            if (!ple_p2p_on_) ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
+        if (ple_p2p_on_ && !launch_ple_p2p(ple_rows, T, err)) return false;
     }
 #if defined(STRATA_VERIFY_HGL)
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
@@ -4414,7 +4482,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (ple_p2p_on_) {
+                if (!wait_ple_p2p(err)) return false;
+            } else if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                return false;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
@@ -4528,7 +4600,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // up before the launch (early_ple_flag_mode)
         } else if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (ple_p2p_on_) {
+                if (!wait_ple_p2p(err)) { (void) release_gpu_waits(5000); return false; }
+            } else if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                (void) release_gpu_waits(5000);
+                return false;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             *flag = 1;
@@ -4588,7 +4665,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // Queue 9.5 (STRATA_ZERO_DOORBELL): GPU planned and paged all experts for this layer; skip CPU pool.
             if (k == 0 && do_ple) {
                 const Clock::time_point tp = Clock::now();
-                if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+                if (ple_p2p_on_) {
+                    if (!wait_ple_p2p(err)) { (void) release_gpu_waits(5000); return false; }
+                } else if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                    (void) release_gpu_waits(5000);
+                    return false;
+                }
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 strata_store_fence();
                 ms_host += ms_since(tp);
@@ -4645,7 +4727,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (ple_p2p_on_) {
+                if (!wait_ple_p2p(err)) { (void) release_gpu_waits(5000); return false; }
+            } else if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                (void) release_gpu_waits(5000);
+                return false;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
@@ -5888,9 +5975,16 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
                 prev[1] = tokens[t - 1];
             }
             ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
-            if (defer) ss_->ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+            if (defer && !ple_p2p_on_) ss_->ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
-        if (defer) {
+        if (ple_p2p_on_) {
+            if (!launch_ple_p2p(ple_rows, S, err)) return false;
+            if (defer) {
+                t_defer_ple->deferred = true;
+            } else {
+                if (!wait_ple_p2p(err)) return false;
+            }
+        } else if (defer) {
             t_defer_ple->deferred = true;
         } else {
             if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
@@ -5990,7 +6084,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (ss_->ple.ready() && ple_stage()) {
             if (defer_ple.deferred) {
                 const Clock::time_point tp = Clock::now();
-                if (!ss_->ple.table->gather_batch(defer_ple.rows, (size_t) S, h_ple_, err)) {
+                const bool ple_ok = ple_p2p_on_
+                                        ? wait_ple_p2p(err)
+                                        : ss_->ple.table->gather_batch(defer_ple.rows, (size_t) S, h_ple_, err);
+                if (!ple_ok) {
                     (void) release_gpu_waits(5000);
                     return false;
                 }
@@ -6048,7 +6145,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (h_gpu_handled_ != nullptr && ((const volatile uint32_t*) h_gpu_handled_)[k] != 0u) {
             if (k == 0 && defer_ple.deferred) {
                 const Clock::time_point tp = Clock::now();
-                if (!ss_->ple.table->gather_batch(defer_ple.rows, (size_t) S, h_ple_, err)) {
+                const bool ple_ok = ple_p2p_on_
+                                        ? wait_ple_p2p(err)
+                                        : ss_->ple.table->gather_batch(defer_ple.rows, (size_t) S, h_ple_, err);
+                if (!ple_ok) {
                     (void) release_gpu_waits(5000);
                     return false;
                 }
@@ -6087,7 +6187,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         // Collecting prefetched NVMe PLE rows here at k == 0 overlaps NVMe I/O with Layer 0 GPU + CPU execution.
         if (k == 0 && defer_ple.deferred) {
             const Clock::time_point tp = Clock::now();
-            if (!ss_->ple.table->gather_batch(defer_ple.rows, (size_t) S, h_ple_, err)) {
+            const bool ple_ok = ple_p2p_on_
+                                    ? wait_ple_p2p(err)
+                                    : ss_->ple.table->gather_batch(defer_ple.rows, (size_t) S, h_ple_, err);
+            if (!ple_ok) {
                 (void) release_gpu_waits(5000);
                 return false;
             }
@@ -6669,7 +6772,7 @@ void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, pl_ple_rows_.data() + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
+            if (!ple_p2p_on_) ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
         }
     }
     pl_prev_[0] = ple_prev[0];
@@ -6708,6 +6811,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         staged = pl_prev_[0] == ss.ple_prev[0] && pl_prev_[1] == ss.ple_prev[1];
     pl_prestaged_ = false;
     if (!staged) pl_stage(T, tokens, pos0, ss.ple_prev);
+    if (fl_ple_ && ple_p2p_on_ && !launch_ple_p2p(pl_ple_rows_.data(), T, err)) return false;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     fl_T_ = T;
     fl_k_ = 0;
@@ -6749,7 +6853,12 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     auto gather_ple = [&]() -> bool {
         if (!fl_ple_) return true;
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+        if (ple_p2p_on_) {
+            if (!wait_ple_p2p(err)) { (void) release_gpu_waits(5000); return false; }
+        } else if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) {
+            (void) release_gpu_waits(5000);
+            return false;
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         ms_host += ms_since(tp);

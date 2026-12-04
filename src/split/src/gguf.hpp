@@ -110,6 +110,7 @@ public:
     Stager(const Stager&) = delete;
     Stager& operator=(const Stager&) = delete;
     const Tensor& t(int group, const std::string& name);   // waits until the group is read; throws after abort()
+    const Tensor* find(int group, const std::string& name); // waits until the group is read; nullptr when absent
     void done(int group);
     void abort(const std::string& why);                    // a consumer failed: wakes and ends everything
     // what was read: from the disk / from the page cache, bytes, and the seconds the reads took (reading only)

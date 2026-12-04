@@ -808,6 +808,14 @@ private:
     bool bp_head_used_[strata::kernels::kVerifyLongT + 1] = {};
     mutable bool head_logits_materialized_ = true;
     bool materialize_head_logits(int T, bool sync, std::string& err) const;
+
+    // Queue 12 (Item M5): Zero-host-bounce GPU-direct Layer 1 PLE via multi-GPU PleP2pShardPool.
+    bool ple_p2p_on_ = false;
+    float* d_ple_p2p_ = nullptr;           ///< device [max_t_ * n_embd] floats written by ple_p2p_stream_
+    cudaStream_t ple_p2p_stream_ = nullptr; ///< high-priority helper stream on device_
+    bool ple_p2p_pending_ = false;         ///< async gather_dequant in flight on ple_p2p_stream_
+    bool launch_ple_p2p(const uint32_t* ple_rows, int n_tok, std::string& err);
+    bool wait_ple_p2p(std::string& err);
 };
 
 }  // namespace strata::core

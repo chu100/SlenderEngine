@@ -64,6 +64,9 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/ngram.hpp"
+#if !defined(STRATA_GPU_METAL)
+#include "strata/kernels/ple_p2p.hpp"
+#endif
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -879,6 +882,7 @@ struct Options {
     /// true is that the ADMISSION POLICY gave every slot to the first position, which is why the earlier
     /// measurement found nothing - see `expert_cache_per_layer`.
     int expert_cache = 0;
+    bool expert_cache_given = false;
     std::array<int, 3> expert_cache_remote{}; ///< CUDA1..3 slots; CUDA0 keeps dense/state/MTP
     std::array<bool, 3> expert_cache_remote_auto{};
     bool remote_expert_opt = false; ///< optional optimization of the existing remote-expert decode path
@@ -3857,6 +3861,7 @@ int main(int argc, char** argv) {
         if (a == "--expert-cache") {
             const std::string v = next("--expert-cache");
             o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
+            o.expert_cache_given = true;
         }
         else if (a == "--expert-cache-device1" || a == "--expert-cache-device2" || a == "--expert-cache-device3") {
             const size_t r = (size_t) (a.back() - '1');
@@ -4512,6 +4517,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts\n");
         return 2;
     }
+    // Multi-GPU layer split defaults to `--expert-cache auto` unless the user explicitly passed `--expert-cache 0`,
+    // so `--layer-split auto --spec 4 --prefill 2048` works out of the box without manual `--expert-cache -1`.
+    if (multi_gpu && !o.expert_cache_given && o.expert_cache == 0 && !o.cpu_oracle_q8_0 && !o.no_pool) {
+        o.expert_cache = -1;
+    }
     const bool auto_profile_elig = o.expert_cache != 0 && o.spec >= 2 && !o.cpu_oracle_q8_0 && !o.no_pool;
     if (o.resident_cpu_experts && (!o.mmap_experts || (o.expert_profile.empty() && !auto_profile_elig))) {
         std::fprintf(stderr, "strata generate: --resident-cpu-experts requires --mmap-experts and either a static --expert-profile or an auto-synthesized profile (--expert-cache != 0, --spec >= 2)\n");
@@ -4539,10 +4549,9 @@ int main(int argc, char** argv) {
         for (; k < 3; ++k) remote_dev[k] = -1;
     }
     if (multi_gpu) {
-        if (o.expert_profile.empty() && !auto_profile_elig) {
-            std::fprintf(stderr, "strata generate: a layer split across GPUs needs --expert-profile (or --expert-cache != 0 and --spec >= 2 for auto-synthesized placement)\n");
-            return 2;
-        }
+        // Profile validation for multi-GPU layer split runs after model geometry & auto-profile discovery below,
+        // so shipped profiles (e.g. data/expert-profile-qwen4-40x256.bin or data/expert-profile.bin) are picked up
+        // automatically before requiring an explicit --expert-profile.
         // A STAGE'S PROMPT PATH BORROWS FROM THAT STAGE'S OWN EXPERT CACHE.  This used to set
         // `no_prefill_borrow = true` - "each stage's prompt path has its own buffers" - which is true, but it is
         // a reason to give each stage its own LOAN, not a reason to make every stage withhold a chunk-sized
@@ -5392,31 +5401,49 @@ int main(int argc, char** argv) {
                      (double) native_embed.bytes() / 1048576.0,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
     }
-    // Item D3: auto-discover calibrated 40x256 Qwen4-35B-A3B expert profile when --expert-profile was not explicitly passed.
-    if (o.expert_profile.empty() && (o.expert_cache != 0 || o.spec >= 2) && !o.cpu_oracle_q8_0 && !o.no_pool &&
-        g.n_layers == 40 && g.n_expert == 256) {
+    // Item D3 / Queue 12 M3: auto-discover a shipped calibrated expert profile when --expert-profile was not explicitly passed.
+    // Checks model-specific profile (expert-profile-qwen4-40x256.bin for 40x256) and generic data/expert-profile.bin
+    // (validated against g.n_layers x g.n_expert so mismatched profiles are never loaded).
+    if (o.expert_profile.empty() && (o.expert_cache != 0 || o.spec >= 2 || multi_gpu) && !o.cpu_oracle_q8_0 && !o.no_pool) {
         const char* no_auto = std::getenv("STRATA_NO_AUTO_PROFILE");
         if (no_auto == nullptr || no_auto[0] == '\0' || no_auto[0] == '0') {
-            static constexpr const char* kQwen4Profile = "expert-profile-qwen4-40x256.bin";
-            std::vector<std::filesystem::path> cands;
+            std::vector<const char*> names;
+            if (g.n_layers == 40 && g.n_expert == 256) names.push_back("expert-profile-qwen4-40x256.bin");
+            names.push_back("expert-profile.bin");
             const std::filesystem::path exed = exe_dir_path();
-            if (!exed.empty()) {
-                cands.push_back(exed / kQwen4Profile);
-                cands.push_back(exed / "data" / kQwen4Profile);
-                cands.push_back(exed / ".." / "data" / kQwen4Profile);
-                cands.push_back(exed / ".." / ".." / "data" / kQwen4Profile);
-            }
-            cands.push_back(std::filesystem::path("data") / kQwen4Profile);
             std::error_code ec;
-            for (const auto& cand : cands) {
-                if (std::filesystem::is_regular_file(cand, ec) && !ec) {
-                    o.expert_profile = cand.lexically_normal().string();
-                    std::fprintf(stderr, "strata generate: auto-loaded Qwen4 40x256 expert profile (%s)\n",
-                                 o.expert_profile.c_str());
-                    break;
+            bool found_prof = false;
+            for (const char* fname : names) {
+                if (found_prof) break;
+                std::vector<std::filesystem::path> cands;
+                if (!exed.empty()) {
+                    cands.push_back(exed / fname);
+                    cands.push_back(exed / "data" / fname);
+                    cands.push_back(exed / ".." / "data" / fname);
+                    cands.push_back(exed / ".." / ".." / "data" / fname);
+                }
+                cands.push_back(std::filesystem::path("data") / fname);
+                for (const auto& cand : cands) {
+                    if (!std::filesystem::is_regular_file(cand, ec) || ec) continue;
+                    const std::string pstr = cand.lexically_normal().string();
+                    std::vector<std::pair<int32_t, int32_t>> probe_pairs;
+                    int64_t probe_slots = 0;
+                    std::string probe_err;
+                    if (strata::core::read_expert_profile(pstr, g.n_layers, g.n_expert, probe_pairs, probe_slots, probe_err)) {
+                        o.expert_profile = pstr;
+                        if (o.expert_cache == 0 && !o.expert_cache_given) o.expert_cache = -1;
+                        std::fprintf(stderr, "strata generate: auto-loaded %lldx%lld expert profile (%s)\n",
+                                     (long long) g.n_layers, (long long) g.n_expert, o.expert_profile.c_str());
+                        found_prof = true;
+                        break;
+                    }
                 }
             }
         }
+    }
+    if (multi_gpu && o.expert_profile.empty() && !auto_profile_elig) {
+        std::fprintf(stderr, "strata generate: a layer split across GPUs needs --expert-profile (or --expert-cache != 0 and --spec >= 2 for auto-synthesized placement)\n");
+        return 2;
     }
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
     // to the expert cache with --native).  `--keep-canonical` loads both, as before.
@@ -7948,7 +7975,7 @@ int main(int argc, char** argv) {
             // Item D5-wire: speculative background NVMe Engram / PLE row prefetch during MTP drafting.
             if (mtp_ple_prefetch_on && ss.ple.ready() && ss.ple.table != nullptr) {
                 mtp.set_ple_prefetch([&ss, mtp_ple_prev](int32_t tok) {
-                    if (tok < 0 || !ss.ple.ready() || ss.ple.table == nullptr) return;
+                    if (tok < 0 || !ss.ple.ready() || ss.ple.table == nullptr || ss.ple.p2p_pool != nullptr) return;
                     uint32_t rows16[strata::kernels::PLE_N_HEADS];
                     strata::kernels::ngram_rows(&tok, mtp_ple_prev->data(), 1, ss.ple.consts, rows16);
                     (*mtp_ple_prev)[0] = (*mtp_ple_prev)[1];
@@ -8060,7 +8087,8 @@ int main(int argc, char** argv) {
                     auto last_seen = std::make_shared<std::array<int32_t, 2>>(std::array<int32_t, 2>{-2, -2});
                     auto chain_prev = std::make_shared<std::array<int32_t, 2>>(std::array<int32_t, 2>{-1, -1});
                     d->set_ple_prefetch([slot_ple_ss, last_seen, chain_prev](int32_t tok) {
-                        if (tok < 0 || !slot_ple_ss->ple.ready() || slot_ple_ss->ple.table == nullptr) return;
+                        if (tok < 0 || !slot_ple_ss->ple.ready() || slot_ple_ss->ple.table == nullptr ||
+                            slot_ple_ss->ple.p2p_pool != nullptr) return;
                         if (slot_ple_ss->ple_prev[0] != (*last_seen)[0] || slot_ple_ss->ple_prev[1] != (*last_seen)[1]) {
                             *last_seen = {slot_ple_ss->ple_prev[0], slot_ple_ss->ple_prev[1]};
                             *chain_prev = *last_seen;
@@ -11454,6 +11482,77 @@ int main(int argc, char** argv) {
                          ev, v.why.c_str());
         return false;
     };
+    // Queue 12 (Item M5): Multi-GPU VRAM-Sharded PLX P2P PLE (Engram) Pool (`STRATA_PLE_P2P`).
+    // Initialized AFTER all stages' weights, sessions, KV caches, expert caches, and MTP are allocated (so it
+    // NEVER steals expert cache slots), and BEFORE Prefill::init() / Verifier::init() / graph capture.
+    // Lifetime lives in main() so it outlives both serve-mode and generate-mode Verifier / Prefill instances.
+#if !defined(STRATA_GPU_METAL)
+    strata::kernels::PleP2pShardPool ple_p2p_pool;
+    {
+        const char* env_p2p = std::getenv("STRATA_PLE_P2P");
+        int p2p_mode = 0;  // 0 = auto, -1 = disabled, 1 = explicitly requested
+        if (env_p2p != nullptr && env_p2p[0] != '\0') {
+            std::string v(env_p2p);
+            for (char& ch : v) if (ch >= 'A' && ch <= 'Z') ch = (char) (ch - 'A' + 'a');
+            if (v == "0" || v == "off" || v == "false" || v == "no") p2p_mode = -1;
+            else if (v == "1" || v == "on" || v == "true" || v == "yes") p2p_mode = 1;
+            else p2p_mode = 0;  // "auto" or unrecognized -> auto
+        }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        const int n_stages_ple = split_devs.empty() ? 1 : (int) split_at.size() + 1;
+        const bool ple_eligible = ss.ple.ready() && ss.ple.table != nullptr && ss.ple.table->is_open();
+        const bool want_try =
+            ple_eligible && ((p2p_mode == 1) || (p2p_mode == 0 && !split_same && n_stages_ple >= 2));
+        if (want_try) {
+            std::vector<int> ple_devs;
+            ple_devs.push_back(primary_device);
+            for (const auto& st : stages) {
+                if (std::find(ple_devs.begin(), ple_devs.end(), st->dev) == ple_devs.end())
+                    ple_devs.push_back(st->dev);
+            }
+            const auto fmt_id = ss.ple.table->format_id();
+            const bool fmt_ok = (fmt_id == strata::kernels::PleFormat::Q8_0 ||
+                                 fmt_id == strata::kernels::PleFormat::IQ4_NL ||
+                                 fmt_id == strata::kernels::PleFormat::BF16);
+            const uint64_t reserve = (p2p_mode == 1) ? (1024ull << 20) : (1536ull << 20);
+            const uint64_t tbl_bytes = ss.ple.table->table_bytes();
+            const bool has_raw = ss.ple.table->raw_data() != nullptr;
+            uint64_t avail_bytes = 0;
+            for (const int d : ple_devs) {
+                const strata::core::OnDevice on_d(d);
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                    if ((uint64_t) fb > reserve) avail_bytes += (uint64_t) fb - reserve;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            const bool auto_fits = fmt_ok && tbl_bytes > 0 && (avail_bytes >= tbl_bytes);
+            if (p2p_mode == 1 || auto_fits) {
+                strata::kernels::PleP2pConfig pcfg;
+                pcfg.devs = ple_devs;
+                pcfg.reserve_bytes_per_gpu = reserve;
+                pcfg.allow_partial = has_raw;  // Direct mode (no raw_data) requires full table residency
+                std::string ple_p2p_err;
+                if (ple_p2p_pool.init_from_table(*ss.ple.table, pcfg, ple_p2p_err, nullptr, o.ple_gguf)) {
+                    ss.ple.p2p_pool = &ple_p2p_pool;
+                    if (!bslot_ss.empty()) {
+                        for (auto& u : bslot_ss[0]) u->ple.p2p_pool = &ple_p2p_pool;
+                    }
+                    std::fprintf(stderr, "strata generate: PLE P2P pool: %s\n", ple_p2p_pool.summary().c_str());
+                } else if (p2p_mode == 1) {
+                    std::fprintf(stderr, "strata generate: WARNING: STRATA_PLE_P2P=1 unavailable (%s); "
+                                         "falling back to host PleTable\n", ple_p2p_err.c_str());
+                }
+            }
+        }
+#else
+        if (p2p_mode == 1) {
+            std::fprintf(stderr, "strata generate: WARNING: STRATA_PLE_P2P=1 is CUDA-only; falling back to host PleTable\n");
+        }
+#endif
+    }
+#endif
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
@@ -12561,8 +12660,13 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st)
                 plan_s += ", " + std::to_string(split_at[(size_t) st - 1]) + "-" + std::to_string(split_drive.end[st] - 1) +
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
+            std::string overlap_note;
+            if (overlap) {
+                overlap_note = " (overlapped: STRATA_SPLIT_OVERLAP=1, " + std::to_string(n_stages - 1) +
+                               (n_stages == 2 ? " boundary)" : " boundaries)");
+            }
             std::fprintf(stderr, "strata serve: layer split: layers %s, one hand-off per window%s\n", plan_s.c_str(),
-                         overlap ? " (overlapped: STRATA_SPLIT_OVERLAP=1)" : "");
+                         overlap_note.c_str());
         }
         // Queue 9 (9.2 / 9.5): flat [n_layers * n_expert] UVA host-expert pointer table for primary/pipelined verifiers
         // (populated ONLY when ExpertSource::stable_device_aliases() guarantees immutable pointers for the run).
@@ -20826,7 +20930,7 @@ int main(int argc, char** argv) {
                 const float* tp = df2_win_taps(a_ + 1, err);
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
-                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
+                if (ss.ple.ready() && ss.ple.table != nullptr && ss.ple.p2p_pool == nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
                     for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
@@ -22308,9 +22412,22 @@ int main(int argc, char** argv) {
         // treats as the EOS cut - a sequence boundary.
         ss.ple_token = (int32_t) tok;
         Clock::time_point tp = Clock::now();
-        // Plan v0.3 P2: the 16 SSD reads start here and complete while the embedding is staged; `ms_ple` is
-        // the issue plus the time still spent WAITING afterwards, i.e. the part the embedding did not hide.
-        if (ss.ple.ready() && !strata::core::ple_issue_token(ss.ple, err)) {
+        // Plan v0.3 P2 / Queue 12 M5: when PLE P2P pool is active, gather + dequantize straight into emb_dev on GPU;
+        // otherwise issue the 16 host/SSD reads here and finish after embedding.
+        bool tok_ple_p2p_done = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (ss.ple.ready() && ss.ple.p2p_pool != nullptr && ss.ple.p2p_pool->valid()) {
+            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+            strata::kernels::ngram_rows(ss.ple.token, ss.ple.prev, 1, ss.ple.consts, rows16);
+            if (!ss.ple.p2p_pool->gather_dequant(primary_device, rows16, strata::kernels::PLE_N_HEADS,
+                                                 ss.ple.emb_dev, token_stream)) {
+                std::fprintf(stderr, "strata generate: PLE P2P gather_dequant failed\n");
+                return 1;
+            }
+            tok_ple_p2p_done = true;
+        }
+#endif
+        if (!tok_ple_p2p_done && ss.ple.ready() && !strata::core::ple_issue_token(ss.ple, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -22325,7 +22442,7 @@ int main(int argc, char** argv) {
             ms_embed += std::chrono::duration<double, std::milli>(n - tp).count();
             tp = n;
         }
-        if (ss.ple.ready() && !strata::core::ple_finish_token(ss.ple, token_stream, err)) {
+        if (!tok_ple_p2p_done && ss.ple.ready() && !strata::core::ple_finish_token(ss.ple, token_stream, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -23144,7 +23261,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 // what the MTP does while it drafts: the PLE rows of the tokens the next window will hold are read ahead
                 // (the window's gather would otherwise wait for them: 1.8 ms a round on strix)
-                if (ss.ple.ready() && ss.ple.table != nullptr) {
+                if (ss.ple.ready() && ss.ple.table != nullptr && ss.ple.p2p_pool == nullptr) {
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
                     double chain = 1.0;

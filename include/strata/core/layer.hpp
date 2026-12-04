@@ -48,6 +48,10 @@
 #include <cstdint>
 #include <string>
 
+namespace strata::kernels {
+class PleP2pShardPool;
+}  // namespace strata::kernels
+
 namespace strata::core {
 
 /// Select pinned CUDA BF16/F32 projections for SSM gates, routing and the sparse indexer.
@@ -582,6 +586,10 @@ struct PleRun {
     /// Null when the PLE is not wired (no table, or a pack without `blk.1.ple_*`).  Then `block_layer_pre`
     /// SKIPS the module entirely, which is what every measurement before this change did.
     strata::kernels::PleTable* table = nullptr;
+    /// Optional multi-GPU VRAM-sharded PLE pool (Queue 7.2 / Queue 12 M5). When non-null and valid(),
+    /// decode and prefill gather + dequantize Layer 1 PLE rows directly on GPU without host-side gather_batch
+    /// or H2D float uploads.
+    strata::kernels::PleP2pShardPool* p2p_pool = nullptr;
     strata::kernels::PleWeights w;
     /// The session's PLE state, by pointer so `block_layer_pre` needs no `SessionState`.
     const int32_t* token = nullptr;    ///< the token being decoded

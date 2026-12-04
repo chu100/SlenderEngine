@@ -712,6 +712,27 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
     }
 }
 
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+// System-scoped coherent peer mailbox load/store helpers for CUDA PLX P2P (sm_70+ / sm_86 / sm_89 / sm_120):
+// bypasses L1 cache and maintains strict cross-device visibility.
+__device__ __forceinline__ void peer_st_u64(unsigned long long* p, unsigned long long w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(p), "l"(w) : "memory");
+#else
+    *(volatile unsigned long long*) p = w;
+#endif
+}
+__device__ __forceinline__ unsigned long long peer_ld_u64(const unsigned long long* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned long long w;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(w) : "l"(p) : "memory");
+    return w;
+#else
+    return *(const volatile unsigned long long*) p;
+#endif
+}
+#endif
+
 // The same merge in ONE hop (NCARD > 2): card g pushes its partial of chunk c into owner c's receive slot (slot (g - c - 1) mod NCARD, one per
 // sender, the ring's NCARD - 1 slots), then merges the chunk it owns: its own partial and the senders' in card order 0 .. NCARD - 1.
 // A hop on HIP costs a cross-card flag round trip (13-20 us); the ring's NCARD - 1 of them were most of the merge's 360 us on four cards.
@@ -725,13 +746,22 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
     auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
     auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
     auto put = [&](unsigned long long* p, float v) {
-        *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
+        const unsigned long long w = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        peer_st_u64(p, w);
+#else
+        *(volatile unsigned long long*) p = w;
+#endif
     };
     auto take = [&](const unsigned long long* p) {
         const long long t0 = clock64();
         unsigned long long w;
         for (;;) {
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            w = peer_ld_u64(p);
+#else
             w = *(const volatile unsigned long long*) p;
+#endif
             if ((unsigned) (w >> 32) == tag) break;
             if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
         }
@@ -747,6 +777,9 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
             put(word(in_c, sl, HD + 1), mine(c, HD + 1));
         }
     }
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    __threadfence_system();
+#endif
     unsigned long long* in = (unsigned long long*) r.in + (tag & 1) * set_sz;
     float m = 0.f, z = 0.f, a = 0.f;
     for (int src = 0; src < NCARD; ++src) {   // merge in card order: the same on whichever card owns the chunk
@@ -989,10 +1022,25 @@ __global__ void k_ring_a2a(Ring r, float* x, int T, const unsigned* tagp, int ca
     }
 }
 
-// The window sum in ONE hop with the words PUSHED into the other cards' device memory (FNX_PEER, AMD): every card stores its tagged word of each (row, pair) into
-// slot [source = this card] of every other card's mailbox (a posted remote store, 27 GB/s, no cache to go stale), then reads its own mailbox (local memory) for the
-// others' words and adds all NCARD values in card order. A flag round trip over peer memory is 2.1-2.3 us against 13-20 us for stream flags; reads FROM a peer are
-// slow across the two pairs of this box, which is why nothing here reads remote memory.
+__device__ __forceinline__ float2 rtake_peer(const unsigned long long* p, unsigned tag, unsigned* err) {
+    const long long t0 = clock64();
+    unsigned long long w;
+    for (;;) {
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        w = peer_ld_u64(p);
+#else
+        w = *(const volatile unsigned long long*) p;
+#endif
+        if ((unsigned) (w >> 32) == tag) break;
+        if (clock64() - t0 > 4000000000LL) { atomicOr(err, 1u); break; }
+    }
+    const unsigned lo = (unsigned) w;
+    return __half22float2(*reinterpret_cast<const __half2*>(&lo));
+}
+
+// The window sum in ONE hop with the words PUSHED into the other cards' device memory (FNX_PEER): every card stores its tagged word of each (row, pair) into
+// slot [source = this card] of every other card's mailbox (a posted remote store, no cache to go stale), then reads its own mailbox (local memory) for the
+// others' words and adds all NCARD values in card order.
 __global__ void k_ring_a2a_push(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int g = r.card, n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1008,11 +1056,21 @@ __global__ void k_ring_a2a_push(Ring r, float* x, int T, const unsigned* tagp, i
         const unsigned long long word = (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);
 #pragma unroll
         for (int d = 0; d < NCARD; ++d)
-            if (d != g) *(volatile unsigned long long*) ((unsigned long long*) r.peer_pk[d] + off + (size_t) g * slot + e) = word;
+            if (d != g) {
+                unsigned long long* dst = (unsigned long long*) r.peer_pk[d] + off + (size_t) g * slot + e;
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+                peer_st_u64(dst, word);
+#else
+                *(volatile unsigned long long*) dst = word;
+#endif
+            }
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        __threadfence_system();
+#endif
         float2 sum = make_float2(0.f, 0.f);
 #pragma unroll
         for (int src = 0; src < NCARD; ++src) {
-            const float2 w = src == g ? __half22float2(h) : rtake(mine + (size_t) src * slot + e, tag, r.err);
+            const float2 w = src == g ? __half22float2(h) : rtake_peer(mine + (size_t) src * slot + e, tag, r.err);
             sum = src == 0 ? w : add2(sum, w);
         }
         x[2 * e] = sum.x;
@@ -1619,6 +1677,9 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
     }
 #endif
     if (r.peer && T <= MAXT) {
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        grid = std::min(64, std::max(4, (T * NP + 255) / 256));
+#endif
         k_ring_a2a_push<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
         ck_launch("ring_sum (one hop, peer push)");
         return;
@@ -2435,6 +2496,10 @@ void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, c
     if (rows < 4096) throw std::runtime_error("q8s_gemv_f32: compiled for 4096 rows or more (qkvz)");
     if (rows >= 8192) q8s_ab_launch<4>(g, rows, cols, yq, W, x, yf, rf, T, s);
     else q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
+#elif FNX_QWEN4
+    if (rows >= 8192) throw std::runtime_error("q8s_gemv_f32: compiled for < 8192 rows (qkvz)");
+    if (rows >= 4096) q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
+    else q8s_ab_launch<1>(g, rows, cols, yq, W, x, yf, rf, T, s);
 #else
     if (rows < 4096 || rows >= 8192) throw std::runtime_error("q8s_gemv_f32: compiled for 4096..8191 rows (qkvz)");
     q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);

@@ -120,6 +120,33 @@ void Gguf::convert_small_tensors() {
     for (const auto& kv : tensors_)
         mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
     iq_experts_ = mixed;
+#if defined(FNX_QWEN4) && FNX_QWEN4
+    int q6k_exps = 0;
+    for (auto& kv : tensors_) {
+        Tensor& t = kv.second;
+        if (t.type == T_Q2_0) {   // the routed down experts of some layers: the same values as Q4_0 blocks
+            owned_.emplace_back();
+            conv::repack_q2_0_to_q4_0(t, owned_.back());
+            ++converted_;
+            continue;
+        }
+        if (t.type == T_Q6_K && t.name.find("_exps.weight") != std::string::npos && t.name.find("shexp") == std::string::npos) {
+            // Qwen4 UD-Q4_K_M keeps a few routed expert tensors in Q6_K; requantize losslessly to Q8_0 at load.
+            owned_.emplace_back();
+            conv::convert(t, T_Q8_0, owned_.back());
+            ++converted_;
+            ++q6k_exps;
+            continue;
+        }
+        const uint32_t want = conv::wanted_type(t.name);
+        if (want == 0xFFFFFFFFu || want == t.type) continue;
+        owned_.emplace_back();
+        conv::convert(t, want, owned_.back());
+        ++converted_;
+    }
+    if (converted_ > 0)
+        std::fprintf(stderr, "gguf: %d tensors converted to Q8_0/F32 at load (%d Q6_K routed expert tensors -> Q8_0)\n", converted_, q6k_exps);
+#else
     if (!mixed) return;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
@@ -136,6 +163,7 @@ void Gguf::convert_small_tensors() {
         ++converted_;
     }
     std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
+#endif
 }
 
 Gguf::~Gguf() {
@@ -459,6 +487,15 @@ const Tensor& Stager::t(int group, const std::string& name) {
     const auto it = gr.t.find(name);
     if (it == gr.t.end()) throw std::runtime_error("stager: " + name + " is not in group " + std::to_string(group));
     return it->second;
+}
+
+const Tensor* Stager::find(int group, const std::string& name) {
+    G& gr = groups_.at((size_t) group);
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return gr.ready || !error_.empty(); });
+    if (!error_.empty()) throw std::runtime_error(error_);
+    const auto it = gr.t.find(name);
+    return it == gr.t.end() ? nullptr : &it->second;
 }
 
 void Stager::done(int group) {

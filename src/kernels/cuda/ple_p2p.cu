@@ -54,10 +54,21 @@ bool PleP2pShardPool::init(const uint8_t* host_table, uint64_t total_rows, int h
 }
 
 bool PleP2pShardPool::init_from_table(const PleTable& table, const PleP2pConfig& cfg, std::string& err,
-                                      const strata::core::P2PMatrix* p2p) {
+                                      const strata::core::P2PMatrix* p2p, const std::string& gguf_path) {
     (void) table;
     (void) cfg;
     (void) p2p;
+    (void) gguf_path;
+    err = "PleP2pShardPool is not enabled on HIP builds (use /dev/shm or mmap PLE table)";
+    return false;
+}
+
+bool PleP2pShardPool::init_from_gguf(const std::string& gguf_path, const PleP2pConfig& cfg, std::string& err,
+                                     const strata::core::P2PMatrix* p2p, const uint8_t* host_fallback) {
+    (void) gguf_path;
+    (void) cfg;
+    (void) p2p;
+    (void) host_fallback;
     err = "PleP2pShardPool is not enabled on HIP builds (use /dev/shm or mmap PLE table)";
     return false;
 }
@@ -129,16 +140,24 @@ void ple_p2p_gather_dequant_launch(const PleP2pShardTable& table, const uint32_t
 
 #else  // !defined(__HIPCC__) - CUDA implementation
 
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/p2p.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace strata::kernels {
 namespace {
@@ -488,6 +507,182 @@ struct PleP2pShardPool::Impl {
         if (!has_explicit_p2p) return strata::core::p2p_verified(local_dev, owner_dev);
         return false;
     }
+
+    // Allocate device shards across `cfg.devs` and configure P2P matrix without uploading data yet.
+    bool alloc_shards(uint64_t total_rows_in, int head_dim_in, PleQuantFormat fmt_in,
+                      const PleP2pConfig& cfg, const strata::core::P2PMatrix* p2p,
+                      const uint8_t* host_fallback_in, std::string& err) {
+        const uint32_t rb = ple_quant_row_bytes(fmt_in, head_dim_in);
+        if (total_rows_in == 0 || rb == 0 || rb > (uint32_t) PLE_ROW_BYTES_MAX) {
+            err = "PleP2pShardPool::init: invalid total_rows, head_dim, or PleQuantFormat";
+            return false;
+        }
+        if (cfg.devs.empty() || (int) cfg.devs.size() > PleP2pShardPool::kMaxShards) {
+            err = "PleP2pShardPool::init: devs must contain 1.." + std::to_string(PleP2pShardPool::kMaxShards) + " GPUs";
+            return false;
+        }
+        if (!cfg.per_gpu_budget_bytes.empty() && cfg.per_gpu_budget_bytes.size() != cfg.devs.size()) {
+            err = "PleP2pShardPool::init: per_gpu_budget_bytes size must match devs size";
+            return false;
+        }
+
+        int dev_count = 0;
+        if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+            cudaGetLastError();
+            err = "PleP2pShardPool::init: no CUDA devices available";
+            return false;
+        }
+        for (size_t i = 0; i < cfg.devs.size(); ++i) {
+            if (cfg.devs[i] < 0 || cfg.devs[i] >= dev_count) {
+                err = "PleP2pShardPool::init: invalid CUDA device ordinal " + std::to_string(cfg.devs[i]);
+                return false;
+            }
+            for (size_t j = i + 1; j < cfg.devs.size(); ++j) {
+                if (cfg.devs[i] == cfg.devs[j]) {
+                    err = "PleP2pShardPool::init: duplicate device ordinal " + std::to_string(cfg.devs[i]);
+                    return false;
+                }
+            }
+        }
+
+        const size_t n_devs = cfg.devs.size();
+        std::vector<uint64_t> cap_rows(n_devs, 0);
+        uint64_t sum_cap_rows = 0;
+        for (size_t i = 0; i < n_devs; ++i) {
+            uint64_t budget = 0;
+            if (!cfg.per_gpu_budget_bytes.empty()) {
+                budget = cfg.per_gpu_budget_bytes[i];
+            } else {
+                ScopedCudaDev on(cfg.devs[i]);
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "PleP2pShardPool::init: cudaMemGetInfo failed on GPU " + std::to_string(cfg.devs[i]);
+                    return false;
+                }
+                budget = (uint64_t) free_b > cfg.reserve_bytes_per_gpu ? (uint64_t) free_b - cfg.reserve_bytes_per_gpu : 0;
+            }
+            cap_rows[i] = budget / rb;
+            if (sum_cap_rows > std::numeric_limits<uint64_t>::max() - cap_rows[i]) {
+                sum_cap_rows = std::numeric_limits<uint64_t>::max();
+            } else {
+                sum_cap_rows += cap_rows[i];
+            }
+        }
+
+        if (sum_cap_rows == 0) {
+            err = "PleP2pShardPool::init: no GPU VRAM available after reserve for PLE sharding";
+            return false;
+        }
+        if (sum_cap_rows < total_rows_in && !cfg.allow_partial) {
+            char buf[256];
+            std::snprintf(buf, sizeof buf,
+                          "PleP2pShardPool::init: table requires %.2f GiB (%llu rows x %u B) but GPUs offer %.2f GiB "
+                          "(set allow_partial=true for hot-row sharding)",
+                          (double) (total_rows_in * (uint64_t) rb) / (1ull << 30), (unsigned long long) total_rows_in, rb,
+                          (double) (sum_cap_rows * (uint64_t) rb) / (1ull << 30));
+            err = buf;
+            return false;
+        }
+
+        const uint64_t target_rows = std::min<uint64_t>(total_rows_in, sum_cap_rows);
+        std::vector<uint64_t> assign(n_devs, 0);
+        if (target_rows == sum_cap_rows) {
+            assign = cap_rows;
+        } else {
+            uint64_t assigned = 0;
+            for (size_t i = 0; i < n_devs; ++i) {
+                const long double frac = (long double) cap_rows[i] / (long double) sum_cap_rows;
+                uint64_t r = (uint64_t) (frac * (long double) target_rows);
+                if (r > cap_rows[i]) r = cap_rows[i];
+                assign[i] = r;
+                assigned += r;
+            }
+            uint64_t rem = target_rows > assigned ? target_rows - assigned : 0;
+            while (rem > 0) {
+                bool progress = false;
+                for (size_t i = 0; i < n_devs && rem > 0; ++i) {
+                    if (assign[i] < cap_rows[i]) {
+                        const uint64_t give = std::min<uint64_t>(rem, cap_rows[i] - assign[i]);
+                        const uint64_t step = rem <= n_devs ? 1ull : give;
+                        assign[i] += step;
+                        rem -= step;
+                        progress = true;
+                    }
+                }
+                if (!progress) break;
+            }
+        }
+
+        if (p2p != nullptr) {
+            p2p_matrix = *p2p;
+            has_explicit_p2p = true;
+        } else {
+            p2p_matrix = strata::core::enable_p2p_matrix(cfg.devs, /*probe_bw=*/false);
+            has_explicit_p2p = false;
+        }
+
+        total_rows = total_rows_in;
+        head_dim = head_dim_in;
+        row_bytes = rb;
+        fmt = fmt_in;
+        host_fallback = host_fallback_in;
+        initial_staging_rows = std::max<int64_t>(16, cfg.initial_staging_rows);
+
+        uint64_t cursor = 0;
+        for (size_t i = 0; i < n_devs; ++i) {
+            if (assign[i] == 0) continue;
+            const int dev = cfg.devs[i];
+            const uint64_t r0 = cursor;
+            const uint64_t r1 = cursor + assign[i];
+            const uint64_t bytes_u64 = assign[i] * (uint64_t) rb;
+            if (bytes_u64 > (uint64_t) std::numeric_limits<size_t>::max()) {
+                err = "PleP2pShardPool::init: shard size exceeds size_t on GPU " + std::to_string(dev);
+                return false;
+            }
+            const size_t bytes = (size_t) bytes_u64;
+
+            ScopedCudaDev on(dev);
+            uint8_t* d_ptr = nullptr;
+            cudaError_t ce = cudaMalloc((void**) &d_ptr, bytes);
+            if (ce != cudaSuccess) {
+                cudaGetLastError();
+                err = "PleP2pShardPool::init: cudaMalloc(" + std::to_string(bytes >> 20) + " MiB) failed on GPU " +
+                      std::to_string(dev) + ": " + cudaGetErrorString(ce);
+                return false;
+            }
+            cudaStream_t st = nullptr;
+            ce = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+            if (ce != cudaSuccess) {
+                cudaGetLastError();
+                cudaFree(d_ptr);
+                err = "PleP2pShardPool::init: cudaStreamCreateWithFlags failed on GPU " + std::to_string(dev);
+                return false;
+            }
+            cudaEvent_t ev = nullptr;
+            ce = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+            if (ce != cudaSuccess) {
+                cudaGetLastError();
+                cudaStreamDestroy(st);
+                cudaFree(d_ptr);
+                err = "PleP2pShardPool::init: cudaEventCreateWithFlags failed on GPU " + std::to_string(dev);
+                return false;
+            }
+
+            PleShard sh;
+            sh.device = dev;
+            sh.row_begin = r0;
+            sh.row_end = r1;
+            sh.dev_ptr = d_ptr;
+            sh.bytes = bytes;
+            shards.push_back(sh);
+            owner_streams.push_back(st);
+            owner_done_events.push_back(ev);
+            cursor = r1;
+        }
+        resident_rows = cursor;
+        return !shards.empty();
+    }
 };
 
 PleP2pShardPool::PleP2pShardPool() : impl_(new Impl) {}
@@ -546,191 +741,24 @@ void PleP2pShardPool::reset() {
 bool PleP2pShardPool::init(const uint8_t* host_table, uint64_t total_rows, int head_dim, PleQuantFormat fmt,
                            const PleP2pConfig& cfg, std::string& err, const strata::core::P2PMatrix* p2p) {
     reset();
-    const uint32_t rb = ple_quant_row_bytes(fmt, head_dim);
-    if (total_rows == 0 || rb == 0 || rb > (uint32_t) PLE_ROW_BYTES_MAX) {
-        err = "PleP2pShardPool::init: invalid total_rows, head_dim, or PleQuantFormat";
-        return false;
-    }
-    if (cfg.devs.empty() || (int) cfg.devs.size() > kMaxShards) {
-        err = "PleP2pShardPool::init: devs must contain 1.." + std::to_string(kMaxShards) + " GPUs";
-        return false;
-    }
-    if (!cfg.per_gpu_budget_bytes.empty() && cfg.per_gpu_budget_bytes.size() != cfg.devs.size()) {
-        err = "PleP2pShardPool::init: per_gpu_budget_bytes size must match devs size";
+    if (!impl_->alloc_shards(total_rows, head_dim, fmt, cfg, p2p, host_table, err)) {
+        reset();
         return false;
     }
 
-    int dev_count = 0;
-    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
-        cudaGetLastError();
-        err = "PleP2pShardPool::init: no CUDA devices available";
-        return false;
-    }
-    for (size_t i = 0; i < cfg.devs.size(); ++i) {
-        if (cfg.devs[i] < 0 || cfg.devs[i] >= dev_count) {
-            err = "PleP2pShardPool::init: invalid CUDA device ordinal " + std::to_string(cfg.devs[i]);
-            return false;
-        }
-        for (size_t j = i + 1; j < cfg.devs.size(); ++j) {
-            if (cfg.devs[i] == cfg.devs[j]) {
-                err = "PleP2pShardPool::init: duplicate device ordinal " + std::to_string(cfg.devs[i]);
-                return false;
-            }
-        }
-    }
-
-    const size_t n_devs = cfg.devs.size();
-    std::vector<uint64_t> cap_rows(n_devs, 0);
-    uint64_t sum_cap_rows = 0;
-    for (size_t i = 0; i < n_devs; ++i) {
-        uint64_t budget = 0;
-        if (!cfg.per_gpu_budget_bytes.empty()) {
-            budget = cfg.per_gpu_budget_bytes[i];
-        } else {
-            ScopedCudaDev on(cfg.devs[i]);
-            size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-                cudaGetLastError();
-                err = "PleP2pShardPool::init: cudaMemGetInfo failed on GPU " + std::to_string(cfg.devs[i]);
-                return false;
-            }
-            budget = (uint64_t) free_b > cfg.reserve_bytes_per_gpu ? (uint64_t) free_b - cfg.reserve_bytes_per_gpu : 0;
-        }
-        cap_rows[i] = budget / rb;
-        if (sum_cap_rows > std::numeric_limits<uint64_t>::max() - cap_rows[i]) {
-            sum_cap_rows = std::numeric_limits<uint64_t>::max();
-        } else {
-            sum_cap_rows += cap_rows[i];
-        }
-    }
-
-    if (sum_cap_rows == 0) {
-        err = "PleP2pShardPool::init: no GPU VRAM available after reserve for PLE sharding";
-        return false;
-    }
-    if (sum_cap_rows < total_rows && !cfg.allow_partial) {
-        char buf[256];
-        std::snprintf(buf, sizeof buf,
-                      "PleP2pShardPool::init: table requires %.2f GiB (%llu rows x %u B) but GPUs offer %.2f GiB "
-                      "(set allow_partial=true for hot-row sharding)",
-                      (double) (total_rows * (uint64_t) rb) / (1ull << 30), (unsigned long long) total_rows, rb,
-                      (double) (sum_cap_rows * (uint64_t) rb) / (1ull << 30));
-        err = buf;
-        return false;
-    }
-
-    const uint64_t target_rows = std::min<uint64_t>(total_rows, sum_cap_rows);
-    std::vector<uint64_t> assign(n_devs, 0);
-    if (target_rows == sum_cap_rows) {
-        assign = cap_rows;
-    } else {
-        // Distribute `target_rows` across GPUs proportionally to each GPU's row capacity.
-        uint64_t assigned = 0;
-        for (size_t i = 0; i < n_devs; ++i) {
-            const long double frac = (long double) cap_rows[i] / (long double) sum_cap_rows;
-            uint64_t r = (uint64_t) (frac * (long double) target_rows);
-            if (r > cap_rows[i]) r = cap_rows[i];
-            assign[i] = r;
-            assigned += r;
-        }
-        uint64_t rem = target_rows > assigned ? target_rows - assigned : 0;
-        while (rem > 0) {
-            bool progress = false;
-            for (size_t i = 0; i < n_devs && rem > 0; ++i) {
-                if (assign[i] < cap_rows[i]) {
-                    const uint64_t give = std::min<uint64_t>(rem, cap_rows[i] - assign[i]);
-                    // Give 1 row per round when remainder is small so shards stay balanced;
-                    // if a single GPU absorbs everything, give the whole chunk.
-                    const uint64_t step = rem <= n_devs ? 1ull : give;
-                    assign[i] += step;
-                    rem -= step;
-                    progress = true;
-                }
-            }
-            if (!progress) break;
-        }
-    }
-
-    // Set up P2P matrix (explicit or auto-probed with loopback verification).
-    if (p2p != nullptr) {
-        impl_->p2p_matrix = *p2p;
-        impl_->has_explicit_p2p = true;
-    } else {
-        impl_->p2p_matrix = strata::core::enable_p2p_matrix(cfg.devs, /*probe_bw=*/false);
-        impl_->has_explicit_p2p = false;
-    }
-
-    impl_->total_rows = total_rows;
-    impl_->head_dim = head_dim;
-    impl_->row_bytes = rb;
-    impl_->fmt = fmt;
-    impl_->host_fallback = host_table;
-    impl_->initial_staging_rows = std::max<int64_t>(16, cfg.initial_staging_rows);
-
-    uint64_t cursor = 0;
+    const uint32_t rb = impl_->row_bytes;
     constexpr size_t kCopyChunk = 256ull << 20;  // 256 MiB per H2D chunk
-    for (size_t i = 0; i < n_devs; ++i) {
-        if (assign[i] == 0) continue;
-        const int dev = cfg.devs[i];
-        const uint64_t r0 = cursor;
-        const uint64_t r1 = cursor + assign[i];
-        const uint64_t bytes_u64 = assign[i] * (uint64_t) rb;
-        if (bytes_u64 > (uint64_t) std::numeric_limits<size_t>::max()) {
-            err = "PleP2pShardPool::init: shard size exceeds size_t on GPU " + std::to_string(dev);
-            reset();
-            return false;
-        }
-        const size_t bytes = (size_t) bytes_u64;
-
-        ScopedCudaDev on(dev);
-        uint8_t* d_ptr = nullptr;
-        cudaError_t ce = cudaMalloc((void**) &d_ptr, bytes);
-        if (ce != cudaSuccess) {
-            cudaGetLastError();
-            err = "PleP2pShardPool::init: cudaMalloc(" + std::to_string(bytes >> 20) + " MiB) failed on GPU " +
-                  std::to_string(dev) + ": " + cudaGetErrorString(ce);
-            reset();
-            return false;
-        }
-        cudaStream_t st = nullptr;
-        ce = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
-        if (ce != cudaSuccess) {
-            cudaGetLastError();
-            cudaFree(d_ptr);
-            err = "PleP2pShardPool::init: cudaStreamCreateWithFlags failed on GPU " + std::to_string(dev);
-            reset();
-            return false;
-        }
-        cudaEvent_t ev = nullptr;
-        ce = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
-        if (ce != cudaSuccess) {
-            cudaGetLastError();
-            cudaStreamDestroy(st);
-            cudaFree(d_ptr);
-            err = "PleP2pShardPool::init: cudaEventCreateWithFlags failed on GPU " + std::to_string(dev);
-            reset();
-            return false;
-        }
-
-        PleShard sh;
-        sh.device = dev;
-        sh.row_begin = r0;
-        sh.row_end = r1;
-        sh.dev_ptr = d_ptr;
-        sh.bytes = bytes;
-        impl_->shards.push_back(sh);
-        impl_->owner_streams.push_back(st);
-        impl_->owner_done_events.push_back(ev);
-
+    for (const auto& sh : impl_->shards) {
+        ScopedCudaDev on(sh.device);
         if (host_table != nullptr) {
-            const uint8_t* src = host_table + r0 * (uint64_t) rb;
+            const uint8_t* src = host_table + sh.row_begin * (uint64_t) rb;
             size_t copied = 0;
-            while (copied < bytes) {
-                const size_t chunk = std::min<size_t>(kCopyChunk, bytes - copied);
-                ce = cudaMemcpy(d_ptr + copied, src + copied, chunk, cudaMemcpyHostToDevice);
+            while (copied < sh.bytes) {
+                const size_t chunk = std::min<size_t>(kCopyChunk, sh.bytes - copied);
+                const cudaError_t ce = cudaMemcpy(sh.dev_ptr + copied, src + copied, chunk, cudaMemcpyHostToDevice);
                 if (ce != cudaSuccess) {
                     cudaGetLastError();
-                    err = "PleP2pShardPool::init: H2D upload failed on GPU " + std::to_string(dev) + ": " +
+                    err = "PleP2pShardPool::init: H2D upload failed on GPU " + std::to_string(sh.device) + ": " +
                           cudaGetErrorString(ce);
                     reset();
                     return false;
@@ -738,24 +766,188 @@ bool PleP2pShardPool::init(const uint8_t* host_table, uint64_t total_rows, int h
                 copied += chunk;
             }
         } else {
-            (void) cudaMemset(d_ptr, 0, bytes);
+            (void) cudaMemset(sh.dev_ptr, 0, sh.bytes);
         }
-        cursor = r1;
+    }
+    return !impl_->shards.empty();
+}
+
+bool PleP2pShardPool::init_from_gguf(const std::string& gguf_path, const PleP2pConfig& cfg, std::string& err,
+                                     const strata::core::P2PMatrix* p2p, const uint8_t* host_fallback) {
+    reset();
+    if (gguf_path.empty()) {
+        err = "PleP2pShardPool::init_from_gguf: empty GGUF path";
+        return false;
     }
 
-    impl_->resident_rows = cursor;
+    // Parse GGUF header in a narrow scope so any internal mmap is unmapped BEFORE streaming reads
+    // (critical when the process also holds a Direct-I/O PleReader handle on the same file).
+    uint64_t table_file_offset = 0;
+    uint64_t total_rows_u64 = 0;
+    int head_dim_i = 0;
+    PleQuantFormat qfmt = PleQuantFormat::IQ4_NL;
+    uint32_t rb = 0;
+    try {
+        strata::GgufFile gf(gguf_path);
+        const strata::TensorInfo* t = gf.find("per_layer_token_embd.weight");
+        if (t == nullptr) {
+            err = "PleP2pShardPool::init_from_gguf: per_layer_token_embd.weight not found in " + gguf_path;
+            return false;
+        }
+        const char* tname = t->type_name();
+        if (std::strcmp(tname, "Q8_0") == 0) {
+            qfmt = PleQuantFormat::Q8_0;
+        } else if (std::strcmp(tname, "IQ4_NL") == 0) {
+            qfmt = PleQuantFormat::IQ4_NL;
+        } else if (std::strcmp(tname, "BF16") == 0) {
+            qfmt = PleQuantFormat::BF16;
+        } else {
+            err = std::string("PleP2pShardPool::init_from_gguf: unsupported PLE format ") + tname +
+                  " (supported: Q8_0, IQ4_NL, BF16)";
+            return false;
+        }
+        if (t->shape.size() != 2 || t->shape[0] == 0 || t->shape[1] == 0) {
+            err = "PleP2pShardPool::init_from_gguf: unexpected per_layer_token_embd.weight shape";
+            return false;
+        }
+        head_dim_i = (int) t->shape[0];
+        total_rows_u64 = t->shape[1];
+        rb = ple_quant_row_bytes(qfmt, head_dim_i);
+        if (rb == 0 || rb > (uint32_t) PLE_ROW_BYTES_MAX ||
+            total_rows_u64 > std::numeric_limits<uint64_t>::max() / (uint64_t) rb ||
+            gf.data_start() > gf.file_size()) {
+            err = "PleP2pShardPool::init_from_gguf: invalid PLE table geometry or offset in " + gguf_path;
+            return false;
+        }
+        const uint64_t need = total_rows_u64 * (uint64_t) rb;
+        const uint64_t have = gf.file_size() - gf.data_start();
+        if (t->offset > have || need > have - t->offset) {
+            err = "PleP2pShardPool::init_from_gguf: PLE table exceeds file bounds in " + gguf_path;
+            return false;
+        }
+        table_file_offset = gf.data_start() + t->offset;
+    } catch (const std::exception& e) {
+        err = std::string("PleP2pShardPool::init_from_gguf: ") + e.what();
+        return false;
+    }
+
+    // Without a host backing pointer, partial sharding cannot serve cold rows; require full table residency.
+    PleP2pConfig eff_cfg = cfg;
+    if (host_fallback == nullptr) eff_cfg.allow_partial = false;
+    if (!impl_->alloc_shards(total_rows_u64, head_dim_i, qfmt, eff_cfg, p2p, host_fallback, err)) {
+        reset();
+        return false;
+    }
+
+    // Stream 16 MiB chunks directly from file -> single reusable pinned host buffer -> each GPU shard.
+    constexpr size_t kStreamChunk = 16ull << 20;
+    uint8_t* h_buf = nullptr;
+    bool h_pinned = false;
+    std::vector<uint8_t> h_vec;
+    if (cudaHostAlloc((void**) &h_buf, kStreamChunk, cudaHostAllocDefault) == cudaSuccess) {
+        h_pinned = true;
+    } else {
+        cudaGetLastError();
+        h_vec.resize(kStreamChunk);
+        h_buf = h_vec.data();
+    }
+    auto free_stage = [&]() {
+        if (h_pinned && h_buf != nullptr) {
+            cudaFreeHost(h_buf);
+            h_buf = nullptr;
+            h_pinned = false;
+        }
+    };
+
+#if !defined(_WIN32)
+    const int fd = ::open(gguf_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        free_stage();
+        err = "PleP2pShardPool::init_from_gguf: failed to open " + gguf_path + ": " + std::strerror(errno);
+        reset();
+        return false;
+    }
+    auto read_exact = [&](uint64_t file_off, uint8_t* dst, size_t len) -> bool {
+        size_t got = 0;
+        while (got < len) {
+            const ssize_t n = ::pread(fd, dst + got, len - got, (off_t) (file_off + got));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                err = "PleP2pShardPool::init_from_gguf: pread failed on " + gguf_path + ": " + std::strerror(errno);
+                return false;
+            }
+            if (n == 0) {
+                err = "PleP2pShardPool::init_from_gguf: unexpected EOF reading " + gguf_path;
+                return false;
+            }
+            got += (size_t) n;
+        }
+        return true;
+    };
+#else
+    std::ifstream ifs(gguf_path, std::ios::binary);
+    if (!ifs) {
+        free_stage();
+        err = "PleP2pShardPool::init_from_gguf: failed to open " + gguf_path;
+        reset();
+        return false;
+    }
+    auto read_exact = [&](uint64_t file_off, uint8_t* dst, size_t len) -> bool {
+        ifs.seekg((std::streamoff) file_off, std::ios::beg);
+        ifs.read(reinterpret_cast<char*>(dst), (std::streamsize) len);
+        if (!ifs || (size_t) ifs.gcount() != len) {
+            err = "PleP2pShardPool::init_from_gguf: read failed on " + gguf_path;
+            return false;
+        }
+        return true;
+    };
+#endif
+
+    for (const auto& sh : impl_->shards) {
+        ScopedCudaDev on(sh.device);
+        const uint64_t shard_file_base = table_file_offset + sh.row_begin * (uint64_t) rb;
+        size_t copied = 0;
+        while (copied < sh.bytes) {
+            const size_t chunk = std::min<size_t>(kStreamChunk, sh.bytes - copied);
+            const uint64_t file_off = shard_file_base + copied;
+            if (!read_exact(file_off, h_buf, chunk)) {
+#if !defined(_WIN32)
+                ::close(fd);
+#endif
+                free_stage();
+                reset();
+                return false;
+            }
+            const cudaError_t ce = cudaMemcpy(sh.dev_ptr + copied, h_buf, chunk, cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) {
+                cudaGetLastError();
+#if !defined(_WIN32)
+                ::close(fd);
+#endif
+                free_stage();
+                err = "PleP2pShardPool::init_from_gguf: H2D upload failed on GPU " + std::to_string(sh.device) +
+                      ": " + cudaGetErrorString(ce);
+                reset();
+                return false;
+            }
+#if defined(__linux__)
+            (void) ::posix_fadvise(fd, (off_t) file_off, (off_t) chunk, POSIX_FADV_DONTNEED);
+#endif
+            copied += chunk;
+        }
+    }
+
+#if !defined(_WIN32)
+    ::close(fd);
+#endif
+    free_stage();
     return !impl_->shards.empty();
 }
 
 bool PleP2pShardPool::init_from_table(const PleTable& table, const PleP2pConfig& cfg, std::string& err,
-                                      const strata::core::P2PMatrix* p2p) {
+                                      const strata::core::P2PMatrix* p2p, const std::string& gguf_path) {
     if (!table.is_open()) {
         err = "PleP2pShardPool::init_from_table: PleTable is not open";
-        return false;
-    }
-    const uint8_t* raw = table.raw_data();
-    if (raw == nullptr) {
-        err = "PleP2pShardPool::init_from_table: PleTable has no mapped/shm raw pointer (Direct mode unsupported)";
         return false;
     }
     PleQuantFormat qfmt = PleQuantFormat::IQ4_NL;
@@ -764,7 +956,16 @@ bool PleP2pShardPool::init_from_table(const PleTable& table, const PleP2pConfig&
               " (supported: Q8_0, IQ4_NL, BF16)";
         return false;
     }
-    return init(raw, table.rows(), table.head_dim(), qfmt, cfg, err, p2p);
+    const uint8_t* raw = table.raw_data();
+    if (raw != nullptr) {
+        return init(raw, table.rows(), table.head_dim(), qfmt, cfg, err, p2p);
+    }
+    if (!gguf_path.empty()) {
+        return init_from_gguf(gguf_path, cfg, err, p2p, nullptr);
+    }
+    err = "PleP2pShardPool::init_from_table: PleTable is in Direct mode (raw_data() == nullptr); "
+          "pass gguf_path or call init_from_gguf()";
+    return false;
 }
 
 bool PleP2pShardPool::valid() const { return impl_ && !impl_->shards.empty() && impl_->row_bytes > 0; }
@@ -888,14 +1089,16 @@ bool PleP2pShardPool::gather_dequant(int local_dev, const uint32_t* h_rows, int6
             cudaGetLastError();
             return false;
         }
+        ple_p2p_gather_dequant_launch(shard_table(), ls.d_rows_ring[slot], n_rows, impl_->head_dim, impl_->fmt,
+                                      d_out, stream);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        // Record completion AFTER the gather kernel so cross-stream callers never overwrite d_rows_ring[slot]
+        // while a prior launch on another stream is still reading it.
         if (cudaEventRecord(ls.rows_done_ev[slot], local_st) == cudaSuccess) {
             ls.rows_pending[slot] = true;
         } else {
             cudaGetLastError();
         }
-        ple_p2p_gather_dequant_launch(shard_table(), ls.d_rows_ring[slot], n_rows, impl_->head_dim, impl_->fmt,
-                                      d_out, stream);
-        if (cudaGetLastError() != cudaSuccess) return false;
         return true;
     }
 
@@ -971,11 +1174,6 @@ bool PleP2pShardPool::gather_dequant(int local_dev, const uint32_t* h_rows, int6
             cudaGetLastError();
             return false;
         }
-        if (cudaEventRecord(ls.stage_consumed_ev, local_st) == cudaSuccess) {
-            ls.stage_consumed_pending = true;
-        } else {
-            cudaGetLastError();
-        }
     }
     for (const auto& lc : local_copies) {
         if (cudaMemcpyAsync(ls.d_stage_raw + (size_t) lc.dst_row * rb, lc.src_ptr, rb,
@@ -996,6 +1194,13 @@ bool PleP2pShardPool::gather_dequant(int local_dev, const uint32_t* h_rows, int6
         done += chunk;
     }
     if (cudaGetLastError() != cudaSuccess) return false;
+    // Always record after ple_staged_dequant_kernel so both h_stage_raw and d_stage_raw stay protected
+    // across calls on different streams (e.g. decode ple_p2p_stream_ vs prefill stream).
+    if (cudaEventRecord(ls.stage_consumed_ev, local_st) == cudaSuccess) {
+        ls.stage_consumed_pending = true;
+    } else {
+        cudaGetLastError();
+    }
     return true;
 }
 

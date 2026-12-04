@@ -61,9 +61,14 @@ AUTO_SPLIT_AMD_EXPERT_TYPES: frozenset = frozenset({"Q4_K", "Q5_K", "Q5_1", "Q8_
 TESTED_CONTEXT = 131072
 MAX_CARDS = 4
 LAYERS, EXPERTS = 48, 512          # Qwen3.8-Flash-Next
+QWEN4_LAYERS = (40, 41)            # Qwen4-35B-A3B: 40 trunk layers (+ optional blk.40 built-in MTP)
+QWEN4_EXPERTS = 256
+QWEN4_TESTED = {"nvidia": {"sm_86": (2, 4), "sm_89": (2, 4), "sm_120": (2, 4)}}
+QWEN4_CARD_OVERHEAD_GIB = 3.5      # Qwen4 dense weights + K/V pool + prefill/decode buffers per card
 EXPERT_TYPES = {"Q4_K", "Q5_K", "Q5_1", "Q8_0", "Q4_0",           # the routed-expert kernels (decode and prompt)
                 "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL",  # ggml's i-quant vec_dots; prompt tiles in src/moe_mma_iq.cuh
                 "Q2_0"}                                           # Strata's 2-bit type: the loader repacks it to Q4_0 blocks (twice the bytes)
+QWEN4_EXPERT_TYPES = EXPERT_TYPES | {"Q6_K"}                      # FNX_QWEN4 losslessly converts Q6_K routed experts to Q8_0 at load
 # the loader (Gguf::convert_small_tensors) converts the dense tensors to Q8_0/F32 only when the file has one of these routed types
 CONVERT_TRIGGERS = {"IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_0"}
 # and can read these types to do it
@@ -142,6 +147,11 @@ class Decision:
 GIB = 1 << 30
 
 
+def is_qwen4(model: ModelFacts) -> bool:
+    """True when the scanned GGUF matches Qwen4-35B-A3B geometry (40 trunk layers or 41 with blk.40 MTP, 256 experts)."""
+    return model.layers in QWEN4_LAYERS and model.experts == QWEN4_EXPERTS
+
+
 def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
     """The facts the rule needs from the GGUF set whose first shard is named (all shards of the -0000N-of-0000M set are read)."""
     from tools.gguf_reader import GGUFFile
@@ -211,10 +221,14 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
             why.append("a card is too old for it")
         if make == "amd" and not all(c.arch_name in BUILT_ARCHS["amd"] for c in cards):
             why.append("the AMD engine is built for RDNA4 cards (gfx1201: Radeon AI PRO R9700, RX 9070), not " + cards[0].arch_name)
-    tested = TESTED.get(make, {})
+    qwen4 = is_qwen4(model)
+    tested_map = QWEN4_TESTED if qwen4 else TESTED
+    tested = tested_map.get(make, {})
     archs = sorted({c.arch_name for c in cards})
     counts = sorted({k for a in archs for k in tested.get(a, ())})
-    if 2 <= n <= MAX_CARDS and make in TESTED and n not in counts and not (len(archs) == 1 and archs[0] not in tested):
+    if qwen4 and 2 <= n <= MAX_CARDS and n not in (2, 4):
+        why.append(f"Qwen4-35B-A3B split requires 2 or 4 cards, not {n}")
+    elif 2 <= n <= MAX_CARDS and make in tested_map and n not in counts and not (len(archs) == 1 and archs[0] not in tested):
         if allow_untested:
             untested.append(f"{n} cards")
         else:
@@ -231,12 +245,13 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
             untested.append(f"context {context}")
         else:
             why.append(f"it has only been run up to a context of {TESTED_CONTEXT}")
-    bad = sorted(t for t in model.routed_types if t not in EXPERT_TYPES)
+    expert_types = QWEN4_EXPERT_TYPES if qwen4 else EXPERT_TYPES
+    bad = sorted(t for t in model.routed_types if t not in expert_types)
     if not model.routed_types:
         why.append("this is not a model it knows (no routed experts)")
     elif bad:
         why.append("the model's routed experts use " + "/".join(bad) + ", which it does not read")
-    converts = bool(CONVERT_TRIGGERS & set(model.routed_types))       # the loader then converts the dense tensors it does not read
+    converts = qwen4 or bool(CONVERT_TRIGGERS & set(model.routed_types))       # the loader then converts the dense tensors it does not read
     readable = CONVERTED_FROM if converts else {"Q8_0"}
     if model.embd_type not in readable:
         why.append(f"the token embeddings are {model.embd_type}, it needs Q8_0" if not converts else
@@ -247,9 +262,10 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
         why.append(f"the output head is {model.output_type}, which it cannot read" + ("" if converts else " (it needs Q8_0)"))
     if model.ple_type is not None and model.ple_type not in PLE_TYPES:
         why.append(f"the per-layer embedding table is {model.ple_type}, it needs IQ4_NL or Q8_0")
-    if (model.layers, model.experts) != (LAYERS, EXPERTS):
-        why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts)")
-    need_vram = model.routed_bytes / GIB / max(n, 1) + CARD_OVERHEAD_GIB
+    if not qwen4 and (model.layers, model.experts) != (LAYERS, EXPERTS):
+        why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts) and Qwen4-35B-A3B (40/41 layers, 256 experts)")
+    overhead_gib = QWEN4_CARD_OVERHEAD_GIB if qwen4 else CARD_OVERHEAD_GIB
+    need_vram = model.routed_bytes / GIB / max(n, 1) + overhead_gib
     need_ram = model.embd_ram_bytes / GIB + RAM_PINNED_BUFFERS_GIB + cache_mib / 1024
     if cards and n >= 2 and min(c.room_mib for c in cards) / 1024 < need_vram:
         has = f"{min(c.room_mib for c in cards) / 1024:.0f} GiB" + (" free" if any(c.free_mib is not None for c in cards) else "")   # free memory when it was read, else the size
@@ -262,7 +278,8 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
 
 
 def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_dir: str | None, draft_vocab: str, context: int,
-                 lanes: int = DEFAULT_LANES, vision: bool = False, cache_mib: int = CONVERSATION_CACHE_MIB, dflash2_pack: str | None = None) -> dict:
+                 lanes: int = DEFAULT_LANES, vision: bool = False, cache_mib: int = CONVERSATION_CACHE_MIB, dflash2_pack: str | None = None,
+                 ple_gguf: str | None = None) -> dict:
     """The run config for strata-split: `base` is the normal run config (its tokenizer, port, log, model name, GPUs and everything else
     stay), and it is kept whole under "split_fallback" so the server can start the normal layer split if this engine refuses."""
     if not decision.use_split:
@@ -274,6 +291,8 @@ def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_d
     drafter = ["--draft", "dflash2", "--draft-model", dflash2_pack] if dflash2_pack else ["--mtp", mtp_dir]
     cfg["args"] = ["--native", native, *drafter, "--draft-vocab", draft_vocab, "--max-context", str(context),
                    "--spec", "6", "--lookup", "15", "--conversation-cache-mib", str(cache_mib), "--batch", str(min(MAX_LANES, max(lanes, 1)))]
+    if ple_gguf:
+        cfg["args"].extend(["--ple-gguf", ple_gguf])
     if vision:
         cfg["args"].append("--vision")
     # every expert in the cards' memory, no expert cache, no arena: the engine reads these two at start
@@ -424,9 +443,19 @@ def _auto_gates(d: Decision, cards: list[Card], model: ModelFacts, chosen: str, 
     if amd and mode_ != "on" and not all(c.arch_name in AUTO_SPLIT_AMD_ARCHS for c in cards):
         # opt-in on AMD: auto keeps the layer split (quiet), `--split-engine on` runs the split
         return Decision(False, [f"the all-cards split engine is not automatic on {cards[0].arch_name} yet; it starts only with --split-engine on"], d.cards)
-    if not amd and chosen == "auto" and not all(c.cc in AUTO_SPLIT_BEATS_DFLASH2 for c in cards):
+    if not amd and chosen == "auto" and not is_qwen4(model) and not all(c.cc in AUTO_SPLIT_BEATS_DFLASH2 for c in cards):
         return Decision(False, ["on this card the layer split with DFlash2 has not been measured slower than the all-cards split engine"], d.cards)
     return None
+
+
+def _find_exe(exe_for_cards, n: int, cc: int, arch: str, amd: bool, qwen4: bool):
+    """Look up the split executable, passing model='qwen4' when supported by exe_for_cards (backward-compatible with 2/3-arg hooks)."""
+    if qwen4:
+        try:
+            return exe_for_cards(n, cc, arch if amd else None, model="qwen4")
+        except TypeError:
+            pass
+    return exe_for_cards(n, cc, arch) if amd else exe_for_cards(n, cc)
 
 
 #: what the rule assumes of a model that is not on this computer yet (a download still to come): a Qwen3.8-Flash-Next set the engine reads, small enough
@@ -466,7 +495,7 @@ def expected(cfg: dict, *, indexes: list[int] | None = None, native: str | None 
             return False
         if exe_for_cards is not None:
             amd = cards[0].vendor == "amd"
-            if not (exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)):
+            if not _find_exe(exe_for_cards, d.cards, cards[0].cc, cards[0].arch_name, amd, is_qwen4(model)):
                 return False
         return True
     except Exception:                                        # noqa: BLE001 - a question asked early is never a reason to stop a launch
@@ -534,12 +563,17 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     if gate is not None:
         return gate
     amd = cards[0].vendor == "amd"
-    # NVIDIA: strata-split-N-sm<cc> or strata-split-N; AMD: strata-split-N-<arch> (gfx1201), the third argument
-    exe = exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)
+    qwen4 = is_qwen4(model)
+    # NVIDIA: strata-split[-qwen4]-N-sm<cc> or strata-split[-qwen4]-N; AMD: strata-split-N-<arch> (gfx1201)
+    exe = _find_exe(exe_for_cards, d.cards, cards[0].cc, cards[0].arch_name, amd, qwen4)
     if not exe:
-        return Decision(False, [f"this engine package has no strata-split-{d.cards}" + (f"-{cards[0].arch_name}" if amd else "")], d.cards)
+        prefix = "strata-split-qwen4" if qwen4 else "strata-split"
+        return Decision(False, [f"this engine package has no {prefix}-{d.cards}" + (f"-{cards[0].arch_name}" if amd else "")], d.cards)
     df2_pack = None
     mtp = _flag(args, "--mtp")
+    if not mtp and qwen4 and model.layers == 41 and chosen != "dflash2":
+        mtp = "nextn"
+    ple_gguf = _flag(args, "--ple-gguf")
     if chosen == "dflash2":                                  # (mode "on"): the drafter is DFlash2's pack, the MTP layer is not loaded and not needed
         if not exe_takes_dflash2(exe):
             return Decision(False, ["DFlash2 drafting was chosen, which the all-cards split engine does not run"], d.cards)
@@ -559,7 +593,7 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
         return Decision(False, ["draft_vocab_en.bin is missing"], d.cards)
     lanes = int(cfg.get("parallel") or _flag(args, "--batch") or (AMD_DEFAULT_LANES if amd else DEFAULT_LANES))
     new = split_config(cfg, d, exe=exe, native=native, mtp_dir=mtp, draft_vocab=vocab, context=context, lanes=lanes,
-                       vision=bool(cfg.get("vision")) or "--vision" in args, dflash2_pack=df2_pack)
+                       vision=bool(cfg.get("vision")) or "--vision" in args, dflash2_pack=df2_pack, ple_gguf=ple_gguf)
     cfg.clear()
     cfg.update(new)
     return d
@@ -597,14 +631,15 @@ def exe_finder(cfg: dict):
     (one binary with a code object for each RDNA architecture)."""
     import pathlib
 
-    def exe_for(n: int, cc: int | None = None, arch: str | None = None):
+    def exe_for(n: int, cc: int | None = None, arch: str | None = None, model: str | None = None):
         from strata_control import engine_component as EC
         exe = cfg.get("exe")
         try:
             real = EC.expand(exe, cfg, full=False) if EC.is_reference(exe) else exe
         except Exception:                                    # noqa: BLE001 - no engine to look beside: no split
             return None
-        for name in ((f"strata-split-{n}-{arch}", f"strata-split-{n}-amd") if arch else ((f"strata-split-{n}-sm{cc}",) if cc else ()) + (f"strata-split-{n}",)):
+        prefix = "strata-split-qwen4" if model == "qwen4" else "strata-split"
+        for name in ((f"{prefix}-{n}-{arch}", f"{prefix}-{n}-amd") if arch else ((f"{prefix}-{n}-sm{cc}",) if cc else ()) + (f"{prefix}-{n}",)):
             p = pathlib.Path(str(real)).parent / name
             if p.is_file():
                 return str(p)
@@ -619,11 +654,16 @@ def split_plan_line(gb: float | None = None) -> str:
 
 
 def draft_layer_present(folder: str) -> bool:
-    """The draft layer's folder (mtp/rt) exists and holds files."""
+    """The draft layer's folder (mtp/rt) exists and holds files, or is 'nextn' / an existing MTP GGUF file."""
     import pathlib
 
+    if folder == "nextn":
+        return True
     try:
-        return pathlib.Path(folder).is_dir() and any(pathlib.Path(folder).iterdir())
+        p = pathlib.Path(folder)
+        if p.is_file() and p.suffix.lower() == ".gguf":
+            return True
+        return p.is_dir() and any(p.iterdir())
     except OSError:
         return False
 

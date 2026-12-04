@@ -309,6 +309,7 @@ struct Engine::PfRing {
     bool direct = false;     // the plan is pf_ring_plan_direct
     cudaEvent_t fence_ev = nullptr;   // FNX_PF_DMA_BARRIER=1
     bool send_kernel = false;  // FNX_PF_SEND=kernel
+    bool peer_fence = false;   // CUDA PLX P2P: __threadfence_system() after peer kernel stores
     bool dma_check = false;  // FNX_PF_DMA_CHECK=1: compare each DMA copy with its host source by a kernel
     bool dma = true;         // receive and gather by DMA into device memory (FNX_PF_DMA=0: kernels read host memory)
     std::vector<PfRingOp> plan;
@@ -350,7 +351,7 @@ struct Engine::Pf {
     std::vector<std::function<void()>> post;
     int dev = 0;
     unsigned seq = 0;
-#if FNX_HIP
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
     // FNX_PF_PEER small-chunk sum (pf_common.cuh k_pfa_*): this card's mailbox [2 sets][NCARD senders][a2a_rows * N] f32 and flags [NCARD], the peers' pointers, the push kernel's counter
     int a2a_rows = 0;
     float4* a2a_box = nullptr;
@@ -741,7 +742,7 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
         return;
     }
 #endif
-#if FNX_HIP
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
     if (p.a2a_rows > 0 && C <= p.a2a_rows && !own_out) {   // a small chunk: all-to-all and a local sum, one cross-card latency (bit-identical to the ring)
         const size_t slot4 = (size_t) p.a2a_rows * N / 4, set_off4 = (size_t) (seq & 1u) * NCARD * slot4;
         const int n4 = C * N / 4;
@@ -837,7 +838,7 @@ void Engine::pf_seq_reset(unsigned start) {
         if (p.att_pend >= 0) throw std::runtime_error("prefill: sequence numbers restarted with an attention merge pending");
         ckc(cudaSetDevice(p.dev), "set");
         ckc(cudaMemset(p.ring_ce.flags, 0, 2 * PF_RING_STEPS * sizeof(unsigned)), "prompt ring flags");
-#if FNX_HIP
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
         if (p.a2a_flag) ckc(cudaMemset(p.a2a_flag, 0, NCARD * sizeof(unsigned)), "small-chunk sum flags");
 #endif
         for (unsigned* f : p.aflags) ckc(cudaMemset(f, 0, ATT_FLAG_ROWS * ATT_PIECES_MAX * sizeof(unsigned)), "attention exchange flags");
@@ -978,7 +979,7 @@ void Engine::prefill_alloc() {
             const size_t share = (size_t) (pf_c_ + NCARD - 1) / NCARD * N;   // a card's share of the rows
             r.send = palloc<__half>(share);
             for (int k = 0; k < 2; ++k) {
-#if FNX_HIP
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
                 if (pf_peer_) {   // device memory on this card: the previous card's kernels store into it
                     for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = ppalloc<__half>(share);
                     r.ag[k] = ppalloc<__half>((size_t) pf_c_ * N);
@@ -996,7 +997,7 @@ void Engine::prefill_alloc() {
             else
 #endif
             r.flags = hpalloc<unsigned>(2 * PF_RING_STEPS);
-#if FNX_HIP
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
             if (pf_peer_) {   // the small-chunk sum: FNX_PF_A2A_ROWS rows at most (0: always the ring)
                 const long long ar = env_int("FNX_PF_A2A_ROWS", 256);
                 p->a2a_rows = (int) std::min<long long>(std::max<long long>(ar, 0), pf_c_);
@@ -1179,7 +1180,7 @@ void Engine::prefill_alloc() {
         }
         r.nflags = n.ring_ce.flags;
         r.next_dev = n.dev;
-#if FNX_HIP
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
         if (p.a2a_rows > 0) {
             ckc(cudaSetDevice(p.dev), "set");
             float4* boxes[NCARD];
@@ -1203,6 +1204,8 @@ void Engine::prefill_alloc() {
         const char* gather = std::getenv("FNX_PF_GATHER");
 #if FNX_HIP
         r.direct = !(gather && std::strcmp(gather, "ring") == 0);
+#elif defined(FNX_CUDA_PEER) && FNX_CUDA_PEER
+        r.direct = pf_peer_ ? !(gather && std::strcmp(gather, "ring") == 0) : (gather && std::strcmp(gather, "direct") == 0);
 #else
         r.direct = gather && std::strcmp(gather, "direct") == 0;
 #endif
@@ -1210,6 +1213,9 @@ void Engine::prefill_alloc() {
         // said so (FNX_PF_DMA_CHECK=1 finds it; answers varied from start to start), and it was not faster; the kernel reads are repeatable
 #if FNX_HIP
         r.dma = env_int("FNX_PF_DMA", 0) != 0;
+#elif defined(FNX_CUDA_PEER) && FNX_CUDA_PEER
+        // CUDA PLX P2P: r.in/r.ag already live in local device VRAM, so DMA host->device is unnecessary and peer stores go via kernel + __threadfence_system().
+        r.dma = pf_peer_ ? false : (env_int("FNX_PF_DMA", 1) != 0);
 #else
         r.dma = env_int("FNX_PF_DMA", 1) != 0;   // (FNX_HIP is defined only by the HIP build: an expression use of it does not compile on NVIDIA)
 #endif
@@ -1219,7 +1225,15 @@ void Engine::prefill_alloc() {
             ckc(cudaEventCreateWithFlags(&r.fence_ev, cudaEventDisableTiming), "event");
             own_event(r.fence_ev);
         }
-        { const char* sk = std::getenv("FNX_PF_SEND"); r.send_kernel = sk && std::strcmp(sk, "kernel") == 0; }
+        {
+            const char* sk = std::getenv("FNX_PF_SEND");
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+            r.send_kernel = pf_peer_ ? true : (sk && std::strcmp(sk, "kernel") == 0);
+            r.peer_fence = pf_peer_;
+#else
+            r.send_kernel = sk && std::strcmp(sk, "kernel") == 0;
+#endif
+        }
         r.plan = r.direct ? pf_ring_plan_direct(NCARD, c) : pf_ring_plan(NCARD, c);
     }
     // the flags as cudaMalloc left them could hold anything, and a wait passes on any flag >= its number
@@ -1281,14 +1295,16 @@ void Engine::prefill_draft(int C, int set) {
         pf_dense(p, mc.fc_hid.s, N, N, p.xf, HC * C, p.up32, N, s);
         add_streams(p.up32, p.bo_f, p.R, C, s);
         pf_hc_read(p, p.R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], nullptr, eps, p.mixed, nullptr, C, s);
-        if (L.idx_wq) {
-            k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
-            k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
-            pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
-        } else {
-            pf_dense(p, L.idx_qk.s, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows(), s);
+        if (L.idx_wq || L.idx_qk.s.q) {
+            if (L.idx_wq) {
+                k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
+                k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
+                pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
+            } else {
+                pf_dense(p, L.idx_qk.s, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows(), s);
+            }
+            qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
         }
-        qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
         pf_dense(p, L.wk.s, NKVH * HD, N, p.mixed, C, p.k, NKVH * HD, s);
         pf_dense(p, L.wv.s, NKVH * HD, N, p.mixed, C, p.v, NKVH * HD, s);
         attn_prep(nullptr, p.k, L.q_norm, L.k_norm, 0, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);

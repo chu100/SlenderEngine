@@ -34,6 +34,9 @@
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
+#if !defined(STRATA_GPU_METAL)
+#include "strata/kernels/ple_p2p.hpp"
+#endif
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -3582,7 +3585,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * D + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    const bool ple_async = ple_async_on();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const bool ple_p2p = ple_on && ss.ple.p2p_pool != nullptr && ss.ple.p2p_pool->valid();
+#else
+    const bool ple_p2p = false;
+#endif
+    const bool ple_async = !ple_p2p && ple_async_on();
     int ple_dev = 0;
     (void) cudaGetDevice(&ple_dev);
     auto ple_gather = [&m, &ss, tokens, n, prev0, C, ple_dev](int64_t c0, int buf, std::string& e,
@@ -3800,6 +3808,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (!ple_pending) return true;
             ple_pending = false;
             const auto tp = Clock::now();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (ple_p2p) {
+                const size_t need_rows = (size_t) T * strata::kernels::PLE_N_HEADS;
+                if (m.ple_rows[0].size() < need_rows) m.ple_rows[0].resize(need_rows);
+                auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };
+                int32_t pv[2] = {at(c0), at(c0 + 1)};
+                for (int64_t t = 0; t < T; ++t) {
+                    const int32_t tok = (int32_t) tokens[c0 + t];
+                    strata::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
+                                                m.ple_rows[0].data() + t * strata::kernels::PLE_N_HEADS);
+                    pv[0] = pv[1];
+                    pv[1] = tok;
+                }
+                if (!ss.ple.p2p_pool->gather_dequant(ple_dev, m.ple_rows[0].data(),
+                                                     T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs)) {
+                    err = "prefill: PLE P2P gather_dequant failed";
+                    return false;
+                }
+                stats_.ms_ple += ms_since(tp);
+                return true;
+            }
+#endif
             if (ple_async) {
                 if (!ple_next.get()) {
                     err = ple_next_err;
@@ -7262,7 +7292,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const std::array<int32_t, 2> prev_none{-1, -1};
     (void) prev_none;
     std::vector<std::array<int32_t, 2>> prev0s = prevs;
-    const bool ple_async = ple_async_on();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const bool ple_p2p = ple_on && m.ss->ple.p2p_pool != nullptr && m.ss->ple.p2p_pool->valid();
+#else
+    const bool ple_p2p = false;
+#endif
+    const bool ple_async = !ple_p2p && ple_async_on();
     int ple_dev = 0;
     (void) cudaGetDevice(&ple_dev);
     auto ple_gather = [&m, &segs, &ss_of, &prev0s, &sub_at, ple_dev](int64_t gi, int buf, std::string& e,
@@ -7295,6 +7330,32 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     int ple_buf = 0;
     auto ple_land = [&](int64_t gi, int64_t T) -> bool {
         const auto tp = Clock::now();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (ple_p2p) {
+            const LmSub& sb = sub_at(gi);
+            const int64_t* tokens = segs[(size_t) sb.seg].tokens;
+            const int64_t c0 = sb.c0;
+            const std::array<int32_t, 2>& prev0 = prev0s[(size_t) sb.seg];
+            const size_t need_rows = (size_t) T * strata::kernels::PLE_N_HEADS;
+            if (m.ple_rows[0].size() < need_rows) m.ple_rows[0].resize(need_rows);
+            auto at = [&](int64_t i) { return i < 2 ? prev0[(size_t) i] : (int32_t) tokens[i - 2]; };
+            int32_t pv[2] = {at(c0), at(c0 + 1)};
+            for (int64_t t = 0; t < T; ++t) {
+                const int32_t tok = (int32_t) tokens[c0 + t];
+                strata::kernels::ngram_rows(&tok, pv, 1, m.ss->ple.consts,
+                                            m.ple_rows[0].data() + t * strata::kernels::PLE_N_HEADS);
+                pv[0] = pv[1];
+                pv[1] = tok;
+            }
+            if (!m.ss->ple.p2p_pool->gather_dequant(ple_dev, m.ple_rows[0].data(),
+                                                    T * strata::kernels::PLE_N_HEADS, m.ple_emb, cs)) {
+                err = "prefill: PLE P2P gather_dequant failed";
+                return false;
+            }
+            stats_.ms_ple += ms_since(tp);
+            return true;
+        }
+#endif
         if (ple_async) {
             if (!ple_next.get()) { err = ple_next_err; return false; }
         } else {

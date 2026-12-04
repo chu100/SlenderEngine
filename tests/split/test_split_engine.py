@@ -779,5 +779,146 @@ class NoPeerAccess(unittest.TestCase):
         self.assertIn("github.com/johnfink8/sfnx", notice)
 
 
+class Qwen4Split(unittest.TestCase):
+    """Queue 12 Item M1: Qwen4-35B-A3B TP2/TP4 selection, VRAM sizing, exe lookup, and CUDA PLX peer isolation."""
+
+    def _qwen4_ud_q4(self, layers: int = 41) -> S.ModelFacts:
+        return S.ModelFacts(
+            routed_types={"IQ4_XS": 16, "Q4_K": 48, "Q5_K": 51, "Q6_K": 8},
+            routed_bytes=int(19.5 * GIB),
+            embd_type="Q5_K",
+            shexp_types={"Q8_0": 60, "Q5_K": 60, "F32": 40},
+            embd_ram_bytes=int(1.2 * GIB),
+            layers=layers,
+            experts=256,
+            ple_type="IQ4_NL",
+            output_type="Q8_0",
+        )
+
+    def _qwen4_q8(self, layers: int = 41) -> S.ModelFacts:
+        return S.ModelFacts(
+            routed_types={"Q8_0": 123},
+            routed_bytes=int(35.0 * GIB),
+            embd_type="Q8_0",
+            shexp_types={"Q8_0": 120, "F32": 40},
+            embd_ram_bytes=int(2.1 * GIB),
+            layers=layers,
+            experts=256,
+            ple_type="Q8_0",
+            output_type="Q8_0",
+        )
+
+    def _cards(self, n: int, vram_mib: int = 16384, cc: int = 120, name: str = "RTX 5060 Ti") -> list[S.Card]:
+        return [S.Card(i, name, vram_mib, cc) for i in range(n)]
+
+    def test_qwen4_ud_q4_runs_on_2_and_4_cards_across_sm86_sm89_sm120(self):
+        for cc in (86, 89, 120):
+            for n in (2, 4):
+                for layers in (40, 41):
+                    d = S.decide(
+                        enabled=True,
+                        system="linux",
+                        cards=self._cards(n, vram_mib=16384, cc=cc),
+                        ram_total_gib=128.0,
+                        ram_available_gib=64.0,
+                        model=self._qwen4_ud_q4(layers=layers),
+                    )
+                    self.assertTrue(d.use_split, f"cc={cc} n={n} layers={layers}: {d.reasons}")
+                    self.assertEqual(d.cards, n)
+
+    def test_qwen4_q8_fits_4x16gb_and_2x24gb_but_refuses_2x16gb(self):
+        d4 = S.decide(
+            enabled=True, system="linux", cards=self._cards(4, 16384, 120),
+            ram_total_gib=128.0, ram_available_gib=64.0, model=self._qwen4_q8(),
+        )
+        self.assertTrue(d4.use_split, d4.reasons)
+        d2_24 = S.decide(
+            enabled=True, system="linux", cards=self._cards(2, 24576, 86, "RTX 3090"),
+            ram_total_gib=128.0, ram_available_gib=64.0, model=self._qwen4_q8(),
+        )
+        self.assertTrue(d2_24.use_split, d2_24.reasons)
+        d2_16 = S.decide(
+            enabled=True, system="linux", cards=self._cards(2, 16384, 120),
+            ram_total_gib=128.0, ram_available_gib=64.0, model=self._qwen4_q8(),
+        )
+        self.assertFalse(d2_16.use_split)
+        self.assertTrue(any("experts do not fit" in r for r in d2_16.reasons))
+
+    def test_qwen4_refuses_3_cards(self):
+        d3 = S.decide(
+            enabled=True, system="linux", cards=self._cards(3, 24576, 86, "RTX 3090"),
+            ram_total_gib=128.0, ram_available_gib=64.0, model=self._qwen4_ud_q4(),
+        )
+        self.assertFalse(d3.use_split)
+        self.assertTrue(any("2 or 4 cards" in r for r in d3.reasons))
+
+    def test_exe_finder_resolves_qwen4_and_flash_next_separately(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "strata").write_bytes(b"")
+            (d / "strata-split-2").write_bytes(b"")
+            (d / "strata-split-qwen4-2").write_bytes(b"")
+            (d / "strata-split-qwen4-4").write_bytes(b"")
+            find = S.exe_finder({"exe": str(d / "strata")})
+            self.assertEqual(find(2, 120), str(d / "strata-split-2"))
+            self.assertEqual(find(2, 120, None, model="qwen4"), str(d / "strata-split-qwen4-2"))
+            self.assertEqual(find(4, 120, None, model="qwen4"), str(d / "strata-split-qwen4-4"))
+
+    def test_apply_to_config_qwen4_builtin_nextn_and_ple_gguf(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "strata").write_bytes(b"")
+            (d / "strata-split-qwen4-2").write_bytes(b"")
+            (d / "draft_vocab_en.bin").write_bytes(b"\x00" * 64)
+            ple = d / "ple-qwen4.gguf"
+            ple.write_bytes(b"GGUF")
+            cfg = {
+                "exe": str(d / "strata"),
+                "args": ["--native", "/m/qwen4.gguf", "--ple-gguf", str(ple), "--max-context", "32768"],
+                "gpu": [0, 1],
+            }
+            dec = S.apply_to_config(
+                cfg,
+                exe_for_cards=S.exe_finder(cfg),
+                system="linux",
+                probe=lambda _: self._cards(2, 16384, 89, "RTX 4070 Ti"),
+                ram=lambda: (128.0, 64.0),
+                scan=lambda _: self._qwen4_ud_q4(layers=41),
+                data_dir=str(d),
+            )
+            self.assertTrue(dec.use_split, dec.reasons)
+            self.assertEqual(cfg["exe"], str(d / "strata-split-qwen4-2"))
+            self.assertIn("--mtp", cfg["args"])
+            self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], "nextn")
+            self.assertIn("--ple-gguf", cfg["args"])
+            self.assertEqual(cfg["args"][cfg["args"].index("--ple-gguf") + 1], str(ple))
+            self.assertTrue(S.draft_layer_present("nextn"))
+            self.assertTrue(S.draft_layer_present(str(ple)))
+
+    def test_cuda_peer_module_lives_outside_src_split_and_links_only_to_qwen4(self):
+        hdr = ROOT / "include" / "strata" / "kernels" / "split_cuda_peer.hpp"
+        src = ROOT / "src" / "kernels" / "cuda" / "split_cuda_peer.cu"
+        self.assertTrue(hdr.is_file())
+        self.assertTrue(src.is_file())
+        src_text = src.read_text(encoding="utf-8")
+        self.assertIn("cudaDeviceCanAccessPeer", src_text)
+        self.assertIn("cudaDeviceEnablePeerAccess", src_text)
+        self.assertNotIn("cudaMemcpyPeer", src_text)   # kernel stores + system fence only
+        cmake = (ROOT / "src" / "split" / "CMakeLists.txt").read_text(encoding="utf-8")
+        fnx_block = cmake[:cmake.index("if(STRATA_SPLIT_QWEN4")]
+        qwen4_block = cmake[cmake.index("if(STRATA_SPLIT_QWEN4"):]
+        self.assertNotIn("strata_split_cuda_peer", fnx_block)
+        self.assertNotIn("FNX_CUDA_PEER", fnx_block)
+        self.assertNotIn("FNX_QWEN4", fnx_block)
+        self.assertIn("strata_split_cuda_peer", qwen4_block)
+        self.assertIn("strata-split-qwen4-${_n}", qwen4_block)
+        self.assertIn("FNX_CUDA_PEER=1", qwen4_block)
+        self.assertIn("FNX_QWEN4=1", qwen4_block)
+
+
 if __name__ == "__main__":
     unittest.main()

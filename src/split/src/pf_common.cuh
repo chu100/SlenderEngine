@@ -17,6 +17,9 @@
 #include "kernels.hpp"
 #include "owned.hpp"
 #include "pf_ring_plan.hpp"
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+#include "strata/kernels/split_cuda_peer.hpp"
+#endif
 
 #ifndef FNX_ZERO_DEV
 #define FNX_ZERO_DEV(p, bytes) cudaMemset((p), 0, (bytes))
@@ -84,6 +87,18 @@ template <typename T> T* ppalloc(size_t n) {
     own_dev(p);
     return (T*) p;
 }
+#elif defined(FNX_CUDA_PEER) && FNX_CUDA_PEER
+template <typename T> T* ppalloc(size_t n) {
+    void* p = strata::kernels::strata_cuda_peer_alloc(n * sizeof(T));
+    if (!p) throw std::runtime_error("prefill: CUDA peer device allocation of " + std::to_string(n * sizeof(T) >> 10) + " KiB failed");
+    pf_card_bytes += n * sizeof(T);
+    const int d = current_card();
+    own([d, p] {
+        cudaSetDevice(d);
+        strata::kernels::strata_cuda_peer_free(p);
+    });
+    return (T*) p;
+}
 #endif
 
 // a grid of at most 4096 blocks over n values, 256 threads each
@@ -123,8 +138,8 @@ static __global__ void k_pfr_add(const __half2* __restrict__ in, const float2* _
 // one thread: card 0's copy waits for a flag only card 1's (not yet enqueued) work sets, so the first read stalled. A kernel does not block.
 static __global__ void k_pfr_copy(const uint4* __restrict__ src, uint4* __restrict__ dst, size_t n16, int sysfence = 0) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n16; e += (size_t) gridDim.x * blockDim.x) dst[e] = src[e];
-#if FNX_HIP
-    if (sysfence) __threadfence_system();   // (the destination is the next card's host memory)
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
+    if (sysfence) __threadfence_system();   // (the destination is the next card's memory)
 #endif
 }
 // the direct gather's finishing add: f16(in + x) stored into every card's gathered rows (up to NCARD destinations, all host memory)
@@ -141,15 +156,14 @@ static __global__ void k_pfr_add_gather(const __half2* __restrict__ in, const fl
 #pragma unroll
         for (int d = 0; d < NCARD; ++d) dst.p[d][e] = h;
     }
-#if FNX_HIP
-    // the stores into the other cards' host buffers must be visible system-wide before the stream's flag write tells them so (a copy engine reads
-    // that memory at once; a kernel read came late enough to hide it)
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
+    // the stores into the other cards' buffers must be visible system-wide before the stream's flag write tells them so
     if (dst.sysfence) __threadfence_system();
 #endif
 }
-#if FNX_HIP
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
 // FNX_PF_PEER, small chunks (rows <= p.a2a_rows): the sum in ONE cross-card latency instead of the ring's NCARD hops of copy + flag + wait. Every card stores its f32 addends of the
-// chunk into slot [its number] of every other card's mailbox (device memory of the receiver, fine-grained), the last block to finish its stores raises the flag [its number] on
+// chunk into slot [its number] of every other card's mailbox (device memory of the receiver), the last block to finish its stores raises the flag [its number] on
 // every other card; then every card waits for its NCARD - 1 flags and makes the whole sum itself, row by row in the ring's own order and roundings: part k of the rows
 // (rows [k C / n, (k + 1) C / n)) starts as f16(addend of card k), then card k + 1, k + 2, ... add their f32 addend to the f16 value and round to f16 again, so the result is
 // bit for bit what the ring (PACK, ADD, GADD, OUT) produces. A flag is the sum's number (a wait passes on >=); one flag word per sender is enough: a sender cannot be a
@@ -172,7 +186,13 @@ static __global__ void k_pfa_push(const float4* __restrict__ x, int n4, float4* 
         *counter = 0u;
 #pragma unroll
         for (int d = 0; d < NCARD; ++d)
-            if (d != g) *(volatile unsigned*) (peer_flag[d] + g) = seq;
+            if (d != g) {
+#if FNX_HIP
+                *(volatile unsigned*) (peer_flag[d] + g) = seq;
+#else
+                asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(peer_flag[d] + g), "r"(seq) : "memory");
+#endif
+            }
         __threadfence_system();
     }
 }
@@ -180,8 +200,19 @@ static __global__ void k_pfa_sum(float* __restrict__ x, int C, const float4* __r
                                  size_t slot4, unsigned* err) {
     if (threadIdx.x < NCARD && (int) threadIdx.x != g) {
         const long long t0 = clock64();
-        while ((int) (*(volatile const unsigned*) (flag + threadIdx.x) - seq) < 0) {
+        for (;;) {
+            unsigned v;
+#if FNX_HIP
+            v = *(volatile const unsigned*) (flag + threadIdx.x);
+#else
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(flag + threadIdx.x) : "memory");
+#endif
+            if ((int) (v - seq) >= 0) break;
+#if FNX_HIP
             __builtin_amdgcn_s_sleep(1);
+#elif __CUDA_ARCH__ >= 700
+            __nanosleep(32);
+#endif
             if (clock64() - t0 > 4000000000LL) { atomicOr(err, 1u); break; }
         }
     }
@@ -197,8 +228,13 @@ static __global__ void k_pfa_sum(float* __restrict__ x, int C, const float4* __r
         for (int c = 0; c < NCARD; ++c) {
             if (c == g) a[c] = reinterpret_cast<const float4*>(x)[e];
             else {
+#if FNX_HIP
                 const volatile float* src = reinterpret_cast<const volatile float*>(box + set_off4 + (size_t) c * slot4 + e);
                 a[c] = make_float4(src[0], src[1], src[2], src[3]);
+#else
+                const float* src = reinterpret_cast<const float*>(box + set_off4 + (size_t) c * slot4 + e);
+                a[c] = make_float4(__ldcv(src + 0), __ldcv(src + 1), __ldcv(src + 2), __ldcv(src + 3));
+#endif
             }
         }
         float r[4] = {0.f, 0.f, 0.f, 0.f};
@@ -273,9 +309,10 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
         cud(cuStreamWaitValue32(cs, (CUdeviceptr) (r.flags + set * PF_RING_STEPS + step), seq, CU_STREAM_WAIT_VALUE_GEQ), "ring wait");
     };
     auto copy = [&](__half* dst, const __half* src, int nrows) {
-        if (r.send_kernel) {   // FNX_PF_SEND=kernel: the sender's device -> host copy by a kernel (its stores are done when the kernel is)
+        if (r.send_kernel) {   // FNX_PF_SEND=kernel or CUDA peer push: kernel copy with optional system fence
             if (nrows > 0)
-                k_pfr_copy<<<grid_for((size_t) nrows * N / 8), 256, 0, s>>>((const uint4*) src, (uint4*) dst, (size_t) nrows * N / 8);
+                k_pfr_copy<<<grid_for((size_t) nrows * N / 8), 256, 0, s>>>((const uint4*) src, (uint4*) dst, (size_t) nrows * N / 8,
+                                                                            r.peer_fence ? 1 : 0);
             return;
         }
         ckc(cudaMemcpyAsync(dst, src, (size_t) nrows * N * sizeof(__half), cudaMemcpyDefault, s), "ring copy");   // device -> host buffer
@@ -342,9 +379,9 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
                     if (o.part == fin_part && r.dma)   // the part finished here: device -> the next card's host gather buffer, by DMA
                         ckc(cudaMemcpyAsync(r.nag[set] + off, r.dag[set] + off, (size_t) rows(o.part) * N * sizeof(__half), cudaMemcpyDefault, s),
                             "ring gather");
-                    else   // a part that arrived (three or more cards), or no DMA: host -> host by a kernel (a host-to-host memcpy would block the thread)
+                    else   // a part that arrived (three or more cards), or no DMA: kernel copy
                         k_pfr_copy<<<grid_for((size_t) rows(o.part) * N / 8), 256, 0, s>>>((const uint4*) (r.ag[set] + off), (uint4*) (r.nag[set] + off),
-                                                                                       (size_t) rows(o.part) * N / 8);
+                                                                                       (size_t) rows(o.part) * N / 8, r.peer_fence ? 1 : 0);
                 }
                 break;
             case PfRingOp::GADD:
@@ -360,7 +397,7 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
                                                                                               (size_t) rows(o.part) * N / 8, g, 0, rows(o.part), err);
                     }
                     PfGatherDst dst;
-                    dst.sysfence = r.dma ? 1 : 0;
+                    dst.sysfence = (r.dma || r.peer_fence) ? 1 : 0;
                     for (int d = 0; d < NCARD; ++d)
                         dst.p[d] = (__half2*) ((d == g ? own_ag : r.pag[d][set]) + (size_t) r0(o.part) * N);
                     k_pfr_add_gather<<<grid_for((size_t) rows(o.part) * N / 2), 256, 0, s>>>((const __half2*) (r.dma ? r.din[o.hop][set] : r.in[o.hop][set]),

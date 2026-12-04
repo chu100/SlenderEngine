@@ -1,0 +1,26 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace strata::kernels {
+
+// Enable CUDA peer access between every directed pair in `devs` and verify real
+// 4 MiB peer kernel stores, full local compare on the receiver, full remote
+// readback on the sender, and a 200-trip system-scoped volatile flag ping-pong.
+// Respects STRATA_NO_P2P=1, STRATA_PEER_NO_P2P=1, FNX_PEER=0, and
+// FNX_PEER_PROBE_FAIL=1.
+// Returns true iff every directed pair passes (filling `why` with measured
+// bandwidth and round-trip latency); returns false with the reason in `why`
+// when P2P is disabled, unavailable, or fails verification.
+bool strata_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string& why);
+
+// Allocate zeroed device memory on the current CUDA device for peer push
+// mailboxes. Returns nullptr on failure (leaving no sticky CUDA error).
+void* strata_cuda_peer_alloc(size_t bytes);
+
+// Free device memory allocated by strata_cuda_peer_alloc on the current device.
+void strata_cuda_peer_free(void* p);
+
+}  // namespace strata::kernels
