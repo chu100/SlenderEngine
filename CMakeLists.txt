@@ -872,6 +872,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/expert-profile-qwen4-40x256.bin")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/data/expert-profile-qwen4-40x256.bin"
+                   "${CMAKE_BINARY_DIR}/data/expert-profile-qwen4-40x256.bin" COPYONLY)
+  endif()
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     set(_strata_moe_nvfp4_tc_archs ${CMAKE_CUDA_ARCHITECTURES})
     if(_strata_moe_nvfp4_tc_archs STREQUAL "native" AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)

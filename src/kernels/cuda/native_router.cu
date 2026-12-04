@@ -205,6 +205,333 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < K) weights[lane] = selected * inverse_selected_sum;
 }
+
+// Item D6-a: Single 1-CTA fused top-K router + all-resident grouped plan builder (0-ULP bit-exact with
+// native_router_topk + resident_plan).
+// Phase 1: 1 warp per token row (up to MAX_WARPS = 8 or 16 tokens) runs the exact FP32 softmax-before-top-K +
+// norm_topk_prob arithmetic and stages selected expert IDs into shared memory s_ids[0..n_tok*K).
+// Phase 2: all n = n_tok * K entries resolve residency via res[], check all-resident invariant, group duplicate
+// experts in first-occurrence order with ascending entry indices, and write the exact resident_plan layout
+// (counts | start | dst | tok | pad | ptr | ptr2 | start2) directly from shared memory in the same launch.
+template <int NE, int K, int MAX_WARPS>
+__launch_bounds__(MAX_WARPS * 32, 1)
+__global__ void route_topk_plan_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                       float* __restrict__ weights, int n_tok,
+                                       const int32_t* __restrict__ res, const uint8_t* cache_base,
+                                       const unsigned long long* slot_off, long long blob,
+                                       int32_t* __restrict__ pl, long long capx,
+                                       volatile uint32_t* plan_err) {
+    static_assert(NE % 32 == 0 && NE >= 32 && NE <= 512, "experts in whole warps up to 512");
+    static_assert(K >= 1 && K <= 16, "top-k in 1..16");
+    static_assert(MAX_WARPS == 8 || MAX_WARPS == 16, "MAX_WARPS must be 8 or 16");
+    constexpr int V = NE / 32;
+    constexpr int PLAN_MAX = MAX_WARPS * 16;   // 128 for T<=8, 256 for T<=16 (always >= n_tok * K)
+    constexpr int PLAN_NW = PLAN_MAX / 32;     // 4 warps for T<=8, 8 warps for T<=16
+
+    __shared__ int32_t s_ids[PLAN_MAX];
+    __shared__ int32_t s_excl[PLAN_MAX];
+    __shared__ int32_t s_wsum[PLAN_NW];
+    __shared__ int s_bad;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (tid == 0) s_bad = 0;
+
+    if (warp < n_tok) {
+        const float* row_logits = logits + (size_t) warp * NE;
+        int32_t* row_ids = ids + (size_t) warp * K;
+        float* row_weights = weights + (size_t) warp * K;
+        float values[V];
+#pragma unroll
+        for (int i = 0; i < V; ++i) values[i] = row_logits[lane + i * 32];
+        float maximum = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
+        maximum = warp_max(maximum);
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            values[i] = expf(values[i] - maximum);
+            sum += values[i];
+        }
+        const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            values[i] *= reciprocal;
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float selected = 0.0f, selected_sum = 0.0f;
+        for (int rank = 0; rank < K; ++rank) {
+            float best = values[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < V; ++i) {
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if ((expert & 31) == lane) {
+                values[expert / 32] = -INFINITY;
+                row_ids[rank] = expert;
+                s_ids[warp * K + rank] = expert;
+                selected_sum += best;
+            }
+            if (rank == lane) selected = best;
+        }
+        selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+        const float inverse_selected_sum = 1.0f / selected_sum;
+        if (lane < K) row_weights[lane] = selected * inverse_selected_sum;
+    }
+    __syncthreads();
+
+    const int n = n_tok * K;
+    int32_t eid = -1;
+    int32_t slot = -1;
+    if (tid < n) {
+        eid = s_ids[tid];
+        slot = (eid >= 0 && eid < NE) ? res[eid] : -1;
+        if (slot < 0) atomicOr(&s_bad, 1);
+    }
+    __syncthreads();
+    if (s_bad) {
+        if (tid == 0) {
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;
+            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+
+    int first_j = tid;
+    int rank_in_group = 0;
+    int count_same = 0;
+    if (tid < n) {
+        for (int j = 0; j < n; ++j) {
+            if (s_ids[j] == eid) {
+                if (j < first_j) first_j = j;
+                if (j < tid) ++rank_in_group;
+                ++count_same;
+            }
+        }
+    }
+    const bool is_first = (tid < n && first_j == tid && slot >= 0);
+    if (warp < PLAN_NW) {
+        const int my_cnt = is_first ? count_same : 0;
+        const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (lane == 31) s_wsum[warp] = pref;
+    }
+    __syncthreads();
+
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+
+    if (is_first) {
+        int tot = s_excl[tid];
+#pragma unroll
+        for (int w = 0; w < PLAN_NW; ++w) {
+            if (w < warp) tot += s_wsum[w];
+        }
+        const int grp_idx = tot & 0xffff;
+        const int ent_start = tot >> 16;
+        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp_idx] = ent_start;
+    }
+    if (tid < n) {
+        const int fj_warp = first_j >> 5;
+        int fj_tot = s_excl[first_j];
+#pragma unroll
+        for (int w = 0; w < PLAN_NW; ++w) {
+            if (w < fj_warp) fj_tot += s_wsum[w];
+        }
+        const int out_idx = (fj_tot >> 16) + rank_in_group;
+        dst[out_idx] = tid;
+        tok[out_idx] = tid / K;
+    }
+    if (tid == 0) {
+        int groups = 0;
+#pragma unroll
+        for (int w = 0; w < PLAN_NW; ++w) groups += s_wsum[w];
+        groups &= 0xffff;
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+    }
+}
+
+// Generic runtime (n_expert <= 512, n_expert % 32 == 0, 1 <= k <= 16) variant of route_topk_plan_kernel.
+template <int MAX_WARPS>
+__launch_bounds__(MAX_WARPS * 32, 1)
+__global__ void route_topk_plan_generic_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                               float* __restrict__ weights, int n_expert, int k, int n_tok,
+                                               const int32_t* __restrict__ res, const uint8_t* cache_base,
+                                               const unsigned long long* slot_off, long long blob,
+                                               int32_t* __restrict__ pl, long long capx,
+                                               volatile uint32_t* plan_err) {
+    static_assert(MAX_WARPS == 8 || MAX_WARPS == 16, "MAX_WARPS must be 8 or 16");
+    constexpr int PLAN_MAX = MAX_WARPS * 16;
+    constexpr int PLAN_NW = PLAN_MAX / 32;
+
+    __shared__ int32_t s_ids[PLAN_MAX];
+    __shared__ int32_t s_excl[PLAN_MAX];
+    __shared__ int32_t s_wsum[PLAN_NW];
+    __shared__ int s_bad;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nv = n_expert >> 5;
+    if (tid == 0) s_bad = 0;
+
+    if (warp < n_tok) {
+        const float* row_logits = logits + (size_t) warp * n_expert;
+        int32_t* row_ids = ids + (size_t) warp * k;
+        float* row_weights = weights + (size_t) warp * k;
+        float values[16];
+        for (int i = 0; i < nv; ++i) values[i] = row_logits[lane + i * 32];
+        float maximum = -INFINITY;
+        for (int i = 0; i < nv; ++i) maximum = max(maximum, values[i]);
+        maximum = warp_max(maximum);
+        float sum = 0.0f;
+        for (int i = 0; i < nv; ++i) {
+            values[i] = expf(values[i] - maximum);
+            sum += values[i];
+        }
+        const float reciprocal = 1.0f / warp_sum(sum);
+        for (int i = 0; i < nv; ++i) {
+            values[i] *= reciprocal;
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float selected = 0.0f, selected_sum = 0.0f;
+        for (int rank = 0; rank < k; ++rank) {
+            float best = values[0];
+            int expert = lane;
+            for (int i = 1; i < nv; ++i) {
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if ((expert & 31) == lane) {
+                values[expert >> 5] = -INFINITY;
+                row_ids[rank] = expert;
+                s_ids[warp * k + rank] = expert;
+                selected_sum += best;
+            }
+            if (rank == lane) selected = best;
+        }
+        selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+        const float inverse_selected_sum = 1.0f / selected_sum;
+        if (lane < k) row_weights[lane] = selected * inverse_selected_sum;
+    }
+    __syncthreads();
+
+    const int n = n_tok * k;
+    int32_t eid = -1;
+    int32_t slot = -1;
+    if (tid < n) {
+        eid = s_ids[tid];
+        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+        if (slot < 0) atomicOr(&s_bad, 1);
+    }
+    __syncthreads();
+    if (s_bad) {
+        if (tid == 0) {
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;
+            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+
+    int first_j = tid;
+    int rank_in_group = 0;
+    int count_same = 0;
+    if (tid < n) {
+        for (int j = 0; j < n; ++j) {
+            if (s_ids[j] == eid) {
+                if (j < first_j) first_j = j;
+                if (j < tid) ++rank_in_group;
+                ++count_same;
+            }
+        }
+    }
+    const bool is_first = (tid < n && first_j == tid && slot >= 0);
+    if (warp < PLAN_NW) {
+        const int my_cnt = is_first ? count_same : 0;
+        const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (lane == 31) s_wsum[warp] = pref;
+    }
+    __syncthreads();
+
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+
+    if (is_first) {
+        int tot = s_excl[tid];
+#pragma unroll
+        for (int w = 0; w < PLAN_NW; ++w) {
+            if (w < warp) tot += s_wsum[w];
+        }
+        const int grp_idx = tot & 0xffff;
+        const int ent_start = tot >> 16;
+        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp_idx] = ent_start;
+    }
+    if (tid < n) {
+        const int fj_warp = first_j >> 5;
+        int fj_tot = s_excl[first_j];
+#pragma unroll
+        for (int w = 0; w < PLAN_NW; ++w) {
+            if (w < fj_warp) fj_tot += s_wsum[w];
+        }
+        const int out_idx = (fj_tot >> 16) + rank_in_group;
+        dst[out_idx] = tid;
+        tok[out_idx] = tid / k;
+    }
+    if (tid == 0) {
+        int groups = 0;
+#pragma unroll
+        for (int w = 0; w < PLAN_NW; ++w) groups += s_wsum[w];
+        groups &= 0xffff;
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+    }
+}
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -254,6 +581,54 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
             logits, ids, weights, n_tok);
     } else {
         throw std::invalid_argument("native_router_topk: a supported (experts, k)");
+    }
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+bool native_router_topk_plan_supported(int n_expert, int k) {
+    return n_expert >= 32 && n_expert <= 512 && (n_expert % 32) == 0 && k >= 1 && k <= 16;
+}
+
+void native_router_topk_plan(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
+                             const int32_t* res_layer, const uint8_t* cache_base, const unsigned long long* slot_off,
+                             long long blob, int32_t* plan, long long capx, void* stream, uint32_t* plan_err) {
+    if (!stream || n_tok < 1 || n_tok > 16 || !native_router_topk_plan_supported(n_expert, k) ||
+        !res_layer || !cache_base || !plan || capx < (long long) n_tok * k ||
+        !valid(logits, (size_t) n_tok * (size_t) n_expert * 4) ||
+        !valid(ids, (size_t) n_tok * (size_t) k * 4) ||
+        !valid(weights, (size_t) n_tok * (size_t) k * 4))
+        throw std::invalid_argument("native_router_topk_plan: invalid arguments or unsupported shape");
+    const auto s = static_cast<cudaStream_t>(stream);
+    volatile uint32_t* perr = static_cast<volatile uint32_t*>(plan_err);
+    if (n_tok <= 8) {
+        if (n_expert == 512 && k == 10) {
+            route_topk_plan_kernel<512, 10, 8><<<1, 256, 0, s>>>(
+                logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        } else if (n_expert == 256 && k == 8) {
+            route_topk_plan_kernel<256, 8, 8><<<1, 256, 0, s>>>(
+                logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        } else if (n_expert == 128 && k == 8) {
+            route_topk_plan_kernel<128, 8, 8><<<1, 256, 0, s>>>(
+                logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        } else {
+            route_topk_plan_generic_kernel<8><<<1, 256, 0, s>>>(
+                logits, ids, weights, n_expert, k, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        }
+    } else {
+        if (n_expert == 512 && k == 10) {
+            route_topk_plan_kernel<512, 10, 16><<<1, 512, 0, s>>>(
+                logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        } else if (n_expert == 256 && k == 8) {
+            route_topk_plan_kernel<256, 8, 16><<<1, 512, 0, s>>>(
+                logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        } else if (n_expert == 128 && k == 8) {
+            route_topk_plan_kernel<128, 8, 16><<<1, 512, 0, s>>>(
+                logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        } else {
+            route_topk_plan_generic_kernel<16><<<1, 512, 0, s>>>(
+                logits, ids, weights, n_expert, k, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        }
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

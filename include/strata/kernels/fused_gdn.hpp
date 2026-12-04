@@ -79,4 +79,16 @@ void fused_gdn_replay_step(const void* state, ReplaySsmBuf buf, int step_idx, co
 void fused_gdn_replay_flush(void* state, ReplaySsmBuf buf, int n_steps, void* stream, bool state_bf16 = false,
                             const int32_t* n_steps_dev = nullptr);
 
+/// Item D6-b: True when fused_gdn_qkv_z_q8_0 supports (n_in, ncols): n_in in {2048, 2560}, 1 <= ncols <= 8.
+bool fused_gdn_qkv_z_q8_0_supported(int n_in, int ncols) noexcept;
+
+/// Item D6-b: Fused GDN attn_qkv + attn_gate (z) Q8_0 x Q8_1 multi-output GEMV in ONE persistent kernel launch.
+/// Loads shared Q8_1 activations `x_q8_1` ([ncols, n_in/32] blocks) once per CTA into bank-conflict-free shared memory
+/// (no native_q8_1_interleave launch) and computes both `qkv_out` ([ncols, n_qkv]) and `z_out` ([ncols, n_z]) with the
+/// exact 0-ULP bitwise virtual-warp accumulation and warp-XOR reduction order of native_q8_0_mmvq / native_mmvq_il.
+/// 100% CUDA-Graph capture safe, 0 B register spills on sm_86/sm_89/sm_120.
+void fused_gdn_qkv_z_q8_0(const void* w_qkv, const void* w_z, const void* x_q8_1,
+                          float* qkv_out, float* z_out,
+                          int n_in, int n_qkv, int n_z, int ncols, void* stream);
+
 }  // namespace strata::kernels

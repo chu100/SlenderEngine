@@ -167,6 +167,15 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
                    void* stream);
+/// Fused single-launch QSA prefill split_q + RMSNorm + partial RoPE for Q, K, and Indexer Q in one pass
+/// (STRATA_PF_QSA_FUSE_NR, default 1, 0 disables). Supports both Qwen4 (HD=256, Q=16, KV=2, IDX_Q=4, IDX_HD=128, R=64)
+/// and Flash-Next (HD=256, Q=24 or 16, KV=2, IDX_Q=4, IDX_HD=128, R=64) geometries, bit-identical to `rms_rope_rows` /
+/// `split_q + rms_rows + rope`. Any of the three groups may be passed as null to skip it.
+void qsa_norm_rope_prefill(const float* q_full, float* q_out, const float* wq, int64_t n_q_heads,
+                           float* k_io, const float* wk, int64_t n_kv_heads, int64_t head_dim,
+                           float* q_idx_io, const float* wiq, int64_t n_idx_heads, int64_t idx_head_dim,
+                           int64_t rotary_dim, int64_t T, float eps, int64_t pos0,
+                           const strata::kernels::RopeScaling& scaling, void* stream);
 /// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
 /// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)

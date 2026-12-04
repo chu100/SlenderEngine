@@ -20,6 +20,19 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
 /// 256 / 8 (Qwen3.6-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
 bool native_router_topk_supported(int n_expert, int k);
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream);
+/// Item D6-a: True when native_router_topk_plan supports (n_expert, k):
+/// n_expert in [32, 512] (multiple of 32) and k in [1, 16].
+bool native_router_topk_plan_supported(int n_expert, int k);
+/// Item D6-a: Single 1-CTA fused top-K router + all-resident grouped plan builder for all-resident zero-doorbell graphs.
+/// Computes the exact 0-ULP bitwise identical FP32 softmax-before-top-K + normalized top-K weights and ids as
+/// native_router_topk (1 warp per token row, 1 <= n_tok <= 16, n_expert <= 512, 1 <= k <= 16) and immediately builds
+/// the resident grouped plan (counts | start | dst | tok | pad | ptr | ptr2 | start2, capx entries) from res_layer +
+/// cache_base + slot_off in shared memory inside the same kernel launch.
+/// On any non-resident entry (res_layer[e] < 0), leaves counts[0..2] = 0 and sets *plan_err = 1 (if non-null).
+void native_router_topk_plan(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
+                             const int32_t* res_layer, const uint8_t* cache_base, const unsigned long long* slot_off,
+                             long long blob, int32_t* plan, long long capx, void* stream,
+                             uint32_t* plan_err = nullptr);
 /// STRATA_ROUTE_RESIDENT: swap non-resident tail-rank experts for resident ones within `margin` logits (see the .cu).
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,

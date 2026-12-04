@@ -1,8 +1,10 @@
 // src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
 #include "strata/kernels/fused_gdn.hpp"
+#include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gdn_bf16_ops.cuh"
 #include "strata/core/geometry.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -546,6 +548,159 @@ __global__ void __launch_bounds__(128) gdn_replay_flush_kernel(
     }
 }
 
+// ---- Item D6-b: Fused GDN attn_qkv + attn_gate (z) Q8_0 x Q8_1 multi-output GEMV ----
+// Exact 0-ULP bitwise virtual-warp accumulation and warp-XOR reduction matching native_q8_0_mmvq / native_mmvq_il.
+// Persistent CTA grid loads Q8_1 activations once per CTA into bank-conflict-free shared memory (sq: int2[NC][NB*4],
+// sd: float[NC][NB], <= 22.5 KiB even at NC=8, NB=80) and streams both w_qkv and w_z in a single launch.
+
+struct GdnQ80Block {
+    half d;
+    int8_t qs[32];
+};
+
+struct GdnQ81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+
+static_assert(sizeof(GdnQ80Block) == 34 && sizeof(GdnQ81Block) == 36);
+
+__device__ __forceinline__ uint32_t gdn_load_u32_b2_ldg(const void* base, int word_idx) {
+    const auto* p = reinterpret_cast<const uint16_t*>(base) + 2 * word_idx;
+    return uint32_t(__ldg(p)) | (uint32_t(__ldg(p + 1)) << 16);
+}
+
+template <int NB, int NC>
+__launch_bounds__(128, (NC <= 4 ? 4 : 2))
+__global__ void gdn_qkv_z_q8_0_kernel(const GdnQ80Block* __restrict__ w_qkv,
+                                      const GdnQ80Block* __restrict__ w_z,
+                                      const GdnQ81Block* __restrict__ x,
+                                      float* __restrict__ qkv_out,
+                                      float* __restrict__ z_out,
+                                      int n_qkv, int n_z) {
+    constexpr int WPB = 4;
+    constexpr int NP = (NB + 31) / 32;  // 2 for NB=64 (N=2048), 3 for NB=80 (N=2560)
+    __shared__ int2 sq[NC][NB * 4];
+    __shared__ float sd[NC][NB];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    for (int i = tid; i < NC * NB * 4; i += WPB * 32) {
+        const int c = i / (NB * 4);
+        const int rem = i - c * (NB * 4);
+        const int b = rem >> 2;
+        const int p = rem & 3;
+        const GdnQ81Block* blk = x + (size_t) c * NB + b;
+        const int* q = reinterpret_cast<const int*>(blk->qs);
+        sq[c][rem] = make_int2(__ldg(q + 2 * p), __ldg(q + 2 * p + 1));
+        if (p == 0) {
+            const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+            sd[c][b] = __low2float(*reinterpret_cast<const half2*>(&dsb));
+        }
+    }
+    __syncthreads();
+
+    const int total_rows = n_qkv + n_z;
+    const int row0 = (int) blockIdx.x * WPB + warp;
+    const int stride = (int) gridDim.x * WPB;
+    const int p = lane & 3;
+    const int b0 = lane >> 2;
+
+    for (int row = row0; row < total_rows; row += stride) {
+        const bool is_z = (row >= n_qkv);
+        const int local_row = is_z ? (row - n_qkv) : row;
+        const GdnQ80Block* raw_row = (is_z ? w_z : w_qkv) + (size_t) local_row * NB;
+
+        float out[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) out[c] = 0.0f;
+
+        // Exact virtual-warp order v = 0..3, iter = 0..NP-1 -> (((s0 + s1) + s2) + s3), then warp XOR sum.
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            float sv[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) sv[c] = 0.0f;
+
+#pragma unroll
+            for (int iter = 0; iter < NP; ++iter) {
+                const int kbx = 8 * v + b0 + 32 * iter;
+                if (kbx < NB) {
+                    const GdnQ80Block* blk = raw_row + kbx;
+                    const int v0 = static_cast<int>(gdn_load_u32_b2_ldg(blk->qs, 2 * p));
+                    const int v1 = static_cast<int>(gdn_load_u32_b2_ldg(blk->qs, 2 * p + 1));
+                    const uint16_t db = __ldg(reinterpret_cast<const uint16_t*>(&blk->d));
+                    const float d0 = __half2float(*reinterpret_cast<const half*>(&db));
+                    const int sidx = kbx * 4 + p;
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const int2 qv = sq[c][sidx];
+                        int sumi = STRATA_DP4A(v0, qv.x, 0);
+                        sumi = STRATA_DP4A(v1, qv.y, sumi);
+                        sv[c] += d0 * sd[c][kbx] * float(sumi);
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                out[c] = (v == 0) ? sv[c] : (out[c] + sv[c]);
+            }
+        }
+
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            float val = out[c];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                val += __shfl_xor_sync(0xffffffffu, val, off, 32);
+            }
+            if (lane == 0) {
+                if (is_z) z_out[(size_t) c * n_z + local_row] = val;
+                else qkv_out[(size_t) c * n_qkv + local_row] = val;
+            }
+        }
+    }
+}
+
+int gdn_sm_count_cached() {
+    static int per_dev[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 32;
+    }
+    if (per_dev[dev] == 0) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+            (void) cudaGetLastError();
+            sms = 32;
+        }
+        per_dev[dev] = sms;
+    }
+    return per_dev[dev];
+}
+
+template <int NB>
+void dispatch_gdn_qkv_z_nb(const GdnQ80Block* w_qkv, const GdnQ80Block* w_z, const GdnQ81Block* x,
+                           float* qkv_out, float* z_out, int n_qkv, int n_z, int ncols, cudaStream_t cs) {
+    const int total_blocks = (n_qkv + n_z + 3) / 4;
+    const int sms = gdn_sm_count_cached();
+    const int target = sms * (ncols <= 4 ? 8 : 4);
+    const unsigned grid = (unsigned) (total_blocks < target ? total_blocks : target);
+    switch (ncols) {
+        case 1: gdn_qkv_z_q8_0_kernel<NB, 1><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+        case 2: gdn_qkv_z_q8_0_kernel<NB, 2><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+        case 3: gdn_qkv_z_q8_0_kernel<NB, 3><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+        case 4: gdn_qkv_z_q8_0_kernel<NB, 4><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+        case 5: gdn_qkv_z_q8_0_kernel<NB, 5><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+        case 6: gdn_qkv_z_q8_0_kernel<NB, 6><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+        case 7: gdn_qkv_z_q8_0_kernel<NB, 7><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+        default: gdn_qkv_z_q8_0_kernel<NB, 8><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+    }
+}
+
 }  // namespace
 
 void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
@@ -712,6 +867,35 @@ void fused_gdn_replay_flush(void* state, ReplaySsmBuf buf, int n_steps, void* st
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gdn_replay_flush: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+bool fused_gdn_qkv_z_q8_0_supported(int n_in, int ncols) noexcept {
+    return (n_in == 2048 || n_in == 2560) && ncols >= 1 && ncols <= 8;
+}
+
+void fused_gdn_qkv_z_q8_0(const void* w_qkv, const void* w_z, const void* x_q8_1,
+                          float* qkv_out, float* z_out,
+                          int n_in, int n_qkv, int n_z, int ncols, void* stream) {
+    if (!w_qkv || !w_z || !x_q8_1 || !qkv_out || !z_out || !stream ||
+        n_qkv <= 0 || n_z <= 0 || !fused_gdn_qkv_z_q8_0_supported(n_in, ncols)) {
+        std::fprintf(stderr, "fused_gdn_qkv_z_q8_0: invalid arguments (n_in=%d, n_qkv=%d, n_z=%d, ncols=%d)\n",
+                     n_in, n_qkv, n_z, ncols);
+        std::exit(1);
+    }
+    const auto* wq = static_cast<const GdnQ80Block*>(w_qkv);
+    const auto* wz = static_cast<const GdnQ80Block*>(w_z);
+    const auto* x = static_cast<const GdnQ81Block*>(x_q8_1);
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (n_in == 2048) {
+        dispatch_gdn_qkv_z_nb<64>(wq, wz, x, qkv_out, z_out, n_qkv, n_z, ncols, cs);
+    } else {
+        dispatch_gdn_qkv_z_nb<80>(wq, wz, x, qkv_out, z_out, n_qkv, n_z, ncols, cs);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "fused_gdn_qkv_z_q8_0: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
 }

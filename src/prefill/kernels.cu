@@ -2995,6 +2995,171 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
         o[tid] = sv[tid];
     }
 }
+// STRATA_PF_QSA_FUSE_NR (default 1, =0 disables): single-launch fused QSA prefill norm + partial RoPE for Q (with
+// split_q), K, and Indexer Q. One block per token for T >= 256 computes the rotary cos/sin table once per token and
+// reuses norm weights in registers across all heads; one block per (token, head) for T < 256 keeps small-T occupancy.
+template <bool TAB>
+__global__ void __launch_bounds__(256) qsa_norm_rope_prefill_tok_kernel(
+    const float* __restrict__ q_full, float* __restrict__ q_out, const float* __restrict__ wq, int64_t n_q_heads,
+    float* __restrict__ k_io, const float* __restrict__ wk, int64_t n_kv_heads, int64_t head_dim,
+    float* __restrict__ q_idx_io, const float* __restrict__ wiq, int64_t n_idx_heads, int64_t idx_head_dim,
+    int rotary_dim, float eps, int64_t pos0, float theta_scale, float freq_scale, float corr_low, float corr_high,
+    float ext_factor, float mscale, const int32_t* __restrict__ mtab, strata::kernels::RopeTab rt) {
+    __shared__ float sh[32];
+    __shared__ float sv[128];
+    const int64_t t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int half_r = rotary_dim >> 1;
+
+    float rc = 1.0f, rs = 0.0f;
+    if (tid < half_r) {
+        const int pair = tid;
+        if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair,
+                                                  rc, rs))) {
+            const float theta_extrap =
+                (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+            strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                               pair, rc, rs);
+        }
+    }
+
+    if (k_io != nullptr && wk != nullptr && n_kv_heads > 0) {
+        const float w_d = tid < head_dim ? wk[tid] : 0.0f;
+        const int64_t base = t * n_kv_heads * head_dim;
+        for (int64_t h = 0; h < n_kv_heads; ++h) {
+            float* row_p = k_io + base + h * head_dim;
+            const float x = tid < head_dim ? row_p[tid] : 0.0f;
+            float ss = x * x;
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("" : "+v"(ss));
+#endif
+            const float sc = rsqrtf(block_sum(ss, sh) / (float) head_dim + eps);
+            const float y = tid < head_dim ? (sc * x * w_d) : 0.0f;
+            if (tid < rotary_dim) sv[tid] = y;
+            else if (tid < head_dim) row_p[tid] = y;
+            __syncthreads();
+            if (tid < half_r) {
+                const float a = sv[tid], b = sv[tid + half_r];
+                row_p[tid] = a * rc - b * rs;
+                row_p[tid + half_r] = a * rs + b * rc;
+            }
+        }
+    }
+
+    if (q_full != nullptr && q_out != nullptr && wq != nullptr && n_q_heads > 0) {
+        const float w_d = tid < head_dim ? wq[tid] : 0.0f;
+        const int64_t qf_base = t * n_q_heads * (2 * head_dim);
+        const int64_t qo_base = t * n_q_heads * head_dim;
+        for (int64_t h = 0; h < n_q_heads; ++h) {
+            const float* in_p = q_full + qf_base + h * (2 * head_dim);
+            float* out_p = q_out + qo_base + h * head_dim;
+            const float x = tid < head_dim ? in_p[tid] : 0.0f;
+            float ss = x * x;
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("" : "+v"(ss));
+#endif
+            const float sc = rsqrtf(block_sum(ss, sh) / (float) head_dim + eps);
+            const float y = tid < head_dim ? (sc * x * w_d) : 0.0f;
+            if (tid < rotary_dim) sv[tid] = y;
+            else if (tid < head_dim) out_p[tid] = y;
+            __syncthreads();
+            if (tid < half_r) {
+                const float a = sv[tid], b = sv[tid + half_r];
+                out_p[tid] = a * rc - b * rs;
+                out_p[tid + half_r] = a * rs + b * rc;
+            }
+        }
+    }
+
+    if (q_idx_io != nullptr && wiq != nullptr && n_idx_heads > 0) {
+        const float w_d = tid < idx_head_dim ? wiq[tid] : 0.0f;
+        const int64_t base = t * n_idx_heads * idx_head_dim;
+        for (int64_t h = 0; h < n_idx_heads; ++h) {
+            float* row_p = q_idx_io + base + h * idx_head_dim;
+            const float x = tid < idx_head_dim ? row_p[tid] : 0.0f;
+            float ss = x * x;
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("" : "+v"(ss));
+#endif
+            const float sc = rsqrtf(block_sum(ss, sh) / (float) idx_head_dim + eps);
+            const float y = tid < idx_head_dim ? (sc * x * w_d) : 0.0f;
+            if (tid < rotary_dim) sv[tid] = y;
+            else if (tid < idx_head_dim) row_p[tid] = y;
+            __syncthreads();
+            if (tid < half_r) {
+                const float a = sv[tid], b = sv[tid + half_r];
+                row_p[tid] = a * rc - b * rs;
+                row_p[tid + half_r] = a * rs + b * rc;
+            }
+        }
+    }
+}
+
+template <bool TAB>
+__global__ void __launch_bounds__(256) qsa_norm_rope_prefill_head_kernel(
+    const float* __restrict__ q_full, float* __restrict__ q_out, const float* __restrict__ wq, int64_t n_q_active,
+    float* __restrict__ k_io, const float* __restrict__ wk, int64_t n_k_active, int64_t head_dim,
+    float* __restrict__ q_idx_io, const float* __restrict__ wiq, int64_t n_idx_active, int64_t idx_head_dim,
+    int rotary_dim, float eps, int64_t pos0, float theta_scale, float freq_scale, float corr_low, float corr_high,
+    float ext_factor, float mscale, const int32_t* __restrict__ mtab, strata::kernels::RopeTab rt) {
+    __shared__ float sh[32];
+    __shared__ float sv[128];
+    const int64_t t = blockIdx.x;
+    const int64_t g = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int half_r = rotary_dim >> 1;
+
+    const float* in_p = nullptr;
+    float* out_p = nullptr;
+    const float* w_p = nullptr;
+    int64_t dim = 0;
+    if (g < n_q_active) {
+        const int64_t h = g;
+        in_p = q_full + t * n_q_active * (2 * head_dim) + h * (2 * head_dim);
+        out_p = q_out + t * n_q_active * head_dim + h * head_dim;
+        w_p = wq;
+        dim = head_dim;
+    } else if (g < n_q_active + n_k_active) {
+        const int64_t h = g - n_q_active;
+        float* kp = k_io + t * n_k_active * head_dim + h * head_dim;
+        in_p = kp;
+        out_p = kp;
+        w_p = wk;
+        dim = head_dim;
+    } else {
+        const int64_t h = g - n_q_active - n_k_active;
+        float* ip = q_idx_io + t * n_idx_active * idx_head_dim + h * idx_head_dim;
+        in_p = ip;
+        out_p = ip;
+        w_p = wiq;
+        dim = idx_head_dim;
+    }
+
+    const float x = tid < dim ? in_p[tid] : 0.0f;
+    float ss = x * x;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(ss));
+#endif
+    const float sc = rsqrtf(block_sum(ss, sh) / (float) dim + eps);
+    const float y = tid < dim ? (sc * x * w_p[tid]) : 0.0f;
+    if (tid < rotary_dim) sv[tid] = y;
+    else if (tid < dim) out_p[tid] = y;
+    __syncthreads();
+    if (tid < half_r) {
+        const int pair = tid;
+        float c, s;
+        if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair,
+                                                  c, s))) {
+            const float theta_extrap =
+                (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+            strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                               pair, c, s);
+        }
+        const float a = sv[pair], b = sv[pair + half_r];
+        out_p[pair] = a * c - b * s;
+        out_p[pair + half_r] = a * s + b * c;
+    }
+}
 template <int NH_T>
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -4255,6 +4420,58 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
             in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
             k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
     check("rms_rope_rows");
+}
+void qsa_norm_rope_prefill(const float* q_full, float* q_out, const float* wq, int64_t n_q_heads,
+                           float* k_io, const float* wk, int64_t n_kv_heads, int64_t head_dim,
+                           float* q_idx_io, const float* wiq, int64_t n_idx_heads, int64_t idx_head_dim,
+                           int64_t rotary_dim, int64_t T, float eps, int64_t pos0,
+                           const strata::kernels::RopeScaling& scaling, void* stream) {
+    if (T <= 0) return;
+    const int64_t n_q_active = (q_full != nullptr && q_out != nullptr && wq != nullptr && n_q_heads > 0) ? n_q_heads : 0;
+    const int64_t n_k_active = (k_io != nullptr && wk != nullptr && n_kv_heads > 0) ? n_kv_heads : 0;
+    const int64_t n_idx_active = (q_idx_io != nullptr && wiq != nullptr && n_idx_heads > 0) ? n_idx_heads : 0;
+    const int64_t total_heads = n_q_active + n_k_active + n_idx_active;
+    if (total_heads <= 0) return;
+    if (rotary_dim <= 0 || (rotary_dim & 1) != 0 || rotary_dim > 128 ||
+        ((n_q_active > 0 || n_k_active > 0) && (head_dim < rotary_dim || head_dim > 256)) ||
+        (n_idx_active > 0 && (idx_head_dim < rotary_dim || idx_head_dim > 256))) {
+        std::fprintf(stderr, "prefill qsa_norm_rope_prefill: unsupported dims (head_dim=%lld idx_head_dim=%lld rotary_dim=%lld)\n",
+                     (long long) head_dim, (long long) idx_head_dim, (long long) rotary_dim);
+        std::exit(1);
+    }
+    if (const char* why = strata::kernels::rope_scaling_invalid(scaling)) {
+        std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
+        std::exit(1);
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / (float) rotary_dim);
+    const strata::kernels::RopeKernelArgs k = scaling.kernel_args((int) rotary_dim);
+    const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
+    const bool use_tab = (rt.cos != nullptr && rotary_dim == 64);
+    if (T >= 256) {
+        if (use_tab)
+            qsa_norm_rope_prefill_tok_kernel<true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+                q_full, q_out, wq, n_q_active, k_io, wk, n_k_active, head_dim, q_idx_io, wiq, n_idx_active,
+                idx_head_dim, (int) rotary_dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+        else
+            qsa_norm_rope_prefill_tok_kernel<false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+                q_full, q_out, wq, n_q_active, k_io, wk, n_k_active, head_dim, q_idx_io, wiq, n_idx_active,
+                idx_head_dim, (int) rotary_dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    } else {
+        const dim3 grid((unsigned) T, (unsigned) total_heads);
+        if (use_tab)
+            qsa_norm_rope_prefill_head_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
+                q_full, q_out, wq, n_q_active, k_io, wk, n_k_active, head_dim, q_idx_io, wiq, n_idx_active,
+                idx_head_dim, (int) rotary_dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+        else
+            qsa_norm_rope_prefill_head_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
+                q_full, q_out, wq, n_q_active, k_io, wk, n_k_active, head_dim, q_idx_io, wiq, n_idx_active,
+                idx_head_dim, (int) rotary_dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    }
+    check("qsa_norm_rope_prefill");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     if (g_geom.n_head == 16)

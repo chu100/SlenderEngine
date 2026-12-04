@@ -156,7 +156,9 @@
 #include <unistd.h>
 #include <cerrno>
 #include <sys/stat.h>
-#if !defined(__APPLE__)   // major() / minor(): <sys/types.h> on macOS
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#else   // major() / minor(): <sys/types.h> on macOS
 #include <sys/sysmacros.h>
 #endif
 #endif
@@ -203,6 +205,48 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <set>
 #include <unordered_map>
 #include <vector>
+
+// Resolve the directory containing the running executable (used for auto-discovering data/ assets).
+static std::filesystem::path exe_dir_path() {
+#if defined(_WIN32)
+    char p[4096] = {};
+    const DWORD n = GetModuleFileNameA(nullptr, p, (DWORD) sizeof(p));
+    if (n == 0 || n >= sizeof(p)) return {};
+    return std::filesystem::path(std::string(p, n)).parent_path();
+#elif defined(__APPLE__)
+    char p[4096] = {};
+    uint32_t sz = (uint32_t) sizeof(p);
+    if (_NSGetExecutablePath(p, &sz) != 0) return {};
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(p, ec);
+    return (ec ? std::filesystem::path(p) : canon).parent_path();
+#else
+    char p[4096] = {};
+    const ssize_t n = readlink("/proc/self/exe", p, sizeof(p) - 1);
+    if (n <= 0) return {};
+    p[n] = '\0';
+    return std::filesystem::path(std::string(p, (size_t) n)).parent_path();
+#endif
+}
+
+// Item D2-inplace: true when zero-extra-VRAM in-place Q8_0 bit-plane repacking is requested via
+// STRATA_Q80_BP_HEAD_INPLACE=1 (or STRATA_Q80_BP_HEAD=inplace).
+static bool bitplane_inplace_wanted() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    if (const char* v = std::getenv("STRATA_Q80_BP_HEAD_INPLACE"); v != nullptr && v[0] != '\0') {
+        return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "inplace") == 0;
+    }
+    if (const char* v = std::getenv("STRATA_Q80_BP_HEAD"); v != nullptr && v[0] != '\0') {
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "sidecar") == 0)
+            return false;
+        return true;
+    }
+    // Default ON on CUDA sm_80+: 0 extra weight VRAM, 100% 0-ULP bit-exact argmax, 1.30x faster Q8_0 LM head.
+    return true;
+#endif
+}
 
 // STRATA_DF2_TAP_DUMP=FILE (research, off by default): every prompt tap batch the DFlash2 context takes is appended to FILE as
 // int64 pos0, int64 rows, then rows x floats_per_row float32 (the tap rows [rows][taps][n_embd]), for the layer-major / chunk-major
@@ -808,6 +852,7 @@ struct Options {
     bool no_host_worker = false;
     bool coupled_draft = strata::core::coupled_draft_env(); ///< Coupled draft sampling for MTP drafter under sampling
     bool mmap_experts = false;    ///< R2.1: opt OUT of the resident arena, back to MapViewOfFile
+    std::vector<std::string> ssd_stripe_dirs; ///< Item P5: --ssd-stripe DIR1,DIR2[,...] layer-striped NVMe directories
     std::string shared_expert_arena; ///< Linux: optional file backing for the resident arena shared by processes
     bool resident_cpu_experts = false; ///< mmap-backed static-cache misses copied into ordinary RAM
     /// `--resident-experts` (the low-RAM PC's resident mode, chosen by setup): `--resident-cpu-experts` with the copy
@@ -1380,6 +1425,9 @@ void usage() {
                  "  --mmap-experts       R2.1: opt OUT of the resident expert arena, back to MapViewOfFile.\n"
                  "                       The A/B arm: the mmap's rate depends on the OS page cache holding\n"
                  "                       34 GB, and measured 71.97 vs 34.78 ms/token cold vs warm.\n"
+                 "  --ssd-stripe DIR1,DIR2  Item P5: stripe expert layers across 2+ NVMe/SSD directories (even layers\n"
+                 "                       from DIR1, odd layers from DIR2, matching GGUF shards or experts.bin by\n"
+                 "                       basename with automatic fallback; 2x cold-tail bandwidth without OS RAID-0).\n"
                  "  --shared-expert-arena FILE  Linux: back the resident arena with one MAP_SHARED file.\n"
                  "                       Put this file on /dev/shm, not ordinary SSD storage.\n"
                  "                       A small header binds an existing backing file to the same pack.\n"
@@ -4014,6 +4062,24 @@ int main(int argc, char** argv) {
             o.expert_profile_save_min = std::atof(next("--expert-profile-save-every"));
         else if (a == "--gpu-stages") o.gpu_stages = true;
         else if (a == "--mmap-experts") o.mmap_experts = true;
+        else if (a == "--ssd-stripe") {
+            const std::string spec = next("--ssd-stripe");
+            o.ssd_stripe_dirs.clear();
+            size_t pos = 0;
+            while (pos <= spec.size()) {
+                const size_t comma = spec.find(',', pos);
+                std::string item = comma == std::string::npos ? spec.substr(pos) : spec.substr(pos, comma - pos);
+                while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+                while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+                if (!item.empty()) o.ssd_stripe_dirs.push_back(std::move(item));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            if (o.ssd_stripe_dirs.size() < 2) {
+                std::fprintf(stderr, "strata generate: --ssd-stripe requires at least 2 comma-separated directories (DIR1,DIR2)\n");
+                return 2;
+            }
+        }
         else if (a == "--shared-expert-arena") o.shared_expert_arena = next("--shared-expert-arena");
         else if (a == "--resident-cpu-experts") o.resident_cpu_experts = o.resident_cpu_explicit = true;
         else if (a == "--resident-experts") {
@@ -5325,6 +5391,32 @@ int main(int argc, char** argv) {
                      native_embed.in_vram() ? "in VRAM" : "in mapped host memory",
                      (double) native_embed.bytes() / 1048576.0,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
+    }
+    // Item D3: auto-discover calibrated 40x256 Qwen4-35B-A3B expert profile when --expert-profile was not explicitly passed.
+    if (o.expert_profile.empty() && (o.expert_cache != 0 || o.spec >= 2) && !o.cpu_oracle_q8_0 && !o.no_pool &&
+        g.n_layers == 40 && g.n_expert == 256) {
+        const char* no_auto = std::getenv("STRATA_NO_AUTO_PROFILE");
+        if (no_auto == nullptr || no_auto[0] == '\0' || no_auto[0] == '0') {
+            static constexpr const char* kQwen4Profile = "expert-profile-qwen4-40x256.bin";
+            std::vector<std::filesystem::path> cands;
+            const std::filesystem::path exed = exe_dir_path();
+            if (!exed.empty()) {
+                cands.push_back(exed / kQwen4Profile);
+                cands.push_back(exed / "data" / kQwen4Profile);
+                cands.push_back(exed / ".." / "data" / kQwen4Profile);
+                cands.push_back(exed / ".." / ".." / "data" / kQwen4Profile);
+            }
+            cands.push_back(std::filesystem::path("data") / kQwen4Profile);
+            std::error_code ec;
+            for (const auto& cand : cands) {
+                if (std::filesystem::is_regular_file(cand, ec) && !ec) {
+                    o.expert_profile = cand.lexically_normal().string();
+                    std::fprintf(stderr, "strata generate: auto-loaded Qwen4 40x256 expert profile (%s)\n",
+                                 o.expert_profile.c_str());
+                    break;
+                }
+            }
+        }
     }
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
     // to the expert cache with --native).  `--keep-canonical` loads both, as before.
@@ -7731,6 +7823,11 @@ int main(int argc, char** argv) {
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
     strata::core::MtpDrafter mtp;
+    const bool mtp_ple_prefetch_on = [] {
+        const char* v = std::getenv("STRATA_MTP_PLE_PREFETCH");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    auto mtp_ple_prev = std::make_shared<std::array<int32_t, 2>>(std::array<int32_t, 2>{-1, -1});
 #if defined(STRATA_HAVE_DFLASH2)
     strata::core::Dflash2Drafter df2;   // --draft dflash2
     bool use_df2 = false;
@@ -7846,7 +7943,20 @@ int main(int argc, char** argv) {
         const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
-        if (!o.mtp.empty()) mtp.set_ple_session(&ss);
+        if (!o.mtp.empty()) {
+            mtp.set_ple_session(&ss);
+            // Item D5-wire: speculative background NVMe Engram / PLE row prefetch during MTP drafting.
+            if (mtp_ple_prefetch_on && ss.ple.ready() && ss.ple.table != nullptr) {
+                mtp.set_ple_prefetch([&ss, mtp_ple_prev](int32_t tok) {
+                    if (tok < 0 || !ss.ple.ready() || ss.ple.table == nullptr) return;
+                    uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                    strata::kernels::ngram_rows(&tok, mtp_ple_prev->data(), 1, ss.ple.consts, rows16);
+                    (*mtp_ple_prev)[0] = (*mtp_ple_prev)[1];
+                    (*mtp_ple_prev)[1] = tok;
+                    ss.ple.table->prefetch_rows(rows16);
+                });
+            }
+        }
 #if defined(STRATA_HAVE_DFLASH2)
         if (o.draft == "dflash2") {
             const char* why = o.mtp.empty() && !df2_solo ? "it needs --mtp (the fallback) and --spec 2 or more"
@@ -7944,6 +8054,24 @@ int main(int argc, char** argv) {
                 }
                 d->set_max_drafts(piped_mtp ? pm_drafts : 1);   // the serial windows verify one proposal per slot
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
+                if (mtp_ple_prefetch_on && bslot_ss[0][(size_t) b]->ple.ready() &&
+                    bslot_ss[0][(size_t) b]->ple.table != nullptr) {
+                    strata::core::SessionState* slot_ple_ss = bslot_ss[0][(size_t) b].get();
+                    auto last_seen = std::make_shared<std::array<int32_t, 2>>(std::array<int32_t, 2>{-2, -2});
+                    auto chain_prev = std::make_shared<std::array<int32_t, 2>>(std::array<int32_t, 2>{-1, -1});
+                    d->set_ple_prefetch([slot_ple_ss, last_seen, chain_prev](int32_t tok) {
+                        if (tok < 0 || !slot_ple_ss->ple.ready() || slot_ple_ss->ple.table == nullptr) return;
+                        if (slot_ple_ss->ple_prev[0] != (*last_seen)[0] || slot_ple_ss->ple_prev[1] != (*last_seen)[1]) {
+                            *last_seen = {slot_ple_ss->ple_prev[0], slot_ple_ss->ple_prev[1]};
+                            *chain_prev = *last_seen;
+                        }
+                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                        strata::kernels::ngram_rows(&tok, chain_prev->data(), 1, slot_ple_ss->ple.consts, rows16);
+                        (*chain_prev)[0] = (*chain_prev)[1];
+                        (*chain_prev)[1] = tok;
+                        slot_ple_ss->ple.table->prefetch_rows(rows16);
+                    });
+                }
                 slot_mtp.push_back(std::move(d));
             }
             if (!slot_mtp.empty()) {
@@ -8217,6 +8345,7 @@ int main(int argc, char** argv) {
         // CS-T: a native pack without experts.bin maps the model's GGUF shards instead (native_experts.txt's spans,
         // checked against the files first) - no 30-77 GB copy of the experts on the disk
         src.set_gguf(o.native_preset);
+        if (!o.ssd_stripe_dirs.empty()) src.set_ssd_stripe_dirs(o.ssd_stripe_dirs);
         if (const char* v = std::getenv("STRATA_FETCH_THREADS"); v != nullptr && std::atoi(v) > 0)
             src.set_fetch_threads(std::atoi(v));
         if (!src.open(o.pack, g.n_layers, g.n_expert, err)) {
@@ -8325,6 +8454,8 @@ int main(int argc, char** argv) {
         srcp = &src;
     } else {
         arena_src.set_gguf(o.native_preset);   // plan v0.3 P6: a native pack may take its experts from shard 1
+        if (!o.ssd_stripe_dirs.empty())
+            std::fprintf(stderr, "strata generate: note: --ssd-stripe applies to the file-backed expert tier (--mmap-experts / --resident-budget-gib); all experts are loading into the RAM arena\n");
         // Under WDDM (Windows, WSL2), a multi-GPU run (a layer split, or remote experts) starts with at most 8 GiB of
         // mapped host pages: pinning all of it into two contexts leaves WDDM refusing every later allocation -
         // measured on the 5080 + 3090 rig: cudaMemGetInfo and the next cudaMalloc fail.  Unregistered layers remain
@@ -12690,6 +12821,18 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // Item D2-inplace-wire: zero-extra-VRAM Q8_0 bit-plane LM head repacking, strictly AFTER mtp.bind() & df2.bind().
+        if (bitplane_inplace_wanted()) {
+            strata::core::NativeHead& bp_head = (multi_gpu && last_st != nullptr) ? last_st->head : native_head;
+            if (bp_head.loaded() && bp_head.type() == 8 && !bp_head.bitplane_ready() && !bp_head.on_host()) {
+                const strata::core::OnDevice on_bp(multi_gpu && last_st != nullptr ? last_st->dev : primary_device);
+                std::string bp_err;
+                if (!bp_head.enable_bitplane_inplace(bp_err)) {
+                    std::fprintf(stderr, "strata serve: Q8_0 bit-plane inplace skipped (%s); keeping standard head\n",
+                                 bp_err.c_str());
+                }
+            }
+        }
         // each stage's verifier gets its stage's slot sessions
         if (o.batch > 0) {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -16160,6 +16303,7 @@ int main(int argc, char** argv) {
             }
             if (!mtp_batch_slots.empty()) {
                 const strata::core::OnDevice on_batch_mtp(mtp.device());
+                *mtp_ple_prev = {ss.ple_prev[0], ss.ple_prev[1]};
                 std::vector<int32_t> batch_drafts(mtp_batch_slots.size(), 0);
                 if (!mtp.draft_batch_windows(mtp_batch_slots.data(), (int) mtp_batch_slots.size(),
                                              batch_drafts.data(), err)) {
@@ -18223,7 +18367,15 @@ int main(int argc, char** argv) {
             kv_lend_to(kv_lend_first, false);   // DEC-KV-TAIL: the park and the restore are done; lend past this request
             tr("request", n, geni ? 1 : 0);
             req_times = ReqTimes{};
-            if (use_mtp) mtp.set_prompt_len(n);
+            if (use_mtp) {
+                mtp.set_prompt_len(n);
+                // Item D5-wire: reset/populate dynamic OOV draft vocab from this request's prompt tokens.
+                if (o.batch <= 0) mtp.reset_context_tokens();
+                if (!ids.empty()) {
+                    std::vector<int32_t> prompt32(ids.begin(), ids.end());
+                    mtp.note_context_tokens(prompt32.data(), (int) prompt32.size());
+                }
+            }
             // KVA: the draft layer's first real cell for the state this request continues from (0 for a cold read - the
             // first segment raises it if KVA approximates it - and for any state no KVA read produced)
             if (use_mtp && mtp.cell_floor_enabled())
@@ -21199,6 +21351,7 @@ int main(int argc, char** argv) {
                     ram_bg_job->post(ram_adapt_round);
                 }
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+                *mtp_ple_prev = {ss.ple_prev[0], ss.ple_prev[1]};
                 const bool drafted = !draft_on || done_after_emit ||
                                      (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
                                                                                nullptr, gated_proposal ? &generation : nullptr));
@@ -22425,6 +22578,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        if (use_mtp) {
+            // Item D5-wire: seed dynamic OOV draft vocab from prompt tokens.
+            mtp.reset_context_tokens();
+            if (!o.tokens.empty()) {
+                std::vector<int32_t> prompt32(o.tokens.begin(), o.tokens.end());
+                mtp.note_context_tokens(prompt32.data(), (int) prompt32.size());
+            }
+        }
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && !ver.tapping()) {
             std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
@@ -22452,6 +22613,15 @@ int main(int argc, char** argv) {
             return 1;
         }
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
+        // Item D2-inplace-wire: zero-extra-VRAM Q8_0 bit-plane LM head repacking, strictly AFTER mtp.bind() & df2.bind().
+        if (bitplane_inplace_wanted() && native_head.loaded() && native_head.type() == 8 &&
+            !native_head.bitplane_ready() && !native_head.on_host()) {
+            std::string bp_err;
+            if (!native_head.enable_bitplane_inplace(bp_err)) {
+                std::fprintf(stderr, "strata generate: Q8_0 bit-plane inplace skipped (%s); keeping standard head\n",
+                             bp_err.c_str());
+            }
+        }
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
@@ -22858,6 +23028,7 @@ int main(int argc, char** argv) {
         strata::core::gated::Packet proposal;
         {   // Non-native prefill already emitted x; draft_first(cell=p-1) samples at p.
             const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p, o.max_context);
+            *mtp_ple_prev = {ss.ple_prev[0], ss.ple_prev[1]};
             if (use_mtp && !first_window &&
                 !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
                                  nullptr, gated_proposal ? &generation : nullptr)) {
@@ -22996,6 +23167,7 @@ int main(int argc, char** argv) {
                 return true;
             }
 #endif
+            *mtp_ple_prev = {ss.ple_prev[0], ss.ple_prev[1]};
             return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
                                   nullptr, gated_proposal ? &generation : nullptr);
         };

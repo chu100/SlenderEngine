@@ -1207,13 +1207,14 @@ __device__ __forceinline__ void tr4x4(uint32_t w0, uint32_t w1, uint32_t w2, uin
 template <int G>
 struct Smem3 {
     int8_t kv[4][2][CH2][64];   // warp, K/V, cell, 64 dims in 16-byte pieces XOR-swizzled by the cell
-    float sc[4][2][CH2];        // warp, K/V scale of the cell for the warp's group
-    float part[4][G][CH2 + 1];  // q.k per dim group (the G head rows)
-    float p[G][CH2 + 1];
+    uint16_t sc[4][2][CH2];     // warp, K/V FP16 scale of the cell for the warp's group (bit-exact on widen)
+    float part[4][G][CH2 + 1];  // q.k per dim group; part[0] holds softmax probabilities p after softmax
     float alpha[16];
     float lsum[16];
     float mrow[16];
 };
+static_assert(sizeof(Smem3<8>) <= 21504 && sizeof(Smem3<12>) <= 24576,
+              "Smem3 fits <= 24 KiB per block (2-3 blocks/SM on sm_86/sm_89/sm_120)");
 
 template <int G, bool GATE = false>
 __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
@@ -1237,15 +1238,15 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     const int dim0 = warp * 64;
     if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
 
-    // q: rows gid / gid + 8 (heads; 12..15 are pad), this warp's 64 dims as the A fragments of two k-steps of 32,
-    // three 8-bit parts with a scale per (row, 64-dim group)
+    // q: rows gid / gid + 8 (heads; G..15 are pad), this warp's 64 dims as the A fragments of two k-steps of 32,
+    // three 8-bit parts with a scale per (row, 64-dim group). One row-half at a time cuts prologue peak regs (-16).
     uint32_t qa[3][2][4];
     float qinv[2];
     {
-        float x[2][2][2][4];   // [row half][k-step][k half][4 dims]
-        float mx[2] = {0.0f, 0.0f};
 #pragma unroll
         for (int rh = 0; rh < 2; ++rh) {
+            float x[2][2][4];   // [k-step][k half][4 dims]
+            float mx = 0.0f;
             const int row = gid + rh * 8;
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks)
@@ -1253,30 +1254,26 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                 for (int kh = 0; kh < 2; ++kh) {
                     float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
                     if (row < G) v = *reinterpret_cast<const float4*>(q + (size_t) row * HD + dim0 + ks * 32 + kh * 16 + tig * 4);
-                    x[rh][ks][kh][0] = v.x; x[rh][ks][kh][1] = v.y; x[rh][ks][kh][2] = v.z; x[rh][ks][kh][3] = v.w;
-                    mx[rh] = fmaxf(mx[rh], fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+                    x[ks][kh][0] = v.x; x[ks][kh][1] = v.y; x[ks][kh][2] = v.z; x[ks][kh][3] = v.w;
+                    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
                 }
 #pragma unroll
-            for (int o = 1; o < 4; o <<= 1) mx[rh] = fmaxf(mx[rh], __shfl_xor_sync(0xffffffffu, mx[rh], o));
+            for (int o = 1; o < 4; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float up = mx > 0.0f ? 127.0f / mx : 0.0f;
+            qinv[rh] = mx * (1.0f / 127.0f);
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+#pragma unroll
+                for (int kh = 0; kh < 2; ++kh) {
+                    const int r = (kh << 1) | rh;
+                    int hh[4], ll[4], mm[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) split3(x[ks][kh][e] * up, hh[e], ll[e], mm[e]);
+                    qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                    qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                    qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                }
         }
-        float up[2];
-#pragma unroll
-        for (int rh = 0; rh < 2; ++rh) {
-            up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
-            qinv[rh] = mx[rh] * (1.0f / 127.0f);
-        }
-#pragma unroll
-        for (int ks = 0; ks < 2; ++ks)
-#pragma unroll
-            for (int r = 0; r < 4; ++r) {   // a0: row gid, k 0..15 half; a1: row gid + 8; a2: row gid, k 16..31; a3
-                const int rh = r & 1, kh = r >> 1;
-                int hh[4], ll[4], mm[4];
-#pragma unroll
-                for (int e = 0; e < 4; ++e) split3(x[rh][ks][kh][e] * up[rh], hh[e], ll[e], mm[e]);
-                qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
-                qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
-                qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
-            }
     }
 
     const int n_chunks = (n + CH2 - 1) / CH2;
@@ -1298,7 +1295,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
             cp_async16(&S.kv[warp][kv][0][0] + swz(cell, pc * 16), pool + off, ok);
         }
         const uint16_t* sc = kv == 0 ? p.k_scale : p.v_scale;
-        S.sc[warp][kv][lane] = r >= 0 ? __half2float(__ushort_as_half(__ldg(sc + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+        S.sc[warp][kv][lane] = r >= 0 ? __ldg(sc + r * (HD / KV_Q8_GROUP) + warp) : (uint16_t) 0;
     };
     long long r_nxt = row_of(cell_of(lane));   // chunk 0
     issue(r_nxt, 0);
@@ -1335,7 +1332,8 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                 imma16832_us(cm, qa[2][ks], b);
             }
             const int c = nt * 8 + 2 * tig;
-            const float s0 = S.sc[warp][0][c], s1 = S.sc[warp][0][c + 1];
+            const float s0 = __half2float(__ushort_as_half(S.sc[warp][0][c]));
+            const float s1 = __half2float(__ushort_as_half(S.sc[warp][0][c + 1]));
             S.part[warp][gid][c] = join3(ch[0], cl[0], cm[0]) * qinv[0] * s0;
             S.part[warp][gid][c + 1] = join3(ch[1], cl[1], cm[1]) * qinv[0] * s1;
             if constexpr (G > 8) {
@@ -1368,7 +1366,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
-                S.p[r][sub * 4 + j] = e;
+                S.part[0][r][sub * 4 + j] = e;
                 sum += e;
             }
 #pragma unroll
@@ -1385,38 +1383,39 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
         cp_async_wait1();   // V(ci) is in (pending: K(ci + 1))
         __syncwarp();
         // p.v over this warp's 64 dims: A = p * v_scale (rows gid / gid + 8, k = the chunk's 32 cells) in three parts
-        // scaled per row; B = V (k = cells, n-tile j column n = dim n * 8 + j)
+        // scaled per row; B = V (k = cells, n-tile j column n = dim n * 8 + j). One row-half at a time (-8 peak regs).
         {
             uint32_t pa[3][4];
             float pinv[2];
-            {   // a scale per row: a chunk whose p are all small still gets its 24 bits (one per warp and chunk lost
-                // ~3x of the accuracy against FP64)
-                float a[4][4], mx[2] = {0.0f, 0.0f};
-#pragma unroll
-                for (int r = 0; r < 4; ++r) {   // a0: row gid, cells tig * 4 ..; a1: row gid + 8; a2 / a3: cells 16 + ...
-                    const int row = gid + (r & 1) * 8, cb = (r >> 1) * 16 + tig * 4;
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        a[r][e] = row < G ? S.p[row][cb + e] * S.sc[warp][1][cb + e] : 0.0f;
-                        mx[r & 1] = fmaxf(mx[r & 1], a[r][e]);
-                    }
-                }
-                float up[2];
+            {
 #pragma unroll
                 for (int rh = 0; rh < 2; ++rh) {
+                    float a[2][4], mx = 0.0f;
+                    const int row = gid + rh * 8;
 #pragma unroll
-                    for (int o = 1; o < 4; o <<= 1) mx[rh] = fmaxf(mx[rh], __shfl_xor_sync(0xffffffffu, mx[rh], o));
-                    up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
-                    pinv[rh] = mx[rh] * (1.0f / 127.0f);
-                }
+                    for (int kh = 0; kh < 2; ++kh) {
+                        const int cb = kh * 16 + tig * 4;
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    int hh[4], ll[4], mm[4];
+                        for (int e = 0; e < 4; ++e) {
+                            const float vs = __half2float(__ushort_as_half(S.sc[warp][1][cb + e]));
+                            a[kh][e] = row < G ? S.part[0][row][cb + e] * vs : 0.0f;
+                            mx = fmaxf(mx, a[kh][e]);
+                        }
+                    }
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) split3(a[r][e] * up[r & 1], hh[e], ll[e], mm[e]);
-                    pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
-                    pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
-                    pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    for (int o = 1; o < 4; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                    const float up = mx > 0.0f ? 127.0f / mx : 0.0f;
+                    pinv[rh] = mx * (1.0f / 127.0f);
+#pragma unroll
+                    for (int kh = 0; kh < 2; ++kh) {
+                        const int r = (kh << 1) | rh;
+                        int hh[4], ll[4], mm[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) split3(a[kh][e] * up, hh[e], ll[e], mm[e]);
+                        pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                        pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                        pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    }
                 }
             }
             // B: this thread's 8 dims (gid * 8 .. + 7) of cells tig * 4 .. + 3 (b0) and 16 + tig * 4 .. + 3 (b1)
@@ -1452,6 +1451,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
         }
         r_nxt = row_of(cell_nn);
         cell_nn = cell_of((ci + 3) * CH2 + lane);
+        if (more) __syncthreads();  // all warps finished reading part[0] (p) before next chunk writes part[0]
     }
     __syncthreads();
     const float l0 = S.lsum[gid], l1 = (G > 8 && gid + 8 < G) ? S.lsum[gid + 8] : 0.0f;
@@ -1502,8 +1502,10 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
             cudaGetLastError();
             return false;
         }
-        // the shared-memory side of the L1 split as large as it goes, so three blocks fit an SM
-        cudaFuncSetAttribute(prompt_attn_i8v3_kernel<G, GATE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        // Leave 64 KiB for L1 cache when 3 blocks fit inside 64 KiB SMEM (G=8: 3 * 20.8 KiB <= 64 KiB);
+        // otherwise request 100 KiB SMEM so 3 blocks still fit concurrently on sm_86/sm_89/sm_120.
+        const int carveout = (bytes * 3 <= 65536) ? 60 : 100;
+        cudaFuncSetAttribute(prompt_attn_i8v3_kernel<G, GATE>, cudaFuncAttributePreferredSharedMemoryCarveout, carveout);
         cudaGetLastError();
         attr[dev] = true;
     }
@@ -1530,11 +1532,13 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 // Pairs adjacent queries (q0, q1) into the 16 rows of m16n8k32 (rows 0..7 = q0's 8 heads, rows 8..15 = q1's 8 heads),
 // merges their sorted sparse KV selections on the fly into 32-cell union chunks with per-query 32-bit membership masks,
 // loads each shared int8 KV cell ONCE into SMEM via cp.async, and evaluates both queries in the same IMMA instructions.
+// Tightened SMEM (25.2 KiB): scales stored as raw FP16 (`uint16_t`), softmax `p` aliases `part[0]`, and union
+// staging `buf0`/`buf1` aliases `part[1]` (only live inside `produce_union`, strictly disjoint from `part` / `p`).
+// 2 blocks/SM = 50.5 KiB (<= 64 KiB), 3 blocks/SM = 75.7 KiB (<= 100 KiB on sm_86/sm_89/sm_120).
 struct Smem3_2Q {
     int8_t kv[4][2][CH2][64];     // warp, K/V, cell, 64 dims in 16-byte pieces XOR-swizzled by cell
-    float sc[4][2][CH2];          // warp, K/V scale of the cell for the warp's group
-    float part[4][16][CH2 + 1];   // q.k per dim group (rows 0..7 = q0, rows 8..15 = q1)
-    float p[16][CH2 + 1];         // softmax probabilities (rows 0..7 = q0, rows 8..15 = q1)
+    uint16_t sc[4][2][CH2];       // warp, K/V FP16 scale of the cell for the warp's group
+    float part[4][16][CH2 + 1];   // q.k per dim group; part[0] holds p after softmax; part[1] holds buf0/buf1 in union
     float alpha[16];
     float lsum[16];
     float mrow[16];
@@ -1544,8 +1548,9 @@ struct Smem3_2Q {
     uint32_t u_valid[2];          // resident-page bitmask (row >= 0)
     int u_cnt[2];                 // valid union cell count (0..CH2)
     int u_i0, u_i1;               // merge cursors into ids0 / ids1
-    int buf0[CH2], buf1[CH2];     // cooperative staging for upcoming sorted ids
 };
+static_assert(sizeof(Smem3_2Q) <= 26624,
+              "Smem3_2Q fits <= 26 KiB per block (2-3 blocks/SM on sm_86/sm_89/sm_120)");
 
 template <bool GATE = false>
 __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const float* __restrict__ q, QsaAttnPools p,
@@ -1575,14 +1580,14 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
     if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
     if (t == 0) { S.u_i0 = 0; S.u_i1 = 0; S.u_cnt[0] = 0; S.u_cnt[1] = 0; S.u_valid[0] = 0u; S.u_valid[1] = 0u; }
 
-    // Pack q0 (rows 0..7) and q1 (rows 8..15) into m16n8k32 A fragments (3x8-bit split per head, 64-dim group)
+    // Pack q0 (rows 0..7) and q1 (rows 8..15) into m16n8k32 A fragments (one row-half at a time: -16 peak regs)
     uint32_t qa[3][2][4];
     float qinv[2];
     {
-        float x[2][2][2][4];
-        float mx[2] = {0.0f, 0.0f};
 #pragma unroll
         for (int rh = 0; rh < 2; ++rh) {
+            float x[2][2][4];
+            float mx = 0.0f;
             const float* qp = (rh == 0) ? q0_ptr : q1_ptr;
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks)
@@ -1591,30 +1596,26 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
                     float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
                     if (qp != nullptr)
                         v = *reinterpret_cast<const float4*>(qp + (size_t) gid * HD + dim0 + ks * 32 + kh * 16 + tig * 4);
-                    x[rh][ks][kh][0] = v.x; x[rh][ks][kh][1] = v.y; x[rh][ks][kh][2] = v.z; x[rh][ks][kh][3] = v.w;
-                    mx[rh] = fmaxf(mx[rh], fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+                    x[ks][kh][0] = v.x; x[ks][kh][1] = v.y; x[ks][kh][2] = v.z; x[ks][kh][3] = v.w;
+                    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
                 }
 #pragma unroll
-            for (int o = 1; o < 4; o <<= 1) mx[rh] = fmaxf(mx[rh], __shfl_xor_sync(0xffffffffu, mx[rh], o));
+            for (int o = 1; o < 4; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float up = mx > 0.0f ? 127.0f / mx : 0.0f;
+            qinv[rh] = mx * (1.0f / 127.0f);
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+#pragma unroll
+                for (int kh = 0; kh < 2; ++kh) {
+                    const int r = (kh << 1) | rh;
+                    int hh[4], ll[4], mm[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) split3(x[ks][kh][e] * up, hh[e], ll[e], mm[e]);
+                    qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                    qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                    qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                }
         }
-        float up[2];
-#pragma unroll
-        for (int rh = 0; rh < 2; ++rh) {
-            up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
-            qinv[rh] = mx[rh] * (1.0f / 127.0f);
-        }
-#pragma unroll
-        for (int ks = 0; ks < 2; ++ks)
-#pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const int rh = r & 1, kh = r >> 1;
-                int hh[4], ll[4], mm[4];
-#pragma unroll
-                for (int e = 0; e < 4; ++e) split3(x[rh][ks][kh][e] * up[rh], hh[e], ll[e], mm[e]);
-                qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
-                qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
-                qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
-            }
     }
 
     auto row_of = [&](int cell) -> long long {
@@ -1633,17 +1634,20 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
             cp_async16(&S.kv[warp][kv][0][0] + swz(cell, pc * 16), pool + off, ok);
         }
         const uint16_t* sc = kv == 0 ? p.k_scale : p.v_scale;
-        S.sc[warp][kv][lane] = r >= 0 ? __half2float(__ushort_as_half(__ldg(sc + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+        S.sc[warp][kv][lane] = r >= 0 ? __ldg(sc + r * (HD / KV_Q8_GROUP) + warp) : (uint16_t) 0;
     };
     // Cooperative 2-pointer union merge of sorted ids0[u_i0..] and ids1[u_i1..] into stage (<= 32 unique cells)
+    // Uses S.part[1] as scratch for buf0/buf1 (disjoint from q.k/p.v lifetime).
+    int* const buf0 = reinterpret_cast<int*>(&S.part[1][0][0]);
+    int* const buf1 = buf0 + CH2;
     auto produce_union = [&](int stage) {
         if (t < CH2) {
             const int p0 = S.u_i0 + t;
-            S.buf0[t] = (p0 < n0) ? __ldg(ids0 + p0) : 0x7fffffff;
+            buf0[t] = (p0 < n0) ? __ldg(ids0 + p0) : 0x7fffffff;
         } else if (t < 2 * CH2) {
             const int k = t - CH2;
             const int p1 = S.u_i1 + k;
-            S.buf1[k] = (has_q1 && p1 < n1) ? __ldg(ids1 + p1) : 0x7fffffff;
+            buf1[k] = (has_q1 && p1 < n1) ? __ldg(ids1 + p1) : 0x7fffffff;
         }
         __syncthreads();
         if (t == 0) {
@@ -1651,15 +1655,15 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
             uint32_t m0 = 0u, m1 = 0u;
             const int rem0 = n0 - S.u_i0;
             const int rem1 = has_q1 ? (n1 - S.u_i1) : 0;
-            int v0 = (a < rem0) ? S.buf0[a] : 0x7fffffff;
-            int v1 = (b < rem1) ? S.buf1[b] : 0x7fffffff;
+            int v0 = (a < rem0) ? buf0[a] : 0x7fffffff;
+            int v1 = (b < rem1) ? buf1[b] : 0x7fffffff;
             while (cnt < CH2 && (a < rem0 || b < rem1)) {
                 const int mn = v0 < v1 ? v0 : v1;
                 const bool take0 = (a < rem0) && (v0 == mn);
                 const bool take1 = (b < rem1) && (v1 == mn);
                 S.u_cell[stage][cnt] = mn;
-                if (take0) { m0 |= (1u << cnt); ++a; v0 = (a < rem0 && a < CH2) ? S.buf0[a] : 0x7fffffff; }
-                if (take1) { m1 |= (1u << cnt); ++b; v1 = (b < rem1 && b < CH2) ? S.buf1[b] : 0x7fffffff; }
+                if (take0) { m0 |= (1u << cnt); ++a; v0 = (a < rem0 && a < CH2) ? buf0[a] : 0x7fffffff; }
+                if (take1) { m1 |= (1u << cnt); ++b; v1 = (b < rem1 && b < CH2) ? buf1[b] : 0x7fffffff; }
                 ++cnt;
             }
             for (int k = cnt; k < CH2; ++k) S.u_cell[stage][k] = -1;
@@ -1719,7 +1723,8 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
                 imma16832_us(cm, qa[2][ks], b);
             }
             const int c = nt * 8 + 2 * tig;
-            const float s0 = S.sc[warp][0][c], s1 = S.sc[warp][0][c + 1];
+            const float s0 = __half2float(__ushort_as_half(S.sc[warp][0][c]));
+            const float s1 = __half2float(__ushort_as_half(S.sc[warp][0][c + 1]));
             S.part[warp][gid][c] = join3(ch[0], cl[0], cm[0]) * qinv[0] * s0;
             S.part[warp][gid][c + 1] = join3(ch[1], cl[1], cm[1]) * qinv[0] * s1;
             S.part[warp][gid + 8][c] = join3(ch[2], cl[2], cm[2]) * qinv[1] * s0;
@@ -1729,7 +1734,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
         if (more) issue(r_nxt, 0);
         cp_async_commit();
         __syncthreads();
-        // Online softmax over all 16 rows (all 4 warps active: rows 0..7 = q0 masked by m0, rows 8..15 = q1 masked by m1)
+        // Online softmax over all 16 rows (rows 0..7 = q0 masked by m0, rows 8..15 = q1 masked by m1); writes p into part[0]
         {
             const int r = t >> 3, sub = t & 7;
             const uint32_t mask = (r < 8) ? m0 : m1;
@@ -1750,7 +1755,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
-                S.p[r][sub * 4 + j] = e;
+                S.part[0][r][sub * 4 + j] = e;
                 sum += e;
             }
 #pragma unroll
@@ -1766,37 +1771,39 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
         __syncthreads();
         cp_async_wait1();   // V(ci) ready (K(ci + 1) pending)
         __syncwarp();
-        // P @ V over this warp's 64 dims for both q0 and q1 together
+        // P @ V over this warp's 64 dims for both q0 and q1 together (one row-half at a time: -8 peak regs)
         {
             uint32_t pa[3][4];
             float pinv[2];
             {
-                float a[4][4], mx[2] = {0.0f, 0.0f};
-#pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    const int row = gid + (r & 1) * 8, cb = (r >> 1) * 16 + tig * 4;
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        a[r][e] = S.p[row][cb + e] * S.sc[warp][1][cb + e];
-                        mx[r & 1] = fmaxf(mx[r & 1], a[r][e]);
-                    }
-                }
-                float up[2];
 #pragma unroll
                 for (int rh = 0; rh < 2; ++rh) {
+                    float a[2][4], mx = 0.0f;
+                    const int row = gid + rh * 8;
 #pragma unroll
-                    for (int o = 1; o < 4; o <<= 1) mx[rh] = fmaxf(mx[rh], __shfl_xor_sync(0xffffffffu, mx[rh], o));
-                    up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
-                    pinv[rh] = mx[rh] * (1.0f / 127.0f);
-                }
+                    for (int kh = 0; kh < 2; ++kh) {
+                        const int cb = kh * 16 + tig * 4;
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    int hh[4], ll[4], mm[4];
+                        for (int e = 0; e < 4; ++e) {
+                            const float vs = __half2float(__ushort_as_half(S.sc[warp][1][cb + e]));
+                            a[kh][e] = S.part[0][row][cb + e] * vs;
+                            mx = fmaxf(mx, a[kh][e]);
+                        }
+                    }
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) split3(a[r][e] * up[r & 1], hh[e], ll[e], mm[e]);
-                    pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
-                    pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
-                    pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    for (int o = 1; o < 4; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                    const float up = mx > 0.0f ? 127.0f / mx : 0.0f;
+                    pinv[rh] = mx * (1.0f / 127.0f);
+#pragma unroll
+                    for (int kh = 0; kh < 2; ++kh) {
+                        const int r = (kh << 1) | rh;
+                        int hh[4], ll[4], mm[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) split3(a[kh][e] * up, hh[e], ll[e], mm[e]);
+                        pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                        pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                        pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    }
                 }
             }
             uint32_t bv[2][8];

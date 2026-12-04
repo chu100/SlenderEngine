@@ -887,6 +887,13 @@ public:
     bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
     /// CS-T: the --native shard (native_experts.txt names the other files beside it); see `open`.
     void set_gguf(const std::string& native) { gguf_ = native; }
+    /// Item P5: Native Dual-SSD (or N-way) layer striping (`--ssd-stripe DIR1,DIR2[,...]`).
+    /// When 2+ directories are supplied, layer `l` resolves its GGUF shard or `experts.bin` by basename in
+    /// `dirs[l % dirs.size()]` (falling back cleanly to the original path if absent or mismatched) and opens a
+    /// dedicated file descriptor / DirectFile handle per `(drive, shard)` so even and odd layers stream
+    /// concurrently across independent NVMe drives with zero lock contention.
+    void set_ssd_stripe_dirs(const std::vector<std::string>& dirs);
+    const std::vector<std::string>& ssd_stripe_dirs() const { return ssd_stripe_dirs_; }
     /// STRATA_NUMA_SPLIT: files the engine read at start outside this source (the pack's dense.bin, the MTP head),
     /// whose cached pages the placement's drop gives back too.  Set BEFORE `pin_cache_complement`.
     void set_extra_drop_files(std::vector<std::string> paths) { extra_drop_files_ = std::move(paths); }
@@ -1305,11 +1312,13 @@ private:
     std::vector<void*> direct_;               ///< #286: per file, an unbuffered handle (Windows) or O_DIRECT fd (Linux)
     void* direct_mirror_ = nullptr;           ///< Windows, STRATA_EXPERTS_MIRROR: experts.bin's copy on another drive; each read is split between the two
     std::vector<int> role_file_;              ///< 3 x n_layers: index into maps_ / direct_
+    std::vector<int> layer_file_;             ///< Item P5: experts.bin stripe mode: per-layer index into paths_ / direct_ / io_fds_
     /// blobs assembled in the stage buffers (`blob` hands those out): the GGUF in place, or any unbuffered source
     bool staged() const { return !role_ptr_.empty() || !direct_.empty() || io_pf_; }
     static constexpr uint64_t kNoComplement = detail::kNoCacheComplement;
     // ---- CS-T: the GGUF shards in place
     std::string gguf_;
+    std::vector<std::string> ssd_stripe_dirs_;    ///< Item P5: --ssd-stripe DIR1,DIR2[,...]
     std::vector<std::string> extra_drop_files_;   ///< set_extra_drop_files
     struct Map {
         const uint8_t* base = nullptr;

@@ -1585,6 +1585,58 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             return;
         }
     }
+    // Direct zero-scratch INT8 Tensor-Core GEMM for GGML Q4_K (12), Q5_K (13), Q6_K (14) on CUDA sm_80+
+    // (STRATA_PF_KQ_TC=0 opts out; default ON). Runs before w16_ and side_scratch_ to preserve gemm_w16_parity.
+    static const bool kq_tc_on = [] {
+        const char* v = std::getenv("STRATA_PF_KQ_TC");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (kq_tc_on && (ggml_type == 12 || ggml_type == 13 || ggml_type == 14) &&
+        beta == 0.0f && (ldx == 0 || ldx == K) &&
+        T >= 32 && N >= 64 && (N % 64) == 0 && K >= 256 && (K % 256) == 0 &&
+        T <= INT_MAX && N <= INT_MAX && K <= INT_MAX &&
+        ((uintptr_t) W_blocks & 15u) == 0 && ((uintptr_t) X & 7u) == 0 &&
+        scratch_ != nullptr && scratch_elems_ > 0 &&
+        strata::kernels::q8tc::available()) {
+        const int64_t ldy_eff = ldy > 0 ? ldy : N;
+        const bool need_sum = (ggml_type == 12 || ggml_type == 13);
+        const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
+        const size_t min_act = need_sum ? strata::kernels::q8tc::act_bytes_kq(1, (int) K)
+                                        : strata::kernels::q8tc::act_bytes(1, (int) K);
+        if (ldy_eff <= INT_MAX && scratch_bytes >= min_act) {
+            const size_t need_all = need_sum ? strata::kernels::q8tc::act_bytes_kq((int) T, (int) K)
+                                             : strata::kernels::q8tc::act_bytes((int) T, (int) K);
+            if (need_all <= scratch_bytes) {
+                if (need_sum) strata::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
+                else strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
+                strata::kernels::q8tc::gemm_kq(ggml_type, W_blocks, scratch_, Y, (int) T, (int) N, (int) K,
+                                               (int) ldy_eff, stream_);
+            } else {
+                const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float) * (need_sum ? 2u : 1u);
+                int64_t max_t = (int64_t) (scratch_bytes / per_tok);
+                if (max_t > T) max_t = T;
+                auto req_bytes = [&](int64_t tt) {
+                    return need_sum ? strata::kernels::q8tc::act_bytes_kq((int) tt, (int) K)
+                                    : strata::kernels::q8tc::act_bytes((int) tt, (int) K);
+                };
+                while (max_t > 1 && req_bytes(max_t) > scratch_bytes) --max_t;
+                if (max_t >= 128) max_t = (max_t / 128) * 128;
+                else if (max_t >= 64) max_t = (max_t / 64) * 64;
+                if (max_t < 1) max_t = 1;
+                for (int64_t t0 = 0; t0 < T; t0 += max_t) {
+                    const int64_t chunk = (T - t0 < max_t) ? (T - t0) : max_t;
+                    if (need_sum)
+                        strata::kernels::q8tc::quantize_act_f16_kq(X + t0 * K, scratch_, (int) chunk, (int) K, stream_);
+                    else
+                        strata::kernels::q8tc::quantize_act_f16(X + t0 * K, scratch_, (int) chunk, (int) K, stream_);
+                    strata::kernels::q8tc::gemm_kq(ggml_type, W_blocks, scratch_, Y + t0 * ldy_eff,
+                                                   (int) chunk, (int) N, (int) K, (int) ldy_eff, stream_);
+                }
+            }
+            if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+            return;
+        }
+    }
 #endif
 #ifndef STRATA_USE_HIP
     // The FP16 weight kept on the device after its first dequant.  NOT bit-exact against the uncached sliced form on every

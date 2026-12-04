@@ -1095,7 +1095,10 @@ int FileExpertSource::spans(int64_t layer, int64_t expert, Span* out) const {
     }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return 0;
-    out[0] = {b, layer_blob_bytes_[(size_t) layer], io_fds_.empty() ? -1 : io_fds_[0], (uint64_t) (b - base_), 0};
+    const size_t f = (!layer_file_.empty() && (size_t) layer < layer_file_.size())
+                         ? (size_t) layer_file_[(size_t) layer]
+                         : 0;
+    out[0] = {b, layer_blob_bytes_[(size_t) layer], f < io_fds_.size() ? io_fds_[f] : -1, (uint64_t) (b - base_), 0};
     return 1;
 }
 
@@ -1450,6 +1453,13 @@ const uint8_t* FileExpertSource::io_blob(int64_t layer, int64_t expert) {
     return staged_blob(layer, expert);
 }
 
+void FileExpertSource::set_ssd_stripe_dirs(const std::vector<std::string>& dirs) {
+    ssd_stripe_dirs_.clear();
+    for (const std::string& d : dirs) {
+        if (!d.empty()) ssd_stripe_dirs_.push_back(d);
+    }
+}
+
 bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
     close();
     if (n_layers <= 0 || n_expert <= 0) { err = "FileExpertSource: the geometry is empty"; return false; }
@@ -1618,6 +1628,48 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     mapped_bytes_ = want;
     layer_offsets_ = std::move(layer_offsets);
     layer_blob_bytes_ = std::move(layer_blob_bytes);
+    if (ssd_stripe_dirs_.size() >= 2) {
+        const size_t nd = ssd_stripe_dirs_.size();
+        paths_.clear();
+        paths_.reserve(nd);
+        std::vector<bool> drive_hit(nd, false);
+        for (size_t d = 0; d < nd; ++d) {
+            std::error_code ec;
+            const std::filesystem::path cand = std::filesystem::path(ssd_stripe_dirs_[d]) / "experts.bin";
+            if (std::filesystem::is_regular_file(cand, ec) && !ec &&
+                std::filesystem::file_size(cand, ec) == want && !ec) {
+                paths_.push_back(cand.string());
+                drive_hit[d] = true;
+            } else {
+                paths_.push_back(path);
+            }
+        }
+        layer_file_.resize((size_t) n_layers);
+        std::vector<int64_t> drive_layers(nd, 0);
+        int64_t fallback_layers = 0;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const size_t d = (size_t) (l % (int64_t) nd);
+            layer_file_[(size_t) l] = (int) d;
+            if (drive_hit[d]) ++drive_layers[d];
+            else ++fallback_layers;
+        }
+        if (nd == 2) {
+            std::fprintf(stderr, "FileExpertSource: dual-SSD stripe: %lld even layers -> %s, %lld odd layers -> %s",
+                         (long long) drive_layers[0], drive_hit[0] ? ssd_stripe_dirs_[0].c_str() : path.c_str(),
+                         (long long) drive_layers[1], drive_hit[1] ? ssd_stripe_dirs_[1].c_str() : path.c_str());
+            if (fallback_layers > 0)
+                std::fprintf(stderr, " (%lld fallback layers -> %s)", (long long) fallback_layers, path.c_str());
+            std::fprintf(stderr, "\n");
+        } else {
+            std::fprintf(stderr, "FileExpertSource: %zu-way SSD stripe (experts.bin):", nd);
+            for (size_t d = 0; d < nd; ++d)
+                std::fprintf(stderr, "%s drive %zu (%lld layers) -> %s", d ? "," : "", d,
+                             (long long) drive_layers[d], drive_hit[d] ? ssd_stripe_dirs_[d].c_str() : path.c_str());
+            if (fallback_layers > 0)
+                std::fprintf(stderr, " (%lld fallback layers)", (long long) fallback_layers);
+            std::fprintf(stderr, "\n");
+        }
+    }
     record_inputs(path, gguf_, layout, false);
     return true;
 }
@@ -1685,6 +1737,7 @@ void FileExpertSource::close() {
     role_ptr_.clear();
     role_bytes_.clear();
     role_file_.clear();
+    layer_file_.clear();
     paths_.clear();
     for (void* h : direct_) close_direct(h);
     direct_.clear();
@@ -1774,18 +1827,44 @@ bool FileExpertSource::open_gguf(std::string& err) {
     if (!check_experts_gguf(gguf_, lay, err)) { err = "FileExpertSource: " + err; return false; }
     const size_t cut = gguf_.find_last_of("/\\");
     const std::string dir = cut == std::string::npos ? std::string() : gguf_.substr(0, cut + 1);
-    std::map<std::string, size_t> index;
+    const size_t n_stripes = ssd_stripe_dirs_.size() >= 2 ? ssd_stripe_dirs_.size() : 0;
+    std::map<std::pair<size_t, std::string>, size_t> index;
+    std::map<std::string, uint64_t> orig_sizes;
+    std::vector<int64_t> stripe_layers(n_stripes, 0);
+    int64_t fallback_layers = 0;
     role_ptr_.assign((size_t) (3 * n_layers_), nullptr);
     role_bytes_.assign((size_t) (3 * n_layers_), 0);
     role_file_.assign((size_t) (3 * n_layers_), 0);
     for (int64_t l = 0; l < n_layers_; ++l) {
         const auto& fm = lay.fmt[(size_t) l];
         const uint64_t per[3] = {fm.up_off, fm.up_off, lay.bytes[(size_t) l] - fm.down_off};
+        const size_t drive = n_stripes >= 2 ? (size_t) (l % (int64_t) n_stripes) : 0;
+        bool layer_striped = (n_stripes >= 2);
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * l + r);
-            const std::string path = lay.gguf_file.size() > i && !lay.gguf_file[i].empty() ? dir + lay.gguf_file[i]
-                                                                                            : gguf_;
-            auto it = index.find(path);
+            const std::string orig_path = lay.gguf_file.size() > i && !lay.gguf_file[i].empty() ? dir + lay.gguf_file[i]
+                                                                                                 : gguf_;
+            std::string path = orig_path;
+            if (n_stripes >= 2) {
+                auto osz_it = orig_sizes.find(orig_path);
+                if (osz_it == orig_sizes.end()) {
+                    std::error_code ec;
+                    const uint64_t sz = std::filesystem::file_size(orig_path, ec);
+                    osz_it = orig_sizes.emplace(orig_path, ec ? 0ull : sz).first;
+                }
+                const std::filesystem::path base_name = std::filesystem::path(orig_path).filename();
+                const std::filesystem::path cand = std::filesystem::path(ssd_stripe_dirs_[drive]) / base_name;
+                std::error_code ec;
+                const bool cand_ok = std::filesystem::is_regular_file(cand, ec) && !ec &&
+                                     (osz_it->second == 0 || (std::filesystem::file_size(cand, ec) == osz_it->second && !ec));
+                if (cand_ok) {
+                    path = cand.string();
+                } else {
+                    layer_striped = false;
+                }
+            }
+            const std::pair<size_t, std::string> key{drive, path};
+            auto it = index.find(key);
             if (it == index.end()) {
                 Map m;
 #if defined(_WIN32)
@@ -1828,7 +1907,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
 #endif
                 maps_.push_back(m);
                 paths_.push_back(path);
-                it = index.emplace(path, maps_.size() - 1).first;
+                it = index.emplace(key, maps_.size() - 1).first;
             }
             const Map& m = maps_[it->second];
             role_file_[i] = (int) it->second;
@@ -1840,6 +1919,27 @@ bool FileExpertSource::open_gguf(std::string& err) {
             role_ptr_[i] = m.base + (size_t) at;
             role_bytes_[i] = per[r];
         }
+        if (n_stripes >= 2) {
+            if (layer_striped) ++stripe_layers[drive];
+            else ++fallback_layers;
+        }
+    }
+    if (n_stripes == 2) {
+        std::fprintf(stderr, "FileExpertSource: dual-SSD stripe: %lld even layers -> %s, %lld odd layers -> %s (%zu shard handles",
+                     (long long) stripe_layers[0], ssd_stripe_dirs_[0].c_str(),
+                     (long long) stripe_layers[1], ssd_stripe_dirs_[1].c_str(), maps_.size());
+        if (fallback_layers > 0)
+            std::fprintf(stderr, ", %lld fallback layers -> original shards", (long long) fallback_layers);
+        std::fprintf(stderr, ")\n");
+    } else if (n_stripes > 2) {
+        std::fprintf(stderr, "FileExpertSource: %zu-way SSD stripe:", n_stripes);
+        for (size_t d = 0; d < n_stripes; ++d)
+            std::fprintf(stderr, "%s drive %zu (%lld layers) -> %s", d ? "," : "", d,
+                         (long long) stripe_layers[d], ssd_stripe_dirs_[d].c_str());
+        std::fprintf(stderr, " (%zu shard handles", maps_.size());
+        if (fallback_layers > 0)
+            std::fprintf(stderr, ", %lld fallback layers", (long long) fallback_layers);
+        std::fprintf(stderr, ")\n");
     }
     base_ = maps_.front().base;       // "opened"; mapped_blob answers nullptr in this mode
     warm_stamp_.reset(new std::atomic<uint32_t>[(size_t) (n_layers_ * n_expert_)]());
@@ -3160,7 +3260,10 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t off = layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per;
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
             const bool in_place = f.in_place && ((uintptr_t) f.dst - (uintptr_t) (off - a0)) % kSector == 0;
-            sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0, in_place});
+            const int file_idx = (!layer_file_.empty() && (size_t) f.layer < layer_file_.size())
+                                     ? layer_file_[(size_t) f.layer]
+                                     : 0;
+            sc.win.push_back({file_idx, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0, in_place});
             continue;
         }
         uint64_t at = 0;
@@ -3401,7 +3504,10 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t per = layer_blob_bytes_[(size_t) f.layer];
             const uint64_t off = layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per;
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0});
+            const int file_idx = (!layer_file_.empty() && (size_t) f.layer < layer_file_.size())
+                                     ? layer_file_[(size_t) f.layer]
+                                     : 0;
+            sc.win.push_back({file_idx, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0});
             continue;
         }
         uint64_t at = 0;

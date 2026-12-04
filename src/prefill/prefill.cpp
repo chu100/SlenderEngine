@@ -209,6 +209,12 @@ bool ple_copy_stream_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PLE_COPY_STREAM"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// STRATA_PF_PLE_ASYNC (default 1, =0 disables): double-buffered asynchronous PLE/Engram gather on a helper thread
+// overlapping chunk i+1's host gather with chunk i's GPU layers (0-ULP identical rows).
+bool ple_async_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_PLE_ASYNC"); return !(v != nullptr && v[0] == '0'); }();
+    return on;
+}
 }  // namespace
 namespace strata::prefill {
 namespace {
@@ -661,6 +667,12 @@ inline bool qsa_fuse_gate() {
 }
 inline bool qsa_fuse_nr() {
     static const bool v = [] { const char* e = std::getenv("STRATA_QSA_FUSE_NR"); return !(e != nullptr && e[0] == '0'); }();
+    return v;
+}
+// STRATA_PF_QSA_FUSE_NR (default 1, =0 falls back to 3x rms_rope_rows): fuses QSA split_q + RMSNorm + partial RoPE
+// for Q, K, and Indexer Q into a single kernel launch (qsa_norm_rope_prefill, bit-identical to rms_rope_rows).
+inline bool pf_qsa_fuse_nr() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_QSA_FUSE_NR"); return !(e != nullptr && e[0] == '0'); }();
     return v;
 }
 inline bool cvec_fuse() {
@@ -3570,7 +3582,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * D + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
+    const bool ple_async = ple_async_on();
+    int ple_dev = 0;
+    (void) cudaGetDevice(&ple_dev);
+    auto ple_gather = [&m, &ss, tokens, n, prev0, C, ple_dev](int64_t c0, int buf, std::string& e,
+                                                              bool wait_copied = false) -> bool {
         const int64_t T = std::min(C, n - c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
@@ -3580,6 +3596,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         m.ple_rows[buf].data() + t * strata::kernels::PLE_N_HEADS);
             pv[0] = pv[1];
             pv[1] = tok;
+        }
+        // Wait for any prior H2D upload of staging buffer `buf` on the helper thread (after ngram_rows, before
+        // overwriting ple_emb_host[buf]) so the main thread never stalls before launching layer 1.
+        if (wait_copied) {
+            if (cudaSetDevice(ple_dev) != cudaSuccess ||
+                cudaEventSynchronize(m.ple_copied[buf]) != cudaSuccess) {
+                e = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
         }
         // STRATA_PLE_COMPACT=1: the raw rows (1,440 bytes a token instead of 10,240 floats' bytes) into the same pinned
         // buffer; ple_land uploads them and dequantizes on the device
@@ -3764,10 +3789,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
-        if (ple_on && !ple_next.valid())
+        if (ple_on && ple_async && !ple_next.valid())
             ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
                 strata::aux_cpus::pin_current_thread();
-                return ple_gather(c0, b, ple_next_err);
+                return ple_gather(c0, b, ple_next_err, false);
             });
         bool ple_pending = ple_on;
         // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
@@ -3775,9 +3800,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (!ple_pending) return true;
             ple_pending = false;
             const auto tp = Clock::now();
-            if (!ple_next.get()) {
-                err = ple_next_err;
-                return false;
+            if (ple_async) {
+                if (!ple_next.get()) {
+                    err = ple_next_err;
+                    return false;
+                }
+            } else {
+                if (!ple_gather(c0, ple_buf, err, c0 > 0)) return false;
             }
             // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
             const size_t ple_rb = (ss.ple.table != nullptr && ss.ple.table->is_open())
@@ -3810,15 +3839,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
             }
-            if (c0 + C < n) {
-                // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
-                if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
-                    err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
-                    return false;
-                }
+            if (ple_async && c0 + C < n) {
                 ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
-                    return ple_gather(c1, b, ple_next_err);
+                    return ple_gather(c1, b, ple_next_err, true);
                 });
             }
             ple_buf ^= 1;
@@ -4458,7 +4482,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     pt.mark(kPfQsaPrep, cs);
-                    if (qsa_fuse_nr()) {
+                    const bool pf_qsa_fused = qsa_fuse_nr() && pf_qsa_fuse_nr();
+                    if (pf_qsa_fused) {
+                        qsa_norm_rope_prefill(kva_state_only ? nullptr : m.Qf, kva_state_only ? nullptr : m.q,
+                                              kva_state_only ? nullptr : (const float*) wqn->data, NH,
+                                              m.Kc, (const float*) wkn->data, 2, 256,
+                                              kva_state_only ? nullptr : m.q_idx,
+                                              kva_state_only ? nullptr : (const float*) wiqn->data, 4, 128,
+                                              64, T, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                    } else if (qsa_fuse_nr()) {
                         rms_rope_rows(m.Kc, 512, 256, m.Kc, 512, (const float*) wkn->data, T, 2, 256, EPS, p0, strata::kernels::rope_scaling(), m.cs);
                     } else {
                         rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
@@ -4530,19 +4562,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
-                    if (qsa_fuse_nr()) {
-                        rms_rope_rows(m.Qf, NH * 512, 512, m.q, QDIM, (const float*) wqn->data, T, NH, 256, EPS, p0, strata::kernels::rope_scaling(), m.cs);
-                    } else {
-                        split_q(m.Qf, m.q, T, m.cs);
-                        rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, m.cs);
-                        rope(m.q, T, NH, 256, QDIM, p0, strata::kernels::rope_scaling(), m.cs);
+                    if (!pf_qsa_fused) {
+                        if (qsa_fuse_nr()) {
+                            rms_rope_rows(m.Qf, NH * 512, 512, m.q, QDIM, (const float*) wqn->data, T, NH, 256, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                        } else {
+                            split_q(m.Qf, m.q, T, m.cs);
+                            rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, m.cs);
+                            rope(m.q, T, NH, 256, QDIM, p0, strata::kernels::rope_scaling(), m.cs);
+                        }
                     }
                     if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
-                    if (qsa_fuse_nr()) {
-                        rms_rope_rows(m.q_idx, 512, 128, m.q_idx, 512, (const float*) wiqn->data, T, 4, 128, EPS, p0, strata::kernels::rope_scaling(), m.cs);
-                    } else {
-                        rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
-                        rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), m.cs);
+                    if (!pf_qsa_fused) {
+                        if (qsa_fuse_nr()) {
+                            rms_rope_rows(m.q_idx, 512, 128, m.q_idx, 512, (const float*) wiqn->data, T, 4, 128, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                        } else {
+                            rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
+                            rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), m.cs);
+                        }
                     }
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
@@ -4703,7 +4739,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!told) {
                             told = true;
                             std::fprintf(stderr, "strata prefill: QSA layers: norm + rope in one pass %s, attention gate in the attention epilogue %s\n",
-                                         qsa_fuse_nr() ? "on" : "off", gated ? "on" : "off");
+                                         pf_qsa_fused ? "fused-1x" : (qsa_fuse_nr() ? "on" : "off"), gated ? "on" : "off");
                         }
                     }
                     // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
@@ -7226,7 +7262,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const std::array<int32_t, 2> prev_none{-1, -1};
     (void) prev_none;
     std::vector<std::array<int32_t, 2>> prev0s = prevs;
-    auto ple_gather = [&m, &segs, &ss_of, &prev0s, &sub_at](int64_t gi, int buf, std::string& e) -> bool {
+    const bool ple_async = ple_async_on();
+    int ple_dev = 0;
+    (void) cudaGetDevice(&ple_dev);
+    auto ple_gather = [&m, &segs, &ss_of, &prev0s, &sub_at, ple_dev](int64_t gi, int buf, std::string& e,
+                                                                     bool wait_copied = false) -> bool {
         const LmSub& sb = sub_at(gi);
         const int64_t* tokens = segs[(size_t) sb.seg].tokens;
         core::SessionState* ssq = ss_of((size_t) sb.seg);
@@ -7241,6 +7281,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             pv[0] = pv[1];
             pv[1] = tok;
         }
+        if (wait_copied) {
+            if (cudaSetDevice(ple_dev) != cudaSuccess ||
+                cudaEventSynchronize(m.ple_copied[buf]) != cudaSuccess) {
+                e = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
         return m.ss->ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
     };
     std::string ple_next_err;
@@ -7248,7 +7295,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     int ple_buf = 0;
     auto ple_land = [&](int64_t gi, int64_t T) -> bool {
         const auto tp = Clock::now();
-        if (!ple_next.get()) { err = ple_next_err; return false; }
+        if (ple_async) {
+            if (!ple_next.get()) { err = ple_next_err; return false; }
+        } else {
+            if (!ple_gather(gi, ple_buf, err, gi > 0)) return false;
+        }
         // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
         if ((m.ple_pageable[ple_buf].empty()
                  ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, cs)
@@ -7257,14 +7308,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-        if (gi + 1 < (int64_t) flat.size()) {
-            if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
-                err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
+        if (ple_async && gi + 1 < (int64_t) flat.size()) {
             ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = gi + 1, b = ple_buf ^ 1] {
                 strata::aux_cpus::pin_current_thread();
-                return ple_gather(c1, b, ple_next_err);
+                return ple_gather(c1, b, ple_next_err, true);
             });
         }
         ple_buf ^= 1;
@@ -7866,10 +7913,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     for (int64_t t = 0; !batched && t < T; ++t)
                         if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, cs, err)) return false;
                     gr_broadcast(m.emb, m.R, T, cs);
-                    if (ple_on && !ple_next.valid())
+                    if (ple_on && ple_async && !ple_next.valid())
                         ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, gi, b = ple_buf] {
                             strata::aux_cpus::pin_current_thread();
-                            return ple_gather(gi, b, ple_next_err);
+                            return ple_gather(gi, b, ple_next_err, false);
                         });
                     {
                         std::array<int32_t, 2>& pvv = prevs[(size_t) sub.seg];
@@ -8086,7 +8133,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                        if (qsa_fuse_nr()) {
+                        const bool pf_qsa_fused = qsa_fuse_nr() && pf_qsa_fuse_nr();
+                        if (pf_qsa_fused) {
+                            qsa_norm_rope_prefill(m.Qf, m.q, (const float*) wqn->data, NH,
+                                                  m.Kc, (const float*) wkn->data, 2, 256,
+                                                  m.q_idx, (const float*) wiqn->data, 4, 128,
+                                                  64, T, EPS, p0, strata::kernels::rope_scaling(), cs);
+                        } else if (qsa_fuse_nr()) {
                             rms_rope_rows(m.Kc, 512, 256, m.Kc, 512, (const float*) wkn->data, T, 2, 256, EPS, p0, strata::kernels::rope_scaling(), cs);
                         } else {
                             rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, cs);
@@ -8143,19 +8196,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                     core::qsa_kv_format(st), p0 / s.page_size,
                                                                     (p0 + T + s.page_size - 1) / s.page_size, s, cs);
                         }
-                        if (qsa_fuse_nr()) {
-                            rms_rope_rows(m.Qf, NH * 512, 512, m.q, QDIM, (const float*) wqn->data, T, NH, 256, EPS, p0, strata::kernels::rope_scaling(), cs);
-                        } else {
-                            split_q(m.Qf, m.q, T, cs);
-                            rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, cs);
-                            rope(m.q, T, NH, 256, QDIM, p0, strata::kernels::rope_scaling(), cs);
+                        if (!pf_qsa_fused) {
+                            if (qsa_fuse_nr()) {
+                                rms_rope_rows(m.Qf, NH * 512, 512, m.q, QDIM, (const float*) wqn->data, T, NH, 256, EPS, p0, strata::kernels::rope_scaling(), cs);
+                            } else {
+                                split_q(m.Qf, m.q, T, cs);
+                                rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, cs);
+                                rope(m.q, T, NH, 256, QDIM, p0, strata::kernels::rope_scaling(), cs);
+                            }
                         }
                         if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * NH, cs);
-                        if (qsa_fuse_nr()) {
-                            rms_rope_rows(m.q_idx, 512, 128, m.q_idx, 512, (const float*) wiqn->data, T, 4, 128, EPS, p0, strata::kernels::rope_scaling(), cs);
-                        } else {
-                            rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, cs);
-                            rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), cs);
+                        if (!pf_qsa_fused) {
+                            if (qsa_fuse_nr()) {
+                                rms_rope_rows(m.q_idx, 512, 128, m.q_idx, 512, (const float*) wiqn->data, T, 4, 128, EPS, p0, strata::kernels::rope_scaling(), cs);
+                            } else {
+                                rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, cs);
+                                rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), cs);
+                            }
                         }
                         const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                         pt.mark(kPfQsaIdx, cs);

@@ -803,6 +803,11 @@ private:
     cudaEvent_t ev_la_plan_done_ = nullptr;
     void upload_host_expert_ptrs();
     void ensure_lookahead_alloc();
+
+    // Queue 11B (Item D2-wire): 0-ULP bit-plane Q8_0 greedy head in captured graphs + lazy full-logits materialization
+    bool bp_head_used_[strata::kernels::kVerifyLongT + 1] = {};
+    mutable bool head_logits_materialized_ = true;
+    bool materialize_head_logits(int T, bool sync, std::string& err) const;
 };
 
 }  // namespace strata::core
