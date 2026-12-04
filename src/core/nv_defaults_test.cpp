@@ -55,16 +55,29 @@ int main() {
     put("STRATA_SM121_PERF", "1");
     CHECK(nv_default_env(12, 1, false).size() == 5);
     unset("STRATA_SM121_PERF");
-    // the other cards: sm_120 (RTX 50) and sm_100 get nothing from this file; the sm_86 / sm_60 tables are unchanged by the flag
+    // sm_120 (RTX 50 Blackwell): 9 audited 0-ULP / fork-verified switches; STRATA_DEFAULTS=026 and STRATA_SM120_PERF=0 empty it
+    unset("STRATA_SM120_PERF");
+    unset("STRATA_NV_DEFAULTS");
+    {
+        const auto t = nv_default_env(12, 0, false);
+        CHECK(t.size() == 9);
+        CHECK(find(t, "STRATA_SPEC_COST") && *find(t, "STRATA_SPEC_COST") == "1");
+        CHECK(find(t, "STRATA_GDN_TC") && *find(t, "STRATA_GDN_TC") == "1");
+        CHECK(find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
+    }
+    CHECK(nv_default_env(12, 0, true).empty());
+    put("STRATA_SM120_PERF", "0");
     CHECK(nv_default_env(12, 0, false).empty());
+    unset("STRATA_SM120_PERF");
     CHECK(nv_default_env(10, 0, false).empty());
     CHECK(nv_default_env(7, 5, false).empty());
-    // sm_89 (RTX 40): the exact kernels, without the sm_86 table's adaptive-tier timing switches; STRATA_SM89_PERF=0 empties it
+    // sm_89 (RTX 40): 7 exact sm_86 kernels + 9 audited decode/prefill switches; STRATA_SM89_PERF=0 empties it
     unset("STRATA_SM89_PERF");
     {
         const auto t = nv_default_env(8, 9, false);
-        CHECK(t.size() == 7);
+        CHECK(t.size() == 16);
         CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
+        CHECK(find(t, "STRATA_GDN_TC") && *find(t, "STRATA_GDN_TC") == "1");
         CHECK(!find(t, "STRATA_ADAPT_NOWAIT") && !find(t, "STRATA_ADAPT_LAG"));
     }
     put("STRATA_SM89_PERF", "0");
@@ -93,7 +106,7 @@ int main() {
     CHECK(nv_kq_default_env(12, 0, false).empty());    // its own off switch
     unset("STRATA_NV_KQ_DEFAULT");
     // the other tables are unchanged by it
-    CHECK(nv_default_env(12, 0, false).empty());
+    CHECK(nv_default_env(12, 0, false).size() == 9);
     // round 0212: the NVIDIA prompt-chunk ceiling of a bare `--prefill auto` (nv_chunk.hpp)
     CHECK(nv_chunk_ceiling(nullptr, false) == 32768);
     CHECK(nv_chunk_ceiling("1", false) == 32768);

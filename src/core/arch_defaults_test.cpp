@@ -488,11 +488,11 @@ int main() {
         CHECK(route_prior_resolve("0", false, false, 12.0 * GiB) == 0.0f);
         CHECK(route_prior_resolve("", false, false, 12.0 * GiB) == 0.0f);           // set but empty reads as 0, as atof always did here
         CHECK(route_prior_resolve("off", false, false, 12.0 * GiB) == 0.0f);
-        // the stream-split hyper-connection read: a discrete 12.0 card above 13 GiB (RTX PRO 5000 72 GB, RTX 5090 32 GB), nothing else
+        // the stream-split hyper-connection read: any discrete 12.0 card (0 extra VRAM, so 8/12 GB cards get it too)
         CHECK(gr_v3_default(false, 12, 0, false, 72.0 * GiB));
         CHECK(gr_v3_default(false, 12, 0, false, 31.4 * GiB));              // RTX 5090
-        CHECK(!gr_v3_default(false, 12, 0, false, 11.9 * GiB));             // RTX 5070 12 GB: streams most experts, unmeasured
-        CHECK(gr_v3_default(false, 12, 0, false, 15.6 * GiB));               // a 16 GB sm_120 card (RTX 5060 Ti / 5070 Ti): above 13 GiB, on (unmeasured size, same arch)
+        CHECK(gr_v3_default(false, 12, 0, false, 11.9 * GiB));              // RTX 5070 12 GB: 0 extra VRAM, on
+        CHECK(gr_v3_default(false, 12, 0, false, 15.6 * GiB));              // RTX 5060 Ti / 5070 Ti 16 GB: on
         CHECK(!gr_v3_default(false, 8, 6, false, 15.7 * GiB));              // 2x RTX A4000 (sm_86): measured -3.0% / -5.9%
         CHECK(!gr_v3_default(false, 8, 6, false, 72.0 * GiB));              // any sm_86
         CHECK(!gr_v3_default(false, 8, 9, false, 24.0 * GiB));              // sm_89

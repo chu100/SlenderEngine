@@ -455,6 +455,42 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     if (scratch_ || arena_ || hc_arena_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
+        std::vector<WeightRef*> hc_published;
+        std::vector<void**> hc_scratch_published;
+        bool committed = false;
+        struct RollbackGuard {
+            NativeDense* self;
+            std::vector<WeightRef*>& hc_pub;
+            std::vector<void**>& scratch_pub;
+            bool& committed;
+            ~RollbackGuard() {
+                if (committed) return;
+                for (WeightRef* r : hc_pub) r->hc_q8 = nullptr;
+                for (void** s : scratch_pub) *s = nullptr;
+                for (void* p : self->weights_) if (!in_arena(p)) cudaFree(p);
+                self->weights_.clear();
+                if (self->arena_ != nullptr) {
+                    {
+                        std::lock_guard<std::mutex> lk(g_arena_mu);
+                        g_arenas.erase(std::remove(g_arenas.begin(), g_arenas.end(),
+                                                   std::make_pair((uintptr_t) self->arena_, (uintptr_t) self->arena_ + (uintptr_t) self->arena_bytes_)), g_arenas.end());
+                    }
+                    cudaFree(self->arena_);
+                    self->arena_ = nullptr;
+                    self->arena_bytes_ = 0;
+                }
+                if (self->hc_arena_ != nullptr) {
+                    {
+                        std::lock_guard<std::mutex> lk(g_arena_mu);
+                        g_arenas.erase(std::remove(g_arenas.begin(), g_arenas.end(),
+                                                   std::make_pair((uintptr_t) self->hc_arena_, (uintptr_t) self->hc_arena_ + (uintptr_t) self->hc_arena_bytes_)), g_arenas.end());
+                    }
+                    cudaFree(self->hc_arena_);
+                    self->hc_arena_ = nullptr;
+                    self->hc_arena_bytes_ = 0;
+                }
+            }
+        } rollback{this, hc_published, hc_scratch_published, committed};
         std::vector<Pending> pending;
         std::set<std::string> seen;
         int max_in = 0;
@@ -526,7 +562,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 if (want_hc_q8) {
                     for (const auto& tensor : gguf.tensors()) {
-                        if (is_mtp_layer(tensor.name, trunk_layers)) continue;
+                        if (outside(tensor.name) || !in_range(tensor.name)) continue;
                         std::string down_name, inject_name;
                         if (split_hc_down_inject_names(tensor.name, down_name, inject_name)) {
                             if (tensor.type != 8 || tensor.shape.size() != 2) continue;
@@ -580,7 +616,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             if (want_hc_q8) {
                 for (const auto& [name, ref] : table.table_) {
-                    if (ref.hc_q8 != nullptr || hc_pre_seen.count(name) || name.rfind("blk.", 0) != 0 || !in_range(name) ||
+                    if (ref.hc_q8 != nullptr || hc_pre_seen.count(name) || name.rfind("blk.", 0) != 0 || outside(name) || !in_range(name) ||
                         !hc_q8_name(name) || !(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
                     const bool skipped = ref.data == nullptr;
                     if (skipped && ref.resident) continue;
@@ -640,6 +676,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense (STRATA_HC_Q8) upload " + label; return false;
             }
             ref.hc_q8 = p.get();
+            hc_published.push_back(&ref);
             weights_.push_back(p.release());
             hc_q8_bytes += bytes;
             if (!carved) allocated += alloc_bytes(bytes);
@@ -839,7 +876,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             if (want_hc_q8)
                 for (const auto& tensor : gguf.tensors()) {
-                    if (is_mtp_layer(tensor.name, trunk_layers)) continue;
+                    if (outside(tensor.name) || !in_range(tensor.name)) continue;
                     std::string down_name, inject_name;
                     if (split_hc_down_inject_names(tensor.name, down_name, inject_name)) {
                         if (tensor.type != 8 || tensor.shape.size() != 2) continue;
@@ -885,7 +922,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // inject rows stay bf16 (82 KB), the final mixer stays bf16 (it runs once a window).
             uint64_t made = 0;
             for (auto& [name, ref] : table.table_) {
-                if (ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range(name) ||
+                if (ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || outside(name) || !in_range(name) ||
                     !hc_q8_name(name) || !(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
                 const bool skipped = ref.data == nullptr;
                 if (skipped && ref.resident) continue;
@@ -909,6 +946,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) ref.data, (uint8_t*) p.get(), (int64_t) nb, nullptr);
                 }
                 ref.hc_q8 = p.get();
+                hc_published.push_back(&ref);
                 weights_.push_back(p.release());
                 hc_q8_bytes += bytes;
                 if (!carved) allocated += alloc_bytes(bytes);
@@ -934,6 +972,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         void* raw = b.release();
                         weights_.push_back(raw);
                         g_hc_scratch[dev][c][i] = raw;
+                        hc_scratch_published.push_back(&g_hc_scratch[dev][c][i]);
                         if (!carved) allocated += alloc_bytes(scratch_bytes);
                     }
                 for (int i = 0; i < 2; ++i)
@@ -988,6 +1027,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (want_hc_q8)
             std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
                          (double) hc_q8_bytes / 1073741824.0);
+        committed = true;
         return true;
     } catch (const std::exception& error) {
         err = std::string("native dense: ") + error.what();

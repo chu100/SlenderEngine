@@ -372,6 +372,24 @@ constexpr const char* kRequiredQ8[] = {
     "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
     "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
 
+// Interleaved q8_1 scratch appended inside xq_ (256-byte aligned, depends only on model geometry so shared slot
+// drafters compute the exact same offset without changing MtpDrafter's header layout).
+size_t mtp_xq_il_offset(const ModelGeometry& g) {
+    const uint64_t N = (uint64_t) g.n_embd, NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim;
+    const uint64_t sh_ff = (uint64_t) (g.n_ff_shexp > 0 ? g.n_ff_shexp : g.n_ff);
+    const size_t xq_front = strata::kernels::native_q8_1_bytes((int) N, (int) strata::kernels::kVerifyNarrowT);
+    const size_t xq_rest = strata::kernels::native_q8_1_bytes((int) std::max<uint64_t>(NH * HD, sh_ff), 1);
+    return (std::max(xq_front, xq_rest) + 255) & ~size_t(255);
+}
+
+bool mtp_mmvq_il_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVQ_IL");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
 }  // namespace
 
 MtpDrafter::~MtpDrafter() {
@@ -1091,9 +1109,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(HC);
             lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(N);
             xn_ = hn_;   // hn_ is dead after fc_hidden + add_streams_broadcast, before any fused_gr_read_multi
-            const size_t xq_front = strata::kernels::native_q8_1_bytes((int) N, (int) std::max<uint64_t>(8, T));
-            const size_t xq_rest = strata::kernels::native_q8_1_bytes((int) std::max<uint64_t>(NH * HD, sh_ff), 1);
-            xq_ = b.take<uint8_t>(std::max(xq_front, xq_rest));
+            const size_t xq_base = mtp_xq_il_offset(g);
+            const size_t xil_bytes = strata::kernels::native_q8_1_il_bytes((int) N, (int) strata::kernels::kVerifyNarrowT);
+            xq_ = b.take<uint8_t>(xq_base + xil_bytes);
             qfull_ = b.take<float>(NH * 2 * HD); qcur_ = b.take<float>(NH * HD);
             kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
             attn_ = b.take<float>(NH * HD); attn32_ = b.take<float>(NH * HD);
@@ -1591,6 +1609,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         dhead_type_ = shared->dhead_type_;   // the subset's type (the main head's, or Q4_0): -1 failed every --batch-mtp step
         dvocab_ = shared->dvocab_;
         n_dvocab_ = shared->n_dvocab_;
+        dvocab_host_ = shared->dvocab_host_;
         owns_draft_head_ = false;
     }
     // the draft head's token subset, when tools/draft_vocab.py wrote one
@@ -1890,9 +1909,25 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
+        uint8_t* const xil = xq_ + mtp_xq_il_offset(g);
+        const bool mmvq_il = mtp_mmvq_il_on();
+        auto mm_front = [&](int wtype, const void* wptr, float* out, int n_in, int n_out, int nc, bool& il_ready) {
+            if (mmvq_il && native_mmvq_il_supported(wtype, nc, n_out)) {
+                if (!il_ready && nc >= 2) {
+                    native_q8_1_interleave(xq_, xil, n_in, nc, cs);
+                    il_ready = true;
+                }
+                native_mmvq_il(wtype, wptr, xq_, xil, out, n_in, n_out, nc, cs);
+            } else {
+                native_mmvq(wtype, wptr, xq_, out, n_in, n_out, nc, cs);
+            }
+        };
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
-        native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
+        {
+            bool il_emb = false;
+            mm_front(wt_fc_embedding, wp_fc_embedding, e2_, (int) N, (int) N, T, il_emb);
+        }
         g_mp.stamp(1, cs);
         if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
             native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
@@ -1901,7 +1936,8 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
-            native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+            bool il_hid = false;
+            mm_front(wt_fc_hidden, wp_fc_hidden, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, il_hid);
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         g_mp.stamp(2, cs);
@@ -1935,8 +1971,11 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         g_mp.stamp(3, cs);
         // ---- attention: K/V into the layer's own cache
         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        {
+            bool il_kv = false;
+            mm_front(wt_k_proj, wp_k_proj, kcur_, (int) N, (int) (NKV * HD), T, il_kv);
+            mm_front(wt_v_proj, wp_v_proj, vcur_, (int) N, (int) (NKV * HD), T, il_kv);
+        }
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
         // (every row is independent; the rope keeps its per-token positions). STRATA_NO_BATCH_KV_STEP=1 appends per token.
         static const bool no_batch_kv = [] {

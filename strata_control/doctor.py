@@ -23,7 +23,7 @@ PATH_FLAGS = {
     "--native": "file",
     "--ple-gguf": "file",
     "--expert-profile": "file",
-    "--mtp": "directory",
+    "--mtp": "directory_or_gguf",
     "--control-vector-scaled": "file_with_scale",
 }
 MONITOR_TEXTUAL_VERSION = "8.2.8"
@@ -57,10 +57,19 @@ def _item(name: str, path: Path, kind: str, *, required: bool = True) -> dict:
     try:
         if kind == "file":
             valid = path.is_file() and path.stat().st_size > 0
+        elif kind == "directory_or_gguf":
+            if path.suffix.lower() == ".gguf" and path.is_file():
+                valid = path.stat().st_size > 0
+                kind = "file"
+            else:
+                valid = path.is_dir()
+                kind = "file" if (not valid and path.suffix.lower() == ".gguf") else "directory"
         else:
             valid = path.is_dir()
     except OSError:
         valid = False
+        if kind == "directory_or_gguf":
+            kind = "file" if path.suffix.lower() == ".gguf" else "directory"
     return {"name": name, "status": "ok" if valid else ("missing" if required else "optional_missing"),
             "path": str(path), "kind": kind, "required": required}
 

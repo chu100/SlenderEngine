@@ -251,6 +251,7 @@ elseif(STRATA_ENABLE_CUDA)
     if(_base STREQUAL "native" OR _base STREQUAL "all" OR _base STREQUAL "all-major")
       continue()
     endif()
+    string(REGEX REPLACE "[a-zA-Z]+$" "" _base "${_base}")  # 120a / 90a / 100f -> 120 / 90 / 100 for numeric checks
     # STRATA_EXPERIMENTAL_SM60: a Pascal (sm_60, GP100-class) or Volta (sm_70, V100 / Titan V, #236) build.
     # These sit below every architecture the kernels were written for, so two intrinsics are replaced below
     # their arch - `__dp4a` (6.1+) and `__nanosleep` (7.0+) - in include/strata/kernels/dp4a.hpp, which is

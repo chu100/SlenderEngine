@@ -240,8 +240,8 @@ public:
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
     bool commit_slot_prefixes(const int* keep, std::string& err);
-    /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
-    void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
+    /// Bound the captured batch graph pairs (LRU) for --batch and --batch-mtp, where slot combinations / rotation make many row layouts. 0 = unbounded.
+    void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; if (next_) next_->set_batch_graph_limit(n); }
 
     // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP
     // [base, base + S) is launched on ONE stage with its commit right behind it on the stage's stream (a batch window
@@ -476,9 +476,14 @@ private:
     std::vector<float*> slot_bias_dev_;                  ///< per slot: its logit bias on the device (null = none)
     std::vector<std::vector<int32_t>> slot_tail_;        ///< per slot: its reply tail for the penalty window (set_slot_history)
     int32_t* slot_hist_d_ = nullptr;                     ///< the penalty-history rows of the current batch window (device)
+    int32_t* slot_hist_h_ = nullptr;                     ///< pinned host staging buffer for slot_hist_d_ (CUDA / HIP)
     size_t slot_hist_cap_ = 0;
+    std::vector<int32_t> slot_hist_hrows_;               ///< reusable fallback host staging buffer (Metal / pinned OOM)
+    std::vector<const int32_t*> slot_tails_ptrs_;        ///< reusable per-slot tail pointers for slot_penalty_rows
+    std::vector<int64_t> slot_tails_lens_;               ///< reusable per-slot tail lengths for slot_penalty_rows
+    bool prepare_slot_history(int S, int& hist_stride, std::string& err);
     bool sample_rows(int S, std::string& err);
-    int slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows, std::string& err);   ///< the sampled slots' rows of the last batch window
+    int slot_row_draw(int t, int hist_stride, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen) const;   ///< one row's draw inputs from the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot

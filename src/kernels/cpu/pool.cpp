@@ -386,6 +386,11 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
             for (const auto& c : descs)
                 if (c.lps[0] == topo.host_core) {
                     if (c.lps.size() > 1) topo.host_sibling = c.lps[1];
+                    // Exclude the host core's own SMT sibling(s) from worker_cores so workers never share the
+                    // host GPU-doorbell thread's physical core when --pool-workers > p_cores - 1.
+                    for (size_t s = 1; s < c.lps.size(); ++s) {
+                        p_siblings.erase(std::remove(p_siblings.begin(), p_siblings.end(), c.lps[s]), p_siblings.end());
+                    }
                     break;
                 }
         }
@@ -559,6 +564,20 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         topo.host_core = p_primaries.front();
         p_primaries.erase(p_primaries.begin());
         topo.host_sibling = sibling_of(topo.host_core);
+        // Exclude the host core's own SMT sibling(s) from worker_cores so workers never share the host
+        // GPU-doorbell thread's physical core when --pool-workers > p_cores - 1.
+        long h_pkg = -1, h_core = -1;
+        for (const auto& cl : all_cpus)
+            if (cl.cpu == topo.host_core) { h_pkg = cl.pkg; h_core = cl.core; break; }
+        if (h_pkg >= 0 && h_core >= 0) {
+            p_siblings.erase(std::remove_if(p_siblings.begin(), p_siblings.end(), [&](int cpu) {
+                for (const auto& cl : all_cpus)
+                    if (cl.cpu == cpu) return cl.pkg == h_pkg && cl.core == h_core;
+                return false;
+            }), p_siblings.end());
+        } else if (topo.host_sibling >= 0) {
+            p_siblings.erase(std::remove(p_siblings.begin(), p_siblings.end(), topo.host_sibling), p_siblings.end());
+        }
     }
 
     for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
@@ -745,7 +764,10 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     pt_on_ = std::getenv("STRATA_POOL_PHASE_TIMING") != nullptr;
-    if (const char* fz = std::getenv("STRATA_POOL_FUSED")) fused_on_ = std::strcmp(fz, "1") == 0;
+    {
+        const char* fz = std::getenv("STRATA_POOL_FUSED");
+        fused_on_ = (fz == nullptr || fz[0] == '\0') ? true : (std::atoi(fz) != 0);
+    }
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));

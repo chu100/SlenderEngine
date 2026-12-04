@@ -897,6 +897,7 @@ Verifier::~Verifier() {
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
+    if (slot_hist_h_) cudaFreeHost(slot_hist_h_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
@@ -940,7 +941,7 @@ bool Verifier::has_captured_graphs() const {
     for (const auto& row : exec_nr_)
         for (cudaGraphExec_t e : row)
             if (e != nullptr) return true;
-    return !exec_bm_.empty();
+    return !exec_bm_.empty() || !save_bm_.empty();
 }
 
 void Verifier::attach_p2p_handoff() {
@@ -5149,13 +5150,15 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             return false;
         }
     refresh_ar();
-    // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
-    // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
+    // Bound the captured batch graph pairs (LRU) when set_batch_graph_limit(N) is active (--batch and --batch-mtp):
+    // slot combinations / rotation create many layouts; evict the least recently used layouts until below the limit.
+    // Without a limit (0) the same eviction frees VRAM on demand for a capture.
     const auto key = bkey(rows, S, hbase);
-    bool evicted = false;
-    if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&
-        !evict_batch_graph(key, evicted, err))
-        return false;
+    while (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_) {
+        bool evicted = false;
+        if (!evict_batch_graph(key, evicted, err)) return false;
+        if (!evicted) break;
+    }
     bm_used_[key] = ++bm_tick_;
     // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
     if (!capture_batch(rows, S, hbase, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
@@ -5240,14 +5243,17 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // a slot with its own sampling, penalties or logit bias (set_slot_sampling / set_slot_history / set_slot_logit_bias): its row is drawn again from the
     // window's logits with Philox(seed, position), as a solo window draws it; a plain greedy slot keeps the window's argmax token
     {
-        std::vector<int32_t> hrows;
+        int hist_stride = 0;
+        if (!prepare_slot_history(S, hist_stride, err)) return false;
         for (int t = 0; t < S; ++t) {
             strata::kernels::SamplerParams sp;
             const int32_t* hist = nullptr;
             int hlen = 0;
-            const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
-            if (r < 0) return false;
-            if (r == 0) continue;
+            if (slot_row_draw(t, hist_stride, sp, hist, hlen) == 0) continue;
+            if (hist != nullptr && sp.penalty_last_n < hlen) {
+                hist += (size_t) (hlen - sp.penalty_last_n);
+                hlen = sp.penalty_last_n;
+            }
             if (!strata::metal_engine::window_sample_slot_row(metal_, t, sp, hist, hlen, &out[t], err)) return false;
         }
     }
@@ -5478,11 +5484,72 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     return true;
 }
 
-// One batch row's draw inputs: 0 = the row keeps the window's argmax token (a plain greedy slot), 1 = draw it with `sp` (+ `hist` / `hlen`), -1 = error.
-// Row t of the last window feeds last_tokens_[t] into slot last_rows_[t]; the penalty-history row is the slot's reply tail plus its tokens in this window up to t
-// (slot_penalty_rows), staged on the device like a solo window's.
-int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows,
-                            std::string& err) {
+// Stage all S penalty-history rows for the last batch window ONCE (O(S) build + single H2D copy into slot_hist_d_
+// using a reusable pinned host buffer on CUDA/HIP).  hist_stride is 0 when no row in the window uses penalties;
+// otherwise row t lives at slot_hist_d_ + t * hist_stride with the most recent tokens aligned to the tail, so each
+// row's kernel reads its exact last min(penalty_last_n, hist_stride) entries.
+bool Verifier::prepare_slot_history(int S, int& hist_stride, std::string& err) {
+    constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
+    hist_stride = 0;
+    for (int t = 0; t < S; ++t) {
+        const auto& sp = slot_sp_[(size_t) last_rows_[t]];
+        const bool pen = sp.penalty_last_n > 0 &&
+                         (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (pen) hist_stride = std::max(hist_stride, std::min(sp.penalty_last_n, kSlotHistMax));
+    }
+    if (hist_stride == 0) return true;
+    const size_t n_slots = slots_.size();
+    slot_tails_ptrs_.assign(n_slots, nullptr);
+    slot_tails_lens_.assign(n_slots, 0);
+    for (size_t b = 0; b < n_slots && b < slot_tail_.size(); ++b) {
+        slot_tails_ptrs_[b] = slot_tail_[b].data();
+        slot_tails_lens_[b] = (int64_t) slot_tail_[b].size();
+    }
+    const size_t need = (size_t) S * (size_t) hist_stride;
+    const OnDevice on_hist(device_);
+    if (slot_hist_cap_ < need) {
+        if (slot_hist_d_ != nullptr) { cudaFree(slot_hist_d_); slot_hist_d_ = nullptr; }
+#if !defined(STRATA_GPU_METAL)
+        if (slot_hist_h_ != nullptr) { cudaFreeHost(slot_hist_h_); slot_hist_h_ = nullptr; }
+#endif
+        slot_hist_cap_ = 0;
+        if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) {
+            err = "verify batch: the penalty-history allocation failed";
+            return false;
+        }
+#if !defined(STRATA_GPU_METAL)
+        if (cudaHostAlloc((void**) &slot_hist_h_, need * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            slot_hist_h_ = nullptr;
+        }
+#endif
+        slot_hist_cap_ = need;
+    }
+    int32_t* host_buf = nullptr;
+#if !defined(STRATA_GPU_METAL)
+    host_buf = slot_hist_h_;
+#endif
+    if (host_buf == nullptr) {
+        slot_hist_hrows_.resize(need);
+        host_buf = slot_hist_hrows_.data();
+    }
+    strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, slot_tails_ptrs_.data(), slot_tails_lens_.data(),
+                                       hist_stride, host_buf);
+#if defined(STRATA_GPU_METAL)
+    if (cudaMemcpy(slot_hist_d_, host_buf, need * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+#else
+    if (cudaMemcpyAsync(slot_hist_d_, host_buf, need * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess)
+#endif
+    {
+        err = "verify batch: the penalty-history copy failed";
+        return false;
+    }
+    return true;
+}
+
+// One batch row's draw inputs (after prepare_slot_history): 0 = the row keeps the window's argmax token (a plain
+// greedy slot), 1 = draw it with `sp` (+ `hist` / `hlen`).
+int Verifier::slot_row_draw(int t, int hist_stride, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen) const {
     constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
     sp = slot_sp_[(size_t) last_rows_[t]];
     const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
@@ -5492,28 +5559,9 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) return 0;   // a plain greedy slot keeps the window's argmax token untouched
     sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
     if (!pen) { sp.penalty_last_n = 0; return 1; }
-    std::vector<const int32_t*> tails(slots_.size(), nullptr);
-    std::vector<int64_t> n_tails(slots_.size(), 0);
-    for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) { tails[b] = slot_tail_[b].data(); n_tails[b] = (int64_t) slot_tail_[b].size(); }
-    hlen = std::min(sp.penalty_last_n, kSlotHistMax);
-    const size_t need = (size_t) S * (size_t) hlen;
-    hrows.assign(need, -1);
-    strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), hlen, hrows.data());
-    const OnDevice on_hist(device_);
-    if (slot_hist_cap_ < need) {
-        if (slot_hist_d_ != nullptr) cudaFree(slot_hist_d_);
-        slot_hist_d_ = nullptr;
-        if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) { err = "verify batch: the penalty-history allocation failed"; return -1; }
-        slot_hist_cap_ = need;
-    }
-#if defined(STRATA_GPU_METAL)
-    if (cudaMemcpy(slot_hist_d_ + (size_t) t * (size_t) hlen, hrows.data() + (size_t) t * (size_t) hlen, (size_t) hlen * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
-#else
-    if (cudaMemcpyAsync(slot_hist_d_ + (size_t) t * (size_t) hlen, hrows.data() + (size_t) t * (size_t) hlen, (size_t) hlen * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, cs_) != cudaSuccess)
-#endif
-    { err = "verify batch: the penalty-history copy failed"; return -1; }
-    hist = slot_hist_d_ + (size_t) t * (size_t) hlen;
+    sp.penalty_last_n = std::min(sp.penalty_last_n, kSlotHistMax);
+    hist = slot_hist_d_ + (size_t) t * (size_t) hist_stride;
+    hlen = hist_stride;
     return 1;
 }
 
@@ -5523,17 +5571,45 @@ bool Verifier::sample_rows(int S, std::string& err) {
     err = "verify batch: sample_rows is the CUDA / HIP path";
     return false;
 #else
+    auto same_f32 = [](float a, float b) { return std::memcmp(&a, &b, sizeof(float)) == 0; };
+    auto can_batch = [&](const strata::kernels::SamplerParams& a, bool a_pen, int t0,
+                         const strata::kernels::SamplerParams& b, bool b_pen, int t) {
+        if (a_pen != b_pen) return false;
+        const bool a_greedy = a.greedy || a.temperature <= 0.0f;
+        const bool b_greedy = b.greedy || b.temperature <= 0.0f;
+        if (a_greedy != b_greedy) return false;
+        if (a.logit_bias != b.logit_bias) return false;
+        if (a_pen && (a.penalty_last_n != b.penalty_last_n || !same_f32(a.penalty_repeat, b.penalty_repeat) ||
+                      !same_f32(a.penalty_freq, b.penalty_freq) || !same_f32(a.penalty_present, b.penalty_present)))
+            return false;
+        if (a_greedy) return true;   // greedy path ignores seed, counter, gumbel, top_k, top_p, min_p, min_keep, temperature
+        return a.seed == b.seed && a.gumbel == b.gumbel && a.top_k == b.top_k && a.min_keep == b.min_keep &&
+               same_f32(a.temperature, b.temperature) && same_f32(a.top_p, b.top_p) && same_f32(a.min_p, b.min_p) &&
+               (uint64_t) last_pos_b_[t] == a.counter + (uint64_t) (t - t0);
+    };
+
+    int hist_stride = 0;
+    if (!prepare_slot_history(S, hist_stride, err)) return false;
     bool any = false;
-    std::vector<int32_t> hrows;
-    for (int t = 0; t < S; ++t) {
+    for (int t = 0; t < S;) {
         strata::kernels::SamplerParams sp;
         const int32_t* hist = nullptr;
         int hlen = 0;
-        const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
-        if (r < 0) return false;
-        if (r == 0) continue;
-        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
+        if (slot_row_draw(t, hist_stride, sp, hist, hlen) == 0) { ++t; continue; }
+        const bool pen = hist != nullptr;
+        int n = 1;
+        while (t + n < S) {
+            strata::kernels::SamplerParams sp2;
+            const int32_t* hist2 = nullptr;
+            int hlen2 = 0;
+            if (slot_row_draw(t + n, hist_stride, sp2, hist2, hlen2) == 0) break;
+            if (!can_batch(sp, pen, t, sp2, hist2 != nullptr, t + n)) break;
+            ++n;
+        }
+        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, n, (int) n_vocab_, hist, hlen, sp,
+                                       m_out_ + t, cs_);
         any = true;
+        t += n;
     }
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;

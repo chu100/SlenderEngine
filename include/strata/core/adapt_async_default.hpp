@@ -79,6 +79,26 @@ inline bool adapt_async_batch_default(const AdaptAsyncAuto& a, const char** why_
     return true;
 }
 
+/// true: single-GPU CUDA solo `--serve` (no `--batch`) with the resident expert arena or `--resident-experts`
+/// (RAM complement) defaults `--adapt-async 1` on directly from token 0, skipping the 128-window blocking warmup.
+/// Off switches: `--adapt-async 0`, `STRATA_ADAPT_ASYNC=0`.
+inline bool adapt_async_solo_default(const AdaptAsyncAuto& a, const char** why_not = nullptr) {
+    auto no = [&](const char* why) { if (why_not != nullptr) *why_not = why; return false; };
+    if (a.flag >= 0) return no("--adapt-async was given");
+    if (a.env == 0) return no("STRATA_ADAPT_ASYNC=0");
+    if (!a.cuda) return no("not a CUDA build");
+    if (!a.serve) return no("it needs --serve");
+    if (!a.adaptive) return no("the adaptive tier is off");
+    if (!a.arena && !a.resident_cpu_experts) return no("not the expert arena or --resident-experts");
+    if (a.multi_gpu) return no("a layer split");
+    if (a.pipeline_windows) return no("--pipeline-windows");
+    if (a.batch) return no("--batch slots");
+    if (a.peer) return no("--peer-device");
+    if (a.remote_opt) return no("--remote-expert-opt");
+    if (a.adapt_overlap) return no("STRATA_ADAPT_OVERLAP");
+    return true;
+}
+
 /// The measure -> trial -> keep or go back decision.  Feed it one finished decode window at a time (wall ms of the window,
 /// ms of it the adaptive tier held it up, tokens it produced); it answers what to do before the next window.
 class AdaptAsyncSelf {

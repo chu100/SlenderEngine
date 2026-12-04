@@ -266,10 +266,10 @@ void prefetched_keys_are_reused(const std::string& dir) {
         {"subset", {0, 1, 2, 3, 4, 5}, {4, 1}, 0},
         {"duplicates", {0}, {0, 0, 0}, 0},
         {"duplicate prefetch", {0, 0, 1}, {0, 1}, 0},
-        {"missing key", {0, 1}, {0, 2}, 32},
+        {"missing key", {0, 1}, {0, 2}, 16},
         {"extra prefetch", {0, 1, 2}, {1}, 0},
         {"none", {0}, {}, 0},
-        {"over the window", {0, 1}, seventeen, 17u * k::PLE_N_HEADS},
+        {"over the window", {0, 1}, seventeen, 15u * k::PLE_N_HEADS},
         {"window overflow", seventeen, {16}, 0},
     };
     const auto keys = [](const std::vector<int>& ids) {

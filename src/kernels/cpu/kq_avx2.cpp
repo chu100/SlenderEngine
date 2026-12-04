@@ -68,7 +68,29 @@ inline __m256 sum_i16_pairs_float(const __m256i x) {
     return _mm256_cvtepi32_ps(_mm256_madd_epi16(ones, x));
 }
 inline __m256 mul_sum_us8_pairs_float(const __m256i ax, const __m256i sy) {
+#if defined(__AVXVNNI__)
+    // Exact for ax in [0, 128] (Q8_0 abs / Q5_1 5-bit unsigned) and sy in [-128, 127]:
+    // pair sums stay in [-32768, 32512], so maddubs_epi16 never saturates and dpbusd is bit-identical.
+    return _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(_mm256_setzero_si256(), ax, sy));
+#else
     return sum_i16_pairs_float(_mm256_maddubs_epi16(ax, sy));
+#endif
+}
+inline void prefetch_t0(const void* p) {
+#if defined(__AVX2__)
+    _mm_prefetch((const char*) p, _MM_HINT_T0);
+#else
+    (void) p;
+#endif
+}
+inline void prefetch_row_head(const uint8_t* p, size_t bytes) {
+#if defined(__AVX2__)
+    const size_t n = bytes < 256 ? bytes : 256;
+    for (size_t off = 0; off < n; off += 64) _mm_prefetch((const char*) (p + off), _MM_HINT_T0);
+#else
+    (void) p;
+    (void) bytes;
+#endif
 }
 alignas(32) const uint8_t k_shuffle[256] = {
      0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
@@ -99,6 +121,12 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
     __m128 acc_m[MAXT];
     for (int t = 0; t < nt; ++t) { acc[t] = _mm256_setzero_ps(); acc_m[t] = _mm_setzero_ps(); }
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            const char* pf = (const char*) &x[i + 2];
+            prefetch_t0(pf);
+            prefetch_t0(pf + 64);
+            prefetch_t0(pf + 128);
+        }
         const float xd = half_at(&x[i], 0), xdmin = half_at(&x[i], 1);
         uint32_t utmp[4];
         std::memcpy(utmp, x[i].scales, 12);
@@ -164,6 +192,12 @@ void q5k_dot(const block_q5_K* x, int nb, const void* const* act, int nt, float*
     float summs[MAXT];
     for (int t = 0; t < nt; ++t) { acc[t] = _mm256_setzero_ps(); summs[t] = 0.0f; }
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            const char* pf = (const char*) &x[i + 2];
+            prefetch_t0(pf);
+            prefetch_t0(pf + 64);
+            prefetch_t0(pf + 128);
+        }
         const float xd = half_at(&x[i], 0), xdmin = half_at(&x[i], 1);
         uint32_t utmp[4];
         std::memcpy(utmp, x[i].scales, 12);
@@ -228,6 +262,12 @@ void q5k_dot(const block_q5_K* x, int nb, const void* const* act, int nt, float*
     static const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
     for (int t = 0; t < nt; ++t) res[t] = 0.0f;
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            const char* pf = (const char*) &x[i + 2];
+            prefetch_t0(pf);
+            prefetch_t0(pf + 64);
+            prefetch_t0(pf + 128);
+        }
         const float xd = half_at(&x[i], 0), xdmin = half_at(&x[i], 1);
         uint32_t utmp[4];
         std::memcpy(utmp, x[i].scales, 12);
@@ -275,6 +315,13 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float*
     __m256 acc[MAXT];
     for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            const char* pf = (const char*) &x[i + 2];
+            prefetch_t0(pf);
+            prefetch_t0(pf + 64);
+            prefetch_t0(pf + 128);
+            prefetch_t0(pf + 192);
+        }
         const float xd = h2f(x[i].d);
         const __m128i scales = _mm_loadu_si128((const __m128i*) x[i].scales);
         const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
@@ -338,6 +385,13 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float*
 #else
     for (int t = 0; t < nt; ++t) res[t] = 0.0f;
     for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            const char* pf = (const char*) &x[i + 2];
+            prefetch_t0(pf);
+            prefetch_t0(pf + 64);
+            prefetch_t0(pf + 128);
+            prefetch_t0(pf + 192);
+        }
         const float xd = h2f(x[i].d);
         int8_t q[QK_K];
         const uint8_t* ql = x[i].ql;
@@ -373,6 +427,7 @@ void q5_1_dot(const block_q5_1* x, int nb, const void* const* act, float* res) {
     float summs[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); summs[t] = 0.0f; }
     for (int ib = 0; ib < nb; ++ib) {
+        if (ib + 6 < nb) prefetch_t0(&x[ib + 6]);
         const __m256 dx = _mm256_set1_ps(half_at(&x[ib], 0));
         const float xm = half_at(&x[ib], 1);
         __m256i qx = bytes_from_nibbles_32(x[ib].qs);
@@ -391,12 +446,37 @@ void q5_1_dot(const block_q5_1* x, int nb, const void* const* act, float* res) {
     for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]) + summs[t];
 }
 
+void q5_1_dot_dyn(const block_q5_1* x, int nb, const void* const* act, int nt, float* res) {
+    __m256 acc[MAXT];
+    float summs[MAXT];
+    for (int t = 0; t < nt; ++t) { acc[t] = _mm256_setzero_ps(); summs[t] = 0.0f; }
+    for (int ib = 0; ib < nb; ++ib) {
+        if (ib + 6 < nb) prefetch_t0(&x[ib + 6]);
+        const __m256 dx = _mm256_set1_ps(half_at(&x[ib], 0));
+        const float xm = half_at(&x[ib], 1);
+        __m256i qx = bytes_from_nibbles_32(x[ib].qs);
+        __m256i bxhi = bytes_from_bits_32(x[ib].qh);
+        bxhi = _mm256_and_si256(bxhi, _mm256_set1_epi8(0x10));
+        qx = _mm256_or_si256(qx, bxhi);
+        for (int t = 0; t < nt; ++t) {
+            const block_q8_1* y = (const block_q8_1*) act[t] + ib;
+            summs[t] += xm * half_at(y, 1);
+            const __m256 dy = _mm256_set1_ps(half_at(y, 0));
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256 q = mul_sum_us8_pairs_float(qx, qy);
+            acc[t] = _mm256_fmadd_ps(q, _mm256_mul_ps(dx, dy), acc[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]) + summs[t];
+}
+
 // ---- Q8_0 x Q8_0 (ggml_vec_dot_q8_0_q8_0, __AVX2__; mul_sum_i8_pairs_float without AVX-VNNI-INT8)
 template <int NT>
 void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, float* res) {
     __m256 acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
+        if (ib + 4 < nb) prefetch_t0(&x[ib + 4]);
         const float xd = h2f(x[ib].d);
         const __m256i qx = _mm256_loadu_si256((const __m256i*) x[ib].qs);
         const __m256i ax = _mm256_sign_epi8(qx, qx);
@@ -412,26 +492,58 @@ void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, float* res) {
     for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
 }
 
+void q8_0_dot_dyn(const block_q8_0* x, int nb, const void* const* act, int nt, float* res) {
+    __m256 acc[MAXT];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        if (ib + 4 < nb) prefetch_t0(&x[ib + 4]);
+        const float xd = h2f(x[ib].d);
+        const __m256i qx = _mm256_loadu_si256((const __m256i*) x[ib].qs);
+        const __m256i ax = _mm256_sign_epi8(qx, qx);
+        for (int t = 0; t < nt; ++t) {
+            const block_q8_0* y = (const block_q8_0*) act[t] + ib;
+            const __m256 d = _mm256_set1_ps(xd * h2f(y->d));
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256i sy = _mm256_sign_epi8(qy, qx);
+            const __m256 q = mul_sum_us8_pairs_float(ax, sy);
+            acc[t] = _mm256_fmadd_ps(d, q, acc[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]);
+}
+
 void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, float* res) {
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int k = nt - t0 < 4 ? nt - t0 : 4;
+    // Single-pass over weights for up to MAXT tokens: specialized register-resident paths for nt <= 8,
+    // and L1-backed accumulators for 9..MAXT so every weight block is loaded once from DRAM/L3.
+    for (int t0 = 0; t0 < nt; t0 += MAXT) {
+        const int k = nt - t0 < MAXT ? nt - t0 : MAXT;
         switch (k) {
             case 1: q5_1_dot<1>(x, nb, act + t0, res + t0); break;
             case 2: q5_1_dot<2>(x, nb, act + t0, res + t0); break;
             case 3: q5_1_dot<3>(x, nb, act + t0, res + t0); break;
-            default: q5_1_dot<4>(x, nb, act + t0, res + t0); break;
+            case 4: q5_1_dot<4>(x, nb, act + t0, res + t0); break;
+            case 5: q5_1_dot<5>(x, nb, act + t0, res + t0); break;
+            case 6: q5_1_dot<6>(x, nb, act + t0, res + t0); break;
+            case 7: q5_1_dot<7>(x, nb, act + t0, res + t0); break;
+            case 8: q5_1_dot<8>(x, nb, act + t0, res + t0); break;
+            default: q5_1_dot_dyn(x, nb, act + t0, k, res + t0); break;
         }
     }
 }
 
 void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, float* res) {
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int k = nt - t0 < 4 ? nt - t0 : 4;
+    for (int t0 = 0; t0 < nt; t0 += MAXT) {
+        const int k = nt - t0 < MAXT ? nt - t0 : MAXT;
         switch (k) {
             case 1: q8_0_dot<1>(x, nb, act + t0, res + t0); break;
             case 2: q8_0_dot<2>(x, nb, act + t0, res + t0); break;
             case 3: q8_0_dot<3>(x, nb, act + t0, res + t0); break;
-            default: q8_0_dot<4>(x, nb, act + t0, res + t0); break;
+            case 4: q8_0_dot<4>(x, nb, act + t0, res + t0); break;
+            case 5: q8_0_dot<5>(x, nb, act + t0, res + t0); break;
+            case 6: q8_0_dot<6>(x, nb, act + t0, res + t0); break;
+            case 7: q8_0_dot<7>(x, nb, act + t0, res + t0); break;
+            case 8: q8_0_dot<8>(x, nb, act + t0, res + t0); break;
+            default: q8_0_dot_dyn(x, nb, act + t0, k, res + t0); break;
         }
     }
 }
@@ -502,6 +614,10 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         float g[MAXT], u[MAXT];
         for (int r = r0; r < r1; ++r) {
+            if (r + 1 < r1) {
+                prefetch_row_head(blob + (size_t) (r + 1) * gu_row, gu_row);
+                prefetch_row_head(blob + up_off + (size_t) (r + 1) * gu_row, gu_row);
+            }
             dot_rows(type, blob + (size_t) r * gu_row, n, act + t0, m, g);
             dot_rows(type, blob + up_off + (size_t) r * gu_row, n, act + t0, m, u);
             // native_gu_rows' own SwiGLU expression: the same bits as the per-token ggml path
@@ -516,6 +632,7 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         float s[MAXT];
         for (int r = r0; r < r1; ++r) {
+            if (r + 1 < r1) prefetch_row_head(w + (size_t) (r + 1) * row_bytes, row_bytes);
             dot_rows(type, w + (size_t) r * row_bytes, n, act + t0, m, s);
             for (int t = 0; t < m; ++t) out[t0 + t][r] = s[t];
         }

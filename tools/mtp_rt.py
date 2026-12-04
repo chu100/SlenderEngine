@@ -119,7 +119,17 @@ def dequant_bytes_to_f32(type_id: int, raw: bytes, n_elems: int) -> np.ndarray:
         qs = b[:, 2:]
         codes = np.stack([(qs >> s) & 3 for s in (0, 2, 4, 6)], axis=2).reshape(-1, 64).astype(np.float32)
         return ((codes - 1.0) * d).reshape(-1)[:n_elems]
-    raise ValueError(f"unsupported ggml type_id {type_id} for float32 dequantization")
+    try:
+        try:
+            from gguf import GGMLQuantizationType as Q, quants
+        except ImportError:
+            from _paths import add_gguf_py
+            add_gguf_py()
+            from gguf import GGMLQuantizationType as Q, quants
+        qtype = Q(type_id)
+        return quants.dequantize(np.frombuffer(raw, dtype=np.uint8), qtype).astype(np.float32, copy=False).reshape(-1)[:n_elems]
+    except Exception as exc:
+        raise ValueError(f"unsupported ggml type_id {type_id} for float32 dequantization") from exc
 
 
 def row_bytes_of(type_name: str, cols: int) -> int:

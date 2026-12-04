@@ -83,11 +83,10 @@ inline float route_prior_resolve(const char* env, bool hip, bool integrated, dou
     return env != nullptr ? (float) std::atof(env) : route_prior_default(hip, integrated, total_bytes, v026);
 }
 
-/// STRATA_GR_V3 (the stream-split hyper-connection read, another summation order) when the user set nothing: ON for a discrete compute capability
-/// 12.0 card (STRATA_SM120_PERF=0 turns the set off) with more than 13 GiB, CUDA builds only.  Measured: RTX PRO 5000 72 GB +1.2% decode clean,
-/// -3.0% / -5.9% on 2x RTX A4000 (sm_86), +1.0% / -3.4% on an RTX 3060 (sm_86): so not those; a 12 GB sm_120 card is unmeasured.
-inline bool gr_v3_default(bool hip, int major, int minor, bool integrated, double total_bytes, bool v026 = false) {
-    return !v026 && !hip && !integrated && sm120_default(major, minor) && total_bytes / 1073741824.0 > kSmallCardGiB;
+/// STRATA_GR_V3 (the stream-split hyper-connection read, another summation order) when the user set nothing: ON for any discrete compute capability
+/// 12.0 card (STRATA_SM120_PERF=0 turns the set off), CUDA builds only (uses 0 extra VRAM, so 8 GB & 12 GB sm_120 cards get it too).
+inline bool gr_v3_default(bool hip, int major, int minor, bool integrated, double /*total_bytes*/, bool v026 = false) {
+    return !v026 && !hip && !integrated && sm120_default(major, minor);
 }
 
 /// STRATA_PROMPT_ATTN_IMMA (the prompt attention on int8 tensor cores, another summation order) when the user set nothing: ON for every CUDA card of

@@ -22,6 +22,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026) {
     std::vector<std::pair<std::string, std::string>> t;
+    if (off("STRATA_NV_DEFAULTS")) return t;
     const int mj = strata::cc_major_of(major), mn = strata::cc_minor_of(minor);
     if (mj == 8 && mn == 6) {
         if (off("STRATA_SM86_PERF")) return t;
@@ -37,6 +38,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_GU_SWIGLU", "1"},           // -0.8, -1.4
             {"STRATA_QSA_ROWS", "1"},            // -0.5, -1.2
             {"STRATA_B6_MMVQ_ROWS", "1"},        // A4000 0, 3060 -1.7
+            {"STRATA_SPEC_COST", "1"},           // 0-ULP cost-aware MTP draft window
         };
     } else if (mj == 8 && mn == 9) {
         if (off("STRATA_SM89_PERF")) return t;
@@ -50,6 +52,30 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_GU_SWIGLU", "1"},
             {"STRATA_QSA_ROWS", "1"},
             {"STRATA_B6_MMVQ_ROWS", "1"},
+            // 0-ULP & fork-verified Ada defaults (all verified safe for N=2048/2560, HC=4, LR=256/320, HV=32/48, C=8192/10240)
+            {"STRATA_SPEC_COST", "1"},
+            {"STRATA_GDN_SPLIT", "1"},
+            {"STRATA_FUSE_CONVAB", "1"},
+            {"STRATA_FUSE_WAIT", "1"},
+            {"STRATA_DF_PLE", "1"},
+            {"STRATA_QFUSE", "1"},
+            {"STRATA_HC_UPMIX", "1"},
+            {"STRATA_GDN_TC", "1"},
+            {"STRATA_GDN_CONVL2", "1"},
+        };
+    } else if (mj == 12 && mn == 0) {
+        if (off("STRATA_SM120_PERF") || defaults026) return t;
+        t = {
+            // 0-ULP & fork-verified Blackwell (sm_120) defaults (all verified safe for N=2048/2560, HC=4, LR=256/320, HV=32/48, C=8192/10240)
+            {"STRATA_SPEC_COST", "1"},
+            {"STRATA_GDN_SPLIT", "1"},
+            {"STRATA_FUSE_CONVAB", "1"},
+            {"STRATA_FUSE_WAIT", "1"},
+            {"STRATA_DF_PLE", "1"},
+            {"STRATA_QFUSE", "1"},
+            {"STRATA_HC_UPMIX", "1"},
+            {"STRATA_GDN_TC", "1"},
+            {"STRATA_GDN_CONVL2", "1"},
         };
     } else if (mj == 6 && mn == 0) {
         if (off("STRATA_SM60_PERF")) return t;
@@ -111,13 +137,14 @@ std::vector<std::string> apply_nv_defaults(int major, int minor) {
     if (!set.empty()) {
         const bool sm86 = mj == 8 && mn == 6;
         const bool sm89 = mj == 8 && mn == 9;
+        const bool sm120 = mj == 12 && mn == 0;
         const bool sm121 = mj == 12 && mn == 1;
-        // sm_86 / sm_60: bit-exact switches.  sm_121: the fused prompt path and the FP4-activation NVFP4 prompt round differently from the
-        // paths they replace (24 of 24 greedy answers were identical on the Spark; no KL run), so the line does not say "exact".
-        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept): ",
-                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm121 ? "sm_121 (GB10)" : "sm_60 (Pascal)", set.size(), sm121 ? "" : "exact ",
-                     sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm121 ? "STRATA_SM121_PERF" : "STRATA_SM60_PERF",
-                     sm121 ? ", as does STRATA_DEFAULTS=026" : "");
+        // sm_86 / sm_60: bit-exact switches.  sm_89 / sm_120 / sm_121 include fork-verified prompt/GDN switches.
+        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 or STRATA_NV_DEFAULTS=0 turns them off%s; a switch you set is kept): ",
+                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm120 ? "sm_120 (Blackwell)" : sm121 ? "sm_121 (GB10)" : "sm_60 (Pascal)",
+                     set.size(), (sm89 || sm120 || sm121) ? "" : "exact ",
+                     sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm120 ? "STRATA_SM120_PERF" : sm121 ? "STRATA_SM121_PERF" : "STRATA_SM60_PERF",
+                     (sm120 || sm121) ? ", as does STRATA_DEFAULTS=026" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
     }

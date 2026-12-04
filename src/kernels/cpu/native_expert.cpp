@@ -36,14 +36,14 @@ namespace {
 
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
-// WP1, STRATA_KQ_PREFETCH=<rows ahead> (opt-in, default 0 = off): the ggml vec_dot row loops below (gate/up and down)
+// WP1, STRATA_KQ_PREFETCH=<rows ahead> (default 1, opt-out 0 = off): the ggml vec_dot row loops below (gate/up and down)
 // prefetch every 64-byte line of the row K ahead, inside the caller's row range [r0, r1).  Only prefetch hints are
 // added: the same vec_dot calls in the same order, so the output bits do not change.  Rows are ~0.35-1.2 KB and not
 // line-aligned, so the hardware prefetchers restart at each 4 KB page.
 int kq_prefetch_rows() {
     static const int k = [] {
         const char* v = std::getenv("STRATA_KQ_PREFETCH");
-        const int x = v != nullptr ? std::atoi(v) : 0;
+        const int x = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
         return x > 0 ? x : 0;
     }();
     return k;

@@ -48,14 +48,25 @@ static uint64_t ple_hist_bytes(const ModelGeometry& g) {
     return (uint64_t) strata::kernels::NG_HIST * (uint64_t) g.hc_dim() * sizeof(float);
 }
 
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
+                       bool state_only) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
-    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
+    const int64_t q_n_range = std::max<int64_t>(q_hi - q_lo, 0);
+    const int64_t q_n = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    if (state_only) {
+        uint64_t n = 0;
+        n += align_up((uint64_t) gdn_n * gdn_state_floats(g) * 4, SESSION_STATE_ALIGN);
+        if (g.n_qsa_layers() > 0)
+            n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false), SESSION_STATE_ALIGN);
+        n += align_up((uint64_t) g.hc * (uint64_t) g.n_embd * sizeof(float), SESSION_STATE_ALIGN);
+        n += align_up(ple_hist_bytes(g), SESSION_STATE_ALIGN);
+        return n;
+    }
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
@@ -70,7 +81,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi) {
+                      int64_t layer_lo, int64_t layer_hi, const SessionState* share_rope_from) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -81,16 +92,51 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         return r;
     };
 
+    const bool state_only = share_rope_from != nullptr;
+    const QsaState* shared_rope = nullptr;
+    if (state_only && g.n_qsa_layers() > 0) {
+        if (share_rope_from->qsa_states == nullptr ||
+            share_rope_from->qsa_primary() < 0 ||
+            share_rope_from->qsa_primary() >= g.n_qsa_layers()) {
+            return 0;
+        }
+        shared_rope = &share_rope_from->qsa_states[share_rope_from->qsa_primary()];
+        if (shared_rope->cos_tab == nullptr || shared_rope->sin_tab == nullptr) return 0;
+    }
+
     s.max_cells = max_cells;
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    const int64_t q_n_range = std::max<int64_t>(layer_hi / I - layer_lo / I, 0);
     s.qsa_ord0 = layer_lo / I;
     s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
     s.gdn_ord0 = layer_lo - layer_lo / I;
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+
+    if (state_only) {
+        s.gdn = GdnBuffers{};
+        s.qsa_bufs = QsaBuffers{};
+        s.qsa_buf_arena = nullptr;
+        s.moe = MoEBuffers{};
+        s.moe_arena = nullptr;
+        s.block = BlockBuffers{};
+        s.block_arena = nullptr;
+
+        s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+        const uint64_t rest = qsa_state_bytes(g, max_cells, false);
+        s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
+        s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+        uint8_t* qp = (uint8_t*) s.qsa_state_arena;
+        for (int64_t j = 0; j < s.qsa_alloc; ++j)
+            if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest,
+                               s.qsa_states[s.qsa_ord0 + j], shared_rope) == 0)
+                return 0;
+        s.R = (float*) take((uint64_t) g.hc * (uint64_t) g.n_embd * sizeof(float));
+        s.ple_hist = (float*) take(ple_hist_bytes(g));
+        return used;
+    }
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
@@ -126,11 +172,13 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+        if (q.owns_rope) {
+            strata::kernels::rope_table_release(q.cos_tab);
+            q.owns_rope = false;
         }
+    }
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -154,23 +202,28 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.
-    if (R_init != nullptr) {
-        for (int64_t c = 0; c < g.hc; ++c)
-            cudaMemcpyAsync(s.block.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4,
-                            cudaMemcpyDeviceToDevice, cs);
-    } else {
-        cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
+    if (s.R != nullptr) {
+        if (R_init != nullptr) {
+            for (int64_t c = 0; c < g.hc; ++c)
+                cudaMemcpyAsync(s.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4,
+                                cudaMemcpyDeviceToDevice, cs);
+        } else {
+            cudaMemsetAsync(s.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
+        }
     }
     // every owned GDN layer's recurrence and conv history
-    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    if (s.gdn_state != nullptr && s.gdn_alloc > 0)
+        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     // and every owned QSA layer's cache and indexer
-    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
     // for the same reason: `ngram_rows` treats a missing predecessor as the EOS cut, which is what a sequence
     // boundary IS.
-    cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(g), cs);
+    if (s.ple_hist != nullptr)
+        cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(g), cs);
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;

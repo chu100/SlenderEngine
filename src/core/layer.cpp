@@ -774,12 +774,14 @@ int64_t qsa_kv_resident() { return g_kv_resident; }
 // selection reads at most idx_top_k + idx_block - 1 cells per row, so a window of a few thousand cells holds it; the pool must hold the blocks of every row of a verify window).
 int64_t qsa_kv_resident_min() {
     static const int64_t v = [] {
+        const int64_t kKvPageSize = strata::kernels::qsa_real_shapes().page_size;
+        const int64_t min_cells = (int64_t) 1024 * kKvPageSize;   // 1024 slots minimum (kv_stream.cu resolve block RT = 1024)
         const char* e = std::getenv("STRATA_KV_RESIDENT_MIN");
         const long long n = e != nullptr ? std::atoll(e) : 0;
-        #if defined(STRATA_GPU_METAL)
-        return n >= 1024 ? (int64_t) n : (int64_t) 20480;   // a Mac keeps the old floor: its pool is the host's RAM (strata/core/spill_gate.hpp)
+#if defined(STRATA_GPU_METAL)
+        return n >= min_cells ? (int64_t) n : (int64_t) 20480;   // a Mac keeps the old floor: its pool is the host's RAM (strata/core/spill_gate.hpp)
 #else
-        return n >= 1024 ? (int64_t) n : (int64_t) 4096;
+        return n >= min_cells ? (int64_t) n : min_cells;
 #endif
     }();
     return v;

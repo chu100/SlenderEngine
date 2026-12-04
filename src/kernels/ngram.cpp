@@ -696,8 +696,8 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         impl_->prefetch_tickets[slot] = impl_->reader.issue(impl_->prefetch_keys[slot], PLE_N_HEADS, impl_->prefetch_raw[slot]);
         return;
     }
-#if defined(_WIN32)
     if (impl_->data != nullptr && g_ple_prefetch) {
+#if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -707,8 +707,15 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+#else
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            if (rows16[h] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+        }
 #endif
+    }
 }
 
 void PleTable::close() {
@@ -779,8 +786,8 @@ bool PleTable::issue(const uint32_t* rows16) {
         impl_->pending = true;
         return true;
     }
-#if defined(_WIN32)
     if (impl_->data != nullptr && g_ple_prefetch) {
+#if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -790,8 +797,15 @@ bool PleTable::issue(const uint32_t* rows16) {
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+#else
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            if (rows16[h] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+        }
 #endif
+    }
     impl_->pending = true;
     return true;
 }
@@ -821,43 +835,85 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     const size_t hd = (size_t) impl_->head_dim;
     if (impl_->mode == PleIo::Direct) {
-        // Fast path: match each requested token to any in-flight/completed prefetch slot, then collect directly
-        // without issuing a second PleReader ticket or copying through RowCache.
-        if (n_tokens <= Impl::kMaxPrefetch) {
-            size_t matched[Impl::kMaxPrefetch];
-            bool exact_match = true;
-            for (size_t t = 0; t < n_tokens; ++t) {
-                size_t i = 0;
-                while (i < impl_->n_prefetch &&
-                       std::memcmp(impl_->prefetch_keys[i], rows + t * PLE_N_HEADS,
-                                   sizeof(uint32_t) * PLE_N_HEADS) != 0) ++i;
-                if (i == impl_->n_prefetch) { exact_match = false; break; }
-                matched[t] = i;   // duplicate requests may share one immutable prefetch slot
+        if (impl_->n_prefetch > 0) {
+            // Wait for all pending prefetches, reuse every matching row_id directly from prefetch_raw,
+            // and issue PleReader ONLY for the missing subset of rows (critical for --lookup-chain).
+            const size_t np = impl_->n_prefetch;
+            bool slot_ok[Impl::kMaxPrefetch] = {};
+            bool all_ok = true;
+            std::string pf_err;
+            for (size_t s = 0; s < np; ++s) {
+                std::string ignored;
+                slot_ok[s] = impl_->reader.collect(impl_->prefetch_tickets[s], all_ok ? pf_err : ignored);
+                if (!slot_ok[s]) all_ok = false;   // retain the first error, but drain every output buffer
             }
-            if (exact_match) {
-                bool collect_ok = true;
-                for (size_t i = 0; i < impl_->n_prefetch; ++i) {
-                    std::string ignored;
-                    if (!impl_->reader.collect(impl_->prefetch_tickets[i], collect_ok ? err : ignored))
-                        collect_ok = false;   // retain the first error, but drain every output buffer
-                }
-                impl_->n_prefetch = 0;
-                if (!collect_ok) return false;
-                for (size_t t = 0; t < n_tokens; ++t) {
-                    for (int h = 0; h < PLE_N_HEADS; ++h) {
-                        impl_->decode(impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
-                                      out + (t * PLE_N_HEADS + (size_t) h) * hd);
-                        if (Impl::check_on())
-                            impl_->check_row("gather_batch (prefetched)", rows[t * PLE_N_HEADS + (size_t) h],
-                                             impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
-                                             out + (t * PLE_N_HEADS + (size_t) h) * hd);
-                    }
-                }
-                impl_->bytes_read += (uint64_t) n * impl_->rb;
+            impl_->n_prefetch = 0;
+            if (n == 0) {
+                if (!all_ok) { err = pf_err; return false; }
                 return true;
             }
+            constexpr size_t kTab = 1024;
+            static_assert((kTab & (kTab - 1)) == 0 && kTab >= 4 * Impl::kMaxPrefetch * PLE_N_HEADS, "prefetch hash table too small");
+            uint32_t tab_key[kTab];
+            int16_t tab_val[kTab];
+            std::fill_n(tab_val, kTab, (int16_t) -1);
+            size_t n_avail = 0;
+            for (size_t s = 0; s < np; ++s) {
+                if (!slot_ok[s]) continue;
+                for (int h = 0; h < PLE_N_HEADS; ++h) {
+                    const uint32_t row = impl_->prefetch_keys[s][h];
+                    size_t pos = ((size_t) row * 2654435761u) & (kTab - 1);
+                    while (tab_val[pos] >= 0 && tab_key[pos] != row) pos = (pos + 1) & (kTab - 1);
+                    if (tab_val[pos] < 0) {
+                        tab_key[pos] = row;
+                        tab_val[pos] = (int16_t) (s * (size_t) PLE_N_HEADS + (size_t) h);
+                        ++n_avail;
+                    }
+                }
+            }
+            std::vector<uint32_t> miss_rows;
+            std::vector<size_t> miss_idx;
+            if (n_avail > 0) {
+                for (size_t i = 0; i < n; ++i) {
+                    const uint32_t row = rows[i];
+                    size_t pos = ((size_t) row * 2654435761u) & (kTab - 1);
+                    int16_t found = -1;
+                    while (tab_val[pos] >= 0) {
+                        if (tab_key[pos] == row) { found = tab_val[pos]; break; }
+                        pos = (pos + 1) & (kTab - 1);
+                    }
+                    if (found >= 0) {
+                        const size_t s = (size_t) found / (size_t) PLE_N_HEADS;
+                        const size_t h = (size_t) found % (size_t) PLE_N_HEADS;
+                        const uint8_t* src = impl_->prefetch_raw[s] + h * impl_->rb;
+                        impl_->decode(src, out + i * hd);
+                        if (Impl::check_on())
+                            impl_->check_row("gather_batch (prefetched)", row, src, out + i * hd);
+                    } else {
+                        miss_rows.push_back(row);
+                        miss_idx.push_back(i);
+                    }
+                }
+            } else {
+                miss_rows.assign(rows, rows + n);
+                miss_idx.resize(n);
+                for (size_t i = 0; i < n; ++i) miss_idx[i] = i;
+            }
+            if (!miss_rows.empty()) {
+                std::vector<uint8_t> raw(miss_rows.size() * impl_->rb);
+                const auto ticket = impl_->reader.issue(miss_rows.data(), miss_rows.size(), raw.data());
+                if (!impl_->reader.collect(ticket, err)) return false;
+                for (size_t m = 0; m < miss_rows.size(); ++m) {
+                    const size_t i = miss_idx[m];
+                    const uint8_t* src = raw.data() + m * impl_->rb;
+                    impl_->decode(src, out + i * hd);
+                    if (Impl::check_on()) impl_->check_row("gather_batch", miss_rows[m], src, out + i * hd);
+                }
+            }
+            impl_->bytes_read += (uint64_t) n * impl_->rb;
+            return true;
         }
-        wait_prefetches();
+        if (n == 0) return true;
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
@@ -972,8 +1028,8 @@ void PleTable::gather(const uint32_t* rows16, float* out) const {
     // `PrefetchVirtualMemory` issues all sixteen in ONE call and lets them complete in parallel.  It is a hint
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
-#if defined(_WIN32)
     if (impl_->data != nullptr && g_ple_prefetch) {
+#if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -984,8 +1040,16 @@ void PleTable::gather(const uint32_t* rows16, float* out) const {
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
+#else
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            // Out-of-range rows are handled by `read_row` as zeros and have no address to prefetch.
+            if (rows16[h] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+        }
 #endif
+    }
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.

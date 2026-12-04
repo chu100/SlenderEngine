@@ -148,8 +148,8 @@ __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ 
     h[i] = g / (1.0f + __expf(-g)) * u;
 }
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-// swiglu_kernel (for any n_ff divisible by 4, e.g. 640 or 512), then quantize_mmq_q8_1<D4>'s rows of its output,
+#if !defined(__HIPCC__)
+// swiglu_kernel (for any n_ff divisible by 4, e.g. 512 or 640), then quantize_mmq_q8_1<D4>'s rows of its output,
 // in one pass: a block per row (128 threads, 4 values each, blockIdx.y the row's 512-value chunk), H never stored.
 // Each value is swiglu_kernel's expression and each 32-value block quantize_mmq_q8_1's (the same unit and flags:
 // the same bits).
@@ -726,17 +726,17 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
 }
 
 bool swiglu_quant_ok(int t) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-    // the q8_1 D4 rows quantize() writes for a down product's H (K 640)
+#if !defined(__HIPCC__)
+    // the q8_1 D4 rows quantize() writes for a down product's H (any n_ff % 32 == 0, e.g. 512 or 640)
     return supported(t) && !fp4_activations(t) && mmq_get_q8_1_ds_layout((ggml_type) t) == MMQ_Q8_1_DS_LAYOUT_D4;
 #else
     (void) t;
-    return false;   // HIP: not checked against the HIP build's quantizer; outside the SM60 build: not built
+    return false;   // HIP: not checked against the HIP build's quantizer
 #endif
 }
 
 void swiglu_quant(const float* gu, void* hq, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__)
     if (rows <= 0 || n_ff <= 0) return;
     const int64_t ne0 = pad512(n_ff);
     const dim3 grid((unsigned) rows, (unsigned) (ne0 / 512));

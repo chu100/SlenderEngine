@@ -95,11 +95,17 @@ struct SessionState {
 /// [layer_lo, layer_hi) carves only that range's per-layer state (a split stage runs a slice of the model);
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
+///
+/// `state_only = true` (paired with `share_rope_from != nullptr` in `session_init`) sizes only per-sequence
+/// persistent state (`gdn_state`, `qsa_states` borrowing RoPE, `R`, and `ple_hist`), skipping the single-token
+/// scratch arenas (`gdn`, `qsa_bufs`, `moe`, `block`) and returning the exact byte count `session_init` carves.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, bool state_only = false);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// When `share_rope_from != nullptr`, runs in state-only mode: borrows `cos_tab`/`sin_tab` from
+/// `share_rope_from`'s primary QSA state (`owns_rope = false`) and skips allocating single-token scratch arenas.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const SessionState* share_rope_from = nullptr);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

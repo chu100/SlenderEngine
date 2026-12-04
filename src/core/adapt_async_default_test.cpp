@@ -58,6 +58,31 @@ int main() {
     { AdaptAsyncAuto a = good(); a.adapt_overlap = true; CHECK(!strata::core::adapt_async_self_decides(a)); }
     CHECK(!strata::core::adapt_async_self_decides(AdaptAsyncAuto{}));
 
+    // ---- solo immediate default from token 0 (arena or --resident-experts)
+    CHECK(strata::core::adapt_async_solo_default(good(), &why));
+    { AdaptAsyncAuto a = good(); a.arena = false; a.resident_cpu_experts = true; CHECK(strata::core::adapt_async_solo_default(a, &why)); }
+    { AdaptAsyncAuto a = good(); a.arena = false; a.resident_cpu_experts = false; CHECK(!strata::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "arena")); }
+    { AdaptAsyncAuto a = good(); a.flag = 0; CHECK(!strata::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "given")); }
+    { AdaptAsyncAuto a = good(); a.flag = 1; CHECK(!strata::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.env = 0; CHECK(!strata::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "STRATA_ADAPT_ASYNC")); }
+    { AdaptAsyncAuto a = good(); a.env = 1; CHECK(strata::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.env = -1; CHECK(strata::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.cuda = false; CHECK(!strata::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.serve = false; CHECK(!strata::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.adaptive = false; CHECK(!strata::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.multi_gpu = true; CHECK(!strata::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.pipeline_windows = true; CHECK(!strata::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.batch = true; CHECK(!strata::core::adapt_async_solo_default(a, &why)); CHECK(why && std::strstr(why, "--batch")); }
+    { AdaptAsyncAuto a = good(); a.peer = true; CHECK(!strata::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.remote_opt = true; CHECK(!strata::core::adapt_async_solo_default(a)); }
+    { AdaptAsyncAuto a = good(); a.adapt_overlap = true; CHECK(!strata::core::adapt_async_solo_default(a)); }
+    CHECK(!strata::core::adapt_async_solo_default(AdaptAsyncAuto{}));
+
+    // ---- batch immediate default
+    { AdaptAsyncAuto a = good(); a.batch = true; CHECK(strata::core::adapt_async_batch_default(a, &why)); }
+    { AdaptAsyncAuto a = good(); a.batch = true; a.arena = false; a.resident_cpu_experts = true; CHECK(strata::core::adapt_async_batch_default(a, &why)); }
+    { AdaptAsyncAuto a = good(); a.batch = false; CHECK(!strata::core::adapt_async_batch_default(a, &why)); }
+
     // ---- the state machine
     {   // not armed: nothing happens
         AdaptAsyncSelf s;

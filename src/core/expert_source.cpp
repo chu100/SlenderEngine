@@ -2365,8 +2365,8 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
     }();
     const int mode = mode_env >= 0 ? mode_env : (linux_file_defaults() ? 4 : 0);
     claim_todo(layer, experts, n, async_todo_, pending, mode >= 3);
-    if (through_on_) through_retarget(layer);
     if (mode == 4) {   // zero-copy only: the blobs that must be read are read here, as `prefetch` reads them
+        through_on_ = false;   // fill_many never calls through_land: never retarget RAM complement places in mode 4
         const auto t0 = std::chrono::steady_clock::now();
         fill_many(async_todo_);
         if (io_pf_ && !async_todo_.empty()) {
@@ -2378,6 +2378,7 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
         for (int64_t i = 0; i < n; ++i) pending[i] = 0;   // one another thread still fills: `blob` waits for it
         return 0;
     }
+    if (through_on_) through_retarget(layer);
     int64_t np = 0;
     for (int64_t i = 0; i < n; ++i) np += pending[i] ? 1 : 0;
     if (async_todo_.empty()) return np;
@@ -4300,53 +4301,61 @@ bool FileExpertSource::pin_cache_complement(
         const auto place_at = [&](int64_t layer, int64_t expert, uint64_t b, uint64_t a) {
             return through_pad ? a + (layer_offsets_[(size_t) layer] + (uint64_t) expert * b) % 4096 : a;
         };
-        if (rank != nullptr)
-            for (const auto& pr : *rank) {
-                if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
-                const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
-                if (offsets[i] == kNoComplement || ranked[i] != kNoComplement) continue;   // on a GPU, or twice
-                const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
-                if (place_bytes(b) > budget_bytes - at) continue;
-                ranked[i] = place_at(pr.first, pr.second, b, at);
-                at += place_bytes(b);
-                ++held;
-            }
-        if (what_fits && held == 0) {   // #467: nothing to keep - the caller's plain mmap fallback, not an empty copy
-            err = "FileExpertSource: available memory cannot hold any expert of the complement";
-            return false;
-        }
-        std::fprintf(stderr, "FileExpertSource: RAM budget %.2f GiB: %lld of the %.2f GiB of experts the GPU cache does "
-                             "not hold, by profile rank; the rest are read from the files\n",
-                     (double) budget_bytes / 1073741824.0, (long long) held, (double) bytes / 1073741824.0);
-        // The prompt path's lend region under a budget.  Until now a budget turned the loan off (`lend_from_slot = -1`
-        // below), so every lent slot's expert was read from the pack during every prompt chunk and again when the slot
-        // was refilled after the prompt - even with room left in the budget.  Measured on an RX 6900 XT 16 GB with
-        // --resident-budget-gib 71 and UD-Q4_K_XL: the copy kept all 63.47 GiB of the experts outside the cache, 7.5
-        // GiB of the budget stayed unused, and every agent turn read 0.5-2.6 GB of the 1,231 lent slots' experts (3.6
-        // GiB) from the GGUF (a fresh 17K-token prompt 24 GB).  As the unbudgeted path does, take the lend region's
-        // experts from the last slot down (the order the borrowing takes them) while they fit in what the budget has
-        // left; the ones past it keep the file fallback, and `rank` keeps its precedence (the hottest experts first).
+        // Lend-region priority under a RAM budget: reserve the prompt path's lendable tail slots BEFORE the coldest
+        // tail of the ranked complement so lent slots stay in RAM instead of hitting SSD twice on every prompt.
+        // Arena layout still puts the hottest ranked complement experts FIRST (for partial-pin prefix coverage),
+        // followed immediately by the reserved lendable tail slots.
+        std::vector<size_t> lend_chosen;
+        uint64_t lend_reserve = 0;
         if (lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty()) {
             budget_lendable = n_slots - lend_from_slot;
             std::vector<size_t> order;   // the pairs in the lend region, highest slot first
             for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
                 if (pair_slot[i] >= lend_from_slot && pair_slot[i] < n_slots) order.push_back(i);
             std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pair_slot[a] > pair_slot[b]; });
-            const uint64_t at0 = at;
             for (size_t i : order) {
+                const uint64_t b = layer_blob_bytes_[(size_t) primary_gpu_pairs[i].first];
+                const uint64_t pb = place_bytes(b);
+                if (pb > budget_bytes - lend_reserve) break;   // contiguous tail of the region
+                lend_chosen.push_back(i);
+                lend_reserve += pb;
+            }
+        }
+        const uint64_t rank_budget = budget_bytes - lend_reserve;
+        if (rank != nullptr)
+            for (const auto& pr : *rank) {
+                if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
+                const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                if (offsets[i] == kNoComplement || ranked[i] != kNoComplement) continue;   // on a GPU, or twice
+                const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
+                if (place_bytes(b) > rank_budget - at) continue;
+                ranked[i] = place_at(pr.first, pr.second, b, at);
+                at += place_bytes(b);
+                ++held;
+            }
+        if (what_fits && held == 0 && lend_chosen.empty()) {   // #467: nothing to keep - the caller's plain mmap fallback, not an empty copy
+            err = "FileExpertSource: available memory cannot hold any expert of the complement";
+            return false;
+        }
+        std::fprintf(stderr, "FileExpertSource: RAM budget %.2f GiB: %lld of the %.2f GiB of experts the GPU cache does "
+                             "not hold, by profile rank; the rest are read from the files\n",
+                     (double) budget_bytes / 1073741824.0, (long long) held, (double) bytes / 1073741824.0);
+        if (budget_lendable > 0) {
+            const uint64_t at0 = at;
+            for (size_t i : lend_chosen) {
                 const auto& pr = primary_gpu_pairs[i];
                 const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
                 const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
-                if (place_bytes(b) > budget_bytes - at) break;   // a contiguous tail of the region: a short prompt lends only the last few
+                if (place_bytes(b) > budget_bytes - at) break;
                 if (ranked[idx] != kNoComplement) continue;
                 ranked[idx] = place_at(pr.first, pr.second, b, at);
                 at += place_bytes(b);
                 ++budget_lent;
             }
-            std::fprintf(stderr, "FileExpertSource: the prompt path's lend region: %lld of its %lld slots keep their experts "
-                                 "in RAM too (%.2f GiB of the budget's remaining %.2f GiB)\n",
+            std::fprintf(stderr, "FileExpertSource: the prompt path's lend region: %lld of its %lld slots reserved "
+                                 "in RAM (%.2f GiB of %.2f GiB budget; %.2f GiB for ranked complement)\n",
                          (long long) budget_lent, (long long) budget_lendable, (double) (at - at0) / 1073741824.0,
-                         (double) (budget_bytes - at0) / 1073741824.0);
+                         (double) budget_bytes / 1073741824.0, (double) at0 / 1073741824.0);
         }
         offsets.swap(ranked);
         bytes = at;
@@ -4603,12 +4612,12 @@ bool FileExpertSource::pin_cache_complement(
                 // read by the GPU over PCIe (--pcie-frac) and copied by DMA; only the rest is locked in the working
                 // set (the registered prefix is page-locked by the driver already - locking it twice made the next
                 // device allocation fail).
-                // opt-in (STRATA_PARTIAL_PIN=1): on the RTX 5070 PC the GPU's PCIe share of the misses measured no
-                // faster than the CPU computing them (7.30 / 7.44 tok/s with 24 / 16 GiB registered against 7.05-7.74
-                // unpinned at a 40 GiB budget), and registering adds startup time and driver memory pressure
+                // Default ON (opt-out STRATA_PARTIAL_PIN=0): when full cudaHostAlloc fails (e.g. 32 GB RAM / WDDM),
+                // register the largest prefix the driver accepts (from pin_cap down in 2 GiB steps) so the hottest
+                // complement experts still get DMA and PCIe parallel offload; only the remainder is working-set locked.
                 static const bool partial_on = [] {
                     const char* v = std::getenv("STRATA_PARTIAL_PIN");
-                    return v != nullptr && std::atoi(v) != 0;
+                    return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
                 }();
                 // at most STRATA_PARTIAL_PIN_GIB (default 24): registering 30 GiB of a 40 GiB arena left the driver
                 // unable to page-lock the prompt path's small buffers afterwards (RTX 5070, WDDM)
@@ -4680,7 +4689,7 @@ bool FileExpertSource::pin_cache_complement(
                     // judged on the final state: registered pages no longer move; before the copy fills them
                     if (numa.place) numa.report((const uint8_t*) arena, got, partial_pin, bytes, stop);
 #endif
-                } else if (budget_bytes > 0 && partial_on) {
+                } else if (partial_on) {
                     const uint64_t step = 2ull << 30;
                     for (uint64_t want = std::min(bytes, pin_cap); want >= step; want = want > step ? want - step : 0) {
                         // cut at an expert boundary: a blob that started inside the registered range and ran past it
@@ -4708,8 +4717,8 @@ bool FileExpertSource::pin_cache_complement(
                         if (want <= step) break;
                     }
                     char msg[160];
-                    std::snprintf(msg, sizeof msg, "%.2f GiB of it registered for the GPU (the hottest)",
-                                  (double) partial_pin / 1073741824.0);
+                    std::snprintf(msg, sizeof msg, "%.2f GiB of it registered for the GPU%s",
+                                  (double) partial_pin / 1073741824.0, budget_bytes > 0 ? " (the hottest)" : "");
                     note += std::string("; ") + msg;
                 }
                 if (!paced) lock_off = partial_pin;
@@ -5143,19 +5152,40 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         err = "FileExpertSource: exchange allocation size overflow"; return false;
     }
     const char* rotate_env = std::getenv("STRATA_EXCHANGE_ROTATE");
-    const bool requested = rotate_env && std::strcmp(rotate_env, "1") == 0;
+    const bool rotate_explicit = rotate_env != nullptr && rotate_env[0] != '\0';
+    // Default ON on fully pinned/mapped resident complements (opt-out STRATA_EXCHANGE_ROTATE=0), guarded against
+    // partial pin, NUMA split, RAM read-through, and explicitly enabled incompatible features.
+    const bool requested = rotate_explicit ? (std::strcmp(rotate_env, "0") != 0) : true;
+    const bool auto_blocked = !rotate_explicit && ([] {
+        const char* ra = std::getenv("STRATA_RAM_ADAPT");
+        if (ra != nullptr && std::atoi(ra) > 0) return true;
+        const char* kv = std::getenv("STRATA_KV_LEND");
+        if (kv != nullptr && kv[0] == '1') return true;
+        const char* aor = std::getenv("STRATA_ADAPT_OVERLAP_RESIDENT");
+        if (aor != nullptr && aor[0] == '1') return true;
+        return false;
+    }());
     // layers of several block sizes (a GGUF's mixed i-quants): spares of every size, see ExchangeStorage
     bounce = std::max<int64_t>(0, std::min(bounce, n));
     const uint64_t rotate_total = detail::ExchangeStorage::exchange_bytes_needed(layer_blob_bytes_, (size_t) n, (size_t) bounce);
-    const bool eligible = requested && rotate_total != 0 && rotate_total <= std::numeric_limits<size_t>::max() &&
-                          complement_pinned_ && !complement_partial_ &&
+    const bool eligible = requested && !auto_blocked &&
+                          rotate_total != 0 && rotate_total <= std::numeric_limits<size_t>::max() &&
+                          complement_pinned_ && !complement_partial_ && !through_padded_ &&
+                          !strata::kernels::cpu::active_numa_split().on &&
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
-    const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
+    const size_t plain_total = (size_t) n * (size_t) blob;
+    size_t total = eligible ? (size_t) rotate_total : plain_total;
     void* p = nullptr;
     if (cudaHostAlloc(&p, total, eligible ? cudaHostAllocMapped : cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
         xstage_pinned_ = true;
+    } else if (eligible && total > plain_total &&
+               cudaHostAlloc(&p, plain_total, cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
+        (void) cudaGetLastError();
+        total = plain_total;
+        xstage_pinned_ = true;
     } else {
         (void) cudaGetLastError();
+        total = plain_total;
         p = std::malloc(total);
         xstage_pinned_ = false;
         if (p == nullptr) { err = "FileExpertSource: cannot allocate the exchange buffers"; return false; }
@@ -5163,10 +5193,11 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     xstage_ = (uint8_t*) p;
     xstage_cap_ = n;
     xstage_blob_ = blob;
-    if (requested) {
+    if (requested && (rotate_explicit || eligible)) {
         std::string reason = "requires a fully mapped/pinned RAM complement";
         void* device = nullptr;
-        if (eligible && xstage_pinned_ && cudaHostGetDevicePointer(&device, p, 0) == cudaSuccess && device) {
+        if (eligible && total == (size_t) rotate_total && xstage_pinned_ &&
+            cudaHostGetDevicePointer(&device, p, 0) == cudaSuccess && device) {
             try {
                 std::vector<uint64_t> sizes(complement_offsets_.size(), 0);
                 for (size_t i = 0; i < sizes.size(); ++i) {
@@ -6162,7 +6193,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     int n_alt = 0;
     int32_t alt_e[kTailAltMax];
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
-        int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
+        int64_t distinct[kMaxWindowEntries];
+        int16_t next_of[kMaxWindowEntries], tail_of[kMaxWindowEntries], q_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
         // the peer tier's, such an expert is no miss of this plan and never part of the PCIe share, which would read it
@@ -6173,15 +6205,46 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (d.remote[r]->holds(d.layers, e)) return true;
             return false;
         };
+        // O(n) dedup with stack table for n_expert <= 512 (reusable heap table otherwise) and per-group linked lists.
+        int16_t seen_stack[512];
+        static thread_local std::vector<int16_t> seen_heap;
+        const bool use_stack = d.n_expert <= 512;
+        int16_t* seen = seen_stack;
+        if (use_stack) {
+            if (d.n_expert > 0) std::memset(seen_stack, -1, (size_t) d.n_expert * sizeof(int16_t));
+        } else {
+            if ((int64_t) seen_heap.size() < d.n_expert) seen_heap.assign((size_t) d.n_expert, -1);
+            seen = seen_heap.data();
+        }
         for (int64_t i = 0; i < n; ++i) {
-            first_of[i] = i;
-            for (int64_t j = 0; j < i; ++j)
-                if (ids[j] == ids[i]) { first_of[i] = first_of[j]; break; }
-            if (first_of[i] == i) {
-                distinct[nd++] = i;
-                const int32_t e = ids[i];
-                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
+            next_of[i] = -1;
+            const int32_t e = ids[i];
+            int q = -1;
+            if (e >= 0 && e < d.n_expert) {
+                q = seen[(size_t) e];
+            } else {
+                for (int qq = 0; qq < nd; ++qq)
+                    if (ids[distinct[qq]] == e) { q = qq; break; }
+            }
+            if (q < 0) {
+                q = nd++;
+                distinct[q] = i;
+                tail_of[q] = (int16_t) i;
+                if (e >= 0 && e < d.n_expert) {
+                    seen[(size_t) e] = (int16_t) q;
+                    if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                        !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
+                }
+            } else {
+                next_of[tail_of[q]] = (int16_t) i;
+                tail_of[q] = (int16_t) i;
+            }
+            q_of[i] = (int16_t) q;
+        }
+        if (!use_stack) {
+            for (int q = 0; q < nd; ++q) {
+                const int32_t e = ids[distinct[q]];
+                if (e >= 0 && e < d.n_expert) seen[(size_t) e] = -1;
             }
         }
         // STRATA_ROUTE_TAIL_SKIP=R (default 7 on CUDA serve, =0 off; changes the output): a missed expert that EVERY token of the window routes
@@ -6203,9 +6266,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int minr[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) minr[q] = 99;
             for (int64_t i = 0; i < n; ++i) {
-                int q = 0;
-                while (q < nd && distinct[q] != first_of[i]) ++q;
-                if (q < nd) minr[q] = std::min(minr[q], (int) (i % k));
+                const int q = q_of[i];
+                minr[q] = std::min(minr[q], (int) (i % k));
             }
             for (int q = 0; q < nd; ++q) {
                 const int32_t e = ids[distinct[q]];
@@ -6246,9 +6308,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int minr[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) minr[q] = 99;
             for (int64_t i = 0; i < n; ++i) {
-                int q = 0;
-                while (q < nd && distinct[q] != first_of[i]) ++q;
-                if (q < nd) minr[q] = std::min(minr[q], (int) (i % k));
+                const int q = q_of[i];
+                minr[q] = std::min(minr[q], (int) (i % k));
             }
             // IQ-UP STRATA_TAIL_ALT_FORCE_LAYERS=a-b[,c-d] (opt-in, quality screen only): in these layers EVERY routed expert, resident
             // or not, is computed from the alternate pack (a hybrid pack's numbers for those layers, without building one; slow: the
@@ -6307,31 +6368,45 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     std::fprintf(stderr, "strata: STRATA_TAIL_ALT: %lld experts from the alternate pack so far\n", u);
             }
         }
-        // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
+        // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share.
+        // Otherwise use a rounded/dithered cross-layer fractional accumulator (strictly 0 when d.pcie_num == 0) so small
+        // miss counts do not floor-to-zero every layer.
         const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
-        int m = pcie_ok ? d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8) : 0;
-        // STRATA_PCIE_MIN1 (opt-in): the share rounds to 0 for 1-2 misses per layer, so the PCIe lane idles on the typical
-        // decode step; with >= 2 misses give it at least one (the last in routing order).  It only flies if its blob is
-        // pinned (the fetch below checks), else it stays a CPU miss exactly as before.  Read once.
-        static const bool pcie_min1 = [] { const char* v = std::getenv("STRATA_PCIE_MIN1"); return v && std::atoi(v) != 0; }();
-        if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
-        int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
+        int fixed = 0;
+        if (pcie_ok && d.pcie_num > 0 && nmiss > 0) {
+            const int acc = d.pcie_err + nmiss * d.pcie_num;
+            fixed = std::clamp((acc + 128) >> 8, 0, nmiss);
+            d.pcie_err = std::clamp(acc - fixed * 256, -128, 127);
+        }
+        int m = pcie_ok ? d.pcie_model.pick(nmiss, fixed) : 0;
+        // STRATA_PCIE_MIN1 (default ON on CUDA, opt-out =0): with >= 2 misses give the PCIe lane at least one miss
+        // so it runs in parallel with the CPU pool.  It only flies if a pinned miss exists below.
+        static const bool pcie_min1 = [] {
+            const char* v = std::getenv("STRATA_PCIE_MIN1");
+#if !defined(STRATA_USE_HIP)
+            return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
+#else
+            return v != nullptr && std::atoi(v) != 0;
+#endif
+        }();
+        if (pcie_min1 && pcie_ok && d.pcie_num > 0 && !d.pcie_model.ready() && m < 1 && nmiss >= 2) m = 1;
+        int groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
+        int miss_q[kMaxWindowEntries];
+        int n_real_miss = 0;
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
             int kd = -1;
             unsigned long long ptr = 0;
             if (skip_d[q]) {                       // STRATA_ROUTE_TAIL_SKIP: neither copied nor computed
-                for (int64_t i = i0; i < n; ++i)
-                    if (first_of[i] == i0) kind[i] = -2;
+                for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = -2;
                 continue;
             }
             if (alt_d[q]) {                        // STRATA_TAIL_ALT: the CPU, from the alternate pack's blob
-                for (int64_t i = i0; i < n; ++i)
-                    if (first_of[i] == i0) kind[i] = -3;
+                for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = -3;
                 continue;
             }
             if (e >= 0 && e < d.n_expert) {
@@ -6348,30 +6423,40 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
-                    if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < 64) {
-                        const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
-                        if (src != nullptr) {
-                            kd = 1;
-                            dma_src[fetches] = src;
-                            pcie_i0[fetches] = i0;
-                            ++fetches;
-                        }
-                    }
-                    ++miss_rank;
+                    miss_q[n_real_miss++] = q;
                 }
             }
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) kind[i] = kd;
+            for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = kd;
             if (kd != 0) continue;                 // the VRAM groups first; the PCIe groups below
             P.ptr[groups] = ptr;
             P.start[groups] = entries;
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
-                    P.dst[entries] = (int32_t) i;
-                    P.tok[entries] = (int32_t) (i / k);
-                    ++entries;
-                }
+            for (int64_t i = i0; i >= 0; i = next_of[i]) {
+                P.dst[entries] = (int32_t) i;
+                P.tok[entries] = (int32_t) (i / k);
+                ++entries;
+            }
             ++groups;
+        }
+        // Smart pinned-miss selection: scan real misses back-to-front and pick up to m misses that actually satisfy
+        // pinned(...) (and device_alias when pcie_mode != 0), instead of giving up if the last m misses are unpinned.
+        if (m > 0 && pcie_ok && n_real_miss > 0) {
+            const int max_fetch = std::min(m, (int) std::min<int64_t>(P.staging_cap, 64));
+            for (int mi = n_real_miss - 1; mi >= 0 && fetches < max_fetch; --mi) {
+                const int64_t i0 = distinct[miss_q[mi]];
+                const int32_t e = ids[i0];
+                if (!d.src->pinned(d.layers, e)) continue;
+                if (P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr) continue;
+                const uint8_t* src = d.src->blob(d.layers, e);
+                if (src == nullptr) continue;
+                for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = 1;
+                dma_src[fetches] = src;
+                pcie_i0[fetches] = i0;
+                ++fetches;
+            }
+            for (int a = 0, b = fetches - 1; a < b; ++a, --b) {
+                std::swap(dma_src[a], dma_src[b]);
+                std::swap(pcie_i0[a], pcie_i0[b]);
+            }
         }
         P.start[groups] = entries;
         const uint64_t bb = lay.blob_bytes(d.layers);
@@ -6380,12 +6465,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
             P.start2[q] = entries;
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
-                    P.dst[entries] = (int32_t) i;
-                    P.tok[entries] = (int32_t) (i / k);
-                    ++entries;
-                }
+            for (int64_t i = i0; i >= 0; i = next_of[i]) {
+                P.dst[entries] = (int32_t) i;
+                P.tok[entries] = (int32_t) (i / k);
+                ++entries;
+            }
             ++d.pcie_experts;
         }
         P.start2[fetches] = entries;
@@ -6429,9 +6513,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // copy_or_zero_from_mapped copies every row, so there the host still zeroes them
     static const bool device_plan = [] { const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN"); return v != nullptr && std::atoi(v) != 0; }();
     const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
+    uint64_t tok_used = 0, tok_alt = 0;
     bool any_cpu = false;
-    for (int64_t i = 0; i < n; ++i)
-        if (kind[i] == -1 || kind[i] == -3) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
+    for (int64_t i = 0; i < n; ++i) {
+        if (kind[i] == -1) {
+            any_cpu = true;
+            const int64_t t = i / k;
+            if (t < 64) tok_used |= 1ull << t;
+        } else if (kind[i] == -3) {
+            any_cpu = true;
+            const int64_t t = i / k;
+            if (t < 64) { tok_used |= 1ull << t; tok_alt |= 1ull << t; }
+        }
+    }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
     if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
         bool published = false;
         for (int64_t i = 0; i < n && !published; ++i)
@@ -6441,10 +6535,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     const auto c1 = std::chrono::steady_clock::now();
     if (any_cpu) {
-        // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
-        const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();
+        // Single-GPU and multi-GPU: skip quantizing any token that has 0 CPU misses (all experts on GPU or skipped).
         for (int64_t t = 0; t < n_tok; ++t) {
-            if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
+            if (t < 64 && ((tok_used >> t) & 1ull) == 0) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * (size_t) h_dim, (int) h_dim, d.act_multi[(size_t) t]);
             else if (native)
@@ -6457,8 +6550,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (n_alt > 0) {
         if (alt_act.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
             alt_act.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
-        for (int64_t t = 0; t < n_tok; ++t)
+        for (int64_t t = 0; t < n_tok; ++t) {
+            if (t < 64 && ((tok_alt >> t) & 1ull) == 0) continue;
             native_quant_act(ta->fmt[(size_t) d.layers], x_f + (size_t) t * (size_t) h_dim, alt_act.data() + (size_t) t * kNativeActBytes);
+        }
     }
     const auto c2 = std::chrono::steady_clock::now();
     // 149-cold STRATA_COLD_OVERLAP (d.cold_mode): which of the CPU's experts still have a blob to read.  Mode 1 reads
@@ -6498,10 +6593,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     int64_t npend = 0;
     double cold_r_ms = 0;
     if (any_cpu) {   // CS-T: the experts the CPU computes, fetched together (the GGUF in place reads them on several threads)
-        for (int64_t i = 0; i < n_tok * k; ++i)
-            if (kind[i] == -1 && ids[i] >= 0 && ids[i] < d.n_expert &&
-                std::find(miss.begin(), miss.end(), (int64_t) ids[i]) == miss.end())
-                miss.push_back(ids[i]);
+        uint64_t miss_bits[8] = {};
+        const bool use_bits = d.n_expert <= 512;
+        for (int64_t i = 0; i < n_tok * k; ++i) {
+            if (kind[i] != -1) continue;
+            const int32_t e = ids[i];
+            if (e < 0 || e >= d.n_expert) continue;
+            if (use_bits) {
+                const uint64_t mask = 1ull << (e & 63);
+                if (miss_bits[e >> 6] & mask) continue;
+                miss_bits[e >> 6] |= mask;
+            } else if (std::find(miss.begin(), miss.end(), (int64_t) e) != miss.end()) {
+                continue;
+            }
+            miss.push_back(e);
+        }
         if (d.cold_mode == 0) {
             d.src->prefetch(d.layers, miss.data(), (int64_t) miss.size());
         } else {
