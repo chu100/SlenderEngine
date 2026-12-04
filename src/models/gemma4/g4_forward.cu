@@ -45,6 +45,7 @@
 #include "g4_common.hpp"
 #include "g4_fast.hpp"
 #include "g4_kernels.hpp"
+#include "g4_mtp.hpp"
 #include "g4_prefill.hpp"
 #include "g4_profile.hpp"
 #include "g4_tier.hpp"
@@ -134,6 +135,8 @@ struct G4Model {
     /// G1b-2: the per-expert tier, when `--tier` (the default) is on.  Its arena and pinned cold set replace the
     /// whole-layer placement in `gate_up` / `down` above, so only one of the two is ever live.
     std::unique_ptr<class G4Tier> tier;
+    /// M6: Gemma 4 Assistant MTP drafter (~428.6 MiB), loaded BEFORE G4Tier::open so the tier accounts for its VRAM.
+    std::unique_ptr<G4MtpDrafter> mtp;
     std::vector<int> gu_type, d_type;
     std::vector<size_t> exp_bytes;
 
@@ -322,6 +325,19 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
     G4State* state = new_state(*this, o, err);
     if (!state) return false;
     std::unique_ptr<G4State, void (*)(G4State*)> state_guard(state, &delete_state);
+
+    // M6: Load G4MtpDrafter (~428.6 MiB) BEFORE cudaMemGetInfo / G4Tier::open so G4Tier accounts for its VRAM
+    // and cudaMemGetInfo() strictly keeps >= reserve_bytes (1,024 MiB) free on both 12 GB and 16 GB cards.
+    if (!o.mtp_path.empty()) {
+        auto drafter = std::make_unique<G4MtpDrafter>();
+        if (!drafter->load(o.mtp_path, N, n_vocab, err)) {
+            return false;
+        }
+        std::fprintf(stderr, "g4: mtp drafter loaded from %s (%.1f MiB VRAM, draft_n=%d, pmin=%.2f)\n",
+                     o.mtp_path.c_str(), (double) drafter->vram_bytes() / (1 << 20),
+                     std::clamp(o.draft_n, 1, 7), o.draft_pmin);
+        mtp = std::move(drafter);
+    }
 
     // pass 2: the routed experts.  Two placements, and only one of them is ever live:
     //
@@ -564,6 +580,20 @@ struct G4State {
     bool has_gpu_argmax = false;
     size_t reserve_bytes = (size_t) 1024 << 20;
     G4PrefillWorkspace prefill_ws;
+    // ---- M6: multi-token verify window + MTP drafter state + lossless suffix booster
+    int verify_cap = 1;
+    int draft_n = 4;
+    float draft_pmin = 0.25f;
+    int last_swa = -1;
+    int last_full = -1;
+    int last_verify_row = 0;
+    float* d_tap = nullptr;          // target's post-out_norm hidden state [N] at pos - 1
+    int32_t* d_vtoks = nullptr;      // device token ids [verify_cap] for multi-token verify
+    int32_t* h_vtoks = nullptr;      // pinned host token ids [verify_cap]
+    std::vector<int32_t> history;    // committed token history [0..pos-1] for lossless suffix booster
+    long long spec_rounds = 0;
+    long long spec_drafted = 0;
+    long long spec_accepted = 0;
     // ---- M2/M3: dedicated non-blocking stream, device step args, GPU argmax scratch, FlashDecoding partial scratch,
     //      2-table RoPE lookup tables, and bucketed CUDA Graphs (up to 256K ctx for attn == 3)
     static constexpr int kArgsRing = 16384;
@@ -573,8 +603,8 @@ struct G4State {
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t ev_router_done = nullptr;
     cudaEvent_t ev_dma_done = nullptr;
-    int32_t* h_ids_pin = nullptr;        // pinned router pick readback (kMaxTopK * 4 B)
-    uint64_t* h_eptr_pin = nullptr;      // pinned expert pointer table (kMaxTopK * 8 B = 128 B)
+    int32_t* h_ids_pin = nullptr;        // pinned router pick readback (verify_cap * kMaxTopK * 4 B)
+    uint64_t* h_eptr_pin = nullptr;      // pinned expert pointer table (verify_cap * kMaxTopK * 8 B)
     double rolling_rho = 1.0;            // M4 rolling hit-rate tracker (Fast Path A >= 0.94 vs Fast Path B < 0.94)
     bool rho_inited = false;
     bool has_rho_sample = false;
@@ -586,7 +616,7 @@ struct G4State {
     int32_t* d_blk_idx = nullptr;
     int32_t* d_argmax = nullptr;
     int32_t* h_argmax = nullptr;
-    float* d_attn_part = nullptr;        // M3 Split-K partial scratch: [n_head][64][max_hd + 2] (~2.01 MiB)
+    float* d_attn_part = nullptr;        // M3/M6 Split-K partial scratch: [verify_cap][n_head][64][max_hd + 2]
     gpu::G4RopeTab rope_tab_swa{};       // 2-table RoPE for sliding layers (zero trig/pow)
     gpu::G4RopeTab rope_tab_full{};      // 2-table RoPE for global layers (64 active pairs, zero trig/pow)
     cudaGraphExec_t graph_exec[kNumBuckets] = {};
@@ -621,6 +651,10 @@ struct G4State {
     void forward_fused_body(int n_bucket);
     /// M4: 2-stream overlapped PCIe DMA behind Dense FFN for high-miss regimes (`rolling_rho < 0.94`).
     void forward_overlapped_body(int n_bucket);
+    /// M6: batched multi-token verify forward (`T = 1..8`, 0-ULP row-invariant with `T = 1`); outputs `preds[0..T-1]`.
+    void forward_verify(const int32_t* vtoks, int T, int32_t* preds);
+    /// M6: lossless speculative decode step using `G4MtpDrafter` + suffix booster + `forward_verify`.
+    int spec_step(int cur_tok, int32_t* out_toks, int max_out);
     /// The tier's expert pass for one layer: pick the 8 blobs (a resident arena slot, or a cold expert staged into the
     /// staging buffer), DMA what is cold, and run the grouped gate/up + GeGLU + down.  `hq` holds the experts' quantized
     /// input; the result lands in `ey` ([top_k][N]).
@@ -640,6 +674,9 @@ G4State::~G4State() {
     if (ev_dma_done) cudaEventDestroy(ev_dma_done);
     if (copy_stream) cudaStreamDestroy(copy_stream);
     if (stream) cudaStreamDestroy(stream);
+    if (d_tap) cudaFree(d_tap);
+    if (d_vtoks) cudaFree(d_vtoks);
+    if (h_vtoks) cudaFreeHost(h_vtoks);
     if (d_args) cudaFree(d_args);
     if (d_blk_val) cudaFree(d_blk_val);
     if (d_blk_idx) cudaFree(d_blk_idx);
@@ -684,57 +721,77 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     batch_prefill = o.batch_prefill;
     capture_layers = o.capture_layers;
     reserve_bytes = o.reserve_bytes;
+    verify_cap = !o.mtp_path.empty() ? gpu::kMaxVerify : 1;
+    draft_n = std::clamp(o.draft_n, 1, gpu::kMaxVerify - 1);
+    draft_pmin = o.draft_pmin;
+    last_swa = -1;
+    last_full = -1;
+    for (int l = 0; l < model.n_layers; ++l) {
+        if (model.swa[(size_t) l]) last_swa = l;
+        else last_full = l;
+    }
+    const size_t Tcap = (size_t) verify_cap;
     G4CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     G4CK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
     G4CK(cudaEventCreateWithFlags(&ev_router_done, cudaEventDisableTiming));
     G4CK(cudaEventCreateWithFlags(&ev_dma_done, cudaEventDisableTiming));
-    G4CK(cudaHostAlloc(&h_ids_pin, (size_t) kMaxTopK * sizeof(int32_t), cudaHostAllocDefault));
-    G4CK(cudaHostAlloc(&h_eptr_pin, (size_t) kMaxTopK * sizeof(uint64_t), cudaHostAllocDefault));
+    G4CK(cudaHostAlloc(&h_ids_pin, Tcap * (size_t) kMaxTopK * sizeof(int32_t), cudaHostAllocDefault));
+    G4CK(cudaHostAlloc(&h_eptr_pin, Tcap * (size_t) kMaxTopK * sizeof(uint64_t), cudaHostAllocDefault));
     G4CK(cudaHostAlloc(&h_args, (size_t) kArgsRing * sizeof(G4StepArgs), cudaHostAllocDefault));
     G4CK(cudaMalloc(&d_args, sizeof(G4StepArgs)));
     G4CK(cudaMemset(d_args, 0, sizeof(G4StepArgs)));
-    G4CK(cudaMalloc(&d_blk_val, 256 * sizeof(float)));
-    G4CK(cudaMalloc(&d_blk_idx, 256 * sizeof(int32_t)));
-    G4CK(cudaMalloc(&d_argmax, sizeof(int32_t)));
-    G4CK(cudaHostAlloc(&h_argmax, sizeof(int32_t), cudaHostAllocDefault));
-    *h_argmax = 0;
+    G4CK(cudaMalloc(&d_blk_val, Tcap * 256u * sizeof(float)));
+    G4CK(cudaMalloc(&d_blk_idx, Tcap * 256u * sizeof(int32_t)));
+    G4CK(cudaMalloc(&d_argmax, Tcap * sizeof(int32_t)));
+    G4CK(cudaHostAlloc(&h_argmax, Tcap * sizeof(int32_t), cudaHostAllocDefault));
+    for (size_t i = 0; i < Tcap; ++i) h_argmax[i] = 0;
     const int N = model.N, K = model.top_k, FE = model.n_ff_exp;
+    if (verify_cap > 1) {
+        d_tap = dalloc(N);
+        G4CK(cudaMalloc(&d_vtoks, Tcap * sizeof(int32_t)));
+        G4CK(cudaMemset(d_vtoks, 0, Tcap * sizeof(int32_t)));
+        G4CK(cudaHostAlloc(&h_vtoks, Tcap * sizeof(int32_t), cudaHostAllocDefault));
+        for (size_t i = 0; i < Tcap; ++i) h_vtoks[i] = 0;
+    }
     // A tier ALWAYS runs its experts through the grouped dp4a path (a tier's arena has per-layer slot sizes, which the
     // whole-layer `gate_up` / `down` views cannot express), so the grouped buffers are allocated whenever either is on.
     // The tier is built by the loader AFTER the state, so the switch is `o.tier` (the request), not `model.tier`.
     const bool grp_bufs = dense_dp4a || o.fast_experts_only || o.tier || model.tier != nullptr;
     const int HDQ = model.n_head * std::max(model.hd_full, model.hd_swa);
-    x = dalloc(N);
-    x1 = dalloc(N);
-    h = dalloc(N);
-    y = dalloc(N);
-    q = dalloc(HDQ);
-    k = dalloc(HDQ);
-    v = dalloc(HDQ);
-    att = dalloc(HDQ);
-    dg = dalloc(model.n_ff);
-    du = dalloc(model.n_ff);
-    dh = dalloc(model.n_ff);
-    dy = dalloc(N);
-    rt = dalloc(N);
-    rl = dalloc(model.n_expert);
-    he = dalloc(N);
+    x = dalloc(Tcap * (size_t) N);
+    x1 = dalloc(Tcap * (size_t) N);
+    h = dalloc(Tcap * (size_t) N);
+    y = dalloc(Tcap * (size_t) N);
+    q = dalloc(Tcap * (size_t) HDQ);
+    k = dalloc(Tcap * (size_t) HDQ);
+    v = dalloc(Tcap * (size_t) HDQ);
+    att = dalloc(Tcap * (size_t) HDQ);
+    dg = dalloc(Tcap * (size_t) model.n_ff);
+    du = dalloc(Tcap * (size_t) model.n_ff);
+    dh = dalloc(Tcap * (size_t) model.n_ff);
+    dy = dalloc(Tcap * (size_t) N);
+    rt = dalloc(Tcap * (size_t) N);
+    rl = dalloc(Tcap * (size_t) model.n_expert);
+    he = dalloc(Tcap * (size_t) N);
     egu = dalloc((size_t) K * 2 * FE);
     eh = dalloc((size_t) K * FE);
-    ey = dalloc((size_t) K * N);
+    ey = dalloc(Tcap * (size_t) K * (size_t) N);
     my = dalloc(N);
-    wts = dalloc(K);
-    logits = dalloc(model.n_vocab);
+    wts = dalloc(Tcap * (size_t) K);
+    logits = dalloc(Tcap * (size_t) model.n_vocab);
     act_cap = (size_t) K * (size_t) N + (size_t) N;
     act = dalloc(act_cap);
-    G4CK(cudaMalloc(&ids, (size_t) K * sizeof(int)));
+    G4CK(cudaMalloc(&ids, Tcap * (size_t) K * sizeof(int)));
     if (o.capture_layers) G4CK(cudaMalloc(&layers, (size_t) model.n_layers * (size_t) N * 4));
+    // Pad SWA ring capacity by `verify_cap` when multi-token verify is enabled so writing `T <= 8` draft positions
+    // never collides modulo `c.cap` with the oldest positions still inside row 0's attention window or rollback range.
+    const int swa_pad = (verify_cap > 1) ? verify_cap : 0;
     for (int l = 0; l < model.n_layers; ++l) {
         G4KvLayer c;
         c.n_kv = model.n_kv[(size_t) l];
         c.hd = model.hd(l);
         c.ring = model.swa[(size_t) l] != 0;
-        c.cap = c.ring ? std::min(ctx, model.window) : ctx;
+        c.cap = c.ring ? std::min(ctx, model.window + swa_pad) : ctx;
         c.type = o.kv;
         // The footprint comes from kv_row_bytes, the one rule the allocator and any budget line share: q8_0 is a whole
         // number of 34-byte blocks a row, everything else is `hd` elements.
@@ -774,10 +831,10 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
         kderived = nullptr;
         kderived_stride = 0;
     }
-    // M3: Split-K partial scratch (<= 2.5 MiB) and 2-table RoPE lookup tables (zero trig/pow on fast path)
+    // M3/M6: Split-K partial scratch (`Tcap` rows) and 2-table RoPE lookup tables (zero trig/pow on fast path)
     if (attn == 3) {
         const size_t max_d = (size_t) std::max(model.hd_full, model.hd_swa);
-        const size_t part_floats = (size_t) model.n_head * (size_t) gpu::kMaxFlashSplits * (max_d + 2u);
+        const size_t part_floats = Tcap * (size_t) model.n_head * (size_t) gpu::kMaxFlashSplits * (max_d + 2u);
         G4CK(cudaMalloc(&d_attn_part, part_floats * sizeof(float)));
         G4CK(cudaMemset(d_attn_part, 0, part_floats * sizeof(float)));
     }
@@ -793,18 +850,19 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     if (grp_bufs) {
         // The q8_1 image and the grouped expert path's own buffers.  `xq` holds the widest sublayer input: the residual
         // (N), the dense FFN's hidden (n_ff) and the ATTENTION OUTPUT (n_head * hd, up to 8,192 on this model - wider
-        // than N).  `escr` holds native_expert_grouped's gate/up/h/q8_1 scratch for one layer's picks; the pointer/group
-        // arrays are top_k entries because that is how many selections a step makes.
-        const size_t xq_b = gpu::q8_1_bytes(std::max(std::max(N, model.n_ff), HDQ));
+        // than N), or `Tcap` verify rows of width N.  `escr` holds native_expert_grouped's gate/up/h/q8_1 scratch for
+        // one layer's picks (sized for `Tcap * K` when MTP verify is enabled).
+        const size_t xq_b = std::max(gpu::q8_1_bytes(std::max(std::max(N, model.n_ff), HDQ)),
+                                     Tcap * gpu::q8_1_bytes(N));
         G4CK(cudaMalloc(&xq, xq_b));
         G4CK(cudaMemset(xq, 0, xq_b));
-        escr_bytes = gpu::experts_scratch_bytes(K, FE);
+        escr_bytes = gpu::experts_scratch_bytes((int) (Tcap * (size_t) K), FE);
         G4CK(cudaMalloc(&escr, escr_bytes));
         G4CK(cudaMemset(escr, 0, escr_bytes));
-        G4CK(cudaMalloc(&eptr, (size_t) K * sizeof(uint64_t)));
-        G4CK(cudaMalloc(&ent_dst, (size_t) K * sizeof(int32_t)));
-        G4CK(cudaMalloc(&ent_tok, (size_t) K * sizeof(int32_t)));
-        G4CK(cudaMalloc(&grp_start, (size_t) (K + 1) * sizeof(int32_t)));
+        G4CK(cudaMalloc(&eptr, Tcap * (size_t) K * sizeof(uint64_t)));
+        G4CK(cudaMalloc(&ent_dst, Tcap * (size_t) K * sizeof(int32_t)));
+        G4CK(cudaMalloc(&ent_tok, Tcap * (size_t) K * sizeof(int32_t)));
+        G4CK(cudaMalloc(&grp_start, (Tcap * (size_t) K + 1u) * sizeof(int32_t)));
         G4CK(cudaMalloc(&n_groups, sizeof(int32_t)));
     }
     if (batch_prefill && dense_fp32 && attn == 3) {
@@ -971,6 +1029,7 @@ void G4State::forward_fused_body(int n_bucket) {
                                    mm.out_scale[(size_t) l], x, N, K, mm.eps, stream);
     }
     gpu::rms_fast(x, mm.out_norm, h, N, 1, mm.eps, stream);
+    if (d_tap) G4CK(cudaMemcpyAsync(d_tap, h, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     gpu::fp32_gemv(mm.head.type, mm.head.d, mm.head.row_bytes, h, logits, mm.head.n_in, mm.head.n_out, stream);
     gpu::softcap_and_argmax_fast(logits, mm.softcap, mm.n_vocab, d_blk_val, d_blk_idx, d_argmax, stream);
 }
@@ -1097,6 +1156,7 @@ void G4State::forward_overlapped_body(int n_bucket) {
                                    mm.out_scale[(size_t) l], x, N, K, mm.eps, stream);
     }
     gpu::rms_fast(x, mm.out_norm, h, N, 1, mm.eps, stream);
+    if (d_tap) G4CK(cudaMemcpyAsync(d_tap, h, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     gpu::fp32_gemv(mm.head.type, mm.head.d, mm.head.row_bytes, h, logits, mm.head.n_in, mm.head.n_out, stream);
     gpu::softcap_and_argmax_fast(logits, mm.softcap, mm.n_vocab, d_blk_val, d_blk_idx, d_argmax, stream);
 }
@@ -1177,6 +1237,8 @@ void G4State::forward(int tok) {
         }
         last_on_stream = true;
         has_gpu_argmax = true;
+        last_verify_row = 0;
+        if (verify_cap > 1) history.push_back((int32_t) tok);
         ++pos;
         return;
     }
@@ -1318,6 +1380,7 @@ void G4State::forward(int tok) {
         if (layers) G4CK(cudaMemcpy(layers + (size_t) l * N, x, (size_t) N * 4, cudaMemcpyDeviceToDevice));
     }
     gpu::rms(x, mm.out_norm, h, N, 1, mm.eps);
+    if (d_tap) G4CK(cudaMemcpy(d_tap, h, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice));
     if (dense_dp4a) {
         gpu::act_q8(h, xq, N, nullptr);
         gpu::mmvq(mm.head.type, mm.head.d, xq, logits, mm.head.n_in, mm.head.n_out, nullptr);
@@ -1328,6 +1391,8 @@ void G4State::forward(int tok) {
     }
     if (mm.softcap > 0) gpu::softcap(logits, mm.softcap, mm.n_vocab);
     G4CK(cudaDeviceSynchronize());
+    last_verify_row = 0;
+    if (verify_cap > 1) history.push_back((int32_t) tok);
     ++pos;   // one position per call, after all 30 layers (g4ref's forward() increments once at the end)
 }
 
@@ -1400,12 +1465,312 @@ void G4State::prefill(const int32_t* toks, int n) {
         return;
     }
     pos += n;
+    if (verify_cap > 1) history.insert(history.end(), toks, toks + n);
     const int N = mm.N;
     gpu::rms_fast(x, mm.out_norm, h, N, 1, mm.eps, stream);
+    if (d_tap) G4CK(cudaMemcpyAsync(d_tap, h, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     gpu::fp32_gemv(mm.head.type, mm.head.d, mm.head.row_bytes, h, logits, mm.head.n_in, mm.head.n_out, stream);
     gpu::softcap_and_argmax_fast(logits, mm.softcap, mm.n_vocab, d_blk_val, d_blk_idx, d_argmax, stream);
     last_on_stream = true;
     has_gpu_argmax = true;
+    last_verify_row = 0;
+}
+
+/// M6: Batched multi-token verify forward (`T = 1..8`, 0-ULP row-invariant with `T = 1`).
+/// Leaves post-`out_norm` hidden states in `h[0..T-1][N]`, logits in `logits[0..T-1][n_vocab]`,
+/// and writes greedy predictions into `preds[0..T-1]`.  Does NOT advance `pos` (caller commits `n_acc + 1`).
+void G4State::forward_verify(const int32_t* vtoks, int T, int32_t* preds) {
+    const G4Model& mm = *m;
+    const int N = mm.N, K = mm.top_k;
+    const int n_sel = T * K;
+    for (int t = 0; t < T; ++t) h_vtoks[t] = vtoks[t];
+    G4CK(cudaMemcpyAsync(d_vtoks, h_vtoks, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    gpu::embed_rows_small(mm.embd, d_vtoks, T, std::sqrt((float) N), x, stream);
+
+    // For multi-token verify (T > 1), even 1-2% cold picks = ~15-30 cold experts/round (~60-100 MiB).
+    // Mapped UVA runs at ~4-6.6 GB/s whereas 2-stream DMA behind Dense FFN runs at 14.4-24 GB/s,
+    // so prefer overlapped DMA staging unless nearly 100% resident (rolling_rho >= 0.992).
+    const bool fast_path_a = (mm.tier->plan().cold == 0) || (rolling_rho >= (T > 1 ? 0.992 : 0.94));
+
+    for (int l = 0; l < mm.n_layers; ++l) {
+        const bool sw = mm.swa[(size_t) l] != 0;
+        const int H = mm.n_head, D = mm.hd(l);
+        const G4Rope rope = mm.rope(l);
+        const G4KvLayer& c = kv[(size_t) l];
+        const bool has_v = mm.wv[(size_t) l].d != nullptr;
+        // ---- batched attention
+        gpu::rms_fast(x, mm.attn_norm[(size_t) l], h, N, T, mm.eps, stream);
+        const gpu::W& wq = mm.wq[(size_t) l];
+        const gpu::W& wk = mm.wk[(size_t) l];
+        gpu::fp32_gemm_small(wq.type, wq.d, wq.row_bytes, h, q, wq.n_in, wq.n_out, T, stream);
+        gpu::fp32_gemm_small(wk.type, wk.d, wk.row_bytes, h, k, wk.n_in, wk.n_out, T, stream);
+        if (has_v) {
+            const gpu::W& wv = mm.wv[(size_t) l];
+            gpu::fp32_gemm_small(wv.type, wv.d, wv.row_bytes, h, v, wv.n_in, wv.n_out, T, stream);
+        }
+        const gpu::G4RopeTab* rtab = sw ? &rope_tab_swa : &rope_tab_full;
+        gpu::q_norm_rope_batch(q, mm.q_norm[(size_t) l], T, H, D, rope, pos, mm.eps, stream, rtab);
+        gpu::kv_norm_rope_store_batch(k, v, mm.k_norm[(size_t) l], c, rope, pos, T, !has_v, mm.eps, stream, rtab);
+        if (has_v) {
+            gpu::attn_flash_swa_batch(c, q, att, d_attn_part, H, D, mm.window, pos, T, stream);
+        } else {
+            gpu::attn_flash_global_keqv_batch(c, q, mm.k_norm[(size_t) l], rope_tab_full, att, d_attn_part, H, D,
+                                              pos, T, stream);
+        }
+        const gpu::W& wo = mm.wo[(size_t) l];
+        gpu::fp32_gemm_small(wo.type, wo.d, wo.row_bytes, att, y, wo.n_in, wo.n_out, T, stream);
+        // ---- batched fused post-attn norm + residual + dense/router/expert pre-norms (6 -> 1 launch)
+        gpu::post_attn_and_pre_ffn_batch(x, y, mm.post_attn_norm[(size_t) l], mm.ffn_norm[(size_t) l],
+                                         mm.gate_inp_scale[(size_t) l], mm.pre_ffw_norm_2[(size_t) l], x1, h, rt, he,
+                                         T, N, mm.eps, stream);
+
+        const gpu::W& gi = mm.gate_inp[(size_t) l];
+        const gpu::W& fg = mm.ffn_gate[(size_t) l];
+        const gpu::W& fu = mm.ffn_up[(size_t) l];
+        const gpu::W& fd = mm.ffn_down[(size_t) l];
+        const bool overlap_cold = !fast_path_a && (mm.tier->layer_cold_count(l) > 0);
+
+        if (overlap_cold) {
+            // Fast Path B: run batched router FIRST, overlap cold expert DMA on copy_stream behind Dense FFN!
+            gpu::fp32_gemm_small(gi.type, gi.d, gi.row_bytes, rt, rl, gi.n_in, gi.n_out, T, stream);
+            gpu::route_and_plan_batch(rl, mm.down_scale[(size_t) l], mm.tier->d_slot_ptrs(l), mm.tier->d_is_cold(l),
+                                      (uint64_t) mm.exp_bytes[(size_t) l], mm.tier->d_stats(), mm.n_expert, K, T,
+                                      reinterpret_cast<int32_t*>(ids), wts, grp_start, n_groups, ent_dst, ent_tok,
+                                      eptr, stream, mm.tier->d_cold_hits(l));
+            G4CK(cudaMemcpyAsync(h_ids_pin, ids, (size_t) n_sel * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            G4CK(cudaEventRecord(ev_router_done, stream));
+            // Enqueue Dense FFN + act_q8 immediately so GPU never bubbles
+            if (fg.type == fu.type && fg.row_bytes == fu.row_bytes && fg.n_in == fu.n_in && fg.n_out == fu.n_out) {
+                gpu::fp32_gemm_small_pair(fg.type, fg.d, fu.d, fg.row_bytes, h, dg, du, fg.n_in, fg.n_out, T, stream);
+            } else {
+                gpu::fp32_gemm_small(fg.type, fg.d, fg.row_bytes, h, dg, fg.n_in, fg.n_out, T, stream);
+                gpu::fp32_gemm_small(fu.type, fu.d, fu.row_bytes, h, du, fu.n_in, fu.n_out, T, stream);
+            }
+            gpu::gelu_mul_fast(dg, du, dh, T * mm.n_ff, stream);
+            gpu::fp32_gemm_small(fd.type, fd.d, fd.row_bytes, dh, dy, fd.n_in, fd.n_out, T, stream);
+            gpu::rms_fast(dy, mm.post_ffw_norm_1[(size_t) l], dy, N, T, mm.eps, stream);
+            gpu::act_q8_rows(he, T, N, xq, stream);
+            // Stage distinct cold experts into dedicated VRAM slabs on copy_stream in parallel with Dense FFN
+            G4CK(cudaEventSynchronize(ev_router_done));
+            int32_t sorted_ids[gpu::kMaxVerify * kMaxTopK];
+            for (int i = 0; i < n_sel; ++i) sorted_ids[i] = h_ids_pin[i];
+            for (int i = 1; i < n_sel; ++i) {
+                const int32_t key = sorted_ids[i];
+                int j = i - 1;
+                while (j >= 0 && sorted_ids[j] > key) {
+                    sorted_ids[j + 1] = sorted_ids[j];
+                    --j;
+                }
+                sorted_ids[j + 1] = key;
+            }
+            const size_t blob = mm.exp_bytes[(size_t) l];
+            int ng = 0;
+            int n_cold_staged = 0;
+            for (int i = 0; i < n_sel;) {
+                const int32_t id = sorted_ids[i];
+                const G4TierSlot& sl = mm.tier->slot(l, id);
+                if (sl.dev) {
+                    h_eptr_pin[ng] = (uint64_t) sl.dev;
+                } else if (n_cold_staged < 16) {
+                    const uint64_t slab = mm.tier->cold_slabs_host()[(size_t) n_cold_staged];
+                    G4CK(cudaMemcpyAsync((void*) slab, sl.host, blob, cudaMemcpyHostToDevice, copy_stream));
+                    h_eptr_pin[ng] = slab;
+                    ++n_cold_staged;
+                } else {
+                    h_eptr_pin[ng] = (uint64_t) sl.dev_mapped;
+                }
+                ++ng;
+                while (i < n_sel && sorted_ids[i] == id) ++i;
+            }
+            if (n_cold_staged > 0) {
+                G4CK(cudaMemcpyAsync(eptr, h_eptr_pin, (size_t) ng * sizeof(uint64_t), cudaMemcpyHostToDevice,
+                                     copy_stream));
+                G4CK(cudaEventRecord(ev_dma_done, copy_stream));
+                G4CK(cudaStreamWaitEvent(stream, ev_dma_done, 0));
+            }
+        } else {
+            // Fast Path A: zero host sync across all 30 layers
+            if (fg.type == fu.type && fg.row_bytes == fu.row_bytes && fg.n_in == fu.n_in && fg.n_out == fu.n_out) {
+                gpu::fp32_gemm_small_pair(fg.type, fg.d, fu.d, fg.row_bytes, h, dg, du, fg.n_in, fg.n_out, T, stream);
+            } else {
+                gpu::fp32_gemm_small(fg.type, fg.d, fg.row_bytes, h, dg, fg.n_in, fg.n_out, T, stream);
+                gpu::fp32_gemm_small(fu.type, fu.d, fu.row_bytes, h, du, fu.n_in, fu.n_out, T, stream);
+            }
+            gpu::gelu_mul_fast(dg, du, dh, T * mm.n_ff, stream);
+            gpu::fp32_gemm_small(fd.type, fd.d, fd.row_bytes, dh, dy, fd.n_in, fd.n_out, T, stream);
+            gpu::rms_fast(dy, mm.post_ffw_norm_1[(size_t) l], dy, N, T, mm.eps, stream);
+            gpu::fp32_gemm_small(gi.type, gi.d, gi.row_bytes, rt, rl, gi.n_in, gi.n_out, T, stream);
+            gpu::route_and_plan_batch(rl, mm.down_scale[(size_t) l], mm.tier->d_slot_ptrs(l), mm.tier->d_is_cold(l),
+                                      (uint64_t) mm.exp_bytes[(size_t) l], mm.tier->d_stats(), mm.n_expert, K, T,
+                                      reinterpret_cast<int32_t*>(ids), wts, grp_start, n_groups, ent_dst, ent_tok,
+                                      eptr, stream, mm.tier->d_cold_hits(l));
+            gpu::act_q8_rows(he, T, N, xq, stream);
+        }
+
+        gpu::experts_grouped(reinterpret_cast<const void* const*>(eptr), grp_start, n_groups, ent_dst, ent_tok, n_sel,
+                             mm.n_ff_exp, N, mm.gu_type[(size_t) l], mm.d_type[(size_t) l], xq, escr, ey, stream);
+        gpu::post_moe_combine_batch(x1, dy, ey, wts, mm.post_ffw_norm_2[(size_t) l], mm.post_ffw_norm[(size_t) l],
+                                    mm.out_scale[(size_t) l], x, T, N, K, mm.eps, stream);
+    }
+
+    gpu::rms_fast(x, mm.out_norm, h, N, T, mm.eps, stream);
+    gpu::fp32_gemm_small(mm.head.type, mm.head.d, mm.head.row_bytes, h, logits, mm.head.n_in, mm.head.n_out, T, stream);
+    gpu::softcap_and_argmax_batch(logits, mm.softcap, mm.n_vocab, T, d_blk_val, d_blk_idx, d_argmax, stream);
+    G4CK(cudaMemcpyAsync(h_argmax, d_argmax, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    G4CK(cudaStreamSynchronize(stream));
+    for (int t = 0; t < T; ++t) preds[t] = h_argmax[t];
+}
+
+int G4State::spec_step(int cur_tok, int32_t* out_toks, int max_out) {
+    if (max_out <= 0 || !out_toks) return 0;
+    const G4Model& mm = *m;
+    const bool eligible = mm.mtp != nullptr && mm.tier != nullptr && verify_cap >= 2 && pos > 0 &&
+                          (pos + 2 < ctx) && max_out > 1 && dense_fp32 && attn == 3 && !capture_layers && !picks &&
+                          last_swa >= 0 && last_full >= 0 && d_tap != nullptr &&
+                          rope_tab_swa.lo != nullptr && rope_tab_full.lo != nullptr;
+    if (!eligible) {
+        forward(cur_tok);
+        if (has_gpu_argmax) {
+            G4CK(cudaMemcpyAsync(h_argmax, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            G4CK(cudaStreamSynchronize(stream));
+            out_toks[0] = h_argmax[0];
+        } else {
+            static thread_local std::vector<float> lg;
+            lg.resize((size_t) mm.n_vocab);
+            G4CK(cudaMemcpy(lg.data(), logits, lg.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            int best = 0;
+            for (int i = 1; i < (int) lg.size(); ++i)
+                if (lg[(size_t) i] > lg[(size_t) best]) best = i;
+            out_toks[0] = (int32_t) best;
+        }
+        return 1;
+    }
+
+    if (!rho_inited) {
+        rolling_rho = mm.tier->resident_frac();
+        rho_inited = true;
+    }
+
+    const int K_max = std::min(gpu::kMaxVerify - 1, std::min(max_out - 1, ctx - pos - 1));
+    const int K = std::min(draft_n, K_max);
+    if (K <= 0) {
+        forward(cur_tok);
+        G4CK(cudaMemcpyAsync(h_argmax, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        G4CK(cudaStreamSynchronize(stream));
+        out_toks[0] = h_argmax[0];
+        return 1;
+    }
+
+    // Step 1: Run Gemma 4 Assistant MTP drafter for K tokens at anchor `pos`
+    G4MtpDraftOut draft_out{};
+    mm.mtp->draft(cur_tok, pos, K, mm.embd, d_tap,
+                  kv[(size_t) last_swa], kv[(size_t) last_full], mm.k_norm[(size_t) last_full],
+                  rope_tab_swa.lo, rope_tab_swa.hi, rope_tab_swa.n_pairs,
+                  rope_tab_full.lo, rope_tab_full.hi, rope_tab_full.n_pairs,
+                  mm.softcap, draft_out, stream);
+
+    // Step 2: Confidence early-exit truncation
+    int32_t draft_toks[gpu::kMaxVerify];
+    int K_use = 0;
+    if (draft_out.n_draft > 0 && draft_out.conf[0] >= 0.10f) {
+        K_use = 1;
+        while (K_use < draft_out.n_draft && K_use < K && draft_out.conf[K_use] >= draft_pmin) {
+            ++K_use;
+        }
+        for (int j = 0; j < K_use; ++j) draft_toks[j] = draft_out.tok[j];
+    }
+
+    // Step 3: Zero-cost lossless 4-gram suffix booster (extends window up to K_max <= 7 on repetitive spans)
+    if (K_use < K_max && history.size() >= 4) {
+        const int32_t k0 = history[history.size() - 3];
+        const int32_t k1 = history[history.size() - 2];
+        const int32_t k2 = history[history.size() - 1];
+        const int32_t k3 = (int32_t) cur_tok;
+        const size_t lim = history.size() - 4;
+        const size_t search_beg = (lim > 4096) ? (lim - 4096) : 0;
+        for (size_t idx = lim; idx > search_beg; --idx) {
+            const size_t i = idx - 1;
+            if (history[i] == k0 && history[i + 1] == k1 && history[i + 2] == k2 && history[i + 3] == k3) {
+                const size_t avail = history.size() - (i + 4);
+                if (avail >= 2) {
+                    const int max_ext = std::min<int>(K_max, (int) avail);
+                    bool agrees = true;
+                    for (int j = 0; j < K_use && j < max_ext; ++j) {
+                        if (history[i + 4 + (size_t) j] != draft_toks[j]) {
+                            agrees = false;
+                            break;
+                        }
+                    }
+                    if (agrees && max_ext > K_use) {
+                        for (int j = K_use; j < max_ext; ++j) {
+                            draft_toks[j] = history[i + 4 + (size_t) j];
+                        }
+                        K_use = max_ext;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // If drafter confidence was too low and no suffix match boosted it, take fast graph-captured 1-token step
+    if (K_use == 0) {
+        forward(cur_tok);
+        G4CK(cudaMemcpyAsync(h_argmax, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        G4CK(cudaStreamSynchronize(stream));
+        out_toks[0] = h_argmax[0];
+        ++spec_rounds;
+        return 1;
+    }
+
+    // Step 4: Build verify window [cur_tok, draft_toks[0..K_use-1]] and verify in one batched forward pass
+    int32_t vtoks[gpu::kMaxVerify];
+    vtoks[0] = (int32_t) cur_tok;
+    for (int j = 0; j < K_use; ++j) vtoks[1 + j] = draft_toks[j];
+    const int T = K_use + 1;
+
+    int32_t preds[gpu::kMaxVerify];
+    const int pos_start = pos;
+    forward_verify(vtoks, T, preds);
+
+    // Step 5: Lossless greedy verification + bonus token
+    int n_acc = 0;
+    while (n_acc < K_use && preds[n_acc] == draft_toks[n_acc]) {
+        out_toks[n_acc] = draft_toks[n_acc];
+        ++n_acc;
+    }
+    out_toks[n_acc] = preds[n_acc];
+    const int n_emit = n_acc + 1;
+
+    // Step 6: Rewind pos to committed boundary, update history & target_tap (`h[n_acc]`), update counters + SLRU
+    pos = pos_start + n_emit;
+    for (int j = 0; j < n_emit; ++j) history.push_back(vtoks[j]);
+    G4CK(cudaMemcpyAsync(d_tap, h + (size_t) n_acc * (size_t) mm.N, (size_t) mm.N * sizeof(float),
+                         cudaMemcpyDeviceToDevice, stream));
+    last_verify_row = n_acc;
+    last_on_stream = true;
+    has_gpu_argmax = true;
+
+    ++spec_rounds;
+    spec_drafted += (long long) K_use;
+    spec_accepted += (long long) n_acc;
+
+    if (mm.tier->plan().cold > 0) {
+        steps_since_promote += T;
+        if (steps_since_promote >= kPromotePeriod) {
+            long long window_cold = 0;
+            mm.tier->maybe_promote(stream, copy_stream, 16, &window_cold);
+            const long long window_picks =
+                (long long) steps_since_promote * (long long) mm.n_layers * (long long) mm.top_k;
+            if (window_picks > 0) {
+                const double window_rho = std::max(0.0, 1.0 - (double) window_cold / (double) window_picks);
+                rolling_rho = has_rho_sample ? (0.4 * rolling_rho + 0.6 * window_rho) : window_rho;
+                has_rho_sample = true;
+            }
+            steps_since_promote = 0;
+        }
+    }
+    return n_emit;
 }
 
 G4State* new_state(const G4Model& m, const G4Opts& o, std::string& err) {
@@ -1446,12 +1811,34 @@ int64_t g4_position(const G4Engine* e) { return e->state->pos; }
 void g4_reset(G4Engine* e) {
     e->state->pos = 0;
     e->state->steps_since_promote = 0;
+    e->state->last_verify_row = 0;
+    e->state->history.clear();
+    e->state->spec_rounds = 0;
+    e->state->spec_drafted = 0;
+    e->state->spec_accepted = 0;
     if (e->model.tier) e->model.tier->reset_cold_hits(e->state->last_on_stream ? e->state->stream : nullptr);
 }
 const float* g4_logits(const G4Engine* e) { return e->state->logits; }
 
 void g4_step(G4Engine* e, int tok) { e->state->forward(tok); }
 void g4_prefill(G4Engine* e, const int32_t* toks, int n) { e->state->prefill(toks, n); }
+bool g4_has_mtp(const G4Engine* e) { return e && e->model.mtp != nullptr; }
+int g4_spec_step(G4Engine* e, int cur_tok, int32_t* out_toks, int max_out) {
+    return e->state->spec_step(cur_tok, out_toks, max_out);
+}
+bool g4_spec_stats(const G4Engine* e, long long* rounds, long long* drafted, long long* accepted,
+                   double* accept_rate, double* avg_len) {
+    if (!e || !e->model.mtp || e->state->spec_rounds <= 0) return false;
+    const long long r = e->state->spec_rounds;
+    const long long d = e->state->spec_drafted;
+    const long long a = e->state->spec_accepted;
+    if (rounds) *rounds = r;
+    if (drafted) *drafted = d;
+    if (accepted) *accepted = a;
+    if (accept_rate) *accept_rate = d > 0 ? (double) a / (double) d : 0.0;
+    if (avg_len) *avg_len = (double) (a + r) / (double) r;
+    return true;
+}
 
 void g4_set_picks_file(G4Engine* e, const char* path) {
     if (!path || !*path) return;
@@ -1465,8 +1852,8 @@ void g4_set_picks_file(G4Engine* e, const char* path) {
 
 int g4_argmax(const G4Engine* e) {
     if (e->state->has_gpu_argmax) {
-        G4CK(cudaMemcpyAsync(e->state->h_argmax, e->state->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost,
-                             e->state->stream));
+        G4CK(cudaMemcpyAsync(e->state->h_argmax, e->state->d_argmax + e->state->last_verify_row, sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, e->state->stream));
         G4CK(cudaStreamSynchronize(e->state->stream));
         return (int) *e->state->h_argmax;
     }
@@ -1479,16 +1866,20 @@ int g4_argmax(const G4Engine* e) {
     return best;
 }
 
-bool g4_copy_logits(const G4Engine* e, float* dst, int64_t n) {
-    if (n < (int64_t) e->model.n_vocab) return false;
+bool g4_copy_logits_row(const G4Engine* e, int row, float* dst, int64_t n) {
+    if (n < (int64_t) e->model.n_vocab || row < 0 || row >= e->state->verify_cap) return false;
+    const float* src = e->state->logits + (size_t) row * (size_t) e->model.n_vocab;
     if (e->state->last_on_stream) {
-        G4CK(cudaMemcpyAsync(dst, e->state->logits, (size_t) e->model.n_vocab * 4, cudaMemcpyDeviceToHost,
-                             e->state->stream));
+        G4CK(cudaMemcpyAsync(dst, src, (size_t) e->model.n_vocab * 4, cudaMemcpyDeviceToHost, e->state->stream));
         G4CK(cudaStreamSynchronize(e->state->stream));
     } else {
-        G4CK(cudaMemcpy(dst, e->state->logits, (size_t) e->model.n_vocab * 4, cudaMemcpyDeviceToHost));
+        G4CK(cudaMemcpy(dst, src, (size_t) e->model.n_vocab * 4, cudaMemcpyDeviceToHost));
     }
     return true;
+}
+
+bool g4_copy_logits(const G4Engine* e, float* dst, int64_t n) {
+    return g4_copy_logits_row(e, e->state->last_verify_row, dst, n);
 }
 
 bool g4_copy_layer_states(const G4Engine* e, float* dst) {

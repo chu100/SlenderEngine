@@ -653,6 +653,515 @@ __global__ __launch_bounds__(256, 4) void k_flash_combine_dev(const float* __res
     }
 }
 
+// ---- M6: Batched Multi-Row FlashDecoding (`grid.z = T`, causal `[p0(pos0+t)..pos0+t]`, 0-ULP row-invariant) ------
+
+template <KvType T>
+__global__ __launch_bounds__(256, 4) void k_flash_swa_batch(const G4KvLayer kv, const float* __restrict__ q,
+                                                            float* __restrict__ part, int n_head, int window,
+                                                            int n_splits, int pos0) {
+    constexpr int D = 256;
+    constexpr size_t kPartStride = (size_t) (D + 2);
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int gqa = n_head / kv.n_kv;
+    const int groups_per_kv = (gqa + 1) >> 1;
+    const int kvh = (int) blockIdx.x / groups_per_kv;
+    const int grp = (int) blockIdx.x % groups_per_kv;
+    const int h0 = kvh * gqa + grp * 2;
+    const int h1 = h0 + 1;
+    const bool has_h1 = (grp * 2 + 1) < gqa;
+    const int split = (int) blockIdx.y;
+    const int tok = (int) blockIdx.z;
+
+    const float* qt = q + (size_t) tok * (size_t) n_head * (size_t) D;
+    float* part_t = part + (size_t) tok * (size_t) n_head * (size_t) n_splits * kPartStride;
+
+    const int pos = pos0 + tok;
+    const int p0 = pos - window + 1 > 0 ? (pos - window + 1) : 0;
+    const int n = pos - p0 + 1;
+    const int j_beg = (int) (((int64_t) n * split) / n_splits);
+    const int j_end = (int) (((int64_t) n * (split + 1)) / n_splits);
+
+    if (j_beg >= j_end) {
+        if (tid == 0) {
+            float* p_h0 = part_t + ((size_t) h0 * (size_t) n_splits + (size_t) split) * kPartStride;
+            p_h0[0] = -INFINITY;
+            p_h0[1] = 0.0f;
+            if (has_h1) {
+                float* p_h1 = part_t + ((size_t) h1 * (size_t) n_splits + (size_t) split) * kPartStride;
+                p_h1[0] = -INFINITY;
+                p_h1[1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    float q0[8], q1[8];
+    {
+        const float4* pq0 = reinterpret_cast<const float4*>(qt + (size_t) h0 * D + (size_t) lane * 8u);
+        const float4 a0 = pq0[0];
+        const float4 b0 = pq0[1];
+        q0[0] = a0.x; q0[1] = a0.y; q0[2] = a0.z; q0[3] = a0.w;
+        q0[4] = b0.x; q0[5] = b0.y; q0[6] = b0.z; q0[7] = b0.w;
+        if (has_h1) {
+            const float4* pq1 = reinterpret_cast<const float4*>(qt + (size_t) h1 * D + (size_t) lane * 8u);
+            const float4 a1 = pq1[0];
+            const float4 b1 = pq1[1];
+            q1[0] = a1.x; q1[1] = a1.y; q1[2] = a1.z; q1[3] = a1.w;
+            q1[4] = b1.x; q1[5] = b1.y; q1[6] = b1.z; q1[7] = b1.w;
+        }
+    }
+
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+    float o0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float o1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const size_t head_base = (size_t) kvh * (size_t) kv.cap;
+    for (int j = j_beg + warp; j < j_end; j += 8) {
+        const int cell = (p0 + j) % kv.cap;
+        const size_t row_idx = head_base + (size_t) cell;
+        float kr[8];
+        kv_load_256<T>(kv.k, row_idx, lane, kr);
+        float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            s0 = fmaf(q0[k], kr[k], s0);
+            if (has_h1) s1 = fmaf(q1[k], kr[k], s1);
+        }
+        s0 = warp_sum_f32(s0);
+        if (has_h1) s1 = warp_sum_f32(s1);
+
+        float vr[8];
+        kv_load_256<T>(kv.v, row_idx, lane, vr);
+
+        {
+            const float m_new = fmaxf(m0, s0);
+            const float alpha = (l0 > 0.0f) ? expf(m0 - m_new) : 0.0f;
+            const float p = expf(s0 - m_new);
+            l0 = fmaf(l0, alpha, p);
+            m0 = m_new;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) o0[k] = fmaf(o0[k], alpha, p * vr[k]);
+        }
+        if (has_h1) {
+            const float m_new = fmaxf(m1, s1);
+            const float alpha = (l1 > 0.0f) ? expf(m1 - m_new) : 0.0f;
+            const float p = expf(s1 - m_new);
+            l1 = fmaf(l1, alpha, p);
+            m1 = m_new;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) o1[k] = fmaf(o1[k], alpha, p * vr[k]);
+        }
+    }
+
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_alpha[8];
+    __shared__ float sm_o[8][D];
+
+    {
+        if (lane == 0) {
+            sm_m[warp] = m0;
+            sm_l[warp] = l0;
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sm_o[warp][lane * 8 + k] = o0[k];
+        __syncthreads();
+        float* p_h0 = part_t + ((size_t) h0 * (size_t) n_splits + (size_t) split) * kPartStride;
+        if (tid == 0) {
+            float M = -INFINITY;
+#pragma unroll
+            for (int w = 0; w < 8; ++w)
+                if (sm_l[w] > 0.0f) M = fmaxf(M, sm_m[w]);
+            float L = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (sm_l[w] > 0.0f) {
+                    const float a = expf(sm_m[w] - M);
+                    sm_alpha[w] = a;
+                    L += a * sm_l[w];
+                } else {
+                    sm_alpha[w] = 0.0f;
+                }
+            }
+            p_h0[0] = M;
+            p_h0[1] = L;
+        }
+        __syncthreads();
+        float acc = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) acc = fmaf(sm_alpha[w], sm_o[w][tid], acc);
+        p_h0[2 + tid] = acc;
+    }
+
+    if (has_h1) {
+        __syncthreads();
+        if (lane == 0) {
+            sm_m[warp] = m1;
+            sm_l[warp] = l1;
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sm_o[warp][lane * 8 + k] = o1[k];
+        __syncthreads();
+        float* p_h1 = part_t + ((size_t) h1 * (size_t) n_splits + (size_t) split) * kPartStride;
+        if (tid == 0) {
+            float M = -INFINITY;
+#pragma unroll
+            for (int w = 0; w < 8; ++w)
+                if (sm_l[w] > 0.0f) M = fmaxf(M, sm_m[w]);
+            float L = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (sm_l[w] > 0.0f) {
+                    const float a = expf(sm_m[w] - M);
+                    sm_alpha[w] = a;
+                    L += a * sm_l[w];
+                } else {
+                    sm_alpha[w] = 0.0f;
+                }
+            }
+            p_h1[0] = M;
+            p_h1[1] = L;
+        }
+        __syncthreads();
+        float acc = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) acc = fmaf(sm_alpha[w], sm_o[w][tid], acc);
+        p_h1[2 + tid] = acc;
+    }
+}
+
+template <KvType T>
+__global__ __launch_bounds__(256, 3) void k_flash_global_keqv_batch(
+    const G4KvLayer kv, const float* __restrict__ q, const float* __restrict__ k_norm,
+    const float2* __restrict__ rope_lo, const float2* __restrict__ rope_hi, int n_pairs,
+    float* __restrict__ part, int n_head, int n_splits, int pos0) {
+    constexpr int D = 512;
+    constexpr size_t kPartStride = (size_t) (D + 2);
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int gqa = n_head / kv.n_kv;
+    const int groups_per_kv = (gqa + 1) >> 1;
+    const int kvh = (int) blockIdx.x / groups_per_kv;
+    const int grp = (int) blockIdx.x % groups_per_kv;
+    const int h0 = kvh * gqa + grp * 2;
+    const int h1 = h0 + 1;
+    const bool has_h1 = (grp * 2 + 1) < gqa;
+    const int split = (int) blockIdx.y;
+    const int tok = (int) blockIdx.z;
+
+    const float* qt = q + (size_t) tok * (size_t) n_head * (size_t) D;
+    float* part_t = part + (size_t) tok * (size_t) n_head * (size_t) n_splits * kPartStride;
+
+    const int pos = pos0 + tok;
+    const int n = pos + 1;
+    const int j_beg = (int) (((int64_t) n * split) / n_splits);
+    const int j_end = (int) (((int64_t) n * (split + 1)) / n_splits);
+
+    if (j_beg >= j_end) {
+        if (tid == 0) {
+            float* p_h0 = part_t + ((size_t) h0 * (size_t) n_splits + (size_t) split) * kPartStride;
+            p_h0[0] = -INFINITY;
+            p_h0[1] = 0.0f;
+            if (has_h1) {
+                float* p_h1 = part_t + ((size_t) h1 * (size_t) n_splits + (size_t) split) * kPartStride;
+                p_h1[0] = -INFINITY;
+                p_h1[1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    __shared__ union {
+        struct {
+            float q_lo[2][256];
+            float q_hi[2][256];
+            float kn_lo[256];
+            float kn_hi[256];
+        } prep;
+        struct {
+            float m[8];
+            float l[8];
+            float o[8][D];
+        } merge;
+    } smem;
+    __shared__ float sm_alpha[8];
+
+    {
+        const int dst = (tid & 7) * 32 + (tid >> 3);
+        const float kn0 = k_norm[tid];
+        const float kn1 = k_norm[tid + 256];
+        const float q0_a = qt[(size_t) h0 * D + (size_t) tid];
+        const float q0_b = qt[(size_t) h0 * D + (size_t) (tid + 256)];
+        const float q1_a = has_h1 ? qt[(size_t) h1 * D + (size_t) tid] : 0.0f;
+        const float q1_b = has_h1 ? qt[(size_t) h1 * D + (size_t) (tid + 256)] : 0.0f;
+        if (tid < n_pairs) {
+            smem.prep.kn_lo[dst] = kn0;
+            smem.prep.kn_hi[dst] = kn1;
+            smem.prep.q_lo[0][dst] = q0_a;
+            smem.prep.q_hi[0][dst] = q0_b;
+            if (has_h1) {
+                smem.prep.q_lo[1][dst] = q1_a;
+                smem.prep.q_hi[1][dst] = q1_b;
+            }
+        } else {
+            smem.prep.q_lo[0][dst] = q0_a * kn0;
+            smem.prep.q_hi[0][dst] = q0_b * kn1;
+            if (has_h1) {
+                smem.prep.q_lo[1][dst] = q1_a * kn0;
+                smem.prep.q_hi[1][dst] = q1_b * kn1;
+            }
+        }
+    }
+    __syncthreads();
+
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+    float o0_lo[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float o0_hi[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float o1_lo[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float o1_hi[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const bool all_turn = (lane * 8 + 7) < n_pairs;
+    const bool part_turn = !all_turn && (lane * 8 < n_pairs);
+    const size_t head_base = (size_t) kvh * (size_t) kv.cap;
+
+    for (int j = j_beg + warp; j < j_end; j += 8) {
+        const int cell = kv.ring ? (j % kv.cap) : j;
+        const size_t row_idx = head_base + (size_t) cell;
+
+        float vlo[8], vhi[8];
+        kv_load_512_halves<T>(kv.v, row_idx, lane, vlo, vhi);
+
+        float s0 = 0.0f, s1 = 0.0f;
+        if (all_turn) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float cs, sn;
+                rope_cs(rope_lo, rope_hi, n_pairs, j, lane * 8 + k, cs, sn);
+                const int idx = k * 32 + lane;
+                const float a = vlo[k] * smem.prep.kn_lo[idx];
+                const float b = vhi[k] * smem.prep.kn_hi[idx];
+                const float ka = fmaf(a, cs, -b * sn);
+                const float kb = fmaf(a, sn,  b * cs);
+                s0 = fmaf(smem.prep.q_lo[0][idx], ka, s0);
+                s0 = fmaf(smem.prep.q_hi[0][idx], kb, s0);
+                if (has_h1) {
+                    s1 = fmaf(smem.prep.q_lo[1][idx], ka, s1);
+                    s1 = fmaf(smem.prep.q_hi[1][idx], kb, s1);
+                }
+            }
+        } else if (part_turn) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int d = lane * 8 + k;
+                const int idx = k * 32 + lane;
+                if (d < n_pairs) {
+                    float cs, sn;
+                    rope_cs(rope_lo, rope_hi, n_pairs, j, d, cs, sn);
+                    const float a = vlo[k] * smem.prep.kn_lo[idx];
+                    const float b = vhi[k] * smem.prep.kn_hi[idx];
+                    const float ka = fmaf(a, cs, -b * sn);
+                    const float kb = fmaf(a, sn,  b * cs);
+                    s0 = fmaf(smem.prep.q_lo[0][idx], ka, s0);
+                    s0 = fmaf(smem.prep.q_hi[0][idx], kb, s0);
+                    if (has_h1) {
+                        s1 = fmaf(smem.prep.q_lo[1][idx], ka, s1);
+                        s1 = fmaf(smem.prep.q_hi[1][idx], kb, s1);
+                    }
+                } else {
+                    s0 = fmaf(smem.prep.q_lo[0][idx], vlo[k], s0);
+                    s0 = fmaf(smem.prep.q_hi[0][idx], vhi[k], s0);
+                    if (has_h1) {
+                        s1 = fmaf(smem.prep.q_lo[1][idx], vlo[k], s1);
+                        s1 = fmaf(smem.prep.q_hi[1][idx], vhi[k], s1);
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int idx = k * 32 + lane;
+                s0 = fmaf(smem.prep.q_lo[0][idx], vlo[k], s0);
+                s0 = fmaf(smem.prep.q_hi[0][idx], vhi[k], s0);
+                if (has_h1) {
+                    s1 = fmaf(smem.prep.q_lo[1][idx], vlo[k], s1);
+                    s1 = fmaf(smem.prep.q_hi[1][idx], vhi[k], s1);
+                }
+            }
+        }
+
+        s0 = warp_sum_f32(s0);
+        if (has_h1) s1 = warp_sum_f32(s1);
+
+        {
+            const float m_new = fmaxf(m0, s0);
+            const float alpha = (l0 > 0.0f) ? expf(m0 - m_new) : 0.0f;
+            const float p = expf(s0 - m_new);
+            l0 = fmaf(l0, alpha, p);
+            m0 = m_new;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                o0_lo[k] = fmaf(o0_lo[k], alpha, p * vlo[k]);
+                o0_hi[k] = fmaf(o0_hi[k], alpha, p * vhi[k]);
+            }
+        }
+        if (has_h1) {
+            const float m_new = fmaxf(m1, s1);
+            const float alpha = (l1 > 0.0f) ? expf(m1 - m_new) : 0.0f;
+            const float p = expf(s1 - m_new);
+            l1 = fmaf(l1, alpha, p);
+            m1 = m_new;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                o1_lo[k] = fmaf(o1_lo[k], alpha, p * vlo[k]);
+                o1_hi[k] = fmaf(o1_hi[k], alpha, p * vhi[k]);
+            }
+        }
+    }
+
+    __syncthreads();
+
+    {
+        if (lane == 0) {
+            smem.merge.m[warp] = m0;
+            smem.merge.l[warp] = l0;
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            smem.merge.o[warp][lane * 8 + k] = o0_lo[k];
+            smem.merge.o[warp][256 + lane * 8 + k] = o0_hi[k];
+        }
+        __syncthreads();
+        float* p_h0 = part_t + ((size_t) h0 * (size_t) n_splits + (size_t) split) * kPartStride;
+        if (tid == 0) {
+            float M = -INFINITY;
+#pragma unroll
+            for (int w = 0; w < 8; ++w)
+                if (smem.merge.l[w] > 0.0f) M = fmaxf(M, smem.merge.m[w]);
+            float L = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (smem.merge.l[w] > 0.0f) {
+                    const float a = expf(smem.merge.m[w] - M);
+                    sm_alpha[w] = a;
+                    L += a * smem.merge.l[w];
+                } else {
+                    sm_alpha[w] = 0.0f;
+                }
+            }
+            p_h0[0] = M;
+            p_h0[1] = L;
+        }
+        __syncthreads();
+        float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const float a = sm_alpha[w];
+            acc0 = fmaf(a, smem.merge.o[w][tid], acc0);
+            acc1 = fmaf(a, smem.merge.o[w][256 + tid], acc1);
+        }
+        p_h0[2 + tid] = acc0;
+        p_h0[2 + 256 + tid] = acc1;
+    }
+
+    if (has_h1) {
+        __syncthreads();
+        if (lane == 0) {
+            smem.merge.m[warp] = m1;
+            smem.merge.l[warp] = l1;
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            smem.merge.o[warp][lane * 8 + k] = o1_lo[k];
+            smem.merge.o[warp][256 + lane * 8 + k] = o1_hi[k];
+        }
+        __syncthreads();
+        float* p_h1 = part_t + ((size_t) h1 * (size_t) n_splits + (size_t) split) * kPartStride;
+        if (tid == 0) {
+            float M = -INFINITY;
+#pragma unroll
+            for (int w = 0; w < 8; ++w)
+                if (smem.merge.l[w] > 0.0f) M = fmaxf(M, smem.merge.m[w]);
+            float L = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (smem.merge.l[w] > 0.0f) {
+                    const float a = expf(smem.merge.m[w] - M);
+                    sm_alpha[w] = a;
+                    L += a * smem.merge.l[w];
+                } else {
+                    sm_alpha[w] = 0.0f;
+                }
+            }
+            p_h1[0] = M;
+            p_h1[1] = L;
+        }
+        __syncthreads();
+        float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const float a = sm_alpha[w];
+            acc0 = fmaf(a, smem.merge.o[w][tid], acc0);
+            acc1 = fmaf(a, smem.merge.o[w][256 + tid], acc1);
+        }
+        p_h1[2 + tid] = acc0;
+        p_h1[2 + 256 + tid] = acc1;
+    }
+}
+
+__global__ __launch_bounds__(256, 4) void k_flash_combine_batch(const float* __restrict__ part,
+                                                                float* __restrict__ out, int n_head,
+                                                                int n_splits, int D) {
+    __shared__ float sm_alpha[kMaxFlashSplits];
+    __shared__ float sm_inv_L;
+
+    const int h = (int) blockIdx.x;
+    const int tok = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const size_t stride = (size_t) (D + 2);
+    const float* part_ht = part + ((size_t) tok * (size_t) n_head + (size_t) h) * (size_t) n_splits * stride;
+    float* out_ht = out + ((size_t) tok * (size_t) n_head + (size_t) h) * (size_t) D;
+
+    if (tid == 0) {
+        float M = -INFINITY;
+        for (int s = 0; s < n_splits; ++s) {
+            const float ls = part_ht[(size_t) s * stride + 1];
+            if (ls > 0.0f) M = fmaxf(M, part_ht[(size_t) s * stride + 0]);
+        }
+        float L = 0.0f;
+        for (int s = 0; s < n_splits; ++s) {
+            const float ls = part_ht[(size_t) s * stride + 1];
+            if (ls > 0.0f) {
+                const float a = expf(part_ht[(size_t) s * stride + 0] - M);
+                sm_alpha[s] = a;
+                L += a * ls;
+            } else {
+                sm_alpha[s] = 0.0f;
+            }
+        }
+        sm_inv_L = (L > 0.0f) ? (1.0f / L) : 0.0f;
+    }
+    __syncthreads();
+
+    const float inv_L = sm_inv_L;
+    for (int d = tid; d < D; d += 256) {
+        float acc = 0.0f;
+        for (int s = 0; s < n_splits; ++s) {
+            const float a = sm_alpha[s];
+            if (a != 0.0f) acc = fmaf(a, part_ht[(size_t) s * stride + 2 + (size_t) d], acc);
+        }
+        out_ht[(size_t) d] = acc * inv_L;
+    }
+}
+
 int choose_global_splits(int n_bucket) {
     if (n_bucket <= 2048) return 16;
     if (n_bucket <= 16384) return 32;
@@ -792,6 +1301,77 @@ void attn_flash_global_keqv_dev(const G4KvLayer& kv, const float* q, const float
         break;
     }
     k_flash_combine_dev<<<(unsigned) n_head, 256, 0, s>>>(part, out, n_splits, D);
+    FLCK(cudaGetLastError());
+}
+
+void attn_flash_swa_batch(const G4KvLayer& kv, const float* q, float* out, float* part, int n_head, int D, int window,
+                          int pos0, int T, void* stream) {
+    if (T <= 0) return;
+    if (T == 1) {
+        attn_flash_swa_dev(kv, q, out, part, n_head, D, window, nullptr, pos0, stream);
+        return;
+    }
+    if (D != 256) {
+        std::fprintf(stderr, "g4_flash: attn_flash_swa_batch requires D=256 (got %d)\n", D);
+        std::exit(1);
+    }
+    const int gqa = n_head / kv.n_kv;
+    const int groups_per_kv = (gqa + 1) >> 1;
+    const dim3 grid((unsigned) (kv.n_kv * groups_per_kv), (unsigned) kSwaSplits, (unsigned) T);
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (kv.type) {
+    case KvType::F32:
+        k_flash_swa_batch<KvType::F32><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, pos0);
+        break;
+    case KvType::F16:
+        k_flash_swa_batch<KvType::F16><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, pos0);
+        break;
+    case KvType::Fp8:
+        k_flash_swa_batch<KvType::Fp8><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, pos0);
+        break;
+    case KvType::Q8_0:
+        k_flash_swa_batch<KvType::Q8_0><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, pos0);
+        break;
+    }
+    k_flash_combine_batch<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(part, out, n_head, kSwaSplits, D);
+    FLCK(cudaGetLastError());
+}
+
+void attn_flash_global_keqv_batch(const G4KvLayer& kv, const float* q, const float* k_norm, const G4RopeTab& rtab,
+                                  float* out, float* part, int n_head, int D, int pos0, int T, void* stream) {
+    if (T <= 0) return;
+    if (T == 1) {
+        attn_flash_global_keqv_dev(kv, q, k_norm, rtab, out, part, n_head, D, nullptr, pos0, pos0 + 1, stream);
+        return;
+    }
+    if (D != 512) {
+        std::fprintf(stderr, "g4_flash: attn_flash_global_keqv_batch requires D=512 (got %d)\n", D);
+        std::exit(1);
+    }
+    const int n_splits = choose_global_splits(pos0 + T);
+    const int gqa = n_head / kv.n_kv;
+    const int groups_per_kv = (gqa + 1) >> 1;
+    const dim3 grid((unsigned) (kv.n_kv * groups_per_kv), (unsigned) n_splits, (unsigned) T);
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (kv.type) {
+    case KvType::F32:
+        k_flash_global_keqv_batch<KvType::F32><<<grid, 256, 0, s>>>(
+            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, pos0);
+        break;
+    case KvType::F16:
+        k_flash_global_keqv_batch<KvType::F16><<<grid, 256, 0, s>>>(
+            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, pos0);
+        break;
+    case KvType::Fp8:
+        k_flash_global_keqv_batch<KvType::Fp8><<<grid, 256, 0, s>>>(
+            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, pos0);
+        break;
+    case KvType::Q8_0:
+        k_flash_global_keqv_batch<KvType::Q8_0><<<grid, 256, 0, s>>>(
+            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, pos0);
+        break;
+    }
+    k_flash_combine_batch<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(part, out, n_head, n_splits, D);
     FLCK(cudaGetLastError());
 }
 

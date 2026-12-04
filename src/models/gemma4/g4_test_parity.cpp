@@ -481,8 +481,10 @@ void run_bench_gemv(const strata::GgufModel& gm) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model, dump_path, ref_path, tokens, kv = "f32", attn = "exact", dump_logits, ref_logits, text, profile;
-    int n_gen = 8, ctx = 512, gpu_layers = 15, reserve_mib = 1024;
+    std::string model, dump_path, ref_path, tokens, kv = "f32", attn = "exact", dump_logits, ref_logits, text, profile,
+                mtp_path;
+    int n_gen = 8, ctx = 512, gpu_layers = 15, reserve_mib = 1024, draft_n = 4;
+    float draft_pmin = 0.25f;
     [[maybe_unused]] int repeat = 1;
     double host_cap = 0.0;
     bool tier = false, slru = true, fast = false, fast_exp = false, fast_dense = false, graph = true,
@@ -517,7 +519,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-tier") tier = false;
         else if (a == "--slru") slru = true;
         else if (a == "--no-slru") slru = false;
-        else if (a == "--exact" || a == "--exact-dense") { tier = false; slru = false; fast = false; fast_exp = false; fast_dense = false; graph = false; batch_prefill = false; attn = "exact"; }
+        else if (a == "--exact" || a == "--exact-dense") { tier = false; slru = false; fast = false; fast_exp = false; fast_dense = false; graph = false; batch_prefill = false; attn = "exact"; mtp_path.clear(); }
         else if (a == "--fast") { fast = true; fast_dense = false; }
         else if (a == "--fast-experts") { fast_exp = true; fast = false; }
         else if (a == "--fast-dense") { fast_dense = true; fast = false; }
@@ -525,7 +527,10 @@ int main(int argc, char** argv) {
         else if (a == "--no-graph") graph = false;
         else if (a == "--batch-prefill") batch_prefill = true;
         else if (a == "--no-batch-prefill") batch_prefill = false;
-        else if (a == "--m1" || a == "--m3" || a == "--m4" || a == "--m5") { tier = true; slru = true; fast_exp = true; fast_dense = true; fast = false; attn = "flash"; }
+        else if (a == "--m1" || a == "--m3" || a == "--m4" || a == "--m5" || a == "--m6") { tier = true; slru = true; fast_exp = true; fast_dense = true; fast = false; attn = "flash"; }
+        else if (a == "--mtp") mtp_path = next();
+        else if (a == "--draft-n") draft_n = std::atoi(next().c_str());
+        else if (a == "--draft-pmin") draft_pmin = (float) std::atof(next().c_str());
         else if (a == "--dev-router") dev_router = true;
         else if (a == "--bench-gemv") bench_gemv = true;
         else if (a == "-h" || a == "--help") {
@@ -535,7 +540,8 @@ int main(int argc, char** argv) {
             std::printf("usage: g4_test_parity --model <gemma4 GGUF> [--dump F] [--ref F] [--bench-gemv]\n"
                         "                      [--tokens IDS] [--n K] [--ctx C] [--kv T] [--attn A]\n"
                         "                      [--exact] [--tier] [--no-tier] [--slru] [--no-slru] [--profile F|none]\n"
-                        "                      [--fast] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--batch-prefill] [--no-batch-prefill] [--m1|--m3|--m4|--m5] [--dev-router]\n");
+                        "                      [--fast] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--batch-prefill] [--no-batch-prefill] [--m1|--m3|--m4|--m5|--m6] [--dev-router]\n"
+                        "                      [--mtp PATH] [--draft-n K] [--draft-pmin P]\n");
             return 2;
         }
     }
@@ -854,6 +860,9 @@ int main(int argc, char** argv) {
         o.graph = graph;
         o.batch_prefill = batch_prefill;
         o.dev_router = dev_router;
+        o.mtp_path = mtp_path;
+        o.draft_n = draft_n;
+        o.draft_pmin = draft_pmin;
         const std::vector<int32_t> prompt = parse_ids_c(tokens);
         std::string err;
         std::printf("\ng4_test_parity: E2 - forward, %zu prompt tokens x %d greedy steps, ctx %d, kv %s, "
@@ -905,6 +914,39 @@ int main(int argc, char** argv) {
             }
         }
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        // M6 lossless speculative decode parity check: exact token-for-token match against single-token greedy decode!
+        if (g4::g4_has_mtp(e)) {
+            g4::g4_reset(e);
+            const auto ts0 = std::chrono::steady_clock::now();
+            std::vector<int> spec_gen;
+            g4::g4_prefill(e, prompt.data(), (int) prompt.size());
+            int cur = g4::g4_argmax(e);
+            spec_gen.push_back(cur);
+            int32_t out_toks[16];
+            while ((int) spec_gen.size() < n_gen) {
+                const int want = std::min(n_gen - (int) spec_gen.size(), 16);
+                const int n_emit = g4::g4_spec_step(e, cur, out_toks, want);
+                for (int j = 0; j < n_emit; ++j) spec_gen.push_back((int) out_toks[j]);
+                cur = (int) out_toks[n_emit - 1];
+            }
+            const double spec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+            int first_diff = -1;
+            for (size_t i = 0; i < std::min(gen.size(), spec_gen.size()); ++i) {
+                if (gen[i] != spec_gen[i]) { first_diff = (int) i; break; }
+            }
+            ok(spec_gen.size() == gen.size() && first_diff == -1,
+               "M6: lossless speculative decode matches single-token greedy bit-for-bit",
+               first_diff >= 0 ? fmt("first mismatch at token %d: plain=%d vs spec=%d", first_diff,
+                                     gen[(size_t) first_diff], spec_gen[(size_t) first_diff])
+                               : fmt("%zu/%zu tokens identical (spec %.2f s vs plain %.2f s)",
+                                     spec_gen.size(), gen.size(), spec_sec, sec));
+            long long s_rounds = 0, s_drafted = 0, s_accepted = 0;
+            double s_accept_rate = 0.0, s_avg_len = 0.0;
+            if (g4::g4_spec_stats(e, &s_rounds, &s_drafted, &s_accepted, &s_accept_rate, &s_avg_len)) {
+                report("M6 spec stats", fmt("rounds=%lld, drafted=%lld, accepted=%lld, accept_rate=%.4f, avg_len=%.2f",
+                                            s_rounds, s_drafted, s_accepted, s_accept_rate, s_avg_len));
+            }
+        }
         size_t free_b = 0, tot_b = 0;
         double pinned = 0;
         g4::g4_memory(e, &free_b, &tot_b, &pinned);

@@ -947,6 +947,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_gemma4 STATIC src/models/gemma4/g4_glue.cu src/models/gemma4/g4_attn.cu
                                  src/models/gemma4/g4_attn_mma.cu src/models/gemma4/g4_attn_flash.cu
                                  src/models/gemma4/g4_prefill_attn.cu src/models/gemma4/g4_prefill.cu
+                                 src/models/gemma4/g4_mtp.cu
                                  src/models/gemma4/g4_forward.cu
                                  src/models/gemma4/g4_tier.cpp src/models/gemma4/g4_profile.cpp
                                  src/models/gemma4/g4_fast.cu
@@ -961,11 +962,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                               src/models/gemma4/g4_attn_mma.cu src/models/gemma4/g4_attn_flash.cu
                               src/models/gemma4/g4_forward.cu
                               PROPERTIES COMPILE_OPTIONS "")
-  # G1b-2 / M5: g4_fast.cu and the batched prefill modules take --use_fast_math on CUDA (the way q36_swq.cu does).
+  # G1b-2 / M5 / M6: g4_fast.cu, batched prefill, and the MTP drafter take --use_fast_math on CUDA (the way q36_swq.cu does).
   if(STRATA_ENABLE_CUDA)
     set_source_files_properties(src/models/gemma4/g4_fast.cu
                                 src/models/gemma4/g4_prefill_attn.cu
                                 src/models/gemma4/g4_prefill.cu
+                                src/models/gemma4/g4_mtp.cu
                                 PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   endif()
   add_executable(g4_run src/models/gemma4/g4_run.cpp)

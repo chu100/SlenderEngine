@@ -3,6 +3,7 @@
 // A Session IS the state: the KV cache, the residual buffers and the derived-key scratch belong to it, so `reset()` is a
 // position back to 0 and the weights stay.  The forward is one row at a time (g4ref's lane), so `step()` of a window
 // walks its rows in order and `pick`/`logits` read the last row's logits - the same shapes the q36 backend offers.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include "strata/runtime/backend.hpp"
 #include "strata/runtime/cli.hpp"
 #include "strata/runtime/driver.hpp"
+#include "strata/runtime/serve.hpp"
 
 #include "g4_api.hpp"
 #include "g4_common.hpp"
@@ -54,6 +56,9 @@ struct Cli {
     bool fast_dense_fp32 = true;     // coalesced FP32-activation GEMV for dense, router, head (M1 default)
     bool graph = true;               // M2: capture full decode step into bucketed CUDA Graphs
     bool batch_prefill = true;       // M5: chunked batched prefill
+    std::string mtp_path;            // M6: --mtp <path> Gemma 4 Assistant drafter GGUF
+    int draft_n = 4;                 // M6: --draft-n <K> (clamped 1..7)
+    float draft_pmin = 0.25f;        // M6: --draft-pmin <p> confidence threshold
 };
 
 std::string arg(int argc, char** argv, const char* name) {
@@ -86,6 +91,11 @@ Cli parse(int argc, char** argv) {
     const std::string th = arg(argc, argv, "--tier-h");
     if (!th.empty()) c.tier_h = std::atoi(th.c_str());
     c.profile = arg(argc, argv, "--profile");
+    c.mtp_path = arg(argc, argv, "--mtp");
+    const std::string dn = arg(argc, argv, "--draft-n");
+    if (!dn.empty()) c.draft_n = std::atoi(dn.c_str());
+    const std::string dp = arg(argc, argv, "--draft-pmin");
+    if (!dp.empty()) c.draft_pmin = (float) std::atof(dp.c_str());
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--no-tier") {
@@ -107,6 +117,7 @@ Cli parse(int argc, char** argv) {
             c.fast_dense_fp32 = false;
             c.graph = false;
             c.batch_prefill = false;
+            c.mtp_path.clear();
         } else if (a == "--attn" && i + 1 < argc) {
             c.attn = argv[++i];
         } else if (a == "--fast") {
@@ -169,8 +180,9 @@ public:
         return true;
     }
     int32_t pick(int) const override { return last_; }
-    bool logits(int, float* dst, int64_t n) const override {
-        return strata::models::gemma4::g4_copy_logits(e_, dst, n);
+    bool logits(int row, float* dst, int64_t n) const override {
+        return row == 0 ? strata::models::gemma4::g4_copy_logits(e_, dst, n)
+                        : strata::models::gemma4::g4_copy_logits_row(e_, row, dst, n);
     }
     void reset() override {
         strata::models::gemma4::g4_reset(e_);
@@ -185,9 +197,66 @@ private:
     std::vector<int32_t> held_;
 };
 
+class G4Proposals final : public strata::runtime::ProposalHooks {
+public:
+    G4Proposals(G4Engine* e, int draft_n, float draft_pmin)
+        : e_(e), draft_n_(std::clamp(draft_n, 1, 7)), draft_pmin_(draft_pmin) {}
+
+    int max_rows() const override { return draft_n_ + 1; }
+    int drafts() const override { return draft_n_; }
+
+    int speculate(int, int32_t x, const std::vector<int32_t>&, std::vector<int32_t>& drafts,
+                  int32_t* picks, const std::atomic<bool>* cancel,
+                  const std::function<int(int)>* sample_row) override {
+        if ((cancel && cancel->load()) || sample_row != nullptr) {
+            strata::models::gemma4::g4_step(e_, (int) x);
+            picks[0] = sample_row ? (int32_t) (*sample_row)(0) : (int32_t) strata::models::gemma4::g4_argmax(e_);
+            drafts.clear();
+            skipped_ = draft_n_;
+            return 0;
+        }
+        int32_t out_toks[16];
+        const int n_emit = strata::models::gemma4::g4_spec_step(e_, (int) x, out_toks, draft_n_ + 1);
+        const int n_acc = std::max(0, n_emit - 1);
+        drafts.resize((size_t) n_acc);
+        for (int i = 0; i < n_acc; ++i) {
+            drafts[(size_t) i] = out_toks[i];
+            picks[i] = out_toks[i];
+        }
+        picks[n_acc] = out_toks[n_acc];
+        skipped_ = 0;
+        return n_acc;
+    }
+
+    int verify_drafts(int, int32_t x, std::vector<int32_t>& drafts, int32_t* picks,
+                      const std::atomic<bool>*, const std::function<int(int)>* sample_row) override {
+        strata::models::gemma4::g4_step(e_, (int) x);
+        picks[0] = sample_row ? (int32_t) (*sample_row)(0) : (int32_t) strata::models::gemma4::g4_argmax(e_);
+        drafts.clear();
+        skipped_ = 0;
+        return 0;
+    }
+
+    bool window(const strata::runtime::Row*, int, int32_t*) override { return false; }
+    void commit(const strata::runtime::Row*, const int*, int) override {}
+    void drafts_for(const Seed*, int) override {}
+    int32_t draft_pick(int) const override { return 0; }
+    const float* seed_at(int, int) const override { return nullptr; }
+    void keep_seed(int, int) override {}
+    int skipped() const override { return skipped_; }
+    float draft_pmin() const override { return draft_pmin_; }
+
+private:
+    G4Engine* e_ = nullptr;
+    int draft_n_ = 4;
+    float draft_pmin_ = 0.25f;
+    int skipped_ = 0;
+};
+
 class G4Backend final : public strata::runtime::ModelBackend {
 public:
-    G4Backend(G4Engine* e, int64_t ctx) : e_(e), ctx_(ctx), s_(e) { s_.set_ctx(ctx); }
+    G4Backend(G4Engine* e, int64_t ctx, int draft_n, float draft_pmin)
+        : e_(e), ctx_(ctx), s_(e), proposals_(e, draft_n, draft_pmin) { s_.set_ctx(ctx); }
     ~G4Backend() override { strata::models::gemma4::g4_close(e_); }
 
     const strata::runtime::BackendInfo& info() const override {
@@ -197,18 +266,38 @@ public:
     strata::runtime::BackendCaps caps() const override {
         strata::runtime::BackendCaps c;
         c.max_slots = 1;
+        c.speculative = strata::models::gemma4::g4_has_mtp(e_);
         return c;
     }
     int64_t vocab() const override { return strata::models::gemma4::g4_vocab(e_); }
     int slots() const override { return 1; }
     strata::runtime::Session* session(int slot) override { return slot == 0 ? &s_ : nullptr; }
+    strata::runtime::ProposalHooks* proposals() override {
+        return strata::models::gemma4::g4_has_mtp(e_) ? &proposals_ : nullptr;
+    }
     void reset_all() override { s_.reset(); }
     void sync() override {}
+    void report(std::FILE* f) override {
+        if (!f) return;
+        double rho = 0, wire_gib = 0;
+        long long picks = 0, cold = 0;
+        if (strata::models::gemma4::g4_tier_stats(e_, &rho, &picks, &cold, &wire_gib)) {
+            std::fprintf(f, "gemma4: tier stats: rho=%.4f (%lld picks, %lld cold, wire=%.2f GiB)\n",
+                         rho, picks, cold, wire_gib);
+        }
+        long long s_rounds = 0, s_drafted = 0, s_accepted = 0;
+        double s_accept_rate = 0.0, s_avg_len = 0.0;
+        if (strata::models::gemma4::g4_spec_stats(e_, &s_rounds, &s_drafted, &s_accepted, &s_accept_rate, &s_avg_len)) {
+            std::fprintf(f, "gemma4: spec stats: rounds=%lld, drafted=%lld, accepted=%lld, accept_rate=%.4f, avg_len=%.2f\n",
+                         s_rounds, s_drafted, s_accepted, s_accept_rate, s_avg_len);
+        }
+    }
 
 private:
     G4Engine* e_ = nullptr;
     int64_t ctx_ = 4096;
     G4Session s_;
+    G4Proposals proposals_;
 };
 
 }  // namespace
@@ -236,9 +325,12 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.fast_dense_fp32 = c.fast_dense_fp32;
     o.graph = c.graph;
     o.batch_prefill = c.batch_prefill;
+    o.mtp_path = c.mtp_path;
+    o.draft_n = c.draft_n;
+    o.draft_pmin = c.draft_pmin;
     G4Engine* e = strata::models::gemma4::g4_open(c.model, o, err);
     if (!e) return nullptr;
-    return std::make_unique<G4Backend>(e, c.ctx);
+    return std::make_unique<G4Backend>(e, c.ctx, c.draft_n, c.draft_pmin);
 }
 
 }  // namespace strata::models

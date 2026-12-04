@@ -45,8 +45,9 @@ std::vector<int32_t> parse_ids(const std::string& s) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model, tokens, force, dump_full, dump_layers, dump_picks, profile;
-    int tier_h = -1;
+    std::string model, tokens, force, dump_full, dump_layers, dump_picks, profile, mtp_path;
+    int tier_h = -1, draft_n = 4;
+    float draft_pmin = 0.25f;
     bool tier = true, slru = true, fast = false, fast_exp = true, fast_dense = true, graph = true, batch_prefill = true,
          dev_router = false;
     int n_gen = 32, ctx = 4096, gpu_layers = -1, reserve_mib = 1024, bench_pp = 0, bench_tg = 0, repeat = 1;
@@ -90,7 +91,7 @@ int main(int argc, char** argv) {
         else if (a == "--repeat") repeat = std::atoi(next().c_str());
         // ---- G1b-2 / M1: the tier, the fast lanes and the router
         else if (a == "--fast") { fast = true; fast_dense = false; }
-        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; fast_dense = false; graph = false; batch_prefill = false; slru = false; attn = "exact"; }   // the oracle lane
+        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; fast_dense = false; graph = false; batch_prefill = false; slru = false; attn = "exact"; mtp_path.clear(); }   // the oracle lane
         else if (a == "--fast-experts") { fast_exp = true; fast = false; fast_dense = false; }   // G1b-2 baseline: dp4a experts, exact dense GEMV
         else if (a == "--fast-dense") { fast = false; fast_dense = true; }   // M1: coalesced FP32-activation GEMV for dense, router, head
         else if (a == "--graph") graph = true;
@@ -105,13 +106,17 @@ int main(int argc, char** argv) {
         else if (a == "--profile") profile = next();
         else if (a == "--dev-router") dev_router = true;   // opt-in: a 1-ulp exp gap against the host libm
         else if (a == "--dump-picks") dump_picks = next();
+        else if (a == "--mtp") mtp_path = next();
+        else if (a == "--draft-n") draft_n = std::atoi(next().c_str());
+        else if (a == "--draft-pmin") draft_pmin = (float) std::atof(next().c_str());
         else {
             std::fprintf(stderr,
                          "usage: g4_run --model GGUF --tokens ID,ID,... | --bench-pp N [--n 32] [--ctx 4096] [--force IDS]\n"
                          "              [--dump-full-logits F] [--kv f32|f16|fp8|q8_0] [--attn exact|split|mma|flash] [--repeat K]\n"
                          "              [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]\n"
                          "              [--fast] [--exact] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--batch-prefill] [--no-batch-prefill] [--slru] [--no-slru]\n"
-                         "              [--no-tier] [--tier-h H] [--profile F|none] [--dev-router] [--dump-picks F]\n");
+                         "              [--no-tier] [--tier-h H] [--profile F|none] [--dev-router] [--dump-picks F]\n"
+                         "              [--mtp PATH] [--draft-n K] [--draft-pmin P]\n");
             return 2;
         }
     }
@@ -138,6 +143,9 @@ int main(int argc, char** argv) {
     o.batch_prefill = batch_prefill;
     o.capture_layers = !dump_layers.empty();
     o.dev_router = dev_router;
+    o.mtp_path = mtp_path;
+    o.draft_n = draft_n;
+    o.draft_pmin = draft_pmin;
 
     std::string err;
     G4Engine* e = strata::models::gemma4::g4_open(model, o, err);
@@ -172,9 +180,20 @@ int main(int argc, char** argv) {
             int nx = strata::models::gemma4::g4_argmax(e);
             const double pp = ms_since(t0);
             const auto t1 = std::chrono::steady_clock::now();
-            for (int i = 0; i < bench_tg; ++i) {
-                strata::models::gemma4::g4_step(e, nx);
-                nx = strata::models::gemma4::g4_argmax(e);
+            if (strata::models::gemma4::g4_has_mtp(e)) {
+                int32_t out_toks[16];
+                int gen_cnt = 0;
+                while (gen_cnt < bench_tg) {
+                    const int want = std::min(bench_tg - gen_cnt, 16);
+                    const int n_emit = strata::models::gemma4::g4_spec_step(e, nx, out_toks, want);
+                    gen_cnt += n_emit;
+                    nx = (int) out_toks[n_emit - 1];
+                }
+            } else {
+                for (int i = 0; i < bench_tg; ++i) {
+                    strata::models::gemma4::g4_step(e, nx);
+                    nx = strata::models::gemma4::g4_argmax(e);
+                }
             }
             const double tg = ms_since(t1);
             std::printf("bench %d: pp%d %.1f tok/s, tg%d %.1f tok/s\n", rep, (int) ids.size(),
@@ -191,6 +210,12 @@ int main(int argc, char** argv) {
         if (strata::models::gemma4::g4_tier_stats(e, &rho, &picks, &cold, &wire_gib)) {
             std::fprintf(stderr, "g4_run: tier stats: rho=%.4f (%lld picks, %lld cold, wire=%.2f GiB)\n",
                          rho, picks, cold, wire_gib);
+        }
+        long long s_rounds = 0, s_drafted = 0, s_accepted = 0;
+        double s_accept_rate = 0.0, s_avg_len = 0.0;
+        if (strata::models::gemma4::g4_spec_stats(e, &s_rounds, &s_drafted, &s_accepted, &s_accept_rate, &s_avg_len)) {
+            std::fprintf(stderr, "g4_run: spec stats: rounds=%lld, drafted=%lld, accepted=%lld, accept_rate=%.4f, avg_len=%.2f\n",
+                         s_rounds, s_drafted, s_accepted, s_accept_rate, s_avg_len);
         }
         strata::models::gemma4::g4_close(e);
         return 0;
@@ -226,15 +251,25 @@ int main(int argc, char** argv) {
             }
             next = gen.size() < forced.size() ? (int) forced[gen.size()] : a0;
             gen.push_back(a0);
-            for (int g = 1; g < n_gen; ++g) {
-                strata::models::gemma4::g4_step(e, next);
-                const int a = strata::models::gemma4::g4_argmax(e);
-                if (ff) {
-                    strata::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
-                    std::fwrite(lg.data(), 4, lg.size(), ff);
+            if (strata::models::gemma4::g4_has_mtp(e) && !ff && forced.empty()) {
+                int32_t out_toks[16];
+                while ((int) gen.size() < n_gen) {
+                    const int want = std::min(n_gen - (int) gen.size(), 16);
+                    const int n_emit = strata::models::gemma4::g4_spec_step(e, next, out_toks, want);
+                    for (int j = 0; j < n_emit; ++j) gen.push_back((int) out_toks[j]);
+                    next = (int) out_toks[n_emit - 1];
                 }
-                next = gen.size() < forced.size() ? (int) forced[gen.size()] : a;
-                gen.push_back(a);
+            } else {
+                for (int g = 1; g < n_gen; ++g) {
+                    strata::models::gemma4::g4_step(e, next);
+                    const int a = strata::models::gemma4::g4_argmax(e);
+                    if (ff) {
+                        strata::models::gemma4::g4_copy_logits(e, lg.data(), (int64_t) V);
+                        std::fwrite(lg.data(), 4, lg.size(), ff);
+                    }
+                    next = gen.size() < forced.size() ? (int) forced[gen.size()] : a;
+                    gen.push_back(a);
+                }
             }
         } else {
             for (int i = 0; i < total; ++i) {
@@ -281,6 +316,12 @@ int main(int argc, char** argv) {
         if (strata::models::gemma4::g4_tier_stats(e, &rho, &picks, &cold, &wire_gib)) {
             std::fprintf(stderr, "g4_run: tier stats: rho=%.4f (%lld picks, %lld cold, wire=%.2f GiB)\n",
                          rho, picks, cold, wire_gib);
+        }
+        long long s_rounds = 0, s_drafted = 0, s_accepted = 0;
+        double s_accept_rate = 0.0, s_avg_len = 0.0;
+        if (strata::models::gemma4::g4_spec_stats(e, &s_rounds, &s_drafted, &s_accepted, &s_accept_rate, &s_avg_len)) {
+            std::fprintf(stderr, "g4_run: spec stats: rounds=%lld, drafted=%lld, accepted=%lld, accept_rate=%.4f, avg_len=%.2f\n",
+                         s_rounds, s_drafted, s_accepted, s_accept_rate, s_avg_len);
         }
     }
     strata::models::gemma4::g4_close(e);

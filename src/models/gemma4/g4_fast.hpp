@@ -134,4 +134,62 @@ void post_moe_combine_fast(const float* x1, const float* dy, const float* ey, co
 void softcap_and_argmax_fast(float* logits, float cap, int n_vocab, float* d_block_val, int32_t* d_block_idx,
                              int32_t* d_argmax, void* stream);
 
+// ---- M6: Multi-token verify window kernels (`T = 1..8`, 0-ULP row-invariant with `T = 1`) -------------------------
+
+inline constexpr int kMaxVerify = 8;
+
+/// Multi-row FP32-activation GEMM (`T = 1..8`): reads each weight block ONCE and accumulates `acc[0..T-1]`.
+/// `T == 1` dispatches to `fp32_gemv`. Supports F32, F16, Q5_1, Q8_0 (with `__ldcs` for `n_out >= 65536`), Q4_K, Q6_K, BF16.
+void fp32_gemm_small(int type, const void* w, size_t row_bytes, const float* x, float* y, int n_in, int n_out,
+                     int T, void* stream);
+
+/// Multi-row fused pair FP32-activation GEMM (e.g. `ffn_gate + ffn_up` for `T = 1..8`).
+void fp32_gemm_small_pair(int type, const void* w0, const void* w1, size_t row_bytes, const float* x,
+                          float* y0, float* y1, int n_in, int n_out, int T, void* stream);
+
+/// Quantize `n_rows` contiguous FP32 activation rows (`n_cols` wide) into `q8_1` blocks on `stream`.
+void act_q8_rows(const float* x, int n_rows, int n_cols, void* xq, void* stream);
+
+/// Gather and scale `T` token embeddings (`d_toks[0..T-1]`) into `out[t * n_in + i]`.
+void embed_rows_small(const W& w, const int32_t* d_toks, int T, float scale, float* out, void* stream);
+
+/// Batched per-head Q RMSNorm + NEOX RoPE for `T` rows at positions `pos0 .. pos0 + T - 1`.
+void q_norm_rope_batch(float* q, const float* q_norm, int T, int H, int D, const G4Rope& rope,
+                       int pos0, float eps, void* stream, const G4RopeTab* rtab = nullptr);
+
+/// Batched K/V per-head norm + K RoPE + KV cache store for `T` rows at positions `pos0 .. pos0 + T - 1`.
+void kv_norm_rope_store_batch(const float* k, const float* v, const float* k_norm, const G4KvLayer& c,
+                              const G4Rope& rope, int pos0, int T, bool k_eq_v, float eps, void* stream,
+                              const G4RopeTab* rtab = nullptr);
+
+/// Batched post-attn norm + residual add + dense/router/expert pre-norms (`grid = T` blocks).
+void post_attn_and_pre_ffn_batch(const float* x, const float* y, const float* post_attn_norm,
+                                 const float* ffn_norm, const float* gate_inp_scale, const float* pre_ffw_norm_2,
+                                 float* x1, float* h, float* rt, float* he, int T, int N, float eps, void* stream);
+
+/// Batched device router + cross-token expert grouping + pointer resolution (`1` block of `T * 32` threads, `T <= 8`).
+/// Merges identical experts across all `T` tokens into shared groups so `experts_grouped` reads each expert blob ONCE.
+void route_and_plan_batch(const float* logits, const float* down_scale, const uint64_t* d_slot_ptrs_l,
+                          const uint8_t* d_is_cold_l, uint64_t blob_bytes, unsigned long long* d_stats,
+                          int n_expert, int top_k, int T, int32_t* ids, float* wts, int32_t* grp_start,
+                          int32_t* n_groups, int32_t* ent_dst, int32_t* ent_tok, uint64_t* eptr, void* stream,
+                          uint32_t* d_cold_hits_l = nullptr);
+
+/// Batched MoE weighted sum + post_ffw_norm_2 + add2 + post_ffw_norm + residual scale (`grid = T` blocks).
+void post_moe_combine_batch(const float* x1, const float* dy, const float* ey, const float* wts,
+                            const float* post_ffw_norm_2, const float* post_ffw_norm, const float* out_scale,
+                            float* x, int T, int N, int K, float eps, void* stream);
+
+/// Batched in-place logit softcap + 2-stage GPU argmax for `T` rows (`d_argmax_batch[0..T-1]`).
+void softcap_and_argmax_batch(float* logits, float cap, int n_vocab, int T, float* d_block_val, int32_t* d_block_idx,
+                              int32_t* d_argmax_batch, void* stream);
+
+/// Batched SWA Split-K FlashDecoding (`grid.z = T`, causal `[p0(pos0+t) .. pos0+t]`, 0-ULP row-invariant with `T = 1`).
+void attn_flash_swa_batch(const G4KvLayer& kv, const float* q, float* out, float* part, int n_head, int D, int window,
+                          int pos0, int T, void* stream);
+
+/// Batched Global `k_eq_v` Split-K FlashDecoding (`grid.z = T`, causal `[0 .. pos0+t]`, 0-ULP row-invariant with `T = 1`).
+void attn_flash_global_keqv_batch(const G4KvLayer& kv, const float* q, const float* k_norm, const G4RopeTab& rtab,
+                                  float* out, float* part, int n_head, int D, int pos0, int T, void* stream);
+
 }  // namespace strata::models::gemma4::gpu

@@ -45,6 +45,10 @@ struct G4Opts {
     bool fast_attn = false;           // lane 1's split attention (row-invariant; a different summation tree)
     int threads = 256;                // the paged attention's block width
     size_t bench_staging_bytes = (size_t) 32 << 20;   // the scratch a chunked prefill stages into (never the arena's tail)
+    // ---- M6: Gemma 4 Assistant MTP drafter + lossless multi-token speculative decode
+    std::string mtp_path;             // --mtp <path>: gemma4-assistant GGUF drafter (empty = disabled)
+    int draft_n = 4;                  // --draft-n <K>: draft length per round, clamped to 1..7
+    float draft_pmin = 0.25f;         // --draft-pmin <p>: confidence early-exit threshold
 };
 
 struct G4Engine;
@@ -62,11 +66,23 @@ void g4_step(G4Engine* e, int tok);
 /// Batched chunked prefill of `n` prompt tokens; leaves logits & argmax ready for the final token `toks[n - 1]`.
 /// Falls back transparently to single-token `g4_step` when `n <= 4` or `!batch_prefill` or `--exact` or `--dump-layers`/`--dump-picks`.
 void g4_prefill(G4Engine* e, const int32_t* toks, int n);
+/// True when a Gemma 4 Assistant MTP drafter is loaded and active.
+bool g4_has_mtp(const G4Engine* e);
+/// M6: Lossless speculative decode step starting from `cur_tok` at current `pos`.
+/// Drafts up to `draft_n` tokens with the MTP drafter, verifies in one batched multi-token forward pass,
+/// writes `n_emit` (`1 <= n_emit <= max_out`) lossless greedy tokens into `out_toks[0..n_emit-1]`,
+/// advances `pos` by `n_emit`, and returns `n_emit`.  Falls back transparently to single-token `g4_step`
+/// when no MTP drafter is loaded or speculative decode is not eligible.
+int g4_spec_step(G4Engine* e, int cur_tok, int32_t* out_toks, int max_out);
+/// M6: Speculative decode counters (false when no MTP drafter is loaded or 0 rounds have run).
+bool g4_spec_stats(const G4Engine* e, long long* rounds, long long* drafted, long long* accepted,
+                   double* accept_rate, double* avg_len);
 /// Debug/gate only: append one (layer, expert) two-byte record an expert pick to `path`, so a routing profile can be
 /// fitted from a real run.  Called before the first step; an empty path is a no-op.
 void g4_set_picks_file(G4Engine* e, const char* path);
 int g4_argmax(const G4Engine* e);
 bool g4_copy_logits(const G4Engine* e, float* dst, int64_t n);
+bool g4_copy_logits_row(const G4Engine* e, int row, float* dst, int64_t n);
 const float* g4_logits(const G4Engine* e);
 
 /// cudaMemGetInfo and the pinned host bytes the experts hold (the 12 GB card's two safety numbers).
