@@ -99,9 +99,13 @@ def _sequence_findall(patterns, text: str) -> list[str]:
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None,
+                 ignore_merges: bool | None = None):
         self.tokens = tokens
         self.pre = pre
+        # Qwen4 (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35 + ignore_merges=true): tiktoken-style whole-piece vocab lookup
+        # before BPE merges. Explicit `ignore_merges` overrides; default activates automatically for pre == "qwen4".
+        self.ignore_merges = (str(pre) == "qwen4") if ignore_merges is None else bool(ignore_merges)
         self.token_types = token_types
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -177,9 +181,11 @@ class Tokenizer:
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
+        pre = md.get("tokenizer.ggml.pre", "qwen35")
+        ignore_merges = bool(md.get("tokenizer.ggml.ignore_merges", False)) or (str(pre) == "qwen4")
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+                   pre, special, ignore_merges=ignore_merges)
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
@@ -259,16 +265,25 @@ class Tokenizer:
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
+        ignore_merges = self.ignore_merges
+        ids = self.ids
         for piece in self._split(text):
             got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-                got = []
-                for tok in self._bpe(mapped):
-                    i = self.ids.get(tok)
-                    if i is None:
-                        raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
-                    got.append(i)
+                # Qwen4 / tiktoken-style ignore_merges: emit whole pre-token piece directly if present in vocab
+                # before falling back to BPE merges (matches llama.cpp llama-vocab.cpp:740).
+                if ignore_merges:
+                    whole = ids.get(mapped)
+                    if whole is not None:
+                        got = [whole]
+                if got is None:
+                    got = []
+                    for tok in self._bpe(mapped):
+                        i = ids.get(tok)
+                        if i is None:
+                            raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
+                        got.append(i)
                 if len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)
@@ -472,6 +487,7 @@ def extract(gguf_path, out_dir) -> dict:
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
+        "ignore_merges": tk.ignore_merges,
         "vocab_size": len(tk.tokens),
         "n_merges": len(tk.ranks),
         "special_ids": tk.special_ids,

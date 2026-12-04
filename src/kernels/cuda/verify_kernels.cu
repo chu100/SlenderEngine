@@ -11,14 +11,25 @@
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
 #include "strata/kernels/window_start.hpp"  // KVA: the draft layer's window floor
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/gfx_arch.hpp"   // #3264: the gfx12 test of the multi-block head ops
+#include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/mrope.hpp"
+#include "strata/kernels/native_gr_norm.hpp"
+#include "strata/kernels/ngram.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/ple.hpp"
+#include "strata/kernels/qsa.hpp"
+#include "strata/kernels/rope_scaling.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -78,6 +89,360 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const
     gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
 }
 
+static_assert(sizeof(GdnConvL2BatchArgs) <= 1024, "GdnConvL2BatchArgs must stay well under sm_89 4 KB param limit");
+static_assert(sizeof(GdnConvCommitBatchArgs) <= 1024, "GdnConvCommitBatchArgs must stay well under sm_89 4 KB param limit");
+static_assert(sizeof(KvAppendQ8BatchArgs) <= 2048, "KvAppendQ8BatchArgs must stay well under sm_89 4 KB param limit");
+static_assert(sizeof(KvAppendQ4BatchArgs) <= 1024, "KvAppendQ4BatchArgs must stay well under sm_89 4 KB param limit");
+static_assert(sizeof(KvAppendF16BatchArgs) <= 1024, "KvAppendF16BatchArgs must stay well under sm_89 4 KB param limit");
+static_assert(sizeof(QsaIdxAppendBatchArgs) <= 2048, "QsaIdxAppendBatchArgs must stay well under sm_89 4 KB param limit");
+static_assert(sizeof(PleHistBatchArgs) <= 1024, "PleHistBatchArgs must stay well under sm_89 4 KB param limit");
+
+__global__ void __launch_bounds__(S) gdn_conv_l2_batch_kernel(GdnConvL2BatchArgs args,
+                                                              const float* __restrict__ qkv,
+                                                              const float* __restrict__ w, float* __restrict__ h,
+                                                              int C, int qk_heads, float eps, bool commit) {
+    const int gi = (int) blockIdx.z;
+    const int local_t = (int) blockIdx.y;
+    if (gi >= args.n_groups || local_t >= args.n_rows[gi]) return;
+    const size_t off = (size_t) args.row0[gi] * (size_t) C;
+    gdn_conv_l2_body((int) blockIdx.x, local_t, args.conv_state[gi], qkv + off, w, h + off, C, qk_heads, eps, 0, commit);
+}
+
+__global__ void gdn_conv_commit_batch_kernel(GdnConvCommitBatchArgs args, const float* __restrict__ qkv0, int C) {
+    const int gi = (int) blockIdx.y;
+    const int c = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (gi >= args.n_groups || c >= C) return;
+    const int n = *args.n_keep[gi];
+    if (n <= 0) return;
+    float* hist = args.conv_state[gi];
+    const float* qkv = qkv0 + (size_t) args.row0[gi] * (size_t) C;
+    float seq[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = n + j;
+        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+    }
+    hist[c * 3] = seq[0];
+    hist[c * 3 + 1] = seq[1];
+    hist[c * 3 + 2] = seq[2];
+}
+
+// ---- Batch QSA KV append (bit-identical to kv_q8.cu, kv_q4.cu, qsa.cu; same compile flags)
+
+__global__ void kv_append_q8_batch_kernel(KvAppendQ8BatchArgs args, const int32_t* __restrict__ step, int step_stride,
+                                          const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                          int cur_stride, int kv_heads, int head_dim, int page_size, int planes) {
+    const int j = (int) (blockIdx.z / (unsigned) planes);
+    if (j >= args.n) return;
+    const bool is_v = planes > 1 && ((blockIdx.z % (unsigned) planes) == 1u);
+    const long long pos = (long long) __ldg(step + (size_t) j * step_stride + kStepPos);
+    const int h = (int) blockIdx.x, g = (int) blockIdx.y, t = (int) threadIdx.x;
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float x = (is_v ? vcur : kcur)[(size_t) j * cur_stride + h * head_dim + g * KV_Q8_GROUP + t];
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    __shared__ float warp_max[2];
+    if ((t & 31) == 0) warp_max[t >> 5] = a;
+    __syncthreads();
+    const float amax = fmaxf(warp_max[0], warp_max[1]);
+    const uint16_t sbits = f16_from_f32(amax / 127.0f);
+    const float sf = f32_from_f16(sbits);
+    int q = 0;
+    if (sf > 0.0f) {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    const long long page = (long long) args.page_table[j][pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        (is_v ? args.v_q[j] : args.k_q[j])[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) (is_v ? args.v_scale[j] : args.k_scale[j])[row * groups + g] = sbits;
+    }
+    if (args.host_k_q[j] != nullptr) {
+        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        (is_v ? args.host_v_q[j] : args.host_k_q[j])[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) (is_v ? args.host_v_scale[j] : args.host_k_scale[j])[row * groups + g] = sbits;
+    }
+}
+
+__device__ __forceinline__ uint16_t vk_q4_group(float x, uint8_t& byte) {
+    float amax = fabsf(x), mval = x;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
+        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+        if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
+    }
+    const float d = mval / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    const int q = __float2int_rz(x * id + 8.5f);
+    const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
+    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    byte = (uint8_t) (qc | (qhi << 4));
+    return f16_from_f32(d);
+}
+
+__device__ __forceinline__ void vk_q4_store(uint8_t* pool, long long row, int b, int lane, uint16_t d, uint8_t byte) {
+    block_q4_0* blk = reinterpret_cast<block_q4_0*>(pool + row * (long long) sizeof(block_q4_0) * 8) + b;
+    if (lane == 0) blk->d = d;
+    if (lane < 16) blk->qs[lane] = byte;
+}
+
+__global__ void kv_append_q4_batch_kernel(KvAppendQ4BatchArgs args, const int32_t* __restrict__ step, int step_stride,
+                                          int planes, const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                          int kv_heads, int head_dim, int page_size) {
+    const int j = (int) (blockIdx.z / (unsigned) planes);
+    if (j >= args.n) return;
+    const bool is_v = planes > 1 && ((blockIdx.z % (unsigned) planes) == 1u);
+    const long long pos = (long long) __ldg(step + (long long) j * step_stride + kStepPos);
+    const int h = (int) blockIdx.x, b = (int) blockIdx.y, t = (int) threadIdx.x;
+    const long long step_off = (long long) j * kv_heads * head_dim;
+    const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
+    uint8_t byte;
+    const uint16_t d = vk_q4_group(x, byte);
+    const long long page = (long long) args.page_table[j][pos / page_size];
+    if (page >= 0) vk_q4_store(is_v ? args.v_q4[j] : args.k_q4[j], (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+    if (args.host_k_q4[j] != nullptr)
+        vk_q4_store(is_v ? args.host_v_q4[j] : args.host_k_q4[j], ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+}
+
+__global__ void kv_append_f16_batch_kernel(KvAppendF16BatchArgs args, const int32_t* __restrict__ step, int step_stride,
+                                           const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                           int kv_heads, int head_dim, int page_size) {
+    const int j = (int) blockIdx.y;
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (j >= args.n || i >= kv_heads * head_dim) return;
+    const long long pos = (long long) __ldg(step + (size_t) j * step_stride + kStepPos);
+    const int h = i / head_dim, d = i - h * head_dim;
+    const size_t cur_off = (size_t) j * (size_t) kv_heads * (size_t) head_dim + (size_t) i;
+    const uint16_t kb = f16_from_f32(kcur[cur_off]);
+    const uint16_t vb = f16_from_f32(vcur[cur_off]);
+    const long long page = (long long) args.page_table[j][pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        args.k_pool[j][row * head_dim + d] = kb;
+        args.v_pool[j][row * head_dim + d] = vb;
+    }
+    if (args.host_k_pool[j] != nullptr) {
+        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        args.host_k_pool[j][row * head_dim + d] = kb;
+        args.host_v_pool[j][row * head_dim + d] = vb;
+    }
+}
+
+// ---- Batch QSA indexer append (bit-identical to native_qsa_indexer.cu; matches CUDA --use_fast_math intrinsics)
+
+constexpr int kIdxD = 128, kIdxR = 4, kIdxRot = 64, kIdxThreads = 256;
+static_assert(kIdxD == strata::core::kCompiledGeometry.idx_key_dim &&
+              kIdxR == strata::core::kCompiledGeometry.idx_block &&
+              kIdxRot == strata::core::kCompiledGeometry.n_rot,
+              "verify_kernels QSA indexer batch is compiled for core/geometry.hpp");
+
+__device__ __forceinline__ float vk_warp_sum(float x) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        x += __shfl_xor_sync(0xffffffffu, x, offset);
+    return x;
+}
+
+template <bool TAB>
+__global__ void qsa_idx_append_batch_kernel(QsaIdxAppendBatchArgs args, const float* __restrict__ raw0,
+                                            int pos_stride, int pos_base, const float* __restrict__ gamma,
+                                            float epsilon, float theta_scale, float freq_scale, float corr_low,
+                                            float corr_high, float ext_factor, float mscale,
+                                            const int32_t* __restrict__ mtab, RopeTab rt) {
+    const int gi = (int) blockIdx.x;
+    if (gi >= args.n_groups) return;
+    float* __restrict__ tail = args.tail[gi];
+    float* __restrict__ dead = args.dead[gi];
+    float* __restrict__ pooled = args.pooled[gi];
+    int32_t* __restrict__ block_pos = args.block_pos[gi];
+    if (args.tail_src[gi] != nullptr) {
+        const float* src = args.tail_src[gi];
+        for (int j = (int) threadIdx.x; j < (kIdxR - 1) * kIdxD; j += (int) blockDim.x) tail[j] = src[j];
+        __syncthreads();
+    }
+    const float* __restrict__ raw = raw0 + (size_t) args.row0[gi] * kIdxD;
+    const int32_t* __restrict__ pos_dev = args.pos_dev[gi];
+    const int n_steps = args.n_rows[gi];
+    const int max_cells = args.max_cells[gi];
+    __shared__ float values[kIdxD];
+    __shared__ float partials[32];
+    const int d = (int) threadIdx.x;
+    for (int step_idx = 0; step_idx < n_steps; ++step_idx) {
+        const int pos = pos_dev[(size_t) step_idx * pos_stride];
+        if (pos >= 0 && pos < max_cells) {
+            const float* raw_step = raw + (size_t) step_idx * kIdxD;
+            const int slot = pos % kIdxR;
+            float incoming = 0.0f;
+            if (d < kIdxD) {
+                incoming = __half2float(__float2half_rn(raw_step[d]));
+                if (slot < kIdxR - 1) tail[slot * kIdxD + d] = incoming;
+            }
+            if (pos == 0 || slot == kIdxR - 1) {
+                float mean = 0.0f;
+                if (d < kIdxD) {
+                    float sum = pos == 0 ? incoming : tail[d];
+#pragma unroll
+                    for (int j = 1; j < kIdxR; ++j)
+                        sum = __fadd_rn(sum, pos == 0 || j == kIdxR - 1 ? incoming : tail[j * kIdxD + d]);
+                    mean = __fmaf_rn(0.25f, sum, 0.0f);
+                }
+                float square_sum = 0.0f;
+                if (d < kIdxD) square_sum += mean * mean;
+                square_sum = vk_warp_sum(square_sum);
+                const int lane = d % 32;
+                if (lane == 0) partials[d / 32] = square_sum;
+                __syncthreads();
+                square_sum = lane < kIdxThreads / 32 ? partials[lane] : 0.0f;
+                square_sum = vk_warp_sum(square_sum);
+                const float scale = rsqrtf(square_sum / kIdxD + epsilon);
+                if (d < kIdxD) values[d] = scale * mean * gamma[d];
+                __syncthreads();
+                if (d < kIdxD) {
+                    const int b = pos / kIdxR;
+                    const int rope_pos = pos == 0 ? 0 : pos_base + kIdxR * b;
+                    float y = values[d];
+                    if (d < kIdxRot) {
+                        const int pair = d % (kIdxRot / 2);
+                        float c, s;
+                        if (!(TAB && rope_tab_cs(rt, pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
+                            const int mp = pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair);
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+                            // Match native_qsa_indexer.cu (--use_fast_math) bit-for-bit on CUDA.
+                            const float theta_extrap = (float) mp * __powf(theta_scale, (float) pair);
+                            float theta = freq_scale * theta_extrap;
+                            float mscale_v = mscale;
+                            if (ext_factor != 0.0f) {
+                                const float denom = corr_high - corr_low > 0.001f ? corr_high - corr_low : 0.001f;
+                                const float yr = __fdividef((float) pair - corr_low, denom);
+                                const float clamped = yr < 0.0f ? 0.0f : (yr > 1.0f ? 1.0f : yr);
+                                const float ramp_mix = (1.0f - clamped) * ext_factor;
+                                theta = theta * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+                                mscale_v *= 1.0f + 0.1f * __logf(__fdividef(1.0f, freq_scale));
+                            }
+                            c = __cosf(theta) * mscale_v;
+                            s = __sinf(theta) * mscale_v;
+#else
+                            const float theta_extrap = (float) mp * powf(theta_scale, (float) pair);
+                            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+#endif
+                        }
+                        const float a = values[pair], z = values[pair + kIdxRot / 2];
+                        y = d < kIdxRot / 2 ? a * c - z * s : a * s + z * c;
+                    }
+                    pooled[(size_t) b * kIdxD + d] = y;
+                    if (pos == 0) dead[d] = y;
+                    else pooled[(size_t) (b + 1) * kIdxD + d] = dead[d];
+                    if (d == 0 && pos != 0) *block_pos = rope_pos;
+                }
+            }
+        }
+        if (n_steps > 1) __syncthreads();
+    }
+}
+
+// ---- Batch Layer 1 PLE postops + history advance across all slots (bit-identical to native_ple_postops.cu + ple.cu)
+
+template <int N>
+__global__ void ple_gate_batch_kernel(const float* __restrict__ key, const float* __restrict__ query,
+                                      float* __restrict__ gate, float scale) {
+    static_assert(N <= 8 * 512, "ple_gate_batch_kernel expects N <= 4096");
+    float sums[8] = {};
+    const size_t row = (size_t) blockIdx.x * N;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = (int) threadIdx.x + j * 512;
+        const float p = d < N ? __fmul_rn(key[row + d], query[row + d]) : 0.0f;
+        sums[j] += p;
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sum += sums[j];
+    __shared__ float partials[32];
+    sum = vk_warp_sum(sum);
+    const int lane = (int) threadIdx.x % 32;
+    if (!lane) partials[threadIdx.x / 32] = sum;
+    __syncthreads();
+    sum = lane < 16 ? partials[lane] : 0.0f;
+    sum = vk_warp_sum(sum);
+    if (threadIdx.x == 0) {
+        const float s = __fmaf_rn(scale, sum, 0.0f);
+        const float clamped_s = fmaxf(fabsf(s), 1e-6f);
+        const float sign = float((s > 0.0f) - (s < 0.0f));
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+        // Match native_ple_postops.cu (--use_fast_math) bit-for-bit on CUDA.
+        float mag;
+        asm("sqrt.approx.f32 %0, %1;" : "=f"(mag) : "f"(clamped_s));
+        gate[blockIdx.x] = __fdividef(1.0f, 1.0f + __expf(-__fmul_rn(sign, mag)));
+#else
+        const float mag = sqrtf(clamped_s);
+        gate[blockIdx.x] = 1.0f / (1.0f + expf(-__fmul_rn(sign, mag)));
+#endif
+    }
+}
+
+template <int N, int H>
+__global__ void ple_broadcast_batch_kernel(const float* __restrict__ value, const float* __restrict__ gate,
+                                           float* __restrict__ gated, int T) {
+    constexpr int D = N * H;
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) T * D) return;
+    const size_t t = i / D, d = i % D;
+    gated[i] = __fmul_rn(value[t * N + d % N], gate[t * H + d / N]);
+}
+
+template <int N, int H>
+__global__ void ple_conv_residual_hist_batch_kernel(PleHistBatchArgs args, const float* __restrict__ normalized,
+                                                    const uint16_t* __restrict__ weights,
+                                                    float* __restrict__ hidden, const float* __restrict__ gated,
+                                                    float* __restrict__ snap) {
+    constexpr int D = N * H;
+    constexpr int HIST = NG_HIST;
+    const int gi = (int) blockIdx.y;
+    const int c = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (gi >= args.n_groups || c >= D) return;
+    const int row0 = args.row0[gi];
+    const int n_rows = args.n_rows[gi];
+    float* __restrict__ hist = args.hist[gi];
+    float h0[HIST];
+#pragma unroll
+    for (int r = 0; r < HIST; ++r) h0[r] = hist[(size_t) c * HIST + r];
+    float wk[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) wk[k] = __half2float(__ushort_as_half(weights[(size_t) c * 4 + k]));
+    for (int lt = 0; lt < n_rows; ++lt) {
+        const size_t row_off = (size_t) (row0 + lt) * D + c;
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int p = lt - HIST + 3 * k;
+            const float x = p >= 0 ? normalized[(size_t) (row0 + p) * D + c] : h0[HIST + p];
+            const float term = __fmul_rn(x, wk[k]);
+            sum = k == 0 ? term : __fadd_rn(sum, term);
+        }
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+        const float activation = __fdividef(sum, 1.0f + __expf(-sum));
+#else
+        const float activation = sum / (1.0f + expf(-sum));
+#endif
+        hidden[row_off] = __fadd_rn(hidden[row_off], __fadd_rn(gated[row_off], activation));
+        if (snap != nullptr) {
+            float* out = snap + (size_t) (row0 + lt) * HIST * D + (size_t) c * HIST;
+#pragma unroll
+            for (int r = 0; r < HIST; ++r) {
+                const int p = r + lt + 1 - HIST;
+                out[r] = p >= 0 ? normalized[(size_t) (row0 + p) * D + c] : h0[r + lt + 1];
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < HIST; ++r) {
+        const int p = r + n_rows - HIST;
+        hist[(size_t) c * HIST + r] = p >= 0 ? normalized[(size_t) (row0 + p) * D + c] : h0[r + n_rows];
+    }
+}
+
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
                                        const int32_t* __restrict__ n_keep) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -95,6 +460,33 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
     hist[c * 3 + 2] = seq[2];
 }
 
+template <int PASSES, int MAX_T, bool EXACT_T>
+__device__ __forceinline__ void gdn_ab_unrolled_passes(const uint4* __restrict__ w4, const float* __restrict__ x,
+                                                       int n, int T, int lane, float (&acc)[MAX_T]) {
+#pragma unroll
+    for (int jj = 0; jj < PASSES; ++jj) {
+        const int j = lane + 32 * jj;
+        const uint4 wv = __ldg(w4 + j);
+        const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+        const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+        const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+        const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (!EXACT_T && t >= T) break;
+            const float* xt = x + (size_t) t * n;
+            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
+            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
+            float a = acc[t];
+            a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+            a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+            a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+            a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+            acc[t] = a;
+        }
+    }
+}
+
 template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
 __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                           const uint16_t* __restrict__ wb,
@@ -110,31 +502,11 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
     if (fast != 0 && n == 2560) {
-        // BW-DENSE (STRATA_SMALL_UNR bit 1): the same ten passes (j = lane + 32 jj, all < n / 8 = 320) with a constant trip count, so the
-        // compiler can issue the weight and activation loads of several passes before the first FMA chain; the same FMAs in the same
-        // order (pass ascending, token inside): bitwise the loop below.
-#pragma unroll
-        for (int jj = 0; jj < 10; ++jj) {
-            const int j = lane + 32 * jj;
-            const uint4 wv = __ldg(w4 + j);
-            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
-            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
-            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
-            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-#pragma unroll
-            for (int t = 0; t < MAX_T; ++t) {
-                if (!EXACT_T && t >= T) break;
-                const float* xt = x + (size_t) t * n;
-                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
-                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
-                float a = acc[t];
-                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
-                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
-                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
-                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
-                acc[t] = a;
-            }
-        }
+        // BW-DENSE (STRATA_SMALL_UNR bit 1): 10 passes (32 * 10 * 8 = 2560) with a constant trip count, bitwise the loop below.
+        gdn_ab_unrolled_passes<10, MAX_T, EXACT_T>(w4, x, n, T, lane, acc);
+    } else if (fast != 0 && n == 2048) {
+        // Qwen4-35B-A3B: 8 passes (32 * 8 * 8 = 2048) with a constant trip count, bitwise the loop below.
+        gdn_ab_unrolled_passes<8, MAX_T, EXACT_T>(w4, x, n, T, lane, acc);
     } else
     for (int j = lane; j < n / 8; j += 32) {
         const uint4 wv = __ldg(w4 + j);
@@ -1125,6 +1497,160 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
     check("gdn_conv_l2_multi");
 }
 
+void gdn_conv_l2_batch(const GdnConvL2BatchArgs& args, const float* qkv, const float* conv_w, float* h,
+                       int channels, int qk_heads, float eps, bool commit, void* stream) {
+    if (args.n_groups < 1 || args.n_groups > kGdnMaxGroups || !qkv || !conv_w || !h || channels % S != 0) {
+        std::fprintf(stderr, "gdn_conv_l2_batch: invalid arguments\n");
+        std::exit(1);
+    }
+    int max_rows = 1;
+    for (int gi = 0; gi < args.n_groups; ++gi) {
+        if (!args.conv_state[gi] || args.n_rows[gi] < 1 || args.n_rows[gi] > kVerifyMaxT ||
+            (commit && args.n_rows[gi] != 1)) {
+            std::fprintf(stderr, "gdn_conv_l2_batch: invalid group %d\n", gi);
+            std::exit(1);
+        }
+        if (args.n_rows[gi] > max_rows) max_rows = args.n_rows[gi];
+    }
+    const dim3 grid((unsigned) (channels / S), (unsigned) max_rows, (unsigned) args.n_groups);
+    gdn_conv_l2_batch_kernel<<<grid, S, 0, (cudaStream_t) stream>>>(args, qkv, conv_w, h, channels, qk_heads, eps, commit);
+    check("gdn_conv_l2_batch");
+}
+
+void gdn_conv_commit_batch(const GdnConvCommitBatchArgs& args, const float* qkv, int channels, void* stream) {
+    if (args.n_groups < 1 || args.n_groups > kGdnMaxGroups || !qkv || channels <= 0) {
+        std::fprintf(stderr, "gdn_conv_commit_batch: invalid arguments\n");
+        std::exit(1);
+    }
+    for (int gi = 0; gi < args.n_groups; ++gi) {
+        if (!args.conv_state[gi] || !args.n_keep[gi]) {
+            std::fprintf(stderr, "gdn_conv_commit_batch: invalid group %d\n", gi);
+            std::exit(1);
+        }
+    }
+    const dim3 grid((unsigned) ((channels + 255) / 256), (unsigned) args.n_groups);
+    gdn_conv_commit_batch_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(args, qkv, channels);
+    check("gdn_conv_commit_batch");
+}
+
+void kv_append_q8_batch(const KvAppendQ8BatchArgs& args, const int32_t* step, int step_stride,
+                        const float* kcur, const float* vcur, int cur_stride, const QsaShapes& s,
+                        int planes, void* stream) {
+    if (args.n < 1 || args.n > kGdnMaxGroups || (planes != 1 && planes != 2) ||
+        s.head_dim % KV_Q8_GROUP != 0 || s.n_head_kv <= 0 || s.page_size <= 0) {
+        std::fprintf(stderr, "kv_append_q8_batch: invalid arguments\n");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (args.n * planes));
+    kv_append_q8_batch_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+        args, step, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, planes);
+    check("kv_append_q8_batch");
+}
+
+void kv_append_q4_batch(const KvAppendQ4BatchArgs& args, const int32_t* step, int step_stride,
+                        const float* kcur, const float* vcur, const QsaShapes& s, int planes, void* stream) {
+    if (args.n < 1 || args.n > kGdnMaxGroups || (planes != 1 && planes != 2) ||
+        s.head_dim != 256 || s.n_head_kv <= 0 || s.page_size <= 0) {
+        std::fprintf(stderr, "kv_append_q4_batch: invalid arguments\n");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (args.n * planes));
+    kv_append_q4_batch_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+        args, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    check("kv_append_q4_batch");
+}
+
+void kv_append_f16_batch(const KvAppendF16BatchArgs& args, const int32_t* step, int step_stride,
+                         const float* kcur, const float* vcur, const QsaShapes& s, void* stream) {
+    if (args.n < 1 || args.n > kGdnMaxGroups || s.n_head_kv <= 0 || s.head_dim <= 0 || s.page_size <= 0) {
+        std::fprintf(stderr, "kv_append_f16_batch: invalid arguments\n");
+        std::exit(1);
+    }
+    const unsigned bx = (unsigned) ((s.n_head_kv * s.head_dim + 127) / 128);
+    kv_append_f16_batch_kernel<<<dim3(bx, (unsigned) args.n), 128, 0, (cudaStream_t) stream>>>(
+        args, step, step_stride, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    check("kv_append_f16_batch");
+}
+
+void qsa_idx_append_batch(const QsaIdxAppendBatchArgs& args, const float* raw, int pos_stride,
+                          int32_t pos_base, const float* gamma, float epsilon, const QsaShapes& s,
+                          const RopeScaling& scaling, void* stream) {
+    if (args.n_groups < 1 || args.n_groups > kGdnMaxGroups || !raw || !gamma || !stream ||
+        s.idx_dim != kIdxD || s.idx_block != kIdxR || s.n_rot != kIdxRot ||
+        pos_base < 0 || pos_base % kIdxR != 0 || !std::isfinite(epsilon) || epsilon <= 0.0f ||
+        rope_scaling_invalid(scaling) != nullptr) {
+        std::fprintf(stderr, "qsa_idx_append_batch: invalid arguments\n");
+        std::exit(1);
+    }
+    for (int gi = 0; gi < args.n_groups; ++gi) {
+        if (!args.tail[gi] || !args.dead[gi] || !args.pooled[gi] || !args.block_pos[gi] || !args.pos_dev[gi] ||
+            args.n_rows[gi] < 1 || args.max_cells[gi] < 1 || (int64_t) pos_base + args.max_cells[gi] > INT32_MAX) {
+            std::fprintf(stderr, "qsa_idx_append_batch: invalid group %d\n", gi);
+            std::exit(1);
+        }
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / kIdxRot);
+    const RopeKernelArgs k = scaling.kernel_args(kIdxRot);
+    const RopeTab rt = rope_table_for(scaling);
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (rt.cos != nullptr)
+        qsa_idx_append_batch_kernel<true><<<(unsigned) args.n_groups, kIdxThreads, 0, st>>>(
+            args, raw, pos_stride, pos_base, gamma, epsilon, theta_scale, k.freq_scale,
+            k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+    else
+        qsa_idx_append_batch_kernel<false><<<(unsigned) args.n_groups, kIdxThreads, 0, st>>>(
+            args, raw, pos_stride, pos_base, gamma, epsilon, theta_scale, k.freq_scale,
+            k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+    check("qsa_idx_append_batch");
+}
+
+namespace {
+template <int N, int H>
+void ple_postops_batch_slots_impl(const PleHistBatchArgs& args, float* key, float* hidden, const float* value,
+                                  const PleWeights& w, float* query_norm, float* gated, float* gate,
+                                  int n_tok, float* snap, void* stream) {
+    constexpr int D = N * H;
+    static_assert(D % 256 == 0, "D must be a multiple of 256");
+    cudaStream_t st = (cudaStream_t) stream;
+    const unsigned rows = (unsigned) n_tok * H;
+    const unsigned blocks = (unsigned) (((size_t) n_tok * D + 255) / 256);
+    native_gr_rms_norm_weighted_multi(key, w.norm_key, key, N, H, n_tok, NG_RMS_EPS, stream);
+    native_gr_rms_norm_weighted_multi(hidden, w.norm_query, query_norm, N, H, n_tok, NG_RMS_EPS, stream);
+    ple_gate_batch_kernel<N><<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt((float) N));
+    ple_broadcast_batch_kernel<N, H><<<blocks, 256, 0, st>>>(value, gate, gated, n_tok);
+    check("ple_postops_batch_slots (gate+broadcast)");
+    native_gr_rms_norm_weighted_multi(gated, w.norm_conv, query_norm, N, H, n_tok, NG_RMS_EPS, stream);
+    ple_conv_residual_hist_batch_kernel<N, H><<<dim3((unsigned) (D / 256), (unsigned) args.n_groups), 256, 0, st>>>(
+        args, query_norm, w.conv1d_f16, hidden, gated, snap);
+    check("ple_postops_batch_slots (conv+hist)");
+}
+}  // namespace
+
+void ple_postops_batch_slots(const PleHistBatchArgs& args, float* key, float* hidden, const float* value,
+                             const PleWeights& w, float* query_norm, float* gated, float* gate,
+                             int n_tok, float* snap, void* stream) {
+    if (args.n_groups < 1 || args.n_groups > kGdnMaxGroups || n_tok < 1 || n_tok > kVerifyMaxT ||
+        !key || !hidden || !value || !query_norm || !gated || !gate || !stream) {
+        std::fprintf(stderr, "ple_postops_batch_slots: invalid arguments\n");
+        std::exit(1);
+    }
+    for (int gi = 0; gi < args.n_groups; ++gi) {
+        if (!args.hist[gi] || args.n_rows[gi] < 1 || args.row0[gi] < 0 || args.row0[gi] + args.n_rows[gi] > n_tok) {
+            std::fprintf(stderr, "ple_postops_batch_slots: invalid group %d\n", gi);
+            std::exit(1);
+        }
+    }
+    const int n_embd = w.n_embd > 0 ? w.n_embd : NG_N_EMBD;
+    if (n_embd == 2048)
+        ple_postops_batch_slots_impl<2048, 4>(args, key, hidden, value, w, query_norm, gated, gate, n_tok, snap, stream);
+    else if (n_embd == 2560)
+        ple_postops_batch_slots_impl<2560, 4>(args, key, hidden, value, w, query_norm, gated, gate, n_tok, snap, stream);
+    else {
+        std::fprintf(stderr, "ple_postops_batch_slots: unsupported n_embd=%d\n", n_embd);
+        std::exit(1);
+    }
+}
+
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
@@ -1225,7 +1751,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream) {
-    if (groups.n < 1 || groups.n > 8 || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
+    if (groups.n < 1 || groups.n > kGdnMaxGroups || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
         std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
         std::exit(1);
     }

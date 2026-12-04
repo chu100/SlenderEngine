@@ -44,9 +44,18 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
 }
 
+template <int HcDim>
 __global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
-    if (channel >= NG_HC_DIM) return;
+    if (channel >= HcDim) return;
+    float* column = history + (size_t) channel * NG_HIST;
+    for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
+    column[NG_HIST - 1] = normalized[channel];
+}
+
+__global__ void history_advance_kernel_rt(float* __restrict__ history, const float* __restrict__ normalized, int hc_dim) {
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= hc_dim) return;
     float* column = history + (size_t) channel * NG_HIST;
     for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
     column[NG_HIST - 1] = normalized[channel];
@@ -202,13 +211,22 @@ bool ple_native_bf16_enabled() { return native_bf16; }
 void ple_set_native_postops(bool enabled) { native_postops = enabled; }
 bool ple_native_postops_enabled() { return native_postops; }
 
-void ple_history_advance(float* hist, const float* normalized, void* stream) {
+void ple_history_advance(float* hist, const float* normalized, void* stream, int n_embd) {
     if (hist == nullptr || normalized == nullptr)
         throw std::invalid_argument("ple_history_advance: null history or normalized input");
-    if (overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float),
-                normalized, (size_t) NG_HC_DIM * sizeof(float)))
+    if (n_embd <= 0)
+        throw std::invalid_argument("ple_history_advance: invalid n_embd");
+    const int hc_dim = NG_HC * n_embd;
+    if (overlap(hist, (size_t) NG_HIST * hc_dim * sizeof(float),
+                normalized, (size_t) hc_dim * sizeof(float)))
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
-    history_advance_kernel<<<(NG_HC_DIM + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized);
+    const int grid = (hc_dim + THREADS - 1) / THREADS;
+    if (hc_dim == 10240)
+        history_advance_kernel<10240><<<grid, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized);
+    else if (hc_dim == 8192)
+        history_advance_kernel<8192><<<grid, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized);
+    else
+        history_advance_kernel_rt<<<grid, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized, hc_dim);
     ck(cudaGetLastError(), "history advance launch");
 }
 
@@ -217,17 +235,19 @@ bool ple_block_available() {
     return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
 }
 
-uint64_t ple_block_scratch_bytes() {
+uint64_t ple_block_scratch_bytes(int n_embd) {
     // five hc_dim floats + n_embd + hc, then the Q8 activation image, then the BF16 embedding copy, each
     // 16-byte aligned because `d_scratch` is cast to `float*` and `d_act` to `uint8_t*` at those offsets.
-    const size_t f = (size_t) (5 * NG_HC_DIM + NG_N_EMBD + NG_HC) * sizeof(float);
-    const size_t q = (size_t) (NG_N_EMBD / 32) * 34;
-    const size_t e = (size_t) NG_N_EMBD * sizeof(uint16_t);
+    const int embd = n_embd > 0 ? n_embd : NG_N_EMBD;
+    const int hc_dim = NG_HC * embd;
+    const size_t f = (size_t) (5 * hc_dim + embd + NG_HC) * sizeof(float);
+    const size_t q = (size_t) (embd / 32) * 34;
+    const size_t e = (size_t) embd * sizeof(uint16_t);
     return ((f + 15) & ~(size_t) 15) + ((q + 15) & ~(size_t) 15) + e + 256;
 }
 
 void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
-               PleOut& out, void* scratch, void* stream) {
+               PleOut& out, void* scratch, void* stream, int n_embd_arg) {
     const bool native_key = w.key_native_data != nullptr && w.key_bf16 == nullptr;
     if (native_key && (!emb || !hidden || !hist_rows || !out.result || !scratch || !stream ||
                        !w.key_native_q8_1 ||
@@ -235,9 +255,12 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                         w.key_native_type != 8)))
         throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS, IQ4_XS or Q8_0 weights, input/output, private scratch and explicit stream");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
-    const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
-    static_assert(NG_N_EMBD == 2560 && NG_HC_DIM == 10240, "native PLE key geometry changed");
+    const int n_embd = n_embd_arg > 0 ? n_embd_arg : (w.n_embd > 0 ? w.n_embd : NG_N_EMBD);
+    if (n_embd != 2560 && n_embd != 2048)
+        throw std::invalid_argument("ple_block: unsupported n_embd=" + std::to_string(n_embd) + " (expected 2560 or 2048)");
+    const int hc = NG_HC, hc_dim = hc * n_embd;
     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
+    const size_t scratch_bytes = (size_t) ple_block_scratch_bytes(n_embd);
     cudaStream_t st = (cudaStream_t) stream;
 
     // One allocation for every intermediate.
@@ -268,7 +291,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         {out.result, (size_t) hc_dim, "result"}
     };
     for (const auto& item : exports) {
-        if (overlap(item.pointer, item.count * sizeof(float), scratch, (size_t) ple_block_scratch_bytes()))
+        if (overlap(item.pointer, item.count * sizeof(float), scratch, scratch_bytes))
             throw std::invalid_argument(std::string("ple_block: output ") + item.name + " overlaps scratch");
     }
     if (native_key) {
@@ -278,7 +301,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
             (reinterpret_cast<uintptr_t>(w.key_native_q8_1) & 3u))
             throw std::invalid_argument("ple_block: native key buffers require four-byte alignment");
         const struct Region { const void* pointer; size_t bytes; } regions[] = {
-            {scratch, (size_t) ple_block_scratch_bytes()}, {emb, (size_t) n_embd * 4},
+            {scratch, scratch_bytes}, {emb, (size_t) n_embd * 4},
             {hidden, (size_t) hc_dim * 4}, {hist_rows, (size_t) NG_HIST * hc_dim * 4},
             {w.key_native_data, weight_bytes}, {w.value_bf16, (size_t) n_embd * n_embd * 2},
             {w.norm_key, (size_t) hc_dim * 4}, {w.norm_query, (size_t) hc_dim * 4},
@@ -337,8 +360,10 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     if (native_postops) {
         // The key norm has a distinct destination; temporary query storage can
         // be reused for normalized gated values after the gate consumes it.
+        PleWeights w_eff = w;
+        w_eff.n_embd = n_embd;
         NativePlePostopsBuffers buffers{d_query,d_norm,d_gate,d_gated,d_norm,d_conv,out.result};
-        native_ple_postops(d_key,hidden,d_value,hist_rows,w,buffers,stream);
+        native_ple_postops(d_key,hidden,d_value,hist_rows,w_eff,buffers,stream);
         normalized_key = d_query;
     } else {
         gate_kernel<<<hc, THREADS, 0, st>>>(d_key, d_query, d_gate, n_embd, 1.0f / sqrtf((float) n_embd));
@@ -372,9 +397,13 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
 }
 
 void ple_block_projected(const float* projected_key, const float* projected_value, const float* hidden,
-                         const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream) {
+                         const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream,
+                         int n_embd_arg) {
     if (!projected_key || !projected_value || !hidden || !hist_rows || !out.result || !scratch) return;
-    const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
+    const int n_embd = n_embd_arg > 0 ? n_embd_arg : (w.n_embd > 0 ? w.n_embd : NG_N_EMBD);
+    if (n_embd != 2560 && n_embd != 2048)
+        throw std::invalid_argument("ple_block_projected: unsupported n_embd=" + std::to_string(n_embd) + " (expected 2560 or 2048)");
+    const int hc = NG_HC, hc_dim = hc * n_embd;
     float* d_scratch = (float*) scratch;
     float* d_key = d_scratch;
     float* d_query = d_key + hc_dim;
@@ -384,30 +413,54 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
     float* d_value = d_conv + hc_dim;
     float* d_gate = d_value + n_embd;
     float* norm_dst = out.normalized ? out.normalized : d_norm;
+    PleWeights w_eff = w;
+    w_eff.n_embd = n_embd;
     NativePlePostopsBuffers buffers{d_query, norm_dst, d_gate, d_gated, norm_dst, d_conv, out.result};
-    native_ple_postops(projected_key, hidden, projected_value, hist_rows, w, buffers, stream);
+    native_ple_postops(projected_key, hidden, projected_value, hist_rows, w_eff, buffers, stream);
 }
 
 namespace {
 __constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 // one thread a value: row r, block b (18 bytes: fp16 d, 16 bytes of codes), element j of 32 (j < 16: low nibble of
 // qs[j], else the high nibble of qs[j - 16] - the split halves of iq4nl_dequant_row)
+template <int HeadDim>
 __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
+    constexpr int RowBytes = (HeadDim / 32) * 18;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int64_t r = i / PLE_HEAD_DIM;
-    const int e = (int) (i - r * PLE_HEAD_DIM), b = e >> 5, j = e & 31;
-    const uint8_t* blk = raw + r * PLE_ROW_BYTES + b * 18;
+    const int64_t r = i / HeadDim;
+    const int e = (int) (i - r * HeadDim), b = e >> 5, j = e & 31;
+    const uint8_t* blk = raw + r * RowBytes + b * 18;
+    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const uint8_t q = blk[2 + (j & 15)];
+    out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
+}
+
+__global__ void ple_iq4nl_dequant_kernel_rt(const uint8_t* __restrict__ raw, int64_t n, int head_dim,
+                                            int row_bytes, float* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t r = i / head_dim;
+    const int e = (int) (i - r * head_dim), b = e >> 5, j = e & 31;
+    const uint8_t* blk = raw + r * row_bytes + b * 18;
     const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
     const uint8_t q = blk[2 + (j & 15)];
     out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
 }
 }  // namespace
 
-void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
-    const int64_t n = rows * PLE_HEAD_DIM;
+void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim) {
+    if (head_dim <= 0 || (head_dim % 32) != 0)
+        throw std::invalid_argument("ple_iq4nl_dequant: head_dim must be a positive multiple of 32");
+    const int64_t n = rows * (int64_t) head_dim;
     if (n <= 0) return;
-    ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    const unsigned grid = (unsigned) ((n + 255) / 256);
+    if (head_dim == 160)
+        ple_iq4nl_dequant_kernel<160><<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    else if (head_dim == 128)
+        ple_iq4nl_dequant_kernel<128><<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    else
+        ple_iq4nl_dequant_kernel_rt<<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, head_dim, (head_dim / 32) * 18, out);
 }
 
 }  // namespace strata::kernels

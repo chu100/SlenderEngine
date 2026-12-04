@@ -65,6 +65,7 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
     } else {
+        num("nextn_predict_layers", g.n_mtp_layers);
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);
@@ -97,7 +98,7 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
 /// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
 /// n_expert and top-k are run-time sizes (the Coder ships 256 experts) and n_vocab is the embedding's business.
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    const ModelGeometry c;
+    const ModelGeometry c = (g.n_embd == kQwen435BGeometry.n_embd) ? kQwen435BGeometry : kCompiledGeometry;
     if (g.family != c.family)
         return std::string("the model is ") + strata::model_family_title(g.family) + ", this engine's kernels are built "
                "for " + strata::model_family_title(c.family);
@@ -124,7 +125,6 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
     };
     for (const F& f : fields)
         if (f.got != f.want) {
@@ -133,6 +133,12 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
                           (long long) f.got, (long long) f.want);
             return buf;
         }
+    if (g.n_mtp_layers != 0 && g.n_mtp_layers != 1) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "the in-file MTP layers is %lld, this engine's kernels are built for 0 or 1",
+                      (long long) g.n_mtp_layers);
+        return buf;
+    }
     return {};
 }
 

@@ -906,11 +906,15 @@ template<int TY> struct Split;
 // per-entry ones, which call Fmt<TY>::dot per column exactly as before #242 (the launchers test kSplit at compile
 // time, so the multi kernels are never instantiated for a type without a Split).
 template<int TY> inline constexpr bool kSplit = false;
-// The K-quant / Q8_0 / Q5_1 formats (UD-Q4_K_XL) have Split traits (SplitK below), but their decode-once multi kernels
-// run only with STRATA_KQ_SPLIT=1 until the A/B on the measured cards decides (bitwise the old kernels either way).
-template<int TY> inline constexpr bool kq_type = (TY == 12 || TY == 13 || TY == 8);   // not Q5_1: its Split apply is not bitwise the old dot (FMA contraction), see notes-151-amd
+// The K-quant formats (Q4_K / Q5_K: UD-Q4_K_XL) run decode-once multi kernels with STRATA_KQ_SPLIT=1;
+// Q8_0 (type 8) runs decode-once multi kernels ON by default (STRATA_KQ_SPLIT=0 forces it off; bitwise identical).
+template<int TY> inline constexpr bool kq_type = (TY == 12 || TY == 13);   // not Q5_1: its Split apply is not bitwise the old dot (FMA contraction), see notes-151-amd
 inline bool g_kq_split = [] { const char* v = std::getenv("STRATA_KQ_SPLIT"); return v != nullptr && v[0] == '1'; }();
-template<int TY> inline bool split_off() { return kq_type<TY> && !g_kq_split; }
+inline bool g_kq_split_q8 = [] { const char* v = std::getenv("STRATA_KQ_SPLIT"); return v == nullptr || v[0] != '0'; }();
+template<int TY> inline bool split_off() {
+    if constexpr (TY == 8) return !g_kq_split_q8;
+    return kq_type<TY> && !g_kq_split;
+}
 template<int TY> inline constexpr bool kTqType = (TY == 144 || TY == 145 || TY == 146);
 // the trellis types stage their int8 codebook (4 KB) too, but only where it pays: tq_stage_on() below (compute capability 6.0)
 template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 18 || TY == 21 || TY == 22 || TY == 29 || kTqType<TY>);
@@ -6380,7 +6384,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool v1 = g_grouped_v1;
     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     const int gu_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_embd == 2560 && gu_split(L.gu_type) &&
-                         gu_qk(L.gu_type) != 128 && L.gu_type != 12 && L.gu_type != 13) ? 16 : GU_ROWS;   // qk 128 (APR trellis): no sub-16 rows, see launch_gu
+                         gu_qk(L.gu_type) != 128 && L.gu_type != 12 && L.gu_type != 13 && L.gu_type != 8) ? 16 : GU_ROWS;   // qk 128 (APR trellis) and Q8_0 (ipb=4 -> 320 dots): no sub-16 rows, see launch_gu
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
 #if defined(STRATA_HIP_GFX906)

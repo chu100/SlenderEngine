@@ -1,0 +1,18 @@
+{
+  "//": "SlenderEngine Qwen4-35B-A3B Q8_0 config: NVMe/SSD Engram streaming (--ple-io direct, default), MTP speculative decoding, multimodal vision (mmproj-F16.gguf), and high-concurrency batching (batch=12, int8 KV).",
+  "//usage": "slenderengine --config examples/config.qwen4.json --native path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --mtp path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "//ple": "NVMe/SSD Engram tables stream with --ple-io direct by default (pass --ple-io mmap or --ple-io ram on the CLI to override).",
+  "//vision": "Multimodal image reading uses strata-vision with mmproj-F16.gguf (preferred over mmproj-BF16.gguf on RTX 40/50 GPUs with --gpu --flash-attn on) via serve/server.py.",
+
+  "native": "models/Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "max-context": 32768,
+  "kv": "int8",
+  "prefill": "auto",
+  "batch": 12,
+  "batch-mtp": true,
+  "mtp": "models/Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "spec": 4,
+  "vision": true,
+  "serve": true,
+  "gpu": "0"
+}

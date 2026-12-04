@@ -54,14 +54,22 @@ int pattn_mode() {
 namespace {
 
 constexpr int HD = 256;
-constexpr int G = 12;
 static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
-              G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
-              "qsa_pattn is compiled for core/geometry.hpp");
+              HD == strata::core::kQwen435BGeometry.head_dim,
+              "qsa_pattn is compiled for head_dim == 256");
+static_assert(strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv == 12 &&
+              strata::core::kQwen435BGeometry.n_head / strata::core::kQwen435BGeometry.n_head_kv == 8,
+              "qsa_pattn instantiates G = 12 (Flash-Next) and G = 8 (Qwen4-35B-A3B)");
 constexpr int CHUNK = 64;
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int NSC = HD / KV_Q8_GROUP;   // scales per row (4)
+
+inline int pattn_group_size(const QsaShapes& s) {
+    if (s.n_head_kv <= 0 || s.n_head % s.n_head_kv != 0) return 0;
+    const int64_t g = s.n_head / s.n_head_kv;
+    return (g == 12 || g == 8) ? (int) g : 0;
+}
 
 __device__ __forceinline__ float warp_sum_x(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 16); v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -112,7 +120,8 @@ __device__ __forceinline__ void stage_rows(const int8_t* __restrict__ codes, con
     sks[t >> 2][t & 3] = sc;
 }
 
-constexpr int PS_BLK = G * CHUNK + 2 * CHUNK + 2 * G;   // floats per (query, KV head, chunk): e, rows (int64), m, l
+template <int G>
+constexpr int kPsBlk = G * CHUNK + 2 * CHUNK + 2 * G;   // floats per (query, KV head, chunk): e, rows (int64), m, l
 constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -131,14 +140,21 @@ constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
 // so every score is reduce12's bit for bit.  A pair with an absent / masked cell runs the same code on row 0's staged
 // codes and that cell's outputs are not stored (it gets -FLT_MAX).  25 shuffles, 25 adds and 4 selects per pair
 // instead of 2 x (15 + 15 + ~30).
+template <int G>
 __device__ __forceinline__ int px_head(int i, int lane) {
-    const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
-    return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
+    if constexpr (G == 12) {
+        const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
+        return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
+    } else {
+        static_assert(G == 8, "px_head supports G = 12 or G = 8");
+        return i ^ ((lane >> 1) & 7);
+    }
 }
+template <int G>
 __device__ __forceinline__ void load_q_perm(const float* __restrict__ qh, int lane, float4 (&qa)[G], float4 (&qb)[G]) {
 #pragma unroll
     for (int i = 0; i < G; ++i) {
-        const float4* p4 = reinterpret_cast<const float4*>(qh + (size_t) px_head(i, lane) * HD + lane * 8);
+        const float4* p4 = reinterpret_cast<const float4*>(qh + (size_t) px_head<G>(i, lane) * HD + lane * 8);
         qa[i] = __ldg(p4);
         qb[i] = __ldg(p4 + 1);
     }
@@ -153,13 +169,14 @@ __device__ __forceinline__ float dot8(const float (&k8)[8], const float4& qa, co
     return k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w + k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z +
            k8[7] * qb.w;
 }
-template <int UNR = 1>
+template <int G, int UNR = 1>
 __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float4 (&qb)[G], const int8_t (*sk)[HD],
                                               const float (*sks)[NSC], const long long* srow, float (*sp)[CHUNK],
                                               int n_here, float scale, int warp, int lane) {
     const bool h16 = (lane & 16) != 0, h2 = (lane & 2) != 0, even = (lane & 1) == 0;
     const int hb = 6 * ((lane >> 3) & 1) + 3 * ((lane >> 2) & 1);
-    const int h0 = hb + (h2 ? 2 : 0), h1 = hb + 1;
+    const int h0 = (G == 12) ? (hb + (h2 ? 2 : 0)) : ((lane >> 1) & 7);
+    const int h1 = hb + 1;
 #pragma unroll UNR
     for (int i = 0; i < CHUNK / WARPS; i += 2) {
         const int ca = warp + WARPS * i, cb = warp + WARPS * (i + 1);
@@ -180,20 +197,33 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
 #pragma unroll
             for (int s = 0; s < G; ++s) r[s] = dot8(k8, qa[s], qb[s]) + __shfl_xor_sync(0xffffffffu, p2[s], 16);
         }
-        float r6[6];
-#pragma unroll
-        for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
-        float r3[3];
-#pragma unroll
-        for (int s = 0; s < 3; ++s) r3[s] = r6[s] + __shfl_xor_sync(0xffffffffu, r6[s + 3], 4);
-        const float x0 = (h2 ? r3[2] : r3[0]) + __shfl_xor_sync(0xffffffffu, h2 ? r3[0] : r3[2], 2);
-        const float x1 = r3[1] + __shfl_xor_sync(0xffffffffu, r3[1], 2);
-        const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
-        const float o1 = x1 + __shfl_xor_sync(0xffffffffu, x1, 1);
         const bool vmine = h16 ? vb : va;
-        if (even && vmine) {
-            sp[h0][c1] = o0 * scale;
-            if (!h2) sp[h1][c1] = o1 * scale;
+        if constexpr (G == 12) {
+            float r6[6];
+#pragma unroll
+            for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
+            float r3[3];
+#pragma unroll
+            for (int s = 0; s < 3; ++s) r3[s] = r6[s] + __shfl_xor_sync(0xffffffffu, r6[s + 3], 4);
+            const float x0 = (h2 ? r3[2] : r3[0]) + __shfl_xor_sync(0xffffffffu, h2 ? r3[0] : r3[2], 2);
+            const float x1 = r3[1] + __shfl_xor_sync(0xffffffffu, r3[1], 2);
+            const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
+            const float o1 = x1 + __shfl_xor_sync(0xffffffffu, x1, 1);
+            if (even && vmine) {
+                sp[h0][c1] = o0 * scale;
+                if (!h2) sp[h1][c1] = o1 * scale;
+            }
+        } else {
+            static_assert(G == 8, "score_chunk_x supports G = 12 or G = 8");
+            float r4[4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) r4[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 4], 8);
+            float r2[2];
+#pragma unroll
+            for (int s = 0; s < 2; ++s) r2[s] = r4[s] + __shfl_xor_sync(0xffffffffu, r4[s + 2], 4);
+            const float r1 = r2[0] + __shfl_xor_sync(0xffffffffu, r2[1], 2);
+            const float o0 = r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
+            if (even && vmine) sp[h0][c1] = o0 * scale;
         }
         if (lane < G) {
             if (!va) sp[lane][ca] = -FLT_MAX;
@@ -203,12 +233,13 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
 }
 
 // ps_score_kernel with score_chunk_x (q loaded in the permuted slot order)
-template <int UNR>
+template <int G, int UNR>
 __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                 const int32_t* __restrict__ ids,
                                                                 const int32_t* __restrict__ step, int n_kv_heads,
                                                                 int page_size, float scale, float* __restrict__ blocks,
                                                                 int n_chunks, int cap) {
+    constexpr int PS_BLK = kPsBlk<G>;
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
@@ -232,11 +263,11 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
         reinterpret_cast<long long*>(blk + G * CHUNK)[t] = r;
     }
     float4 qa[G], qb[G];
-    load_q_perm(q + (size_t) (kvh * G) * HD, lane, qa, qb);
+    load_q_perm<G>(q + (size_t) (kvh * G) * HD, lane, qa, qb);
     __syncthreads();
     stage_rows(p.k_q, p.k_scale, srow, n_here, t, sk, sks);
     __syncthreads();
-    score_chunk_x<UNR>(qa, qb, sk, sks, srow, sp, n_here, scale, warp, lane);
+    score_chunk_x<G, UNR>(qa, qb, sk, sks, srow, sp, n_here, scale, warp, lane);
     __syncthreads();
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
@@ -251,11 +282,13 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
 }
 
 // ps_value_d4_kernel: the value kernel with four dims a thread (64 threads, one CTA per (KV head, query)): a cell's four
-// codes are one 32-bit load (a warp reads 128 contiguous bytes), its 12 weights three broadcast float4 reads for 48
+// codes are one 32-bit load (a warp reads 128 contiguous bytes), its G weights G/4 broadcast float4 reads for 4*G
 // fmaf.  V loads run four cells ahead.  Per (dim, head) the fold and the merge are ps_value_kernel's.
+template <int G>
 __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const int32_t* __restrict__ steps,
                                                          const float* __restrict__ blocks, int n_kv_heads, int n_chunks,
                                                          float* __restrict__ attn) {
+    constexpr int PS_BLK = kPsBlk<G>;
     constexpr int NT = 64;
     const int kvh = blockIdx.x, z = blockIdx.y;
     const int t = threadIdx.x;
@@ -315,17 +348,22 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
 #pragma unroll
             for (int d = 0; d < 4; ++d) a[d][h] = 0.0f;
         const auto fold4 = [&](int cl, uint32_t codes, float sc) {
+            static_assert(G % 4 == 0, "G must be a multiple of 4");
             const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
             const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
             const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
-            const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-            const float ww[G] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
 #pragma unroll
-            for (int h = 0; h < G; ++h) {
-                a[0][h] = fmaf(ww[h], v0, a[0][h]);
-                a[1][h] = fmaf(ww[h], v1, a[1][h]);
-                a[2][h] = fmaf(ww[h], v2, a[2][h]);
-                a[3][h] = fmaf(ww[h], v3, a[3][h]);
+            for (int q4 = 0; q4 < G / 4; ++q4) {
+                const float4 wq = w4[q4];
+                const float ww[4] = {wq.x, wq.y, wq.z, wq.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int h = 4 * q4 + j;
+                    a[0][h] = fmaf(ww[j], v0, a[0][h]);
+                    a[1][h] = fmaf(ww[j], v1, a[1][h]);
+                    a[2][h] = fmaf(ww[j], v2, a[2][h]);
+                    a[3][h] = fmaf(ww[j], v3, a[3][h]);
+                }
             }
         };
         const auto vld = [&](int cl, uint32_t& codes, float& sc) {
@@ -397,28 +435,15 @@ bool sm6x_device() {
     return cc[dev] == 6;
 }
 
-}  // namespace
-
-bool qsa_pattn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-                     const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
-                     void* stream) {
-    return sm6x_device() && qsa_pattn_batch_any_arch(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
-}
-
-bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                              int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
-                              int64_t n_q, void* stream) {
-    if (n_q <= 0) return true;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
-        !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
-        pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)
-        return false;
-    const cudaStream_t st = (cudaStream_t) stream;
+template <int G>
+bool launch_pattn_g(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                    const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
+                    cudaStream_t st) {
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const float scale = 1.0f / sqrtf((float) HD);
     if (n_chunks > NCM) return false;   // a longer selection keeps the usual path
     // the scratch holds the blocks of one batch of queries (probabilities, rows, m and l of every chunk), evenly split
-    const uint64_t per_q = (uint64_t) s.n_head_kv * (uint64_t) n_chunks * PS_BLK;
+    const uint64_t per_q = (uint64_t) s.n_head_kv * (uint64_t) n_chunks * kPsBlk<G>;
     const int64_t max_batch = (int64_t) (scratch_floats / per_q);
     if (max_batch < 1) return false;
     const int64_t n_batches = (n_q + max_batch - 1) / max_batch;
@@ -430,10 +455,10 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
         const float* qb = q + (size_t) t0 * s.n_head * HD;
         const int32_t* ib = ids + (size_t) t0 * cap;
         const int32_t* sb = steps + (size_t) t0 * kStepCount;
-        ps_score_x_kernel<1><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
-                                                     scratch, n_chunks, (int) cap);
-        ps_value_d4_kernel<<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
-                                              attn + (size_t) t0 * s.n_head * HD);
+        ps_score_x_kernel<G, 1><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
+                                                        scratch, n_chunks, (int) cap);
+        ps_value_d4_kernel<G><<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
+                                                 attn + (size_t) t0 * s.n_head * HD);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -446,6 +471,28 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
         return false;
     }
     return true;
+}
+
+}  // namespace
+
+bool qsa_pattn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                     const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
+                     void* stream) {
+    return sm6x_device() && qsa_pattn_batch_any_arch(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
+}
+
+bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                              int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
+                              int64_t n_q, void* stream) {
+    if (n_q <= 0) return true;
+    const int g = pattn_group_size(s);
+    if (s.head_dim != HD || g == 0 || cap <= 0 || !scratch || !ids || !steps ||
+        !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
+        pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    return g == 12 ? launch_pattn_g<12>(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, st)
+                   : launch_pattn_g<8>(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, st);
 }
 
 #else  // not the experimental sm_60 CUDA build

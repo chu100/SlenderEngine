@@ -67,8 +67,26 @@ struct ModelGeometry {
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
-/// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
+/// The shape the kernels are compiled for (Flash-Next: 48L, N=2560, LR=320, v_heads=48, n_head=24, n_ff=640).
+/// A kernel that fixes Flash-Next's dimensions at compile time asserts them here.
 inline constexpr ModelGeometry kCompiledGeometry{};
+
+/// Second supported qwen4exp shape: Qwen4-35B-A3B (40L, N=2048, LR=256, v_heads=32, n_head=16 (G=8), n_ff=512).
+inline constexpr ModelGeometry kQwen435BGeometry = [] {
+    ModelGeometry g{};
+    g.n_embd = 2048;
+    g.n_layers = 40;
+    g.ssm_v_heads = 32;
+    g.ssm_value_dim = 4096;        // 128 * 32
+    g.ssm_conv_channels = 8192;    // 2*128*16 + 128*32
+    g.n_head = 16;                 // G = 8 (16 / 2)
+    g.hc_lr = 256;
+    g.n_expert = 256;
+    g.n_expert_used = 8;
+    g.n_ff = 512;
+    g.n_ff_shexp = 512;
+    return g;
+}();
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.

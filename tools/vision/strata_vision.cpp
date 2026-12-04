@@ -5,8 +5,8 @@
 // rows at the image's pad tokens and gives them their 2-D M-RoPE positions (see --serve GENI in generate.cpp).
 //
 //   strata-vision --mmproj <mmproj.gguf> --model <text model .gguf, first split> [--gpu] [--threads N]
-//                 [--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto]
-// Flash attention defaults to auto, and to off on the CPU when ggml is built with AVX-512 (see main).
+//                 [--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto] [--no-warmup]
+// Flash attention defaults to on with --gpu (fast CUDA/GPU kernels), and to auto on the CPU (off with AVX-512; see main).
 //
 // Resident: prints "READY <n_embd>", then per stdin line
 //   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
@@ -23,8 +23,11 @@
 #include "mtmd-helper.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #elif defined(STRATA_VISION_HIP)
 #define WIN32_LEAN_AND_MEAN
@@ -66,6 +69,68 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     return !img.empty() && !out.empty();
 }
 
+// Write the SVE1 file (20-byte header + float32 embedding payload) with minimal syscalls and no stdio copy overhead.
+bool write_sve1(const std::string& path, const int32_t hdr[5], const float* embd, size_t n_floats, std::string& err) {
+    const size_t hdr_bytes = sizeof(int32_t) * 5;
+    const size_t body_bytes = sizeof(float) * n_floats;
+#if !defined(_WIN32)
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        err = "cannot write " + path;
+        return false;
+    }
+    struct iovec iov[2] = {
+        {const_cast<int32_t*>(hdr), hdr_bytes},
+        {const_cast<float*>(embd), body_bytes},
+    };
+    const int iov_count = body_bytes > 0 ? 2 : 1;
+    int idx = 0;
+    while (idx < iov_count) {
+        const ssize_t w = writev(fd, iov + idx, iov_count - idx);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            err = "short write to " + path;
+            return false;
+        }
+        if (w == 0) {
+            close(fd);
+            err = "short write to " + path;
+            return false;
+        }
+        size_t rem = (size_t) w;
+        while (idx < iov_count && rem >= iov[idx].iov_len) {
+            rem -= iov[idx].iov_len;
+            ++idx;
+        }
+        if (idx < iov_count && rem > 0) {
+            iov[idx].iov_base = static_cast<char*>(iov[idx].iov_base) + rem;
+            iov[idx].iov_len -= rem;
+        }
+    }
+    if (close(fd) != 0) {
+        err = "short write to " + path;
+        return false;
+    }
+    return true;
+#else
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        err = "cannot write " + path;
+        return false;
+    }
+    std::setvbuf(f, nullptr, _IONBF, 0);
+    bool ok = std::fwrite(hdr, hdr_bytes, 1, f) == 1 &&
+              (body_bytes == 0 || std::fwrite(embd, 1, body_bytes, f) == body_bytes);
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) {
+        err = "short write to " + path;
+        return false;
+    }
+    return true;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -87,6 +152,7 @@ int main(int argc, char** argv) {
 #endif
     std::string mmproj, model;
     bool gpu = false;
+    bool no_warmup = false;
     int threads = 0, max_tokens = 0, min_tokens = 0;
     llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_AUTO;
     bool fa_given = false;
@@ -99,6 +165,7 @@ int main(int argc, char** argv) {
         if (a == "--mmproj") mmproj = next();
         else if (a == "--model") model = next();
         else if (a == "--gpu") gpu = true;
+        else if (a == "--no-warmup") no_warmup = true;
         else if (a == "--version") {
 #ifdef STRATA_VISION_HIP
             std::printf("strata-vision hip (GPU architectures: %s)\n", STRATA_VISION_HIP_ARCHS);
@@ -124,7 +191,7 @@ int main(int argc, char** argv) {
     }
     if (mmproj.empty() || model.empty()) {
         std::fprintf(stderr, "usage: strata-vision --mmproj <mmproj.gguf> --model <model.gguf> [--gpu] [--threads N] "
-                             "[--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto]\n");
+                             "[--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto] [--no-warmup]\n");
         return 2;
     }
     // On the CPU the GPU stays unseen: a CUDA build otherwise opens a context there (measured: 0.4-0.7 GB of VRAM,
@@ -215,16 +282,19 @@ int main(int argc, char** argv) {
     cp.use_gpu = gpu;
     cp.print_timings = false;
     cp.warmup = false;
+    // On the GPU default flash attention to enabled unless explicitly overridden (--flash-attn off|auto):
+    // some mtmd vision models set flash_attn_auto=false and would silently fall back to slower FP32 attention under auto.
     // On the CPU "auto" turns flash attention on.  ggml's fast (tiled) CPU kernel for it needs the head size, 72 in this
     // encoder, to be a multiple of the vector width: 8 floats with AVX2 (the release builds), 16 with AVX-512 (a build
     // from source on a CPU that has it), where ggml falls back to a kernel that is several times slower and accumulates
     // in FP16.  A 1024x1024 picture on a Ryzen 7 7700X, 8 threads: AVX2 8-10 s with it, 14-15 s without; AVX-512 44 s
     // with it (26% off the FP32 attention's output), 13 s without.
+    if (gpu && !fa_given) fa = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     if (!gpu && !fa_given && ggml_cpu_has_avx512()) fa = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cp.flash_attn_type = fa;
-    // on the CPU without --threads: one per core (mtmd's own default is 4 threads)
-    // (at most 16: a 256-thread server does not need 128 encoder threads; --threads overrides)
-    if (threads <= 0 && !gpu) threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
+    // Without --threads: one per physical core up to 16 (mtmd's own default is 4 threads).
+    // Used both for CPU encoding and for multi-threaded CPU image resize/patchify/preprocessing even with --gpu.
+    if (threads <= 0) threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     if (threads > 0) cp.n_threads = threads;
     if (max_tokens > 0) cp.image_max_tokens = max_tokens;
     if (min_tokens > 0) cp.image_min_tokens = min_tokens;
@@ -236,31 +306,53 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr, "strata-vision: model files loaded in %.1f s\n",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count());
-    // a vocab-only model reports no hparams, so the width comes from the projector: its output is the model's input
+    // a vocab-only model reports no hparams, so the width (and patch/merge stride for sizing the warmup image)
+    // come from the projector: its output is the model's input
     int n_embd = 0;
+    int patch_size = 16;
+    int merge_size = 2;
     {
         gguf_init_params gp{true, nullptr};
         gguf_context* gg = gguf_init_from_file(mmproj.c_str(), gp);
-        const int64_t k = gg ? gguf_find_key(gg, "clip.vision.projection_dim") : -1;
-        if (k >= 0) n_embd = (int) gguf_get_val_u32(gg, k);
-        if (gg) gguf_free(gg);
+        if (gg) {
+            const int64_t k = gguf_find_key(gg, "clip.vision.projection_dim");
+            if (k >= 0) n_embd = (int) gguf_get_val_u32(gg, k);
+            const int64_t kp = gguf_find_key(gg, "clip.vision.patch_size");
+            if (kp >= 0) {
+                const int v = (int) gguf_get_val_u32(gg, kp);
+                if (v > 0) patch_size = v;
+            }
+            int64_t km = gguf_find_key(gg, "clip.vision.spatial_merge_size");
+            if (km < 0) km = gguf_find_key(gg, "clip.vision.projection_scale_factor");
+            if (km >= 0) {
+                const int v = (int) gguf_get_val_u32(gg, km);
+                if (v > 0) merge_size = v;
+            }
+            gguf_free(gg);
+        }
     }
     if (n_embd <= 0) { std::printf("ERR the vision encoder has no projection_dim\n"); std::fflush(stdout); return 1; }
+    const std::string prompt_marker = mtmd_default_marker();
     // Warm up at the LARGEST picture before READY: the encoder's GPU work buffers are allocated now, not at the first
     // real picture.  The server starts this process before the engine, so the engine sizes its expert cache from
     // what is really left; allocating ~1 GB later, on a GPU the engine has filled, made Windows page GPU memory and
-    // the engine crawl to a standstill.  (A square image well above any cap; mtmd scales it to the token limit.)
+    // the engine crawl to a standstill.  Cap the warmup target to min(4096, max_tokens) when --max-tokens is set
+    // (avoiding a 2048x2048 resize and 4096-token encode when a smaller budget like 1024 is configured), and allow
+    // --no-warmup for instant startup in CLI scripts.
     // On the CPU there is no VRAM to reserve, and the warm-up would only delay the engine's start by one encode
     // (~6 s at 1,024 tokens).
     if (!gpu) std::fprintf(stderr, "strata-vision: on the CPU, %d threads, no warm-up\n", threads);
+    else if (no_warmup) std::fprintf(stderr, "strata-vision: skipping warm-up (--no-warmup)\n");
     else {
         const auto warm_t0 = std::chrono::steady_clock::now();
-        const uint32_t side = 2048;
+        const int warm_target = max_tokens > 0 ? std::min(4096, max_tokens) : 4096;
+        const uint32_t token_px = (uint32_t) std::max(1, patch_size * merge_size);
+        const uint32_t grid_side = (uint32_t) std::max(1.0, std::ceil(std::sqrt((double) warm_target)));
+        const uint32_t side = std::clamp<uint32_t>(grid_side * token_px, 256u, 2048u);
         std::vector<unsigned char> rgb((size_t) side * side * 3, 128);
         mtmd_bitmap* bm = mtmd_bitmap_init(side, side, rgb.data());
         mtmd_input_chunks* chunks = mtmd_input_chunks_init();
-        const std::string marker = mtmd_default_marker();
-        mtmd_input_text txt{marker.c_str(), marker.size(), false, true};
+        mtmd_input_text txt{prompt_marker.c_str(), prompt_marker.size(), false, true};
         const mtmd_bitmap* bms[1] = {bm};
         int warm_tokens = 0;
         if (bm && mtmd_tokenize(ctx, chunks, &txt, bms, 1) == 0) {
@@ -294,8 +386,7 @@ int main(int argc, char** argv) {
                                                                             mtmd_helper_init_opt_default());
         if (!bw.bitmap) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
         mtmd_input_chunks* chunks = mtmd_input_chunks_init();
-        const std::string prompt = mtmd_default_marker();
-        mtmd_input_text txt{prompt.c_str(), prompt.size(), false, true};
+        mtmd_input_text txt{prompt_marker.c_str(), prompt_marker.size(), false, true};
         const mtmd_bitmap* bm[1] = {bw.bitmap};
         std::string err;
         const mtmd_input_chunk* ichunk = nullptr;
@@ -317,17 +408,13 @@ int main(int argc, char** argv) {
             if (err.empty() && max_tokens > 0 && n > max_tokens + max_tokens / 8)
                 err = "the picture became " + std::to_string(n) + " image tokens, over the limit of " + std::to_string(max_tokens) +
                       " (vision.max_tokens); send a smaller picture or raise the limit";
-            const float* embd = mtmd_get_output_embd(ctx);
-            FILE* f = err.empty() ? std::fopen(out.c_str(), "wb") : nullptr;
-            if (err.empty() && !f) err = "cannot write " + out;
-            if (f) {
+            if (err.empty()) {
+                const float* embd = mtmd_get_output_embd(ctx);
                 const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};
-                const bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 &&
-                                std::fwrite(embd, sizeof(float) * (size_t) n_embd, (size_t) n, f) == (size_t) n;
-                std::fclose(f);
-                if (!ok) err = "short write to " + out;
-                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                if (ok) std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);
+                if (write_sve1(out, hdr, embd, (size_t) n * (size_t) n_embd, err)) {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);
+                }
             }
         }
         if (!err.empty()) std::printf("ERR %s\n", err.c_str());

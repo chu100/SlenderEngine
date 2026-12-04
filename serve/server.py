@@ -3264,12 +3264,51 @@ class Vision:
                 pass
         return Vision.DEFAULT_MAX_TOKENS["gpu" if cfg.get("gpu") else "cpu"]
 
+    # Preferred mmproj filenames when resolving from a directory or "auto" (F16 is faster than BF16 on RTX 40/50 GPUs).
+    PREFERRED_MMPROJ = ("mmproj-F16.gguf", "mmproj-f16.gguf", "mmproj-BF16.gguf", "mmproj-bf16.gguf")
+
+    @staticmethod
+    def resolve_mmproj(mmproj: str, model: str = "") -> str:
+        """Resolve an mmproj path: explicit file paths pass through unchanged; a directory or "auto" picks
+        mmproj-F16.gguf over mmproj-BF16.gguf (or any *mmproj*.gguf with F16 preferred before BF16)."""
+        search_dir = None
+        if mmproj == "auto" and model:
+            search_dir = os.path.dirname(str(model)) or "."
+        elif mmproj and os.path.isdir(mmproj):
+            search_dir = mmproj
+        if search_dir and os.path.isdir(search_dir):
+            for name in Vision.PREFERRED_MMPROJ:
+                cand = os.path.join(search_dir, name)
+                if os.path.isfile(cand):
+                    return cand
+            try:
+                cands = [f for f in os.listdir(search_dir) if "mmproj" in f.lower() and f.lower().endswith(".gguf")]
+                if cands:
+                    cands.sort(key=lambda f: (0 if "f16" in f.lower() and "bf16" not in f.lower() else
+                                              1 if "bf16" in f.lower() else 2, f.lower()))
+                    return os.path.join(search_dir, cands[0])
+            except OSError:
+                pass
+        return mmproj
+
     @staticmethod
     def reader_args(cfg: dict) -> list:
         absolute = lambda p: os.path.abspath(p) if os.path.dirname(str(p)) else p   # the encoder runs in its own dir (#480)  # noqa: E731
-        args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"]), "--model", absolute(cfg["model"])]
+        mmproj = Vision.resolve_mmproj(cfg["mmproj"], cfg.get("model") or "")
+        args = [absolute(cfg["exe"]), "--mmproj", absolute(mmproj), "--model", absolute(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
+        fa = cfg.get("flash_attn")
+        if fa is True:
+            args += ["--flash-attn", "on"]
+        elif fa is False:
+            args += ["--flash-attn", "off"]
+        elif isinstance(fa, str) and fa.lower() in ("on", "off", "auto"):
+            args += ["--flash-attn", fa.lower()]
+        elif fa is None and cfg.get("gpu"):
+            args += ["--flash-attn", "on"]
+        if cfg.get("no_warmup"):
+            args.append("--no-warmup")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
         limit = Vision.token_limit(cfg)
@@ -3844,7 +3883,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     return learned_profile_args(cfg, args)
 
 
-PARALLEL_MAX = 8      # without a layer split the engine's batch window holds at most 8 rows (kVerifyNarrowT); --batch-mtp waves more through it
+PARALLEL_MAX = 16     # without a layer split the engine's batch window holds at most 16 rows (kWindowMaxT on CUDA/HIP); --batch-mtp waves more through it
 
 
 SPLIT_MAX_LANES = 8   # the all-cards split engine runs 1..8 lanes (strata_control/split_engine.py MAX_LANES)

@@ -40,6 +40,7 @@ namespace {
 constexpr int H = 2560;
 constexpr int FF = 640;
 static_assert(H == strata::core::kCompiledGeometry.n_embd && FF == strata::core::kCompiledGeometry.n_ff, "s2_expert_grouped is compiled for core/geometry.hpp");
+static_assert(H >= strata::core::kQwen435BGeometry.n_embd && FF >= strata::core::kQwen435BGeometry.n_ff, "s2_expert_grouped scratch sizing covers Qwen4-35B-A3B");
 constexpr int QK = 64;                       // Q2_0's group: one fp16 scale per 64 weights
 constexpr int ROW_GU = H / 4;                // 640 B of codes per gate/up row (2 bits per element)
 constexpr int ROW_D = FF / 4;                // 160 B per down row

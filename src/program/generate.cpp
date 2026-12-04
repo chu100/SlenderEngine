@@ -2797,6 +2797,7 @@ static double pcie_pool_k(double r) {
 struct PcieAuto {
     static constexpr double kPoolFactor = 1.85;
     bool on = false;
+    bool batch = false;
     double link_gbps = 0.0, blob_bytes = 0.0;
     double mark_ms = 0.0;
     int64_t mark_jobs = 0;
@@ -2823,7 +2824,10 @@ struct PcieAuto {
         if (++updates >= 3) on = false;
         if (!(tc > 1.0) || !(blob_bytes > 0.0) || !(link_gbps > 0.0)) return -1.0;
         const double r = blob_bytes / (tc * 1e-6) / 1e9;
-        const double f = std::min(pcie_share_max(), std::max(0.10, std::round(link_gbps / (link_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0));
+        const double k = batch ? pcie_pool_k(r) * 1.5 : pcie_pool_k(r);
+        const double ceil_f = batch ? (link_gbps <= 18.0 ? 0.05 : 0.15) : pcie_share_max();
+        const double floor_f = batch ? 0.0 : 0.10;
+        const double f = std::min(ceil_f, std::max(floor_f, std::round(link_gbps / (link_gbps + k * r) * 20.0) / 20.0));
         *tc_us = tc;
         *rate = r;
         return std::fabs(f - cur) < 0.025 ? -1.0 : f;
@@ -3131,8 +3135,8 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     const uint64_t n = t.rows();
     if (n < 4096) return -1.0;
     constexpr size_t kTok = 4;   // 64 rows a batch
-    std::vector<uint32_t> rows(kTok * 16);
-    std::vector<float> out(kTok * 2560);
+    std::vector<uint32_t> rows(kTok * (size_t) strata::kernels::PLE_N_HEADS);
+    std::vector<float> out(kTok * (size_t) t.n_embd());
     uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t done = 0;
@@ -4477,7 +4481,8 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
+    const bool auto_profile_elig = o.expert_cache != 0 && o.spec >= 2 && !o.cpu_oracle_q8_0 && !o.no_pool;
+    if (o.prefill_auto && (o.no_prefill_borrow || (o.expert_profile.empty() && !auto_profile_elig))) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         // 0.2.8 Strix Halo: the gfx1151 rule above chose a chunk that fits this box; the "keep them small" 2048 would throw
         // the whole 8K prompt back into 4 chunks (measured: 2048 against 8192 costs ~26% of an 8K prompt on this box).
@@ -4622,6 +4627,8 @@ int main(int argc, char** argv) {
             try {
                 strata::GgufFile pg(o.ple_gguf);
                 if (const strata::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
+                if (!ple_only && pg.tensors().size() == 1 && pg.tensors()[0].name == "per_layer_token_embd.weight")
+                    ple_only = true;
             } catch (const std::exception&) {}
             if (!ple_only &&
                 std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end())
@@ -4816,8 +4823,23 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry g0;
-        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+        strata::core::ModelGeometry g0;
+        if (!o.native_preset.empty() && !o.native_shards.empty()) {
+            try {
+                strata::GgufFile mg(o.native_shards.front());
+                int64_t k0 = g0.n_expert_used;
+                std::string gerr;
+                if (!strata::core::geometry_from_gguf(mg, g0, k0, gerr)) {
+                    std::fprintf(stderr, "strata generate: %s\n", gerr.c_str());
+                    return 1;
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata generate: reading geometry from %s: %s\n",
+                             o.native_preset.c_str(), e.what());
+                return 1;
+            }
+        }
+        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err, g0.n_embd, g0.n_ff)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -5573,10 +5595,47 @@ int main(int argc, char** argv) {
     // three buffers are the only allocation.
     strata::kernels::PleTable ple_table;
     bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
-    std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host((size_t) g.n_embd);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
+        // Load dynamic PLE hash constants, EOS token id, and row geometry from GGUF metadata BEFORE opening
+        // `ple_table`, so any temporary GGUF mapping is released before DirectFile (`--ple-io direct`) opens.
+        strata::kernels::PleConsts ple_consts = strata::kernels::ple_artifact_consts();
+        {
+            std::string cerr;
+            if (!o.native_shards.empty()) {
+                try {
+                    const strata::GgufModel gm(o.native_shards);
+                    if (!strata::kernels::ple_consts_from_gguf(gm, ple_consts, cerr)) {
+                        std::fprintf(stderr, "strata generate: %s\n", cerr.c_str());
+                        return 1;
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "strata generate: reading PLE metadata from %s: %s\n",
+                                 o.native_shards.front().c_str(), e.what());
+                    return 1;
+                }
+            } else {
+                try {
+                    const strata::GgufFile pf(o.ple_gguf);
+                    if (!strata::kernels::ple_consts_from_gguf(pf, ple_consts, cerr,
+                                                               pf.find("per_layer_token_embd.weight"))) {
+                        std::fprintf(stderr, "strata generate: %s\n", cerr.c_str());
+                        return 1;
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "strata generate: reading PLE metadata from %s: %s\n",
+                                 o.ple_gguf.c_str(), e.what());
+                    return 1;
+                }
+            }
+            if (ple_consts.n_embd != (int) g.n_embd) {
+                std::fprintf(stderr, "strata generate: PLE n_embd (%d, head_dim=%d) disagrees with model n_embd (%lld)\n",
+                             ple_consts.n_embd, ple_consts.head_dim, (long long) g.n_embd);
+                return 1;
+            }
+        }
         strata::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
@@ -5595,7 +5654,7 @@ int main(int argc, char** argv) {
             pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
             if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
         }
-        if (!ple_table.open(o.ple_gguf, err, pio)) {
+        if (!ple_table.open(o.ple_gguf, err, pio, (int) g.n_embd)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -5637,7 +5696,7 @@ int main(int argc, char** argv) {
                 pio.lock = true;
                 pio.keepalive_ms = 0;
                 std::string ram_err;
-                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                if (ple_table.open(o.ple_gguf, ram_err, pio, (int) g.n_embd)) {
                     ple_auto_ram = true;
                     ple_lock_by_policy = ple_table.locked();
                     std::fprintf(stderr, "strata generate: --ple-io ram chosen by the residency policy (the table is "
@@ -5650,7 +5709,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: resident PLE table failed (%s); keeping direct reads\n",
                                  ram_err.c_str());
                     pio = direct_pio;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
+                    if (!ple_table.open(o.ple_gguf, err, pio, (int) g.n_embd)) {
                         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                         return 1;
                     }
@@ -5679,7 +5738,7 @@ int main(int argc, char** argv) {
                     ple_table.close();
                     pio.mode = strata::kernels::PleIo::Mmap;
                     pio.keepalive_ms = 0;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
+                    if (!ple_table.open(o.ple_gguf, err, pio, (int) g.n_embd)) {
                         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                         return 1;
                     }
@@ -5764,7 +5823,17 @@ int main(int argc, char** argv) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        ss.ple.w.n_embd = (int) g.n_embd;
+        for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {
+            if (ple_consts.offset[h] > ple_table.rows() ||
+                ple_consts.vocab[h] > ple_table.rows() - ple_consts.offset[h]) {
+                std::fprintf(stderr, "strata generate: PLE head %d range [%llu, +%llu) exceeds table rows (%llu)\n",
+                             h, (unsigned long long) ple_consts.offset[h], (unsigned long long) ple_consts.vocab[h],
+                             (unsigned long long) ple_table.rows());
+                return 1;
+            }
+        }
+        ss.ple.consts = ple_consts;
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -5772,8 +5841,11 @@ int main(int argc, char** argv) {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // now allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
-            cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+        const uint64_t ple_scratch_bytes = std::max(
+            strata::core::ple_run_scratch_bytes(),
+            strata::kernels::ple_block_scratch_bytes((int) g.n_embd) + (uint64_t) g.hc_dim() * sizeof(float));
+        if (cudaMalloc((void**) &ple_emb_dev, (size_t) g.n_embd * 4) != cudaSuccess ||
+            cudaMalloc((void**) &ple_scratch, ple_scratch_bytes) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
             return 1;
         }
@@ -6133,6 +6205,13 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
+    } else if (o.expert_cache != 0 && o.spec >= 2 && !o.cpu_oracle_q8_0 && !o.no_pool) {
+        profile.reserve((size_t) g.n_layers * (size_t) g.n_expert);
+        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e)
+            for (int32_t l = 0; l < (int32_t) g.n_layers; ++l)
+                profile.emplace_back(l, e);
+        std::fprintf(stderr, "strata generate: no --expert-profile given; starting from balanced per-layer initial "
+                             "placement (adaptive tier will learn hot experts)\n");
     }
     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
@@ -6165,7 +6244,7 @@ int main(int argc, char** argv) {
     // a cache from, or --no-prefill-borrow - do the buffers take a reserve, and then this estimate stands in
     // for buffers that cannot be priced exactly yet because the sessions do not exist.  `plan_lend` uses the
     // exact `Prefill::bytes_needed` as soon as it can.
-    bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();   // (0.2.10: the auto cache sizing below can clear it, see AUTO NO-BORROW)
+    bool pf_borrow = !o.no_prefill_borrow && !profile.empty();   // (0.2.10: the auto cache sizing below can clear it, see AUTO NO-BORROW)
     // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
     // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
     // here - without it a `--no-prefill-borrow` split filled the cards and the draft head no longer fit)
@@ -6910,7 +6989,7 @@ int main(int argc, char** argv) {
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
             const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
-                            !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
+                            !profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
@@ -6948,8 +7027,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: the PLE run is not ready after construction\n");
                 return 1;
             }
-            std::fprintf(stderr, "strata generate: PLE on, table %llu rows of %s\n",
-                         (unsigned long long) ple_table.rows(), o.ple_gguf.c_str());
+            std::fprintf(stderr, "strata generate: PLE on, table %llu rows of %s (%s, head_dim=%d, %u B/row, io=%s)\n",
+                         (unsigned long long) ple_table.rows(), o.ple_gguf.c_str(), ple_table.format(),
+                         ple_table.head_dim(), ple_table.row_bytes(),
+                         ple_table.mode() == strata::kernels::PleIo::Direct ? "direct" : (ple_table.locked() ? "ram" : "mmap"));
         }
     }
     mem_mark("the session (KV, GDN state, PLE history)");
@@ -7070,9 +7151,14 @@ int main(int argc, char** argv) {
     // per group = at most --spec rows).  A function, not a number: --batch (the slots that fit) and the groups are final
     // only after this point, at the verifiers' init, and the plain value must stay what it was there.
     auto batch_max_t = [&]() -> int {
-        // (--batch-mtp and STRATA_PIPED_MTP draft with the draft layer's kernels, built for the narrow window: their windows
-        // stay at most kVerifyNarrowT rows; only the plain batch windows are wide)
-        if (batch_mtp && !piped_mtp) return (int) strata::kernels::kVerifyNarrowT;
+        // --batch-mtp (serial): each slot runs its own drafter (2 rows per slot), and the verifier handles up to
+        // kVerifyMaxT rows in one wave (8 slots x 2 rows = 16 on wide builds, 4 slots on narrow builds).
+        // DFlash2 slot drafts (batch_df2_wanted) and STRATA_PIPED_MTP keep kVerifyNarrowT.
+        if (batch_mtp && !piped_mtp) {
+            if (batch_df2_wanted) return (int) strata::kernels::kVerifyNarrowT;
+            return std::max<int>(strata::kernels::kVerifyNarrowT,
+                                 std::max(o.spec, std::min(2 * o.batch, (int) strata::kernels::kVerifyMaxT)));
+        }
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(strata::kernels::kVerifyNarrowT, (o.batch / o.batch_groups) * (1 + pm_drafts)) : 0;
@@ -7241,7 +7327,8 @@ int main(int argc, char** argv) {
 #endif
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
-    static const strata::core::ModelGeometry draft_geometry{};
+    static strata::core::ModelGeometry draft_geometry{};
+    draft_geometry = g;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
     // KVA (0.2.7: opt-in with STRATA_KVA=1; unset is the exact 0.2.6 path): what only the engine knows.  A layer split and
     // the batch slots read their prompts in pieces and in stages, which the one-device, one-cold-read rule of the
@@ -7913,7 +8000,7 @@ int main(int argc, char** argv) {
             // takes the --resident-experts form instead (the hottest experts by the profile in RAM as far as the available
             // RAM allows, the rest read from the files); needs the static expert profile, STRATA_ARENA_FALLBACK_RESIDENT=0
             // keeps the plain file source.
-            if (!o.expert_profile.empty() && !o.resident_cpu_experts && !ram_fallback_resident_off) {
+            if (!profile.empty() && !o.resident_cpu_experts && !ram_fallback_resident_off) {
                 o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
                 o.resident_headroom = ram_fallback_headroom;
                 // the budget form (as --resident-budget-gib): the hottest experts in what is available minus the headroom, and the rest
@@ -8335,7 +8422,6 @@ int main(int argc, char** argv) {
     uint64_t per_layer_bytes = 0;
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
         const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
-        const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * nibble_max_slot_bytes();
         size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
@@ -8361,7 +8447,6 @@ int main(int argc, char** argv) {
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
-        const auto& lay = strata::kernels::cpu::expert_layout();
         // what the uniform sizing granted, in the 256-byte slots the loop below counts: the blob formats of 1280 / 2560
         // rows are whole multiples of 256 already; an NVFP4 blob's 16-byte scale tail is not, and the unrounded budget
         // held one slot fewer than asked (--expert-cache 1: none)
@@ -8382,7 +8467,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: WARNING: --expert-cache %d is more than the %zu pairs of the profile %s: "
                                  "%zu slots (the profile is the ceiling on a native pack; a profile that ranks every "
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
-                         profile.size(), o.expert_profile.c_str(), profile.size());
+                         profile.size(), o.expert_profile.empty() ? "(auto balanced)" : o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(_WIN32)
         // ---- AUTO NO-BORROW (0.2.10).  With batch slots on one NVIDIA card the prompt path lent cache slots to its own
@@ -8458,7 +8543,6 @@ int main(int argc, char** argv) {
             if (keep_bytes <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
             if (per_layer_bytes > 0) {
                 // Cutting the list short would put one layer's blob in the next layer's range.
-                const auto& lay = strata::kernels::cpu::expert_layout();
                 int64_t q = keep_bytes / (int64_t) per_layer_bytes;
                 if (q > g.n_expert) q = g.n_expert;
                 sized_slots.clear();
@@ -8580,6 +8664,8 @@ int main(int argc, char** argv) {
                          (long long) (hi - lo), (long long) lo, (long long) (hi - 1));
         } else if (profile.empty()) {
             std::fprintf(stderr, "                 compulsory-miss (fills with whatever the run routes first).\n");
+        } else if (o.expert_profile.empty()) {
+            std::fprintf(stderr, "                 BALANCED INITIAL PLACEMENT (no --expert-profile; adaptive tier learns hot experts).\n");
         } else {
             std::fprintf(stderr, "                 PROFILE, ranked by routing frequency, no eviction.\n");
         }
@@ -10417,7 +10503,7 @@ int main(int argc, char** argv) {
         strata::core::AdaptAsyncAuto aa;
         aa.flag = o.adapt_async_given;
         aa.env = strata::core::adapt_async_env();
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         aa.cuda = true;
 #endif
         aa.serve = o.serve;
@@ -10430,6 +10516,11 @@ int main(int argc, char** argv) {
         aa.remote_opt = remote_opt != nullptr;
         aa.adapt_overlap = adapt_overlap();
         o.adapt_async_self = strata::core::adapt_async_self_decides(aa);
+        if (!o.adapt_async_self && o.batch_groups <= 1 && strata::core::adapt_async_batch_default(aa)) {
+            o.adapt_async = 1;
+            std::fprintf(stderr, "strata generate: --adapt-async 1 on by default for single-GPU resident-arena --batch "
+                                 "(--adapt-async 0 or STRATA_ADAPT_ASYNC=0 disables)\n");
+        }
     }
     if (o.adapt_async) {
         static const bool pl_async = [] {
@@ -11628,7 +11719,8 @@ int main(int argc, char** argv) {
         // prompt-lookup window longer than that (--lookup-max-t) the other)
         const size_t kHistSlots = (size_t) kPenaltyWindowCap *
             (size_t) (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
-                      : o.batch > strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
+                      : (o.batch > strata::kernels::kVerifyNarrowT || batch_max_t() > (int) strata::kernels::kVerifyNarrowT)
+                          ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
@@ -11708,9 +11800,9 @@ int main(int argc, char** argv) {
             // (STRATA_PIPED_MTP: per slot its token and up to pm_drafts proposals)
             const int hrows = piped_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT, (1 + pm_drafts) * o.batch)
                             : !batch_mtp && o.batch_groups > 1 ? std::max<int>(strata::kernels::kVerifyNarrowT, o.batch)
-                            : !batch_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT,
-                                                         std::min<int>(o.batch, strata::kernels::kVerifyMaxT))
-                                         : strata::kernels::kVerifyNarrowT;
+                            : batch_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT, batch_max_t())
+                                        : std::max<int>(strata::kernels::kVerifyNarrowT,
+                                                        std::min<int>(o.batch, strata::kernels::kVerifyMaxT));
             const size_t hb = (size_t) hrows * (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
             std::vector<float*> hand((size_t) n_stages - 1, nullptr);
             for (float*& h : hand) {
@@ -12967,8 +13059,17 @@ int main(int argc, char** argv) {
             const bool new_start = ps == nullptr || std::strcmp(ps, "old") != 0;
 #endif
             if (new_start) {
-                const double r = std::min(65.0, 4.0 * (double) pool.workers());
-                const double f0 = std::min(pcie_share_max(), std::max(0.10, std::round(o.pcie_probe_gbps / (o.pcie_probe_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0));
+                // In --batch, PCIe H2D expert transfers stall CUDA0 GPU-reach wait and contend with the CPU pool on
+                // shared DDR4 controllers (measured on 5060 Ti PCIe x8 14.4 GB/s + Q8_0 3.34 MB blobs: 0.05 -> 185 tok/s
+                // vs 0.30 -> 159 tok/s). Keep --batch PCIe share conservative (<= 0.05 on <= 18 GB/s links, <= 0.15 on x16).
+                const bool has_avx512 = strata::kernels::cpu::cpu_features().usable();
+                const double r = has_avx512
+                    ? std::min(65.0, 4.0 * (double) pool.workers())
+                    : std::min(32.0, 2.5 * (double) pool.workers());
+                const double k = o.batch > 0 ? pcie_pool_k(r) * 1.5 : pcie_pool_k(r);
+                const double ceil_f = o.batch > 0 ? (o.pcie_probe_gbps <= 18.0 ? 0.05 : 0.15) : pcie_share_max();
+                const double floor_f = o.batch > 0 ? 0.0 : 0.10;
+                const double f0 = std::min(ceil_f, std::max(floor_f, std::round(o.pcie_probe_gbps / (o.pcie_probe_gbps + k * r) * 20.0) / 20.0));
                 std::fprintf(stderr, "strata serve: PCIe share: start %.2f from %d pool workers (assumed %.0f GB/s of expert bytes) and the %.1f GB/s link (was %.2f)\n",
                              f0, pool.workers(), r, o.pcie_probe_gbps, o.pcie_frac);
                 o.pcie_frac = f0;
@@ -13079,15 +13180,16 @@ int main(int argc, char** argv) {
             return (c + qs.page_size - 1) / qs.page_size;
         };
         PcieAuto pcie_auto;
-        if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
+        if (o.pcie_frac_auto && !all_experts_resident && (o.batch == 0 || o.batch_groups <= 1) && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
             double sum = 0.0;
             for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
             pcie_auto.on = true;
+            pcie_auto.batch = o.batch > 0;
             pcie_auto.link_gbps = o.pcie_probe_gbps;
             pcie_auto.blob_bytes = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
         }
-        // PcieAuto after a decode window (the serial loop, and 0.1.44 the pipelined one at every verdict): the share, refined from
+        // PcieAuto after a decode window (the serial loop, 0.1.44 the pipelined one at every verdict, and serial --batch windows): the share, refined from
         // the CPU pool's speed.  A layer split: every later stage takes the share its own probed link gives against the same pool
         // rate, on both parities' routing (the pipelined loop's second verifier).
         auto pcie_auto_step = [&](double& req_pcie_frac) {
@@ -13110,8 +13212,10 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st) {
                 GpuStage& gs = *stages[(size_t) st - 1];
                 if (!(gs.link_gbps > 0.0)) continue;
-                gs.pcie_frac = std::min(pcie_share_max(), std::max(0.10, std::round(gs.link_gbps / (gs.link_gbps +
-                                   pcie_pool_k(rate) * rate) * 20.0) / 20.0));
+                const double st_k = pcie_auto.batch ? 1.0 : pcie_pool_k(rate);
+                const double st_ceil = pcie_auto.batch ? std::min(pcie_share_max(), 0.45) : pcie_share_max();
+                gs.pcie_frac = std::min(st_ceil, std::max(0.10, std::round(gs.link_gbps / (gs.link_gbps +
+                                   st_k * rate) * 20.0) / 20.0));
                 split_drive.pcie_num[st] = num_of(gs.pcie_frac);
                 split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
                 std::fprintf(stderr, "strata serve: PCIe share: stage %d (link %.1f GB/s) -> pcie_frac %.2f\n", st + 1,
@@ -14792,10 +14896,13 @@ int main(int argc, char** argv) {
             int64_t pos[strata::kernels::kVerifyMaxT] = {};
             int first[strata::kernels::kVerifyMaxT] = {}, active[strata::kernels::kVerifyMaxT] = {};
             static size_t next_slot = 0;
-            // Each MTP slot uses two rows; rotate slots when more than four are active.
+            // Each MTP slot uses two rows; rotate slots when more than win_cap / 2 are active.
             int A = 0;
-            // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT)
-            const int win_cap = batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
+            // (--batch-mtp: two rows a slot, up to batch_max_t() <= kVerifyMaxT; DFlash2 slot drafts keep kVerifyNarrowT;
+            // plain windows hold up to kVerifyMaxT)
+            const int win_cap = batch_df2 ? (int) strata::kernels::kVerifyNarrowT
+                              : batch_mtp ? std::min(batch_max_t(), (int) strata::kernels::kVerifyMaxT)
+                                          : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
             // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
@@ -14905,6 +15012,7 @@ int main(int argc, char** argv) {
                 bt_cpu_ent0 = drive.d.multi_entries; bt_off_ent0 = drive.d.offload_entries;
                 if (pc.on()) pc.begin(pc_ex(), (int) g.n_layers);
                 bt_a_rounds0 = a_rounds; bt_a_swapped0 = a_swapped;
+                pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);
             }
             for (int t = 0; t < S; ++t) {   // each penalised slot's reply tail for its penalty window (the verifier builds the rows from it and this window's tokens)
                 const BSlot& ps = bs[(size_t) rows[t]];
@@ -14918,6 +15026,8 @@ int main(int argc, char** argv) {
                 return false;
             }
             const Clock::time_point w1 = Clock::now();
+            if (!in_prompt_read) pcie_auto_step(o.pcie_frac);
+            else pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);
             // The adaptive VRAM tier, as the solo loop runs it: every --adapt-every windows, on a thread beside the commit and
             // the drafts.  Every stage's window has finished here (run_slot_rows synchronised each stage's stream), and
             // nothing in flight reads the cache slots a swap overwrites; the swapped-in experts are landed (apply_pending)
@@ -15593,7 +15703,7 @@ int main(int argc, char** argv) {
             // every slot done: the last commits have run before anything reads a slot (between windows nothing does)
             if (pmtp && !pipe_inflight() && !batch_on() && !pmtp_settle()) return false;
             if (!pipe_inflight() && !batch_on() && bt_windows > 0) {   // all idle: the timing line, as batch_step
-                const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
+                const double wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
                 p4.span_end(wall);
                 pc.flush(wall, pc_ex());
                 char pa_txt[160] = "";

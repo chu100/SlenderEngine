@@ -478,8 +478,15 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no faster in the engine (a window's expert groups hold
     // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
+    // Q8_0 (type 8) multi-token verify (nt >= 2): enabled by default on AVX2 (STRATA_NO_KQ256_Q8=1 disables) so
+    // CPU-offloaded Q8_0 experts are read from RAM once across all verify tokens instead of nt times; bit-exact
+    // against ggml's AVX2 vec_dot_q8_0_q8_0 (nt == 1 stays on ggml's dot below).
+    static const bool kq_q8 = [] {
+        const char* v = std::getenv("STRATA_NO_KQ256_Q8");
+        return cpu_avx2_ok() && (v == nullptr || std::atoi(v) == 0);
+    }();
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
-    if (kq && f.gu_type == 12 && nt >= 2 &&
+    if (((kq && f.gu_type == 12) || (kq_q8 && f.gu_type == 8)) && nt >= 2 &&
         (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // one token: ggml's own dot below (the same bits, less overhead)
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
@@ -571,6 +578,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
     static const int mt_min = [] { const char* e = std::getenv("STRATA_IQ_MT_MIN"); return e ? std::atoi(e) : 2; }();
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool kq_q8 = [] {
+        const char* v = std::getenv("STRATA_NO_KQ256_Q8");
+        return v == nullptr || std::atoi(v) == 0;
+    }();
     // Both multi-token kernels below are /arch:AVX2 translation units (kq_avx2.cpp and iq_avx2.cpp),
     // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead - same reasoning as the gate/up
     // rows above, where `avx512` tested cpu_avx512_ok() and `avx2` did not.
@@ -578,7 +589,7 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         tq_rows(tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8) &&
+    if (cpu_avx2_ok() && nt >= 2 && ((kq && f.d_type == 7) || (kq_q8 && f.d_type == 8)) &&
         (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // Q5_1 / Q8_0 down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;

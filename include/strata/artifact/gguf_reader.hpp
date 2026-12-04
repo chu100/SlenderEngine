@@ -789,6 +789,11 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     if (!arch) return "missing general.architecture";
     if (arch->s != "qwen4exp") return "architecture is '" + arch->s + "', this engine requires 'qwen4exp'";
     const std::string p = "qwen4exp.";
+    if (const MetaValue* ev = f.get(p + "embedding_length");
+        ev && ev->is_num() && ev->type != MetaType::F32 && ev->type != MetaType::F64 && ev->type != MetaType::BOOL &&
+        (int64_t) ev->u == core::kQwen435BGeometry.n_embd) {
+        g = core::kQwen435BGeometry;
+    }
     std::string err;
     // an integer key into `out`: present and positive, or absent and not `required`
     auto read_int = [&](const char* key, int64_t& out, bool required) {
@@ -838,6 +843,19 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // Optional in-file MTP blocks after the trunk (e.g. Qwen4-35B-A3B: block_count = 41, nextn_predict_layers = 1 ->
+    // 40 trunk layers + blk.40 MTP).
+    if (const MetaValue* mtp = f.get(p + "nextn_predict_layers")) {
+        if (!mtp->is_num() || mtp->type == MetaType::F32 || mtp->type == MetaType::F64 || mtp->type == MetaType::BOOL)
+            return p + "nextn_predict_layers is not an integer";
+        const int64_t nm = (int64_t) mtp->u;
+        if (nm < 0 || nm >= g.n_layers)
+            return p + "nextn_predict_layers = " + std::to_string(nm) + " is not in 0.." +
+                   std::to_string(g.n_layers - 1);
+        g.n_mtp_layers = nm;
+        g.n_layers -= nm;
+    }
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -849,6 +867,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "expert_shared_feed_forward_length = " + std::to_string(ff_shexp) +
                " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
                ": the shared expert is read with the routed experts' width";
+    g.n_ff_shexp = ff_shexp;
     if (const MetaValue* v = f.get(p + "attention.layer_norm_rms_epsilon")) {
         if (!v->is_num() || !(v->num() > 0)) return p + "attention.layer_norm_rms_epsilon must be a positive number";
         g.rms_eps = v->num();
@@ -862,6 +881,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "attention.head_count = " + std::to_string(g.n_head) + " is not a multiple of head_count_kv = " +
                std::to_string(g.n_head_kv);
     // GDN's value heads are as wide as its key heads (the state is square)
+    if (!f.get(p + "ssm.inner_size")) g.ssm_value_dim = g.ssm_state_size * g.ssm_v_heads;
     if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads)
         return p + "ssm.inner_size = " + std::to_string(g.ssm_value_dim) + ", but ssm.state_size x ssm.time_step_rank = " +
                std::to_string(g.ssm_state_size * g.ssm_v_heads) + ": the GDN kernels take square heads";
@@ -873,16 +893,21 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
 
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
-    // block) exactly on the full-attention layers.
+    // block) exactly on the full-attention layers.  Models with in-file MTP blocks (nextn_predict_layers > 0) carry
+    // one entry per total block (trunk + MTP); the trunk entries follow full_attention_interval and MTP entries may
+    // carry 0 or the same pooling block.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        const uint64_t total_blocks = (uint64_t) (g.n_layers + g.n_mtp_layers);
+        const bool ok_len = v->count == (uint64_t) g.n_layers ||
+                            (g.n_mtp_layers > 0 && v->count == total_blocks);
+        if (v->type != MetaType::ARRAY || !ok_len || v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
         bool given = false;
-        for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
+        for (uint64_t l = 0; l < v->count && !given; ++l) given = v->items[(size_t) l].u != 0;
         if (!given) {
             static bool said = false;   // the guard runs several times in one process: one line
             if (!said) {
@@ -903,16 +928,26 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
                        (block && r ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
             if (r) block = r;
         }
+        for (int64_t l = g.n_layers; l < (int64_t) v->count; ++l) {
+            const int64_t r = (int64_t) v->items[(size_t) l].u;
+            if (r < 0 || (block && r && r != block))
+                return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
+                       " disagrees with the full-attention pooling block " + std::to_string(block);
+            if (r) block = r;
+        }
         if (block) g.idx_block = block;
     }
     return {};
 }
 
 /// Returns "" when the compiled kernels can run `g`, else the first metadata key whose value they are not
-/// compiled for.  Only the expert count and the experts per token are free (the router and the expert paths
-/// take them at run time); the vocabulary is free because the head and the embedding take their tensors' shapes.
+/// compiled for.  Supports both Flash-Next (`kCompiledGeometry`: 48L, N=2560, LR=320, v_heads=48, n_head=24, n_ff=640)
+/// and Qwen4-35B-A3B (`kQwen435BGeometry`: 40L, N=2048, LR=256, v_heads=32, n_head=16, n_ff=512).  Only the expert
+/// count and the experts per token are free (the router and the expert paths take them at run time); the vocabulary
+/// is free because the head and the embedding take their tensors' shapes.
 inline std::string geometry_unsupported(const core::ModelGeometry& g) {
-    const core::ModelGeometry& c = core::kCompiledGeometry;
+    const core::ModelGeometry& c =
+        (g.n_embd == core::kQwen435BGeometry.n_embd) ? core::kQwen435BGeometry : core::kCompiledGeometry;
     struct Pin {
         const char* key;
         int64_t core::ModelGeometry::*field;

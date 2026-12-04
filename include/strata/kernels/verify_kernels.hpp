@@ -20,6 +20,10 @@
 
 namespace strata::kernels {
 
+struct QsaShapes;
+struct RopeScaling;
+struct PleWeights;
+
 /// The most rows one verify / batch window holds (8; 16 in the CUDA / HIP builds, window_limits.hpp).  A window of up to
 /// kVerifyNarrowT rows runs the kernels it always ran.
 inline constexpr int kVerifyMaxT = kWindowMaxT;
@@ -48,13 +52,14 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
-/// Batch windows: up to 8 slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
+/// Batch windows: up to kGdnMaxGroups (16) slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
 /// window's buffers, recurring over its own slot's state[i] (and committing keep[i] tokens when keep is given).
+inline constexpr int kGdnMaxGroups = 16;
 struct GdnGroups {
-    float* state[8] = {};
-    const int32_t* keep[8] = {};
-    int first[8] = {};
-    int ntok[8] = {};
+    float* state[kGdnMaxGroups] = {};
+    const int32_t* keep[kGdnMaxGroups] = {};
+    int first[kGdnMaxGroups] = {};
+    int ntok[kGdnMaxGroups] = {};
     int n = 0;
 };
 /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
@@ -62,6 +67,93 @@ struct GdnGroups {
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream);
+/// Batch windows: conv + SiLU + L2 norm for up to kGdnMaxGroups (16) slot groups in ONE launch (passed by value: zero
+/// device allocation, zero H2D copy, 100% CUDA Graph capture safe).  Group gi runs rows [row0[gi], row0[gi] + n_rows[gi])
+/// against its own slot's conv_state[gi], calling gdn_conv_l2_body directly: 0-ULP bit-identical to gdn_conv_l2_multi.
+struct GdnConvL2BatchArgs {
+    float* conv_state[kGdnMaxGroups] = {};
+    int row0[kGdnMaxGroups] = {};
+    int n_rows[kGdnMaxGroups] = {};
+    int n_groups = 0;
+};
+void gdn_conv_l2_batch(const GdnConvL2BatchArgs& args, const float* qkv, const float* conv_w, float* h,
+                       int channels, int qk_heads, float eps, bool commit, void* stream);
+/// Batch commit: gdn_conv_commit across up to kGdnMaxGroups (16) slot groups in ONE launch.
+struct GdnConvCommitBatchArgs {
+    float* conv_state[kGdnMaxGroups] = {};
+    const int32_t* n_keep[kGdnMaxGroups] = {};
+    int row0[kGdnMaxGroups] = {};
+    int n_groups = 0;
+};
+void gdn_conv_commit_batch(const GdnConvCommitBatchArgs& args, const float* qkv, int channels, void* stream);
+/// Batch windows: QSA KV append across up to kGdnMaxGroups (16) rows belonging to distinct slots in ONE launch per pool
+/// (bit-identical to per-slot kv_append_q8_step / kv_append_q4_step / kv_append_step).
+struct KvAppendQ8BatchArgs {
+    int8_t* k_q[kGdnMaxGroups] = {};
+    int8_t* v_q[kGdnMaxGroups] = {};
+    uint16_t* k_scale[kGdnMaxGroups] = {};
+    uint16_t* v_scale[kGdnMaxGroups] = {};
+    const int32_t* page_table[kGdnMaxGroups] = {};
+    int8_t* host_k_q[kGdnMaxGroups] = {};
+    int8_t* host_v_q[kGdnMaxGroups] = {};
+    uint16_t* host_k_scale[kGdnMaxGroups] = {};
+    uint16_t* host_v_scale[kGdnMaxGroups] = {};
+    int n = 0;
+};
+void kv_append_q8_batch(const KvAppendQ8BatchArgs& args, const int32_t* step, int step_stride,
+                        const float* kcur, const float* vcur, int cur_stride, const QsaShapes& s,
+                        int planes, void* stream);
+struct KvAppendQ4BatchArgs {
+    uint8_t* k_q4[kGdnMaxGroups] = {};
+    uint8_t* v_q4[kGdnMaxGroups] = {};
+    const int32_t* page_table[kGdnMaxGroups] = {};
+    uint8_t* host_k_q4[kGdnMaxGroups] = {};
+    uint8_t* host_v_q4[kGdnMaxGroups] = {};
+    int n = 0;
+};
+void kv_append_q4_batch(const KvAppendQ4BatchArgs& args, const int32_t* step, int step_stride,
+                        const float* kcur, const float* vcur, const QsaShapes& s, int planes, void* stream);
+struct KvAppendF16BatchArgs {
+    uint16_t* k_pool[kGdnMaxGroups] = {};
+    uint16_t* v_pool[kGdnMaxGroups] = {};
+    const int32_t* page_table[kGdnMaxGroups] = {};
+    uint16_t* host_k_pool[kGdnMaxGroups] = {};
+    uint16_t* host_v_pool[kGdnMaxGroups] = {};
+    int n = 0;
+};
+void kv_append_f16_batch(const KvAppendF16BatchArgs& args, const int32_t* step, int step_stride,
+                         const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
+/// Batch windows: QSA indexer key append across up to kGdnMaxGroups (16) slot groups in ONE launch (one block per slot
+/// group, stepping sequentially over each group's rows; optional tail_src[gi] restores the tail snapshot for commits).
+/// Bit-identical to per-slot native_qsa_indexer_append.
+struct QsaIdxAppendBatchArgs {
+    float* tail[kGdnMaxGroups] = {};
+    float* dead[kGdnMaxGroups] = {};
+    float* pooled[kGdnMaxGroups] = {};
+    int32_t* block_pos[kGdnMaxGroups] = {};
+    const float* tail_src[kGdnMaxGroups] = {};
+    const int32_t* pos_dev[kGdnMaxGroups] = {};
+    int row0[kGdnMaxGroups] = {};
+    int n_rows[kGdnMaxGroups] = {};
+    int max_cells[kGdnMaxGroups] = {};
+    int n_groups = 0;
+};
+void qsa_idx_append_batch(const QsaIdxAppendBatchArgs& args, const float* raw, int pos_stride,
+                          int32_t pos_base, const float* gamma, float epsilon, const QsaShapes& s,
+                          const RopeScaling& scaling, void* stream);
+/// Batch windows: Layer 1 PLE post-projection norms, gate, broadcast, dilated conv + residual, history advance and
+/// optional history snapshot across up to kGdnMaxGroups (16) slot groups in 6 launches total (vs 7 * B + B copies).
+/// `row0[gi]` is relative to the `key`/`hidden`/`value` base passed in.  Bit-identical to per-slot ple_block_projected
+/// + ple_history_advance.
+struct PleHistBatchArgs {
+    float* hist[kGdnMaxGroups] = {};
+    int row0[kGdnMaxGroups] = {};
+    int n_rows[kGdnMaxGroups] = {};
+    int n_groups = 0;
+};
+void ple_postops_batch_slots(const PleHistBatchArgs& args, float* key, float* hidden, const float* value,
+                             const PleWeights& w, float* query_norm, float* gated, float* gate,
+                             int n_tok, float* snap, void* stream);
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);

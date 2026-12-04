@@ -5723,16 +5723,17 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     // Clause 3: the blob's internal offsets are compile-time constants, so a mismatched geometry does not
     // produce a wrong answer - it produces a walk off the end of the blob into the next expert's bytes, which
     // is finite and plausible.  Refuse, name the number, and let the driver report it.
-    if (n_embd != H) {
-        d.failed = true;
-        d.fail = "the expert kernel is compiled for a 2560-wide activation";
-        d.fail_layer = d.layers;
-        return;
-    }
-    if (expert_layout().native) {
+    const ExpertLayout& lay = expert_layout();
+    if (lay.native) {
         // plan v0.3 P6: a native pack runs its experts in verify windows only (the driver guarantees it)
         d.failed = true;
         d.fail = "the single-token expert path does not take a native (IQ) pack";
+        d.fail_layer = d.layers;
+        return;
+    }
+    if (n_embd != H) {
+        d.failed = true;
+        d.fail = "the expert kernel is compiled for a 2560-wide activation";
         d.fail_layer = d.layers;
         return;
     }
@@ -5742,7 +5743,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 
     // Clause 1: rebuilt from `x_f` on EVERY call.  `x_f` is mapped pinned memory whose address never changes,
     // so anything cached against it would be layer 0's activation reused 48 times.
-    act_quant_q8_1(x_f, H, d.act);
+    act_quant_q8_1(x_f, (int) n_embd, d.act);
 
     // ---- R4.2c: THE POOL'S HALF OF THE SPLIT.  **IT DOES NOT DECIDE ANYTHING - `Launch` ALREADY DID.**
     //
@@ -5841,6 +5842,17 @@ namespace {
 // larger k is refused at run time rather than written past them.  128 for the 8-row window (as it was), 256 for 16.
 constexpr int64_t kMaxWindowEntries = strata::kernels::kWindowMaxT <= 8 ? 128 : 256;
 static_assert(strata::kernels::kWindowMaxT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
+// Formats whose CPU multi-token kernels handle up to cpu::MAXT (16) tokens per job without splitting:
+// Q8_0 (8), Q4_K (12), Q5_1 (7), Q5_K (13), Q6_K (14) use kq256 (tiled by 4 / MAXT=16) or the scalar
+// ggml_vec_dot loop. Other formats (S2, Q2_0, IQ*, NVFP4, trellis) stay capped at 8 tokens/job.
+inline bool cpu_type_supports_wide_nt(int t) noexcept {
+    return t == 8 || t == 12 || t == 7 || t == 13 || t == 14;
+}
+inline int cpu_job_max_t(bool native, const strata::kernels::cpu::NativeFmt* f) noexcept {
+    if (native && f != nullptr && cpu_type_supports_wide_nt(f->gu_type) && cpu_type_supports_wide_nt(f->d_type))
+        return strata::kernels::cpu::MAXT;
+    return 8;
+}
 }  // namespace
 
 namespace {
@@ -5956,8 +5968,10 @@ TailAlt* tail_alt() {
             long long l = -1, gt = -1, dt = -1;
             unsigned long long o = 0, b = 0;
             if (!(ss >> l >> gt >> dt >> o >> b) || l < 0 || (size_t) l >= nl) return fail("a malformed line: " + line);
+            const int64_t alt_h = (!main.fmt.empty() && main.fmt[0].n_embd > 0) ? main.fmt[0].n_embd : H;
+            const int64_t alt_ff = (!main.fmt.empty() && main.fmt[0].n_ff > 0) ? main.fmt[0].n_ff : FF;
             NativeFmt f;
-            if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) return fail(err);
+            if (!native_fmt((int) gt, (int) dt, alt_h, alt_ff, f, err)) return fail(err);
             if (f.bytes != b) return fail("layer " + std::to_string(l) + ": blob size does not match its formats");
             if (q2_native_kernels((int) gt)) return fail("a Q2_0 gate/up layer is not supported");
             if (main.fmt[(size_t) l].had_gu || main.fmt[(size_t) l].had_d) return fail("Hadamard-folded main pack");
@@ -6087,6 +6101,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe, -2 skipped, -3 the alternate pack (STRATA_TAIL_ALT)
     TailAlt* const ta = native ? tail_alt() : nullptr;
+    const int64_t h_dim = (ta != nullptr && d.layers >= 0 && (size_t) d.layers < ta->fmt.size() && ta->fmt[(size_t) d.layers].n_embd > 0)
+                              ? ta->fmt[(size_t) d.layers].n_embd
+                              : ((native && d.layers >= 0 && (size_t) d.layers < lay.fmt.size() && lay.fmt[(size_t) d.layers].n_embd > 0)
+                                     ? lay.fmt[(size_t) d.layers].n_embd
+                                     : (int64_t) H);
     int n_alt = 0;
     int32_t alt_e[kTailAltMax];
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
@@ -6374,11 +6393,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int64_t t = 0; t < n_tok; ++t) {
             if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
-                act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                act_quant_any(x_f + (size_t) t * (size_t) h_dim, (int) h_dim, d.act_multi[(size_t) t]);
             else if (native)
-                native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
+                native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * (size_t) h_dim, d.nact_multi.data() + (size_t) t * kNativeActBytes);
             else
-                act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                act_quant_q8_1(x_f + (size_t) t * (size_t) h_dim, (int) h_dim, d.act_multi[(size_t) t]);
         }
     }
     static thread_local std::vector<uint8_t> alt_act;   // STRATA_TAIL_ALT: the activations in the alternate layer's format
@@ -6386,7 +6405,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (alt_act.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
             alt_act.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
         for (int64_t t = 0; t < n_tok; ++t)
-            native_quant_act(ta->fmt[(size_t) d.layers], x_f + (size_t) t * H, alt_act.data() + (size_t) t * kNativeActBytes);
+            native_quant_act(ta->fmt[(size_t) d.layers], x_f + (size_t) t * (size_t) h_dim, alt_act.data() + (size_t) t * kNativeActBytes);
     }
     const auto c2 = std::chrono::steady_clock::now();
     // 149-cold STRATA_COLD_OVERLAP (d.cold_mode): which of the CPU's experts still have a blob to read.  Mode 1 reads
@@ -6464,7 +6483,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
             const int64_t e = ids[i];
-            float* row = out + (size_t) i * H;
+            float* row = out + (size_t) i * (size_t) h_dim;
             if (!first_pass && (e < 0 || e >= d.n_expert || kind[i] != -1 || !take(e, want)))
                 continue;   // a later batch: only the CPU entries of the experts that just landed
             if (first_pass && kind[i] == -1 && e >= 0 && e < d.n_expert && !take(e, 0)) continue;   // being read: a later batch
@@ -6476,7 +6495,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 return;
             }
             if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
-                std::memset(row, 0, (size_t) H * sizeof(float));
+                std::memset(row, 0, (size_t) h_dim * sizeof(float));
                 ++d.tail_skipped;
                 continue;
             }
@@ -6488,7 +6507,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
                 if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
                       (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
-                    std::memset(row, 0, (size_t) H * sizeof(float));
+                    std::memset(row, 0, (size_t) h_dim * sizeof(float));
                 continue;
             }
             if (kind[i] == -3) continue;    // STRATA_TAIL_ALT: computed after the others (below), its reads overlapping them
@@ -6521,9 +6540,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++d.cold_zc;
                 }
             }
-            if (d.jobs_multi[(size_t) jo].nt == MAXT) {
-                // a window of 9..16 rows routes more than MAXT tokens to this expert: the kernels and the pool's scratch
-                // take MAXT tokens a job, so the rest are a further job over the same blob (each token's rows are its own,
+            const int job_max_t = cpu_job_max_t(native, native ? &lay.fmt[(size_t) d.layers] : nullptr);
+            if (d.jobs_multi[(size_t) jo].nt == job_max_t) {
+                // a window of 9..16 rows routes more than job_max_t tokens to this expert: the kernels and the pool's scratch
+                // take job_max_t tokens a job, so the rest are a further job over the same blob (each token's rows are its own,
                 // so the split changes no value; the blob is read once more)
                 const int16_t prev = jo;
                 jo = (int16_t) njobs++;
@@ -6613,7 +6633,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int64_t i = t * k + jj;
                 if (kind[i] != -3) continue;
                 const int64_t e = ids[i];
-                float* row = out + (size_t) i * H;
+                float* row = out + (size_t) i * (size_t) h_dim;
                 {
                     int16_t& ja = d.job_of[(size_t) e];
                     if (ja < 0) {
@@ -6625,7 +6645,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         nj.nt = 0;
                         nj.fmt = &ta->fmt[(size_t) d.layers];
                     }
-                    if (d.jobs_multi[(size_t) ja].nt == MAXT) {
+                    const int alt_max_t = cpu_job_max_t(true, &ta->fmt[(size_t) d.layers]);
+                    if (d.jobs_multi[(size_t) ja].nt == alt_max_t) {
                         const int16_t prev = ja;
                         ja = (int16_t) na++;
                         ExpertJobMulti& nj = d.jobs_multi[(size_t) ja];
@@ -6798,7 +6819,12 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
             d.fail = "the hit path has no fp32 activation scales (R4.2h)";
             return;
         }
-        strata::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, strata::kernels::cpu::H,
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        const int64_t h_dim = (lay.native && d.layers >= 0 && (size_t) d.layers < lay.fmt.size() && lay.fmt[(size_t) d.layers].n_embd > 0)
+                                  ? lay.fmt[(size_t) d.layers].n_embd
+                                  : ((k > 0 && d.parts_elems > 0 && d.parts_elems % k == 0) ? (d.parts_elems / k)
+                                                                                            : (int64_t) strata::kernels::cpu::H);
+        strata::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, h_dim,
                                               cs);
         if (d.hit_cpu_order)
             strata::kernels::moe_hit_grouped_s2_cpu_order(d.cache_base, d.d_slot, d.d_dst, d.n_hits,

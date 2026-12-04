@@ -149,13 +149,13 @@ __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ 
 }
 
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-// swiglu_kernel (n_ff 640), then quantize_mmq_q8_1<D4>'s rows of its output, in one pass: a block per row (128
-// threads, 4 values each, blockIdx.y the row's 512-value half), H never stored.  Each value is swiglu_kernel's
-// expression and each 32-value block quantize_mmq_q8_1's (the same unit and flags: the same bits).
+// swiglu_kernel (for any n_ff divisible by 4, e.g. 640 or 512), then quantize_mmq_q8_1<D4>'s rows of its output,
+// in one pass: a block per row (128 threads, 4 values each, blockIdx.y the row's 512-value chunk), H never stored.
+// Each value is swiglu_kernel's expression and each 32-value block quantize_mmq_q8_1's (the same unit and flags:
+// the same bits).
 template <bool IL>
 __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restrict__ gu, block_q8_1_mmq* __restrict__ y,
-                                                           int64_t rows) {
-    constexpr int64_t n_ff = 640, ne0 = 1024;   // the padded row: pad512(640)
+                                                           int64_t rows, int64_t n_ff, int64_t ne0) {
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= ne0) return;
     const int64_t r = blockIdx.x;
@@ -735,16 +735,21 @@ bool swiglu_quant_ok(int t) {
 #endif
 }
 
-void swiglu_quant(const float* gu, void* hq, int64_t rows, bool interleaved, void* stream) {
+void swiglu_quant(const float* gu, void* hq, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-    if (rows <= 0) return;
-    const dim3 grid((unsigned) rows, 2);
-    if (interleaved) swiglu_quant_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
-    else swiglu_quant_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
+    if (rows <= 0 || n_ff <= 0) return;
+    const int64_t ne0 = pad512(n_ff);
+    const dim3 grid((unsigned) rows, (unsigned) (ne0 / 512));
+    if (interleaved) swiglu_quant_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
+    else swiglu_quant_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
     ck(cudaGetLastError(), "swiglu_quant");
 #else
-    (void) gu; (void) hq; (void) rows; (void) interleaved; (void) stream;
+    (void) gu; (void) hq; (void) rows; (void) n_ff; (void) interleaved; (void) stream;
 #endif
+}
+
+void swiglu_quant(const float* gu, void* hq, int64_t rows, bool interleaved, void* stream) {
+    swiglu_quant(gu, hq, rows, 640, interleaved, stream);
 }
 
 void iota(int32_t* dst, int64_t n, void* stream) {

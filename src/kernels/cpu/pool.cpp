@@ -1301,7 +1301,7 @@ void ExpertPool::quant_expert_h(int e) {
     // a job's own layout (149-cold's offsets, or Q6-TAILQ's alternate pack with its own down type), else the batch's
     const NativeFmt& f = mjobs_[e].fmt != nullptr ? *mjobs_[e].fmt : *nfmt_;
     for (int t = 0; t < mjobs_[e].nt; ++t)
-        if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+        if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], (int) f.n_ff, split_multi_[(size_t) e].a2[t]);
         else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
 }
 

@@ -33,20 +33,22 @@
 
 namespace strata::kernels {
 namespace {
-constexpr int N = 2560, H = 4, D = N * H, HISTORY = 9;
-static_assert(N == strata::core::kCompiledGeometry.n_embd && H == strata::core::kCompiledGeometry.hc, "native_ple_postops is compiled for core/geometry.hpp");
+constexpr int HISTORY = 9;
 __device__ float warp_sum(float x) {
     for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
     return x;
 }
+template <int N>
 __global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
+    static_assert(N <= 8 * 512, "gate_kernel expects N <= 4096");
     // SUM_ROWS selects 512 threads for four rows on the target GPU. Preserve
     // its eight partial lanes and materialized MUL rounding (never a dot FMA).
     float sums[8] = {};
+    const size_t row = size_t(blockIdx.x) * N;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = threadIdx.x + j * 512;
-        const float p = d < N ? __fmul_rn(key[blockIdx.x * N + d], query[blockIdx.x * N + d]) : 0.0f;
+        const float p = d < N ? __fmul_rn(key[row + d], query[row + d]) : 0.0f;
         sums[j] += p;
     }
     float sum = 0;
@@ -66,20 +68,24 @@ __global__ void gate_kernel(const float* key, const float* query, float* gate, f
         gate[blockIdx.x] = 1.0f / (1.0f + expf(-__fmul_rn(sign, mag)));
     }
 }
+template <int N, int H>
 __global__ void broadcast_kernel(const float* value, const float* gate, float* gated) {
+    constexpr int D = N * H;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) gated[i] = __fmul_rn(value[i % N], gate[i / N]);
 }
+template <int N, int H>
 __global__ void conv_residual_kernel(const float* history, const float* normalized,
-                                    const uint16_t* weights, const float* hidden,
-                                    const float* gated, float* conv, float* result) {
+                                     const uint16_t* weights, const float* hidden,
+                                     const float* gated, float* conv, float* result) {
+    constexpr int D = N * H;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float sum = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const float x = k == 3 ? normalized[c] : history[c * HISTORY + 3 * k];
-        const float w = __half2float(__ushort_as_half(weights[c * 4 + k]));
+        const float x = k == 3 ? normalized[c] : history[size_t(c) * HISTORY + 3 * k];
+        const float w = __half2float(__ushort_as_half(weights[size_t(c) * 4 + k]));
         const float term = __fmul_rn(x, w);
         sum = k == 0 ? term : __fadd_rn(sum, term);
     }
@@ -95,9 +101,10 @@ __device__ float norm_warp_sum(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
     return value;
 }
+template <int N, int H>
 __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
                                float* __restrict__ output) {
-    constexpr int BlockSize = 1024;             // native_gr_rms_norm_weighted's choice for 2560 columns
+    constexpr int BlockSize = 1024;             // native_gr_rms_norm_weighted's choice for >=1024 columns (2048, 2560)
     const int tid = threadIdx.x;
     const size_t row_offset = size_t(blockIdx.x) * N;
     input += row_offset;
@@ -123,6 +130,7 @@ __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __r
 // rms_rep_kernel with the column count as a RUN-TIME divisor, as weighted_rms_norm<1024> (native_gr_rms_norm_weighted,
 // the per-token path) divides: under --use_fast_math a division by the constant N may become a multiplication by its
 // rounded reciprocal, which is not bitwise the run-time division.
+template <int H>
 __global__ void rms_rep_rt_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
                                   float* __restrict__ output, int n_cols, float epsilon) {
     constexpr int BlockSize = 1024;
@@ -148,15 +156,19 @@ __global__ void rms_rep_rt_kernel(const float* __restrict__ input, const float* 
     const float scale = rsqrtf(mean + epsilon);
     for (int col = tid; col < n_cols; col += BlockSize) output[col] = scale * input[col] * gamma[col];
 }
+template <int N, int H>
 __global__ void broadcast_batch_kernel(const float* value, const float* gate, float* gated, int T) {
+    constexpr int D = N * H;
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const size_t t = i / D, d = i % D;
     gated[i] = __fmul_rn(value[t * N + d % N], gate[t * H + d / N]);
 }
 // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
+template <int N, int H>
 __global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
                                            float* hidden, const float* gated, int T) {
+    constexpr int D = N * H;
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const int t = int(i / D), c = int(i % D);
@@ -165,7 +177,7 @@ __global__ void conv_residual_batch_kernel(const float* history, const float* no
     for (int k = 0; k < 4; ++k) {
         const int p = t - 9 + 3 * k;             // the token this tap reads (k == 3: this one)
         const float x = p >= 0 ? normalized[size_t(p) * D + c] : history[size_t(c) * HISTORY + (9 + p)];
-        const float wk = __half2float(__ushort_as_half(weights[c * 4 + k]));
+        const float wk = __half2float(__ushort_as_half(weights[size_t(c) * 4 + k]));
         const float term = __fmul_rn(x, wk);
         sum = k == 0 ? term : __fadd_rn(sum, term);
     }
@@ -173,7 +185,9 @@ __global__ void conv_residual_batch_kernel(const float* history, const float* no
     hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
 }
 // the history after the chunk: the last nine normalized rows (older ones from the history when T < 9)
+template <int N, int H>
 __global__ void history_batch_kernel(float* history, const float* normalized, int T) {
+    constexpr int D = N * H;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float h[HISTORY];
@@ -186,9 +200,11 @@ __global__ void history_batch_kernel(float* history, const float* normalized, in
     for (int r = 0; r < HISTORY; ++r) history[size_t(c) * HISTORY + r] = h[r];
 }
 
-// history_batch_kernel that also writes the history after each of the T tokens (`snap`, T x 9 x 10240): pure copies,
+// history_batch_kernel that also writes the history after each of the T tokens (`snap`, T x 9 x D): pure copies,
 // the values T history advances (ple_history_advance) leave
+template <int N, int H>
 __global__ void history_batch_snap_kernel(float* history, const float* normalized, int T, float* snap) {
+    constexpr int D = N * H;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float h0[HISTORY];
@@ -223,11 +239,13 @@ void launch_check() {
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(std::string("native PLE postops launch: ") + cudaGetErrorString(error));
 }
-} // namespace
 
-void native_ple_postops(const float* projected_key, const float* hidden,
-                        const float* value, const float* history,
-                        const PleWeights& w, const NativePlePostopsBuffers& b, void* stream) {
+template <int N, int H>
+void native_ple_postops_impl(const float* projected_key, const float* hidden,
+                             const float* value, const float* history,
+                             const PleWeights& w, const NativePlePostopsBuffers& b, void* stream) {
+    constexpr int D = N * H;
+    static_assert(D % 256 == 0, "D must be a multiple of 256");
     if (!stream) throw std::invalid_argument("native PLE postops require an explicit stream");
     const Span inputs[] = {{projected_key,D*4,4}, {hidden,D*4,4}, {value,N*4,4},
         {history,HISTORY*D*4,4}, {w.norm_key,D*4,4}, {w.norm_query,D*4,4},
@@ -247,45 +265,83 @@ void native_ple_postops(const float* projected_key, const float* hidden,
     native_gr_rms_norm_weighted(projected_key,w.norm_key,b.key,N,H,NG_RMS_EPS,stream);
     native_gr_rms_norm_weighted(hidden,w.norm_query,b.query,N,H,NG_RMS_EPS,stream);
     auto st = static_cast<cudaStream_t>(stream);
-    gate_kernel<<<H,512,0,st>>>(b.key,b.query,b.gate,1.0f / std::sqrt(float(N)));
-    broadcast_kernel<<<D/256,256,0,st>>>(value,b.gate,b.gated);
+    gate_kernel<N><<<H,512,0,st>>>(b.key,b.query,b.gate,1.0f / std::sqrt(float(N)));
+    broadcast_kernel<N, H><<<D/256,256,0,st>>>(value,b.gate,b.gated);
     launch_check();
     native_gr_rms_norm_weighted(b.gated,w.norm_conv,b.normalized,N,H,NG_RMS_EPS,stream);
-    conv_residual_kernel<<<D/256,256,0,st>>>(history,b.normalized,w.conv1d_f16,hidden,b.gated,b.conv,b.result);
+    conv_residual_kernel<N, H><<<D/256,256,0,st>>>(history,b.normalized,w.conv1d_f16,hidden,b.gated,b.conv,b.result);
     launch_check();
 }
 
-void native_ple_postops_batch(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
-                              float* query_norm, float* gated, float* gate, int T, void* stream) {
+template <int N, int H>
+void native_ple_postops_batch_impl(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                                   float* query_norm, float* gated, float* gate, int T, void* stream) {
+    constexpr int D = N * H;
+    static_assert(D % 256 == 0, "D must be a multiple of 256");
     if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gated || !gate)
         throw std::invalid_argument("native PLE postops batch: null input or empty batch");
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
-    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
-    rms_rep_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
-    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
-    history_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T);
+    rms_rep_kernel<N, H><<<rows, 1024, 0, st>>>(key, w.norm_key, key);
+    rms_rep_kernel<N, H><<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
+    gate_kernel<N><<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_batch_kernel<N, H><<<blocks, 256, 0, st>>>(value, gate, gated, T);
+    rms_rep_kernel<N, H><<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
+    conv_residual_batch_kernel<N, H><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
+    history_batch_kernel<N, H><<<D / 256, 256, 0, st>>>(history, query_norm, T);
     launch_check();
 }
 
-void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
-                                   float* query_norm, float* gated, float* gate, int T, float* snap, void* stream) {
+template <int N, int H>
+void native_ple_postops_batch_snap_impl(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                                        float* query_norm, float* gated, float* gate, int T, float* snap, void* stream) {
+    constexpr int D = N * H;
+    static_assert(D % 256 == 0, "D must be a multiple of 256");
     if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gated || !gate || !snap)
         throw std::invalid_argument("native PLE postops batch (snapshots): null input or empty batch");
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
-    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
-    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
-    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
-    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
-    history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
+    rms_rep_rt_kernel<H><<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
+    rms_rep_rt_kernel<H><<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    gate_kernel<N><<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_batch_kernel<N, H><<<blocks, 256, 0, st>>>(value, gate, gated, T);
+    rms_rep_rt_kernel<H><<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
+    conv_residual_batch_kernel<N, H><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
+    history_batch_snap_kernel<N, H><<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
     launch_check();
+}
+} // namespace
+
+void native_ple_postops(const float* projected_key, const float* hidden,
+                        const float* value, const float* history,
+                        const PleWeights& w, const NativePlePostopsBuffers& b, void* stream) {
+    const int n_embd = w.n_embd > 0 ? w.n_embd : NG_N_EMBD;
+    switch (n_embd) {
+    case 2560: native_ple_postops_impl<2560, 4>(projected_key, hidden, value, history, w, b, stream); break;
+    case 2048: native_ple_postops_impl<2048, 4>(projected_key, hidden, value, history, w, b, stream); break;
+    default: throw std::invalid_argument("native PLE postops: unsupported n_embd=" + std::to_string(n_embd) + " (expected 2560 or 2048)");
+    }
+}
+
+void native_ple_postops_batch(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                              float* query_norm, float* gated, float* gate, int T, void* stream) {
+    const int n_embd = w.n_embd > 0 ? w.n_embd : NG_N_EMBD;
+    switch (n_embd) {
+    case 2560: native_ple_postops_batch_impl<2560, 4>(key, hidden, value, history, w, query_norm, gated, gate, T, stream); break;
+    case 2048: native_ple_postops_batch_impl<2048, 4>(key, hidden, value, history, w, query_norm, gated, gate, T, stream); break;
+    default: throw std::invalid_argument("native PLE postops batch: unsupported n_embd=" + std::to_string(n_embd) + " (expected 2560 or 2048)");
+    }
+}
+
+void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                                   float* query_norm, float* gated, float* gate, int T, float* snap, void* stream) {
+    const int n_embd = w.n_embd > 0 ? w.n_embd : NG_N_EMBD;
+    switch (n_embd) {
+    case 2560: native_ple_postops_batch_snap_impl<2560, 4>(key, hidden, value, history, w, query_norm, gated, gate, T, snap, stream); break;
+    case 2048: native_ple_postops_batch_snap_impl<2048, 4>(key, hidden, value, history, w, query_norm, gated, gate, T, snap, stream); break;
+    default: throw std::invalid_argument("native PLE postops batch (snapshots): unsupported n_embd=" + std::to_string(n_embd) + " (expected 2560 or 2048)");
+    }
 }
 } // namespace strata::kernels

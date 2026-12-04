@@ -272,24 +272,135 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
+def trunk_layers_of(meta: dict) -> int | None:
+    arch = meta.get("general.architecture")
+    if not arch:
+        return None
+    bc = meta.get(f"{arch}.block_count")
+    nextn = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
+    if bc is not None and nextn > 0 and int(bc) > nextn:
+        return int(bc) - nextn
+    return None
+
+
+def blk_layer_of(name: str) -> int | None:
+    if not name.startswith("blk."):
+        return None
+    parts = name.split(".", 2)
+    return int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
+
+
+def expand_merged(name: str, t, meta: dict, where: dict):
+    """Expand merged qwen4exp (llama.cpp PR #33626 / Unsloth) 2-D weight pairs along ne1 into their canonical
+    (out_name, row_start, row_count) slices.  Returns None for unmerged tensors, [] if the canonical targets are
+    already present in `where`, a list of (out_name, row_start, row_count) slices, or an error string."""
+    if not name.startswith("blk."):
+        return None
+    parts = name.split(".", 2)
+    if len(parts) != 3 or not parts[1].isdigit():
+        return None
+    prefix, suffix = f"blk.{parts[1]}", parts[2]
+    arch = meta.get("general.architecture", "qwen4exp")
+
+    if suffix == "attn_qkv_gate.weight":
+        a_name, b_name = f"{prefix}.attn_qkv.weight", f"{prefix}.attn_gate.weight"
+        if a_name in where and b_name in where:
+            return []
+        if a_name in where or b_name in where:
+            return f"{name}: only one of {a_name} / {b_name} is already present in the GGUF"
+        if len(t.shape) != 2:
+            return f"{name}: expected 2-D tensor, got shape {t.shape}"
+        state_size = meta.get(f"{arch}.ssm.state_size")
+        group_count = meta.get(f"{arch}.ssm.group_count")
+        inner_size = meta.get(f"{arch}.ssm.inner_size")
+        if inner_size is None and state_size is not None and meta.get(f"{arch}.ssm.time_step_rank") is not None:
+            inner_size = int(state_size) * int(meta[f"{arch}.ssm.time_step_rank"])
+        if state_size is None or group_count is None or inner_size is None:
+            return (f"{name}: missing {arch}.ssm.{{state_size,group_count,inner_size}} metadata to split "
+                    "attn_qkv_gate")
+        c_rows = int(state_size) * int(group_count) * 2 + int(inner_size)
+        v_rows = int(inner_size)
+        if c_rows <= 0 or v_rows <= 0 or c_rows + v_rows != int(t.shape[1]):
+            return f"{name}: shape[1]={int(t.shape[1])} does not match C+V={c_rows}+{v_rows}={c_rows + v_rows}"
+        return [(a_name, 0, c_rows), (b_name, c_rows, v_rows)]
+
+    if suffix == "ssm_beta_alpha.weight":
+        a_name, b_name = f"{prefix}.ssm_beta.weight", f"{prefix}.ssm_alpha.weight"
+        if a_name in where and b_name in where:
+            return []
+        if a_name in where or b_name in where:
+            return f"{name}: only one of {a_name} / {b_name} is already present in the GGUF"
+        if len(t.shape) != 2:
+            return f"{name}: expected 2-D tensor, got shape {t.shape}"
+        ne1 = int(t.shape[1])
+        hv_meta = meta.get(f"{arch}.ssm.time_step_rank")
+        if hv_meta is not None:
+            hv = int(hv_meta)
+            if hv <= 0 or 2 * hv != ne1:
+                return f"{name}: shape[1]={ne1} does not match 2*time_step_rank={2 * hv}"
+        else:
+            if ne1 <= 0 or ne1 % 2 != 0:
+                return f"{name}: shape[1]={ne1} is not an even positive integer"
+            hv = ne1 // 2
+        return [(a_name, 0, hv), (b_name, hv, hv)]
+
+    if suffix in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+        kind = "hc_attn" if suffix.startswith("hc_attn") else "hc_ffn"
+        a_name, b_name = f"{prefix}.{kind}_down.weight", f"{prefix}.{kind}_inject.weight"
+        if a_name in where and b_name in where:
+            return []
+        if a_name in where or b_name in where:
+            return f"{name}: only one of {a_name} / {b_name} is already present in the GGUF"
+        if len(t.shape) != 2:
+            return f"{name}: expected 2-D tensor, got shape {t.shape}"
+        ne1 = int(t.shape[1])
+        hc_val = meta.get(f"{arch}.hyper_connection.count")
+        if hc_val is None:
+            hc_val = meta.get(f"{arch}.hyper_connection_streams", 4)
+        hc = int(hc_val)
+        hc_lr = ne1 - hc
+        if hc <= 0 or hc_lr <= 0:
+            return f"{name}: shape[1]={ne1} cannot split with hc={hc}"
+        lr_val = meta.get(f"{arch}.hyper_connection.low_rank")
+        if lr_val is None:
+            lr_val = meta.get(f"{arch}.hyper_connection_low_rank_dim")
+        if lr_val is not None and int(lr_val) != hc_lr:
+            return f"{name}: shape[1]-hc={hc_lr} disagrees with hyper_connection low_rank={int(lr_val)}"
+        return [(a_name, 0, hc_lr), (b_name, hc_lr, hc)]
+
+    return None
+
+
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
+    meta = model.files[0].metadata
+    trunk_layers = trunk_layers_of(meta)
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
+        if trunk_layers is not None:
+            bl = blk_layer_of(t.name)
+            if bl is not None and bl >= trunk_layers:
+                continue
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
-        # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
-        # --compat-bf16 to dequantize - except the native PLE key encodings
-        form = form_of(name)
-        native = t.type_name not in FLOAT and (form is None or (
-            name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
-        if t.type_name not in FLOAT and not native and not compat_bf16:
-            problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        expanded = expand_merged(name, t, meta, model.where)
+        if isinstance(expanded, str):
+            print(expanded)
+            return 1
+        entries = [(name, None, None)] if expanded is None else expanded
+        for out_name, row_start, row_count in entries:
+            # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
+            # --compat-bf16 to dequantize - except the native PLE key encodings
+            form = form_of(out_name)
+            native = t.type_name not in FLOAT and (form is None or (
+                out_name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
+            if t.type_name not in FLOAT and not native and not compat_bf16:
+                problems.append(f"{out_name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
+            todo.append((out_name, g, t, mm, p, native, row_start, row_count))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -301,14 +412,23 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
+        for name, g, t, mm, p, native, row_start, row_count in todo:
             ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+            ne1 = row_count if row_count is not None else (int(t.shape[1]) if len(t.shape) > 1 else 0)
             if native:
                 served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+                rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                 continue
             raw = tensor_bytes(mm, g, t)
+            if row_start is not None:
+                total_rows = int(t.shape[1])
+                if raw.nbytes % total_rows != 0:
+                    print("%s: %d bytes is not divisible by %d rows" % (t.name, raw.nbytes, total_rows))
+                    fo.close()
+                    (out / "dense.bin.tmp").unlink(missing_ok=True)
+                    return 1
+                row_bytes = raw.nbytes // total_rows
+                raw = raw[row_start * row_bytes:(row_start + row_count) * row_bytes]
             try:
                 got = convert(name, t.type_name, raw, compat_bf16)
             except ValueError as e:
@@ -325,7 +445,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 records.append(rec)
                 if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
                     converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+            rows.append([name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                          "0", "0", "1"] + ["0"] * 7)
             fo.write(data)
             pad = (-len(data)) % ALIGN
@@ -436,7 +556,10 @@ def expert_layout(model: Model, src: pathlib.Path):
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
+    trunk_layers = trunk_layers_of(model.files[0].metadata)
     n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
+    if trunk_layers is not None and trunk_layers < n_layers:
+        n_layers = trunk_layers
     n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"

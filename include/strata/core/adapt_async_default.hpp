@@ -55,6 +55,27 @@ inline bool adapt_async_self_decides(const AdaptAsyncAuto& a, const char** why_n
     return true;
 }
 
+/// true: single-GPU CUDA `--serve --batch` with the resident expert arena defaults `--adapt-async 1` on directly.
+/// Measured in `--batch 12` (and `--batch-mtp`): blocking adapt stalls ~5.7 ms/window (~12% of wall time), whereas
+/// asynchronous adapt drops adapt wait to ~0.07 ms/window while maintaining 84-87% VRAM hits.
+/// Off switches: `--adapt-async 0`, `STRATA_ADAPT_ASYNC=0`.
+inline bool adapt_async_batch_default(const AdaptAsyncAuto& a, const char** why_not = nullptr) {
+    auto no = [&](const char* why) { if (why_not != nullptr) *why_not = why; return false; };
+    if (a.flag >= 0) return no("--adapt-async was given");
+    if (a.env == 0) return no("STRATA_ADAPT_ASYNC=0");
+    if (!a.cuda) return no("not a CUDA build");
+    if (!a.serve) return no("it needs --serve");
+    if (!a.adaptive) return no("the adaptive tier is off");
+    if (!a.arena) return no("not the expert arena");
+    if (a.multi_gpu) return no("a layer split");
+    if (a.pipeline_windows) return no("--pipeline-windows");
+    if (!a.batch) return no("not --batch");
+    if (a.peer) return no("--peer-device");
+    if (a.remote_opt) return no("--remote-expert-opt");
+    if (a.adapt_overlap) return no("STRATA_ADAPT_OVERLAP");
+    return true;
+}
+
 /// The measure -> trial -> keep or go back decision.  Feed it one finished decode window at a time (wall ms of the window,
 /// ms of it the adaptive tier held it up, tokens it produced); it answers what to do before the next window.
 class AdaptAsyncSelf {

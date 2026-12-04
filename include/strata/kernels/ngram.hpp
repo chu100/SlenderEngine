@@ -25,6 +25,12 @@
 #include <cstdint>
 #include <string>
 
+namespace strata {
+class GgufFile;
+class GgufModel;
+struct TensorInfo;
+}  // namespace strata
+
 namespace strata::kernels {
 
 // ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
@@ -62,10 +68,16 @@ struct PleFormatInfo {
     PleFormat id;
     const char* name;          ///< what `PleTable::format()` returns
     const char* gguf_type;     ///< `TensorInfo::type_name()` of the table tensor ("I8" for F8_E4M3: GGUF has no FP8 type)
-    uint32_t row_bytes;        ///< bytes of one 160-value row in the file
+    uint32_t row_bytes;        ///< bytes of one default (160-value) row in the file
     bool needs_scale;          ///< the table has one scale in the GGUF metadata (`strata.ple.scale`): F8_E4M3 and NVFP4
     void (*dequant)(const uint8_t* row, float scale, float* out160);
+    void (*dequant_n)(const uint8_t* row, float scale, int head_dim, float* out);
 };
+
+/// Bytes of one `head_dim`-wide row in format `fmt` (0 if `head_dim` is invalid for `fmt`).
+/// Examples: head_dim=160 -> Q8_0=170 B, IQ4_NL=90 B, BF16=320 B;
+///           head_dim=128 -> Q8_0=136 B, IQ4_NL=72 B, BF16=256 B.
+uint32_t row_bytes_for(PleFormat fmt, int head_dim);
 
 /// Every format, in the order of `PleFormat`; `ple_format_count()` entries.
 const PleFormatInfo* ple_formats();
@@ -89,11 +101,22 @@ std::string ple_format_list();
 /// against the artifact must use these, and the difference is recorded because it is exactly the kind of
 /// thing that gets copied from the reference into an engine.
 struct PleConsts {
-    uint64_t mult[NGRAM_SIZE];
-    uint64_t vocab[PLE_N_HEADS];
-    uint64_t offset[PLE_N_HEADS];
+    uint64_t mult[NGRAM_SIZE] = {};
+    uint64_t vocab[PLE_N_HEADS] = {};
+    uint64_t offset[PLE_N_HEADS] = {};
+    int32_t eos_token_id = PLE_EOS_TOKEN_ID;
+    int head_dim = PLE_HEAD_DIM;
+    int n_embd = NG_N_EMBD;
 };
 PleConsts ple_artifact_consts();
+
+/// Read PLE hash constants, EOS token id, and row geometry from GGUF metadata (`qwen4exp.ple.*`,
+/// `qwen4exp.embedding_length_per_layer_input`, `qwen4exp.embedding_length`, `tokenizer.ggml.eos_token_id`,
+/// and `per_layer_token_embd.weight` shape). Falls back to `ple_artifact_consts()` ONLY when the GGUF
+/// carries none of the `qwen4exp.ple.*` hash arrays (old Flash-Next shards).
+bool ple_consts_from_gguf(const GgufModel& gm, PleConsts& out, std::string& err);
+bool ple_consts_from_gguf(const GgufFile& meta, PleConsts& out, std::string& err,
+                          const TensorInfo* table_tensor = nullptr);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///
@@ -125,18 +148,21 @@ int iq4nl_code(int code);
 ///     y[j + QK4_NL/2] = d * kvalues[qs[j] >> 4];
 /// so byte j carries elements j and j+16 - NOT 2j and 2j+1, which is the natural reading and which produces
 /// a perfectly plausible embedding of the wrong 160 values.
-void iq4nl_dequant_row(const uint8_t* row, float* out160);
+void iq4nl_dequant_row(const uint8_t* row, float* out, int head_dim = PLE_HEAD_DIM);
 
-/// One FP8 row -> 160 floats: each byte an E4M3 value (the "fn" variant: no infinities, 0x7F/0xFF are NaN), times the
+/// One FP8 row -> `head_dim` floats: each byte an E4M3 value (the "fn" variant: no infinities, 0x7F/0xFF are NaN), times the
 /// table's one scale. This is the table as Qwen3.8-Flash-Next ships it (`...ngram_embedding.shard_k`, F8_E4M3, and
 /// `weight_scale`), kept byte for byte by tools/ple_fp8_pack.py; IQ4_NL is 8% off it per row.
-void fp8_e4m3_dequant_row(const uint8_t* row, float scale, float* out160);
+void fp8_e4m3_dequant_row(const uint8_t* row, float scale, float* out, int head_dim = PLE_HEAD_DIM);
 
-/// One BF16 row -> 160 floats, EXACTLY: bfloat16 is the top half of a float32, so this is a shift and a copy with no
+/// One BF16 row -> `head_dim` floats, EXACTLY: bfloat16 is the top half of a float32, so this is a shift and a copy with no
 /// rounding anywhere. It is the other published form of this same table - the full checkpoint stores
 /// `...ngram_embedding.shard_k` as BF16 (2 B a value, 102.4 GB), the source of record rather than a re-quantization.
 /// There is no scale, because BF16 values are the values.
-void bf16_dequant_row(const uint8_t* row, float* out160);
+void bf16_dequant_row(const uint8_t* row, float* out, int head_dim = PLE_HEAD_DIM);
+
+/// One NVFP4 x16 row -> `head_dim` floats.
+void nvfp4_row_dequant(const uint8_t* row, float scale, float* out, int head_dim = PLE_HEAD_DIM);
 
 /// How the table's rows are read (plan v0.3 P2). `Direct` is the default: unbuffered 4 KiB reads from the SSD,
 /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the
@@ -174,7 +200,8 @@ public:
     PleTable& operator=(const PleTable&) = delete;
 
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
-    bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
+    /// `expected_n_embd`: if > 0, validates `head_dim == expected_n_embd / PLE_N_HEADS`; 0 auto-detects from the table tensor shape.
+    bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io, int expected_n_embd = 0);
 
     /// The split the plan asks for: `issue` as soon as the token id is known, `collect` just before layer 1
     /// needs the rows. `gather` is `issue` followed by `collect`. In Mmap mode `issue` only prefetches.
@@ -210,6 +237,12 @@ public:
     /// conversation cache no room (#4518).
     bool unlock();
     uint64_t rows() const;
+    /// Runtime per-head embedding width (160 for Flash-Next, 128 for Qwen4-35B-A3B).
+    int head_dim() const;
+    /// Runtime gathered embedding width (`PLE_N_HEADS * head_dim()`: 2560 or 2048).
+    int n_embd() const;
+    /// Bytes per row in the opened table (e.g. 90 for IQ4_NL@160, 170 for Q8_0@160, 136 for Q8_0@128).
+    uint32_t row_bytes() const;
     /// Bytes of the whole table (rows x row bytes) while open; 0 when closed.  The residency policy in
     /// generate.cpp sizes the table with this before it decides to keep it in RAM.
     uint64_t table_bytes() const;
