@@ -11,7 +11,9 @@
 #include <chrono>
 #include "strata/platform/cpu_relax.hpp"
 #if defined(_MSC_VER)
-#include <intrin.h>   // __cpuidex, __rdtsc (STRATA_POOL_UMWAIT)
+#include <intrin.h>   // __cpuid, __cpuidex, __rdtsc (STRATA_POOL_UMWAIT, X3D CCD diagnostic)
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>    // __get_cpuid (X3D CCD diagnostic)
 #endif
 
 #include <cstdio>
@@ -265,12 +267,56 @@ PoolPlanInput pool_plan_input(const CpuTopology& topo) {
 
 int planned_host_core(PoolAffinity affinity) { return detect_cpu_topology(true, affinity).host_core; }
 
+static void maybe_warn_x3d_ccd_parking(int phys_cores) {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+    if (phys_cores <= 0) return;
+    static std::atomic<bool> checked{false};
+    if (checked.exchange(true)) return;
+    char brand[49] = {};
+#if defined(_MSC_VER)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, (int) 0x80000000u);
+    if ((unsigned) regs[0] >= 0x80000004u) {
+        for (int i = 0; i < 3; ++i) {
+            __cpuid(regs, (int) (0x80000002u + (unsigned) i));
+            std::memcpy(brand + i * 16, regs, 16);
+        }
+    }
+#else
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid(0x80000000u, &eax, &ebx, &ecx, &edx) && eax >= 0x80000004u) {
+        for (unsigned i = 0; i < 3; ++i) {
+            __get_cpuid(0x80000002u + i, &eax, &ebx, &ecx, &edx);
+            unsigned w[4] = {eax, ebx, ecx, edx};
+            std::memcpy(brand + i * 16, w, 16);
+        }
+    }
+#endif
+    size_t blen = std::strlen(brand);
+    while (blen > 0 && (brand[blen - 1] == ' ' || brand[blen - 1] == '\t')) brand[--blen] = '\0';
+    const bool is_16c_x3d = std::strstr(brand, "7950X3D") != nullptr || std::strstr(brand, "9950X3D") != nullptr;
+    const bool is_12c_x3d = std::strstr(brand, "7900X3D") != nullptr || std::strstr(brand, "9900X3D") != nullptr;
+    if ((is_16c_x3d && phys_cores <= 8) || (is_12c_x3d && phys_cores <= 6)) {
+        std::fprintf(stderr,
+                     "strata cpu pool: WARNING: %s exposes only %d physical cores (expected %d) - "
+                     "check BIOS X3D Game Mode / Gaming Mode and Windows Game Bar / AMD 3D V-Cache CCD parking\n",
+                     brand, phys_cores, is_16c_x3d ? 16 : 12);
+    }
+#else
+    (void) phys_cores;
+#endif
+}
+
 static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affinity) {
     CpuTopology topo;
 #if defined(_WIN32)
     // Ask the OS rather than assuming a layout.  `hardware_concurrency()` returns LOGICAL processors, and on
     // every SMT machine half of them are siblings - pinning one worker to each of the first N would put two
     // workers on each physical core and halve the bandwidth the expert kernel is bound by.
+    // Respect GetProcessAffinityMask on single-group Windows systems (e.g. `start /affinity` or job limits).
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    const bool limited = GetActiveProcessorGroupCount() == 1 &&
+                         GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask);
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     if (len == 0) {
@@ -279,7 +325,10 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         for (WORD group = 0; group < groups; ++group) {
             const DWORD count = GetActiveProcessorCount(group);
             if (count == 0 || count == (DWORD) -1 || count > 64) continue;
-            for (DWORD i = 0; i < count; ++i) topo.worker_cores.push_back((int) group * 64 + (int) i);
+            for (DWORD i = 0; i < count; ++i) {
+                if (!limited || (proc_mask & (DWORD_PTR(1) << i)))
+                    topo.worker_cores.push_back((int) group * 64 + (int) i);
+            }
         }
         if (skip_first && !topo.worker_cores.empty()) {
             topo.host_core = topo.worker_cores.front();
@@ -311,7 +360,7 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
                 for (WORD group = 0; group < e->Processor.GroupCount; ++group) {
                     const GROUP_AFFINITY& g = e->Processor.GroupMask[group];
                     for (int bit = 0; bit < 64; ++bit) {
-                        if (g.Mask & (KAFFINITY(1) << bit)) {
+                        if ((g.Mask & (KAFFINITY(1) << bit)) && (!limited || (proc_mask & (DWORD_PTR(1) << bit)))) {
                             cd.lps.push_back((int) (g.Group * 64 + bit));
                         }
                     }
@@ -323,13 +372,27 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
             p += e->Size;
         }
 
+        maybe_warn_x3d_ccd_parking((int) descs.size());
+
         uint8_t min_eff = 255, max_eff = 0;
         for (const auto& c : descs) {
             min_eff = (std::min)(min_eff, c.efficiency);
             max_eff = (std::max)(max_eff, c.efficiency);
         }
 
-        topo.is_hybrid = (max_eff > min_eff);
+        // Only classify as Intel-style P+E hybrid when lower-EfficiencyClass cores lack SMT (!c.has_smt).
+        // On AMD dual-CCD X3D CPUs (Ryzen 9 7950X3D / 9950X3D), Windows assigns different EfficiencyClass values
+        // to the V-Cache CCD and the frequency CCD even though both CCDs have SMT (LTP_PC_SMT) and full Zen cores.
+        bool lower_has_non_smt = false;
+        if (max_eff > min_eff) {
+            for (const auto& c : descs) {
+                if (c.efficiency < max_eff && !c.has_smt) {
+                    lower_has_non_smt = true;
+                    break;
+                }
+            }
+        }
+        topo.is_hybrid = (max_eff > min_eff) && lower_has_non_smt;
         if (topo.is_hybrid) {
             for (const auto& c : descs) {
                 if (c.efficiency == max_eff) {
@@ -361,13 +424,12 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         }
 
         // Hybrid CPU with Auto or PCores affinity:
-        // Prioritize Performance cores:
-        // 1. Primary logical processor of each P-core (avoids SMT resource contention)
-        // 2. SMT sibling logical processors of P-cores
-        // 3. E-cores (only as overflow in Auto mode)
+        // In Auto mode, place ALL physical cores (p_primaries, then e_primaries) before SMT siblings
+        // (p_siblings, then e_siblings) so two SMT threads never share a core while physical cores sit idle.
         std::vector<int> p_primaries;
         std::vector<int> p_siblings;
-        std::vector<int> e_cores;
+        std::vector<int> e_primaries;
+        std::vector<int> e_siblings;
 
         for (const auto& c : descs) {
             if (c.efficiency == max_eff) {
@@ -376,7 +438,10 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
                     p_siblings.push_back(c.lps[s]);
                 }
             } else {
-                for (int lp : c.lps) e_cores.push_back(lp);
+                e_primaries.push_back(c.lps[0]);
+                for (size_t s = 1; s < c.lps.size(); ++s) {
+                    e_siblings.push_back(c.lps[s]);
+                }
             }
         }
 
@@ -396,9 +461,12 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         }
 
         for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
+        if (affinity != PoolAffinity::PCores) {
+            for (int cpu : e_primaries) topo.worker_cores.push_back(cpu);
+        }
         for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
         if (affinity != PoolAffinity::PCores) {
-            for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
+            for (int cpu : e_siblings) topo.worker_cores.push_back(cpu);
         }
         return topo;
     }
@@ -490,6 +558,8 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         all_cpus.push_back(cl);
     }
 
+    maybe_warn_x3d_ccd_parking((int) seen_phys.size());
+
     // #798: which CPUs are E-cores.  Intel's hybrid PMU lists them (cpu_atom/cpus beside cpu_core/cpus); without it a
     // CPU is an E-core when its capacity is under 90% of the largest.  Turbo Boost Max 3.0 gives the "favored"
     // P-cores a slightly higher capacity (1024 against 1012 on a Core Ultra 7 270K Plus): "capacity == the maximum"
@@ -547,16 +617,20 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     }
 
     // Hybrid CPU on Linux:
+    // In Auto mode, place ALL physical cores (p_primaries, then e_primaries) before SMT siblings
+    // (p_siblings, then e_siblings) so two SMT threads never share a core while physical cores sit idle.
     std::vector<int> p_primaries;
     std::vector<int> p_siblings;
-    std::vector<int> e_cores;
+    std::vector<int> e_primaries;
+    std::vector<int> e_siblings;
 
     for (const auto& cl : all_cpus) {
         if (!is_e(cl)) {
             if (!cl.is_sibling) p_primaries.push_back(cl.cpu);
             else p_siblings.push_back(cl.cpu);
         } else {
-            e_cores.push_back(cl.cpu);
+            if (!cl.is_sibling) e_primaries.push_back(cl.cpu);
+            else e_siblings.push_back(cl.cpu);
         }
     }
 
@@ -581,9 +655,12 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     }
 
     for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
+    if (affinity != PoolAffinity::PCores) {
+        for (int cpu : e_primaries) topo.worker_cores.push_back(cpu);
+    }
     for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
     if (affinity != PoolAffinity::PCores) {
-        for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
+        for (int cpu : e_siblings) topo.worker_cores.push_back(cpu);
     }
     return topo;
 #endif

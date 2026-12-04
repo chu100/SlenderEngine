@@ -280,6 +280,13 @@ bool room_verify() {
     static const bool on = [] { const char* v = std::getenv("STRATA_DF2_ROOM_VERIFY"); return v && v[0] == '1'; }();
     return on;
 }
+bool head_mmvq_il_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVQ_IL");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
 }  // namespace
 
 uint8_t* NativeHead::room_base() const {
@@ -341,7 +348,11 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         return false;
     }
     try {
-        if (type_ == 13) {
+        if (head_mmvq_il_on() && strata::kernels::native_mmvq_il_supported(type_, 1, n_out_)) {
+            // T == 1 reads plain q8_1 blocks directly from scratch_ (no interleave buffer needed; 0-ULP bitwise native_mmvq).
+            strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
+            strata::kernels::native_mmvq_il(type_, weights_, scratch_, scratch_, logits, n_in_, n_out_, 1, stream);
+        } else if (type_ == 13) {
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);

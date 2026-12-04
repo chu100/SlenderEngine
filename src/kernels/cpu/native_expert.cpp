@@ -200,16 +200,22 @@ bool native_experts_available() noexcept { return true; }
 // has checked what the CPU can run.  A function in a wide-ISA file may use that ISA anywhere in its body, so an
 // answer that is only a comparison must not come from one (#795).
 bool iq512_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
+    return type == 16 || type == 17 || type == 18 || type == 20 || type == 21 || type == 22 || type == 23 || type == 29;
 }
 
 bool iq256_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
+    return type == 16 || type == 17 || type == 18 || type == 20 || type == 21 || type == 22 || type == 23 || type == 29;
 }
 
-bool kq512_supported(int type) noexcept { return type == 12 || type == 13 || type == 14 || type == 8; }
+bool kq512_supported(int type) noexcept {
+    return type == 2 || type == 3 || type == 6 || type == 7 || type == 8 ||
+           type == 10 || type == 11 || type == 12 || type == 13 || type == 14;
+}
 
-bool kq256_supported(int type) noexcept { return type == 12 || type == 13 || type == 14 || type == 7 || type == 8; }
+bool kq256_supported(int type) noexcept {
+    return type == 2 || type == 3 || type == 6 || type == 7 || type == 8 ||
+           type == 10 || type == 11 || type == 12 || type == 13 || type == 14;
+}
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
@@ -485,16 +491,17 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     }
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
     const bool singleton_iq = Arithmetic == NativeArithmetic::WindowInvariant && mt_min > 1;
-    // K-quant & Q8_0 512-bit AVX-512 multi-token kernels (Q4_K=12, Q5_K=13, Q6_K=14, Q8_0=8): 0-ULP bit-exact
-    // against kq256 / ggml-cpu AVX2 vec_dot.  STRATA_NO_KQ512=1 opts out to kq256 below.
-    if (cpu_avx512_ok() && !no_kq512() && kq512_supported(f.gu_type) && nt >= 2 &&
+    // K-quant & legacy 512-bit AVX-512 VNNI kernels (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K):
+    // 0-ULP bit-exact against kq256 / ggml-cpu AVX2 vec_dot; enabled at nt >= 1 because portable builds compile
+    // ggml-cpu without AVX-512 VNNI.  STRATA_NO_KQ512=1 opts out to kq256 below.
+    if (cpu_avx512_ok() && !no_kq512() && kq512_supported(f.gu_type) && nt >= 1 &&
         (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {
         kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
-    // K-quant & legacy multi-token AVX2 kernels (Q4_K=12, Q5_K=13, Q6_K=14, Q5_1=7): unpack each weight block once
-    // across all nt tokens, bit-exact against ggml-cpu's AVX2 vec_dot (any group size, no #152 rule).  Default ON on
-    // AVX2 unless STRATA_KQ256=0 is explicitly set (nt == 1 stays on ggml's dot below: same bits, less overhead).
+    // K-quant & legacy multi-token AVX2 kernels: unpack each weight block once across all nt tokens,
+    // bit-exact against ggml-cpu's AVX2 vec_dot (any group size, no #152 rule).  Default ON on AVX2 unless
+    // STRATA_KQ256=0 is explicitly set (nt == 1 stays on ggml's dot below: same bits, less overhead).
     static const bool kq = [] {
         const char* v = std::getenv("STRATA_KQ256");
         return cpu_avx2_ok() && (v == nullptr || std::atoi(v) != 0);
@@ -507,8 +514,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return cpu_avx2_ok() && (v == nullptr || std::atoi(v) == 0);
     }();
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
-    const bool gu_kq = (kq && (f.gu_type == 12 || f.gu_type == 13 || f.gu_type == 14 || f.gu_type == 7)) ||
-                       (kq_q8 && f.gu_type == 8);
+    const bool gu_kq = (kq && f.gu_type != 8 && kq256_supported(f.gu_type)) || (kq_q8 && f.gu_type == 8);
     if (gu_kq && nt >= 2 &&
         (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // one token: ggml's own dot below (the same bits, less overhead)
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
@@ -520,9 +526,34 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         tq_gu_rows(tq_isa(), f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
+    // IQ1_M (type 29): bit-exact against ggml's AVX2 vec_dot_iq1_m_q8_K for any nt.
+    if (f.gu_type == 29 &&
+        (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {
+        if (avx512 && nt >= 1) {
+            iq512_gu_rows(29, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
+        if (avx2 && nt >= mt_min) {
+            iq256_gu_rows(29, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
+    }
+    // IQ4_NL (type 20) multi-token gate/up: AVX-512 first, then AVX2 (STRATA_NO_IQ4NL opts out).
+    static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
+    if (f.gu_type == 20 && iq4nl_mt && nt >= mt_min && !singleton_iq) {
+        if (avx512) {
+            iq512_gu_rows(20, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
+        if (avx2) {
+            iq256_gu_rows(20, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
+    }
     // Each kernel runs only for the formats it implements: AVX-512 first when supported, falling back to AVX-2
-    // whenever iq512_supported(f.gu_type) is false (e.g. IQ4_XS type 23) or AVX-512 is unavailable/disabled.
-    if (nt >= mt_min && (iq512_supported(f.gu_type) || iq256_supported(f.gu_type))) {
+    // whenever iq512_supported(f.gu_type) is false or AVX-512 is unavailable/disabled.
+    if (nt >= mt_min && f.gu_type != 20 && f.gu_type != 29 &&
+        (iq512_supported(f.gu_type) || iq256_supported(f.gu_type))) {
         if (singleton_iq) {
 #if defined(__x86_64__) || defined(_M_X64)
             if (avx512 && ggml_cpu_has_avx2() && ggml_cpu_has_fma() &&
@@ -613,38 +644,58 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         tq_rows(tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    if (cpu_avx512_ok() && !no_kq512() && kq512_supported(f.d_type) && nt >= 2 &&
+    if (cpu_avx512_ok() && !no_kq512() && kq512_supported(f.d_type) && nt >= 1 &&
         (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {
         kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    const bool d_kq = (kq && (f.d_type == 12 || f.d_type == 13 || f.d_type == 14 || f.d_type == 7)) ||
-                      (kq_q8 && f.d_type == 8);
+    const bool d_kq = (kq && f.d_type != 8 && kq256_supported(f.d_type)) || (kq_q8 && f.d_type == 8);
     if (cpu_avx2_ok() && nt >= 2 && d_kq &&
-        (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0 down: bit-exact, any group size
+        (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // K-quant & legacy down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    // IQ4_XS (type 23) down rows: AVX-512 first, then AVX-2 (matches gate/up dispatch; #152 mt_min rule).
     static const bool avx512 = cpu_avx512_ok() && std::getenv("STRATA_NO_IQ512") == nullptr;
     static const bool avx2 = cpu_avx2_ok() && std::getenv("STRATA_NO_IQ256") == nullptr;
-    if (nt >= mt_min && f.d_type == 23 && (Arithmetic == NativeArithmetic::Default || mt_min <= 1)) {
-        if (avx512 && iq512_supported(f.d_type)) {
-            iq512_rows(23, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+    // IQ1_M (type 29) down rows: bit-exact against ggml's AVX2 vec_dot_iq1_m_q8_K for any nt.
+    if (f.d_type == 29 &&
+        (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {
+        if (avx512 && nt >= 1) {
+            iq512x_rows(29, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;
         }
-        if (avx2 && iq256_supported(f.d_type)) {
-            iq256_rows(23, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        if (avx2 && nt >= mt_min) {
+            iq256x_rows(29, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;
         }
     }
-    if (cpu_avx2_ok() && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
-        if (Arithmetic == NativeArithmetic::Default || mt_min <= 1) {
-            iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+    // Supported IQ down rows (IQ2_XXS=16, IQ2_XS=17, IQ3_XXS=18, IQ3_S=21, IQ2_S=22, IQ4_XS=23):
+    // AVX-512 first, then AVX-2 (matches gate/up dispatch; #152 mt_min rule).
+    if (nt >= mt_min &&
+        (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 21 || f.d_type == 22 || f.d_type == 23) &&
+        (Arithmetic == NativeArithmetic::Default || mt_min <= 1)) {
+        if (avx512 && iq512_supported(f.d_type)) {
+            iq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;
         }
+        if (avx2 && iq256_supported(f.d_type)) {
+            iq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+    }
+    if (nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
+        if (Arithmetic == NativeArithmetic::Default || mt_min <= 1) {
+            if (avx512) {
+                iq512_rows(20, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+                return;
+            }
+            if (cpu_avx2_ok()) {
+                iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+                return;
+            }
+        }
 #if defined(__x86_64__) || defined(_M_X64)
-        if (ggml_cpu_has_avx2() && ggml_cpu_has_fma() && iq4nl_reference_ok()) {
+        if (cpu_avx2_ok() && ggml_cpu_has_avx2() && ggml_cpu_has_fma() && iq4nl_reference_ok()) {
             iq4nl_reference_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;
         }

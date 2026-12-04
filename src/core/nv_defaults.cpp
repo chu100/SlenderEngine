@@ -24,46 +24,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
     std::vector<std::pair<std::string, std::string>> t;
     if (off("STRATA_NV_DEFAULTS")) return t;
     const int mj = strata::cc_major_of(major), mn = strata::cc_minor_of(minor);
-    if (mj == 8 && mn == 6) {
-        if (off("STRATA_SM86_PERF")) return t;
-        t = {
-            // 148-nv, RTX 3060 + RTX A4000 (IQ3_XXS, default flags, 8 pairs): the stack +9.6% / +14.6% (8/8 each), identity gate IDENTICAL.
-            // Each is in because removing it from the full stack cost speed on a card (drop-one, 4 rounds) and saved none on the other.
-            {"STRATA_ADAPT_NOWAIT", "1"},        // A4000 -6.3 points when removed (with ADAPT_LAG), 3060 -0.8
-            {"STRATA_ADAPT_LAG", "2"},
-            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},   // A4000 -3.3, 3060 -0.6
-            {"STRATA_SIDE_MIXER", "2"},          // A4000 -1.2, 3060 -2.3
-            {"STRATA_ATTN_DAILY", "1"},          // -1.2, -1.3
-            {"STRATA_GR_UP75", "1"},             // -0.9, -1.8
-            {"STRATA_GU_SWIGLU", "1"},           // -0.8, -1.4
-            {"STRATA_QSA_ROWS", "1"},            // -0.5, -1.2
-            {"STRATA_B6_MMVQ_ROWS", "1"},        // A4000 0, 3060 -1.7
-            {"STRATA_SPEC_COST", "1"},           // 0-ULP cost-aware MTP draft window
-        };
-    } else if (mj == 8 && mn == 9) {
-        if (off("STRATA_SM89_PERF")) return t;
-        t = {
-            // The sm_86 table's exact kernels (not its two adaptive-tier timing switches).  RTX 4070 Ti, IQ3_S, --adapt-async 1,
-            // 3 interleaved rounds of fresh engines: 38.2 -> 40.3 tok/s (+5.5%, every run above every reference run).
-            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
-            {"STRATA_SIDE_MIXER", "2"},
-            {"STRATA_ATTN_DAILY", "1"},
-            {"STRATA_GR_UP75", "1"},
-            {"STRATA_GU_SWIGLU", "1"},
-            {"STRATA_QSA_ROWS", "1"},
-            {"STRATA_B6_MMVQ_ROWS", "1"},
-            // 0-ULP & fork-verified Ada defaults (all verified safe for N=2048/2560, HC=4, LR=256/320, HV=32/48, C=8192/10240)
-            {"STRATA_SPEC_COST", "1"},
-            {"STRATA_GDN_SPLIT", "1"},
-            {"STRATA_FUSE_CONVAB", "1"},
-            {"STRATA_FUSE_WAIT", "1"},
-            {"STRATA_DF_PLE", "1"},
-            {"STRATA_QFUSE", "1"},
-            {"STRATA_HC_UPMIX", "1"},
-            {"STRATA_GDN_TC", "1"},
-            {"STRATA_GDN_CONVL2", "1"},
-        };
-    } else if (mj == 12 && mn == 0) {
+    if (mj == 12 && mn == 0) {
         if (off("STRATA_SM120_PERF") || defaults026) return t;
         t = {
             // 0-ULP & fork-verified Blackwell (sm_120) defaults (all verified safe for N=2048/2560, HC=4, LR=256/320, HV=32/48, C=8192/10240)
@@ -76,18 +37,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_HC_UPMIX", "1"},
             {"STRATA_GDN_TC", "1"},
             {"STRATA_GDN_CONVL2", "1"},
-        };
-    } else if (mj == 6 && mn == 0) {
-        if (off("STRATA_SM60_PERF")) return t;
-        t = {
-            // 148-nv, Tesla P100 (IQ3_XXS, default flags, 8 pairs): the stack +17.8% (8/8), identity gate IDENTICAL.
-            {"STRATA_ADAPT_NOWAIT", "1"},        // -10 points when removed (with ADAPT_LAG)
-            {"STRATA_ADAPT_LAG", "2"},
-            {"STRATA_SIDE_MIXER", "2"},          // -1.8
-            {"STRATA_FUSE_WAIT", "2"},           // -1.6
-            {"STRATA_B6_MMVQ_ROWS", "1"},        // -1.3
-            {"STRATA_FUSE_DECODE", "1"},         // -1.3
-            {"STRATA_GR_UP75", "1"},             // -1.2
         };
     } else if (mj == 12 && mn == 1) {
         // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory): only what was measured on that part goes in.  New in 0.2.7.1, so
@@ -118,6 +67,64 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             // It only changes which drafts are attempted, and every draft is verified, so the answers cannot drift.
             {"STRATA_SPEC_COST", "1"},
         };
+    } else if (mj >= 9 || (mj == 8 && (mn == 0 || mn == 6 || mn == 7 || mn == 9))) {
+        // First-class Ampere (sm_80 A100/CMP 170HX, sm_86 RTX 30/A4000/A6000, sm_87 Orin), Ada (sm_89 RTX 40),
+        // Hopper (sm_90 H100/H200), and Blackwell DC (sm_100/sm_103 B200/B300):
+        // 7 exact kernels (no ADAPT_NOWAIT / ADAPT_LAG so evict_sync doesn't fire and ADAPT_OVERLAP isn't blocked)
+        // + 9 audited 0-ULP & fork-verified decode/prefill switches (verified safe for N=2048/2560, HC=4, LR=256/320, HV=32/48, C=8192/10240).
+        const char* perf_env = (mj == 8 && mn == 0) ? "STRATA_SM80_PERF"
+                             : (mj == 8 && mn == 6) ? "STRATA_SM86_PERF"
+                             : (mj == 8 && mn == 7) ? "STRATA_SM87_PERF"
+                             : (mj == 8 && mn == 9) ? "STRATA_SM89_PERF"
+                             : (mj == 9)            ? "STRATA_SM90_PERF"
+                                                    : "STRATA_SM100_PERF";
+        if (off(perf_env)) return t;
+        t = {
+            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_ATTN_DAILY", "1"},
+            {"STRATA_GR_UP75", "1"},
+            {"STRATA_GU_SWIGLU", "1"},
+            {"STRATA_QSA_ROWS", "1"},
+            {"STRATA_B6_MMVQ_ROWS", "1"},
+            {"STRATA_SPEC_COST", "1"},
+            {"STRATA_GDN_SPLIT", "1"},
+            {"STRATA_FUSE_CONVAB", "1"},
+            {"STRATA_FUSE_WAIT", "1"},
+            {"STRATA_DF_PLE", "1"},
+            {"STRATA_QFUSE", "1"},
+            {"STRATA_HC_UPMIX", "1"},
+            {"STRATA_GDN_TC", "1"},
+            {"STRATA_GDN_CONVL2", "1"},
+        };
+    } else if ((mj == 7 && (mn == 0 || mn == 5)) || (mj == 6 && mn == 1)) {
+        // Pre-sm_80 (Volta sm_70 V100, Turing sm_75 RTX 20/T4, Pascal sm_61 P40/1080 Ti):
+        // safe 0-ULP / fork-verified speed switches (no sm_80+-only GDN_TC).
+        const char* perf_env = (mj == 7 && mn == 5) ? "STRATA_SM75_PERF"
+                             : (mj == 7 && mn == 0) ? "STRATA_SM70_PERF"
+                                                    : "STRATA_SM61_PERF";
+        if (off(perf_env)) return t;
+        t = {
+            {"STRATA_SPEC_COST", "1"},
+            {"STRATA_GDN_SPLIT", "1"},
+            {"STRATA_FUSE_CONVAB", "1"},
+            {"STRATA_FUSE_WAIT", "1"},
+            {"STRATA_DF_PLE", "1"},
+            {"STRATA_QFUSE", "1"},
+            {"STRATA_GDN_CONVL2", "1"},
+        };
+    } else if (mj == 6 && mn == 0) {
+        if (off("STRATA_SM60_PERF")) return t;
+        t = {
+            // 148-nv, Tesla P100 (IQ3_XXS, default flags, 8 pairs): the stack +17.8% (8/8), identity gate IDENTICAL.
+            {"STRATA_ADAPT_NOWAIT", "1"},        // -10 points when removed (with ADAPT_LAG)
+            {"STRATA_ADAPT_LAG", "2"},
+            {"STRATA_SIDE_MIXER", "2"},          // -1.8
+            {"STRATA_FUSE_WAIT", "2"},           // -1.6
+            {"STRATA_B6_MMVQ_ROWS", "1"},        // -1.3
+            {"STRATA_FUSE_DECODE", "1"},         // -1.3
+            {"STRATA_GR_UP75", "1"},             // -1.2
+        };
     }
     return t;
 }
@@ -135,15 +142,38 @@ std::vector<std::string> apply_nv_defaults(int major, int minor) {
         set.push_back(kv.first);
     }
     if (!set.empty()) {
-        const bool sm86 = mj == 8 && mn == 6;
-        const bool sm89 = mj == 8 && mn == 9;
+        const bool sm60 = mj == 6 && mn == 0;
         const bool sm120 = mj == 12 && mn == 0;
         const bool sm121 = mj == 12 && mn == 1;
-        // sm_86 / sm_60: bit-exact switches.  sm_89 / sm_120 / sm_121 include fork-verified prompt/GDN switches.
+        const char* arch_label = (mj == 8 && mn == 0) ? "sm_80 (Ampere)"
+                               : (mj == 8 && mn == 6) ? "sm_86 (Ampere)"
+                               : (mj == 8 && mn == 7) ? "sm_87 (Orin)"
+                               : (mj == 8 && mn == 9) ? "sm_89 (Ada)"
+                               : (mj == 9)            ? "sm_90 (Hopper)"
+                               : (mj == 10)           ? "sm_100 (Blackwell)"
+                               : sm120                ? "sm_120 (Blackwell)"
+                               : sm121                ? "sm_121 (GB10)"
+                               : (mj >= 11)           ? "sm_100+ (Blackwell+)"
+                               : (mj == 7 && mn == 5) ? "sm_75 (Turing)"
+                               : (mj == 7 && mn == 0) ? "sm_70 (Volta)"
+                               : (mj == 6 && mn == 1) ? "sm_61 (Pascal)"
+                                                      : "sm_60 (Pascal)";
+        const char* perf_env = (mj == 8 && mn == 0) ? "STRATA_SM80_PERF"
+                             : (mj == 8 && mn == 6) ? "STRATA_SM86_PERF"
+                             : (mj == 8 && mn == 7) ? "STRATA_SM87_PERF"
+                             : (mj == 8 && mn == 9) ? "STRATA_SM89_PERF"
+                             : (mj == 9)            ? "STRATA_SM90_PERF"
+                             : sm120                ? "STRATA_SM120_PERF"
+                             : sm121                ? "STRATA_SM121_PERF"
+                             : (mj >= 10)           ? "STRATA_SM100_PERF"
+                             : (mj == 7 && mn == 5) ? "STRATA_SM75_PERF"
+                             : (mj == 7 && mn == 0) ? "STRATA_SM70_PERF"
+                             : (mj == 6 && mn == 1) ? "STRATA_SM61_PERF"
+                                                    : "STRATA_SM60_PERF";
         std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 or STRATA_NV_DEFAULTS=0 turns them off%s; a switch you set is kept): ",
-                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm120 ? "sm_120 (Blackwell)" : sm121 ? "sm_121 (GB10)" : "sm_60 (Pascal)",
-                     set.size(), (sm89 || sm120 || sm121) ? "" : "exact ",
-                     sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm120 ? "STRATA_SM120_PERF" : sm121 ? "STRATA_SM121_PERF" : "STRATA_SM60_PERF",
+                     arch_label,
+                     set.size(), sm60 ? "exact " : "",
+                     perf_env,
                      (sm120 || sm121) ? ", as does STRATA_DEFAULTS=026" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");

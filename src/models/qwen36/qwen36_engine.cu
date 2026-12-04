@@ -9714,8 +9714,13 @@ int qwen_preflight(QwenOpts& o) {
     //    experts) took pp4096 from 533 to 917 tok/s on an RX 6600 (KL within the chunk-regrouping floor)
     {
         bool small_card = false, rdna2 = false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            dev = 0;
+        }
         cudaDeviceProp pr{};
-        if (cudaGetDeviceProperties(&pr, 0) == cudaSuccess) {
+        if (cudaGetDeviceProperties(&pr, dev) == cudaSuccess) {
             small_card = pr.totalGlobalMem < ((size_t) 12 << 30);
 #if defined(STRATA_USE_HIP)
             rdna2 = std::strncmp(pr.gcnArchName, "gfx103", 6) == 0;

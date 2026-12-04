@@ -189,6 +189,21 @@ int prefetch_distance() {
     return d;
 }
 
+inline int clamped_prefetch(size_t row_bytes) {
+    const int p = prefetch_distance();
+    if (p <= 0 || row_bytes == 0) return 0;
+    const size_t cap = row_bytes * 2;
+    return (size_t) p < cap ? p : (int) cap;
+}
+
+inline void prefetch_row_lines(const uint8_t* p, size_t bytes) {
+    if (bytes == 0) return;
+    const size_t n = bytes < 640 ? bytes : 640;
+    const uintptr_t first = (uintptr_t) p & ~(uintptr_t) 63;
+    const uintptr_t last = ((uintptr_t) p + n - 1) & ~(uintptr_t) 63;
+    for (uintptr_t a = first; a <= last; a += 64) _mm_prefetch((const char*) a, _MM_HINT_T0);
+}
+
 inline void rows_ahead(const uint8_t* blk, int pf) {
     if (pf <= 0) return;
     _mm_prefetch((const char*) blk + pf, _MM_HINT_T0);
@@ -554,16 +569,14 @@ void iq256x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void
 
 void iq4nl256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                           float* const* out, int r0, int r1) {
-    const block_q8_0* y[8];
-    for (int t = 0; t < nt; ++t) y[t] = (const block_q8_0*) hq[t];
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
-        vnni::iq4nl_nt(w, row_bytes, n, y, nt, out, r0, r1);
+        vnni::iq4nl_nt(w, row_bytes, n, hq, nt, out, r0, r1);
         return;
     }
 #endif
     (void) variant;
-    plain::iq4nl_nt(w, row_bytes, n, y, nt, out, r0, r1);
+    plain::iq4nl_nt(w, row_bytes, n, hq, nt, out, r0, r1);
 }
 
 void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,

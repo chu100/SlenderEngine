@@ -313,23 +313,30 @@ void nvfp4_row_dequant(const uint8_t* row, float scale, float* out, int head_dim
     }
 }
 
+constexpr PleFormat kPleFormatQ4_1 = static_cast<PleFormat>(8);
+constexpr PleFormat kPleFormatQ2_0 = static_cast<PleFormat>(9);
+
 uint32_t row_bytes_for(PleFormat fmt, int head_dim) {
     if (head_dim <= 0) return 0;
-    switch (fmt) {
-    case PleFormat::IQ4_NL:
-    case PleFormat::Q4_0:
+    switch (static_cast<int>(fmt)) {
+    case static_cast<int>(PleFormat::IQ4_NL):
+    case static_cast<int>(PleFormat::Q4_0):
         return (head_dim % 32) == 0 ? (uint32_t) ((head_dim / 32) * 18) : 0u;
-    case PleFormat::Q5_0:
+    case static_cast<int>(kPleFormatQ4_1):
+        return (head_dim % 32) == 0 ? (uint32_t) ((head_dim / 32) * 20) : 0u;
+    case static_cast<int>(PleFormat::Q5_0):
         return (head_dim % 32) == 0 ? (uint32_t) ((head_dim / 32) * 22) : 0u;
-    case PleFormat::Q5_1:
+    case static_cast<int>(PleFormat::Q5_1):
         return (head_dim % 32) == 0 ? (uint32_t) ((head_dim / 32) * 24) : 0u;
-    case PleFormat::Q8_0:
+    case static_cast<int>(PleFormat::Q8_0):
         return (head_dim % 32) == 0 ? (uint32_t) ((head_dim / 32) * 34) : 0u;
-    case PleFormat::F8_E4M3:
+    case static_cast<int>(kPleFormatQ2_0):
+        return (head_dim % 64) == 0 ? (uint32_t) ((head_dim / 64) * 18) : 0u;
+    case static_cast<int>(PleFormat::F8_E4M3):
         return (uint32_t) head_dim;
-    case PleFormat::BF16:
+    case static_cast<int>(PleFormat::BF16):
         return (uint32_t) (head_dim * 2);
-    case PleFormat::NVFP4:
+    case static_cast<int>(PleFormat::NVFP4):
         return (head_dim % 16) == 0 ? (uint32_t) (head_dim / 2 + head_dim / 16) : 0u;
     default:
         return 0u;
@@ -339,6 +346,18 @@ uint32_t row_bytes_for(PleFormat fmt, int head_dim) {
 // ---------------------------------------------------------------------------------------------------
 // THE FORMAT TABLE (see PleFormatInfo). One entry per table type; the block formats decode `head_dim/32` blocks of 32.
 namespace {
+void dequantize_q4_1_block(const uint8_t* block, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const float m = strata::fp16_to_fp32(strata::read_u16(block + 2));
+    const uint8_t* qs = block + 4;
+    for (int j = 0; j < 16; ++j) {
+        out[j] = (float) (qs[j] & 0x0F) * d + m;
+        out[j + 16] = (float) (qs[j] >> 4) * d + m;
+    }
+}
+void dequant_q2_0_n(const uint8_t* row, float /*scale*/, int head_dim, float* out) {
+    for (int b = 0; b < head_dim / 64; ++b) strata::dequantize_q2_0(row + (size_t) b * 18, out + b * 64);
+}
 template <void (*Block)(const uint8_t*, float*), int BlockBytes>
 void dequant_blocks_n(const uint8_t* row, float /*scale*/, int head_dim, float* out) {
     for (int b = 0; b < head_dim / 32; ++b) Block(row + (size_t) b * BlockBytes, out + b * 32);
@@ -369,25 +388,36 @@ const PleFormatInfo kPleFormats[] = {
     {PleFormat::BF16, "BF16", "BF16", PLE_ROW_BYTES_BF16, false, dequant_bf16, dequant_bf16_n},
     // NVFP4 x16 (NVIDIA's Qwen3.8-Flash-Next-FP4-Local, tools/nvfp4_local_pack.py ple): 90-byte rows @160 / 72-byte @128
     {PleFormat::NVFP4, "NVFP4", "I8", PLE_ROW_BYTES_NVFP4, true, dequant_nvfp4, dequant_nvfp4_n},
+    // Q4_1 (type 3): 100-byte rows @160 / 80-byte @128 (20-byte blocks: fp16 d, fp16 m, 16 nibble bytes)
+    {kPleFormatQ4_1, "Q4_1", "Q4_1", (PLE_HEAD_DIM / 32) * 20, false, dequant_blocks<dequantize_q4_1_block, 20>, dequant_blocks_n<dequantize_q4_1_block, 20>},
 };
 constexpr int kPleFormatCount = (int) (sizeof kPleFormats / sizeof kPleFormats[0]);
+// Q2_0 (type 42): 64-element blocks (18 B/block), valid for 64-aligned head_dim (e.g. Qwen4-35B-A3B head_dim=128 -> 36 B/row).
+// Kept outside kPleFormats[] because PLE_HEAD_DIM=160 is not divisible by QK2_0=64.
+const PleFormatInfo kPleFormatQ2_0Info = {
+    kPleFormatQ2_0, "Q2_0", "Q2_0", 0u, false, nullptr, dequant_q2_0_n};
 }  // namespace
 
 const PleFormatInfo* ple_formats() { return kPleFormats; }
 int ple_format_count() { return kPleFormatCount; }
-const PleFormatInfo& ple_format_info(PleFormat f) { return kPleFormats[(int) f]; }
+const PleFormatInfo& ple_format_info(PleFormat f) {
+    if (f == kPleFormatQ2_0) return kPleFormatQ2_0Info;
+    return kPleFormats[(int) f];
+}
 const PleFormatInfo* ple_format_for_type(const char* gguf_type_name) {
     for (const PleFormatInfo& f : kPleFormats)
         if (std::strcmp(f.gguf_type, gguf_type_name) == 0) return &f;
+    if (std::strcmp(gguf_type_name, "Q2_0") == 0) return &kPleFormatQ2_0Info;
     return nullptr;
 }
 std::string ple_format_list() {
     std::string out;
     for (int i = 0; i < kPleFormatCount; ++i) {
         const PleFormatInfo& f = kPleFormats[i];
-        if (i > 0) out += i + 1 == kPleFormatCount ? " or " : ", ";
+        if (i > 0) out += ", ";
         out += std::strcmp(f.gguf_type, "I8") == 0 ? (f.id == PleFormat::NVFP4 ? "NVFP4 (I8)" : "FP8 (I8)") : f.name;
     }
+    out += " or Q2_0";
     return out;
 }
 

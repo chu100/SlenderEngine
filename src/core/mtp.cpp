@@ -48,7 +48,9 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 #include "strata/platform/cpu_relax.hpp"
 
@@ -405,10 +407,82 @@ bool mtp_mmvq_il_on() {
     return on;
 }
 
+// Padded (512, 10) staging buffer for native_route_resident on smaller MoE shapes such as Qwen4 (256 experts, top-8):
+// native_route_resident's kernel is fixed at 512 x 10, so slots [n_expert, n_expert + (10 - K)) carry sentinel logits
+// (-1e30f -> expf(-1e30f - m) == 0 exact, no NaN/Inf) and resident dummy ids [K..9], while [n_expert + (10 - K), 512)
+// are marked non-resident (-1).  All D2D copies are async on cs_ and CUDA-graph-capturable; Flash-Next (512, 10) never
+// allocates or touches this path.
+struct RrPadBuf {
+    uint8_t* base = nullptr;
+    float* logits = nullptr;
+    int32_t* res = nullptr;
+    int32_t* ids = nullptr;
+    float* w = nullptr;
+};
+std::mutex& rr_pad_mu() {
+    static std::mutex m;
+    return m;
+}
+std::unordered_map<const MtpDrafter*, RrPadBuf>& rr_pad_map() {
+    static std::unordered_map<const MtpDrafter*, RrPadBuf> m;
+    return m;
+}
+void rr_pad_free(const MtpDrafter* self) {
+    RrPadBuf b;
+    {
+        std::lock_guard<std::mutex> lk(rr_pad_mu());
+        auto& m = rr_pad_map();
+        const auto it = m.find(self);
+        if (it == m.end()) return;
+        b = it->second;
+        m.erase(it);
+    }
+    if (b.base) cudaFree(b.base);
+}
+bool rr_pad_init(const MtpDrafter* self, int n_expert, int k) {
+    rr_pad_free(self);
+    constexpr size_t kLogitsOff = 0;
+    constexpr size_t kResOff = 512 * sizeof(float);            // 2048
+    constexpr size_t kIdsOff = kResOff + 512 * sizeof(int32_t); // 4096
+    constexpr size_t kWOff = kIdsOff + 64;                      // 4160
+    constexpr size_t kTotal = kWOff + 64;                       // 4224
+    uint8_t* dev = nullptr;
+    if (cudaMalloc((void**) &dev, kTotal) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::vector<uint8_t> host(kTotal, 0);
+    auto* hl = reinterpret_cast<float*>(host.data() + kLogitsOff);
+    auto* hr = reinterpret_cast<int32_t*>(host.data() + kResOff);
+    auto* hi = reinterpret_cast<int32_t*>(host.data() + kIdsOff);
+    for (int i = 0; i < 512; ++i) { hl[i] = -1e30f; hr[i] = -1; }
+    for (int j = 0; j < 10 - k; ++j) {
+        hr[n_expert + j] = 0;         // resident dummy so route_resident_k never swaps or picks it
+        hi[k + j] = n_expert + j;
+    }
+    if (cudaMemcpy(dev, host.data(), kTotal, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(dev);
+        return false;
+    }
+    RrPadBuf b{dev, reinterpret_cast<float*>(dev + kLogitsOff), reinterpret_cast<int32_t*>(dev + kResOff),
+               reinterpret_cast<int32_t*>(dev + kIdsOff), reinterpret_cast<float*>(dev + kWOff)};
+    std::lock_guard<std::mutex> lk(rr_pad_mu());
+    rr_pad_map()[self] = b;
+    return true;
+}
+RrPadBuf rr_pad_get(const MtpDrafter* self) {
+    std::lock_guard<std::mutex> lk(rr_pad_mu());
+    const auto& m = rr_pad_map();
+    const auto it = m.find(self);
+    return it == m.end() ? RrPadBuf{} : it->second;
+}
+
 }  // namespace
 
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
+    rr_pad_free(this);
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
@@ -1227,6 +1301,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             }
         }
 #endif
+    }
+    if (g.n_expert < 512 && ss.k < 10 &&
+        strata::kernels::native_router_topk_supported((int) g.n_expert, (int) ss.k) &&
+        g.n_expert + (10 - ss.k) <= 512) {
+        (void) rr_pad_init(this, (int) g.n_expert, (int) ss.k);
     }
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     if (shared != nullptr) {
@@ -2252,7 +2331,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);   // #783 PR-f
     try {
         // ---- dense attention over every cell
-        native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        if (mtp_mmvq_il_on() && native_mmvq_il_supported(wt_q_proj, T, (int) (NH * 2 * HD)))
+            native_mmvq_il(wt_q_proj, wp_q_proj, xq_, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        else
+            native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         // all T tokens' q rows at once (the rows of token t sit at pos[t * NH ..], so row r reads pos[r])
         if (fuse_nr) {
             native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
@@ -2280,7 +2362,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         g_mp.stamp(6, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
-        native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        if (mtp_mmvq_il_on() && native_mmvq_il_supported(wt_o_proj, T, (int) N))
+            native_mmvq_il(wt_o_proj, wp_o_proj, xq_, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        else
+            native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         g_mp.stamp(7, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
         const bool qfuse_hc = mtp_qfuse_hc_on();
@@ -2373,10 +2458,36 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         }
-        if (rr_res_ != nullptr && rr_margin_ > 0.0f && g.n_expert == 512 && K == 10) {
-            try {
-                native_route_resident(logits_, ids_, w_, rr_res_, T, rr_margin_, rr_lo_, rr_hi_, nullptr, cs);
-            } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
+        if (rr_res_ != nullptr && rr_margin_ > 0.0f) {
+            if (g.n_expert == 512 && K == 10) {
+                try {
+                    native_route_resident(logits_, ids_, w_, rr_res_, T, rr_margin_, rr_lo_, rr_hi_, nullptr, cs);
+                } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
+            } else if (T == 1 && native_router_topk_supported((int) g.n_expert, (int) K) &&
+                       g.n_expert < 512 && K < 10 && g.n_expert + (10 - K) <= 512) {
+                const int eff_lo = std::max(0, rr_lo_);
+                const int eff_hi = std::min(rr_hi_, (int) K - 1);
+                if (eff_lo <= eff_hi) {
+                    const RrPadBuf pad = rr_pad_get(this);
+                    if (pad.base != nullptr) {
+                        try {
+                            if (cudaMemcpyAsync(pad.logits, logits_, (size_t) g.n_expert * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+                                cudaMemcpyAsync(pad.res, rr_res_, (size_t) g.n_expert * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+                                cudaMemcpyAsync(pad.ids, ids_, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+                                cudaMemcpyAsync(pad.w, w_, (size_t) K * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                                err = "mtp route-resident: staging copy failed";
+                                return false;
+                            }
+                            native_route_resident(pad.logits, pad.ids, pad.w, pad.res, T, rr_margin_, eff_lo, eff_hi, nullptr, cs);
+                            if (cudaMemcpyAsync(ids_, pad.ids, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+                                cudaMemcpyAsync(w_, pad.w, (size_t) K * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                                err = "mtp route-resident: writeback copy failed";
+                                return false;
+                            }
+                        } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
+                    }
+                }
+            }
         }
         g_mp.stamp(9, cs);
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) blob_bytes_, grp_ptr_,
@@ -2461,8 +2572,15 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         const bool has_dhead = dhead_ != nullptr;
         const bool has_dvocab = dvocab_ != nullptr;
         const int64_t nv = has_dhead ? n_dvocab_ : n_vocab_;
-        native_mmvq(has_dhead ? dhead_type_ : head_->type(), has_dhead ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        const int htype = has_dhead ? dhead_type_ : head_->type();
+        const void* const hweights = has_dhead ? dhead_ : head_->weights();
+        if (mtp_mmvq_il_on() && native_mmvq_il_supported(htype, T, (int) nv)) {
+            uint8_t* const xil = xq_ + mtp_xq_il_offset(g);
+            if (T >= 2) native_q8_1_interleave(xq_, xil, (int) N, T, cs);
+            native_mmvq_il(htype, hweights, xq_, T >= 2 ? xil : xq_, head_logits_, (int) N, (int) nv, T, cs);
+        } else {
+            native_mmvq(htype, hweights, xq_, head_logits_, (int) N, (int) nv, T, cs);
+        }
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft

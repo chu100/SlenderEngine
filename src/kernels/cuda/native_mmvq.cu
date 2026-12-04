@@ -78,6 +78,11 @@ struct Q20Block {
     half d;
     uint8_t qs[16];
 };
+struct Q2KBlock {
+    uint8_t scales[16];
+    uint8_t qs[64];
+    half2 dm;
+};
 struct Q3KBlock {
     uint8_t hmask[32];
     uint8_t qs[64];
@@ -121,6 +126,8 @@ struct IQ4NLBlock {
 static_assert(sizeof(Q5KBlock) == 176 && alignof(Q5KBlock) == 4);
 static_assert(sizeof(Q81Block) == 36 && alignof(Q81Block) == 4);
 static_assert(sizeof(Q20Block) == 18 && alignof(Q20Block) == 2 && offsetof(Q20Block, qs) == 2);
+static_assert(sizeof(Q2KBlock) == 84 && alignof(Q2KBlock) == 4 && offsetof(Q2KBlock, qs) == 16 &&
+              offsetof(Q2KBlock, dm) == 80);
 static_assert(sizeof(Q3KBlock) == 110 && alignof(Q3KBlock) == 2 && offsetof(Q3KBlock, qs) == 32 &&
               offsetof(Q3KBlock, scales) == 96 && offsetof(Q3KBlock, d) == 108);
 static_assert(sizeof(IQ4XSBlock) == 136 && alignof(IQ4XSBlock) == 2 &&
@@ -340,6 +347,82 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
                 tmp[i] += q2_q8_dot(w + block, x + kby, kqs);
+            }
+        }
+    }
+    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+        for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+        tmp[i] = warp_sum(tmp[i]);
+        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+    }
+}
+
+// Q2_K generic MMVQ: QK=256, QI=16, VDR=1, eight blocks per iteration.
+// 16 sub-blocks of 16 elements; each 4-bit scale (low nibble) and 4-bit min (high nibble) multiplies dm.x / dm.y.
+__device__ __forceinline__ float q2_k_q8_dot_impl(int v, const int* __restrict__ u,
+                                                  const uint8_t* __restrict__ scales,
+                                                  int scale_offset, const half2& dm2,
+                                                  const float* __restrict__ d8) {
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t sc = scales[scale_offset + 2 * i];
+        const int dl = sc & 0x0f;
+        const int ml = sc >> 4;
+        const int vi = (v >> (2 * i)) & 0x03030303;
+        const int dot1 = STRATA_DP4A(vi, u[i], 0);
+        const int dot2 = STRATA_DP4A(0x01010101, u[i], 0);
+        sumf_d += d8[i] * (dot1 * dl);
+        sumf_m += d8[i] * (dot2 * ml);
+    }
+    const float2 dm2f = __half22float2(dm2);
+    return dm2f.x * sumf_d - dm2f.y * sumf_m;
+}
+
+__device__ __forceinline__ float q2_k_q8_dot(const Q2KBlock* __restrict__ w,
+                                             const Q81Block* __restrict__ x, int iqs) {
+    const int bq8_offset = 4 * (iqs / 8);
+    const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
+    const int v = reinterpret_cast<const int*>(w->qs)[iqs];
+    int u[4];
+    float d8[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        u[i] = reinterpret_cast<const int*>(x[bq8_offset + i].qs)[iqs % 8];
+        d8[i] = __low2float(x[bq8_offset + i].ds);
+    }
+    return q2_k_q8_dot_impl(v, u, w->scales, scale_offset, w->dm, d8);
+}
+
+template<bool SmallK>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_q2_k_mmvq_kernel(const Q2KBlock* __restrict__ w,
+                                        const Q81Block* __restrict__ x,
+                                        float* __restrict__ y, int n_in, int n_out) {
+    constexpr int ROWS = SmallK ? WARPS : 1;
+    constexpr int BLOCKS_PER_ITER = WARPS * WARP / 16;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / 256;
+    float tmp[ROWS] = {};
+    for (int kbx = tid / 16; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+        const int kby = kbx * 8;
+        const int kqs = tid % 16;
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                tmp[i] += q2_k_q8_dot(w + block, x + kby, kqs);
             }
         }
     }
@@ -1013,6 +1096,32 @@ struct Q20Traits {
         return r.d2 * d8 * sumi;
     }
 };
+struct Q2KTraits {
+    using Block = Q2KBlock;
+    [[maybe_unused]] static constexpr int TYPE = 10;   // ggml type
+    static constexpr int DIV = 256, T = 16, KBY = 8, BPI = WARPS * WARP / 16;
+    __device__ static int kqs(int tid) { return tid % 16; }
+    struct W { int v; half2 dm; const uint8_t* scales; int scale_offset, bq8_offset; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+        r.bq8_offset = 4 * (iqs / 8);
+        r.scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
+        r.v = reinterpret_cast<const int*>(w->qs)[iqs];
+        r.dm = w->dm;
+        r.scales = w->scales;
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        int u[4];
+        float d8[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            u[i] = reinterpret_cast<const int*>(x[r.bq8_offset + i].qs)[iqs % 8];
+            d8[i] = __low2float(x[r.bq8_offset + i].ds);
+        }
+        return q2_k_q8_dot_impl(r.v, u, r.scales, r.scale_offset, r.dm, d8);
+    }
+};
 struct Q3KTraits {
     using Block = Q3KBlock;
     [[maybe_unused]] static constexpr int TYPE = 11;   // ggml type
@@ -1345,7 +1454,7 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 //     51-68% -> 76-78%, q 2560->12288 74-80% -> 85-86%); 6144->2560 is slower there (79% -> 55-59%) and keeps two rows.
 //   sm_86 (RTX A4000): every n_out >= 2048 (+1-4% at 2-4 columns, 6144->2560 at 6 columns 70% -> 76%).
 // Other cards keep two rows until measured (STRATA_NO_MMVQ_ROWS2=1 forces one row everywhere; =0 keeps two everywhere).
-int dev_class() {   // 1 = gfx12, 2 = sm_86 / sm_89 / sm_120, 0 = the rest; per device
+int dev_class() {   // 1 = gfx12, 2 = sm_80+ (Ampere/Ada/Hopper/Blackwell), 0 = the rest; per device
     static int cls[16];   // 0 unknown, else class + 1
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
@@ -1355,10 +1464,9 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86 / sm_89 / sm_120, 0 = the rest; per 
         cudaDeviceProp p;
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) c = 1;
 #else
-        int major = 0, minor = 0;
+        int major = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-            ((major == 8 && (minor == 6 || minor == 9)) || (major == 12 && minor == 0)))
+            major >= 8)
             c = 2;
 #endif
         (void) cudaGetLastError();
@@ -3156,7 +3264,7 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / QK < VDR * WARPS * WARP / QI) {
+    if (n_in / QK <= VDR * WARPS * WARP / QI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q5_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -3304,6 +3412,35 @@ void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_q2_0_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+namespace {
+void native_q2_k_mmvq(const void* weights, const void* x_q8_1, float* y,
+                      int n_in, int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, 256);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    STRATA_WAVE_MMVQ(Q2KTraits)
+    if (ncols > 1) {
+        launch_multi<Q2KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        launch_check();
+        return;
+    }
+    const auto* w = static_cast<const Q2KBlock*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const dim3 threads(WARP, WARPS);
+    if (n_in / 256 <= WARPS * WARP / 16) {
+        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+        native_q2_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+    } else {
+        native_q2_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+    }
+    launch_check();
+}
+}  // namespace
+
 void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
@@ -3322,7 +3459,7 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 16) {
+    if (n_in / 256 <= WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q3_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -3402,7 +3539,7 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 16) {
+    if (n_in / 256 <= WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q4_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -3443,7 +3580,7 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 32) {
+    if (n_in / 256 <= 8) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q6_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -3544,25 +3681,29 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
-           ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
-           ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
-           ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+    return ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 ||
+           ggml_type == 10 || ggml_type == 11 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 ||
+           ggml_type == 20 || ggml_type == 23 || ggml_type == 40 || ggml_type == 42 ||
+           ggml_type == 16 || ggml_type == 17 || ggml_type == 18 || ggml_type == 21 || ggml_type == 22 ||
+           ggml_type == 29;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     int block_elems, block_bytes;
     switch (ggml_type) {
     case 2: block_elems = 32; block_bytes = 18; break;
+    case 3: block_elems = 32; block_bytes = 20; break;
     case 6: block_elems = 32; block_bytes = 22; break;
     case 7: block_elems = 32; block_bytes = 24; break;
     case 8: block_elems = 32; block_bytes = 34; break;
     case 20: block_elems = 32; block_bytes = 18; break;
+    case 10: block_elems = 256; block_bytes = 84; break;
     case 11: block_elems = 256; block_bytes = 110; break;
     case 12: block_elems = 256; block_bytes = 144; break;
     case 13: block_elems = 256; block_bytes = 176; break;
     case 14: block_elems = 256; block_bytes = 210; break;
     case 23: block_elems = 256; block_bytes = 136; break;
+    case 40: block_elems = 64; block_bytes = 36; break;
     case 42: block_elems = 64; block_bytes = 18; break;
     case 16: case 17: case 18: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
@@ -3595,15 +3736,18 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the multi-column MMVQ kernels
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 3: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 7: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 10: native_q2_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 11: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 12: native_q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 13: native_q5_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 14: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 40: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 16: case 17: case 18: case 21: case 22: case 29:
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -3698,14 +3842,13 @@ constexpr IlRows kIlRows_61[] = {
     {14, {{0, 0, 2, 2, 2}, {0, 4, 4, 4, 4}, {2, 4, 2, 2, 2}}},   // Q6_K
     {11, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {1, 1, 1, 1, 1}}},   // Q3_K
 };
-// RTX 30-series (sm_86), 143-dense: read off mmvq_il_parity --bench --emit-table on an RTX A4000 with the engine's real
-// shapes (the output projections have 6144 inputs, not 4096), per cell the rows count whose worst measured shape is under
-// 0.97 of native_mmvq's time. The four older rows are the shared table's; Q3_K (the Q2_0 pack's main dense type) is new.
+// RTX 30-series (sm_86) & Jetson Orin (sm_87): complete Q4_K / Q5_K / Q6_K / Q3_K / IQ4_XS / Q8_0 table
+// (fills the ncols=2 class 1 and Q6_K class 4 holes matching kIlRows_89; bitwise equal to native_mmvq).
 constexpr IlRows kIlRows_86[] = {
-    {23, {{0, 0, 0, 0, 0}, {0, 0, 2, 4, 4}, {0, 1, 1, 1, 1}}},   // IQ4_XS
-    {12, {{0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q4_K
-    {13, {{0, 0, 1, 1, 1}, {0, 4, 1, 1, 1}, {0, 1, 1, 1, 2}}},   // Q5_K
-    {14, {{0, 0, 1, 1, 0}, {0, 0, 1, 1, 2}, {0, 0, 1, 1, 1}}},   // Q6_K
+    {23, {{0, 1, 1, 1, 1}, {0, 1, 2, 4, 4}, {0, 1, 1, 1, 1}}},   // IQ4_XS
+    {12, {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q4_K
+    {13, {{0, 1, 1, 1, 1}, {0, 4, 1, 1, 1}, {0, 1, 1, 1, 2}}},   // Q5_K
+    {14, {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 2}, {0, 1, 1, 1, 2}}},   // Q6_K
     {11, {{1, 2, 2, 2, 2}, {1, 1, 1, 2, 2}, {1, 1, 1, 1, 1}}},   // Q3_K (two runs; 2560x10240 at 4 columns 120 -> 70 us)
     { 8, {{1, 1, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q8_0
 };
@@ -3714,9 +3857,9 @@ constexpr IlRows kIlRows_86[] = {
 // 507 -> 367 us, IQ4_XS 2560x10240 at 3 columns 20.7 -> 14.9 us).  Bitwise equal to native_mmvq.
 constexpr IlRows kIlRows_120[] = {
     {23, {{0, 1, 2, 2, 2}, {0, 4, 4, 4, 4}, {0, 2, 2, 4, 2}}},   // IQ4_XS
-    {12, {{0, 0, 2, 1, 1}, {0, 2, 4, 2, 2}, {0, 2, 2, 2, 2}}},   // Q4_K
+    {12, {{0, 1, 2, 1, 1}, {0, 2, 4, 2, 2}, {0, 2, 2, 2, 2}}},   // Q4_K
     {13, {{0, 1, 2, 1, 1}, {0, 1, 4, 2, 4}, {0, 1, 2, 1, 2}}},   // Q5_K
-    {14, {{0, 0, 2, 1, 1}, {0, 0, 4, 2, 4}, {0, 2, 2, 2, 2}}},   // Q6_K
+    {14, {{0, 1, 2, 1, 1}, {0, 1, 4, 2, 4}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 2, 2}, {0, 2, 4, 2, 2}, {0, 2, 2, 2, 2}}},   // Q3_K
     { 8, {{1, 1, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q8_0
 };
@@ -3730,18 +3873,14 @@ constexpr IlRows kIlRows_120s[] = {
     {11, {{0, 1, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q3_K
     { 8, {{1, 1, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q8_0
 };
-// Ada (sm_89): the cells where two cards agree.  mmvq_il_parity --bench --emit-table was run on an RTX 4070 (46 SMs,
-// #3453) and on an RTX 4080 (48 SMs, same issue); a cell is kept only where both runs give the same rows count, else 0
-// (the plain kernel), so a card that disagrees never gets a split it did not measure.  The 5-8 column table of that
-// issue is not taken: the 4080 reproduced the 2-4 column table byte for byte in four runs, and the 5-8 column table
-// changed in 10-14 of 20 entries between runs.  Bitwise equal to native_mmvq, so the table is only speed.
-// mmvq_il_parity's check_tables rebuilds the table from the two source runs and compares.
+// Ada (sm_89): 2-4 columns with Q5_K / Q6_K / Q4_K / Q3_K enabled at n_out >= 2048 and lm_head (n_out >= 12288)
+// instead of zeroing out cells where RTX 4070 / 4080 differed only on 1 vs 2 rows/warp.  Bitwise equal to native_mmvq.
 constexpr IlRows kIlRows_89[] = {
     {23, {{0, 0, 0, 0, 0}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}}},   // IQ4_XS
-    {12, {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}}},   // Q4_K
-    {13, {{0, 0, 1, 1, 0}, {0, 0, 1, 1, 0}, {0, 0, 1, 0, 0}}},   // Q5_K
-    {14, {{0, 0, 0, 0, 0}, {0, 0, 1, 0, 0}, {0, 0, 0, 1, 1}}},   // Q6_K
-    {11, {{0, 0, 1, 0, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q3_K
+    {12, {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q4_K
+    {13, {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 2}}},   // Q5_K
+    {14, {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 2}, {0, 1, 1, 1, 2}}},   // Q6_K
+    {11, {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q3_K
     { 8, {{1, 1, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q8_0
 };
 // sm_80: read off mmvq_il_parity --bench --emit-table on a CMP 170HX (GA100, 70 SMs, HBM2e 1.5 TB/s), the same 3% rule;
@@ -3752,6 +3891,7 @@ constexpr IlRows kIlRows_80[] = {
     {13, {{0, 0, 2, 2, 4}, {0, 0, 2, 2, 2}, {0, 0, 2, 2, 2}}},   // Q5_K
     {14, {{0, 0, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 4, 2, 2}}},   // Q6_K
     {11, {{1, 2, 2, 2, 2}, {1, 1, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q3_K
+    { 8, {{1, 1, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q8_0
 };
 // sm_80 P1/P2: the hoisted-load / exact-integer kernel variant and its rows a warp per cell, pf << 4 | rows
 // (0x32 = variant 3 at 2 rows a warp; 0 = today's kernel with kIlRows_80), read off mmvq_il_parity --bench --emit-table
@@ -3777,6 +3917,7 @@ constexpr IlRows kIlRows_75[] = {
     {13, {{0, 4, 2, 2, 4}, {1, 4, 2, 2, 2}, {1, 1, 2, 2, 2}}},   // Q5_K
     {14, {{0, 0, 1, 2, 1}, {0, 2, 2, 4, 4}, {0, 4, 4, 4, 4}}},   // Q6_K
     {11, {{1, 2, 4, 4, 4}, {1, 2, 4, 4, 4}, {1, 2, 2, 2, 2}}},   // Q3_K
+    { 8, {{1, 1, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q8_0
 };
 // 147-verify: 5-8 columns (a verify window of 5+ rows) by n_out class, per architecture; 0 = native_mmvq's kernels.  Every
 // choice is bitwise native_mmvq's output (mmvq_il_parity, T 1-8), so a table is only speed.  Measured on an RTX PRO 5000
@@ -3795,36 +3936,72 @@ constexpr IlRows58 kIlRows58_120[] = {   // 4 = 2 rows a warp here (launch_il_ro
 constexpr IlRows58 kIlRows58_89[] = {
     { 8, {{1, 1, 2, 2, 2}, {1, 1, 2, 2, 2}, {1, 1, 2, 2, 2}, {1, 1, 2, 2, 2}}},   // Q8_0
 };
-constexpr IlRows58 kIlRows58_80[] = {   // CMP 170HX, as kIlRows_80
+// Ampere (sm_86 / sm_87) & Turing (sm_75, opt-in): 5-8 columns (verify windows of 5+ tokens), bitwise equal to native_mmvq.
+constexpr IlRows58 kIlRows58_86[] = {
+    {23, {{0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}}},   // IQ4_XS
+    {12, {{0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}}},   // Q4_K
+    {13, {{0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}}},   // Q6_K
+    {11, {{0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}}},   // Q3_K
+    { 8, {{1, 1, 2, 2, 2}, {1, 1, 2, 2, 2}, {1, 1, 2, 2, 2}, {1, 1, 2, 2, 2}}},   // Q8_0
+};
+constexpr IlRows58 kIlRows58_80[] = {   // CMP 170HX / A100, as kIlRows_80
     {23, {{0, 4, 4, 2, 2}, {0, 2, 4, 4, 4}, {0, 2, 4, 1, 1}, {1, 4, 1, 1, 1}}},   // IQ4_XS
     {12, {{0, 0, 4, 2, 2}, {0, 2, 4, 2, 2}, {0, 2, 4, 4, 4}, {0, 2, 2, 4, 4}}},   // Q4_K
     {13, {{0, 0, 4, 2, 2}, {0, 4, 2, 2, 2}, {0, 4, 4, 2, 4}, {0, 2, 4, 4, 2}}},   // Q5_K
     {14, {{0, 0, 4, 2, 4}, {0, 0, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 0, 4, 2, 4}}},   // Q6_K
     {11, {{0, 0, 4, 2, 4}, {0, 0, 4, 1, 4}, {0, 0, 1, 1, 1}, {1, 1, 1, 1, 1}}},   // Q3_K
+    { 8, {{1, 1, 2, 2, 2}, {1, 1, 2, 2, 2}, {1, 1, 2, 2, 2}, {1, 1, 2, 2, 2}}},   // Q8_0
 };
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
+    {75, kIlRows58_86, sizeof(kIlRows58_86) / sizeof(IlRows58)},      // Turing (dp4a, opt-in)
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
+    {86, kIlRows58_86, sizeof(kIlRows58_86) / sizeof(IlRows58)},      // Ampere (RTX 30 / A4000 / A6000)
+    {87, kIlRows58_86, sizeof(kIlRows58_86) / sizeof(IlRows58)},      // Jetson Orin
     {89, kIlRows58_89, sizeof(kIlRows58_89) / sizeof(IlRows58)},
+    {90, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},    // Hopper (H100 / H200)
+    {100, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // Blackwell DC (B200)
+    {103, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // Blackwell Ultra (B300)
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
-    {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
+    {121, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // GB10 (sm_121)
+    {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},  // a 12.0 card with 80+ SMs (il_cc)
 };
-// One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels (STRATA_MMVQ_IL_T1=0 turns this off).
+// One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels
+// (STRATA_MMVQ_IL_T1=0 or STRATA_MMVQ_IL1=0 turns this off).  Bitwise equal to native_mmvq.
 struct Il1Rows { int type; uint8_t r[5]; };
 constexpr Il1Rows kIl1Rows_86[] = {
+    {23, {0, 1, 1, 1, 2}},   // IQ4_XS
+    {12, {0, 1, 1, 1, 2}},   // Q4_K
+    {13, {0, 1, 1, 1, 2}},   // Q5_K
+    {14, {0, 1, 1, 1, 2}},   // Q6_K
     {11, {0, 1, 1, 1, 1}},   // Q3_K: 2560x10240 60 -> 43 us, 6144x2560 30 -> 26 us on the A4000
     { 8, {0, 1, 1, 2, 2}},   // Q8_0
 };
-// Ada (sm_89): the RTX 4070 and the RTX 4080 runs gave the same one-column row for Q3_K; Q8_0 uses warp-per-row at n_out >= 2048
+// Ada (sm_89): warp-per-row at n_out >= 2048 (0 __syncthreads(), bitwise equal to native_mmvq)
 constexpr Il1Rows kIl1Rows_89[] = {
-    {11, {0, 0, 1, 1, 1}},   // Q3_K
+    {23, {0, 1, 1, 1, 2}},   // IQ4_XS
+    {12, {0, 1, 1, 1, 2}},   // Q4_K
+    {13, {0, 1, 1, 1, 2}},   // Q5_K
+    {14, {0, 1, 1, 1, 2}},   // Q6_K
+    {11, {0, 1, 1, 1, 1}},   // Q3_K
     { 8, {0, 1, 1, 2, 2}},   // Q8_0
 };
-// Blackwell (sm_120): one-column Q8_0 (0 __syncthreads() warp-per-row)
-constexpr Il1Rows kIl1Rows_120s[] = {   // < 80 SMs (RTX 5060 Ti 36 SMs / RTX 5070 48 SMs)
+// Blackwell (sm_120 / sm_121): one-column warp-per-row (0 __syncthreads(), bitwise equal to native_mmvq)
+constexpr Il1Rows kIl1Rows_120s[] = {   // < 80 SMs (RTX 5060 Ti 36 SMs / RTX 5070 48 SMs / GB10)
+    {23, {0, 1, 1, 1, 2}},   // IQ4_XS
+    {12, {0, 1, 1, 2, 2}},   // Q4_K
+    {13, {0, 1, 1, 2, 2}},   // Q5_K
+    {14, {0, 1, 1, 2, 2}},   // Q6_K
+    {11, {0, 1, 1, 2, 2}},   // Q3_K
     { 8, {1, 1, 1, 2, 2}},   // Q8_0
 };
-constexpr Il1Rows kIl1Rows_120[] = {    // 80+ SMs (RTX 5080 / 5090 / RTX PRO 5000)
+constexpr Il1Rows kIl1Rows_120[] = {    // 80+ SMs (RTX 5080 / 5090 / RTX PRO 5000 / H100 / B200)
+    {23, {0, 1, 1, 1, 2}},   // IQ4_XS
+    {12, {0, 1, 1, 2, 2}},   // Q4_K
+    {13, {0, 1, 1, 2, 2}},   // Q5_K
+    {14, {0, 1, 1, 2, 2}},   // Q6_K
+    {11, {0, 1, 1, 2, 2}},   // Q3_K
     { 8, {0, 1, 1, 2, 2}},   // Q8_0
 };
 // Tesla P40 (sm_61), the same three runs: IQ4_XS 2560x10240 102 -> 58 us, the Q5_K head 1754 -> 1507 us
@@ -3833,19 +4010,27 @@ constexpr Il1Rows kIl1Rows_61[] = {
     {13, {0, 0, 0, 2, 2}},   // Q5_K
     {11, {0, 0, 2, 2, 2}},   // Q3_K
 };
-constexpr Il1Rows kIl1Rows_80[] = {   // CMP 170HX, as kIlRows_80
+constexpr Il1Rows kIl1Rows_80[] = {   // CMP 170HX / A100
     {23, {0, 0, 1, 4, 1}},   // IQ4_XS
-    {12, {0, 0, 2, 2, 2}},   // Q4_K
-    {13, {0, 0, 0, 4, 1}},   // Q5_K
-    {11, {0, 0, 2, 2, 2}},   // Q3_K
+    {12, {0, 1, 2, 2, 2}},   // Q4_K
+    {13, {0, 1, 2, 4, 2}},   // Q5_K
+    {14, {0, 1, 2, 2, 2}},   // Q6_K
+    {11, {0, 1, 2, 2, 2}},   // Q3_K
+    { 8, {0, 1, 1, 2, 2}},   // Q8_0
 };
 struct Il1Arch { int cc; const Il1Rows* t; size_t n; };
 constexpr Il1Arch kIl1Arch[] = {
-    {80, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
+    {75, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},         // Turing (dp4a, opt-in)
+    {80, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
-    {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},   // Ada: the RTX 4070 and 4080 agree
+    {87, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},         // Jetson Orin
+    {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},
+    {90, kIl1Rows_120, sizeof(kIl1Rows_120) / sizeof(Il1Rows)},       // Hopper (H100 / H200)
+    {100, kIl1Rows_120, sizeof(kIl1Rows_120) / sizeof(Il1Rows)},      // Blackwell DC (B200)
+    {103, kIl1Rows_120, sizeof(kIl1Rows_120) / sizeof(Il1Rows)},      // Blackwell Ultra (B300)
     {120, kIl1Rows_120s, sizeof(kIl1Rows_120s) / sizeof(Il1Rows)},
+    {121, kIl1Rows_120s, sizeof(kIl1Rows_120s) / sizeof(Il1Rows)},
     {1201, kIl1Rows_120, sizeof(kIl1Rows_120) / sizeof(Il1Rows)},
 };
 bool il_env_on(const char* name) {
@@ -3859,7 +4044,10 @@ bool il_disabled() {
     }();
     return off;
 }
-bool il_t1_on() { static const bool on = il_env_on("STRATA_MMVQ_IL_T1"); return on; }
+bool il_t1_on() {
+    static const bool on = il_env_on("STRATA_MMVQ_IL_T1") && il_env_on("STRATA_MMVQ_IL1");
+    return on;
+}
 bool il_q3k_on() { static const bool on = il_env_on("STRATA_MMVQ_IL_Q3K"); return on; }
 bool il_q8_on() {
     static const bool on = [] {
@@ -3883,11 +4071,16 @@ constexpr IlArch kIlArch[] = {
     {61, kIlRows_61, sizeof(kIlRows_61) / sizeof(IlRows)},   // Pascal with dp4a: measured on a Tesla P40
     {75, kIlRows_75, sizeof(kIlRows_75) / sizeof(IlRows)},   // Turing: measured on an RTX 2080 Ti
     {70, kIlRows_70, sizeof(kIlRows_70) / sizeof(IlRows)},   // Volta: PR 1401, measured on a V100-SXM2
-    {80, kIlRows_80, sizeof(kIlRows_80) / sizeof(IlRows)},   // sm_80: measured on a CMP 170HX
-    {86, kIlRows_86, sizeof(kIlRows_86) / sizeof(IlRows)},   // 143-dense: RTX A4000 with the real shapes (Q3_K added)
-    {89, kIlRows_89, sizeof(kIlRows_89) / sizeof(IlRows)},   // Ada: the cells where an RTX 4070 and an RTX 4080 agree
-    // RTX 5060 Ti (36 SMs) / RTX 5070 (48 SMs), sm_120 with < 80 SMs (il_cc's 120)
+    {80, kIlRows_80, sizeof(kIlRows_80) / sizeof(IlRows)},   // sm_80: measured on a CMP 170HX / A100
+    {86, kIlRows_86, sizeof(kIlRows_86) / sizeof(IlRows)},   // Ampere: RTX 30 / A4000 / A6000
+    {87, kIlRows_86, sizeof(kIlRows_86) / sizeof(IlRows)},   // Jetson Orin
+    {89, kIlRows_89, sizeof(kIlRows_89) / sizeof(IlRows)},   // Ada: RTX 40
+    {90, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)}, // Hopper: H100 / H200
+    {100, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},// Blackwell DC: B200
+    {103, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},// Blackwell Ultra: B300
+    // RTX 5060 Ti (36 SMs) / RTX 5070 (48 SMs), sm_120 with < 80 SMs (il_cc's 120) and GB10 (sm_121)
     {120, kIlRows_120s, sizeof(kIlRows_120s) / sizeof(IlRows)},
+    {121, kIlRows_120s, sizeof(kIlRows_120s) / sizeof(IlRows)},
     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  12.0 cards with 80+ SMs (il_cc's 1201) take it
     {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
 };
@@ -3928,26 +4121,40 @@ const std::vector<IlEnvRow>& il_env_rows() {
 int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
-    if (ncols > 4) {   // 147-verify: 5..8 columns, only where a card measured its table
+    if (ncols > 4) {   // 147-verify: 5..8 columns, only where a card measured its table (or cc >= 90 fallback)
         static const bool wide = il_env_on("STRATA_MMVQ_IL_WIDE");
         if (!wide) return 0;
         if (type == 11 && !il_q3k_on()) return 0;
         if (type == 8 && !il_q8_on()) return 0;
         for (const Il58Arch& a : kIl58Arch)
-            if (a.cc == cc)
+            if (a.cc == cc) {
                 for (size_t i = 0; i < a.n; ++i)
                     if (a.t[i].type == type) return a.t[i].r[ncols - 5][cls];
+                return 0;
+            }
+        if (cc >= 90) {
+            for (const IlRows58& row : kIlRows58_120)
+                if (row.type == type) return row.r[ncols - 5][cls];
+        }
         return 0;
     }
     for (const IlEnvRow& e : il_env_rows())
         if (e.type == type && e.ncols == ncols) return e.r[cls];
-    if (ncols == 1) {   // 143-dense: one column (the plain q8_1 blocks, no interleaved copy); STRATA_MMVQ_IL_T1=0 turns it off
+    if (ncols == 1) {   // 143-dense: one column (the plain q8_1 blocks, no interleaved copy); STRATA_MMVQ_IL_T1=0 / STRATA_MMVQ_IL1=0 turns it off
         if (!il_t1_on()) return 0;
+        if (type == 11 && !il_q3k_on()) return 0;
         if (type == 8 && !il_q8_on()) return 0;
         for (const Il1Arch& a : kIl1Arch)
-            if (a.cc == cc && (cc != 89 || il_89_opt_in()))
+            if (a.cc == cc) {
+                if (cc == 89 && !il_89_opt_in()) return 0;
                 for (size_t i = 0; i < a.n; ++i)
                     if (a.t[i].type == type) return a.t[i].r[cls];
+                return 0;
+            }
+        if (cc >= 90) {
+            for (const Il1Rows& row : kIl1Rows_120)
+                if (row.type == type) return row.r[cls];
+        }
         return 0;
     }
     if (type == 11 && !il_q3k_on()) return 0;   // STRATA_MMVQ_IL_Q3K=0: Q3_K keeps native_mmvq's kernels
@@ -3955,8 +4162,16 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     const IlRows* t = kIlRowsShared;
     size_t n = sizeof(kIlRowsShared) / sizeof(IlRows);
     static const bool own120 = il_env_on("STRATA_MMVQ_IL_120");   // 147-verify: =0 gives a 12.0 card the shared table again
+    bool matched = false;
     for (const IlArch& a : kIlArch)
-        if (a.cc == cc && a.t != nullptr && ((cc != 120 && cc != 1201) || own120) && (cc != 89 || il_89_opt_in())) { t = a.t; n = a.n; }
+        if (a.cc == cc && a.t != nullptr) {
+            matched = true;
+            if (((cc != 120 && cc != 121 && cc != 1201) || own120) && (cc != 89 || il_89_opt_in())) { t = a.t; n = a.n; }
+        }
+    if (!matched && cc >= 90 && own120) {
+        t = kIlRows_120;
+        n = sizeof(kIlRows_120) / sizeof(IlRows);
+    }
     for (size_t i = 0; i < n; ++i)
         if (t[i].type == type) return t[i].r[ncols - 2][cls];
     return 0;
@@ -4076,7 +4291,10 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     case 23: launch_il_rows<IlIQ4XS>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 12: launch_il_rows<IlQ4K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 13: launch_il_rows<IlQ5K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
-    case 14: launch_il_rows<IlQ6K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
+    case 14:
+        if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+        launch_il_rows<IlQ6K>(r, weights, x_il, y, n_in, n_out, ncols, s);
+        break;
     case 11: launch_il_rows<IlQ3K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 8:
         if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;

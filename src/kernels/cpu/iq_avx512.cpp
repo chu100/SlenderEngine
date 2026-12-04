@@ -59,6 +59,21 @@ int prefetch_ahead_bytes() {
     return p;
 }
 
+inline int clamped_prefetch(size_t row_bytes) {
+    const int p = prefetch_ahead_bytes();
+    if (p <= 0 || row_bytes == 0) return 0;
+    const size_t cap = row_bytes * 2;
+    return (size_t) p < cap ? p : (int) cap;
+}
+
+inline void prefetch_row_lines(const uint8_t* p, size_t bytes) {
+    if (bytes == 0) return;
+    const size_t n = bytes < 640 ? bytes : 640;
+    const uintptr_t first = (uintptr_t) p & ~(uintptr_t) 63;
+    const uintptr_t last = ((uintptr_t) p + n - 1) & ~(uintptr_t) 63;
+    for (uintptr_t a = first; a <= last; a += 64) _mm_prefetch((const char*) a, _MM_HINT_T0);
+}
+
 // lanes 0-7 -> s0, 8-15 -> s1, 16-23 -> s2, 24-31 -> s3 (int16 lanes of a maddubs result: two values each)
 inline __m512i scales4(int s0, int s1, int s2, int s3) {
     const __m512i idx = _mm512_set_epi16(3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -116,11 +131,13 @@ struct Iq3Tables {
 };
 // Filled only once the switch is on and the CPU check has passed: this file is compiled with AVX-512, and code run at load would
 // reach CPUs without it (#2324).  Trivial zero-initialized BSS + function-local static init on first use behind cpu_avx512_ok().
+// Default ON on AVX512-VBMI + VPOPCNTDQ CPUs (bit-exact 1.4-2.0x speedup on IQ3_XXS/IQ3_S); STRATA_IQ3_VBMI=0 opts out.
 Iq3Tables iq3t;
 bool vbmi3_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_IQ3_VBMI");
-        if (v == nullptr || std::atoi(v) == 0 || !cpu_vbmi_popcnt()) return false;
+        if (v != nullptr && v[0] != '\0' && std::atoi(v) == 0) return false;
+        if (!cpu_vbmi_popcnt()) return false;
         iq3t.init();
         return true;
     }();
@@ -328,7 +345,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         else accf[t] = _mm512_setzero_ps();
     }
     const __m512i zero = _mm512_setzero_si512();
-    const int pf = prefetch_ahead_bytes();
+    const int pf = clamped_prefetch((size_t) nblocks * Fmt<TY>::bytes);
     const bool use_vbmi3 = (TY == 18 || TY == 21) ? vbmi3_on() : false;
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt<TY>::bytes;
@@ -527,7 +544,7 @@ inline void row_dot_x(const uint8_t* row, int nblocks, const block_q8_K* const* 
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     const __m512i zero = _mm512_setzero_si512();
-    const int pf = prefetch_ahead_bytes();
+    const int pf = clamped_prefetch((size_t) nblocks * FmtX<TY>::bytes);
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * FmtX<TY>::bytes;
         if (pf > 0) {
@@ -577,7 +594,7 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
     ubuf.resize((size_t) (T < kTile ? T : kTile) * n);
     accb.resize((size_t) kRows * kTile * 8);
     const __m512i zero = _mm512_setzero_si512(), one8 = _mm512_set1_epi8(1), flip = _mm512_set1_epi8((char) 0x80);
-    const int pf = prefetch_ahead_bytes();
+    const int pf = clamped_prefetch(row_bytes);
     for (int t0 = 0; t0 < T; t0 += kTile) {
         const int tt = T - t0 < kTile ? T - t0 : kTile;
         const block_q8_K* y[kTile];
@@ -660,7 +677,7 @@ void rows_m(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, cons
     const __m256i mask = _mm256_set1_epi16(0x7), mone = _mm256_set1_epi16(1), mtwo8 = _mm256_set1_epi8(2);
     const __m256i scales_shift = _mm256_set_epi64x(9, 3, 6, 0);
     const __m512i zero = _mm512_setzero_si512();
-    const int pf = prefetch_ahead_bytes();
+    const int pf = clamped_prefetch(rb);
     // the 32 scale words a 64-weight step (8 each of chunks 4 it .. 4 it + 3) out of the 16 decoded scales (their order: 4 e + j for
     // shift e, word j): one vpermw a step instead of two vpshufb + adds + an insert
     __m512i sidx[4];
@@ -749,6 +766,162 @@ void rows_m_nt(int nt, const uint8_t* w, size_t rb, int n, const void* const* ac
     }
 }
 
+void gu_rows_m_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                  float* const* ff, int r0, int r1) {
+    const int nb = n / QK_K;
+    static thread_local std::vector<int16_t> pre;
+    for (int t0 = 0; t0 < nt; t0 += 6) {
+        const int k = nt - t0 < 6 ? nt - t0 : 6;
+        const block_q8_K* y[6];
+        const int16_t* P[6];
+        pre.resize((size_t) k * n);
+        for (int t = 0; t < k; ++t) {
+            y[t] = (const block_q8_K*) act[t0 + t];
+            iq1m_pre(y[t], nb, pre.data() + (size_t) t * n);
+            P[t] = pre.data() + (size_t) t * n;
+        }
+        float gbuf[6][64], ubuf[6][64];
+        float* gp[6] = {gbuf[0], gbuf[1], gbuf[2], gbuf[3], gbuf[4], gbuf[5]};
+        float* up[6] = {ubuf[0], ubuf[1], ubuf[2], ubuf[3], ubuf[4], ubuf[5]};
+        for (int c0 = r0; c0 < r1; c0 += 64) {
+            const int cn = r1 - c0 < 64 ? r1 - c0 : 64;
+            const uint8_t* gb = blob + (size_t) c0 * gu_row;
+            const uint8_t* ub = blob + up_off + (size_t) c0 * gu_row;
+            switch (k) {
+                case 1: rows_m<1>(gb, gu_row, n, y, P, gp, 0, cn); rows_m<1>(ub, gu_row, n, y, P, up, 0, cn); break;
+                case 2: rows_m<2>(gb, gu_row, n, y, P, gp, 0, cn); rows_m<2>(ub, gu_row, n, y, P, up, 0, cn); break;
+                case 3: rows_m<3>(gb, gu_row, n, y, P, gp, 0, cn); rows_m<3>(ub, gu_row, n, y, P, up, 0, cn); break;
+                case 4: rows_m<4>(gb, gu_row, n, y, P, gp, 0, cn); rows_m<4>(ub, gu_row, n, y, P, up, 0, cn); break;
+                case 5: rows_m<5>(gb, gu_row, n, y, P, gp, 0, cn); rows_m<5>(ub, gu_row, n, y, P, up, 0, cn); break;
+                default: rows_m<6>(gb, gu_row, n, y, P, gp, 0, cn); rows_m<6>(ub, gu_row, n, y, P, up, 0, cn); break;
+            }
+            for (int r = 0; r < cn; ++r)
+                for (int t = 0; t < k; ++t) {
+                    const float gv = gbuf[t][r];
+                    ff[t0 + t][c0 + r] = (gv / (1.f + std::exp(-gv))) * ubuf[t][r];
+                }
+        }
+    }
+}
+
+// ---- IQ4_NL (20) x Q8_0: 2 blocks (64 weights) per ZMM step via vpshufb + vpdpbusd, clamped/hoisted prefetch.
+template <int NT>
+inline void iq4nl_row_dot(const block_iq4_nl* x, int nb, size_t row_bytes, const block_q8_0* const* y, float* res) {
+    const __m512i lut512 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
+    const __m128i lut128 = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    const __m512i zero512 = _mm512_setzero_si512();
+    const __m256i zero256 = _mm256_setzero_si256();
+    const int pf = row_bytes > 512 ? clamped_prefetch(row_bytes) : 0;
+    __m512 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_ps();
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        if (pf > 0 && (ib & 3) == 0) _mm_prefetch((const char*) &x[ib] + pf, _MM_HINT_T0);
+        const __m128i b0 = _mm_loadu_si128((const __m128i*) x[ib].qs);
+        const __m128i b1 = _mm_loadu_si128((const __m128i*) x[ib + 1].qs);
+        const __m256i n0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b0, m4)),
+                                                   _mm_and_si128(_mm_srli_epi16(b0, 4), m4), 1);
+        const __m256i n1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b1, m4)),
+                                                   _mm_and_si128(_mm_srli_epi16(b1, 4), m4), 1);
+        const __m512i nib512 = _mm512_inserti64x4(_mm512_castsi256_si512(n0), n1, 1);
+        const __m512i w512 = _mm512_shuffle_epi8(lut512, nib512);
+        const __m512i aw = _mm512_abs_epi8(w512);
+        const __mmask64 wneg = _mm512_movepi8_mask(w512);
+        const float d0 = h2f(x[ib].d);
+        const float d1 = h2f(x[ib + 1].d);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0& y0 = y[t][ib];
+            const block_q8_0& y1 = y[t][ib + 1];
+            const __m512i qy = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y0.qs)),
+                _mm256_loadu_si256((const __m256i*) y1.qs), 1);
+            const __m512i sy = _mm512_mask_sub_epi8(qy, wneg, zero512, qy);
+            const __m512i p32 = _mm512_dpbusd_epi32(zero512, aw, sy);
+            const __m512 dv = _mm512_insertf32x8(
+                _mm512_castps256_ps512(_mm256_set1_ps(d0 * h2f(y0.d))),
+                _mm256_set1_ps(d1 * h2f(y1.d)), 1);
+            acc[t] = _mm512_fmadd_ps(dv, _mm512_cvtepi32_ps(p32), acc[t]);
+        }
+    }
+    __m256 sum256[NT];
+    for (int t = 0; t < NT; ++t)
+        sum256[t] = _mm256_add_ps(_mm512_castps512_ps256(acc[t]), _mm512_extractf32x8_ps(acc[t], 1));
+    if (ib < nb) {
+        const __m128i b = _mm_loadu_si128((const __m128i*) x[ib].qs);
+        const __m256i w256 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(b, m4))),
+            _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(b, 4), m4)), 1);
+        const __m256i aw = _mm256_abs_epi8(w256);
+        const __mmask32 wneg = _mm256_movepi8_mask(w256);
+        const float d = h2f(x[ib].d);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0& yt = y[t][ib];
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) yt.qs);
+            const __m256i sy = _mm256_mask_sub_epi8(qy, wneg, zero256, qy);
+            const __m256i p32 = _mm256_dpbusd_epi32(zero256, aw, sy);
+            sum256[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * h2f(yt.d)), _mm256_cvtepi32_ps(p32), sum256[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum8_ggml(sum256[t]);
+}
+
+void iq4nl_row_tile(const block_iq4_nl* x, int nb, size_t row_bytes, const block_q8_0* const* y, int k, float* res) {
+    switch (k) {
+        case 1: iq4nl_row_dot<1>(x, nb, row_bytes, y, res); break;
+        case 2: iq4nl_row_dot<2>(x, nb, row_bytes, y, res); break;
+        case 3: iq4nl_row_dot<3>(x, nb, row_bytes, y, res); break;
+        case 4: iq4nl_row_dot<4>(x, nb, row_bytes, y, res); break;
+        case 5: iq4nl_row_dot<5>(x, nb, row_bytes, y, res); break;
+        case 6: iq4nl_row_dot<6>(x, nb, row_bytes, y, res); break;
+        case 7: iq4nl_row_dot<7>(x, nb, row_bytes, y, res); break;
+        default: iq4nl_row_dot<8>(x, nb, row_bytes, y, res); break;
+    }
+}
+
+void iq4nl_gu_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                 float* const* ff, int r0, int r1) {
+    const int nb = n / QK4_NL;
+    const bool pf_on = prefetch_ahead_bytes() > 0;
+    if (pf_on && r0 + 1 < r1) {
+        prefetch_row_lines(blob + (size_t) (r0 + 1) * gu_row, gu_row);
+        prefetch_row_lines(blob + up_off + (size_t) (r0 + 1) * gu_row, gu_row);
+    }
+    for (int r = r0; r < r1; ++r) {
+        if (pf_on && r + 2 < r1) {
+            prefetch_row_lines(blob + (size_t) (r + 2) * gu_row, gu_row);
+            prefetch_row_lines(blob + up_off + (size_t) (r + 2) * gu_row, gu_row);
+        }
+        for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
+            const block_q8_0* y[8];
+            for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) act[t0 + t];
+            float g[8], u[8];
+            iq4nl_row_tile((const block_iq4_nl*) (blob + (size_t) r * gu_row), nb, gu_row, y, k, g);
+            iq4nl_row_tile((const block_iq4_nl*) (blob + up_off + (size_t) r * gu_row), nb, gu_row, y, k, u);
+            for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+        }
+    }
+}
+
+void iq4nl_dot_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out,
+                  int r0, int r1) {
+    const int nb = n / QK4_NL;
+    const bool pf_on = prefetch_ahead_bytes() > 0;
+    if (pf_on && r0 + 1 < r1) prefetch_row_lines(w + (size_t) (r0 + 1) * row_bytes, row_bytes);
+    for (int r = r0; r < r1; ++r) {
+        if (pf_on && r + 2 < r1) prefetch_row_lines(w + (size_t) (r + 2) * row_bytes, row_bytes);
+        for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
+            const block_q8_0* y[8];
+            for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) act[t0 + t];
+            float s[8];
+            iq4nl_row_tile((const block_iq4_nl*) (w + (size_t) r * row_bytes), nb, row_bytes, y, k, s);
+            for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];
+        }
+    }
+}
+
 }  // namespace
 
 void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
@@ -757,9 +930,11 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         case 16: gu_rows_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 17: gu_rows_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 18: gu_rows_nt<18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 20: iq4nl_gu_nt(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 21: gu_rows_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22: gu_rows_nt<22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 23: gu_rows_nt<23, true>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 29: gu_rows_m_nt(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
     }
 }
@@ -781,9 +956,11 @@ void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         case 16: dot_rows_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 17: dot_rows_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 18: dot_rows_nt<18>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 20: iq4nl_dot_nt(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 21: dot_rows_nt<21>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 22: dot_rows_nt<22>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 23: dot_rows_nt<23, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 29: rows_m_nt(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;
     }
 }

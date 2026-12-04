@@ -169,8 +169,9 @@ def cpu() -> dict[str, Any]:
 
 
 def _windows_cores() -> tuple[int | None, bool]:
-    """(physical cores, hybrid) from GetLogicalProcessorInformationEx: hybrid when the cores have more than one
-    efficiency class (performance and efficiency cores)."""
+    """(physical cores, hybrid) from GetLogicalProcessorInformationEx: hybrid only when cores have more than one
+    efficiency class AND lower-class cores lack SMT (LTP_PC_SMT == 0), matching pool.cpp so AMD dual-CCD X3D CPUs
+    (7950X3D / 9950X3D, where both CCDs have SMT) are not misclassified as Intel-style P+E hybrid."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -183,15 +184,22 @@ def _windows_cores() -> tuple[int | None, bool]:
         if not k.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(size)):
             return None, False
         raw = bytes(buf.raw[:size.value])
-        classes, cores, offset = set(), 0, 0
+        entries: list[tuple[int, bool]] = []
+        offset = 0
         while offset + 10 <= len(raw):
             rel_size = int.from_bytes(raw[offset + 4:offset + 8], "little")
             if rel_size <= 0:
                 break
-            classes.add(raw[offset + 9])       # PROCESSOR_RELATIONSHIP.EfficiencyClass
-            cores += 1
+            has_smt = (raw[offset + 8] & 1) != 0   # PROCESSOR_RELATIONSHIP.Flags & LTP_PC_SMT
+            eff = raw[offset + 9]                  # PROCESSOR_RELATIONSHIP.EfficiencyClass
+            entries.append((eff, has_smt))
             offset += rel_size
-        return (cores or None), len(classes) > 1
+        if not entries:
+            return None, False
+        max_eff = max(eff for eff, _ in entries)
+        min_eff = min(eff for eff, _ in entries)
+        hybrid = (max_eff > min_eff) and any(eff < max_eff and not has_smt for eff, has_smt in entries)
+        return len(entries), hybrid
     except Exception:  # noqa: BLE001
         return None, False
 

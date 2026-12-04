@@ -1,5 +1,5 @@
-// src/kernels/cpu/kq_avx512.cpp - 512-bit AVX-512F/BW/VL/VNNI multi-token K-quant & Q8_0 expert rows
-// (Q4_K=12, Q5_K=13, Q6_K=14 against Q8_K activations; Q8_0=8 against Q8_0 activations),
+// src/kernels/cpu/kq_avx512.cpp - 512-bit AVX-512F/BW/VL/VNNI multi-token K-quant & legacy expert rows
+// (Q4_0=2, Q4_1=3, Q5_0=6, Q5_1=7, Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13, Q6_K=14),
 // 0-ULP BIT-EXACT against kq_avx2.cpp and ggml-cpu's AVX2 vec_dot for every token and group size.
 //
 // Each 64-weight step is unpacked once into a 512-bit ZMM register and accumulated across up to 8 tokens at a time
@@ -47,11 +47,39 @@ inline float half_at(const void* block, int i) {
     return h2f(h);
 }
 
+inline uint32_t u32_at(const void* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
 inline void prefetch_t0(const void* p) { _mm_prefetch((const char*) p, _MM_HINT_T0); }
 
-inline void prefetch_row_head(const uint8_t* p, size_t bytes) {
-    const size_t n = bytes < 256 ? bytes : 256;
-    for (size_t off = 0; off < n; off += 64) _mm_prefetch((const char*) (p + off), _MM_HINT_T0);
+// Prefetch full row bytes for short rows (e.g. Qwen4 FF=512: nb==2 makes intra-row `i + 2 < nb` dead;
+// Q4_K=288B, Q5_K=352B, Q6_K=420B, Q8_0=544B) and up to 640B of the head for longer rows.
+inline void prefetch_row_lines(const uint8_t* p, size_t bytes) {
+    if (bytes == 0) return;
+    const size_t n = bytes < 640 ? bytes : 640;
+    const uintptr_t first = (uintptr_t) p & ~(uintptr_t) 63;
+    const uintptr_t last = ((uintptr_t) p + n - 1) & ~(uintptr_t) 63;
+    for (uintptr_t a = first; a <= last; a += 64) _mm_prefetch((const char*) a, _MM_HINT_T0);
+}
+
+// Unpack two 16-byte nibble arrays (block ib and block ib+1) into 64 unsigned nibble bytes [lo0, hi0, lo1, hi1].
+inline __m512i unpack_nibbles_64(const uint8_t* qs0, const uint8_t* qs1, const __m128i m4) {
+    const __m128i t0 = _mm_loadu_si128((const __m128i*) qs0);
+    const __m128i t1 = _mm_loadu_si128((const __m128i*) qs1);
+    const __m256i b0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(t0, m4)),
+                                               _mm_and_si128(_mm_srli_epi16(t0, 4), m4), 1);
+    const __m256i b1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(t1, m4)),
+                                               _mm_and_si128(_mm_srli_epi16(t1, 4), m4), 1);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(b0), b1, 1);
+}
+
+inline __m256i unpack_nibbles_32(const uint8_t* qs, const __m128i m4) {
+    const __m128i t = _mm_loadu_si128((const __m128i*) qs);
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(t, m4)),
+                                   _mm_and_si128(_mm_srli_epi16(t, 4), m4), 1);
 }
 
 // Fold 16 int32 lanes (low 8 = even 32-weight half, high 8 = odd 32-weight half) into ggml AVX2's 8 int32 lanes.
@@ -72,9 +100,9 @@ inline float hsum_float_8(const __m256 x) {
 struct Kq512Tables {
     // Q4_K / Q5_K: chunk j in 0..3 -> int16 lanes 0..15 = scale[2*j], lanes 16..31 = scale[2*j + 1].
     alignas(64) int16_t q4_sc_idx[4][32];
-    // Q5_K: chunk j in 0..3 -> byte mask (1 << (2*j)) in low 32 bytes, (1 << (2*j + 1)) in high 32 bytes.
+    // Q5_K / Q3_K: chunk j in 0..3 -> byte mask (1 << (2*j)) in low 32 bytes, (1 << (2*j + 1)) in high 32 bytes.
     alignas(64) uint8_t q5_hb_mask[4][64];
-    // Q6_K: step s in 0..3 -> 8 copies each of scales[4*s + 0..3] across the 32 int16 lanes.
+    // Q6_K / Q3_K / Q2_K: step s in 0..3 -> 8 copies each of scales[4*s + 0..3] across the 32 int16 lanes.
     alignas(64) int16_t q6_sc_idx[4][32];
     // Q6_K high-bit masks and 16-bit lane shift counts for step A ([k+0, k+1]) and step B ([k+2, k+3]).
     alignas(64) uint8_t q6_hm_a[64];
@@ -115,6 +143,149 @@ struct Kq512Tables {
 };
 
 constexpr Kq512Tables kTab{};
+
+// ---- Q2_K (10) x Q8_K: 64 weights/step in ZMM, fold 512->256, exact ggml float FMA order (0-ULP bit-exact)
+template <int NT>
+void q2k_dot(const block_q2_K* x, int nb, const void* const* act, float* res) {
+    static_assert(sizeof(block_q2_K) == 84, "block_q2_K layout");
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m512i zero512 = _mm512_setzero_si512();
+    const block_q8_K* ybase[NT];
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) {
+        ybase[t] = (const block_q8_K*) act[t];
+        acc[t] = _mm256_setzero_ps();
+    }
+    for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            const char* pf = (const char*) &x[i + 2];
+            prefetch_t0(pf);
+            prefetch_t0(pf + 64);
+        }
+        const float xd = half_at((const uint8_t*) &x[i] + 80, 0);
+        const float xdmin = half_at((const uint8_t*) &x[i] + 80, 1);
+        const __m128i mins_and_scales = _mm_loadu_si128((const __m128i*) x[i].scales);
+        const __m128i scales8 = _mm_and_si128(mins_and_scales, m4);
+        const __m128i mins8 = _mm_and_si128(_mm_srli_epi16(mins_and_scales, 4), m4);
+        const __m256i mins = _mm256_cvtepi8_epi16(mins8);
+        const __m512i sc_base = _mm512_castsi256_si512(_mm256_cvtepi8_epi16(scales8));
+
+        // Exact ggml AVX2 order: accumulate -dmin * prod into acc BEFORE d * sumi.
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_K* y = &ybase[t][i];
+            const float dmin = -y->d * xdmin;
+            const __m256i prod = _mm256_madd_epi16(mins, _mm256_loadu_si256((const __m256i*) y->bsums));
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dmin), _mm256_cvtepi32_ps(prod), acc[t]);
+        }
+
+        __m512i sumi512[NT];
+        for (int t = 0; t < NT; ++t) sumi512[t] = zero512;
+
+        for (int j = 0; j < QK_K / 128; ++j) {
+            const __m256i q2bits = _mm256_loadu_si256((const __m256i*) (x[i].qs + 32 * j));
+            // Step A: values 128*j + 0..63 (bits 0..1 and 2..3)
+            const __m256i q2_0 = _mm256_and_si256(q2bits, m3);
+            const __m256i q2_1 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 2), m3);
+            const __m512i q2_a = _mm512_inserti64x4(_mm512_castsi256_si512(q2_0), q2_1, 1);
+            const __m512i sc_a = _mm512_permutexvar_epi16(
+                _mm512_load_si512((const void*) kTab.q6_sc_idx[2 * j + 0]), sc_base);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i q8 = _mm512_loadu_si512((const void*) (ybase[t][i].qs + 128 * j));
+                sumi512[t] = _mm512_dpwssd_epi32(sumi512[t], _mm512_maddubs_epi16(q2_a, q8), sc_a);
+            }
+            // Step B: values 128*j + 64..127 (bits 4..5 and 6..7)
+            const __m256i q2_2 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 4), m3);
+            const __m256i q2_3 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 6), m3);
+            const __m512i q2_b = _mm512_inserti64x4(_mm512_castsi256_si512(q2_2), q2_3, 1);
+            const __m512i sc_b = _mm512_permutexvar_epi16(
+                _mm512_load_si512((const void*) kTab.q6_sc_idx[2 * j + 1]), sc_base);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i q8 = _mm512_loadu_si512((const void*) (ybase[t][i].qs + 128 * j + 64));
+                sumi512[t] = _mm512_dpwssd_epi32(sumi512[t], _mm512_maddubs_epi16(q2_b, q8), sc_b);
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float d = ybase[t][i].d * xd;
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(fold256(sumi512[t])), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
+}
+
+// ---- Q3_K (11) x Q8_K: 64 weights/step in ZMM with vptestnmb -> maskz_mov(4), fold 512->256 (0-ULP bit-exact)
+template <int NT>
+void q3k_dot(const block_q3_K* x, int nb, const void* const* act, float* res) {
+    static constexpr uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m128i m32 = _mm_set1_epi8(32);
+    const __m512i c4 = _mm512_set1_epi8(4);
+    const __m512i zero512 = _mm512_setzero_si512();
+    const block_q8_K* ybase[NT];
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) {
+        ybase[t] = (const block_q8_K*) act[t];
+        acc[t] = _mm256_setzero_ps();
+    }
+    for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            const char* pf = (const char*) &x[i + 2];
+            prefetch_t0(pf);
+            prefetch_t0(pf + 64);
+        }
+        const float xd = h2f(x[i].d);
+        uint32_t aux[3];
+        std::memcpy(aux, x[i].scales, 12);
+        __m128i scales128 = _mm_set_epi32(
+            (int) (((aux[1] >> 4) & kmask2) | (((aux[2] >> 6) & kmask1) << 4)),
+            (int) (((aux[0] >> 4) & kmask2) | (((aux[2] >> 4) & kmask1) << 4)),
+            (int) ((aux[1] & kmask2) | (((aux[2] >> 2) & kmask1) << 4)),
+            (int) ((aux[0] & kmask2) | (((aux[2] >> 0) & kmask1) << 4)));
+        scales128 = _mm_sub_epi8(scales128, m32);
+        const __m512i sc_base = _mm512_castsi256_si512(_mm256_cvtepi8_epi16(scales128));
+        const __m512i hbits512 = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) x[i].hmask));
+
+        __m512i sumi512[NT];
+        for (int t = 0; t < NT; ++t) sumi512[t] = zero512;
+
+        for (int j = 0; j < QK_K / 128; ++j) {
+            const __m256i q3bits = _mm256_loadu_si256((const __m256i*) (x[i].qs + 32 * j));
+            // Step A: values 128*j + 0..63 (low 2-bit pairs 0,1 + hmask bits 4*j, 4*j+1)
+            const __m256i q3l_0 = _mm256_and_si256(q3bits, m3);
+            const __m256i q3l_1 = _mm256_and_si256(_mm256_srli_epi16(q3bits, 2), m3);
+            const __m512i q3l_a = _mm512_inserti64x4(_mm512_castsi256_si512(q3l_0), q3l_1, 1);
+            const __mmask64 hm_a = _mm512_testn_epi8_mask(
+                hbits512, _mm512_load_si512((const void*) kTab.q5_hb_mask[2 * j + 0]));
+            const __m512i q3h_a = _mm512_maskz_mov_epi8(hm_a, c4);
+            const __m512i sc_a = _mm512_permutexvar_epi16(
+                _mm512_load_si512((const void*) kTab.q6_sc_idx[2 * j + 0]), sc_base);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i q8 = _mm512_loadu_si512((const void*) (ybase[t][i].qs + 128 * j));
+                const __m512i p16 = _mm512_sub_epi16(_mm512_maddubs_epi16(q3l_a, q8), _mm512_maddubs_epi16(q3h_a, q8));
+                sumi512[t] = _mm512_dpwssd_epi32(sumi512[t], p16, sc_a);
+            }
+            // Step B: values 128*j + 64..127 (low 2-bit pairs 2,3 + hmask bits 4*j+2, 4*j+3)
+            const __m256i q3l_2 = _mm256_and_si256(_mm256_srli_epi16(q3bits, 4), m3);
+            const __m256i q3l_3 = _mm256_and_si256(_mm256_srli_epi16(q3bits, 6), m3);
+            const __m512i q3l_b = _mm512_inserti64x4(_mm512_castsi256_si512(q3l_2), q3l_3, 1);
+            const __mmask64 hm_b = _mm512_testn_epi8_mask(
+                hbits512, _mm512_load_si512((const void*) kTab.q5_hb_mask[2 * j + 1]));
+            const __m512i q3h_b = _mm512_maskz_mov_epi8(hm_b, c4);
+            const __m512i sc_b = _mm512_permutexvar_epi16(
+                _mm512_load_si512((const void*) kTab.q6_sc_idx[2 * j + 1]), sc_base);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i q8 = _mm512_loadu_si512((const void*) (ybase[t][i].qs + 128 * j + 64));
+                const __m512i p16 = _mm512_sub_epi16(_mm512_maddubs_epi16(q3l_b, q8), _mm512_maddubs_epi16(q3h_b, q8));
+                sumi512[t] = _mm512_dpwssd_epi32(sumi512[t], p16, sc_b);
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float d = ybase[t][i].d * xd;
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(fold256(sumi512[t])), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
+}
 
 // ---- Q4_K (12) x Q8_K: 64 nibbles/step in ZMM, fold 512->256 before cvtepi32_ps (0-ULP bit-exact)
 template <int NT>
@@ -327,6 +498,226 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
     for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
 }
 
+// ---- Q4_0 (2) x Q8_0: 2 blocks (64 weights) per ZMM step with vpdpbusd, accumulated in block order (0-ULP bit-exact)
+template <int NT>
+void q4_0_dot(const block_q4_0* x, int nb, const void* const* act, float* res) {
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m512i c8 = _mm512_set1_epi8(8);
+    const __m256i c8_256 = _mm256_set1_epi8(8);
+    const __m512i zero512 = _mm512_setzero_si512();
+    const __m256i zero256 = _mm256_setzero_si256();
+    const block_q8_0* ybase[NT];
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) {
+        ybase[t] = (const block_q8_0*) act[t];
+        acc[t] = _mm256_setzero_ps();
+    }
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        if (ib + 10 < nb) prefetch_t0(&x[ib + 10]);
+        const float xd0 = h2f(x[ib].d);
+        const float xd1 = h2f(x[ib + 1].d);
+        const __m512i qx = _mm512_sub_epi8(unpack_nibbles_64(x[ib].qs, x[ib + 1].qs, m4), c8);
+        const __m512i ax = _mm512_abs_epi8(qx);
+        const __mmask64 neg = _mm512_movepi8_mask(qx);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0* y0 = &ybase[t][ib];
+            const block_q8_0* y1 = &ybase[t][ib + 1];
+            const __m512i qy = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y0->qs)),
+                _mm256_loadu_si256((const __m256i*) y1->qs), 1);
+            const __m512i sy = _mm512_mask_sub_epi8(qy, neg, zero512, qy);
+            const __m512i p32 = _mm512_dpbusd_epi32(zero512, ax, sy);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(xd0 * h2f(y0->d)),
+                                     _mm256_cvtepi32_ps(_mm512_castsi512_si256(p32)), acc[t]);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(xd1 * h2f(y1->d)),
+                                     _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64(p32, 1)), acc[t]);
+        }
+    }
+    if (ib < nb) {
+        const float xd = h2f(x[ib].d);
+        const __m256i qx = _mm256_sub_epi8(unpack_nibbles_32(x[ib].qs, m4), c8_256);
+        const __m256i ax = _mm256_abs_epi8(qx);
+        const __mmask32 neg = _mm256_movepi8_mask(qx);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0* y = &ybase[t][ib];
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256i sy = _mm256_mask_sub_epi8(qy, neg, zero256, qy);
+            const __m256i p32 = _mm256_dpbusd_epi32(zero256, ax, sy);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(xd * h2f(y->d)), _mm256_cvtepi32_ps(p32), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
+}
+
+// ---- Q4_1 (3) x Q8_1: 2 blocks (64 weights) per ZMM step with vpdpbusd, accumulated in block order (0-ULP bit-exact)
+template <int NT>
+void q4_1_dot(const block_q4_1* x, int nb, const void* const* act, float* res) {
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m512i zero512 = _mm512_setzero_si512();
+    const __m256i zero256 = _mm256_setzero_si256();
+    const block_q8_1* ybase[NT];
+    __m256 acc[NT];
+    float summs[NT];
+    for (int t = 0; t < NT; ++t) {
+        ybase[t] = (const block_q8_1*) act[t];
+        acc[t] = _mm256_setzero_ps();
+        summs[t] = 0.0f;
+    }
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        if (ib + 10 < nb) prefetch_t0(&x[ib + 10]);
+        const __m256 dx0 = _mm256_set1_ps(half_at(&x[ib], 0));
+        const __m256 dx1 = _mm256_set1_ps(half_at(&x[ib + 1], 0));
+        const float xm0 = half_at(&x[ib], 1);
+        const float xm1 = half_at(&x[ib + 1], 1);
+        const __m512i qx = unpack_nibbles_64(x[ib].qs, x[ib + 1].qs, m4);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_1* y0 = &ybase[t][ib];
+            const block_q8_1* y1 = &ybase[t][ib + 1];
+            summs[t] += xm0 * half_at(y0, 1);
+            summs[t] += xm1 * half_at(y1, 1);
+            const __m512i qy = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y0->qs)),
+                _mm256_loadu_si256((const __m256i*) y1->qs), 1);
+            const __m512i p32 = _mm512_dpbusd_epi32(zero512, qx, qy);
+            const __m256 d0d1_0 = _mm256_mul_ps(dx0, _mm256_set1_ps(half_at(y0, 0)));
+            const __m256 d0d1_1 = _mm256_mul_ps(dx1, _mm256_set1_ps(half_at(y1, 0)));
+            acc[t] = _mm256_fmadd_ps(d0d1_0, _mm256_cvtepi32_ps(_mm512_castsi512_si256(p32)), acc[t]);
+            acc[t] = _mm256_fmadd_ps(d0d1_1, _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64(p32, 1)), acc[t]);
+        }
+    }
+    if (ib < nb) {
+        const __m256 dx = _mm256_set1_ps(half_at(&x[ib], 0));
+        const float xm = half_at(&x[ib], 1);
+        const __m256i qx = unpack_nibbles_32(x[ib].qs, m4);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_1* y = &ybase[t][ib];
+            summs[t] += xm * half_at(y, 1);
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256i p32 = _mm256_dpbusd_epi32(zero256, qx, qy);
+            acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, _mm256_set1_ps(half_at(y, 0))),
+                                     _mm256_cvtepi32_ps(p32), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]) + summs[t];
+}
+
+// ---- Q5_0 (6) x Q8_0: 2 blocks (64 weights) per ZMM step via kmask + vpdpbusd (0-ULP bit-exact)
+template <int NT>
+void q5_0_dot(const block_q5_0* x, int nb, const void* const* act, float* res) {
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m512i c16 = _mm512_set1_epi8(16);
+    const __m256i c16_256 = _mm256_set1_epi8(16);
+    const __m512i zero512 = _mm512_setzero_si512();
+    const __m256i zero256 = _mm256_setzero_si256();
+    const block_q8_0* ybase[NT];
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) {
+        ybase[t] = (const block_q8_0*) act[t];
+        acc[t] = _mm256_setzero_ps();
+    }
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        if (ib + 8 < nb) prefetch_t0(&x[ib + 8]);
+        const float xd0 = h2f(x[ib].d);
+        const float xd1 = h2f(x[ib + 1].d);
+        const __m512i q4 = unpack_nibbles_64(x[ib].qs, x[ib + 1].qs, m4);
+        const uint64_t hbits = (uint64_t) u32_at(x[ib].qh) | ((uint64_t) u32_at(x[ib + 1].qh) << 32);
+        // When qh bit == 0, weight = low4 - 16 (always in [-16..-1] < 0); when qh bit == 1, weight = low4 in [0..15].
+        const __mmask64 neg = _knot_mask64(_cvtu64_mask64(hbits));
+        const __m512i qx = _mm512_mask_sub_epi8(q4, neg, q4, c16);
+        const __m512i ax = _mm512_abs_epi8(qx);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0* y0 = &ybase[t][ib];
+            const block_q8_0* y1 = &ybase[t][ib + 1];
+            const __m512i qy = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y0->qs)),
+                _mm256_loadu_si256((const __m256i*) y1->qs), 1);
+            const __m512i sy = _mm512_mask_sub_epi8(qy, neg, zero512, qy);
+            const __m512i p32 = _mm512_dpbusd_epi32(zero512, ax, sy);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(xd0 * h2f(y0->d)),
+                                     _mm256_cvtepi32_ps(_mm512_castsi512_si256(p32)), acc[t]);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(xd1 * h2f(y1->d)),
+                                     _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64(p32, 1)), acc[t]);
+        }
+    }
+    if (ib < nb) {
+        const float xd = h2f(x[ib].d);
+        const __m256i q4 = unpack_nibbles_32(x[ib].qs, m4);
+        const __mmask32 neg = _knot_mask32(_cvtu32_mask32(u32_at(x[ib].qh)));
+        const __m256i qx = _mm256_mask_sub_epi8(q4, neg, q4, c16_256);
+        const __m256i ax = _mm256_abs_epi8(qx);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0* y = &ybase[t][ib];
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256i sy = _mm256_mask_sub_epi8(qy, neg, zero256, qy);
+            const __m256i p32 = _mm256_dpbusd_epi32(zero256, ax, sy);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(xd * h2f(y->d)), _mm256_cvtepi32_ps(p32), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
+}
+
+// ---- Q5_1 (7) x Q8_1: 2 blocks (64 weights) per ZMM step via kmask + vpdpbusd (0-ULP bit-exact)
+template <int NT>
+void q5_1_dot(const block_q5_1* x, int nb, const void* const* act, float* res) {
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m512i c16 = _mm512_set1_epi8(16);
+    const __m256i c16_256 = _mm256_set1_epi8(16);
+    const __m512i zero512 = _mm512_setzero_si512();
+    const __m256i zero256 = _mm256_setzero_si256();
+    const block_q8_1* ybase[NT];
+    __m256 acc[NT];
+    float summs[NT];
+    for (int t = 0; t < NT; ++t) {
+        ybase[t] = (const block_q8_1*) act[t];
+        acc[t] = _mm256_setzero_ps();
+        summs[t] = 0.0f;
+    }
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        if (ib + 8 < nb) prefetch_t0(&x[ib + 8]);
+        const __m256 dx0 = _mm256_set1_ps(half_at(&x[ib], 0));
+        const __m256 dx1 = _mm256_set1_ps(half_at(&x[ib + 1], 0));
+        const float xm0 = half_at(&x[ib], 1);
+        const float xm1 = half_at(&x[ib + 1], 1);
+        const __m512i q4 = unpack_nibbles_64(x[ib].qs, x[ib + 1].qs, m4);
+        const __mmask64 hi5 = _cvtu64_mask64((uint64_t) u32_at(x[ib].qh) | ((uint64_t) u32_at(x[ib + 1].qh) << 32));
+        const __m512i qx = _mm512_mask_add_epi8(q4, hi5, q4, c16);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_1* y0 = &ybase[t][ib];
+            const block_q8_1* y1 = &ybase[t][ib + 1];
+            summs[t] += xm0 * half_at(y0, 1);
+            summs[t] += xm1 * half_at(y1, 1);
+            const __m512i qy = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y0->qs)),
+                _mm256_loadu_si256((const __m256i*) y1->qs), 1);
+            const __m512i p32 = _mm512_dpbusd_epi32(zero512, qx, qy);
+            const __m256 q0 = _mm256_cvtepi32_ps(_mm512_castsi512_si256(p32));
+            const __m256 q1 = _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64(p32, 1));
+            acc[t] = _mm256_fmadd_ps(q0, _mm256_mul_ps(dx0, _mm256_set1_ps(half_at(y0, 0))), acc[t]);
+            acc[t] = _mm256_fmadd_ps(q1, _mm256_mul_ps(dx1, _mm256_set1_ps(half_at(y1, 0))), acc[t]);
+        }
+    }
+    if (ib < nb) {
+        const __m256 dx = _mm256_set1_ps(half_at(&x[ib], 0));
+        const float xm = half_at(&x[ib], 1);
+        const __m256i q4 = unpack_nibbles_32(x[ib].qs, m4);
+        const __mmask32 hi5 = _cvtu32_mask32(u32_at(x[ib].qh));
+        const __m256i qx = _mm256_mask_add_epi8(q4, hi5, q4, c16_256);
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_1* y = &ybase[t][ib];
+            summs[t] += xm * half_at(y, 1);
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256i p32 = _mm256_dpbusd_epi32(zero256, qx, qy);
+            acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32),
+                                     _mm256_mul_ps(dx, _mm256_set1_ps(half_at(y, 0))), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]) + summs[t];
+}
+
 // ---- Q8_0 (8) x Q8_0: 2 blocks (64 weights) per ZMM step with vpdpbusd, accumulated in block order (0-ULP bit-exact)
 template <int NT>
 void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, float* res) {
@@ -385,10 +776,16 @@ void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, float* res) {
 template <int NT>
 void dot_row_nt(int type, const uint8_t* row, int n, const void* const* act, float* res) {
     switch (type) {
+        case 2: q4_0_dot<NT>((const block_q4_0*) row, n / QK4_0, act, res); break;
+        case 3: q4_1_dot<NT>((const block_q4_1*) row, n / QK4_1, act, res); break;
+        case 6: q5_0_dot<NT>((const block_q5_0*) row, n / QK5_0, act, res); break;
+        case 7: q5_1_dot<NT>((const block_q5_1*) row, n / QK5_1, act, res); break;
+        case 8: q8_0_dot<NT>((const block_q8_0*) row, n / QK8_0, act, res); break;
+        case 10: q2k_dot<NT>((const block_q2_K*) row, n / QK_K, act, res); break;
+        case 11: q3k_dot<NT>((const block_q3_K*) row, n / QK_K, act, res); break;
         case 12: q4k_dot<NT>((const block_q4_K*) row, n / QK_K, act, res); break;
         case 13: q5k_dot<NT>((const block_q5_K*) row, n / QK_K, act, res); break;
         case 14: q6k_dot<NT>((const block_q6_K*) row, n / QK_K, act, res); break;
-        case 8: q8_0_dot<NT>((const block_q8_0*) row, n / QK8_0, act, res); break;
         default: break;
     }
 }
@@ -412,10 +809,18 @@ void dot_row_tile(int type, const uint8_t* row, int n, const void* const* act, i
 void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
 #if STRATA_KQ512_IMPL
+    if (r0 + 1 < r1) {
+        prefetch_row_lines(blob + (size_t) (r0 + 1) * gu_row, gu_row);
+        prefetch_row_lines(blob + up_off + (size_t) (r0 + 1) * gu_row, gu_row);
+    }
     for (int r = r0; r < r1; ++r) {
-        if (r + 1 < r1) {
-            prefetch_row_head(blob + (size_t) (r + 1) * gu_row, gu_row);
-            prefetch_row_head(blob + up_off + (size_t) (r + 1) * gu_row, gu_row);
+        if (r + 2 < r1) {
+            prefetch_row_lines(blob + (size_t) (r + 2) * gu_row, gu_row);
+            prefetch_row_lines(blob + up_off + (size_t) (r + 2) * gu_row, gu_row);
+        }
+        if (r + 3 < r1) {
+            prefetch_row_lines(blob + (size_t) (r + 3) * gu_row, gu_row);
+            prefetch_row_lines(blob + up_off + (size_t) (r + 3) * gu_row, gu_row);
         }
         for (int t0 = 0; t0 < nt; t0 += 8) {
             const int k = nt - t0 < 8 ? nt - t0 : 8;
@@ -433,8 +838,10 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
 #if STRATA_KQ512_IMPL
+    if (r0 + 1 < r1) prefetch_row_lines(w + (size_t) (r0 + 1) * row_bytes, row_bytes);
     for (int r = r0; r < r1; ++r) {
-        if (r + 1 < r1) prefetch_row_head(w + (size_t) (r + 1) * row_bytes, row_bytes);
+        if (r + 2 < r1) prefetch_row_lines(w + (size_t) (r + 2) * row_bytes, row_bytes);
+        if (r + 3 < r1) prefetch_row_lines(w + (size_t) (r + 3) * row_bytes, row_bytes);
         for (int t0 = 0; t0 < nt; t0 += 8) {
             const int k = nt - t0 < 8 ? nt - t0 : 8;
             float s[8];

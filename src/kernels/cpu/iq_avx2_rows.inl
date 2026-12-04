@@ -47,7 +47,7 @@ inline float row_dot_ggml_one(const uint8_t* row, int nblocks, const block_q8_K*
         return result;
     }
     __m256 accum = _mm256_setzero_ps();
-    const int pf = prefetch_distance();
+    const int pf = clamped_prefetch((size_t) nblocks * Fmt32<TY>::bytes);
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
         rows_ahead(blk, pf);
@@ -80,7 +80,7 @@ void gu_ggml_one(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const
 
 template <int TY, int NT, bool EX = false> STRATA_ROWS_FN
 inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
-    const int pf = prefetch_distance();
+    const int pf = clamped_prefetch((size_t) nblocks * Fmt32<TY>::bytes);
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     for (int i = 0; i < nblocks; ++i) {
@@ -154,7 +154,7 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
     const __m256i m511 = _mm256_set1_epi16(511);
     const __m128i m4 = _mm_set1_epi8(0xf), m1 = _mm_set1_epi8(1);
     const __m256i one8 = _mm256_set1_epi8(1);
-    const int pf = prefetch_distance();
+    const int pf = clamped_prefetch((size_t) nblocks * 74);
 
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
@@ -236,7 +236,7 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
     const __m256i scales_shift = _mm256_set_epi64x(9, 3, 6, 0);
     const __m256i nib_shift = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
     const __m256i m7 = _mm256_set1_epi32(7), m8 = _mm256_set1_epi32(8);
-    const int pf = prefetch_distance();
+    const int pf = clamped_prefetch((size_t) nblocks * 56);
     __m256 acc1[NT], acc2[NT];
     for (int t = 0; t < NT; ++t) acc1[t] = acc2[t] = _mm256_setzero_ps();
     for (int i = 0; i < nblocks; ++i) {
@@ -285,10 +285,10 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
                 const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 64 * it + 32));
                 const __m256i dot1 = _mm256_maddubs_epi16(dc.a1, _mm256_sign_epi8(q8a, dc.g1));
                 const __m256i dot2 = _mm256_maddubs_epi16(dc.a2, _mm256_sign_epi8(q8b, dc.g2));
-                s1 = _mm256_add_epi32(s1, _mm256_add_epi32(_mm256_madd_epi16(dot1, dc.sa), _mm256_madd_epi16(dot2, dc.sb)));
+                s1 = madd_add(madd_add(s1, dot1, dc.sa), dot2, dc.sb);
                 const int16_t* pp = P[t] + ((size_t) i * 8 + 2 * it) * 16;
-                s2 = _mm256_add_epi32(s2, _mm256_add_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i*) pp), dc.ssa),
-                                                           _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*) (pp + 16)), dc.ssb)));
+                s2 = madd_add(madd_add(s2, _mm256_loadu_si256((const __m256i*) pp), dc.ssa),
+                              _mm256_loadu_si256((const __m256i*) (pp + 16)), dc.ssb);
             }
             const __m256 d = _mm256_set1_ps(y[t][i].d * dx);
             acc1[t] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s1), acc1[t]);
@@ -383,7 +383,7 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
     ubuf.resize((size_t) (T < kTile ? T : kTile) * n);
     accb.resize((size_t) kRows * kTile * 8);
     const __m256i one8 = _mm256_set1_epi8(1);
-    const int pf = prefetch_distance();
+    const int pf = clamped_prefetch(row_bytes);
     for (int t0 = 0; t0 < T; t0 += kTile) {
         const int tt = T - t0 < kTile ? T - t0 : kTile;
         const block_q8_K* y[kTile];
@@ -451,7 +451,7 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
     const __m256i scales_shift = _mm256_set_epi64x(9, 3, 6, 0);
     const __m256i nib_shift = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
     const __m256i m7 = _mm256_set1_epi32(7), m8 = _mm256_set1_epi32(8);
-    const int pf = prefetch_distance();
+    const int pf = clamped_prefetch(row_bytes);
     for (int t0 = 0; t0 < T; t0 += kTile) {
         const int tt = T - t0 < kTile ? T - t0 : kTile;
         const block_q8_K* y[kTile];
@@ -535,17 +535,25 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
 template <int TY, bool EX> STRATA_ROWS_FN
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
-    switch (nt) {
-        case 1: gu_rows<TY, 1, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 2: gu_rows<TY, 2, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 3: gu_rows<TY, 3, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 4: gu_rows<TY, 4, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 5: gu_rows<TY, 5, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 6: gu_rows<TY, 6, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 7: gu_rows<TY, 7, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
+        switch (k) {
+            case 1: gu_rows<TY, 1, EX>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 2: gu_rows<TY, 2, EX>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 3: gu_rows<TY, 3, EX>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 4: gu_rows<TY, 4, EX>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 5: gu_rows<TY, 5, EX>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 6: gu_rows<TY, 6, EX>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 7: gu_rows<TY, 7, EX>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            default: gu_rows<TY, 8, EX>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+        }
     }
 }
+
+STRATA_ROWS_FN void iq4nl_gu_nt(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                                int nt, float* const* ff, int r0, int r1);
+STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
+                             float* const* out, int r0, int r1);
 
 template <int TY, bool EX> STRATA_ROWS_FN
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
@@ -581,6 +589,7 @@ void gu_type(int type, int nt, const uint8_t* blob, size_t gu_row, size_t up_off
         case 16: gu_rows_nt<16, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 17: gu_rows_nt<17, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 18: gu_rows_nt<G ? 118 : 18, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 20: iq4nl_gu_nt(blob, gu_row, up_off, n, act, nt, ff, r0, r1); break;
         case 21: gu_rows_nt<G ? 121 : 21, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22: gu_rows_nt<G ? 122 : 22, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 23: gu_rows_nt<23, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -596,6 +605,7 @@ void dot_type(int type, int nt, const uint8_t* w, size_t row_bytes, int n, const
         case 16: dot_rows_nt<16, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 17: dot_rows_nt<17, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 18: dot_rows_nt<G ? 118 : 18, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 20: iq4nl_nt(w, row_bytes, n, act, nt, out, r0, r1); break;
         case 21: dot_rows_nt<G ? 121 : 21, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 22: dot_rows_nt<G ? 122 : 22, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 23: dot_rows_nt<23, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
@@ -609,48 +619,84 @@ void dot_type(int type, int nt, const uint8_t* w, size_t row_bytes, int n, const
 // kvalues_iq4nl pshufb decode and the |w| half of the signed x signed product.  Here both are computed once
 // per block; every token then costs a sign, a maddubs, a madd and an fmadd.  The arithmetic is ggml's - only
 // the order of the float additions differs.
+// Prefetch is hoisted out of the 18-byte inner block loop (row-level prefetch for short rows, every 4 blocks = 72 B
+// for long rows) and clamped to row_bytes * 2 so FF=512 rows never overshoot.
 template <int NT> STRATA_ROWS_FN
-void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
-                int r0, int r1) {
+inline void iq4nl_row_dot(const uint8_t* row, int nb, size_t row_bytes, const block_q8_0* const* y, float* res) {
     const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
     const __m128i m4b = _mm_set1_epi8(0x0f);
-    const int nb = n / QK4_NL;
-    const int pf = prefetch_distance();
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t* row = w + (size_t) r * row_bytes;
-        __m256 accf[NT];
-        for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
-        for (int ib = 0; ib < nb; ++ib) {
-            const uint8_t* blk = row + (size_t) ib * sizeof(block_iq4_nl);
-            rows_ahead(blk, pf);
-            const __m128i bits = _mm_loadu_si128((const __m128i*) (blk + 2));
-            const __m128i lo = _mm_and_si128(bits, m4b);                      // values 0..15
-            const __m128i hi = _mm_and_si128(_mm_srli_epi16(bits, 4), m4b);    // values 16..31
-            const __m256i q4 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(values, lo)),
-                                                       _mm_shuffle_epi8(values, hi), 1);
-            const __m256i aq = _mm256_sign_epi8(q4, q4);   // |w|: the unsigned operand of maddubs
-            const float dx = h2f(u16(blk));
-            for (int t = 0; t < NT; ++t) {
-                const block_q8_0& b = y[t][ib];
-                const __m256i q8 = _mm256_loadu_si256((const __m256i*) b.qs);
-                const __m256i p = dot4u(aq, _mm256_sign_epi8(q8, q4));
-                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * h2f(b.d)), _mm256_cvtepi32_ps(p), accf[t]);
-            }
+    const int pf = row_bytes > 512 ? clamped_prefetch(row_bytes) : 0;
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint8_t* blk = row + (size_t) ib * sizeof(block_iq4_nl);
+        if (pf > 0 && (ib & 3) == 0) _mm_prefetch((const char*) blk + pf, _MM_HINT_T0);
+        const __m128i bits = _mm_loadu_si128((const __m128i*) (blk + 2));
+        const __m128i lo = _mm_and_si128(bits, m4b);                      // values 0..15
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(bits, 4), m4b);    // values 16..31
+        const __m256i q4 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(values, lo)),
+                                                   _mm_shuffle_epi8(values, hi), 1);
+        const __m256i aq = _mm256_sign_epi8(q4, q4);   // |w|: the unsigned operand of maddubs
+        const float dx = h2f(u16(blk));
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_0& b = y[t][ib];
+            const __m256i q8 = _mm256_loadu_si256((const __m256i*) b.qs);
+            const __m256i p = dot4u(aq, _mm256_sign_epi8(q8, q4));
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * h2f(b.d)), _mm256_cvtepi32_ps(p), accf[t]);
         }
-        for (int t = 0; t < NT; ++t) out[t][r] = hsum8(accf[t]);
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+}
+
+STRATA_ROWS_FN inline void iq4nl_row_tile(const uint8_t* row, int nb, size_t row_bytes, const block_q8_0* const* y,
+                                          int k, float* res) {
+    switch (k) {
+        case 1: iq4nl_row_dot<1>(row, nb, row_bytes, y, res); break;
+        case 2: iq4nl_row_dot<2>(row, nb, row_bytes, y, res); break;
+        case 3: iq4nl_row_dot<3>(row, nb, row_bytes, y, res); break;
+        default: iq4nl_row_dot<4>(row, nb, row_bytes, y, res); break;
     }
 }
 
-STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, int nt,
+STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                              float* const* out, int r0, int r1) {
-    switch (nt) {
-        case 1: iq4nl_rows<1>(w, row_bytes, n, y, out, r0, r1); break;
-        case 2: iq4nl_rows<2>(w, row_bytes, n, y, out, r0, r1); break;
-        case 3: iq4nl_rows<3>(w, row_bytes, n, y, out, r0, r1); break;
-        case 4: iq4nl_rows<4>(w, row_bytes, n, y, out, r0, r1); break;
-        default: for (int t0 = 0; t0 < nt; t0 += 4) {
+    const int nb = n / QK4_NL;
+    const bool pf_on = prefetch_distance() > 0;
+    if (pf_on && r0 + 1 < r1) prefetch_row_lines(w + (size_t) (r0 + 1) * row_bytes, row_bytes);
+    for (int r = r0; r < r1; ++r) {
+        if (pf_on && r + 2 < r1) prefetch_row_lines(w + (size_t) (r + 2) * row_bytes, row_bytes);
+        for (int t0 = 0; t0 < nt; t0 += 4) {
             const int k = nt - t0 < 4 ? nt - t0 : 4;
-            iq4nl_nt(w, row_bytes, n, y + t0, k, out + t0, r0, r1);
+            const block_q8_0* y[4];
+            for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
+            float s[4];
+            iq4nl_row_tile(w + (size_t) r * row_bytes, nb, row_bytes, y, k, s);
+            for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];
+        }
+    }
+}
+
+STRATA_ROWS_FN void iq4nl_gu_nt(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                                int nt, float* const* ff, int r0, int r1) {
+    const int nb = n / QK4_NL;
+    const bool pf_on = prefetch_distance() > 0;
+    if (pf_on && r0 + 1 < r1) {
+        prefetch_row_lines(blob + (size_t) (r0 + 1) * gu_row, gu_row);
+        prefetch_row_lines(blob + up_off + (size_t) (r0 + 1) * gu_row, gu_row);
+    }
+    for (int r = r0; r < r1; ++r) {
+        if (pf_on && r + 2 < r1) {
+            prefetch_row_lines(blob + (size_t) (r + 2) * gu_row, gu_row);
+            prefetch_row_lines(blob + up_off + (size_t) (r + 2) * gu_row, gu_row);
+        }
+        for (int t0 = 0; t0 < nt; t0 += 4) {
+            const int k = nt - t0 < 4 ? nt - t0 : 4;
+            const block_q8_0* y[4];
+            for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) act[t0 + t];
+            float g[4], u[4];
+            iq4nl_row_tile(blob + (size_t) r * gu_row, nb, gu_row, y, k, g);
+            iq4nl_row_tile(blob + up_off + (size_t) r * gu_row, nb, gu_row, y, k, u);
+            for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
         }
     }
 }

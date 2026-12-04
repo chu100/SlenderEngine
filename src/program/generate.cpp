@@ -3594,6 +3594,21 @@ int main(int argc, char** argv) {
             setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
             setenv(envname, gpu_val, 1);
 #endif
+        } else {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            const char* cvd = std::getenv("CUDA_VISIBLE_DEVICES");
+            const char* cdo = std::getenv("CUDA_DEVICE_ORDER");
+            if (cvd != nullptr && cvd[0] != '\0' && (cdo == nullptr || cdo[0] == '\0')) {
+#if defined(_WIN32)
+                _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+#else
+                setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
+#endif
+                std::fprintf(stderr, "strata: CUDA_VISIBLE_DEVICES=%s set without CUDA_DEVICE_ORDER: using PCI_BUS_ID "
+                                     "to match nvidia-smi (set CUDA_DEVICE_ORDER=FASTEST_FIRST to keep CUDA's default)\n",
+                             cvd);
+            }
+#endif
         }
     }
 #if defined(STRATA_HAVE_QWEN35)
@@ -4128,27 +4143,48 @@ int main(int argc, char** argv) {
                              "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
+    // STRATA_PRIMARY_DEVICE: which VISIBLE device the engine's own session runs on.  The Windows HIP runtime
+    // enumerates the cards in a fixed order no HIP_VISIBLE_DEVICES list can change (it only filters), so with a
+    // slower card first a run could only put the model on it (RX 6600 before RX 6800).  0 (unset) is upstream's
+    // behavior; the helper caches and the peer tier follow it, a layer split still assumes device 0 (see below).
+    // Resolved BEFORE apply_nv_defaults / apply_spec_adapt_default / apply_nv_kq_default so single-GPU runs in a
+    // heterogeneous multi-GPU box query only primary_device instead of every unused card.
+    const int primary_device = [] {
+        const char* v = std::getenv("STRATA_PRIMARY_DEVICE");
+        const int n = v != nullptr ? std::atoi(v) : 0;
+        return n > 0 ? n : 0;
+    }();
+    strata::core::set_primary_device(primary_device);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    {   // CUDA sm_86 / sm_60: the switches that are exact AND faster there are on by default (strata/core/nv_defaults.hpp), when every
-        // visible card has that one compute capability; before any engine code reads its switches, the user's own settings are kept
+    const bool no_remote_ec = o.expert_cache_remote[0] <= 0 && o.expert_cache_remote[1] <= 0 &&
+                              o.expert_cache_remote[2] <= 0;
+    const bool auto_serve_split_nv = o.layer_split.empty() && o.serve && o.split_device.empty() &&
+                                     o.peer_device < 0 && no_remote_ec &&
+                                     o.gpu_list.find(',') != std::string::npos;
+    const bool single_gpu_nv = o.layer_split.empty() && !auto_serve_split_nv && o.peer_device < 0 && no_remote_ec;
+    {   // Per-architecture CUDA defaults (strata/core/nv_defaults.hpp): before any engine code reads its switches,
+        // the user's own settings are kept.  Single-GPU runs query only primary_device (ignoring unused cards in a
+        // heterogeneous box); multi-GPU runs with mixed CCs apply defaults for the lowest common CC instead of skipping.
         int nd = 0;
         if (cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0) {
-            int m0 = 0, n0 = 0;
-            bool same = cudaDeviceGetAttribute(&m0, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&n0, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess;
-            for (int d = 1; same && d < nd; ++d) {
-                int m = 0, n = 0;
-                same = cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                       cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && m == m0 && n == n0;
-            }
-            if (same) { strata::core::apply_nv_defaults(m0, n0); strata::core::apply_spec_adapt_default(m0, n0); }
-            {   // round 0212: the K-quant MMQ prompt kernels, on by default for compute capability 8.0+ (STRATA_MMQ_KQ=0 or STRATA_NV_KQ_DEFAULT=0 turns them off); the lowest compute capability decides
-                int lo_m = m0, lo_n = n0;
-                for (int d = 1; d < nd; ++d) {
+            int lo_m = 0, lo_n = 0;
+            bool ok = false;
+            if (single_gpu_nv) {
+                const int d = (primary_device >= 0 && primary_device < nd) ? primary_device : 0;
+                ok = cudaDeviceGetAttribute(&lo_m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                     cudaDeviceGetAttribute(&lo_n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess;
+            } else {
+                for (int d = 0; d < nd; ++d) {
                     int m = 0, n = 0;
                     if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && (m < lo_m || (m == lo_m && n < lo_n))) { lo_m = m; lo_n = n; }
+                        cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess) {
+                        if (!ok || m < lo_m || (m == lo_m && n < lo_n)) { lo_m = m; lo_n = n; ok = true; }
+                    }
                 }
+            }
+            if (ok) {
+                strata::core::apply_nv_defaults(lo_m, lo_n);
+                strata::core::apply_spec_adapt_default(lo_m, lo_n);
                 strata::core::apply_nv_kq_default(lo_m, lo_n);
             }
         }
@@ -4166,10 +4202,17 @@ int main(int argc, char** argv) {
         const int64_t top = strata::core::nv_chunk_ceiling(std::getenv("STRATA_NV_CHUNK"), strata::qwen_defaults_026());
         int nd = 0, lo_major = 99;
         if (top > 0 && cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0) {
-            for (int d = 0; d < nd; ++d) {
+            if (single_gpu_nv) {
+                const int d = (primary_device >= 0 && primary_device < nd) ? primary_device : 0;
                 int m = 0;
-                if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess) { lo_major = 0; break; }
-                lo_major = std::min(lo_major, (int) strata::cc_major_of(m));
+                lo_major = cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess
+                               ? (int) strata::cc_major_of(m) : 0;
+            } else {
+                for (int d = 0; d < nd; ++d) {
+                    int m = 0;
+                    if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess) { lo_major = 0; break; }
+                    lo_major = std::min(lo_major, (int) strata::cc_major_of(m));
+                }
             }
             if (strata::core::nv_chunk_card_ok(lo_major)) {
                 o.prefill_auto_max = top;
@@ -4290,16 +4333,6 @@ int main(int argc, char** argv) {
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
-    // STRATA_PRIMARY_DEVICE: which VISIBLE device the engine's own session runs on.  The Windows HIP runtime
-    // enumerates the cards in a fixed order no HIP_VISIBLE_DEVICES list can change (it only filters), so with a
-    // slower card first a run could only put the model on it (RX 6600 before RX 6800).  0 (unset) is upstream's
-    // behavior; the helper caches and the peer tier follow it, a layer split still assumes device 0 (see below).
-    const int primary_device = [] {
-        const char* v = std::getenv("STRATA_PRIMARY_DEVICE");
-        const int n = v != nullptr ? std::atoi(v) : 0;
-        return n > 0 ? n : 0;
-    }();
-    strata::core::set_primary_device(primary_device);
     // parking with --layer-split saves every stage (SavedConversation::stage_images)
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
     // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  KV
@@ -5150,7 +5183,7 @@ int main(int argc, char** argv) {
         if (env && std::strcmp(env, "f32") == 0) return strata::core::GdnStateDtype::F32;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         int major = 0;
-        if (o.batch >= 2 && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && major >= 8)
+        if (o.batch >= 2 && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, primary_device) == cudaSuccess && major >= 8)
             return strata::core::GdnStateDtype::BF16;
 #endif
         return strata::core::GdnStateDtype::F32;
@@ -6026,7 +6059,7 @@ int main(int argc, char** argv) {
             const int64_t held_back = session + (((int64_t) o.vram_reserve_mib + 1000 + 96) << 20);   // + drafter/head, windows
             const int64_t room = (int64_t) fb - held_back;
             cudaDeviceProp dp{};
-            cudaGetDeviceProperties(&dp, 0);
+            cudaGetDeviceProperties(&dp, primary_device);
             if (pairs_bytes <= room) {
                 std::fprintf(stderr, "strata generate: layer split skipped (--split-skip-if-fits): CUDA0 (%s) holds all "
                                      "%zu profiled pairs (%.2f GiB) with the session (%.2f GiB, %lld-token context), "

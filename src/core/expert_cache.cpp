@@ -39,11 +39,12 @@ namespace strata::core {
 #if defined(STRATA_EC_NVML_FREE)
 namespace {
 
-// STRATA_VRAM_FREE=device (opt-in, Windows + NVIDIA).  Under WDDM cudaMemGetInfo answers for THIS process: memory
-// another process holds on the card (the image encoder, a browser, another engine) is not in its free figure.
-// Measured on an RTX 5090, driver 610.88: with 6 GiB written by another process, cudaMemGetInfo in a second process
-// still read 30,994 MiB free where NVML read 24,348.  NVML (nvml.dll, installed with every driver) counts the whole
-// card.  The library is loaded from the system directory only, at first use; false when it cannot answer.
+// STRATA_VRAM_FREE=device (default ON on Windows + NVIDIA CUDA; STRATA_VRAM_FREE=process or 0 opts out).  Under WDDM
+// cudaMemGetInfo answers for THIS process: memory another process holds on the card (the image encoder, a browser,
+// desktop compositor, another engine) is not in its free figure.  Measured on an RTX 5090, driver 610.88: with 6 GiB
+// written by another process, cudaMemGetInfo in a second process still read 30,994 MiB free where NVML read 24,348.
+// NVML (nvml.dll, installed with every driver) counts the whole card.  The library is loaded from the system directory
+// only, at first use; false when it cannot answer (gracefully falling back to cudaMemGetInfo).
 bool nvml_device_free(size_t& out) {
     struct Memory { unsigned long long total, free, used; };
     typedef int (*InitFn)(void);
@@ -139,7 +140,11 @@ size_t device_free_bytes() {
 #if defined(STRATA_EC_NVML_FREE)
     static const bool device_wide = [] {
         const char* v = std::getenv("STRATA_VRAM_FREE");
-        return v != nullptr && std::strcmp(v, "device") == 0;
+        if (v == nullptr || v[0] == '\0') return true;   // default ON on Windows NVIDIA CUDA (WDDM VRAM safety)
+        if (std::strcmp(v, "process") == 0 || std::strcmp(v, "0") == 0 ||
+            std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0)
+            return false;
+        return std::strcmp(v, "device") == 0 || std::strcmp(v, "1") == 0;
     }();
     if (device_wide) {
         size_t nvml_b = 0;
@@ -148,13 +153,14 @@ size_t device_free_bytes() {
         if (!said.exchange(true)) {
             if (got)
                 std::fprintf(stderr, "strata generate: STRATA_VRAM_FREE=device: free VRAM is read for the whole card "
-                                     "(NVML: %lld MiB now; CUDA's figure for this process alone: %lld MiB)\n",
+                                     "(NVML: %lld MiB now; CUDA's figure for this process alone: %lld MiB; "
+                                     "STRATA_VRAM_FREE=process opts out)\n",
                              (long long) (nvml_b >> 20), (long long) (free_b >> 20));
             else
                 std::fprintf(stderr, "strata generate: STRATA_VRAM_FREE=device: NVML did not answer (nvml.dll); free "
                                      "VRAM stays CUDA's figure for this process\n");
         }
-        if (got) free_b = std::min(free_b, nvml_b);
+        if (got) free_b = (std::min)(free_b, nvml_b);
     }
 #endif
     return free_b;

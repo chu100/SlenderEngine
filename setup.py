@@ -755,6 +755,18 @@ QWEN36_FILES = {
     "Qwen3.6-35B-A3B-Q8_0.gguf": (37801097504, "c1283d8b80c3e38b2735ddbc9766d3b3126f44d6c484be419d4e101d09a76131"),
     "mmproj-F16.gguf": (899283584, "71f3cbc1f7cc0f30d09d41cfa924c0060827ebc33bf15ace7e86661e856f0160"),
 }
+# Qwen4-35B-A3B (GGUF architecture qwen4exp: 40L, N=2048, LR=256, 256 experts top-8, FF=512, PLE head_dim=128).
+# Strictly --kv int8 (10 QSA attention layers x 1056 B/token int8 KV = 10560 B/token).
+QWEN4_FILES = {
+    "Qwen4-35B-A3B-UD-IQ2_XXS.gguf": (13_500_000_000, ""),
+    "Qwen4-35B-A3B-UD-IQ3_XXS.gguf": (16_500_000_000, ""),
+    "Qwen4-35B-A3B-UD-Q3_K_XL.gguf": (18_500_000_000, ""),
+    "Qwen4-35B-A3B-UD-IQ4_XS.gguf": (20_500_000_000, ""),
+    "Qwen4-35B-A3B-UD-Q4_K_M.gguf": (22_500_000_000, ""),
+    "Qwen4-35B-A3B-UD-Q5_K_XL.gguf": (27_000_000_000, ""),
+    "Qwen4-35B-A3B-UD-Q6_K_XL.gguf": (31_500_000_000, ""),
+    "Qwen4-35B-A3B-Q8_0.gguf": (37_000_000_000, ""),
+}
 OWN_PATH_FAMILIES = {
     "qwen36": {"title": "Qwen3.6-35B-A3B", "by": "Qwen; GGUFs with the MTP layer by Unsloth", "arch": "qwen35moe",
                "about": "35B mixture of experts with 3B active (256 experts, top-8): a smaller cousin of "
@@ -781,7 +793,26 @@ OWN_PATH_FAMILIES = {
                # pictures: Unsloth's mmproj (the same projector family as Flash-Next's: qwen3vl_merger) through
                # strata-vision; a parallel slot's session: its KV cache (kv_bytes_per_token) and the recurrent state of
                # the 30 GDN layers (state_gb)
-               "vision": True, "state_gb": 0.07}
+               "vision": True, "state_gb": 0.07},
+    "qwen4": {"title": "Qwen4-35B-A3B", "by": "Qwen (qwen4exp 35B-A3B); Unsloth Dynamic & Q8_0 GGUFs", "arch": "qwen4exp",
+              "about": "35B mixture of experts with 3B active (40L, 256 experts top-8, FF=512, QSA+GDN+PLE); strictly --kv int8",
+              "hf": f"{hf_endpoint()}/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/", "file": "Qwen4-35B-A3B-{q}.gguf",
+              "tag": "qwen4-", "name": "qwen4-35b-a3b",
+              "license": "Qwen Community License 1.0: https://huggingface.co/Qwen/Qwen4-35B-A3B",
+              "models": {"UD-IQ2_XXS": {"about": "2-bit i-quant (Unsloth Dynamic), smallest footprint", "ram_gb": 20},
+                         "UD-IQ3_XXS": {"about": "3-bit i-quant (Unsloth Dynamic)", "ram_gb": 24},
+                         "UD-Q3_K_XL": {"about": "3-bit K-quant (Unsloth Dynamic)", "ram_gb": 28},
+                         "UD-IQ4_XS": {"about": "4-bit i-quant (Unsloth Dynamic)", "ram_gb": 30},
+                         "UD-Q4_K_M": {"about": "4-bit K-quant (Unsloth Dynamic), balanced default", "ram_gb": 32},
+                         "UD-Q5_K_XL": {"about": "5-bit K-quant (Unsloth Dynamic)", "ram_gb": 38},
+                         "UD-Q6_K_XL": {"about": "6-bit K-quant (Unsloth Dynamic), near-reference quality", "ram_gb": 44},
+                         "Q8_0": {"about": "8-bit reference quality", "ram_gb": 50}},
+              "sha256": QWEN4_FILES,
+              "pages_ok_gb": 15,
+              "kv": "int8",                   # strictly --kv int8 for Qwen4-35B-A3B
+              "kv_bytes_per_token": 10 * 1056,
+              "mtp": None,
+              "vision": False, "state_gb": 0.05},
 }
 PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and tests that import it)
 
@@ -1396,13 +1427,21 @@ def cpu_cores():
             if not k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(n)):
                 return None
             raw, at = buf.raw[:n.value], 0
+            smt_flags = []
             while at + 10 <= len(raw):   # SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: Relationship, Size, then
                 rel, size = struct.unpack_from("<II", raw, at)               # PROCESSOR_RELATIONSHIP (Flags,
                 if size <= 0:                                                # EfficiencyClass, ...)
                     break
                 if rel == 0:
+                    smt_flags.append(bool(raw[at + 8] & 1))                  # LTP_PC_SMT
                     classes.append(raw[at + 9])
                 at += size
+            if classes and max(classes) != min(classes):
+                hi = max(classes)
+                # AMD dual-CCD X3D (7950X3D / 9950X3D) can report two EfficiencyClass values across CCD0/CCD1
+                # while BOTH CCDs are full SMT cores; Intel Atom E-cores lack LTP_PC_SMT.
+                if all(s for c, s in zip(classes, smt_flags) if c < hi):
+                    return None
         else:
             classes = linux_core_classes()
             if classes is None:
@@ -8570,7 +8609,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         warn(f"{ctx // 1024}K is past {fam['title']}'s trained 262,144 positions and this engine path has no rope "
              "scaling yet: kept as you chose, but answers past 256K are untested")
     ok(f"context: {ctx} tokens")
-    vision = own_path_vision(a, fam, gpu, hip)
+    vision = own_path_vision(a, fam, gpu, hip) if (fam.get("vision") and fam.get("mmproj")) else "none"
     ok("images: " + {"none": "off", "gpu": "on", "cpu": "on (encoder on the CPU)"}[vision])
     vram_gb = float(gpu.get("vram_gb", 0.0))
     par = getattr(a, "parallel", None)
@@ -8584,7 +8623,13 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             n = int(ask("How many requests at once (1 = one at a time)?", [str(i) for i in range(1, PARALLEL_MAX + 1)],
                         "1", a.yes))
             par = n if n > 1 else None
-    if a.rope_scaling or a.rope_scale or a.kv or a.resident_budget_gib is not None or a.low_ram not in (None, "auto"):
+    if fam.get("kv"):
+        if a.kv and a.kv != fam["kv"]:
+            warn(f"{fam['title']} strictly uses --kv {fam['kv']}; ignoring --kv {a.kv}")
+        if a.rope_scaling or a.rope_scale or a.resident_budget_gib is not None or a.low_ram not in (None, "auto"):
+            warn(f"--rope-scaling / --resident-budget-gib / --low-ram are Flash-Next settings: {fam['title']} "
+                 "does not use them")
+    elif a.rope_scaling or a.rope_scale or a.kv or a.resident_budget_gib is not None or a.low_ram not in (None, "auto"):
         warn(f"--rope-scaling / --kv / --resident-budget-gib / --low-ram are Flash-Next settings: {fam['title']} "
              "does not use them")
     folder = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
@@ -8635,10 +8680,12 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         if a.gguf_dir:
             fail(f"{gguf} is missing", f"put {gguf.name} in {folder}, or drop --gguf-dir to download it")
         download(fam["hf"] + gguf.name, gguf)
-    verify_sha256(gguf, *fam["sha256"][pin_name], own=bool(a.gguf_dir) or in_cache)
+    pin = fam["sha256"][pin_name]
+    if pin[1]:
+        verify_sha256(gguf, *pin, own=bool(a.gguf_dir) or in_cache)
     ok(f"model file: {gguf}")
-    mmproj = folder / fam["mmproj"]
-    if vision != "none":                               # the image encoder: Unsloth's mmproj, pinned, size + SHA-256 checked
+    mmproj = folder / fam["mmproj"] if fam.get("mmproj") else None
+    if vision != "none" and mmproj is not None:        # the image encoder: Unsloth's mmproj, pinned, size + SHA-256 checked
         if not a.gguf_dir and not have(mmproj) and not mmproj.with_name(mmproj.name + ".part").exists():
             # another size of this model has it already (the same file, kept beside each size): linked here, not fetched again
             if share_sibling_file(mmproj, Path(a.models_dir), mmproj.name, fam["sha256"][mmproj.name][0]):
@@ -8668,7 +8715,11 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     ok(f"tokenizer: {pack / 'tokenizer'}")
 
     step(7, "writing the start script")
-    args = ["--native", str(gguf), "--max-context", str(ctx), "--prefill", "auto", "--mtp", str(fam["mtp"])]
+    args = ["--native", str(gguf), "--max-context", str(ctx), "--prefill", "auto"]
+    if fam.get("mtp") is not None:
+        args += ["--mtp", str(fam["mtp"])]
+    if fam.get("kv"):
+        args += ["--kv", fam["kv"]]
     if a.vram_reserve_mib is not None:             # VRAM left free for other programs: the experts take that much less
         vram = gpu.get("vram_gb", 0.0)
         if vram > 0:
@@ -10027,7 +10078,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(MULTI_FILE_FAMILIES),
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
-                         "several requests at once with --parallel; docs/QWEN36.md), deepseek41 = DeepSeek-V4.1-Flash "
+                         "several requests at once with --parallel; docs/QWEN36.md), qwen4 = Qwen4-35B-A3B (qwen4exp, "
+                         "strictly --kv int8), deepseek41 = DeepSeek-V4.1-Flash "
                          "(the official 1.75 / 2.00 / 2.25 bpw versions, 239 / 257 / 274 GB; docs/DEEPSEEK41.md)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"]),

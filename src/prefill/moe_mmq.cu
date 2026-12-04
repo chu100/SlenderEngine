@@ -149,11 +149,13 @@ __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ 
 }
 
 #if !defined(__HIPCC__)
-// swiglu_kernel (for any n_ff divisible by 4, e.g. 512 or 640), then quantize_mmq_q8_1<D4>'s rows of its output,
+// swiglu_kernel (for any n_ff divisible by 4, e.g. 512 or 640), then quantize_mmq_q8_1<D4|DS4>'s rows of its output,
 // in one pass: a block per row (128 threads, 4 values each, blockIdx.y the row's 512-value chunk), H never stored.
 // Each value is swiglu_kernel's expression and each 32-value block quantize_mmq_q8_1's (the same unit and flags:
-// the same bits).
-template <bool IL>
+// the same bits for both D4 and DS4).
+thread_local bool g_swiglu_quant_ds4 = false;
+
+template <bool IL, bool DS4>
 __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restrict__ gu, block_q8_1_mmq* __restrict__ y,
                                                            int64_t rows, int64_t n_ff, int64_t ne0) {
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
@@ -182,6 +184,12 @@ __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restri
     amax = fmaxf(amax, fabsf(xi.w));
 #pragma unroll
     for (int offset = 32 / 8; offset > 0; offset >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    float sum = 0.0f;
+    if constexpr (DS4) {
+        sum = xi.x + xi.y + xi.z + xi.w;
+#pragma unroll
+        for (int offset = 32 / 8; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+    }
     const float d_inv = 127.0f / amax;
     char4 c;
     c.x = roundf(xi.x * d_inv);
@@ -192,7 +200,10 @@ __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restri
     const int64_t k_block = i0 / QK8_1_MMQ, iqs = i0 % QK8_1_MMQ;
     block_q8_1_mmq* yb = y + k_block * rows + r;
     reinterpret_cast<char4*>(yb->qs)[iqs / 4] = c;
-    if (iqs % 32 == 0) yb->d4[iqs / 32] = d;
+    if (iqs % 32 == 0) {
+        if constexpr (DS4) yb->ds4[iqs / 32] = make_half2(d, sum);
+        else yb->d4[iqs / 32] = d;
+    }
 }
 #endif
 
@@ -727,8 +738,17 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
 
 bool swiglu_quant_ok(int t) {
 #if !defined(__HIPCC__)
-    // the q8_1 D4 rows quantize() writes for a down product's H (any n_ff % 32 == 0, e.g. 512 or 640)
-    return supported(t) && !fp4_activations(t) && mmq_get_q8_1_ds_layout((ggml_type) t) == MMQ_Q8_1_DS_LAYOUT_D4;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_MMQ_SWIGLU_QUANT");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (!env_on || !supported(t) || fp4_activations(t)) return false;
+    // the q8_1 D4 or DS4 rows quantize() writes for a down product's H (any n_ff % 32 == 0, e.g. 512 or 640):
+    // covers D4 types as well as DS4 types (Q4_K, Q5_K, Q5_1)
+    const mmq_q8_1_ds_layout layout = mmq_get_q8_1_ds_layout((ggml_type) t);
+    if (layout != MMQ_Q8_1_DS_LAYOUT_D4 && layout != MMQ_Q8_1_DS_LAYOUT_DS4) return false;
+    g_swiglu_quant_ds4 = (layout == MMQ_Q8_1_DS_LAYOUT_DS4);
+    return true;
 #else
     (void) t;
     return false;   // HIP: not checked against the HIP build's quantizer
@@ -740,8 +760,13 @@ void swiglu_quant(const float* gu, void* hq, int64_t rows, int64_t n_ff, bool in
     if (rows <= 0 || n_ff <= 0) return;
     const int64_t ne0 = pad512(n_ff);
     const dim3 grid((unsigned) rows, (unsigned) (ne0 / 512));
-    if (interleaved) swiglu_quant_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
-    else swiglu_quant_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
+    if (g_swiglu_quant_ds4) {
+        if (interleaved) swiglu_quant_kernel<true, true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
+        else swiglu_quant_kernel<false, true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
+    } else {
+        if (interleaved) swiglu_quant_kernel<true, false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
+        else swiglu_quant_kernel<false, false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
+    }
     ck(cudaGetLastError(), "swiglu_quant");
 #else
     (void) gu; (void) hq; (void) rows; (void) n_ff; (void) interleaved; (void) stream;

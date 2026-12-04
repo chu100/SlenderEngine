@@ -1225,8 +1225,9 @@ int attn_merge_v2() {
     return env >= 0 ? env : (daily_attn() ? 1 : 0);
 }
 
-// Queue 6.15: SM120 8-warp split-KV heuristic (CHUNK=32 / 256 threads when base_programs = n_q * n_head_kv <= 24).
-// Default ON on sm_120 CUDA (STRATA_QSA_SM120_8W=0 opts out; =1 enables on any CUDA card); off on HIP.
+// Queue 6.15 + 8.6: 8-warp split-KV heuristic (CHUNK=32 / 256 threads when base_programs = n_q * n_head_kv <= 24).
+// Default ON on sm_120 OR any cc >= 80 CUDA card with >= 80 SMs (RTX 3090 82 SMs, A6000 84, A100 108, RTX 4090 128,
+// H100, RTX 5080/5090); STRATA_QSA_SM120_8W=0 opts out, =1 enables on any CUDA card; off on HIP.
 bool sm120_8w_on() {
 #if defined(__HIPCC__)
     return false;
@@ -1241,11 +1242,13 @@ bool sm120_8w_on() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (per_dev[dev] == 0) {
-        int maj = 0, mnr = 0;
+        int maj = 0, mnr = 0, sms = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = (ok && strata::is_sm120(maj, mnr)) ? 2 : 1;
+        const int cc = ok ? 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr) : 0;
+        per_dev[dev] = (ok && (strata::is_sm120(maj, mnr) || (cc >= 80 && sms >= 80))) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #endif

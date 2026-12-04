@@ -35,6 +35,14 @@ __device__ __forceinline__ void put(H16* o, int i, float v) { o[i].v = __half_as
 __device__ __forceinline__ void put(float* o, int i, float v) { o[i] = v; }
 
 __constant__ int8_t kv_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+__constant__ int8_t kv_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+// NVFP4 UE4M3 scale * 0.5 (kv_fp4 stores E2M1 values doubled), matching iq_kernels.cu::ue4m3_to_f32_half / ggml bit for bit.
+__device__ __forceinline__ float ue4m3_to_f32_half(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const uint32_t exp = (x >> 3) & 0xF, man = x & 0x7;
+    return exp == 0 ? (float) man * 0.0009765625f : __uint_as_float(((exp + 119u) << 23) | (man << 20));
+}
 
 __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
     if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
@@ -60,6 +68,13 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
         for (int j = 0; j < 16; ++j) {
             put(out, j, (float) ((b[2 + j] & 0x0F) - 8) * d);
             put(out, j + 16, (float) ((b[2 + j] >> 4) - 8) * d);
+        }
+    } else if constexpr (TYPE == 3) {                              // Q4_1: d m qs[16]
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 20;
+        const float d = h2f(b), m = h2f(b + 2);
+        for (int j = 0; j < 16; ++j) {
+            put(out, j, (float) (b[4 + j] & 0x0F) * d + m);
+            put(out, j + 16, (float) (b[4 + j] >> 4) * d + m);
         }
     } else if constexpr (TYPE == 6) {                              // Q5_0
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 22;
@@ -93,6 +108,17 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, d * (float) kv_iq4nl[b[2 + j] & 0xf]);
             put(out, j + 16, d * (float) kv_iq4nl[b[2 + j] >> 4]);
         }
+    } else if constexpr (TYPE == 10) {                             // Q2_K: scales[16] qs[64] d dmin
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 84;
+        const int gi = gi_in_row % 8, n = gi / 4, jj = gi % 4;
+        const float d = h2f(b + 80), dmin = h2f(b + 82);
+        const uint8_t* q = b + 16 + 32 * n;
+        const int shift = 2 * jj;
+        const uint8_t sc0 = b[8 * n + 2 * jj + 0], sc1 = b[8 * n + 2 * jj + 1];
+        const float dl0 = d * (float) (sc0 & 0xF), ml0 = dmin * (float) (sc0 >> 4);
+        const float dl1 = d * (float) (sc1 & 0xF), ml1 = dmin * (float) (sc1 >> 4);
+        for (int l = 0; l < 16; ++l) put(out, l, dl0 * (float) ((q[l] >> shift) & 3) - ml0);
+        for (int l = 0; l < 16; ++l) put(out, l + 16, dl1 * (float) ((q[l + 16] >> shift) & 3) - ml1);
     } else if constexpr (TYPE == 11) {                             // Q3_K: hmask[32] qs[64] scales[12] d
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 110;
         const int gi = gi_in_row % 8, n = gi / 4, jj = gi % 4;
@@ -166,6 +192,18 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, dl * (float) kv_iq4nl[qs[j] & 0xf]);
             put(out, j + 16, dl * (float) kv_iq4nl[qs[j] >> 4]);
         }
+    } else if constexpr (TYPE == 40) {                             // NVFP4: d[4] (UE4M3) qs[32] (64 values)
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 36;
+        const int s0 = (gi_in_row & 1) * 2;
+        for (int sub = 0; sub < 2; ++sub) {
+            const int s = s0 + sub;
+            const float sc = ue4m3_to_f32_half(b[s]);
+            const uint8_t* qs = b + 4 + s * 8;
+            for (int j = 0; j < 8; ++j) {
+                put(out, sub * 16 + j, (float) kv_fp4[qs[j] & 0x0F] * sc);
+                put(out, sub * 16 + j + 8, (float) kv_fp4[qs[j] >> 4] * sc);
+            }
+        }
     }
 }
 
@@ -211,7 +249,83 @@ __device__ __forceinline__ uint64_t ld8(const uint8_t* p) {   // 8 bytes at a 2-
 template <int TYPE, typename T>
 __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, int piece, T* v) {
     const int l0 = 8 * piece;
-    if constexpr (TYPE == 12) {                                    // Q4_K: d dmin scales[12] qs[128]
+    if constexpr (TYPE == 2) {                                     // Q4_0: d qs[16]
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 18;
+        const float d = h2f(b);
+        const uint64_t qs = ld8(b + 2 + 8 * (piece & 1));
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int lb = (int) (qs >> (8 * k)) & 0xFF;
+            put(v, k, (float) ((piece >= 2 ? (lb >> 4) : (lb & 0x0F)) - 8) * d);
+        }
+    } else if constexpr (TYPE == 3) {                              // Q4_1: d m qs[16]
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 20;
+        const float d = h2f(b), m = h2f(b + 2);
+        const uint64_t qs = ld8(b + 4 + 8 * (piece & 1));
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int lb = (int) (qs >> (8 * k)) & 0xFF;
+            put(v, k, (float) (piece >= 2 ? (lb >> 4) : (lb & 0x0F)) * d + m);
+        }
+    } else if constexpr (TYPE == 6) {                              // Q5_0: d qh[4] qs[16]
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 22;
+        const float d = h2f(b);
+        const uint16_t* qhp = reinterpret_cast<const uint16_t*>(b + 2);
+        const uint32_t qh = (uint32_t) qhp[0] | ((uint32_t) qhp[1] << 16);
+        const uint64_t qs = ld8(b + 6 + 8 * (piece & 1));
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int lb = (int) (qs >> (8 * k)) & 0xFF;
+            const int nib = piece >= 2 ? (lb >> 4) : (lb & 0x0F);
+            const int xh = (int) (((qh >> (l0 + k)) & 1u) << 4);
+            put(v, k, (float) ((nib | xh) - 16) * d);
+        }
+    } else if constexpr (TYPE == 7) {                              // Q5_1: d m qh[4] qs[16]
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 24;
+        const float d = h2f(b), m = h2f(b + 2);
+        const uint16_t* qhp = reinterpret_cast<const uint16_t*>(b + 4);
+        const uint32_t qh = (uint32_t) qhp[0] | ((uint32_t) qhp[1] << 16);
+        const uint64_t qs = ld8(b + 8 + 8 * (piece & 1));
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int lb = (int) (qs >> (8 * k)) & 0xFF;
+            const int nib = piece >= 2 ? (lb >> 4) : (lb & 15);
+            const int xh = (int) (((qh >> (l0 + k)) & 1u) << 4);
+            put(v, k, (float) (nib | xh) * d + m);
+        }
+    } else if constexpr (TYPE == 10) {                             // Q2_K: scales[16] qs[64] d dmin
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 84;
+        const int gi = gi_in_row % 8, n = gi / 4, jj = gi % 4;
+        const float d = h2f(b + 80), dmin = h2f(b + 82);
+        const uint8_t sc = b[8 * n + 2 * jj + (piece >> 1)];
+        const float dl = d * (float) (sc & 0xF), ml = dmin * (float) (sc >> 4);
+        const uint64_t q = ld8(b + 16 + 32 * n + l0);
+        const int shift = 2 * jj;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int lb = (int) (q >> (8 * k)) & 0xFF;
+            put(v, k, dl * (float) ((lb >> shift) & 3) - ml);
+        }
+    } else if constexpr (TYPE == 11) {                             // Q3_K: hmask[32] qs[64] scales[12] d
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 110;
+        const int gi = gi_in_row % 8, n = gi / 4, jj = gi % 4;
+        const uint8_t* sc = b + 96;
+        const float d_all = h2f(b + 108);
+        const int is = n * 8 + jj * 2 + (piece >> 1);
+        const int sc_low = (sc[is % 8] >> (4 * (is / 8))) & 0xF;
+        const int sc_high = ((sc[8 + (is % 4)] >> (2 * (is / 4))) & 3) << 4;
+        const float dl = d_all * (float) ((sc_low | sc_high) - 32);
+        const uint64_t q = ld8(b + 32 + n * 32 + l0);
+        const uint64_t hm = ld8(b + l0);
+        const int shift = 2 * jj;
+        const uint8_t m = (uint8_t) (1u << (n * 4 + jj));
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int qb = (int) (q >> (8 * k)) & 0xFF;
+            const int hb = (int) (hm >> (8 * k)) & 0xFF;
+            put(v, k, dl * (float) ((int) ((qb >> shift) & 3) - ((hb & m) ? 0 : 4)));
+        }
+    } else if constexpr (TYPE == 12) {                             // Q4_K: d dmin scales[12] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 144;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -266,6 +380,17 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
             const int lb = (int) (qs >> (8 * k)) & 0xFF;
             put(v, k, dl * (float) kv_iq4nl[piece >= 2 ? (lb >> 4) : (lb & 0xf)]);
         }
+    } else if constexpr (TYPE == 40) {                             // NVFP4: d[4] (UE4M3) qs[32] (64 values)
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 36;
+        const int s = (gi_in_row & 1) * 2 + (piece >> 1);
+        const float sc = ue4m3_to_f32_half(b[s]);
+        const uint64_t qs = ld8(b + 4 + s * 8);
+        const bool hi = (piece & 1) != 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int lb = (int) (qs >> (8 * k)) & 0xFF;
+            put(v, k, (float) kv_fp4[hi ? (lb >> 4) : (lb & 0x0F)] * sc);
+        }
     }
 }
 template <int TYPE, typename T>
@@ -281,14 +406,17 @@ __global__ void dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t 
 #pragma unroll
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
-bool wide_type(int type) { return type == 12 || type == 13 || type == 14 || type == 23; }
+bool wide_type(int type) {
+    return type == 2 || type == 3 || type == 6 || type == 7 || type == 10 || type == 11 ||
+           type == 12 || type == 13 || type == 14 || type == 23 || type == 40;
+}
 int g_dequant_wide = -1;   // dequant_set_wide (the parity test); -1 = STRATA_DEQUANT_WIDE, else the card's default
 bool dequant_wide_on() {
     static const int env = [] { const char* v = std::getenv("STRATA_DEQUANT_WIDE"); return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (g_dequant_wide >= 0) return g_dequant_wide != 0;
     if (env >= 0) return env != 0;
-    // 0 unknown, 1 no, 2 yes: sm_61 (measured on a Tesla P40), sm_86 (RTX 3060 / A4000, 0.1.45: short-prompt TTFT -12..-17%,
-    // bitwise) and sm_80 (CMP 170HX: a 3,259-token prompt 857 -> 792 ms of GPU time, prompts +4-7%, bitwise)
+    // 0 unknown, 1 no, 2 yes: sm_61 (Tesla P40), sm_80 (CMP 170HX / A100), sm_86 (RTX 30 / A4000),
+    // sm_89 (Ada RTX 40), sm_120 (Blackwell RTX 50), sm_121 (GB10)
     static int per_dev[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
@@ -296,9 +424,13 @@ bool dequant_wide_on() {
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-        // sm_80 is the 0.2.7 addition (#3779): STRATA_DEFAULTS=026 gives it the per-group kernels again, as 0.2.6 had
-        per_dev[dev] = (major == 6 && minor == 1) || (major == 8 && minor == 6) ||
-                       (major == 8 && minor == 0 && strata::sm80_default_on(nullptr, strata::qwen_defaults_026())) ? 2 : 1;
+        // sm_80 is the 0.2.7 addition (#3779): STRATA_DEFAULTS=026 gives it the per-group kernels again, as 0.2.6 had.
+        // Every other sm_80+ family (Ampere 8.6/8.7, Ada 8.9, Hopper 9.0, Blackwell 10.x/12.x+) gets dequant_wide by default.
+        per_dev[dev] = (major == 6 && minor == 1) ||
+                       (major == 8 && minor == 0 && strata::sm80_default_on(nullptr, strata::qwen_defaults_026())) ||
+                       (major == 8 && minor > 0) ||
+                       (major >= 9)
+                       ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }
@@ -330,15 +462,18 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
 bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
     case 2: block_elems = 32; block_bytes = 18; return true;
+    case 3: block_elems = 32; block_bytes = 20; return true;
     case 6: block_elems = 32; block_bytes = 22; return true;
     case 7: block_elems = 32; block_bytes = 24; return true;
     case 8: block_elems = 32; block_bytes = 34; return true;
     case 20: block_elems = 32; block_bytes = 18; return true;
+    case 10: block_elems = 256; block_bytes = 84; return true;
     case 11: block_elems = 256; block_bytes = 110; return true;
     case 12: block_elems = 256; block_bytes = 144; return true;
     case 13: block_elems = 256; block_bytes = 176; return true;
     case 14: block_elems = 256; block_bytes = 210; return true;
     case 23: block_elems = 256; block_bytes = 136; return true;
+    case 40: block_elems = 64; block_bytes = 36; return true;
     case 42: block_elems = 64; block_bytes = 18; return true;
     default: return false;
     }
@@ -371,10 +506,17 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
         const unsigned wgrid = (unsigned) ((4 * total + 255) / 256);
 #define STRATA_DQW(TY) dequant_wide_kernel<TY, T><<<wgrid, 256, 0, st>>>(p, row_bytes, row0, (uint32_t) rows, (uint32_t) gpr, ld, out); break
         switch (type) {
+        case 2: STRATA_DQW(2);
+        case 3: STRATA_DQW(3);
+        case 6: STRATA_DQW(6);
+        case 7: STRATA_DQW(7);
+        case 10: STRATA_DQW(10);
+        case 11: STRATA_DQW(11);
         case 12: STRATA_DQW(12);
         case 13: STRATA_DQW(13);
         case 14: STRATA_DQW(14);
         case 23: STRATA_DQW(23);
+        case 40: STRATA_DQW(40);
         }
 #undef STRATA_DQW
         const cudaError_t e = cudaGetLastError();
@@ -396,15 +538,18 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     break
     switch (type) {
     case 2: STRATA_DQ(2);
+    case 3: STRATA_DQ(3);
     case 6: STRATA_DQ(6);
     case 7: STRATA_DQ(7);
     case 8: STRATA_DQ(8);
+    case 10: STRATA_DQ(10);
     case 11: STRATA_DQ(11);
     case 12: STRATA_DQ(12);
     case 13: STRATA_DQ(13);
     case 14: STRATA_DQ(14);
     case 20: STRATA_DQ(20);
     case 23: STRATA_DQ(23);
+    case 40: STRATA_DQ(40);
     case 42: STRATA_DQ(42);
     }
 #undef STRATA_DQ

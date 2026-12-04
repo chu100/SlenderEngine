@@ -212,10 +212,13 @@ bool split_hc_down_inject_names(const std::string& name, std::string& down_name,
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
-    // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS and Q8_0 (UD-Q4_K_XL). Other keys retain the packed BF16
-    // fallback.
+    // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS, Q8_0, Q5_K, Q6_K, Q4_K, Q3_K, IQ3_S and IQ4_NL.
+    // Other keys retain the packed BF16 fallback.
     if (name == "blk.1.ple_key.weight")
-        return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
+        return include_ple_key &&
+               (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8 ||
+                tensor.type == 13 || tensor.type == 14 || tensor.type == 12 || tensor.type == 11 ||
+                tensor.type == 21 || tensor.type == 20);
     static const char* suffixes[] = {".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
         ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};

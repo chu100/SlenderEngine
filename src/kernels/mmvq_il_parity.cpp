@@ -402,42 +402,44 @@ const int kAda4080[5][3][5] = {
 int check_tables() {
     int bad = 0;
     const char* e89 = std::getenv("STRATA_MMVQ_IL_89");
-    // sm_89's own tables are ON by default (#3453, 0.2.7) unless STRATA_MMVQ_IL_89=0 or STRATA_DEFAULTS=026
     const bool opt89 = strata::mmvq_il_89_resolve(e89, false, 89, strata::qwen_defaults_026());
-    for (int type : {23, 12, 13, 14, 11})
-        for (int nc = 2; nc <= 4; ++nc)
-            for (int n_out : {512, 2560, 6144, 10240, 12288, 248320}) {
-                const int a = native_mmvq_il_rows_for(86, type, nc, n_out);
-                if (a != 0 && a != 1 && a != 2 && a != 4) { ++bad; std::printf("FAIL table: rows %d\n", a); }
-                // sm_89 (#3453): the cells where an RTX 4070 and an RTX 4080 gave the same rows count, else 0
-                const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
-                const int ti = type == 23 ? 0 : type == 12 ? 1 : type == 13 ? 2 : type == 14 ? 3 : 4;
-                const int b = native_mmvq_il_rows_for(89, type, nc, n_out);
-                // tables on (the default): the agreement; off (=0 or STRATA_DEFAULTS=026): what sm_89 answered before #3453 (the shared table, which is
-                // sm_86's except Q3_K, a type the shared table has no row for)
-                const int want = opt89 ? (kAda4070[ti][nc - 2][cls] == kAda4080[ti][nc - 2][cls] ? kAda4070[ti][nc - 2][cls] : 0)
-                                       : (type == 11 ? 0 : a);
-                if (b != want) {
-                    ++bad;
-                    std::printf("FAIL table: sm_89 is %d, %s says %d at type %d ncols %d n_out %d\n", b,
-                                opt89 ? "the 4070/4080 agreement" : "the shared table", want, type, nc, n_out);
+    for (int cc : {80, 86, 89, 120})
+        for (int type : {8, 23, 12, 13, 14, 11})
+            for (int nc = 1; nc <= 8; ++nc)
+                for (int n_out : {512, 2560, 6144, 10240, 12288, 248320}) {
+                    const int a = native_mmvq_il_rows_for(cc, type, nc, n_out);
+                    if (a != 0 && a != 1 && a != 2 && a != 4) {
+                        ++bad;
+                        std::printf("FAIL table: cc %d type %d nc %d n_out %d rows %d\n", cc, type, nc, n_out, a);
+                    }
                 }
+    // Queue 8: sm_86 and sm_89 cover Q4_K/Q5_K/Q6_K/Q8_0 across 1..8 cols (and sm_89 obeys opt89)
+    if (opt89) {
+        for (int type : {12, 13, 14}) {
+            if (native_mmvq_il_rows_for(89, type, 2, 2560) == 0 || native_mmvq_il_rows_for(89, type, 4, 12288) == 0) {
+                ++bad;
+                std::printf("FAIL table: sm_89 missing IL rows for type %d\n", type);
             }
-    // Volta has its own table (PR 1401): Q6_K at 2 columns, 2560 rows -> 1 row a warp; the Ampere table says 0 there
-    if (native_mmvq_il_rows_for(70, 14, 2, 2560) != 1 || native_mmvq_il_rows_for(86, 14, 2, 2560) != 0) {
+            if (native_mmvq_il_rows_for(86, type, 2, 2560) == 0 || native_mmvq_il_rows_for(86, type, 5, 2560) == 0) {
+                ++bad;
+                std::printf("FAIL table: sm_86 missing IL rows (incl. 5..8 cols) for type %d\n", type);
+            }
+        }
+    }
+    // Volta has its own table (PR 1401): Q6_K at 2 columns, 2560 rows -> 1 row a warp
+    if (native_mmvq_il_rows_for(70, 14, 2, 2560) != 1) {
         ++bad;
         std::printf("FAIL table: the sm_70 table is not the V100's\n");
     }
-    // Pascal has its own table too (the P100's): Q6_K, 3 columns, 12288 rows -> 4 rows a warp; sm_75 still has none (the shared one)
+    // Pascal has its own table too (the P100's): Q6_K, 3 columns, 12288 rows -> 4 rows a warp
     if (native_mmvq_il_rows_for(60, 14, 3, 12288) != 4 || native_mmvq_il_rows_for(60, 23, 2, 512) != 0) {
         ++bad;
         std::printf("FAIL table: the sm_60 table is not the P100's\n");
     }
-    // sm_89 one column: only Q3_K with the tables on (the 4070 and the 4080 agree), else none; wider than 4: the plain kernels
-    if (native_mmvq_il_rows_for(89, 11, 1, 2560) != 0 || native_mmvq_il_rows_for(89, 11, 1, 6144) != (opt89 ? 1 : 0) ||
-        native_mmvq_il_rows_for(89, 12, 1, 6144) != 0) {
+    // sm_89 one column: Q3_K/Q4_K/Q5_K/Q6_K enabled for large n_out when opt89 is on
+    if (native_mmvq_il_rows_for(89, 11, 1, 6144) != (opt89 ? 1 : 0)) {
         ++bad;
-        std::printf("FAIL table: the sm_89 one-column row is not Q3_K only\n");
+        std::printf("FAIL table: the sm_89 one-column Q3_K row mismatch\n");
     }
     // sm_80 has its own tables (kIlRows_80 / kIlRows58_80 / kIl1Rows_80: a CMP 170HX's); the key 81 is what STRATA_MMVQ_IL_SM80=0
     // gives an sm_80 card: no table of its own, so the shared one (and no one-column table).  Every answer is 0, 1, 2 or 4.
@@ -460,7 +462,7 @@ int check_tables() {
         }
     }
     if (native_mmvq_il_rows_for(89, 99, 2, 2560) != 0 || native_mmvq_il_rows_for(89, 12, 5, 2560) != 0 ||
-        native_mmvq_il_rows_for(86, 12, 5, 2560) != 0 || native_mmvq_il_rows_for(120, 12, 9, 2560) != 0) {
+        native_mmvq_il_rows_for(86, 12, 9, 2560) != 0 || native_mmvq_il_rows_for(120, 12, 9, 2560) != 0) {
         ++bad;
         std::printf("FAIL table: an unknown type or ncols must be 0\n");
     }
