@@ -82,13 +82,39 @@ void embed_row_dev(const W& w, const G4StepArgs* d_args, float scale, float* out
 /// Fast RMSNorm (128 threads, warp shuffle + 4-float SMEM, rsqrtf) on `stream`.
 void rms_fast(const float* x, const float* w, float* y, int n, int groups, float eps, void* stream);
 
-/// Fused per-head Q RMSNorm + NEOX RoPE (`pos = d_args->pos`), skipping masked >1e20 pairs.
+/// Fused per-head Q RMSNorm + NEOX RoPE (`pos = d_args->pos`), using 2-table `rtab` when provided (zero trig/pow).
+struct G4RopeTab {
+    float2* lo = nullptr;   // [256][n_pairs], x = cos, y = sin
+    float2* hi = nullptr;   // [n_hi][n_pairs], n_hi = max(1, (ctx + 255) / 256)
+    int n_pairs = 0;        // active turned pairs (128 SWA, 64 Global)
+    int n_rot = 0;          // NEOX width (256 SWA, 512 Global)
+    int n_hi = 0;
+};
+
+inline constexpr int kMaxFlashSplits = 64;
+
+/// Build 2-table cos/sin RoPE lookup tables on host in FP64 and upload to device (~0.4-1.9 MiB total).
+G4RopeTab rope_tab_build(const G4Rope& rope, int ctx);
+void rope_tab_free(G4RopeTab& tab);
+
+/// M3: Coalesced GQA Split-K FlashDecoding for sliding-window layers (hd=256, separate K/V, scale=1.0).
+/// Reads `pos` from `d_args->pos` when `d_args != nullptr`, otherwise `pos_arg`.
+void attn_flash_swa_dev(const G4KvLayer& kv, const float* q, float* out, float* part, int n_head, int D, int window,
+                        const G4StepArgs* d_args, int pos_arg, void* stream);
+
+/// M3: Coalesced GQA Split-K FlashDecoding for global `k_eq_v` layers (hd=512, V-only cache, in-register
+/// `K = rope(V * k_norm)` via 2-table `rtab`, scale=1.0).  Reads `pos` from `d_args->pos` when non-null.
+void attn_flash_global_keqv_dev(const G4KvLayer& kv, const float* q, const float* k_norm, const G4RopeTab& rtab,
+                                float* out, float* part, int n_head, int D, const G4StepArgs* d_args, int pos_arg,
+                                int n_bucket, void* stream);
+
 void q_norm_rope_dev(float* q, const float* q_norm, int H, int D, const G4Rope& rope,
-                     const G4StepArgs* d_args, float eps, void* stream);
+                     const G4StepArgs* d_args, float eps, void* stream, const G4RopeTab* rtab = nullptr);
 
 /// Fused K/V per-head norm + K RoPE + KV cache store (`pos = d_args->pos`; handles both SWA and k_eq_v).
 void kv_norm_rope_store_dev(const float* k, const float* v, const float* k_norm, const G4KvLayer& c,
-                            const G4Rope& rope, const G4StepArgs* d_args, bool k_eq_v, float eps, void* stream);
+                            const G4Rope& rope, const G4StepArgs* d_args, bool k_eq_v, float eps, void* stream,
+                            const G4RopeTab* rtab = nullptr);
 
 /// Fused post-attn norm + residual add + dense ffn_norm + router pre-norm/scale + expert pre-norm (6 -> 1 launch).
 void post_attn_and_pre_ffn_fast(const float* x, const float* y, const float* post_attn_norm,

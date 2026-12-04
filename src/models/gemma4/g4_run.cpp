@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
     bool tier = true, fast = false, fast_exp = true, fast_dense = true, graph = true, dev_router = false;
     int n_gen = 32, ctx = 4096, gpu_layers = -1, reserve_mib = 1024, bench_pp = 0, bench_tg = 0, repeat = 1;
     double host_cap = 7.5;
-    std::string kv = "f32", attn = "exact";
+    std::string kv = "f32", attn = "flash";
     bool kv_derive = true;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
         else if (a == "--repeat") repeat = std::atoi(next().c_str());
         // ---- G1b-2 / M1: the tier, the fast lanes and the router
         else if (a == "--fast") { fast = true; fast_dense = false; }
-        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; fast_dense = false; graph = false; }   // the oracle lane
+        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; fast_dense = false; graph = false; attn = "exact"; }   // the oracle lane
         else if (a == "--fast-experts") { fast_exp = true; fast = false; fast_dense = false; }   // G1b-2 baseline: dp4a experts, exact dense GEMV
         else if (a == "--fast-dense") { fast = false; fast_dense = true; }   // M1: coalesced FP32-activation GEMV for dense, router, head
         else if (a == "--graph") graph = true;
@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
         else {
             std::fprintf(stderr,
                          "usage: g4_run --model GGUF --tokens ID,ID,... | --bench-pp N [--n 32] [--ctx 4096] [--force IDS]\n"
-                         "              [--dump-full-logits F] [--kv f32|f16|fp8|q8_0] [--attn exact|split|mma] [--repeat K]\n"
+                         "              [--dump-full-logits F] [--kv f32|f16|fp8|q8_0] [--attn exact|split|mma|flash] [--repeat K]\n"
                          "              [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]\n"
                          "              [--fast] [--exact] [--fast-experts] [--fast-dense] [--graph] [--no-graph]\n"
                          "              [--no-tier] [--tier-h H] [--profile F] [--dev-router] [--dump-picks F]\n");
@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
     G4Opts o;
     o.ctx = ctx;
     o.kv = strata::models::gemma4::kv_from_name(kv);
-    o.attn = attn == "split" ? 1 : (attn == "mma" ? 2 : 0);
+    o.attn = attn == "flash" ? 3 : (attn == "split" ? 1 : (attn == "mma" ? 2 : 0));
     o.kv_derive = kv_derive;
     o.host_cap_gib = host_cap;
     o.gpu_exp_layers = gpu_layers;

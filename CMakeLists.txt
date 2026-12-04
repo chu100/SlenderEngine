@@ -945,7 +945,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # g4_test_parity is gate E1 (the global layers' proportional RoPE, and then the forward's own parity lanes): it needs no
   # forward for E1, only the checkpoint's own rope_freqs table.
   add_library(strata_gemma4 STATIC src/models/gemma4/g4_glue.cu src/models/gemma4/g4_attn.cu
-                                 src/models/gemma4/g4_attn_mma.cu src/models/gemma4/g4_forward.cu
+                                 src/models/gemma4/g4_attn_mma.cu src/models/gemma4/g4_attn_flash.cu
+                                 src/models/gemma4/g4_forward.cu
                                  src/models/gemma4/g4_tier.cpp src/models/gemma4/g4_profile.cpp
                                  src/models/gemma4/g4_fast.cu
                                  src/models/gemma4/g4_backend.cpp)
@@ -956,10 +957,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # The exact lane is bit-identical to src/gemma4/g4ref.cu, so these files are built WITHOUT --use_fast_math: the flag
   # changes tanhf/expf and would move every logit gate E2 compares (the same rule the Inkling 2 kernels follow).
   set_source_files_properties(src/models/gemma4/g4_glue.cu src/models/gemma4/g4_attn.cu
-                              src/models/gemma4/g4_attn_mma.cu src/models/gemma4/g4_forward.cu
+                              src/models/gemma4/g4_attn_mma.cu src/models/gemma4/g4_attn_flash.cu
+                              src/models/gemma4/g4_forward.cu
                               PROPERTIES COMPILE_OPTIONS "")
-  # G1b-2: g4_fast.cu calls kernels that ARE built with --use_fast_math (native_mmvq, iq_kernels), so it takes the same
-  # flag the way q36_swq.cu does.
+  # G1b-2: g4_fast.cu takes --use_fast_math on CUDA (the way q36_swq.cu does).
   if(STRATA_ENABLE_CUDA)
     set_source_files_properties(src/models/gemma4/g4_fast.cu
                                 PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")

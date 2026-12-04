@@ -515,13 +515,13 @@ int main(int argc, char** argv) {
         // ---- G1b-2 / M1: the tier, the dp4a / fp32-dense lanes and the device router, matching g4_run
         else if (a == "--tier") tier = true;
         else if (a == "--no-tier") tier = false;
-        else if (a == "--exact" || a == "--exact-dense") { tier = false; fast = false; fast_exp = false; fast_dense = false; graph = false; }
+        else if (a == "--exact" || a == "--exact-dense") { tier = false; fast = false; fast_exp = false; fast_dense = false; graph = false; attn = "exact"; }
         else if (a == "--fast") { fast = true; fast_dense = false; }
         else if (a == "--fast-experts") { fast_exp = true; fast = false; }
         else if (a == "--fast-dense") { fast_dense = true; fast = false; }
         else if (a == "--graph") graph = true;
         else if (a == "--no-graph") graph = false;
-        else if (a == "--m1") { tier = true; fast_exp = true; fast_dense = true; fast = false; }
+        else if (a == "--m1" || a == "--m3") { tier = true; fast_exp = true; fast_dense = true; fast = false; attn = "flash"; }
         else if (a == "--dev-router") dev_router = true;
         else if (a == "--bench-gemv") bench_gemv = true;
         else if (a == "-h" || a == "--help") {
@@ -531,7 +531,7 @@ int main(int argc, char** argv) {
             std::printf("usage: g4_test_parity --model <gemma4 GGUF> [--dump F] [--ref F] [--bench-gemv]\n"
                         "                      [--tokens IDS] [--n K] [--ctx C] [--kv T] [--attn A]\n"
                         "                      [--exact] [--tier] [--no-tier] [--profile F]\n"
-                        "                      [--fast] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--m1] [--dev-router]\n");
+                        "                      [--fast] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--m1|--m3] [--dev-router]\n");
             return 2;
         }
     }
@@ -836,7 +836,7 @@ int main(int argc, char** argv) {
         g4::G4Opts o;
         o.ctx = ctx;
         o.kv = g4::kv_from_name(kv);
-        o.attn = attn == "split" ? 1 : (attn == "mma" ? 2 : 0);
+        o.attn = attn == "flash" ? 3 : (attn == "split" ? 1 : (attn == "mma" ? 2 : 0));
         o.gpu_exp_layers = gpu_layers;
         o.host_cap_gib = host_cap;
         o.reserve_bytes = (size_t) reserve_mib << 20;

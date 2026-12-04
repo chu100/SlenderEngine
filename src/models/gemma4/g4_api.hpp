@@ -16,7 +16,7 @@ namespace strata::models::gemma4 {
 struct G4Opts {
     int ctx = 4096;                   // positions the cache is sized for
     KvType kv = KvType::F32;          // cache element type: F32 (exact lane), F16, Fp8 (unit scale, normed k/v)
-    int attn = 0;                     // 0 the exact lane (g4ref's kernel), 1 the row-invariant split lane, 2 mma
+    int attn = 3;                     // 0 exact (g4ref's kernel), 1 split, 2 mma, 3 Split-K FlashDecoding (M3 default)
     bool kv_derive = true;            // the k_eq_v layers: K derived per read from the one stored cell (no key cache)
     double host_cap_gib = 7.5;        // pinned host memory the off-card experts may take
     int gpu_exp_layers = -1;          // < 0: place by free VRAM; >= 0: the first N layers' experts on the card

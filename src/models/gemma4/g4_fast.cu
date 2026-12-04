@@ -826,8 +826,17 @@ __global__ void k_rms_fast(const float* __restrict__ x, const float* __restrict_
     }
 }
 
+__device__ __forceinline__ void rope_cs_fast(const float2* __restrict__ lo, const float2* __restrict__ hi,
+                                             int n_pairs, int pos, int pair_idx, float& cs, float& sn) {
+    const float2 a = lo[(pos & 255) * n_pairs + pair_idx];
+    const float2 b = hi[(pos >> 8) * n_pairs + pair_idx];
+    cs = fmaf(a.x, b.x, -a.y * b.y);
+    sn = fmaf(a.x, b.y,  a.y * b.x);
+}
+
 __global__ void k_q_norm_rope_dev(float* __restrict__ q, const float* __restrict__ q_norm, int D, int n_rot,
                                   float base, const float* __restrict__ ff, int n_factor,
+                                  const float2* __restrict__ rope_lo, const float2* __restrict__ rope_hi, int n_pairs,
                                   const G4StepArgs* __restrict__ d_args, float eps) {
     __shared__ float sq[kMaxHead];
     __shared__ float sh[4];
@@ -849,20 +858,36 @@ __global__ void k_q_norm_rope_dev(float* __restrict__ q, const float* __restrict
     __syncthreads();
     const int pos = d_args->pos;
     const int half = n_rot >> 1;
-    const float theta_scale = powf(base, -2.0f / (float) n_rot);
-    for (int i = tid; i < half; i += 128) {
-        const float a = sq[i];
-        const float b = sq[i + half];
-        const float f = (ff && i < n_factor) ? ff[i] : 1.0f;
-        if (f > 1e20f) {
-            qh[i] = a;
-            qh[i + half] = b;
-        } else {
-            const float theta = (float) pos * powf(theta_scale, (float) i) / f;
-            float sn, cs;
-            sincosf(theta, &sn, &cs);
-            qh[i] = a * cs - b * sn;
-            qh[i + half] = a * sn + b * cs;
+    if (rope_lo != nullptr) {
+        for (int i = tid; i < half; i += 128) {
+            const float a = sq[i];
+            const float b = sq[i + half];
+            if (i < n_pairs) {
+                float cs, sn;
+                rope_cs_fast(rope_lo, rope_hi, n_pairs, pos, i, cs, sn);
+                qh[i] = fmaf(a, cs, -b * sn);
+                qh[i + half] = fmaf(a, sn, b * cs);
+            } else {
+                qh[i] = a;
+                qh[i + half] = b;
+            }
+        }
+    } else {
+        const float theta_scale = powf(base, -2.0f / (float) n_rot);
+        for (int i = tid; i < half; i += 128) {
+            const float a = sq[i];
+            const float b = sq[i + half];
+            const float f = (ff && i < n_factor) ? ff[i] : 1.0f;
+            if (f > 1e20f) {
+                qh[i] = a;
+                qh[i + half] = b;
+            } else {
+                const float theta = (float) pos * powf(theta_scale, (float) i) / f;
+                float sn, cs;
+                sincosf(theta, &sn, &cs);
+                qh[i] = a * cs - b * sn;
+                qh[i + half] = a * sn + b * cs;
+            }
         }
     }
     for (int i = n_rot + tid; i < D; i += 128) qh[i] = sq[i];
@@ -915,7 +940,8 @@ template <KvType T>
 __global__ void k_kv_norm_rope_store_swa_dev(const float* __restrict__ k, const float* __restrict__ v,
                                              const float* __restrict__ k_norm, const G4KvLayer c, int n_rot, float base,
                                              const float* __restrict__ ff, int n_factor,
-                                             const G4StepArgs* __restrict__ d_args, float eps) {
+                                             const float2* __restrict__ rope_lo, const float2* __restrict__ rope_hi,
+                                             int n_pairs, const G4StepArgs* __restrict__ d_args, float eps) {
     __shared__ float sk[kMaxHead];
     __shared__ float sv[kMaxHead];
     __shared__ float sh_k[4];
@@ -952,17 +978,28 @@ __global__ void k_kv_norm_rope_store_swa_dev(const float* __restrict__ k, const 
     __syncthreads();
     const int pos = d_args->pos;
     const int half = n_rot >> 1;
-    const float theta_scale = powf(base, -2.0f / (float) n_rot);
-    for (int i = tid; i < half; i += 128) {
-        const float f = (ff && i < n_factor) ? ff[i] : 1.0f;
-        if (!(f > 1e20f)) {
-            const float theta = (float) pos * powf(theta_scale, (float) i) / f;
-            float sn, cs;
-            sincosf(theta, &sn, &cs);
+    if (rope_lo != nullptr) {
+        for (int i = tid; i < n_pairs; i += 128) {
+            float cs, sn;
+            rope_cs_fast(rope_lo, rope_hi, n_pairs, pos, i, cs, sn);
             const float a = sk[i];
             const float b = sk[i + half];
-            sk[i] = a * cs - b * sn;
-            sk[i + half] = a * sn + b * cs;
+            sk[i] = fmaf(a, cs, -b * sn);
+            sk[i + half] = fmaf(a, sn, b * cs);
+        }
+    } else {
+        const float theta_scale = powf(base, -2.0f / (float) n_rot);
+        for (int i = tid; i < half; i += 128) {
+            const float f = (ff && i < n_factor) ? ff[i] : 1.0f;
+            if (!(f > 1e20f)) {
+                const float theta = (float) pos * powf(theta_scale, (float) i) / f;
+                float sn, cs;
+                sincosf(theta, &sn, &cs);
+                const float a = sk[i];
+                const float b = sk[i + half];
+                sk[i] = a * cs - b * sn;
+                sk[i + half] = a * sn + b * cs;
+            }
         }
     }
     __syncthreads();
@@ -1248,14 +1285,18 @@ void rms_fast(const float* x, const float* w, float* y, int n, int groups, float
 }
 
 void q_norm_rope_dev(float* q, const float* q_norm, int H, int D, const G4Rope& rope,
-                     const G4StepArgs* d_args, float eps, void* stream) {
+                     const G4StepArgs* d_args, float eps, void* stream, const G4RopeTab* rtab) {
+    const float2* rlo = (rtab && rtab->lo) ? rtab->lo : nullptr;
+    const float2* rhi = (rtab && rtab->hi) ? rtab->hi : nullptr;
+    const int np = rlo ? rtab->n_pairs : 0;
     k_q_norm_rope_dev<<<(unsigned) H, 128, 0, (cudaStream_t) stream>>>(q, q_norm, D, rope.n_rot, rope.base, rope.factor,
-                                                                       rope.n_factor, d_args, eps);
+                                                                       rope.n_factor, rlo, rhi, np, d_args, eps);
     FCK(cudaGetLastError());
 }
 
 void kv_norm_rope_store_dev(const float* k, const float* v, const float* k_norm, const G4KvLayer& c,
-                            const G4Rope& rope, const G4StepArgs* d_args, bool k_eq_v, float eps, void* stream) {
+                            const G4Rope& rope, const G4StepArgs* d_args, bool k_eq_v, float eps, void* stream,
+                            const G4RopeTab* rtab) {
     const cudaStream_t s = (cudaStream_t) stream;
     if (k_eq_v) {
         switch (c.type) {
@@ -1265,22 +1306,25 @@ void kv_norm_rope_store_dev(const float* k, const float* v, const float* k_norm,
         case KvType::Q8_0: k_kv_norm_store_keqv_dev<KvType::Q8_0><<<(unsigned) c.n_kv, 128, 0, s>>>(k, c, d_args, eps); break;
         }
     } else {
+        const float2* rlo = (rtab && rtab->lo) ? rtab->lo : nullptr;
+        const float2* rhi = (rtab && rtab->hi) ? rtab->hi : nullptr;
+        const int np = rlo ? rtab->n_pairs : 0;
         switch (c.type) {
         case KvType::F32:
             k_kv_norm_rope_store_swa_dev<KvType::F32><<<(unsigned) c.n_kv, 128, 0, s>>>(
-                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, d_args, eps);
+                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, d_args, eps);
             break;
         case KvType::F16:
             k_kv_norm_rope_store_swa_dev<KvType::F16><<<(unsigned) c.n_kv, 128, 0, s>>>(
-                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, d_args, eps);
+                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, d_args, eps);
             break;
         case KvType::Fp8:
             k_kv_norm_rope_store_swa_dev<KvType::Fp8><<<(unsigned) c.n_kv, 128, 0, s>>>(
-                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, d_args, eps);
+                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, d_args, eps);
             break;
         case KvType::Q8_0:
             k_kv_norm_rope_store_swa_dev<KvType::Q8_0><<<(unsigned) c.n_kv, 128, 0, s>>>(
-                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, d_args, eps);
+                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, d_args, eps);
             break;
         }
     }

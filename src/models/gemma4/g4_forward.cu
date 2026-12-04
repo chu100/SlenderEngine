@@ -535,7 +535,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
 struct G4State {
     const G4Model* m = nullptr;
     int ctx = 4096, pos = 0;
-    int attn = 0;   // 0 the exact lane (g4ref's kernel), 1 the row-invariant split lane, 2 the tensor-core lane
+    int attn = 3;   // 0 exact, 1 split, 2 mma, 3 M3 Split-K FlashDecoding
     bool keqv_cells = false;   // the global layers: one cell per position (V stored, K derived per read)
     bool dense_dp4a = false;   // o.fast: dp4a for dense GEMVs + head
     bool dense_fp32 = false;   // !o.fast && o.fast_dense_fp32: coalesced FP32-activation GEMV for dense, router, head
@@ -544,9 +544,10 @@ struct G4State {
     bool capture_layers = false;
     bool last_on_stream = false;
     bool has_gpu_argmax = false;
-    // ---- M2: dedicated non-blocking stream, device step args, GPU argmax scratch, and bucketed CUDA Graphs
+    // ---- M2/M3: dedicated non-blocking stream, device step args, GPU argmax scratch, FlashDecoding partial scratch,
+    //      2-table RoPE lookup tables, and bucketed CUDA Graphs (up to 256K ctx for attn == 3)
     static constexpr int kArgsRing = 16384;
-    static constexpr int kNumBuckets = 8;
+    static constexpr int kNumBuckets = 12;
     cudaStream_t stream = nullptr;
     G4StepArgs* h_args = nullptr;
     G4StepArgs* d_args = nullptr;
@@ -555,8 +556,11 @@ struct G4State {
     int32_t* d_blk_idx = nullptr;
     int32_t* d_argmax = nullptr;
     int32_t* h_argmax = nullptr;
+    float* d_attn_part = nullptr;        // M3 Split-K partial scratch: [n_head][64][max_hd + 2] (~2.01 MiB)
+    gpu::G4RopeTab rope_tab_swa{};       // 2-table RoPE for sliding layers (zero trig/pow)
+    gpu::G4RopeTab rope_tab_full{};      // 2-table RoPE for global layers (64 active pairs, zero trig/pow)
     cudaGraphExec_t graph_exec[kNumBuckets] = {};
-    float* kderived = nullptr; // [n_kv][ctx][max head] when keqv_cells
+    float* kderived = nullptr; // [n_kv][ctx][max head] ONLY allocated when attn != 3 (legacy exact/split)
     int kderived_stride = 0;
     float *x = nullptr, *x1 = nullptr, *h = nullptr, *y = nullptr, *q = nullptr, *k = nullptr, *v = nullptr,
           *att = nullptr, *dg = nullptr, *du = nullptr, *dh = nullptr, *dy = nullptr, *rt = nullptr, *rl = nullptr,
@@ -601,6 +605,9 @@ G4State::~G4State() {
     if (d_blk_val) cudaFree(d_blk_val);
     if (d_blk_idx) cudaFree(d_blk_idx);
     if (d_argmax) cudaFree(d_argmax);
+    if (d_attn_part) cudaFree(d_attn_part);
+    gpu::rope_tab_free(rope_tab_swa);
+    gpu::rope_tab_free(rope_tab_full);
     if (h_args) cudaFreeHost(h_args);
     if (h_argmax) cudaFreeHost(h_argmax);
     float** ps[] = {&x, &x1, &h, &y, &q, &k, &v, &att, &dg, &du, &dh, &dy, &rt, &rl, &he, &egu, &eh, &ey, &my, &wts,
@@ -702,18 +709,38 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
         }
         kv.push_back(c);
     }
-    // the k_eq_v layers' derived key range: one row's worth, [n_kv][ctx][max head]
+    // the k_eq_v layers' derived key range: ONLY needed for legacy exact/split (attn != 3).
+    // M3 FlashDecoding (attn == 3) derives K = rope(V * k_norm) in registers on the fly, freeing 256 MiB @ 64K / 1 GiB @ 256K!
     int max_kv = 0, max_hd = 0;
     for (int l = 0; l < model.n_layers; ++l)
         if (!model.swa[(size_t) l]) {
             max_kv = std::max(max_kv, model.n_kv[(size_t) l]);
             max_hd = std::max(max_hd, model.hd(l));
         }
-    kderived_stride = ctx;
-    if (max_kv > 0) {
+    if (attn != 3 && max_kv > 0) {
+        kderived_stride = ctx;
         const size_t n = (size_t) max_kv * (size_t) ctx * (size_t) max_hd;
         G4CK(cudaMalloc(&kderived, n * 4));
         G4CK(cudaMemset(kderived, 0, n * 4));
+    } else {
+        kderived = nullptr;
+        kderived_stride = 0;
+    }
+    // M3: Split-K partial scratch (<= 2.5 MiB) and 2-table RoPE lookup tables (zero trig/pow on fast path)
+    if (attn == 3) {
+        const size_t max_d = (size_t) std::max(model.hd_full, model.hd_swa);
+        const size_t part_floats = (size_t) model.n_head * (size_t) gpu::kMaxFlashSplits * (max_d + 2u);
+        G4CK(cudaMalloc(&d_attn_part, part_floats * sizeof(float)));
+        G4CK(cudaMemset(d_attn_part, 0, part_floats * sizeof(float)));
+    }
+    if (attn == 3 || dense_fp32) {
+        for (int l = 0; l < model.n_layers; ++l) {
+            if (model.swa[(size_t) l] && !rope_tab_swa.lo) {
+                rope_tab_swa = gpu::rope_tab_build(model.rope(l), ctx);
+            } else if (!model.swa[(size_t) l] && !rope_tab_full.lo) {
+                rope_tab_full = gpu::rope_tab_build(model.rope(l), ctx);
+            }
+        }
     }
     if (grp_bufs) {
         // The q8_1 image and the grouped expert path's own buffers.  `xq` holds the widest sublayer input: the residual
@@ -836,16 +863,26 @@ void G4State::forward_fused_body(int n_bucket) {
             const gpu::W& wv = mm.wv[(size_t) l];
             gpu::fp32_gemv(wv.type, wv.d, wv.row_bytes, h, v, wv.n_in, wv.n_out, stream);
         }
-        gpu::q_norm_rope_dev(q, mm.q_norm[(size_t) l], H, D, rope, d_args, mm.eps, stream);
-        gpu::kv_norm_rope_store_dev(k, v, mm.k_norm[(size_t) l], c, rope, d_args, !has_v, mm.eps, stream);
-        const float* kd = nullptr;
-        int kd_stride = 0;
-        if (!has_v) {
-            gpu::kv_derive_range_dev(c, mm.k_norm[(size_t) l], rope, kderived, kderived_stride, d_args, n_bucket, stream);
-            kd = kderived;
-            kd_stride = kderived_stride;
+        const gpu::G4RopeTab* rtab = sw ? &rope_tab_swa : &rope_tab_full;
+        gpu::q_norm_rope_dev(q, mm.q_norm[(size_t) l], H, D, rope, d_args, mm.eps, stream, rtab);
+        gpu::kv_norm_rope_store_dev(k, v, mm.k_norm[(size_t) l], c, rope, d_args, !has_v, mm.eps, stream, rtab);
+        if (attn == 3) {
+            if (has_v) {
+                gpu::attn_flash_swa_dev(c, q, att, d_attn_part, H, D, mm.window, d_args, 0, stream);
+            } else {
+                gpu::attn_flash_global_keqv_dev(c, q, mm.k_norm[(size_t) l], rope_tab_full, att, d_attn_part, H, D,
+                                                d_args, 0, n_bucket, stream);
+            }
+        } else {
+            const float* kd = nullptr;
+            int kd_stride = 0;
+            if (!has_v) {
+                gpu::kv_derive_range_dev(c, mm.k_norm[(size_t) l], rope, kderived, kderived_stride, d_args, n_bucket, stream);
+                kd = kderived;
+                kd_stride = kderived_stride;
+            }
+            gpu::attn_exact_dev(c, q, att, H, D, mm.window, sw, kd, kd_stride, d_args, n_bucket, stream);
         }
-        gpu::attn_exact_dev(c, q, att, H, D, mm.window, sw, kd, kd_stride, d_args, n_bucket, stream);
         const gpu::W& wo = mm.wo[(size_t) l];
         gpu::fp32_gemv(wo.type, wo.d, wo.row_bytes, att, y, wo.n_in, wo.n_out, stream);
         // ---- fused post-attn norm + residual + dense/router/expert pre-norms (6 -> 1 launch)
@@ -888,9 +925,18 @@ void G4State::forward_fused_body(int n_bucket) {
 void G4State::forward(int tok) {
     const G4Model& mm = *m;
     const int N = mm.N, K = mm.top_k;
-    static constexpr int kBuckets[kNumBuckets] = {128, 256, 512, 1024, 2048, 4096, 8192, 12000};
-    const bool can_fused_stream = dense_fp32 && mm.tier != nullptr && attn == 0 && !capture_layers && !picks && pos < 12000;
+    static constexpr int kBucketsFlash[kNumBuckets] = {
+        128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144
+    };
+    static constexpr int kNumBucketsExact = 8;
+    static constexpr int kBucketsExact[kNumBucketsExact] = {128, 256, 512, 1024, 2048, 4096, 8192, 12000};
+    const bool can_fused_stream =
+        dense_fp32 && mm.tier != nullptr && (attn == 3 || (attn == 0 && pos < 12000)) && !capture_layers && !picks;
     if (can_fused_stream) {
+        if (args_idx == 0 && last_on_stream) {
+            // Prevent wrapping over still-in-flight h_args entries on very long prefill (>16K tokens without sync).
+            G4CK(cudaStreamSynchronize(stream));
+        }
         G4StepArgs* slot = &h_args[args_idx];
         args_idx = (args_idx + 1) & (kArgsRing - 1);
         slot->tok = tok;
@@ -898,14 +944,16 @@ void G4State::forward(int tok) {
         slot->pad0 = 0;
         slot->pad1 = 0;
         if (use_graph_opt) {
-            int bidx = kNumBuckets - 1;
-            for (int i = 0; i < kNumBuckets; ++i) {
-                if (kBuckets[i] >= pos + 1) {
+            const int* buckets = (attn == 3) ? kBucketsFlash : kBucketsExact;
+            const int nbuck = (attn == 3) ? kNumBuckets : kNumBucketsExact;
+            int bidx = nbuck - 1;
+            for (int i = 0; i < nbuck; ++i) {
+                if (buckets[i] >= pos + 1) {
                     bidx = i;
                     break;
                 }
             }
-            const int B = std::min(kBuckets[bidx], ctx);
+            const int B = std::min(buckets[bidx], ctx);
             if (!graph_exec[bidx]) {
                 G4CK(cudaStreamSynchronize(stream));
                 G4CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -960,21 +1008,30 @@ void G4State::forward(int tok) {
             // multiplies (normed, then the k_norm weights), so this agrees with g4ref exactly.
             gpu::kv_store_k_eq_v(c, pos, v, rope);
         }
-        const int p0 = sw ? std::max(0, pos - mm.window + 1) : 0;
-        const int n = pos - p0 + 1;
-        const float* kd = nullptr;
-        int kd_stride = 0, kd_off = 0;
-        if (!mm.wv[(size_t) l].d) {
-            // the scratch holds the whole row range [0, n), and `kd_off` is where this row's first key starts in it
-            gpu::kv_derive_range(c, 0, n, mm.k_norm[(size_t) l], rope, kderived, kderived_stride);
-            kd = kderived;
-            kd_stride = kderived_stride;
-            kd_off = 0;
+        if (attn == 3) {
+            if (mm.wv[(size_t) l].d) {
+                gpu::attn_flash_swa_dev(c, q, att, d_attn_part, H, D, mm.window, nullptr, pos, nullptr);
+            } else {
+                gpu::attn_flash_global_keqv_dev(c, q, mm.k_norm[(size_t) l], rope_tab_full, att, d_attn_part, H, D,
+                                                nullptr, pos, pos + 1, nullptr);
+            }
+        } else {
+            const int p0 = sw ? std::max(0, pos - mm.window + 1) : 0;
+            const int n = pos - p0 + 1;
+            const float* kd = nullptr;
+            int kd_stride = 0, kd_off = 0;
+            if (!mm.wv[(size_t) l].d) {
+                // the scratch holds the whole row range [0, n), and `kd_off` is where this row's first key starts in it
+                gpu::kv_derive_range(c, 0, n, mm.k_norm[(size_t) l], rope, kderived, kderived_stride);
+                kd = kderived;
+                kd_stride = kderived_stride;
+                kd_off = 0;
+            }
+            if (attn == 0)
+                gpu::attn_exact(c, q, att, H, D, p0, n, kd, kd_stride, kd_off);
+            else
+                gpu::attn_split(c, q, att, pos, n, H, D, kd, kd_stride, kd_off);
         }
-        if (attn == 0)
-            gpu::attn_exact(c, q, att, H, D, p0, n, kd, kd_stride, kd_off);
-        else
-            gpu::attn_split(c, q, att, pos, n, H, D, kd, kd_stride, kd_off);
         if (dense_dp4a) gpu::act_q8(att, xq, H * D, nullptr);
         proj(dense_dp4a, dense_fp32, mm.wo[(size_t) l], att, xq, y, act, act_cap);
         gpu::rms(y, mm.post_attn_norm[(size_t) l], y, N, 1, mm.eps);

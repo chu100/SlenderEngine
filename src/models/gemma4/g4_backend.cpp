@@ -40,7 +40,7 @@ struct Cli {
     std::string model;
     int ctx = 4096;
     std::string kv = "q8_0";
-    std::string attn = "exact";
+    std::string attn = "flash";
     int gpu_exp_layers = -1;
     double host_cap = 7.5;
     int reserve_mib = 1024;
@@ -91,13 +91,16 @@ Cli parse(int argc, char** argv) {
         } else if (a == "--tier") {
             c.tier = true;
         } else if (a == "--exact" || a == "--exact-dense") {
-            // the oracle lane: f32 KV, no tier, every product in the exact tree
+            // the oracle lane: f32 KV, exact attention, no tier, every product in the exact tree
             c.kv = "f32";
+            c.attn = "exact";
             c.tier = false;
             c.fast = false;
             c.fast_experts_only = false;
             c.fast_dense_fp32 = false;
             c.graph = false;
+        } else if (a == "--attn" && i + 1 < argc) {
+            c.attn = argv[++i];
         } else if (a == "--fast") {
             c.fast = true;
             c.fast_experts_only = false;
@@ -207,7 +210,7 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     G4Opts o;
     o.ctx = c.ctx;
     o.kv = strata::models::gemma4::kv_from_name(c.kv);
-    o.attn = c.attn == "split" ? 1 : (c.attn == "mma" ? 2 : 0);
+    o.attn = c.attn == "flash" ? 3 : (c.attn == "split" ? 1 : (c.attn == "mma" ? 2 : 0));
     o.kv_derive = c.kv_derive;
     o.gpu_exp_layers = c.gpu_exp_layers;
     o.host_cap_gib = c.host_cap;
