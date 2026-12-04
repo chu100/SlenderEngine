@@ -6,9 +6,11 @@
 #define NOMINMAX
 #include <windows.h>
 #include <dxgi1_4.h>
+#include <algorithm>
 #include <cstring>
 #else
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +22,48 @@
 namespace strata::platform {
 
 #if defined(_WIN32)
+namespace {
+// Grow the process minimum working set to cover `target_bytes` plus a 512 MiB headroom margin.
+// On quota / resource refusal (ERROR_WORKING_SET_QUOTA, ERROR_NO_SYSTEM_RESOURCES, etc.), step the
+// requested lock size down in 1 GiB increments (down to a 512 MiB floor) so we lock as much of the
+// RAM tail as Windows allows instead of giving up with locked_bytes == 0.
+bool grow_working_set_resilient(HANDLE self, SIZE_T min_ws, SIZE_T max_ws, uint64_t target_bytes,
+                                uint64_t& granted_bytes, DWORD& last_err) {
+    constexpr SIZE_T kMargin = (SIZE_T) 512 << 20;
+    constexpr uint64_t kStep = 1ull << 30;
+    constexpr uint64_t kMinLock = 512ull << 20;
+    constexpr DWORD kWsFlags = QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE;
+    auto is_quota_err = [](DWORD e) {
+        return e == ERROR_WORKING_SET_QUOTA || e == ERROR_NO_SYSTEM_RESOURCES ||
+               e == ERROR_NOT_ENOUGH_MEMORY || e == ERROR_NOT_ENOUGH_QUOTA ||
+               e == ERROR_COMMITMENT_LIMIT || e == ERROR_INVALID_PARAMETER;
+    };
+    auto try_size = [&](uint64_t want) -> bool {
+        const SIZE_T new_min = min_ws + (SIZE_T) want + kMargin;
+        const SIZE_T new_max = max_ws > new_min + kMargin ? max_ws : new_min + kMargin;
+        if (SetProcessWorkingSetSizeEx(self, new_min, new_max, kWsFlags)) {
+            granted_bytes = want;
+            return true;
+        }
+        last_err = GetLastError();
+        return false;
+    };
+    if (try_size(target_bytes)) return true;
+    if (!is_quota_err(last_err)) {
+        granted_bytes = 0;
+        return false;
+    }
+    uint64_t want = target_bytes;
+    while (want > kMinLock) {
+        want = (want > kStep && want - kStep >= kMinLock) ? (want - kStep) : kMinLock;
+        if (try_size(want)) return true;
+        if (!is_quota_err(last_err)) break;
+    }
+    granted_bytes = 0;
+    return false;
+}
+}  // namespace
+
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
@@ -32,19 +76,18 @@ LockResult lock_resident(void* p, uint64_t bytes) {
     }
     // Locked pages count against the minimum working set, so it must grow by the region plus headroom for the
     // rest of the process. Soft limits: the maximum is not enforced, only the minimum is raised.
-    const SIZE_T margin = (SIZE_T) 512 << 20;
-    const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
-    const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
-    if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
-                                    QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
-        r.note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) +
-                 " MiB) failed (error " + std::to_string(GetLastError()) + ")";
+    uint64_t granted = 0;
+    DWORD ws_err = 0;
+    if (!grow_working_set_resilient(self, min_ws, max_ws, bytes, granted, ws_err)) {
+        const SIZE_T req_min = min_ws + (SIZE_T) bytes + ((SIZE_T) 512 << 20);
+        r.note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (req_min >> 20)) +
+                 " MiB) failed even after step-down (error " + std::to_string(ws_err) + ")";
         return r;
     }
-    const uint64_t chunk = 1ull << 30;
+    const uint64_t chunk = 256ull << 20;
     uint8_t* base = (uint8_t*) p;
-    for (uint64_t off = 0; off < bytes; off += chunk) {
-        const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
+    for (uint64_t off = 0; off < granted; off += chunk) {
+        const uint64_t n = granted - off < chunk ? granted - off : chunk;
         if (!VirtualLock(base + off, (SIZE_T) n)) {
             r.note = "VirtualLock stopped at " + std::to_string((unsigned long long) (off >> 20)) + " of " +
                      std::to_string((unsigned long long) (bytes >> 20)) + " MiB (error " +
@@ -54,8 +97,14 @@ LockResult lock_resident(void* p, uint64_t bytes) {
         }
         r.locked_bytes = off + n;
     }
-    r.ok = true;
-    r.note = "locked " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB via working-set minimum + VirtualLock";
+    r.ok = r.locked_bytes > 0;
+    if (granted < bytes) {
+        r.note = "locked " + std::to_string((unsigned long long) (r.locked_bytes >> 20)) + " of " +
+                 std::to_string((unsigned long long) (bytes >> 20)) +
+                 " MiB via stepped working-set minimum + VirtualLock (quota-limited)";
+    } else {
+        r.note = "locked " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB via working-set minimum + VirtualLock";
+    }
     return r;
 }
 
@@ -72,20 +121,22 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
         return r;
     }
     // same growth as lock_resident, but for the sum of the regions and with ONE margin
-    const SIZE_T margin = (SIZE_T) 512 << 20;
-    const SIZE_T new_min = min_ws + (SIZE_T) total + margin;
-    const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
-    if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
-                                    QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
-        r.note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) +
-                 " MiB) failed (error " + std::to_string(GetLastError()) + ")";
+    uint64_t granted = 0;
+    DWORD ws_err = 0;
+    if (!grow_working_set_resilient(self, min_ws, max_ws, total, granted, ws_err)) {
+        const SIZE_T req_min = min_ws + (SIZE_T) total + ((SIZE_T) 512 << 20);
+        r.note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (req_min >> 20)) +
+                 " MiB) failed even after step-down (error " + std::to_string(ws_err) + ")";
         return r;
     }
-    const uint64_t chunk = 1ull << 30;
+    const uint64_t chunk = 256ull << 20;
     for (const auto& g : regions) {
+        if (r.locked_bytes >= granted) break;
+        if (g.first == nullptr || g.second == 0) continue;
+        const uint64_t region_cap = std::min<uint64_t>(g.second, granted - r.locked_bytes);
         uint8_t* base = (uint8_t*) g.first;
-        for (uint64_t off = 0; off < g.second; off += chunk) {
-            const uint64_t n = g.second - off < chunk ? g.second - off : chunk;
+        for (uint64_t off = 0; off < region_cap; off += chunk) {
+            const uint64_t n = region_cap - off < chunk ? region_cap - off : chunk;
             if (!VirtualLock(base + off, (SIZE_T) n)) {
                 r.note = "VirtualLock stopped after " + std::to_string((unsigned long long) (r.locked_bytes >> 20)) +
                          " of " + std::to_string((unsigned long long) (total >> 20)) + " MiB (error " +
@@ -96,9 +147,15 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
             r.locked_bytes += n;
         }
     }
-    r.ok = true;
-    r.note = "locked " + std::to_string((unsigned long long) (total >> 20)) + " MiB in " +
-             std::to_string(regions.size()) + " regions via working-set minimum + VirtualLock";
+    r.ok = r.locked_bytes > 0;
+    if (granted < total) {
+        r.note = "locked " + std::to_string((unsigned long long) (r.locked_bytes >> 20)) + " of " +
+                 std::to_string((unsigned long long) (total >> 20)) + " MiB in " +
+                 std::to_string(regions.size()) + " regions via stepped working-set minimum + VirtualLock (quota-limited)";
+    } else {
+        r.note = "locked " + std::to_string((unsigned long long) (total >> 20)) + " MiB in " +
+                 std::to_string(regions.size()) + " regions via working-set minimum + VirtualLock";
+    }
     return r;
 }
 
@@ -164,7 +221,10 @@ void advise_willneed(int, uint64_t, uint64_t) {}
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
-    if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
+    if (mlock(p, bytes) != 0) {
+        r.note = "mlock failed (" + std::string(std::strerror(errno)) + "; raise ulimit -l unlimited)";
+        return r;
+    }
     r.ok = true;
     r.locked_bytes = bytes;
     r.note = "mlock";
@@ -175,7 +235,11 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
     LockResult r;
     for (const auto& g : regions) {
         if (g.first == nullptr || g.second == 0) continue;
-        if (mlock(g.first, g.second) != 0) { r.note = "mlock failed (raise ulimit -l)"; r.ok = r.locked_bytes > 0; return r; }
+        if (mlock(g.first, g.second) != 0) {
+            r.note = "mlock failed (" + std::string(std::strerror(errno)) + "; raise ulimit -l unlimited)";
+            r.ok = r.locked_bytes > 0;
+            return r;
+        }
         r.locked_bytes += g.second;
     }
     r.ok = r.locked_bytes > 0;

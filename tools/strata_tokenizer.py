@@ -147,6 +147,7 @@ class Tokenizer:
             for i, ty in enumerate(token_types):
                 if ty in (3, 4):
                     self.special_tokens[tokens[i]] = i
+        self._special_id_set: set[int] = set(self.special_tokens.values())
         always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
         self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
         # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
@@ -267,15 +268,17 @@ class Tokenizer:
         cache = self._piece_ids
         ignore_merges = self.ignore_merges
         ids = self.ids
+        special_id_set = self._special_id_set
         for piece in self._split(text):
             got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
                 # Qwen4 / tiktoken-style ignore_merges: emit whole pre-token piece directly if present in vocab
-                # before falling back to BPE merges (matches llama.cpp llama-vocab.cpp:740).
+                # before falling back to BPE merges (matches llama.cpp llama-vocab.cpp:740). Never match a
+                # control/user-defined special token inside plain text.
                 if ignore_merges:
                     whole = ids.get(mapped)
-                    if whole is not None:
+                    if whole is not None and whole not in special_id_set:
                         got = [whole]
                 if got is None:
                     got = []
@@ -370,6 +373,8 @@ class Tokenizer:
         return b
 
     def decode(self, ids: list[int], errors: str = "replace") -> str:
+        """Decode token ids by direct raw-byte concatenation without inserting spaces around special tokens
+        (so Qwen4 / ignore_merges outputs like `</think>391` decode cleanly without a spurious leading space)."""
         return b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
 
 

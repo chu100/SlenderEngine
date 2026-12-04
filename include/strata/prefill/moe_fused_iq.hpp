@@ -19,15 +19,16 @@
 
 namespace strata::prefill::fused {
 
-/// One layer's native expert geometry (cpu::NativeFmt's fields the kernels read; n_embd 2560, n_ff 640).
+/// One layer's native expert geometry (cpu::NativeFmt's fields the kernels read; n_embd 2560/2048, n_ff 640/512).
 struct NativeGeom {
     int gu_type = -1, d_type = -1;    ///< ggml types
     size_t gu_row = 0, d_row = 0;     ///< bytes per gate/up row and per down row
     size_t up_off = 0, down_off = 0;  ///< inside the blob
+    int n_embd = 2560, n_ff = 640;    ///< expert hidden and FFN dimensions
 };
 
 /// enabled() (STRATA_PF_FUSED=1 on sm_80+), and the kernels cover this gate/up and down pair on this device.
-bool native_supported(int gu_type, int d_type);
+bool native_supported(int gu_type, int d_type, int n_embd = 2560, int n_ff = 640);
 
 /// AMD-Q: true when the gfx12 build also takes the IQ2_S and IQ4_XS gate/up layers on the fused kernels (Linux; OPT-IN: STRATA_PF_FUSED_IQ2S=1; STRATA_PF_FUSED=0 turns all fused kernels off).
 /// prefill.cpp picks the CPU share's limit from it (share_rules::gfx12_share_limit).

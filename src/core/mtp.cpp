@@ -46,10 +46,25 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <vector>
 #include "strata/platform/cpu_relax.hpp"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#else
+#include <unistd.h>
+#endif
 
 #ifdef STRATA_NATIVE_EXPERTS
 #include "ggml.h"   // --mtp-q4: the head rows' and projections' formats, dequantized and requantized at load
@@ -1236,7 +1251,124 @@ bool full_head_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_MTP_FULL_HEAD"); return v && v[0] == '1'; }();
     return on;
 }
+
+std::filesystem::path exe_dir() {
+#if defined(_WIN32)
+    char p[4096] = {};
+    const DWORD n = GetModuleFileNameA(nullptr, p, (DWORD) sizeof(p));
+    if (n == 0 || n >= sizeof(p)) return {};
+    return std::filesystem::path(std::string(p, n)).parent_path();
+#elif defined(__APPLE__)
+    char p[4096] = {};
+    uint32_t sz = (uint32_t) sizeof(p);
+    if (_NSGetExecutablePath(p, &sz) != 0) return {};
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(p, ec);
+    return (ec ? std::filesystem::path(p) : canon).parent_path();
+#else
+    char p[4096] = {};
+    const ssize_t n = readlink("/proc/self/exe", p, sizeof(p) - 1);
+    if (n <= 0) return {};
+    p[n] = '\0';
+    return std::filesystem::path(std::string(p, (size_t) n)).parent_path();
+#endif
+}
+
+bool regular_file_exists(const std::filesystem::path& p) {
+    std::error_code ec;
+    return !p.empty() && std::filesystem::is_regular_file(p, ec) && !ec;
+}
+
+std::filesystem::path rt_parent_dir(const std::string& rt_dir) {
+    if (rt_dir.empty()) return {};
+    std::string s = rt_dir;
+    while (s.size() > 1 && (s.back() == '/' || s.back() == '\\')) s.pop_back();
+    const std::filesystem::path parent = std::filesystem::path(s).parent_path();
+    return parent.empty() ? std::filesystem::path(".") : parent;
+}
+
+const char* shorthand_vocab_filename(const std::string& s) {
+    if (s == "en") return "draft_vocab_en.bin";
+    if (s == "cjk") return "draft_vocab.bin";
+    if (s == "cyrillic") return "draft_vocab_cyrillic.bin";
+    if (s == "fr") return "draft_vocab_fr.bin";
+    return nullptr;
+}
 }  // namespace
+
+std::string MtpDrafter::resolve_vocab_file(bool log) const {
+    if (full_head_env() || dvocab_path_ == "full" || dvocab_path_ == "none") return {};
+
+    // Shorthand ("en", "cjk", "cyrillic", "fr")
+    if (const char* fname = shorthand_vocab_filename(dvocab_path_)) {
+        std::vector<std::filesystem::path> cands;
+        std::error_code ec;
+        if (!rt_dir_.empty() && std::filesystem::is_directory(rt_dir_, ec) && !ec)
+            cands.push_back(std::filesystem::path(rt_dir_) / fname);
+        if (const auto parent = rt_parent_dir(rt_dir_); !parent.empty())
+            cands.push_back(parent / fname);
+        if (const auto exed = exe_dir(); !exed.empty()) {
+            cands.push_back(exed / "data" / fname);
+            cands.push_back(exed / ".." / "data" / fname);
+        }
+        cands.push_back(std::filesystem::path(".") / "data" / fname);
+        for (const auto& c : cands) {
+            if (regular_file_exists(c)) {
+                const std::string found = c.lexically_normal().string();
+                if (log) std::fprintf(stderr, "strata mtp: auto-discovered draft vocab %s\n", found.c_str());
+                return found;
+            }
+        }
+        if (log)
+            std::fprintf(stderr, "strata mtp: WARNING: draft vocab '%s' (%s) not found; falling back to full head\n",
+                         dvocab_path_.c_str(), fname);
+        return {};
+    }
+
+    // Explicit path
+    if (!dvocab_path_.empty()) {
+        if (regular_file_exists(dvocab_path_)) {
+            if (FILE* f = std::fopen(dvocab_path_.c_str(), "rb")) {
+                std::fclose(f);
+                return dvocab_path_;
+            }
+        }
+        if (log)
+            std::fprintf(stderr, "strata mtp: WARNING: cannot open draft vocab '%s'; falling back to full head\n",
+                         dvocab_path_.c_str());
+        return {};
+    }
+
+    // Empty dvocab_path_: directory rt_dir_ or GGUF auto-discovery
+    if (rt_dir_.empty()) return {};
+    std::error_code ec;
+    if (std::filesystem::is_directory(rt_dir_, ec) && !ec) {
+        const std::string cand = rt_dir_ + "/draft_vocab.bin";
+        return regular_file_exists(cand) ? cand : std::string{};
+    }
+    if (is_gguf_path(rt_dir_)) {
+        const std::filesystem::path parent = rt_parent_dir(rt_dir_);
+        const std::filesystem::path exed = exe_dir();
+        std::vector<std::filesystem::path> cands;
+        if (!parent.empty()) {
+            cands.push_back(parent / "draft_vocab.bin");
+            cands.push_back(parent / "draft_vocab_en.bin");
+        }
+        if (!exed.empty()) {
+            cands.push_back(exed / "data" / "draft_vocab_en.bin");
+            cands.push_back(exed / ".." / "data" / "draft_vocab_en.bin");
+        }
+        cands.push_back(std::filesystem::path(".") / "data" / "draft_vocab_en.bin");
+        for (const auto& c : cands) {
+            if (regular_file_exists(c)) {
+                const std::string found = c.lexically_normal().string();
+                if (log) std::fprintf(stderr, "strata mtp: auto-discovered draft vocab %s\n", found.c_str());
+                return found;
+            }
+        }
+    }
+    return {};
+}
 
 bool MtpDrafter::top2_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_MTP_TOP2"); return v && v[0] == '1'; }();
@@ -1260,7 +1392,7 @@ void MtpDrafter::record_top2(int j) {
         if (b1 < 0 || v > lg_host_[(size_t) b1]) { b2 = b1; b1 = i; }
         else if (b2 < 0 || v > lg_host_[(size_t) b2]) b2 = i;
     }
-    top2_[(size_t) j] = b2 < 0 ? -1 : dhead_ != nullptr ? dvocab_host_[(size_t) b2] : (int32_t) b2;
+    top2_[(size_t) j] = b2 < 0 ? -1 : dvocab_ != nullptr ? dvocab_host_[(size_t) b2] : (int32_t) b2;
 }
 
 // ---- the prompt room (see the header): the 512 experts leave the device while a prompt is read, and come back
@@ -1315,16 +1447,19 @@ bool MtpDrafter::experts_reclaim(std::string& err) {
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
     int64_t sub_n = 0;
     uint64_t sub_raw_bytes = 0;
-    if (!full_head_env()) {
-        if (dhead_ != nullptr) {
-            sub_n = n_dvocab_;
-        } else if (FILE* f = std::fopen(vocab_file().c_str(), "rb")) {
-            std::fseek(f, 0, SEEK_END);
-            const long size = std::ftell(f);
-            std::fclose(f);
-            if (size >= 4 && size % 4 == 0) {
-                sub_n = (int64_t) (size / 4);
-                sub_raw_bytes = (uint64_t) size;
+    if (dhead_ != nullptr) {
+        sub_n = dvocab_ != nullptr ? n_dvocab_ : 0;
+    } else {
+        const std::string vf = vocab_file();
+        if (!vf.empty()) {
+            if (FILE* f = std::fopen(vf.c_str(), "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                const long size = std::ftell(f);
+                std::fclose(f);
+                if (size >= 4 && size % 4 == 0) {
+                    sub_n = (int64_t) (size / 4);
+                    sub_raw_bytes = (uint64_t) size;
+                }
             }
         }
     }
@@ -1332,18 +1467,25 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
     // Slot drafters borrowing the solo drafter's transient arena also borrow head_logits_ (0 bytes).
     // Drafters with private logits only run record_rest() with T = 1 row over logits_nv tokens.
     uint64_t bytes = (head_logits_ != nullptr || !owns_arena_) ? 0 : (uint64_t) logits_nv * sizeof(float);
-    if (dhead_ == nullptr && owns_draft_head_ && sub_n > 0) {
-        uint64_t eff_row_bytes = head_row_bytes;
+    if (dhead_ == nullptr && owns_draft_head_) {
+        if (sub_n > 0) {
+            uint64_t eff_row_bytes = head_row_bytes;
 #ifdef STRATA_NATIVE_EXPERTS
-        if (q4_head_ && g_ != nullptr && g_->n_embd > 0 && g_->n_embd % 32 == 0)
-            eff_row_bytes = (uint64_t) (g_->n_embd / 32) * 18;
+            if (q4_head_ && g_ != nullptr && g_->n_embd > 0 && g_->n_embd % 32 == 0)
+                eff_row_bytes = (uint64_t) (g_->n_embd / 32) * 18;
 #endif
-        bytes += (uint64_t) sub_n * eff_row_bytes + sub_raw_bytes;
+            bytes += (uint64_t) sub_n * eff_row_bytes + sub_raw_bytes;
+        }
+#ifdef STRATA_NATIVE_EXPERTS
+        else if (q4_head_ && n_vocab > 0 && g_ != nullptr && g_->n_embd > 0 && g_->n_embd % 32 == 0) {
+            bytes += (uint64_t) n_vocab * (uint64_t) (g_->n_embd / 32) * 18;
+        }
+#endif
     }
     // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map (shared with
     // solo when !owns_draft_head_), the penalty ring, the split scratch (64 lists of 64 entries at most) and params
     if (coupled_draft_env() && cparams_ == nullptr) {
-        if (owns_draft_head_) bytes += (uint64_t) n_vocab * 4;
+        if (owns_draft_head_ && sub_n > 0) bytes += (uint64_t) n_vocab * 4;
         bytes += (uint64_t) (kCoupledHistCap + max_t_) * 4 + 64ull * 64ull * 8ull + 4096;
     }
     return bytes;
@@ -1351,7 +1493,13 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
 
 bool MtpDrafter::draft_head_view(const NativeHead* head, const std::string& vocab_path, DraftHeadView& out) const {
     if (head == nullptr || head != head_ || dhead_ == nullptr || dvocab_ == nullptr || !owns_draft_head_ || !dhead_plain_) return false;
-    if (dhead_type_ != head->type() || vocab_path != vocab_file()) return false;
+    const std::string vf = vocab_file();
+    bool same_vocab = (vocab_path == vf);
+    if (!same_vocab && !vocab_path.empty() && !vf.empty()) {
+        std::error_code ec;
+        same_vocab = std::filesystem::equivalent(vocab_path, vf, ec) && !ec;
+    }
+    if (dhead_type_ != head->type() || !same_vocab) return false;
     if (head->device() >= 0 && head->device() != device_) return false;
     if (dvocab_host_.size() != (size_t) n_dvocab_) return false;
     out.rows = dhead_;
@@ -1386,7 +1534,7 @@ bool MtpDrafter::setup_coupled(std::string& err, const MtpDrafter* shared) {
     cudaMemset(cring_, 0xff, ring);   // -1: no token
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
     vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch;
-    if (dhead_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties
+    if (dvocab_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties
         if (shared != nullptr && shared->dinv_ != nullptr && shared->dvocab_ == dvocab_ &&
             shared->n_vocab_ == n_vocab_) {
             dinv_ = shared->dinv_;
@@ -1474,8 +1622,8 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
 }
 }  // namespace
 
-// --mtp-q4: gather the draft head's subset rows in chunks and quantize straight into a Q4_0-sized dhead_ buffer
-// (no full-size Q8_0/Q6_K copy allocated or kept in VRAM).
+// --mtp-q4: gather the draft head's subset rows (or the full main head when `raw` is empty) in chunks and
+// quantize straight into a Q4_0-sized dhead_ buffer (no full-size Q8_0/Q6_K copy allocated or kept in VRAM).
 bool MtpDrafter::build_q4_head(const NativeHead* head, const std::vector<uint8_t>& raw, std::string& err) {
 #ifdef STRATA_NATIVE_EXPERTS
     const int64_t N = g_->n_embd;
@@ -1484,12 +1632,17 @@ bool MtpDrafter::build_q4_head(const NativeHead* head, const std::vector<uint8_t
         err = "mtp: --mtp-q4 cannot read the head's format";
         return false;
     }
-    const int64_t n = (int64_t) (raw.size() / 4);
+    const bool full_head = raw.empty();
+    const int64_t n = full_head ? n_vocab_ : (int64_t) (raw.size() / 4);
+    if (n <= 0) {
+        err = "mtp: --mtp-q4 draft head has empty vocabulary";
+        return false;
+    }
     const int64_t in_row = (int64_t) head->row_bytes();
     const int64_t out_row = (N / 32) * 18;
     const uint64_t q4_bytes = (uint64_t) n * (uint64_t) out_row;
 
-    if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
+    if ((!full_head && cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess) ||
         cudaMalloc((void**) &dhead_, (size_t) q4_bytes) != cudaSuccess) {
         if (dhead_) { cudaFree(dhead_); dhead_ = nullptr; }
         if (dvocab_) { cudaFree(dvocab_); dvocab_ = nullptr; }
@@ -1497,9 +1650,13 @@ bool MtpDrafter::build_q4_head(const NativeHead* head, const std::vector<uint8_t
         draft_head_hint(n, out_row);
         return false;
     }
-    cudaMemcpy(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
-    dvocab_host_.resize((size_t) n);
-    std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
+    if (!full_head) {
+        cudaMemcpy(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
+        dvocab_host_.resize((size_t) n);
+        std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
+    } else {
+        dvocab_host_.clear();
+    }
 
     constexpr int64_t kChunk = 4096;
     const int64_t chunk_cap = std::min<int64_t>(n, kChunk);
@@ -1529,13 +1686,15 @@ bool MtpDrafter::build_q4_head(const NativeHead* head, const std::vector<uint8_t
         return false;
     };
 
-    bool tmp_ok = true;
-    {
-        const OnDevice on_head(cross_dev ? head_dev : -1);
-        tmp_ok = cudaMalloc((void**) &tmp, (size_t) (chunk_cap * in_row)) == cudaSuccess &&
-                 (!cross_dev || cudaMalloc((void**) &dv_chunk, (size_t) chunk_cap * sizeof(int32_t)) == cudaSuccess);
+    if (!full_head) {
+        bool tmp_ok = true;
+        {
+            const OnDevice on_head(cross_dev ? head_dev : -1);
+            tmp_ok = cudaMalloc((void**) &tmp, (size_t) (chunk_cap * in_row)) == cudaSuccess &&
+                     (!cross_dev || cudaMalloc((void**) &dv_chunk, (size_t) chunk_cap * sizeof(int32_t)) == cudaSuccess);
+        }
+        if (!tmp_ok) return fail("mtp: --mtp-q4 draft head staging buffer does not fit");
     }
-    if (!tmp_ok) return fail("mtp: --mtp-q4 draft head staging buffer does not fit");
 
     std::vector<uint8_t> h_src((size_t) (chunk_cap * in_row));
     std::vector<uint8_t> h_dst((size_t) (chunk_cap * out_row));
@@ -1546,14 +1705,19 @@ bool MtpDrafter::build_q4_head(const NativeHead* head, const std::vector<uint8_t
         bool ok_c = true;
         {
             const OnDevice on_head(cross_dev ? head_dev : -1);
-            if (cross_dev) {
-                ok_c = cudaMemcpy(dv_chunk, dvocab_host_.data() + off, (size_t) cnt * sizeof(int32_t),
-                                  cudaMemcpyHostToDevice) == cudaSuccess;
-            }
-            if (ok_c) {
-                strata::kernels::gather_rows((const uint8_t*) head->weights(), in_row,
-                                             cross_dev ? dv_chunk : (dvocab_ + off), cnt, tmp, nullptr);
-                ok_c = cudaMemcpy(h_src.data(), tmp, (size_t) (cnt * in_row), cudaMemcpyDeviceToHost) == cudaSuccess;
+            if (full_head) {
+                const uint8_t* src = (const uint8_t*) head->weights() + (size_t) off * (size_t) in_row;
+                ok_c = cudaMemcpy(h_src.data(), src, (size_t) (cnt * in_row), cudaMemcpyDefault) == cudaSuccess;
+            } else {
+                if (cross_dev) {
+                    ok_c = cudaMemcpy(dv_chunk, dvocab_host_.data() + off, (size_t) cnt * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice) == cudaSuccess;
+                }
+                if (ok_c) {
+                    strata::kernels::gather_rows((const uint8_t*) head->weights(), in_row,
+                                                 cross_dev ? dv_chunk : (dvocab_ + off), cnt, tmp, nullptr);
+                    ok_c = cudaMemcpy(h_src.data(), tmp, (size_t) (cnt * in_row), cudaMemcpyDeviceToHost) == cudaSuccess;
+                }
             }
         }
         if (!ok_c) return fail("mtp: reading the draft head");
@@ -1574,8 +1738,8 @@ bool MtpDrafter::build_q4_head(const NativeHead* head, const std::vector<uint8_t
     dhead_plain_ = false;
     dhead_bytes_ = q4_bytes;
     vram_ += q4_bytes + raw.size();
-    std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0 (%.1f MiB VRAM, was %.1f MiB)\n",
-                 (long long) n_dvocab_, (double) q4_bytes / 1048576.0,
+    std::fprintf(stderr, "strata mtp: --mtp-q4: %s head over %lld tokens as Q4_0 (%.1f MiB VRAM, was %.1f MiB)\n",
+                 full_head ? "full" : "draft", (long long) n_dvocab_, (double) q4_bytes / 1048576.0,
                  (double) (n_dvocab_ * in_row) / 1048576.0);
     return true;
 #else
@@ -1612,13 +1776,49 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         dvocab_host_ = shared->dvocab_host_;
         owns_draft_head_ = false;
     }
-    // the draft head's token subset, when tools/draft_vocab.py wrote one
-    if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
+    // the draft head's token subset (resolved from --mtp-draft-vocab, rt_dir, or GGUF auto-discovery),
+    // and --mtp-q4 head (which works for both pruned subsets and the full main head)
+    if (dhead_ == nullptr && shared == nullptr) {
+        bool have_subset = false;
         std::vector<uint8_t> raw;
-        if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
-            if (q4_head_) {
-                if (!build_q4_head(head, raw, err)) return false;
+        const std::string vf = resolve_vocab_file(true);
+        if (!vf.empty()) {
+            if (!read_file(vf, raw)) {
+                std::fprintf(stderr, "strata mtp: WARNING: failed to read draft vocab '%s'; falling back to full head\n",
+                             vf.c_str());
+                raw.clear();
+            } else if (raw.size() < 4 || raw.size() % 4 != 0) {
+                std::fprintf(stderr,
+                             "strata mtp: WARNING: draft vocab '%s' has invalid size %zu bytes; falling back to full head\n",
+                             vf.c_str(), raw.size());
+                raw.clear();
             } else {
+                const size_t count = raw.size() / 4;
+                int64_t bad_idx = -1;
+                int32_t bad_id = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    int32_t id = 0;
+                    std::memcpy(&id, raw.data() + i * 4, sizeof(int32_t));
+                    if (id < 0 || (int64_t) id >= n_vocab_) {
+                        bad_idx = (int64_t) i;
+                        bad_id = id;
+                        break;
+                    }
+                }
+                if (bad_idx >= 0) {
+                    std::fprintf(stderr,
+                                 "strata mtp: WARNING: draft vocab '%s' has out-of-bounds token id %d at index %lld "
+                                 "(n_vocab=%lld); rejecting draft vocab and falling back to full head\n",
+                                 vf.c_str(), bad_id, (long long) bad_idx, (long long) n_vocab_);
+                    raw.clear();
+                } else {
+                    have_subset = true;
+                }
+            }
+        }
+        if (q4_head_) {
+            if (!build_q4_head(head, have_subset ? raw : std::vector<uint8_t>{}, err)) return false;
+        } else if (have_subset) {
                 n_dvocab_ = (int64_t) (raw.size() / 4);
                 const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
                 if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
@@ -1691,7 +1891,6 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     dhead_plain_ = false;
                     std::fprintf(stderr, "strata mtp: the draft head on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1)\n");
                 }
-            }
         }
     }
     // Allocate or share head_logits_ after dhead_ is resolved: record_rest() always runs T = 1 row over nv tokens.
@@ -2259,20 +2458,21 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         g_mp.stamp(13, cs);
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-        const bool sub = dhead_ != nullptr;
-        const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+        const bool has_dhead = dhead_ != nullptr;
+        const bool has_dvocab = dvocab_ != nullptr;
+        const int64_t nv = has_dhead ? n_dvocab_ : n_vocab_;
+        native_mmvq(has_dhead ? dhead_type_ : head_->type(), has_dhead ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
             if (m_q_ != nullptr)   // STRATA_SPEC_PROB: a draw from q with its own stream, and q's list for the verifier
-                spec_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
+                spec_draft_sample(head_logits_, (int) nv, has_dvocab ? dvocab_ : nullptr, has_dvocab ? dinv_ : nullptr, (int) n_vocab_,
                                   cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, m_q_,
                                   spec_gate_pick(), spec_draft_temp_scale(), cs);
             else
-                coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
+                coupled_draft_sample(head_logits_, (int) nv, has_dvocab ? dvocab_ : nullptr, has_dvocab ? dinv_ : nullptr, (int) n_vocab_,
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
             return true;
         }
@@ -2286,7 +2486,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
         else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
-        if (sub) map_ids(out_ids_, dvocab_, T, cs);
+        if (has_dvocab) map_ids(out_ids_, dvocab_, T, cs);
         g_mp.stamp(15, cs);
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();

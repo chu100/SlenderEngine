@@ -3212,6 +3212,127 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
         }
 #endif
 }
+
+// SM80+ 4-warp register-preloaded small-M up+gate+mix for prefill (`2 <= T <= 32`):
+// grid = N_T (one column d per CTA), block = 128 (4 warps = 1/stream), s_lo[32][LR_T] in SMEM,
+// register-preloaded W_up, writes mixed/mixed16/mixed_h directly without materializing [T, 4*N_T].
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void uc_unpack_bf16x8(uint4 v, float (&f)[8]) {
+    f[0] = __uint_as_float(v.x << 16);
+    f[1] = __uint_as_float(v.x & 0xffff0000u);
+    f[2] = __uint_as_float(v.y << 16);
+    f[3] = __uint_as_float(v.y & 0xffff0000u);
+    f[4] = __uint_as_float(v.z << 16);
+    f[5] = __uint_as_float(v.z & 0xffff0000u);
+    f[6] = __uint_as_float(v.w << 16);
+    f[7] = __uint_as_float(v.w & 0xffff0000u);
+}
+__device__ __forceinline__ float uc_dot_bf16x8(const float (&wf)[8], uint4 x) {
+    float acc = 0.0f;
+    acc = fmaf(wf[0], __uint_as_float(x.x << 16), acc);
+    acc = fmaf(wf[1], __uint_as_float(x.x & 0xffff0000u), acc);
+    acc = fmaf(wf[2], __uint_as_float(x.y << 16), acc);
+    acc = fmaf(wf[3], __uint_as_float(x.y & 0xffff0000u), acc);
+    acc = fmaf(wf[4], __uint_as_float(x.z << 16), acc);
+    acc = fmaf(wf[5], __uint_as_float(x.z & 0xffff0000u), acc);
+    acc = fmaf(wf[6], __uint_as_float(x.w << 16), acc);
+    acc = fmaf(wf[7], __uint_as_float(x.w & 0xffff0000u), acc);
+    return acc;
+}
+#endif
+template <int N_T, int LR_T>
+__global__ void __launch_bounds__(128) gr_upmix_smallm_cuda_kernel(
+    const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
+    const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
+    float* __restrict__ mixed, uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
+    int64_t T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int D_T = N_T * HC;
+    constexpr int kMaxSmallT = 32;
+    static_assert(LR_T == 256 || LR_T == 320, "gr_upmix_smallm_cuda_kernel: LR must be 256 or 320");
+    __shared__ __align__(16) uint16_t s_lo[kMaxSmallT][LR_T];
+    __shared__ float s_x[kMaxSmallT][HC];
+    __shared__ float s_sig[kMaxSmallT][HC];
+
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int c = tid >> 5;
+    const int d = (int) blockIdx.x;
+    const int n_tok = (int) T;
+
+    const uint4* w4 = reinterpret_cast<const uint4*>(wu + ((int64_t) c * N_T + d) * LR_T);
+    uint4 raw_a;
+    [[maybe_unused]] uint4 raw_b = make_uint4(0, 0, 0, 0);
+    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(raw_a.x), "=r"(raw_a.y), "=r"(raw_a.z), "=r"(raw_a.w)
+                 : "l"(w4 + lane));
+    if constexpr (LR_T > 256) {
+        if (lane < LR_T / 8 - 32) {
+            asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(raw_b.x), "=r"(raw_b.y), "=r"(raw_b.z), "=r"(raw_b.w)
+                         : "l"(w4 + 32 + lane));
+        }
+    }
+
+    constexpr int kChunksPerTok = LR_T / 8;
+    const int total_chunks = n_tok * kChunksPerTok;
+    for (int idx = tid; idx < total_chunks; idx += 128) {
+        const int tk = idx / kChunksPerTok;
+        const int q = idx - tk * kChunksPerTok;
+        uc_cp16(&s_lo[tk][q * 8], lo16 + (int64_t) tk * LR_T + q * 8);
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+
+    float rv = 0.0f, rsc = 0.0f;
+    const float wn = __ldg(w + c * N_T + d);
+    if (lane < n_tok) {
+        rv = R[(int64_t) lane * D_T + c * N_T + d];
+        rsc = rs[(int64_t) lane * HC + c];
+    }
+
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+
+    float wa[8];
+    uc_unpack_bf16x8(raw_a, wa);
+    [[maybe_unused]] float wb[8];
+    if constexpr (LR_T > 256) uc_unpack_bf16x8(raw_b, wb);
+
+    float mine = 0.0f;
+    for (int k = 0; k < n_tok; ++k) {
+        const uint4 xa = *reinterpret_cast<const uint4*>(&s_lo[k][lane * 8]);
+        float acc = uc_dot_bf16x8(wa, xa);
+        if constexpr (LR_T > 256) {
+            if (lane < LR_T / 8 - 32) {
+                const uint4 xb = *reinterpret_cast<const uint4*>(&s_lo[k][(32 + lane) * 8]);
+                acc += uc_dot_bf16x8(wb, xb);
+            }
+        }
+        acc = warp_sum(acc);
+        if (lane == k) mine = acc;
+    }
+
+    if (lane < n_tok) {
+        s_x[lane][c] = rv * rsc * wn;
+        s_sig[lane][c] = sigm(mine);
+    }
+    __syncthreads();
+
+    if (tid < n_tok) {
+        float sm = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) sm = fmaf(s_x[tid][cc], s_sig[tid][cc], sm);
+        sm /= (float) HC;
+        const int64_t out_idx = (int64_t) tid * N_T + d;
+        mixed[out_idx] = sm;
+        if (mixed16) mixed16[out_idx] = act16(sm);
+        if (mixed_h) mixed_h[out_idx] = hf(sm);
+    }
+#else
+    (void) lo16; (void) wu; (void) R; (void) rs; (void) w;
+    (void) mixed; (void) mixed16; (void) mixed_h; (void) T;
+#endif
+}
 #endif
 }  // namespace
 
@@ -3357,6 +3478,20 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         cudaGetLastError();
     }
     if (ok_dev[dev] != 1) return false;
+    static const bool smallm_on = [] {
+        const char* v = std::getenv("STRATA_GR_UP_SMALLM");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (smallm_on && T >= 2 && T <= 32) {
+        if (is2048)
+            gr_upmix_smallm_cuda_kernel<2048, 256><<<2048, 128, 0, (cudaStream_t) stream>>>(
+                lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        else
+            gr_upmix_smallm_cuda_kernel<2560, 320><<<2560, 128, 0, (cudaStream_t) stream>>>(
+                lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        check("gr_upmix");
+        return true;
+    }
     if (is2048)
         gr_upmix_cuda_kernel<2048, 256><<<dim3(2048 / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);

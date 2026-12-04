@@ -108,6 +108,7 @@ class ChatTemplate:
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+        messages = _reorder_tool_results(messages)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -186,12 +187,18 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
                    "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
 _EFFORT_QWEN = dict(EFFORT)
+_FAMILY: str | None = None
 _NUMERIC_EFFORT = False
 
 
+def _is_qwen4_family(family: str | None) -> bool:
+    return bool(family) and str(family).strip().lower().startswith("qwen4")
+
+
 def use_family(family: str | None) -> None:
-    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER)."""
-    global _NUMERIC_EFFORT
+    """The reasoning-effort words and parser policy of the model family this server runs (module state, like ENV_TO_USER)."""
+    global _FAMILY, _NUMERIC_EFFORT
+    _FAMILY = family
     EFFORT.clear()
     EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
     _NUMERIC_EFFORT = family == "deepseek41"
@@ -592,6 +599,45 @@ def require_messages(messages: list) -> None:
         raise ValueError("messages must be a non-empty list: send at least one message")
 
 
+def _reorder_tool_results(messages: list[dict]) -> list[dict]:
+    """Align consecutive `role: "tool"` messages with the preceding assistant `tool_calls` ID order.
+
+    Matched results come first in assistant call order; unmatched or unlabelled results preserve their
+    received order after them (a run with no matching IDs is left unchanged). Does not mutate `messages`.
+    """
+    out = list(messages)
+    i = 0
+    while i < len(out):
+        m = out[i]
+        if not isinstance(m, dict) or m.get("role") != "tool":
+            i += 1
+            continue
+        j = i + 1
+        while j < len(out) and isinstance(out[j], dict) and out[j].get("role") == "tool":
+            j += 1
+        prev = out[i - 1] if i and isinstance(out[i - 1], dict) else {}
+        if prev.get("role") == "assistant" and j - i > 1:
+            rank: dict[str, int] = {}
+            for idx, c in enumerate(prev.get("tool_calls") or []):
+                if not isinstance(c, dict):
+                    continue
+                cid = c.get("id") if isinstance(c.get("id"), str) and c.get("id") else c.get("_call_id")
+                if isinstance(cid, str) and cid and cid not in rank:
+                    rank[cid] = idx
+            if rank:
+                def _key(pair: tuple[int, dict]) -> tuple[int, int, int]:
+                    pos, msg = pair
+                    tid = (msg.get("tool_call_id")
+                           if isinstance(msg.get("tool_call_id"), str) and msg.get("tool_call_id")
+                           else msg.get("_call_id"))
+                    if isinstance(tid, str) and tid in rank:
+                        return (0, rank[tid], pos)
+                    return (1, pos, pos)
+                out[i:j] = [msg for _, msg in sorted(enumerate(out[i:j]), key=_key)]
+        i = j
+    return out
+
+
 def _order_chat_tool_results(messages: list[dict]) -> None:
     """The template pairs results by position, so restore call order while IDs are still available.
 
@@ -655,12 +701,20 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     given = req.get("reasoning_effort")
     # `false` is a level (thinking off, effort_kwargs): an `or` between the two fields dropped it
     kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort")))
-    # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
-    for k, v in (req.get("chat_template_kwargs") or {}).items():
-        if k == "enable_thinking" and not v:
-            kwargs = {"enable_thinking": False}
-        elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
+    # OpenAI-compatible `thinking: false` override (honored without clobbering preserve_thinking)
+    if req.get("thinking") is False:
+        kwargs.pop("reasoning_effort", None)
+        kwargs["enable_thinking"] = False
+    # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low", "preserve_thinking": true}}
+    ctk = req.get("chat_template_kwargs")
+    if isinstance(ctk, dict):
+        if ("enable_thinking" in ctk and not ctk["enable_thinking"]) or ctk.get("thinking") is False:
+            kwargs.pop("reasoning_effort", None)
+            kwargs["enable_thinking"] = False
+        elif "reasoning_effort" in ctk and "enable_thinking" not in kwargs:
+            kwargs.update(effort_kwargs(ctk["reasoning_effort"]))
+        if isinstance(ctk.get("preserve_thinking"), bool):
+            kwargs["preserve_thinking"] = ctk["preserve_thinking"]
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
@@ -778,7 +832,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     bt = thinking.get("budget_tokens") if isinstance(thinking, dict) and thinking.get("type") != "disabled" else None
     if isinstance(bt, int) and not isinstance(bt, bool) and bt > 0 and req.get("reasoning_budget_tokens") is None:
         req["reasoning_budget_tokens"] = bt
-    if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+    if thinking is False or (isinstance(thinking, dict) and thinking.get("type") == "disabled"):
         kwargs["enable_thinking"] = False
     elif effort:
         kwargs.update(effort_kwargs(effort))
@@ -792,6 +846,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         # A config's reasoning_effort still applies: Service.with_shared sets output_config before this runs.  A
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
+    ctk = req.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and isinstance(ctk.get("preserve_thinking"), bool):
+        kwargs["preserve_thinking"] = ctk["preserve_thinking"]
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
@@ -1208,7 +1265,8 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 family: str | None = None, allow_bare_function: bool | None = None):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
@@ -1271,6 +1329,10 @@ class OutputParser:
         # form is the call - `<parameter=NAME>` as the opener, JSON inside <tool_call>, a bare <function=NAME> at the
         # start of a line outside code, or a second call in the same <tool_call> (which otherwise merges into one).
         self.recover = recover
+        # For Qwen4 models, disable bare `<function=NAME>` recovery outside `<tool_call>` so echoed code/prose
+        # never triggers false tool calls; Qwen3.5/Qwen3.8 families keep bare recovery when `recover=True`.
+        fam = _FAMILY if family is None else family
+        self.allow_bare_function = (not _is_qwen4_family(fam)) if allow_bare_function is None else bool(allow_bare_function)
         self.bare = False            # the call being read opened with <function= alone (no <tool_call> around it)
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
@@ -1751,7 +1813,7 @@ class OutputParser:
                     self.lead = True
                     self.stray_think += 1
                     continue
-                b, decided = self._bare_opener() if self.recover and self.schemas else (-1, False)
+                b, decided = self._bare_opener() if self.recover and self.allow_bare_function and self.schemas else (-1, False)
                 if b >= 0 and (i < 0 or b < i):
                     # recover: <function=NAME> alone at the start of a line - the call without its <tool_call>.
                     # Until the name has arrived it is held.
@@ -1770,7 +1832,7 @@ class OutputParser:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
                     j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_END) if self.after_think else (CALL_START,))
-                    if self.recover and self.schemas:            # a line that may be becoming a bare <function=
+                    if self.recover and self.allow_bare_function and self.schemas:            # a line that may be becoming a bare <function=
                         k = self.buf.rfind("\n") + 1
                         tail = self.buf[k:]
                         if tail and FUNC_START.startswith(tail) and self._ok_at(k):

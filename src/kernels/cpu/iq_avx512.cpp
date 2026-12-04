@@ -6,8 +6,8 @@
 // `maddubs` and a `madd`.  The arithmetic is ggml's (ggml-cpu/quants.c, the `_generic` references): integer sums
 // per block, times d_x * d_y * the format's constant - only the order of the float additions differs.
 //
-// Formats: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22).  IQ1_M stays on ggml-cpu (no shipped
-// model has IQ1_M expert rows: the 'Coder IQ1_M' pack's gate/up are IQ2_S / IQ3_XXS / IQ3_S).
+// Formats: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23).  IQ1_M stays on ggml-cpu
+// (no shipped model has IQ1_M expert rows: the 'Coder IQ1_M' pack's gate/up are IQ2_S / IQ3_XXS / IQ3_S).
 #include "strata/kernels/cpu/iq_avx512.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
@@ -39,18 +39,25 @@ inline uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); retur
 // lookups on a Ryzen 5 7600 (Zen 4 gathers are microcoded), so opt-in: STRATA_IQ_GATHER=1
 // 0.2.5: DEFAULT on where gathers are fast (Intel server and HEDT cores with AVX-512: cpu_gather_fast), off on Zen 4 (microcoded);
 // STRATA_IQ_GATHER=1 / 0 force it either way.  The same words are loaded, so the results are bit for bit the scalar decode's.
-const bool gather = [] {
-    const char* v = std::getenv("STRATA_IQ_GATHER");
-    return v != nullptr && v[0] != '\0' ? std::atoi(v) != 0 : cpu_gather_fast();
-}();
+// Function-local statics (never namespace-scope constructors): this TU is compiled with AVX-512 (#2324).
+bool gather_on() {
+    static const bool g = [] {
+        const char* v = std::getenv("STRATA_IQ_GATHER");
+        return v != nullptr && v[0] != '\0' ? std::atoi(v) != 0 : cpu_gather_fast();
+    }();
+    return g;
+}
 // the grid lookups by one 64-bit gather of eight entries (IQ2_XXS / IQ2_XS / IQ2_S): `idx` = eight 32-bit indices
 inline __m512i gather64(__m256i idx, const void* grid) { return _mm512_i32gather_epi64(idx, grid, 8); }
 // E-2: software prefetch distance in bytes (STRATA_IQ_PREFETCH; 0 = off): -2-3% gate/up time on IQ3_S decode
 // (the rows are read at ~30 GB/s by 6 cores, near what DDR5 with 4 KB pages gives: the pool is memory-bound)
-const int prefetch_ahead = [] {
-    const char* v = std::getenv("STRATA_IQ_PREFETCH");
-    return v ? std::atoi(v) : 2048;
-}();
+int prefetch_ahead_bytes() {
+    static const int p = [] {
+        const char* v = std::getenv("STRATA_IQ_PREFETCH");
+        return v ? std::atoi(v) : 2048;
+    }();
+    return p;
+}
 
 // lanes 0-7 -> s0, 8-15 -> s1, 16-23 -> s2, 24-31 -> s3 (int16 lanes of a maddubs result: two values each)
 inline __m512i scales4(int s0, int s1, int s2, int s3) {
@@ -108,14 +115,17 @@ struct Iq3Tables {
     }
 };
 // Filled only once the switch is on and the CPU check has passed: this file is compiled with AVX-512, and code run at load would
-// reach CPUs without it.  Until then the tables are zero and nothing reads them.
+// reach CPUs without it (#2324).  Trivial zero-initialized BSS + function-local static init on first use behind cpu_avx512_ok().
 Iq3Tables iq3t;
-const bool vbmi3 = [] {
-    const char* v = std::getenv("STRATA_IQ3_VBMI");
-    if (v == nullptr || std::atoi(v) == 0 || !cpu_vbmi_popcnt()) return false;
-    iq3t.init();
-    return true;
-}();
+bool vbmi3_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_IQ3_VBMI");
+        if (v == nullptr || std::atoi(v) == 0 || !cpu_vbmi_popcnt()) return false;
+        iq3t.init();
+        return true;
+    }();
+    return on;
+}
 // the packed codes of a block's 64 entries -> the four 64-value chunks (codes, one per byte)
 inline void iq3_expand(__m512i a, __m512i b, __m512i g[4]) {
     const __m512i lo4 = _mm512_set1_epi8(15);
@@ -168,7 +178,7 @@ template <> struct Fmt<16> {   // IQ2_XXS: d, qs[32] u16
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const uint8_t* q = b + 2 + 16 * j;
         const uint32_t a0 = u32(q), a1 = u32(q + 4), b0 = u32(q + 8), b1 = u32(q + 12);
-        g = gather ? gather64(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) ((uint64_t) a0 | ((uint64_t) b0 << 32)))), iq2xxs_grid)
+        g = gather_on() ? gather64(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) ((uint64_t) a0 | ((uint64_t) b0 << 32)))), iq2xxs_grid)
                    : _mm512_set_epi64((long long) iq2xxs_grid[b0 >> 24], (long long) iq2xxs_grid[(b0 >> 16) & 255],
                              (long long) iq2xxs_grid[(b0 >> 8) & 255], (long long) iq2xxs_grid[b0 & 255],
                              (long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
@@ -190,7 +200,7 @@ template <> struct Fmt<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bi
         const uint8_t* q = b + 2 + 16 * j;
         uint16_t v[8];
         std::memcpy(v, q, 16);
-        g = gather ? gather64(_mm256_and_si256(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), _mm256_set1_epi32(511)), iq2xs_grid)
+        g = gather_on() ? gather64(_mm256_and_si256(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), _mm256_set1_epi32(511)), iq2xs_grid)
                    : _mm512_set_epi64((long long) iq2xs_grid[v[7] & 511], (long long) iq2xs_grid[v[6] & 511],
                              (long long) iq2xs_grid[v[5] & 511], (long long) iq2xs_grid[v[4] & 511],
                              (long long) iq2xs_grid[v[3] & 511], (long long) iq2xs_grid[v[2] & 511],
@@ -209,7 +219,7 @@ template <> struct Fmt<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const uint8_t* qs = b + 2 + 8 * j;
         const uint8_t h0 = b[66 + 2 * j], h1 = b[66 + 2 * j + 1];
-        if (gather) {   // the 10-bit indices: the byte plus two high bits from qh (h0 for lanes 0-3, h1 for 4-7), one 64-bit gather
+        if (gather_on()) {   // the 10-bit indices: the byte plus two high bits from qh (h0 for lanes 0-3, h1 for 4-7), one 64-bit gather
             const __m256i hi = _mm256_and_si256(_mm256_sllv_epi32(_mm256_setr_epi32(h0, h0, h0, h0, h1, h1, h1, h1),
                                                                    _mm256_setr_epi32(8, 6, 4, 2, 8, 6, 4, 2)), _mm256_set1_epi32(0x300));
             g = gather64(_mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) qs)), hi), iq2s_grid);
@@ -238,7 +248,7 @@ template <> struct Fmt<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-
             return;
         }
         // E-2: one gather of the 16 grid words (the scalar lookups assembled with set_epi32 cost ~30 uops)
-        g = gather ? _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q)), iq3xxs_grid, 4)
+        g = gather_on() ? _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q)), iq3xxs_grid, 4)
                    : _mm512_set_epi32((int) iq3xxs_grid[q[15]], (int) iq3xxs_grid[q[14]], (int) iq3xxs_grid[q[13]], (int) iq3xxs_grid[q[12]],
                              (int) iq3xxs_grid[q[11]], (int) iq3xxs_grid[q[10]], (int) iq3xxs_grid[q[9]], (int) iq3xxs_grid[q[8]],
                              (int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
@@ -261,7 +271,7 @@ template <> struct Fmt<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
         const uint32_t h0 = b[66 + 2 * j], h1 = b[66 + 2 * j + 1];
         if (pre) {   // grid21_vbmi (STRATA_IQ3_VBMI)
             g = pre[j];
-        } else if (gather) {   // E-2: the 9-bit indices (the high bit from qh under a mask), one gather
+        } else if (gather_on()) {   // E-2: the 9-bit indices (the high bit from qh under a mask), one gather
             __m512i idx = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q));
             idx = _mm512_mask_add_epi32(idx, (__mmask16) (h0 | (h1 << 8)), idx, _mm512_set1_epi32(256));
             g = _mm512_i32gather_epi32(idx, iq3s_grid, 4);
@@ -280,6 +290,30 @@ template <> struct Fmt<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     }
 };
 
+template <> struct Fmt<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 136 B, 8 signed 6-bit sub-scales
+    static constexpr int bytes = 136;
+    static constexpr float K = 1.0f;
+    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+        // Chunk j covers two 32-value sub-blocks H0 = 2*j and H1 = 2*j + 1 (32 packed bytes at b + 8 + 32*j).
+        const __m256i raw = _mm256_loadu_si256((const __m256i*) (b + 8 + 32 * j));
+        const __m256i m4 = _mm256_set1_epi8(0x0f);
+        const __m256i lo = _mm256_and_si256(raw, m4);                         // [lo(H0), lo(H1)]
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4);   // [hi(H0), hi(H1)]
+        // Interleave 128-bit lanes [lo(H0), lo(H1), hi(H0), hi(H1)] -> [lo(H0), hi(H0), lo(H1), hi(H1)].
+        const __m512i z = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+        const __m512i nibbles = _mm512_shuffle_i32x4(z, z, 0xD8);
+        const __m512i lut512 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
+        const __m512i w = _mm512_shuffle_epi8(lut512, nibbles);
+        g = _mm512_abs_epi8(w);             // |w| in [1, 127], unsigned operand of maddubs
+        m = _mm512_movepi8_mask(w);         // sign bit mask for negating q8 via mask_sub_epi8
+        const uint8_t sl = b[4 + j];
+        const uint16_t sh = u16(b + 2);
+        const int s0 = ((sl & 0x0f) | (((sh >> (4 * j)) & 3) << 4)) - 32;
+        const int s1 = ((sl >> 4) | (((sh >> (4 * j + 2)) & 3) << 4)) - 32;
+        sc = _mm512_inserti64x4(_mm512_set1_epi16((short) s0), _mm256_set1_epi16((short) s1), 1);
+    }
+};
+
 template <bool Singleton> struct RowAccumulator;
 template <> struct RowAccumulator<false> { using Type = __m512; };
 template <> struct RowAccumulator<true> { using Type = __m256; };
@@ -294,12 +328,14 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         else accf[t] = _mm512_setzero_ps();
     }
     const __m512i zero = _mm512_setzero_si512();
+    const int pf = prefetch_ahead_bytes();
+    const bool use_vbmi3 = (TY == 18 || TY == 21) ? vbmi3_on() : false;
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt<TY>::bytes;
         // E-2: the weight rows stream from DRAM (4 KB pages when large pages are refused): ask for the bytes a few
         // blocks ahead (the next row's start included) before the decode needs them
-        if (prefetch_ahead > 0) {
-            const uint8_t* ahead = blk + (size_t) prefetch_ahead;
+        if (pf > 0) {
+            const uint8_t* ahead = blk + (size_t) pf;
             _mm_prefetch((const char*) ahead, _MM_HINT_T0);
             _mm_prefetch((const char*) ahead + 64, _MM_HINT_T0);
         }
@@ -308,7 +344,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         __m512i g4[TY == 18 ? 9 : 4];
         const __m512i* pre = nullptr;
         if constexpr (TY == 18 || TY == 21) {
-            if (vbmi3) {
+            if (use_vbmi3) {
                 if constexpr (TY == 21) grid21_vbmi(blk, g4);
                 else grid18_vbmi(blk, g4);
                 pre = g4;
@@ -322,7 +358,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
             for (int t = 0; t < NT; ++t) {
                 const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
                 const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
-                acci[t] = _mm512_add_epi32(acci[t], _mm512_madd_epi16(_mm512_maddubs_epi16(g, ys), sc));
+                acci[t] = _mm512_dpwssd_epi32(acci[t], _mm512_maddubs_epi16(g, ys), sc);
             }
         }
         if constexpr (Singleton) {
@@ -367,13 +403,13 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     }
 }
 
-template <int TY, int NT>
+template <int TY, int NT, bool Singleton = false>
 void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res);
+        row_dot<TY, NT, Singleton>(w + (size_t) r * row_bytes, n / QK_K, y, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
 }
@@ -381,29 +417,35 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
 template <int TY, bool Singleton = false>
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
-    switch (nt) {
-        case 1: gu_rows<TY, 1, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 2: gu_rows<TY, 2, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 3: gu_rows<TY, 3, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 4: gu_rows<TY, 4, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 5: gu_rows<TY, 5, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 6: gu_rows<TY, 6, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 7: gu_rows<TY, 7, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
+        switch (k) {
+            case 1: gu_rows<TY, 1, Singleton>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 2: gu_rows<TY, 2, Singleton>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 3: gu_rows<TY, 3, Singleton>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 4: gu_rows<TY, 4, Singleton>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 5: gu_rows<TY, 5, Singleton>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 6: gu_rows<TY, 6, Singleton>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 7: gu_rows<TY, 7, Singleton>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            default: gu_rows<TY, 8, Singleton>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+        }
     }
 }
 
-template <int TY>
+template <int TY, bool Singleton = false>
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
-    switch (nt) {
-        case 1: dot_rows<TY, 1>(w, row_bytes, n, act, out, r0, r1); break;
-        case 2: dot_rows<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
-        case 3: dot_rows<TY, 3>(w, row_bytes, n, act, out, r0, r1); break;
-        case 4: dot_rows<TY, 4>(w, row_bytes, n, act, out, r0, r1); break;
-        default: for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int k = nt - t0 < 4 ? nt - t0 : 4;
-            dot_rows_nt<TY>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
+        switch (k) {
+            case 1: dot_rows<TY, 1, Singleton>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 2: dot_rows<TY, 2, Singleton>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 3: dot_rows<TY, 3, Singleton>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 4: dot_rows<TY, 4, Singleton>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 5: dot_rows<TY, 5, Singleton>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 6: dot_rows<TY, 6, Singleton>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 7: dot_rows<TY, 7, Singleton>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            default: dot_rows<TY, 8, Singleton>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
         }
     }
 }
@@ -427,7 +469,7 @@ template <> struct FmtX<16> : Fmt<16> {
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const uint8_t* q = b + 2 + 16 * j;
         const uint32_t a0 = u32(q), a1 = u32(q + 4), b0 = u32(q + 8), b1 = u32(q + 12);
-        g = gather ? gather64(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) ((uint64_t) a0 | ((uint64_t) b0 << 32)))), iq2xxs_grid)
+        g = gather_on() ? gather64(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) ((uint64_t) a0 | ((uint64_t) b0 << 32)))), iq2xxs_grid)
                    : _mm512_set_epi64((long long) iq2xxs_grid[b0 >> 24], (long long) iq2xxs_grid[(b0 >> 16) & 255],
                              (long long) iq2xxs_grid[(b0 >> 8) & 255], (long long) iq2xxs_grid[b0 & 255],
                              (long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
@@ -442,7 +484,7 @@ template <> struct FmtX<17> : Fmt<17> {
         const uint8_t* q = b + 2 + 16 * j;
         uint16_t v[8];
         std::memcpy(v, q, 16);
-        g = gather ? gather64(_mm256_and_si256(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), _mm256_set1_epi32(511)), iq2xs_grid)
+        g = gather_on() ? gather64(_mm256_and_si256(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), _mm256_set1_epi32(511)), iq2xs_grid)
                    : _mm512_set_epi64((long long) iq2xs_grid[v[7] & 511], (long long) iq2xs_grid[v[6] & 511],
                              (long long) iq2xs_grid[v[5] & 511], (long long) iq2xs_grid[v[4] & 511],
                              (long long) iq2xs_grid[v[3] & 511], (long long) iq2xs_grid[v[2] & 511],
@@ -455,7 +497,7 @@ template <> struct FmtX<17> : Fmt<17> {
 template <> struct FmtX<18> : Fmt<18> {
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const uint8_t* q = b + 2 + 16 * j;
-        g = gather ? _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q)), iq3xxs_grid, 4)
+        g = gather_on() ? _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q)), iq3xxs_grid, 4)
                    : _mm512_set_epi32((int) iq3xxs_grid[q[15]], (int) iq3xxs_grid[q[14]], (int) iq3xxs_grid[q[13]], (int) iq3xxs_grid[q[12]],
                              (int) iq3xxs_grid[q[11]], (int) iq3xxs_grid[q[10]], (int) iq3xxs_grid[q[9]], (int) iq3xxs_grid[q[8]],
                              (int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
@@ -485,10 +527,11 @@ inline void row_dot_x(const uint8_t* row, int nblocks, const block_q8_K* const* 
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     const __m512i zero = _mm512_setzero_si512();
+    const int pf = prefetch_ahead_bytes();
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * FmtX<TY>::bytes;
-        if (prefetch_ahead > 0) {
-            const uint8_t* ahead = blk + (size_t) prefetch_ahead;
+        if (pf > 0) {
+            const uint8_t* ahead = blk + (size_t) pf;
             _mm_prefetch((const char*) ahead, _MM_HINT_T0);
             _mm_prefetch((const char*) ahead + 64, _MM_HINT_T0);
         }
@@ -534,6 +577,7 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
     ubuf.resize((size_t) (T < kTile ? T : kTile) * n);
     accb.resize((size_t) kRows * kTile * 8);
     const __m512i zero = _mm512_setzero_si512(), one8 = _mm512_set1_epi8(1), flip = _mm512_set1_epi8((char) 0x80);
+    const int pf = prefetch_ahead_bytes();
     for (int t0 = 0; t0 < T; t0 += kTile) {
         const int tt = T - t0 < kTile ? T - t0 : kTile;
         const block_q8_K* y[kTile];
@@ -551,9 +595,9 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
             for (int i = 0; i < nb; ++i)
                 for (int q = 0; q < rr; ++q) {
                     const uint8_t* blk = w + (size_t) (rg + q) * row_bytes + (size_t) i * FmtX<TY>::bytes;
-                    if (prefetch_ahead > 0) {
-                        _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_T0);
-                        _mm_prefetch((const char*) blk + prefetch_ahead + 64, _MM_HINT_T0);
+                    if (pf > 0) {
+                        _mm_prefetch((const char*) blk + pf, _MM_HINT_T0);
+                        _mm_prefetch((const char*) blk + pf + 64, _MM_HINT_T0);
                     }
                     __m512i w8[4], sc[4];
                     __m512i corr = zero;
@@ -616,6 +660,7 @@ void rows_m(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, cons
     const __m256i mask = _mm256_set1_epi16(0x7), mone = _mm256_set1_epi16(1), mtwo8 = _mm256_set1_epi8(2);
     const __m256i scales_shift = _mm256_set_epi64x(9, 3, 6, 0);
     const __m512i zero = _mm512_setzero_si512();
+    const int pf = prefetch_ahead_bytes();
     // the 32 scale words a 64-weight step (8 each of chunks 4 it .. 4 it + 3) out of the 16 decoded scales (their order: 4 e + j for
     // shift e, word j): one vpermw a step instead of two vpshufb + adds + an insert
     __m512i sidx[4];
@@ -631,9 +676,9 @@ void rows_m(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, cons
             const uint8_t* qs = blk;
             const uint8_t* qh = blk + 32;
             const uint8_t* scb = blk + 48;
-            if (prefetch_ahead > 0) {
-                _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_T0);
-                _mm_prefetch((const char*) blk + prefetch_ahead + 64, _MM_HINT_T0);
+            if (pf > 0) {
+                _mm_prefetch((const char*) blk + pf, _MM_HINT_T0);
+                _mm_prefetch((const char*) blk + pf + 64, _MM_HINT_T0);
             }
             const uint16_t sc0 = u16(scb), sc1 = u16(scb + 2), sc2 = u16(scb + 4), sc3 = u16(scb + 6);
             const uint16_t d16 = (uint16_t) ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000));
@@ -714,6 +759,7 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         case 18: gu_rows_nt<18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 21: gu_rows_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22: gu_rows_nt<22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 23: gu_rows_nt<23, true>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
     }
 }
@@ -725,6 +771,7 @@ void iq512_reference_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_
         case 18: gu_rows_nt<18, true>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 21: gu_rows_nt<21, true>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22: gu_rows_nt<22, true>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 23: gu_rows_nt<23, true>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
     }
 }
 
@@ -736,6 +783,7 @@ void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         case 18: dot_rows_nt<18>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 21: dot_rows_nt<21>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 22: dot_rows_nt<22>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 23: dot_rows_nt<23, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;
     }
 }
@@ -755,7 +803,7 @@ static bool has_vpopcnt() {
     return ok;
 }
 
-bool iq512_gather_on() noexcept { return gather; }
+bool iq512_gather_on() noexcept { return gather_on(); }
 
 bool iq512x_supported(int type) noexcept {
     return has_vpopcnt() && (type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 29);

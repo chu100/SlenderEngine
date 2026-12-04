@@ -66,8 +66,9 @@ public:
     /// copies made at load/bind - fewer bytes per draft step; drafts only, the verify window decides every token.
     /// (The prompt path's batched K/V pass keeps the Q8_0 originals.)
     void set_q4(bool proj, bool head) { q4_ = proj; q4_head_ = head; }
-    /// --mtp-draft-vocab FILE (opt-in; before bind): the draft head's token subset from FILE instead of
-    /// rt/draft_vocab.bin (e.g. data/draft_vocab_en.bin, 40K tokens)
+    /// --mtp-draft-vocab FILE|SHORTHAND (opt-in; before bind): the draft head's token subset from FILE, a shorthand
+    /// ("en", "cjk", "cyrillic", "fr"), or "full"/"none" for the full main head (default: rt/draft_vocab.bin or
+    /// auto-discovered for GGUF --mtp)
     void set_draft_vocab(const std::string& path) { dvocab_path_ = path; }
     /// DFlash2 shares this drafter's gathered draft-head subset when it is the very same bytes (DF-05): the rows of the main head's vocabulary
     /// subset in the main head's own layout, on `dev`, gathered from `vocab_path`.  False (and the DFlash2 gathers its own) for a Q4_0 copy
@@ -80,7 +81,7 @@ public:
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
-    /// The VRAM held by this drafter's own draft head subset (`dhead_`), in bytes (0 if unowned / full head).
+    /// The VRAM held by this drafter's own draft head (`dhead_`), in bytes (0 if unowned or using the main head directly).
     uint64_t draft_head_bytes() const { return owns_draft_head_ ? dhead_bytes_ : 0; }
 
     /// THE PROMPT ROOM (STRATA_MTP_ROOM_MIN).  The layer's 512 routed experts (708 MB) are read by the DECODE alone:
@@ -107,7 +108,8 @@ public:
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
     void kv_restore(int64_t upto);
     /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
-    /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
+    /// the draft head over the resolved draft vocabulary subset (or full Q4_0 head when --mtp-q4 head is set).
+    /// The expert cache is sized before bind(), so it reserves this.
     uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const;
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
@@ -283,7 +285,8 @@ private:
     std::vector<std::pair<std::string, uint64_t>> q4_off_;
     int dhead_type_ = -1;                    ///< the draft head subset's ggml type (the main head's, or Q4_0)
     std::string dvocab_path_;
-    std::string vocab_file() const { return dvocab_path_.empty() ? rt_dir_ + "/draft_vocab.bin" : dvocab_path_; }
+    std::string resolve_vocab_file(bool log = false) const;
+    std::string vocab_file() const { return resolve_vocab_file(false); }
     /// a projection's weights for the draft layer's own pass: the Q4_0 copy under --mtp-q4, else the Q8_0 original
     const void* wq(const char* name, int& type) const;
     bool upload_dense(const std::vector<uint8_t>& blob, std::string& err);

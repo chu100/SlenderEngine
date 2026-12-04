@@ -1,0 +1,24 @@
+{
+  "//": "SlenderEngine Qwen4-35B-A3B 8 GB VRAM / 128K context preset: int8 KV cache with 20K VRAM-resident window + host-paged 128K ceiling, 2 batched slots with MTP Q4 head + English draft vocab, NVMe Engram direct I/O, and resident CPU expert complement.",
+  "//usage": "slenderengine --config examples/config.qwen4-8gb-128k.json --pack path/to/pack --native path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --mtp path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "//notes": "On Windows, run tools/windows/prep_ram.ps1 before launching to clear standby RAM and avoid commit exhaustion. Hybrid CPU+GPU prefill uses STRATA_PREFILL_CPU_SHARE=auto (set STRATA_PREFILL_CPU_SHARE=0 to disable). KV cache is strictly int8 (never q4) to preserve long-context recall.",
+
+  "pack": "models/Qwen4-35B-A3B-Q8_0/pack",
+  "native": "models/Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "expert-cache": "auto",
+  "resident-experts": true,
+  "ple-io": "direct",
+  "max-context": 131072,
+  "kv": "int8",
+  "kv-resident": 20480,
+  "prefill": "auto",
+  "batch": 2,
+  "batch-mtp": true,
+  "mtp": "models/Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "mtp-q4": "head",
+  "mtp-draft-vocab": "data/draft_vocab_en.bin",
+  "spec": 4,
+  "vision": true,
+  "serve": true,
+  "gpu": "0"
+}

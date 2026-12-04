@@ -528,7 +528,7 @@ bool refill_blocking() {
     return v;
 }
 
-// STRATA_REFILL_PINNED=N (fork, 1..16; 4 by default with an IQ pack on Windows + NVIDIA, see apply_fork_defaults; 0 = off): the slots a batched prompt borrowed are refilled by N threads, each
+// STRATA_REFILL_PINNED=N (fork, 1..16; 8 by default with an IQ pack on NVIDIA, see apply_fork_defaults; 0 = off): the slots a batched prompt borrowed are refilled by N threads, each
 // reading runs of 2 blobs (copy_blobs: the RAM copy, or merged unbuffered reads) into its own two pinned buffers and
 // copying them up on its own stream, instead of this thread reading every blob and queueing a pageable copy.  The
 // lent experts are the GPU tier's, which the RAM copy complements, so nearly all are file reads (~1 GB, 380 ms on
@@ -548,7 +548,9 @@ int refill_pinned(strata::core::ExpertSource& src, strata::core::ExpertCache& ca
     static Lane lanes[16];   // ponytail: one device only (the caller checks), freed by the driver at exit
     static bool failed = false;   // an allocation failed once: the old refill from then on (no retry, no leak)
     if (failed || cache.sealed()) return 0;   // a sealed cache (STRATA_EXPERT_NIBBLE) is never written
-    const int nt = std::min<int>(refill_pinned_threads(), (int) lent.size());
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int max_hw = hw > 0 ? std::max<int>(1, (int) (hw / 2)) : 16;
+    const int nt = std::min<int>(std::min<int>(refill_pinned_threads(), max_hw), (int) lent.size());
     const auto& lay = strata::kernels::cpu::expert_layout();
     size_t maxb = 0;   // every layer's, so the lanes made at first use fit every later loan
     for (int64_t l = 0; l < n_layers; ++l) maxb = std::max(maxb, (size_t) lay.blob_bytes(l));
@@ -3380,7 +3382,7 @@ static void apply_fork_defaults(int argc, char** argv) {
         applied += std::string(name + 7) + "=" + value;   // without the STRATA_ prefix
     };
     def("STRATA_ROUTE_TAIL_SKIP", "0");
-    def("STRATA_PREFILL_CPU_SHARE_MAX", "1024");
+    def("STRATA_PREFILL_CPU_SHARE_MAX", "3072");
     def("STRATA_PF_SMALL", "0");
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     bool pack = false;
@@ -3411,10 +3413,11 @@ static void apply_fork_defaults(int argc, char** argv) {
         def("STRATA_PARTIAL_PIN", "1");
         def("STRATA_STAGER_RING", "128");
 #endif
-        // PF-GAP (2026-11-08): the slots a prompt borrowed are refilled by 4 threads with their own pinned buffers (PR #1's refill_pinned,
-        // ~42 MB pinned): after a 50K prompt 1,050 -> 410 ms, short prompts 190 -> 70 ms on an RTX 4070 Ti, 0 slots differing.  One card
-        // only; where it can't run the old refill does.  8 threads gave nothing over 4.  STRATA_REFILL_PINNED=0 turns it off.
-        def("STRATA_REFILL_PINNED", "4");
+        // PF-GAP (2026-11-08): the slots a prompt borrowed are refilled by up to 8 threads (clamped to half logical cores
+        // in refill_pinned) with their own pinned buffers (PR #1's refill_pinned): after a 50K prompt 1,050 -> 410 ms,
+        // short prompts 190 -> 70 ms on an RTX 4070 Ti, 0 slots differing.  One card only; where it can't run the old
+        // refill does.  STRATA_REFILL_PINNED=0 turns it off.
+        def("STRATA_REFILL_PINNED", "8");
         // HEAD-ROOM (2026-11-08): a serve prompt of 4,096+ new tokens borrows the drafter's weights and the output head - none of them is
         // read while a prompt is read - for its chunk buffers, so it reads in larger chunks (fewer passes over the experts): DFlash2 50K
         // +11%, MTP +19.5% on a 12 GB card; everything is back, byte for byte, before the first token.  The drafter is the one on the
@@ -11150,9 +11153,9 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        // STRATA_PREFILL_CPU_SHARE_BATCH=1 (opt-in): the prompt path gets the pool beside batch slots too; a read takes the
+        // STRATA_PREFILL_CPU_SHARE_BATCH (default on; =0 turns off): the prompt path gets the pool beside batch slots too; a read takes the
         // share only while no slot decodes (set_share_blocked before each read), since the slots' windows use the pool
-        static const bool share_batch = [] { const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH"); return v != nullptr && v[0] == '1'; }();
+        static const bool share_batch = [] { const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH"); return v == nullptr || v[0] != '0'; }();
         const bool share_pool = (o.batch <= 0 || share_batch) && !o.no_pool;
         if (share_batch && o.batch > 0 && !o.no_pool)
             std::fprintf(stderr, "strata serve: STRATA_PREFILL_CPU_SHARE_BATCH=1: the prompt path may use the CPU pool beside the "
@@ -18301,7 +18304,7 @@ int main(int argc, char** argv) {
                 for (const auto& x : bs) busy += x.active ? 1 : 0;
                 strata::prefill::Prefill::set_share_blocked(busy > 0);
                 static int said = 0;
-                static const bool on = [] { const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH"); return v != nullptr && v[0] == '1'; }();
+                static const bool on = [] { const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH"); return v == nullptr || v[0] != '0'; }();
                 if (on && said < 4) {
                     ++said;
                     std::fprintf(stderr, "strata batch: CPU share for this read: %s (%d slot(s) decoding)\n", busy > 0 ? "off" : "on", busy);

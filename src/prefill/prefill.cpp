@@ -160,7 +160,7 @@ size_t group_bytes(int64_t, int) { return 0; }
 void quantize_act(const float*, int64_t, int64_t, void*, void*) {}
 void group(const int32_t*, int64_t, int, int, void*, int32_t*, int32_t*, void*) {}
 void experts(const Batch&, int, int64_t, const void*, const void*, const int32_t*, void*, float*, void*) {}
-bool native_supported(int, int) { return false; }
+bool native_supported(int, int, int, int) { return false; }
 void quantize_act_native(const float*, int64_t, int64_t, void*, void*) {}
 void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
@@ -360,17 +360,18 @@ int64_t g_ring_small_max = 0;
 // 1,512 / 1,605, 32K 2,485 / 2,660 (both chunk 8192), 128K with KV streaming 2,346 / 2,392 (the chunk falls from
 // 8192 to 6144, but more experts stay resident).  A native pack likewise when the native kernels (moe_fused_iq.hpp)
 // take any of its layers: IQ2_XS, 4K / 32K, their first version at 384 slots -3% / -6% against MMQ, at 512 +8% / 0%.
+inline bool fused_nat_geom(int64_t n, int64_t ff) {
+    return (n == 2560 && ff == 640) || (n == 2048 && ff == 512);
+}
 inline bool fused_ring() {
     if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path decided on MMQ's layout
     if (core::peer_portable()) return false;   // multi-GPU: --peer-device keeps the MMQ path and its buffer sizes
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
-    // Flash-Next fast-path guard: moe_fused*.cu hardcodes n_embd=2560, n_ff=640.
     const int64_t n_embd = (lay.native && !lay.fmt.empty() && lay.fmt[0].n_embd > 0) ? lay.fmt[0].n_embd : N;
     const int64_t n_ff = (lay.native && !lay.fmt.empty() && lay.fmt[0].n_ff > 0) ? lay.fmt[0].n_ff : FF;
-    if (n_embd != 2560 || n_ff != 640) return false;
-    // the Q2_0 pack: fused::enabled().  A native pack: native_supported() alone - it implies enabled() wherever the Q2_0
-    // kernels exist, and on gfx12 (the native kernels only) enabled() is false while the native layers do run fused.
-    if (!lay.native) return fused::enabled();
+    // the Q2_0 pack (moe_fused.cu): only (2560, 640).  A native pack (moe_fused_iq.cu): (2560, 640) or (2048, 512).
+    if (!lay.native) return n_embd == 2560 && n_ff == 640 && fused::enabled();
+    if (!fused_nat_geom(n_embd, n_ff)) return false;
     // EVERY layer: fused_layout() shrinks the MoE buffers to the fused path's needs, so a layer the native kernels do
     // not cover (Unsloth UD-IQ4_XS's Q8_0 down projections) would run MMQ in them at the full chunk and overflow them
     // (garbage, an illegal memory access or a hung prompt on gfx1151).  A pack with such a layer keeps MMQ's buffers;
@@ -389,8 +390,11 @@ inline bool fused_ring() {
     const int8_t known = per_dev[dev].load(std::memory_order_relaxed);
     if (known != 0) return known == 1;
     bool all = !lay.fmt.empty();
-    for (const auto& f : lay.fmt)
-        if (!fused::native_supported(f.gu_type, f.d_type)) { all = false; break; }
+    for (const auto& f : lay.fmt) {
+        const int fn = f.n_embd > 0 ? (int) f.n_embd : (int) n_embd;
+        const int fff = f.n_ff > 0 ? (int) f.n_ff : (int) n_ff;
+        if (!fused::native_supported(f.gu_type, f.d_type, fn, fff)) { all = false; break; }
+    }
     per_dev[dev].store(all ? 1 : 2, std::memory_order_relaxed);
     return all;
 }
@@ -615,13 +619,12 @@ inline bool hc_upmix() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
-// CUDA: the fused read only on chunks of 33+ tokens - below that cuBLAS's up GEMM takes another kernel, rounding-level
-// apart, so short chunks keep the default pair
+// CUDA: the fused read from 2+ tokens (small-M kernel covers T=2..32; main kernel covers 33+)
 inline int64_t hc_upmix_min_t() {
 #if defined(__HIPCC__)
     return 0;
 #else
-    return 33;
+    return 2;
 #endif
 }
 inline bool bf16x2_hc(bool f16_io) { return bf16x2_mode(f16_io) == 1; }
@@ -1647,7 +1650,7 @@ const MmqPlan& mmq_plan() {
             }
             p.fallback = true;
             // the fused path's buffers (Xq, H) exist for it; a chunk it does not take (a small one) keeps the FP16 path
-            if (on && lay.native && n_embd == 2560 && n_ff == 640 && fused::native_supported(gt, dt)) { p.fo[(size_t) l] = 1; p.any = true; }
+            if (on && lay.native && fused_nat_geom(n_embd, n_ff) && fused::native_supported(gt, dt, (int) n_embd, (int) n_ff)) { p.fo[(size_t) l] = 1; p.any = true; }
             continue;
         }
         p.layer[(size_t) l] = 1;
@@ -1720,11 +1723,11 @@ bool pf_group_scratch() {
     else for (char c : mp.layer) if (!c) { why = "a layer does not take MMQ"; break; }
     if (why == nullptr) for (char c : mp.direct) if (c) { why = "STRATA_MMQ_DIRECT is on for a layer (its guard tables are per whole group)"; break; }   // per whole group
     if (why == nullptr && ws::mode() != 0) why = "STRATA_MMQ_WS is on (needs chunk-sized GU/Hq)";
-    if (why == nullptr && !core::peer_portable() && N == 2560 && FF == 640) {
+    if (why == nullptr && !core::peer_portable() && fused_nat_geom(N, FF)) {
         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
         if (lay.native && !fused_ring()) {
             for (const auto& f : lay.fmt) {
-                if (!f.had_gu && !f.had_d && fused::native_supported(f.gu_type, f.d_type)) {
+                if (!f.had_gu && !f.had_d && fused::native_supported(f.gu_type, f.d_type, (int) N, (int) FF)) {
                     why = "a layer takes the fused expert kernels while another does not";
                     break;
                 }
@@ -2626,8 +2629,8 @@ bool Prefill::bind_stage_helper(int64_t T) {
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {
         if (!(mmq_plan().any && mmq_plan().layer[(size_t) l])) return false;   // the peer computes on MMQ only
-        if (lay.native && N == 2560 && FF == 640 &&
-            fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type)) return false;
+        if (lay.native && fused_nat_geom(N, FF) &&
+            fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, (int) N, (int) FF)) return false;
     }
     Impl& h = *helper_->impl_;
     // the helper's buffers must be laid out for this chunk (the serve path lends every stage's at once)
@@ -3157,7 +3160,7 @@ bool Prefill::nibble_prompt_check(std::string& why) {
         const char* w = !mmq_plan().any || (size_t) l >= mmq_plan().layer.size() || !mmq_plan().layer[(size_t) l]
                             ? "no prompt MMQ for it (the FP16 path dequantizes GGUF blocks)"
                         : mmq_plan().wmma_only[(size_t) l] ? "the WMMA tiles read GGUF blocks"
-                        : (f.n_embd == 2560 && f.n_ff == 640 && fused::native_supported(f.gu_type, f.d_type))
+                        : (fused_nat_geom(f.n_embd, f.n_ff) && fused::native_supported(f.gu_type, f.d_type, (int) f.n_embd, (int) f.n_ff))
                               ? "the fused prompt kernels read GGUF blocks"
                         : mmq::matrix_bytes(f.gu_type, 2 * f.n_ff, f.n_embd) != (size_t) core::nibble::kRows * f.gu_row ||
                                   mmq::matrix_bytes(f.d_type, f.n_embd, f.n_ff) != f.bytes - f.down_off
@@ -4826,7 +4829,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
                     const bool fused_geom = (N == 2560 && FF == 640);
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
-                                           fused_geom && fused::native_supported(mmq_gt, mmq_dt);
+                                           fused_nat_geom(N, FF) && fused::native_supported(mmq_gt, mmq_dt, (int) N, (int) FF);
                     const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat;
                     // Only the router needs to finish before readback. Queue the shared expert afterwards on the
                     // host-grouped path (both staged and stream_all) so it overlaps CPU grouping and streaming DMA
@@ -4923,7 +4926,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             pt.mark(kPfGemmGU, cs);
                             if (fused_nat) {
                                 const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, (int) N, (int) FF};
                                 if (wb) {
                                     wb->e0 = b.e0;
                                     wb->e1 = b.e1;

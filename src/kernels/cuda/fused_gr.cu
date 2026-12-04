@@ -1183,6 +1183,190 @@ __global__ void __launch_bounds__(THREADS) gr_up_v3_kernel(GrMulti m, const floa
         m.a[k].mixed[d0 + col] = sum / (float) HC;
     }
 }
+
+#if !defined(__HIPCC__)
+// SM80+ 4-warp register-preloaded small-M up+gate+mix (`grid = N`, `block = 128` = 4 warps = 1 warp/stream).
+// Default ON on CUDA sm_80+; STRATA_GR_UP_SMALLM=0 opts out, =1 forces on.
+bool gr_up_smallm_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_GR_UP_SMALLM");
+        return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env == 0) return false;
+    if (env > 0) return true;
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (!per_dev[dev]) {
+        int major = 0;
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        per_dev[dev] = (ok && strata::cc_major_of(major) >= 8) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+
+// 4-warp register-preloaded small-M up+gate+mix: grid = N (one column d per CTA), block = 128 (4 warps = 1/stream).
+// Preloads W_up row [c*N + d, 0..LR-1] into registers before staging lo[T][LR], runs exact lane == k warp_sum
+// across k = 0..T-1 and cross-stream sum in stream order 0,1,2,3 (0-ULP bitwise identical to gr_up_multi_kernel).
+template <int N, int LR, int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
+__global__ void __launch_bounds__(128) hc_up_gate_mix_smallm_kernel(GrMulti m) {
+    __shared__ __align__(16) float lo[MAX_T][LR];
+    __shared__ float g[MAX_T][HC];
+    const int t = threadIdx.x, lane = t & 31, c = t >> 5;
+    const int T = EXACT_T ? MAX_T : m.T;
+    const int d = blockIdx.x;
+    const int i = c * N + d;
+
+    const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+    const uint4 raw_a = ldg_v4(w4 + lane);
+    [[maybe_unused]] uint4 raw_b = make_uint4(0, 0, 0, 0);
+    if constexpr (LR > 256) {
+        if (lane < LR / 8 - 32) raw_b = ldg_v4(w4 + 32 + lane);
+    }
+
+    for (int idx = t; idx < T * LR; idx += 128) lo[idx / LR][idx % LR] = m.a[idx / LR].lo[idx % LR];
+
+    float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
+    bool apply = false;
+    if (lane < T) {
+        const FusedGrArgs& a = m.a[lane];
+        rv = a.R[i];
+        wn = a.w_norm[i];
+        rsc = a.rs[c];
+        apply = a.apply;
+        if (apply) { bo = a.bo_prev[d]; ip = a.inj_prev[c]; }
+    }
+    __syncthreads();
+
+    const Bf16x8 wa = unpack8(raw_a);
+    [[maybe_unused]] Bf16x8 wb{};
+    if constexpr (LR > 256) wb = unpack8(raw_b);
+
+    float mine = 0.0f;
+#pragma unroll
+    for (int k = 0; k < MAX_T; ++k) {
+        if (!EXACT_T && k >= T) break;
+        float acc = dot8u_ptr(wa, lo[k] + lane * 8);
+        if constexpr (LR > 256) {
+            if (lane < LR / 8 - 32) acc += dot8u_ptr(wb, lo[k] + (32 + lane) * 8);
+        }
+        acc = warp_sum(acc);
+        if (lane == k) mine = acc;
+    }
+    if (lane < T) {
+        if (apply) {
+            rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+            m.a[lane].R_out[i] = rv;
+        }
+        const float x = rv * wn * rsc;
+        g[lane][c] = x * sigmoidf_(mine);
+    }
+    __syncthreads();
+    if (t < T) {
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s += g[t][cc];
+        m.a[t].mixed[d] = s / (float) HC;
+    }
+}
+
+// 4-warp register-preloaded small-M v3 up kernel (S == 1): grid = N, block = 128 (4 warps = 1/stream).
+// Exact same part -> rsS, lo, inject_out prologue and 0-ULP bitwise parity with gr_up_v3_kernel<N, LR, 1, ...>.
+template <int N, int LR, int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
+__global__ void __launch_bounds__(128) gr_up_v3_smallm_kernel(GrMulti m, const float* __restrict__ part,
+                                                              const float* __restrict__ ssg) {
+    constexpr int PR = LR + HC;
+    __shared__ __align__(16) float lo[MAX_T][LR];
+    __shared__ float rsS[MAX_T][HC];
+    __shared__ float g[MAX_T][HC];
+    const int t = threadIdx.x, lane = t & 31, c = t >> 5;
+    const int T = EXACT_T ? MAX_T : m.T;
+    const int d = blockIdx.x;
+    const int i = c * N + d;
+
+    const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+    const uint4 raw_a = ldg_v4(w4 + lane);
+    [[maybe_unused]] uint4 raw_b = make_uint4(0, 0, 0, 0);
+    if constexpr (LR > 256) {
+        if (lane < LR / 8 - 32) raw_b = ldg_v4(w4 + 32 + lane);
+    }
+
+    if (t < T * HC) {
+        const int k = t / HC, cc = t - k * HC;
+        const float ss = ssg[t];
+        const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+        rsS[k][cc] = r;
+        if (blockIdx.x == 0) m.a[k].rs[cc] = r;
+    }
+    __syncthreads();
+    for (int idx = t; idx < T * LR; idx += 128) {
+        const int k = idx / LR, r = idx - k * LR;
+        float sum = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) {
+            const float p = part[((size_t) k * HC + cc) * PR + r];
+            sum = fmaf(rsS[k][cc], p, sum);
+        }
+        const float x = sum / (float) HC;
+        lo[k][r] = x / (1.0f + __expf(-x));
+    }
+    if (blockIdx.x == 0 && t < T * HC) {
+        const int k = t / HC, cc = t - k * HC;
+        if (m.a[k].w_inject != nullptr) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int cs = 0; cs < HC; ++cs) {
+                const float p = part[((size_t) k * HC + cs) * PR + LR + cc];
+                sum = fmaf(rsS[k][cs], p, sum);
+            }
+            m.a[k].inject_out[cc] = sum;
+        }
+    }
+
+    float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
+    bool apply = false;
+    if (lane < T) {
+        const FusedGrArgs& a = m.a[lane];
+        apply = a.apply;
+        rv = a.R[i];
+        wn = a.w_norm[i];
+        if (apply) { bo = a.bo_prev[d]; ip = a.inj_prev[c]; }
+    }
+    __syncthreads();
+
+    const Bf16x8 wa = unpack8(raw_a);
+    [[maybe_unused]] Bf16x8 wb{};
+    if constexpr (LR > 256) wb = unpack8(raw_b);
+
+    float mine = 0.0f;
+#pragma unroll
+    for (int k = 0; k < MAX_T; ++k) {
+        if (!EXACT_T && k >= T) break;
+        float acc = dot8u_ptr(wa, lo[k] + lane * 8);
+        if constexpr (LR > 256) {
+            if (lane < LR / 8 - 32) acc += dot8u_ptr(wb, lo[k] + (32 + lane) * 8);
+        }
+        acc = warp_sum(acc);
+        if (lane == k) mine = acc;
+    }
+    if (lane < T) {
+        if (apply) {
+            rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+            m.a[lane].R_out[i] = rv;
+        }
+        const float x = rv * wn * rsS[lane][c];
+        g[lane][c] = x * sigmoidf_(mine);
+    }
+    __syncthreads();
+    if (t < T) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) sum += g[t][cc];
+        m.a[t].mixed[d] = sum / (float) HC;
+    }
+}
+#endif
 // ================================ #315: split / staged - the same arithmetic, split differently ==================
 // The multi read's variants beside the plain read (0.1.31's default; not main's opt-in STRATA_GR_V3 read, which sums
 // in another order).  Every variant computes each output with exactly the plain read's operations in its order (so
@@ -1733,6 +1917,23 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+#if !defined(__HIPCC__)
+    // SM80+ 4-warp register-preloaded small-M up+gate+mix (0-ULP bitwise gr_up_multi_kernel; STRATA_GR_UP_SMALLM=0 opts out).
+    if (!q8w && m.a[0].q8_mixed == nullptr && n_tok >= 2 && n_tok <= kFusedGrMaxT && gr_up_smallm_on()) {
+        switch (no_multi_gr ? 0 : n_tok) {
+            case 2: hc_up_gate_mix_smallm_kernel<N, LR, 2, true><<<N, 128, 0, st>>>(m); break;
+            case 3: hc_up_gate_mix_smallm_kernel<N, LR, 3, true><<<N, 128, 0, st>>>(m); break;
+            case 4: hc_up_gate_mix_smallm_kernel<N, LR, 4, true><<<N, 128, 0, st>>>(m); break;
+            case 5: hc_up_gate_mix_smallm_kernel<N, LR, 5, true><<<N, 128, 0, st>>>(m); break;
+            case 6: hc_up_gate_mix_smallm_kernel<N, LR, 6, true><<<N, 128, 0, st>>>(m); break;
+            case 7: if constexpr (kFusedGrMaxT >= 7) { hc_up_gate_mix_smallm_kernel<N, LR, 7, true><<<N, 128, 0, st>>>(m); break; }
+                    [[fallthrough]];
+            case 8: if constexpr (kFusedGrMaxT >= 8) { hc_up_gate_mix_smallm_kernel<N, LR, 8, true><<<N, 128, 0, st>>>(m); break; }
+                    [[fallthrough]];
+            default: hc_up_gate_mix_smallm_kernel<N, LR, kFusedGrMaxT, false><<<N, 128, 0, st>>>(m); break;
+        }
+    } else
+#endif
     // 149-cuda: the wide up read (test arm; STRATA_GR_UP_WIDE=1).  The q8_1 tail of S26 needs the 16-column
     // blocks, so the wide kernel is only used when no q8_1 image is written.
     if (!q8w && m.a[0].q8_mixed == nullptr && gr_up_wide_on()) {
@@ -2895,6 +3096,23 @@ static bool gr_up_pf_dispatch(int pf, int n_tok, const GrMulti& m, const float* 
     default: return false;
     }
 }
+#if !defined(__HIPCC__)
+template <int N, int LR>
+static bool gr_up_v3_smallm_dispatch(int n_tok, const GrMulti& m, const float* part, const float* ssg, cudaStream_t st) {
+    switch (n_tok) {
+    case 2: gr_up_v3_smallm_kernel<N, LR, 2, true><<<N, 128, 0, st>>>(m, part, ssg); return true;
+    case 3: gr_up_v3_smallm_kernel<N, LR, 3, true><<<N, 128, 0, st>>>(m, part, ssg); return true;
+    case 4: gr_up_v3_smallm_kernel<N, LR, 4, true><<<N, 128, 0, st>>>(m, part, ssg); return true;
+    case 5: gr_up_v3_smallm_kernel<N, LR, 5, true><<<N, 128, 0, st>>>(m, part, ssg); return true;
+    case 6: gr_up_v3_smallm_kernel<N, LR, 6, true><<<N, 128, 0, st>>>(m, part, ssg); return true;
+    case 7: if constexpr (kFusedGrMaxT >= 7) { gr_up_v3_smallm_kernel<N, LR, 7, true><<<N, 128, 0, st>>>(m, part, ssg); return true; }
+            return false;
+    case 8: if constexpr (kFusedGrMaxT >= 8) { gr_up_v3_smallm_kernel<N, LR, 8, true><<<N, 128, 0, st>>>(m, part, ssg); return true; }
+            return false;
+    default: return false;
+    }
+}
+#endif
 
 // One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
 // memory, the by-value launch argument), whatever the window is.
@@ -3020,6 +3238,10 @@ static bool fused_gr_read_multi_slice_g(const FusedGrArgs* a, int n_tok, float* 
         else gr_down_v3_kernel<N, LR, 1, kFusedGrMaxT, false><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
         if (split == 2) gr_up_v3_kernel<N, LR, 2><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+#if !defined(__HIPCC__)
+        else if (split == 1 && g_v3_pf_force < 0 && n_tok >= 2 && n_tok <= kFusedGrMaxT && gr_up_smallm_on() &&
+                 gr_up_v3_smallm_dispatch<N, LR>(n_tok, m, part, ssg, st)) {}
+#endif
         else if (((pfm >> 2) & 3) != 0 && gr_up_pf_dispatch<N, LR>((pfm >> 2) & 3, n_tok, m, part, ssg, st)) {}
         else if (n_tok == 1) gr_up_v3_kernel<N, LR, 1, 1, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
         else if (n_tok == 2) gr_up_v3_kernel<N, LR, 1, 2, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);

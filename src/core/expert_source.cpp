@@ -2,6 +2,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/foresight_swap.hpp"
+#include "strata/core/layer.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/ple_residency.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -52,6 +53,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX   // std::numeric_limits<T>::max() below
 #endif
+#include <malloc.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -1632,7 +1634,11 @@ void FileExpertSource::close() {
             if (complement_registered_) (void) cudaHostUnregister(complement_arena_);
             if (complement_locked_ > 0)
                 strata::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
+#if defined(_WIN32)
+            _aligned_free(complement_arena_);
+#else
             std::free(complement_arena_);
+#endif
         }
     }
     if (xstage_ != nullptr) {
@@ -4280,6 +4286,7 @@ bool FileExpertSource::pin_cache_complement(
             // #403: 256 MiB under the room, so the engine's own allocations after this reading still leave the
             // headroom (a budget clamped to exactly the room failed the safety check below on a reading a few MB
             // lower).  An unclamped budget is unchanged.
+            const uint64_t requested_budget = budget_bytes;
             if (what_fits)
                 std::fprintf(stderr, "FileExpertSource: room for the complement: %.2f GiB (%.2f GiB available %s "
                                      "minus %.0f GiB headroom and a 0.25 GiB margin)\n",
@@ -4288,8 +4295,22 @@ bool FileExpertSource::pin_cache_complement(
             else
                 std::fprintf(stderr, "FileExpertSource: --resident-budget-gib %.2f exceeds available %s "
                                      "(%.2f GiB minus %.0f GiB headroom and a 0.25 GiB margin): %.2f GiB\n",
-                             (double) budget_bytes / 1073741824.0, limit, (double) available / 1073741824.0,
+                             (double) requested_budget / 1073741824.0, limit, (double) available / 1073741824.0,
                              (double) headroom_bytes / 1073741824.0, (double) clamped / 1073741824.0);
+            const uint64_t target_budget = what_fits ? bytes : requested_budget;
+            if (clamped < target_budget) {
+#if defined(_WIN32)
+                std::fprintf(stderr, "FileExpertSource: WARNING: available %s (%.2f GiB) is below the %.2f GiB target "
+                                     "resident budget; run `powershell -ExecutionPolicy Bypass -File tools\\windows\\prep_ram.ps1` "
+                                     "before starting to trim idle app working sets without closing apps\n",
+                             limit, (double) available / 1073741824.0, (double) target_budget / 1073741824.0);
+#else
+                std::fprintf(stderr, "FileExpertSource: WARNING: available %s (%.2f GiB) is below the %.2f GiB target "
+                                     "resident budget (free memory or lower --resident-budget-gib; ensure `ulimit -l unlimited` "
+                                     "for locked RAM)\n",
+                             limit, (double) available / 1073741824.0, (double) target_budget / 1073741824.0);
+#endif
+            }
             budget_bytes = clamped;
         }
         std::vector<uint64_t> ranked(offsets.size(), kNoComplement);
@@ -4385,7 +4406,10 @@ bool FileExpertSource::pin_cache_complement(
                           (double) bytes / 1073741824.0, commit < physical ? "commit" : "RAM",
                           (double) available / 1073741824.0, (double) headroom_bytes / 1073741824.0);
             err = message;
-#if defined(__linux__)
+#if defined(_WIN32)
+            err += "; run `powershell -ExecutionPolicy Bypass -File tools\\windows\\prep_ram.ps1` to free standby RAM "
+                   "without closing apps";
+#elif defined(__linux__)
             if (std::ifstream mi("/proc/meminfo"); mi) {
                 std::stringstream mt;
                 mt << mi.rdbuf();
@@ -4460,7 +4484,11 @@ bool FileExpertSource::pin_cache_complement(
         else {
             if (partial_pin > 0) (void) cudaHostUnregister(arena);
             if (locked > 0) strata::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
+#if defined(_WIN32)
+            _aligned_free(arena);
+#else
             std::free(arena);
+#endif
         }
         arena = nullptr;
     };
@@ -4549,7 +4577,134 @@ bool FileExpertSource::pin_cache_complement(
                                  "nothing placed\n");
         }
 #endif
-        if (pin && !paced) {
+        constexpr uint64_t kPostComplementPinReserve = 2ull << 30;
+        constexpr uint64_t kPinCapGranularity = 256ull << 20;
+        const bool partial_on = [] {
+            const char* v = std::getenv("STRATA_PARTIAL_PIN");
+            return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
+        }();
+        bool explicit_pin_cap = false;
+        uint64_t pin_cap = 24ull << 30;
+        {
+            const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
+            const bool is_auto = v == nullptr || v[0] == '\0' ||
+                                 std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0;
+            if (!is_auto) {
+                char* end = nullptr;
+                const double g = std::strtod(v, &end);
+                if (end != v && g >= 0.0) {
+                    explicit_pin_cap = true;
+                    pin_cap = (uint64_t) (g * 1073741824.0);
+                }
+            }
+        }
+        const uint64_t kv_host_bytes = strata::core::qsa_kv_host_bytes();
+#if defined(_WIN32)
+        std::string auto_pin_why;
+#endif
+        if (pin && !explicit_pin_cap) {
+#if defined(_WIN32)
+            // WDDM-aware auto hybrid partial-pin: query DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL AFTER KV host copies
+            // are already pinned, then subtract a 2.0 GiB post-complement pinned reserve (prefill stager ring +
+            // refill pinned lanes + exchanges + verify scratch), clamped down to 256 MiB multiples.
+            uint64_t auto_pin_cap = pin_cap;
+            int dev = 0;
+            cudaDeviceProp prop{};
+            uint64_t dxgi_budget = 0, dxgi_usage = 0;
+            std::string dxgi_err = "no CUDA device properties";
+            if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                strata::platform::gpu_shared_memory_budget(prop.luid, dxgi_budget, dxgi_usage, dxgi_err)) {
+                const uint64_t avail_wddm = dxgi_budget > dxgi_usage ? dxgi_budget - dxgi_usage : 0;
+                uint64_t cap = avail_wddm > kPostComplementPinReserve ? avail_wddm - kPostComplementPinReserve : 0;
+                cap = (cap / kPinCapGranularity) * kPinCapGranularity;
+                auto_pin_cap = cap;
+                char why_buf[256];
+                std::snprintf(why_buf, sizeof why_buf,
+                              "WDDM non-local budget %.2f GiB - %.2f GiB in use (KV host %.2f GiB) - 2.00 GiB reserve",
+                              (double) dxgi_budget / 1073741824.0, (double) dxgi_usage / 1073741824.0,
+                              (double) kv_host_bytes / 1073741824.0);
+                auto_pin_why = why_buf;
+            } else {
+                (void) cudaGetLastError();
+                const uint64_t ram = strata::platform::total_physical_memory();
+                if (ram > 0) {
+                    const uint64_t half_ram = ram / 2;
+                    const uint64_t deduct = kv_host_bytes + kPostComplementPinReserve + (2ull << 30);
+                    uint64_t cap = half_ram > deduct ? half_ram - deduct : 0;
+                    cap = (cap / kPinCapGranularity) * kPinCapGranularity;
+                    auto_pin_cap = cap;
+                    char why_buf[256];
+                    std::snprintf(why_buf, sizeof why_buf,
+                                  "%s; fallback RAM/2 %.2f GiB - %.2f GiB KV host - 4.00 GiB reserve",
+                                  dxgi_err.c_str(), (double) half_ram / 1073741824.0,
+                                  (double) kv_host_bytes / 1073741824.0);
+                    auto_pin_why = why_buf;
+                }
+            }
+            pin_cap = auto_pin_cap;
+#else
+            // Linux / POSIX: keep existing paced pinning path; compute auto_pin_cap guarding against
+            // available RAM and qsa_kv_host_bytes() + 2.0 GiB post-complement pinned reserve.
+            uint64_t avail_ram = 0;
+            const uint64_t total_ram = strata::platform::total_physical_memory();
+            uint64_t cap = std::numeric_limits<uint64_t>::max();
+            if (available_memory_bytes(avail_ram)) {
+                const uint64_t avail_cap = avail_ram > kPostComplementPinReserve ? avail_ram - kPostComplementPinReserve : 0;
+                cap = std::min(cap, avail_cap);
+            }
+            if (total_ram > 0) {
+                const uint64_t kv_deduct = kv_host_bytes + kPostComplementPinReserve;
+                const uint64_t total_cap = total_ram > kv_deduct ? total_ram - kv_deduct : 0;
+                cap = std::min(cap, total_cap);
+            }
+            if (cap != std::numeric_limits<uint64_t>::max()) {
+                const uint64_t auto_pin_cap = (cap / kPinCapGranularity) * kPinCapGranularity;
+                pin_cap = auto_pin_cap;
+            }
+#endif
+        } else if (pin && explicit_pin_cap) {
+#if !defined(_WIN32)
+            const uint64_t total_ram = strata::platform::total_physical_memory();
+            uint64_t safe_cap = pin_cap;
+            if (total_ram > 0) {
+                const uint64_t kv_deduct = kv_host_bytes + kPostComplementPinReserve;
+                const uint64_t total_cap = total_ram > kv_deduct ? total_ram - kv_deduct : 0;
+                safe_cap = std::min(safe_cap, total_cap);
+            }
+            uint64_t avail_ram = 0;
+            if (available_memory_bytes(avail_ram)) {
+                const uint64_t avail_cap = avail_ram > kPostComplementPinReserve ? avail_ram - kPostComplementPinReserve : 0;
+                safe_cap = std::min(safe_cap, avail_cap);
+            }
+            if (safe_cap < pin_cap) {
+                safe_cap = (safe_cap / kPinCapGranularity) * kPinCapGranularity;
+                std::fprintf(stderr, "FileExpertSource: clamping STRATA_PARTIAL_PIN_GIB %.2f -> %.2f GiB to guard "
+                                     "%.2f GiB KV host + 2.00 GiB reserve\n",
+                             (double) pin_cap / 1073741824.0, (double) safe_cap / 1073741824.0,
+                             (double) kv_host_bytes / 1073741824.0);
+                pin_cap = safe_cap;
+            }
+#endif
+        }
+        bool skip_full_pin = false;
+#if defined(_WIN32)
+        if (pin && partial_on && bytes > pin_cap) {
+            // Skip the doomed full cudaHostAlloc(bytes) call on Windows (which triggers a multi-second WDDM thrash
+            // before failing) and go straight to the hybrid page-aligned allocation + prefix register + RAM tail lock.
+            skip_full_pin = true;
+            char skip_buf[320];
+            std::snprintf(skip_buf, sizeof skip_buf,
+                          "WDDM hybrid partial-pin: skipping full %.2f GiB cudaHostAlloc (%s %.2f GiB%s%s)",
+                          (double) bytes / 1073741824.0,
+                          explicit_pin_cap ? "STRATA_PARTIAL_PIN_GIB" : "auto pin cap",
+                          (double) pin_cap / 1073741824.0,
+                          auto_pin_why.empty() ? "" : ": ", auto_pin_why.c_str());
+            note = skip_buf;
+            std::fprintf(stderr, "FileExpertSource: %s\n", skip_buf);
+            std::fflush(stderr);
+        }
+#endif
+        if (pin && !paced && !skip_full_pin) {
             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
                                                          cudaHostAllocMapped | cudaHostAllocPortable);
             if (allocated == cudaSuccess) {
@@ -4574,33 +4729,38 @@ bool FileExpertSource::pin_cache_complement(
             }
         }
         if (arena == nullptr) {
-            if (!note.empty()) {
+            if (!note.empty() && !skip_full_pin) {
                 std::fprintf(stderr, "FileExpertSource: %s; trying pageable memory\n", note.c_str());
                 log_complement_memory("before pageable allocation", bytes);
                 std::fflush(stderr);
             }
             errno = 0;
-            if (paced) {   // page-aligned: the steps are registered on page boundaries
-#if !defined(_WIN32)
+            // Always page-align host complement arenas (4 KiB): required for clean cudaHostRegister prefix
+            // boundaries and VirtualLock/mlock RAM tail locking. Freed with _aligned_free on Windows / std::free elsewhere.
+            constexpr uint64_t kPage = 4096;
+            const uint64_t alloc_bytes = (bytes + kPage - 1) / kPage * kPage;
+#if defined(_WIN32)
+            arena = _aligned_malloc((size_t) alloc_bytes, (size_t) kPage);
+#else
+            {
                 void* aligned = nullptr;
-                const uint64_t page = 4096;
-                if (posix_memalign(&aligned, (size_t) page, (size_t) ((bytes + page - 1) / page * page)) == 0) arena = aligned;
+                const int rc = posix_memalign(&aligned, (size_t) kPage, (size_t) alloc_bytes);
+                if (rc == 0) arena = aligned;
+                else errno = rc;
+            }
 #endif
 #if defined(__linux__)
-                // STRATA_NUMA_SPLIT: a 2 MiB huge page would put several slices on its toucher's node, so the arena
-                // takes 4 KiB pages (one call, no VMA split)
-                if (arena != nullptr && numa.place) {
-                    if (madvise(arena, (size_t) ((bytes + page - 1) / page * page), MADV_NOHUGEPAGE) != 0)
-                        std::fprintf(stderr, "FileExpertSource: WARNING: madvise(MADV_NOHUGEPAGE) on the complement "
-                                             "failed (errno %d)\n", errno);
-                }
-#endif
-            } else {
-                arena = std::malloc((size_t) bytes);
+            // STRATA_NUMA_SPLIT: a 2 MiB huge page would put several slices on its toucher's node, so the arena
+            // takes 4 KiB pages (one call, no VMA split)
+            if (paced && arena != nullptr && numa.place) {
+                if (madvise(arena, (size_t) alloc_bytes, MADV_NOHUGEPAGE) != 0)
+                    std::fprintf(stderr, "FileExpertSource: WARNING: madvise(MADV_NOHUGEPAGE) on the complement "
+                                         "failed (errno %d)\n", errno);
             }
+#endif
             if (arena == nullptr) {
                 const int allocation_errno = errno;
-                err = "FileExpertSource: pageable resident complement allocation failed (malloc errno " +
+                err = "FileExpertSource: pageable resident complement allocation failed (alloc errno " +
                       std::to_string(allocation_errno) + ": " + std::strerror(allocation_errno) + ")";
                 if (!note.empty()) err += "; " + note;
                 log_complement_memory("after pageable allocation failure", bytes);
@@ -4608,23 +4768,10 @@ bool FileExpertSource::pin_cache_complement(
             }
             if (pin) {
                 // CS-T, a RAM budget: its bytes are in profile order, hottest first, so the driver is asked to
-                // register the largest prefix it takes (from the cap down in 2 GiB steps).  Those experts can be
+                // register the largest prefix it takes (from pin_cap down in 1 GiB steps).  Those experts can be
                 // read by the GPU over PCIe (--pcie-frac) and copied by DMA; only the rest is locked in the working
                 // set (the registered prefix is page-locked by the driver already - locking it twice made the next
                 // device allocation fail).
-                // Default ON (opt-out STRATA_PARTIAL_PIN=0): when full cudaHostAlloc fails (e.g. 32 GB RAM / WDDM),
-                // register the largest prefix the driver accepts (from pin_cap down in 2 GiB steps) so the hottest
-                // complement experts still get DMA and PCIe parallel offload; only the remainder is working-set locked.
-                static const bool partial_on = [] {
-                    const char* v = std::getenv("STRATA_PARTIAL_PIN");
-                    return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
-                }();
-                // at most STRATA_PARTIAL_PIN_GIB (default 24): registering 30 GiB of a 40 GiB arena left the driver
-                // unable to page-lock the prompt path's small buffers afterwards (RTX 5070, WDDM)
-                static const uint64_t pin_cap = [] {
-                    const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
-                    return (uint64_t) ((v != nullptr && std::atof(v) > 0 ? std::atof(v) : 24.0) * 1073741824.0);
-                }();
                 if (paced) {
                     // #1250: the pages are taken in 1 GiB steps by ordinary page faults (which reclaim file cache as
                     // they need to), each only while the RAM available (the cgroup's room included) stays above the
@@ -4632,11 +4779,26 @@ bool FileExpertSource::pin_cache_complement(
                     // allocated then, the driver only pins them), so a blob never straddles two registrations.  The
                     // hottest experts come first in the arena: they are the pinned ones; the rest is locked pageable
                     // memory, as when the driver refuses the page-locking.
-                    constexpr uint64_t kStep = 1ull << 30, kPage = 4096;
+                    constexpr uint64_t kStep = 1ull << 30;
+                    uint64_t pace_limit = bytes;
+                    if (explicit_pin_cap) pace_limit = std::min(pace_limit, pin_cap);
+                    if (kv_host_bytes > 0) {
+                        const uint64_t total_ram = strata::platform::total_physical_memory();
+                        if (total_ram > 0) {
+                            const uint64_t kv_deduct = kv_host_bytes + kPostComplementPinReserve;
+                            const uint64_t total_cap = total_ram > kv_deduct ? total_ram - kv_deduct : 0;
+                            pace_limit = std::min(pace_limit, total_cap);
+                        }
+                    }
                     uint64_t got = 0;
                     const char* stop = nullptr;
                     while (got < bytes) {
-                        const uint64_t step = std::min<uint64_t>(kStep, bytes - got);
+                        if (got >= pace_limit) {
+                            stop = explicit_pin_cap ? "STRATA_PARTIAL_PIN_GIB cap reached"
+                                                    : "KV host + 2 GiB pinned reserve";
+                            break;
+                        }
+                        const uint64_t step = std::min<uint64_t>(kStep, pace_limit - got);
                         uint64_t avail_now = 0;
                         if (!available_memory_bytes(avail_now) || !detail::pin_step_fits(avail_now, step, pace_reserve)) {
                             stop = "the RAM left would fall under the reserve";
@@ -4674,7 +4836,7 @@ bool FileExpertSource::pin_cache_complement(
                             if (stop == nullptr) stop = "the driver refused to page-lock it";
                         }
                     }
-                    lock_off = partial_pin;
+                    lock_off = partial_pin > 0 ? std::min<uint64_t>(bytes, (partial_pin + kPage - 1) & ~(kPage - 1)) : 0;
                     char msg[240];
                     if (stop != nullptr)
                         std::snprintf(msg, sizeof msg, "WARNING: only %.2f of %.2f GiB could be page-locked (%s); the rest is "
@@ -4690,8 +4852,11 @@ bool FileExpertSource::pin_cache_complement(
                     if (numa.place) numa.report((const uint8_t*) arena, got, partial_pin, bytes, stop);
 #endif
                 } else if (partial_on) {
-                    const uint64_t step = 2ull << 30;
-                    for (uint64_t want = std::min(bytes, pin_cap); want >= step; want = want > step ? want - step : 0) {
+                    const uint64_t step = 1ull << 30;   // 1 GiB step-down recovers up to +1 GiB on tight 32 GB machines
+                    const uint64_t start_want = std::min(bytes, pin_cap);
+                    const uint64_t min_want = std::min<uint64_t>(step, start_want);
+                    for (uint64_t want = start_want; want >= min_want && want > 0;
+                         want = want > step ? want - step : 0) {
                         // cut at an expert boundary: a blob that started inside the registered range and ran past it
                         // would be taken as page-locked by a cudaMemcpyAsync and refused ("adaptive refill failed")
                         uint64_t w = want;
@@ -4719,15 +4884,30 @@ bool FileExpertSource::pin_cache_complement(
                     char msg[160];
                     std::snprintf(msg, sizeof msg, "%.2f GiB of it registered for the GPU%s",
                                   (double) partial_pin / 1073741824.0, budget_bytes > 0 ? " (the hottest)" : "");
-                    note += std::string("; ") + msg;
+                    note += (note.empty() ? "" : "; ") + std::string(msg);
                 }
-                if (!paced) lock_off = partial_pin;
-                // (paced: lock_off was set above)
+                if (!paced)
+                    lock_off = partial_pin > 0 ? std::min<uint64_t>(bytes, (partial_pin + kPage - 1) & ~(kPage - 1)) : 0;
+                // Lock the non-pinned RAM tail immediately after cudaHostRegister so Windows/Linux cannot page out
+                // the cold RAM experts when the user switches apps.
                 const strata::platform::LockResult lr =
                     lock_off < bytes ? strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
                                      : strata::platform::LockResult{true, 0, ""};
                 locked = lr.locked_bytes;
-                note += (note.empty() ? "" : "; ") + lr.note;
+                if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
+                if (lock_off < bytes && (!lr.ok || lr.locked_bytes < bytes - lock_off)) {
+#if defined(_WIN32)
+                    std::fprintf(stderr, "FileExpertSource: WARNING: locked only %.2f of %.2f GiB RAM tail (%s); "
+                                         "run `powershell -ExecutionPolicy Bypass -File tools\\windows\\prep_ram.ps1` "
+                                         "to free standby RAM without closing apps\n",
+                                 (double) lr.locked_bytes / 1073741824.0, (double) (bytes - lock_off) / 1073741824.0,
+                                 lr.note.c_str());
+#else
+                    std::fprintf(stderr, "FileExpertSource: WARNING: could not lock %.2f GiB RAM tail (%s); "
+                                         "run `ulimit -l unlimited` so cold RAM experts stay resident\n",
+                                 (double) (bytes - lock_off) / 1073741824.0, lr.note.c_str());
+#endif
+                }
             }
         }
         host = (const uint8_t*) arena;
