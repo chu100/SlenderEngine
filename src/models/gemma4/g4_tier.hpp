@@ -42,6 +42,9 @@ struct G4TierStats {
     double rho() const { return picks > 0 ? (double) resident / (double) picks : 0.0; }
 };
 
+/// Probes standard shipped locations for `gemma4-30x128.prof`; returns the first readable path, or "" if none found.
+std::string g4_find_default_profile();
+
 class G4Tier {
 public:
     G4Tier() = default;
@@ -49,13 +52,14 @@ public:
     G4Tier(const G4Tier&) = delete;
     G4Tier& operator=(const G4Tier&) = delete;
 
-    /// Opens the profile (or the built-in layer order), sizes `h` from both budgets, allocates the arena and pins the
-    /// cold set.  `per_layer` is the byte size of one expert of each layer (its down projection's own type - layer 29 is
-    /// Q8_0 where the other 29 are Q5_1).  `vram_free` is what cudaMemGetInfo says once the dense set, the state and the
-    /// cache are allocated.
+    /// Opens the profile (auto-probing the shipped default when `profile_path` is empty, or using the built-in layer
+    /// order when `profile_path == "none"`), sizes `h` (and optional ~10% SLRU recency tail) from both budgets,
+    /// allocates the arena(s) and pins the cold set.  `per_layer` is the byte size of one expert of each layer.
+    /// `vram_free` is what cudaMemGetInfo says once the dense set, the state and the cache are allocated.
     bool open(int n_layers, int n_expert, int n_ff, const std::vector<int>& gu_type, const std::vector<int>& d_type,
               const std::vector<size_t>& per_layer, size_t vram_free, size_t reserve_bytes, size_t staging_bytes,
-              double host_cap_gib, int want_h, const std::string& profile_path, std::string& err);
+              double host_cap_gib, int want_h, const std::string& profile_path, std::string& err,
+              bool enable_slru = true);
 
     bool on() const { return on_; }
     int h() const { return plan_.h; }
@@ -69,6 +73,16 @@ public:
     /// `gate_up` / `down` views need a device-readable home even when nothing of that layer is resident.
     const uint8_t* pinned_dev(int layer) const { return pinned_[(size_t) layer]; }
     int cold_slots() const { return n_expert_; }   // the staging buffer always has room for a whole layer's picks
+    /// Current count of experts in `layer` NOT in VRAM (neither static core nor SLRU).  0 => skip D2H sync completely!
+    int layer_cold_count(int layer) const { return layer_cold_count_[(size_t) layer]; }
+    /// Current fraction of all experts resident in VRAM (static core + active SLRU entries).
+    double resident_frac() const {
+        const int tot = n_layers_ * n_expert_;
+        return tot > 0 ? (double) (tot - total_cold_) / (double) tot : 1.0;
+    }
+    int slru_slots() const { return slru_slots_; }
+    int slru_used() const { return slru_slots_ - slru_free_count_; }
+    long long slru_promotions() const { return slru_promotions_; }
 
     /// The VRAM staging buffer a cold expert is copied into; cold slab i of a layer starts at `stage + i * stage_stride()`.
     uint8_t* stage(int) const { return stage_; }
@@ -93,14 +107,27 @@ public:
     }
     G4TierStats& stats() { return stats_; }
     const G4TierStats& stats() const { return stats_; }
-    /// M2: pre-uploaded per-layer device pointer table (`s.dev ? s.dev : s.dev_mapped`), cold flags, and GPU counters.
+    /// M2/M4: pre-uploaded per-layer device pointer table (`s.dev ? s.dev : s.dev_mapped`), cold flags, cold hit
+    /// counters, and GPU stats counters.
     const uint64_t* d_slot_ptrs(int layer) const {
         return d_slot_ptrs_ ? d_slot_ptrs_ + (size_t) layer * (size_t) n_expert_ : nullptr;
     }
     const uint8_t* d_is_cold(int layer) const {
         return d_is_cold_ ? d_is_cold_ + (size_t) layer * (size_t) n_expert_ : nullptr;
     }
+    uint32_t* d_cold_hits(int layer) const {
+        return d_cold_hits_ ? d_cold_hits_ + (size_t) layer * (size_t) n_expert_ : nullptr;
+    }
     unsigned long long* d_stats() const { return d_stats_; }
+
+    /// M4: Inspect `d_cold_hits_` on `compute_stream`, zero it, promote up to `max_promotions` hot cold experts into
+    /// free / LRU SLRU slots via `copy_stream`, update `d_slot_ptrs_` + `d_is_cold_` in-place (zero graph recapture),
+    /// and sync `copy_stream`.  If `out_window_cold` is non-null, writes the total cold picks observed in this window.
+    int maybe_promote(void* compute_stream, void* copy_stream, int max_promotions = 16,
+                      long long* out_window_cold = nullptr);
+    /// Zeroes `d_cold_hits_` asynchronously on `stream` (e.g. on `g4_reset`).
+    void reset_cold_hits(void* stream = nullptr);
+
     /// Host stats combined with GPU device counters (synced on `stream` if non-null), without mutating host counters.
     G4TierStats combined_stats(void* stream = nullptr) const;
     double arena_gib() const { return arena_gib_; }
@@ -115,6 +142,11 @@ public:
     std::string line() const;
 
 private:
+    struct SlruEntry {
+        int32_t layer = -1;
+        int32_t expert = -1;
+        uint64_t last_used_tick = 0;
+    };
     void free_all();
     bool on_ = false;
     int n_layers_ = 0, n_expert_ = 0, n_ff_ = 0;
@@ -122,21 +154,36 @@ private:
     G4TierPlan plan_;
     std::vector<size_t> blob_;
     std::vector<G4TierSlot> slots_;
-    std::vector<uint8_t*> pinned_;     // one block a layer, (n_expert - h) slots
+    std::vector<uint8_t> is_core_;
+    std::vector<int32_t> expert_slru_slot_;
+    std::vector<int> layer_cold_count_;
+    int total_cold_ = 0;
+    std::vector<uint8_t*> pinned_;       // one block a layer, (n_expert - lay_h[l]) slots
     std::vector<uint8_t*> pinned_host_;  // the host addresses of the same blocks (used for the DMA source)
     uint8_t* arena_ = nullptr;
     size_t arena_bytes_ = 0;
+    uint8_t* slru_arena_ = nullptr;
+    size_t slru_bytes_ = 0;
+    int slru_slots_ = 0;
+    int slru_free_count_ = 0;
+    uint64_t slru_tick_ = 0;
+    long long slru_promotions_ = 0;
+    std::vector<SlruEntry> slru_table_;
     uint8_t* stage_ = nullptr;
     size_t stage_bytes_ = 0;
     size_t stage_stride_ = 0;
     std::vector<uint64_t> cold_slab_host_;  // the staging slabs' device addresses, one per cold expert of the widest layer
-    double arena_gib_ = 0, cold_gib_ = 0;
+    double arena_gib_ = 0, core_arena_gib_ = 0, slru_arena_gib_ = 0, cold_gib_ = 0;
     size_t shortfall_mib_ = 0, shrink_mib_ = 0;
     size_t slot_bytes_max_ = 0;
     G4TierStats stats_;
     uint64_t* d_slot_ptrs_ = nullptr;
     uint8_t* d_is_cold_ = nullptr;
+    uint32_t* d_cold_hits_ = nullptr;
     unsigned long long* d_stats_ = nullptr;
+    uint64_t* h_slot_ptrs_pin_ = nullptr;
+    uint8_t* h_is_cold_pin_ = nullptr;
+    uint32_t* h_cold_hits_pin_ = nullptr;
 };
 
 }  // namespace strata::models::gemma4

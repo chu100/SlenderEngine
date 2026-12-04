@@ -484,8 +484,8 @@ int main(int argc, char** argv) {
     std::string model, dump_path, ref_path, tokens, kv = "f32", attn = "exact", dump_logits, ref_logits, text, profile;
     int n_gen = 8, ctx = 512, gpu_layers = 15, reserve_mib = 1024;
     [[maybe_unused]] int repeat = 1;
-    double host_cap = 7.5;
-    bool tier = false, fast = false, fast_exp = false, fast_dense = false, graph = true, dev_router = false,
+    double host_cap = 0.0;
+    bool tier = false, slru = true, fast = false, fast_exp = false, fast_dense = false, graph = true, dev_router = false,
          bench_gemv = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -515,13 +515,15 @@ int main(int argc, char** argv) {
         // ---- G1b-2 / M1: the tier, the dp4a / fp32-dense lanes and the device router, matching g4_run
         else if (a == "--tier") tier = true;
         else if (a == "--no-tier") tier = false;
-        else if (a == "--exact" || a == "--exact-dense") { tier = false; fast = false; fast_exp = false; fast_dense = false; graph = false; attn = "exact"; }
+        else if (a == "--slru") slru = true;
+        else if (a == "--no-slru") slru = false;
+        else if (a == "--exact" || a == "--exact-dense") { tier = false; slru = false; fast = false; fast_exp = false; fast_dense = false; graph = false; attn = "exact"; }
         else if (a == "--fast") { fast = true; fast_dense = false; }
         else if (a == "--fast-experts") { fast_exp = true; fast = false; }
         else if (a == "--fast-dense") { fast_dense = true; fast = false; }
         else if (a == "--graph") graph = true;
         else if (a == "--no-graph") graph = false;
-        else if (a == "--m1" || a == "--m3") { tier = true; fast_exp = true; fast_dense = true; fast = false; attn = "flash"; }
+        else if (a == "--m1" || a == "--m3" || a == "--m4") { tier = true; slru = true; fast_exp = true; fast_dense = true; fast = false; attn = "flash"; }
         else if (a == "--dev-router") dev_router = true;
         else if (a == "--bench-gemv") bench_gemv = true;
         else if (a == "-h" || a == "--help") {
@@ -530,8 +532,8 @@ int main(int argc, char** argv) {
         } else {
             std::printf("usage: g4_test_parity --model <gemma4 GGUF> [--dump F] [--ref F] [--bench-gemv]\n"
                         "                      [--tokens IDS] [--n K] [--ctx C] [--kv T] [--attn A]\n"
-                        "                      [--exact] [--tier] [--no-tier] [--profile F]\n"
-                        "                      [--fast] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--m1|--m3] [--dev-router]\n");
+                        "                      [--exact] [--tier] [--no-tier] [--slru] [--no-slru] [--profile F|none]\n"
+                        "                      [--fast] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--m1|--m3|--m4] [--dev-router]\n");
             return 2;
         }
     }
@@ -842,6 +844,7 @@ int main(int argc, char** argv) {
         o.reserve_bytes = (size_t) reserve_mib << 20;
         // G1b-2 / M1: the same lane switches g4_run has, so the gate can compare exact / tier / dp4a / fp32-dense.
         o.tier = tier;
+        o.slru = slru;
         o.profile = profile;
         o.fast = fast;
         o.fast_experts_only = fast_exp;

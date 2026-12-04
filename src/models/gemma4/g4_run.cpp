@@ -47,9 +47,9 @@ std::vector<int> parse_ids(const std::string& s) {
 int main(int argc, char** argv) {
     std::string model, tokens, force, dump_full, dump_layers, dump_picks, profile;
     int tier_h = -1;
-    bool tier = true, fast = false, fast_exp = true, fast_dense = true, graph = true, dev_router = false;
+    bool tier = true, slru = true, fast = false, fast_exp = true, fast_dense = true, graph = true, dev_router = false;
     int n_gen = 32, ctx = 4096, gpu_layers = -1, reserve_mib = 1024, bench_pp = 0, bench_tg = 0, repeat = 1;
-    double host_cap = 7.5;
+    double host_cap = 0.0;
     std::string kv = "f32", attn = "flash";
     bool kv_derive = true;
     for (int i = 1; i < argc; ++i) {
@@ -89,11 +89,13 @@ int main(int argc, char** argv) {
         else if (a == "--repeat") repeat = std::atoi(next().c_str());
         // ---- G1b-2 / M1: the tier, the fast lanes and the router
         else if (a == "--fast") { fast = true; fast_dense = false; }
-        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; fast_dense = false; graph = false; attn = "exact"; }   // the oracle lane
+        else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; fast_dense = false; graph = false; slru = false; attn = "exact"; }   // the oracle lane
         else if (a == "--fast-experts") { fast_exp = true; fast = false; fast_dense = false; }   // G1b-2 baseline: dp4a experts, exact dense GEMV
         else if (a == "--fast-dense") { fast = false; fast_dense = true; }   // M1: coalesced FP32-activation GEMV for dense, router, head
         else if (a == "--graph") graph = true;
         else if (a == "--no-graph") graph = false;
+        else if (a == "--slru") slru = true;
+        else if (a == "--no-slru") slru = false;
         else if (a == "--no-tier") tier = false;
         else if (a == "--tier") tier = true;
         else if (a == "--tier-h") tier_h = std::atoi(next().c_str());
@@ -105,8 +107,8 @@ int main(int argc, char** argv) {
                          "usage: g4_run --model GGUF --tokens ID,ID,... | --bench-pp N [--n 32] [--ctx 4096] [--force IDS]\n"
                          "              [--dump-full-logits F] [--kv f32|f16|fp8|q8_0] [--attn exact|split|mma|flash] [--repeat K]\n"
                          "              [--gpu-exp-layers N] [--host-cap GIB] [--reserve-mib M]\n"
-                         "              [--fast] [--exact] [--fast-experts] [--fast-dense] [--graph] [--no-graph]\n"
-                         "              [--no-tier] [--tier-h H] [--profile F] [--dev-router] [--dump-picks F]\n");
+                         "              [--fast] [--exact] [--fast-experts] [--fast-dense] [--graph] [--no-graph] [--slru] [--no-slru]\n"
+                         "              [--no-tier] [--tier-h H] [--profile F|none] [--dev-router] [--dump-picks F]\n");
             return 2;
         }
     }
@@ -123,6 +125,7 @@ int main(int argc, char** argv) {
     o.gpu_exp_layers = gpu_layers;
     o.reserve_bytes = (size_t) reserve_mib << 20;
     o.tier = tier;
+    o.slru = slru;
     o.tier_h = tier_h;
     o.profile = profile;
     o.fast = fast;

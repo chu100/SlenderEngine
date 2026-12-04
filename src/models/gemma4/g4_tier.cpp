@@ -1,9 +1,22 @@
-// src/models/gemma4/g4_tier.cpp - the per-expert arena, the pinned cold set and the ranks (G1b-2).
+// src/models/gemma4/g4_tier.cpp - the per-expert arena, the pinned cold set, SLRU tail cache, and the ranks (G1b-2 / M4).
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
 
 #include "g4_tier.hpp"
 
@@ -20,62 +33,137 @@ void ck(cudaError_t e, const char* what, int line) {
     }
 }
 #define TCK(x) ck((x), #x, __LINE__)
+
+bool file_readable(const std::string& path) {
+    if (path.empty()) return false;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::fclose(f);
+    return true;
+}
+
+std::string exe_dir() {
+#if defined(_WIN32)
+    char buf[MAX_PATH * 4];
+    const DWORD n = GetModuleFileNameA(nullptr, buf, (DWORD) sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) return {};
+    std::string p(buf, n);
+    const size_t pos = p.find_last_of("\\/");
+    return pos == std::string::npos ? std::string() : p.substr(0, pos);
+#elif defined(__linux__)
+    char buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return {};
+    buf[n] = '\0';
+    std::string p(buf);
+    const size_t pos = p.find_last_of('/');
+    return pos == std::string::npos ? std::string() : p.substr(0, pos);
+#else
+    return {};
+#endif
+}
+
 }  // namespace
+
+std::string g4_find_default_profile() {
+    std::vector<std::string> cands;
+    cands.emplace_back("data/gemma4-30x128.prof");
+    cands.emplace_back("../data/gemma4-30x128.prof");
+    cands.emplace_back("../../data/gemma4-30x128.prof");
+    const std::string ed = exe_dir();
+    if (!ed.empty()) {
+        cands.emplace_back(ed + "/data/gemma4-30x128.prof");
+        cands.emplace_back(ed + "/../data/gemma4-30x128.prof");
+    }
+    cands.emplace_back("/data/slenderenginestuff/SlenderEngine-refactor/data/gemma4-30x128.prof");
+    for (const std::string& p : cands) {
+        if (file_readable(p)) return p;
+    }
+    return {};
+}
 
 G4Tier::~G4Tier() { free_all(); }
 
 void G4Tier::free_all() {
     if (arena_) cudaFree(arena_);
     arena_ = nullptr;
+    arena_bytes_ = 0;
+    if (slru_arena_) cudaFree(slru_arena_);
+    slru_arena_ = nullptr;
+    slru_bytes_ = 0;
+    slru_slots_ = 0;
+    slru_free_count_ = 0;
+    slru_table_.clear();
     for (uint8_t* p : pinned_host_)
         if (p) cudaFreeHost(p);
     pinned_host_.clear();
     pinned_.clear();
     if (stage_) cudaFree(stage_);
     stage_ = nullptr;
+    stage_bytes_ = 0;
     if (d_slot_ptrs_) cudaFree(d_slot_ptrs_);
     d_slot_ptrs_ = nullptr;
     if (d_is_cold_) cudaFree(d_is_cold_);
     d_is_cold_ = nullptr;
+    if (d_cold_hits_) cudaFree(d_cold_hits_);
+    d_cold_hits_ = nullptr;
     if (d_stats_) cudaFree(d_stats_);
     d_stats_ = nullptr;
+    if (h_slot_ptrs_pin_) cudaFreeHost(h_slot_ptrs_pin_);
+    h_slot_ptrs_pin_ = nullptr;
+    if (h_is_cold_pin_) cudaFreeHost(h_is_cold_pin_);
+    h_is_cold_pin_ = nullptr;
+    if (h_cold_hits_pin_) cudaFreeHost(h_cold_hits_pin_);
+    h_cold_hits_pin_ = nullptr;
 }
 
 bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& gu_type, const std::vector<int>& d_type,
                   const std::vector<size_t>& per_layer, size_t vram_free, size_t reserve_bytes, size_t staging_bytes,
-                  double host_cap_gib, int want_h, const std::string& profile_path, std::string& err) {
-    // The blob geometry comes from the SAME helper the grouped kernels use, so the arena slot and the kernel's idea of an
-    // expert cannot disagree: gate/up rows, then down rows, each row the type's own block layout.
+                  double host_cap_gib, int want_h, const std::string& profile_path, std::string& err,
+                  bool enable_slru) {
+    free_all();
     (void) gu_type;
     (void) d_type;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     n_ff_ = n_ff;
     blob_.assign((size_t) n_layers, 0);
-    for (int l = 0; l < n_layers; ++l) blob_[(size_t) l] = align_up(per_layer[(size_t) l], kAlign);
+    stage_stride_ = 0;
+    for (int l = 0; l < n_layers; ++l) {
+        blob_[(size_t) l] = align_up(per_layer[(size_t) l], kAlign);
+        stage_stride_ = std::max(stage_stride_, blob_[(size_t) l]);
+    }
+    slot_bytes_max_ = stage_stride_;
 
-    // ---- the ranking
-    if (!profile_path.empty()) {
-        if (!profile_.load(profile_path, n_layers, n_expert, err)) return false;
-    } else {
+    // ---- the ranking (auto-probe shipped default when empty; explicit "none" forces built-in layer order)
+    if (profile_path == "none") {
         if (!profile_.assign(G4Profile::by_layer(n_layers, n_expert), n_layers, n_expert, n_layers * n_expert, err))
             return false;
+    } else if (!profile_path.empty()) {
+        if (!profile_.load(profile_path, n_layers, n_expert, err)) return false;
+    } else {
+        const std::string found = g4_find_default_profile();
+        if (!found.empty()) {
+            std::fprintf(stderr, "g4: tier: auto-loaded default routing profile: %s\n", found.c_str());
+            if (!profile_.load(found, n_layers, n_expert, err)) return false;
+        } else {
+            if (!profile_.assign(G4Profile::by_layer(n_layers, n_expert), n_layers, n_expert, n_layers * n_expert, err))
+                return false;
+        }
     }
-    // ---- both budgets, for THIS ranking (a routing profile concentrates experts, so per-layer counts differ)
+
+    // ---- both budgets, for THIS ranking (plus ~10% SLRU recency tail when enabled and cold > 0)
+    const double recency_frac = enable_slru ? 0.10 : 0.0;
     plan_ = g4_plan_tier(n_layers, n_expert, blob_, profile_.rank, vram_free, reserve_bytes, staging_bytes, host_cap_gib,
-                         want_h, 0);
+                         want_h, 0, recency_frac);
     if (plan_.h <= 0) {
         err = "g4: the tier has no room for a single expert\n  " + plan_.why;
         return false;
     }
 
-    // ---- the VRAM arena: one slot per resident expert, per layer's own size
+    // ---- the VRAM static-core arena: one slot per core resident expert, per layer's own exact size
     const int h = plan_.h;
     const std::vector<int>& lay_h = plan_.lay_h;
-    if (arena_) TCK(cudaFree(arena_));
-    arena_ = nullptr;
-    // The arena is a single allocation so its slots are one contiguous range, but every slot's offset is that layer's
-    // own `blob` - which is the whole reason a per-layer slot size exists (layer 29's expert is 4.14 MiB, the rest 3.55).
     size_t arena_bytes = 0;
     for (int l = 0; l < n_layers; ++l) arena_bytes += (size_t) lay_h[(size_t) l] * blob_[(size_t) l];
     arena_bytes = align_up(arena_bytes, 4096);
@@ -94,9 +182,20 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
             at += (size_t) lay_h[(size_t) l] * blob_[(size_t) l];
         }
     }
-    // ---- the pinned cold set: every expert that is not resident, one copy, device-mapped
-    for (uint8_t* p : pinned_host_)
-        if (p) cudaFreeHost(p);
+
+    // ---- M4: dynamic SLRU recency tail arena (uniform stage_stride_ slots so any layer's cold expert fits)
+    slru_slots_ = plan_.slru_slots;
+    slru_bytes_ = slru_slots_ > 0 ? align_up((size_t) slru_slots_ * stage_stride_, 4096) : 0;
+    if (slru_bytes_ > 0) {
+        TCK(cudaMalloc((void**) &slru_arena_, slru_bytes_));
+        TCK(cudaMemset(slru_arena_, 0, slru_bytes_));
+    }
+    slru_table_.assign((size_t) slru_slots_, {});
+    slru_free_count_ = slru_slots_;
+    slru_tick_ = 0;
+    slru_promotions_ = 0;
+
+    // ---- the pinned cold set: every expert that is not in the static core, one copy, device-mapped
     pinned_host_.assign((size_t) n_layers, nullptr);
     pinned_.assign((size_t) n_layers, nullptr);
     double cold_gib = 0;
@@ -113,23 +212,29 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
         pinned_[(size_t) l] = (uint8_t*) dp;
         cold_gib += (double) nb / (double) (1 << 30);
     }
-    // ---- the slot table: a resident expert's arena byte, or its pinned byte; never both
-    slots_.assign((size_t) n_layers * (size_t) n_expert, {});
+
+    // ---- the slot table: a core resident expert's arena byte, or its pinned byte (later promotable into SLRU)
+    const size_t n_slots = (size_t) n_layers * (size_t) n_expert;
+    slots_.assign(n_slots, {});
+    is_core_.assign(n_slots, 0);
+    expert_slru_slot_.assign(n_slots, -1);
+    layer_cold_count_.assign((size_t) n_layers, 0);
+    total_cold_ = 0;
     for (int l = 0; l < n_layers; ++l) {
         const int want_res = lay_h[(size_t) l];
         int r = 0, c = 0;
-        // The resident slots are the layer's top `want_res` RANKS: the ranking is what the plan sized, so the two must
-        // agree (a layer with 100 resident experts may have them anywhere in 0..127).
         for (int e = 0; e < n_expert; ++e) {
             const int64_t idx = (int64_t) l * n_expert + e;
             G4TierSlot& s = slots_[(size_t) idx];
             const int32_t rk = profile_.rank[(size_t) idx];
             if (rk >= 0 && rk < h) {
                 s.dev = arena_ + lay_off[(size_t) l] + (size_t) r * blob_[(size_t) l];
+                s.host = nullptr;
                 s.dev_mapped = nullptr;
+                is_core_[(size_t) idx] = 1;
                 ++r;
             } else {
-                // cold: its own pinned byte, `c` slabs in
+                s.dev = nullptr;
                 s.host = pinned_host_[(size_t) l] + (size_t) c * blob_[(size_t) l];
                 s.dev_mapped = pinned_[(size_t) l] + (size_t) c * blob_[(size_t) l];
                 ++c;
@@ -139,67 +244,52 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
             err = "g4: the tier's slot table does not match its resident count";
             return false;
         }
+        layer_cold_count_[(size_t) l] = c;
+        total_cold_ += c;
     }
-    // ---- the staging buffer a cold expert is DMA-copied into, BEFORE the expert kernel reads it.  Its own allocation:
-    // g1b's prompt stage took the arena's tail (live slots) and corrupted the stream.  `g4_plan_tier` sized h together with
-    // a cold set's worth of it; the ENTRY SLABS below need at least the model's top-k, so the buffer is the larger of the
-    // two.  (The plan's figure comes from the cold count it admitted; top_k is the most a step can use at once.)
-    if (stage_) TCK(cudaFree(stage_));
-    stage_ = nullptr;
-    stage_stride_ = 0;
-    for (size_t b : blob_) stage_stride_ = std::max(stage_stride_, b);
-    // The buffer holds the plan's cold bound of slabs (a layer's whole cold set); a step's entries index into the FIRST
-    // `n_slab_count` of them, which is the model's top-k and always fits inside that bound.
+
+    // ---- dedicated VRAM staging buffer for on-the-fly cold DMA (16 slabs of stage_stride_)
     stage_bytes_ = std::max(plan_.stage_bytes, align_up(stage_stride_ * (size_t) 16, 4096));
     TCK(cudaMalloc((void**) &stage_, stage_bytes_));
     TCK(cudaMemset(stage_, 0, stage_bytes_));
-
-    // ---- the cold experts' STAGING SLABS, one argument each, so two cold picks of a step never share one.  `experts()`
-    // stages entry `e` into slab `e` and then hands the grouped kernel that address.
     cold_slab_host_.assign((size_t) 16, 0);
     for (size_t i = 0; i < cold_slab_host_.size(); ++i) cold_slab_host_[i] = (uint64_t) (stage_ + i * stage_stride_);
 
-    // ---- M2: pre-uploaded per-layer device pointer table + cold mask + GPU stats counters (zero host round-trips).
-    if (d_slot_ptrs_) TCK(cudaFree(d_slot_ptrs_));
-    if (d_is_cold_) TCK(cudaFree(d_is_cold_));
-    if (d_stats_) TCK(cudaFree(d_stats_));
-    d_slot_ptrs_ = nullptr;
-    d_is_cold_ = nullptr;
-    d_stats_ = nullptr;
-    {
-        const size_t n_slots = (size_t) n_layers * (size_t) n_expert;
-        std::vector<uint64_t> h_ptrs(n_slots, 0);
-        std::vector<uint8_t> h_cold(n_slots, 0);
-        for (size_t idx = 0; idx < n_slots; ++idx) {
-            const G4TierSlot& s = slots_[idx];
-            h_ptrs[idx] = s.dev ? (uint64_t) s.dev : (uint64_t) s.dev_mapped;
-            h_cold[idx] = s.dev ? 0u : 1u;
-        }
-        TCK(cudaMalloc((void**) &d_slot_ptrs_, n_slots * sizeof(uint64_t)));
-        TCK(cudaMemcpy(d_slot_ptrs_, h_ptrs.data(), n_slots * sizeof(uint64_t), cudaMemcpyHostToDevice));
-        TCK(cudaMalloc((void**) &d_is_cold_, n_slots * sizeof(uint8_t)));
-        TCK(cudaMemcpy(d_is_cold_, h_cold.data(), n_slots * sizeof(uint8_t), cudaMemcpyHostToDevice));
-        TCK(cudaMalloc((void**) &d_stats_, 3 * sizeof(unsigned long long)));
-        TCK(cudaMemset(d_stats_, 0, 3 * sizeof(unsigned long long)));
+    // ---- M2/M4: pre-uploaded device pointer table + cold mask + cold hit counters + GPU stats + pinned host mirrors
+    TCK(cudaHostAlloc((void**) &h_slot_ptrs_pin_, n_slots * sizeof(uint64_t), cudaHostAllocDefault));
+    TCK(cudaHostAlloc((void**) &h_is_cold_pin_, n_slots * sizeof(uint8_t), cudaHostAllocDefault));
+    TCK(cudaHostAlloc((void**) &h_cold_hits_pin_, n_slots * sizeof(uint32_t), cudaHostAllocDefault));
+    std::memset(h_cold_hits_pin_, 0, n_slots * sizeof(uint32_t));
+    for (size_t idx = 0; idx < n_slots; ++idx) {
+        const G4TierSlot& s = slots_[idx];
+        h_slot_ptrs_pin_[idx] = s.dev ? (uint64_t) s.dev : (uint64_t) s.dev_mapped;
+        h_is_cold_pin_[idx] = s.dev ? 0u : 1u;
     }
+    TCK(cudaMalloc((void**) &d_slot_ptrs_, n_slots * sizeof(uint64_t)));
+    TCK(cudaMemcpy(d_slot_ptrs_, h_slot_ptrs_pin_, n_slots * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    TCK(cudaMalloc((void**) &d_is_cold_, n_slots * sizeof(uint8_t)));
+    TCK(cudaMemcpy(d_is_cold_, h_is_cold_pin_, n_slots * sizeof(uint8_t), cudaMemcpyHostToDevice));
+    TCK(cudaMalloc((void**) &d_cold_hits_, n_slots * sizeof(uint32_t)));
+    TCK(cudaMemset(d_cold_hits_, 0, n_slots * sizeof(uint32_t)));
+    TCK(cudaMalloc((void**) &d_stats_, 3 * sizeof(unsigned long long)));
+    TCK(cudaMemset(d_stats_, 0, 3 * sizeof(unsigned long long)));
 
     on_ = true;
-    arena_gib_ = (double) arena_bytes / (double) (1 << 30);
+    core_arena_gib_ = (double) arena_bytes_ / (double) (1 << 30);
+    slru_arena_gib_ = (double) slru_bytes_ / (double) (1 << 30);
+    arena_gib_ = core_arena_gib_ + slru_arena_gib_;
     cold_gib_ = cold_gib;
-    plan_.arena_gib = arena_gib_;
+    plan_.arena_gib = core_arena_gib_;
+    plan_.slru_gib = slru_arena_gib_;
     plan_.cold_gib = cold_gib;
-    // ---- THE RESERVE IS CHECKED, NOT PREDICTED.  The plan subtracts a measured allocator overhead, but the charge moves
-    // with the exact allocation, so the honest gate is cudaMemGetInfo once everything is on the card.  A breach returns
-    // `shortfall` (the MiB to give back) and the CALLER re-opens with a smaller h - rebuilding a slot table in place would
-    // have to move live arena bytes, and a re-open is a load-time cost, not a per-token one.
+
+    // ---- THE RESERVE IS CHECKED, NOT PREDICTED (measured AFTER core + SLRU + stage + device tables are allocated).
     {
         size_t fr = 0, tot = 0;
         TCK(cudaMemGetInfo(&fr, &tot));
         if (fr < reserve_bytes) {
             shortfall_mib_ = (reserve_bytes - fr) >> 20;
-            const size_t per_slot = std::max<size_t>(slot_bytes_max_ == 0 ? 4 : slot_bytes_max_ / (size_t) (1 << 20), 1);
-            shrink_mib_ = shortfall_mib_ + 8 + (size_t) (shortfall_mib_ / 16);   // + a little, because the charge moves
-            (void) per_slot;
+            shrink_mib_ = shortfall_mib_ + 8 + (size_t) (shortfall_mib_ / 16);
             return true;   // open succeeded, but the caller must shrink and try again
         }
         shortfall_mib_ = 0;
@@ -207,6 +297,122 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
     return true;
 }
 
+void G4Tier::reset_cold_hits(void* stream) {
+    if (!d_cold_hits_) return;
+    const size_t n_slots = (size_t) n_layers_ * (size_t) n_expert_;
+    TCK(cudaMemsetAsync(d_cold_hits_, 0, n_slots * sizeof(uint32_t), (cudaStream_t) stream));
+}
+
+int G4Tier::maybe_promote(void* compute_stream, void* copy_stream, int max_promotions, long long* out_window_cold) {
+    if (!d_cold_hits_ || !h_cold_hits_pin_) {
+        if (out_window_cold) *out_window_cold = 0;
+        return 0;
+    }
+    const size_t n_slots = (size_t) n_layers_ * (size_t) n_expert_;
+    const cudaStream_t cs = (cudaStream_t) compute_stream;
+    const cudaStream_t cp = copy_stream ? (cudaStream_t) copy_stream : cs;
+
+    // Copy 15 KiB cold-hit counts D2H on compute_stream, zero on GPU, and wait for compute_stream to finish
+    // reading any existing SLRU slots before we evict/overwrite them on copy_stream.
+    TCK(cudaMemcpyAsync(h_cold_hits_pin_, d_cold_hits_, n_slots * sizeof(uint32_t), cudaMemcpyDeviceToHost, cs));
+    TCK(cudaMemsetAsync(d_cold_hits_, 0, n_slots * sizeof(uint32_t), cs));
+    TCK(cudaStreamSynchronize(cs));
+
+    long long total_window_cold = 0;
+    struct Cand {
+        uint32_t hits;
+        int32_t layer;
+        int32_t expert;
+    };
+    std::vector<Cand> cands;
+    if (slru_slots_ > 0 && max_promotions > 0) cands.reserve(64);
+    for (int l = 0; l < n_layers_; ++l) {
+        const size_t base = (size_t) l * (size_t) n_expert_;
+        for (int e = 0; e < n_expert_; ++e) {
+            const uint32_t h = h_cold_hits_pin_[base + (size_t) e];
+            if (h == 0) continue;
+            total_window_cold += (long long) h;
+            if (slru_slots_ > 0 && max_promotions > 0 && !is_core_[base + (size_t) e] &&
+                expert_slru_slot_[base + (size_t) e] < 0) {
+                cands.push_back({h, l, e});
+            }
+        }
+    }
+    if (out_window_cold) *out_window_cold = total_window_cold;
+    if (cands.empty() || slru_slots_ <= 0 || max_promotions <= 0) return 0;
+
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.hits != b.hits) return a.hits > b.hits;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    });
+
+    ++slru_tick_;
+    int promoted = 0;
+    for (const Cand& c : cands) {
+        if (promoted >= max_promotions) break;
+        const uint32_t min_hits = (slru_free_count_ > 0) ? 1u : 2u;
+        if (c.hits < min_hits) break;
+
+        // Pick a free slot if any exist, otherwise evict the oldest (LRU) slot.
+        int victim = -1;
+        if (slru_free_count_ > 0) {
+            for (int s = 0; s < slru_slots_; ++s) {
+                if (slru_table_[(size_t) s].layer < 0) {
+                    victim = s;
+                    break;
+                }
+            }
+        } else {
+            uint64_t oldest = UINT64_MAX;
+            for (int s = 0; s < slru_slots_; ++s) {
+                if (slru_table_[(size_t) s].last_used_tick < oldest) {
+                    oldest = slru_table_[(size_t) s].last_used_tick;
+                    victim = s;
+                }
+            }
+        }
+        if (victim < 0) break;
+
+        SlruEntry& ent = slru_table_[(size_t) victim];
+        if (ent.layer >= 0) {
+            // Evict previous occupant back to its pinned dev_mapped address.
+            const size_t ev_idx = (size_t) ent.layer * (size_t) n_expert_ + (size_t) ent.expert;
+            slots_[ev_idx].dev = nullptr;
+            h_slot_ptrs_pin_[ev_idx] = (uint64_t) slots_[ev_idx].dev_mapped;
+            h_is_cold_pin_[ev_idx] = 1u;
+            expert_slru_slot_[ev_idx] = -1;
+            ++layer_cold_count_[(size_t) ent.layer];
+            ++total_cold_;
+        } else {
+            --slru_free_count_;
+        }
+
+        const size_t idx = (size_t) c.layer * (size_t) n_expert_ + (size_t) c.expert;
+        uint8_t* slot_dev = slru_arena_ + (size_t) victim * stage_stride_;
+        TCK(cudaMemcpyAsync(slot_dev, slots_[idx].host, blob_[(size_t) c.layer], cudaMemcpyHostToDevice, cp));
+
+        ent.layer = c.layer;
+        ent.expert = c.expert;
+        ent.last_used_tick = slru_tick_;
+        expert_slru_slot_[idx] = victim;
+        slots_[idx].dev = slot_dev;
+        h_slot_ptrs_pin_[idx] = (uint64_t) slot_dev;
+        h_is_cold_pin_[idx] = 0u;
+        --layer_cold_count_[(size_t) c.layer];
+        --total_cold_;
+        ++promoted;
+        ++slru_promotions_;
+    }
+
+    if (promoted > 0) {
+        // Update d_slot_ptrs_ and d_is_cold_ in-place on GPU so captured CUDA Graphs never need recapture.
+        TCK(cudaMemcpyAsync(d_slot_ptrs_, h_slot_ptrs_pin_, n_slots * sizeof(uint64_t), cudaMemcpyHostToDevice, cp));
+        TCK(cudaMemcpyAsync(d_is_cold_, h_is_cold_pin_, n_slots * sizeof(uint8_t), cudaMemcpyHostToDevice, cp));
+        TCK(cudaStreamSynchronize(cp));
+    }
+    return promoted;
+}
 
 G4TierStats G4Tier::combined_stats(void* stream) const {
     G4TierStats out = stats_;
@@ -223,12 +429,21 @@ G4TierStats G4Tier::combined_stats(void* stream) const {
 }
 
 std::string G4Tier::line() const {
-    char b[640];
-    std::snprintf(b, sizeof b,
-                  "tier: %s; %d of %d experts resident (%d cold), arena %.2f GiB, cold set %.2f GiB pinned, staging "
-                  "%.1f MiB",
-                  plan_.why.c_str(), plan_.resident, n_layers_ * n_expert_, plan_.cold, arena_gib_, cold_gib_,
-                  (double) stage_bytes_ / 1048576.0);
+    char b[768];
+    if (slru_slots_ > 0) {
+        std::snprintf(b, sizeof b,
+                      "tier: %s; %d core + %d SLRU slots (%d filled, %lld promotions) of %d experts (%d cold), arena "
+                      "%.2f GiB (core %.2f + SLRU %.2f), cold set %.2f GiB pinned, staging %.1f MiB",
+                      plan_.why.c_str(), plan_.resident, slru_slots_, slru_used(), slru_promotions_,
+                      n_layers_ * n_expert_, total_cold_, arena_gib_, core_arena_gib_, slru_arena_gib_, cold_gib_,
+                      (double) stage_bytes_ / 1048576.0);
+    } else {
+        std::snprintf(b, sizeof b,
+                      "tier: %s; %d of %d experts resident (%d cold), arena %.2f GiB, cold set %.2f GiB pinned, staging "
+                      "%.1f MiB",
+                      plan_.why.c_str(), plan_.resident, n_layers_ * n_expert_, plan_.cold, arena_gib_, cold_gib_,
+                      (double) stage_bytes_ / 1048576.0);
+    }
     return b;
 }
 

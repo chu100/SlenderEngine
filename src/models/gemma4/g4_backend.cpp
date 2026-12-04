@@ -42,12 +42,13 @@ struct Cli {
     std::string kv = "q8_0";
     std::string attn = "flash";
     int gpu_exp_layers = -1;
-    double host_cap = 7.5;
+    double host_cap = 0.0;     // <= 0: auto (7.5 GiB on <=36 GiB RAM; min(0.45*avail, 24) GiB on >36 GiB)
     int reserve_mib = 1024;
     bool kv_derive = true;
     bool tier = true;          // G1b-2: per-expert hot/cold placement instead of whole layers
+    bool slru = true;          // M4: dynamic SLRU recency tail cache (~10% of arena)
     int tier_h = -1;           // -1: size h from both budgets
-    std::string profile;       // a G4P1 / basalt expert profile; empty = the built-in layer order
+    std::string profile;       // a G4P1 / basalt profile; empty = auto-probe default; "none" = layer order
     bool fast = false;               // dp4a dense + head too: FAILS Q-STD, opt-in only
     bool fast_experts_only = true;   // dp4a experts, exact dense GEMV when fast_dense_fp32=false
     bool fast_dense_fp32 = true;     // coalesced FP32-activation GEMV for dense, router, head (M1 default)
@@ -90,11 +91,16 @@ Cli parse(int argc, char** argv) {
             c.tier = false;
         } else if (a == "--tier") {
             c.tier = true;
+        } else if (a == "--slru") {
+            c.slru = true;
+        } else if (a == "--no-slru") {
+            c.slru = false;
         } else if (a == "--exact" || a == "--exact-dense") {
             // the oracle lane: f32 KV, exact attention, no tier, every product in the exact tree
             c.kv = "f32";
             c.attn = "exact";
             c.tier = false;
+            c.slru = false;
             c.fast = false;
             c.fast_experts_only = false;
             c.fast_dense_fp32 = false;
@@ -216,6 +222,7 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.host_cap_gib = c.host_cap;
     o.reserve_bytes = (size_t) c.reserve_mib << 20;
     o.tier = c.tier;
+    o.slru = c.slru;
     o.tier_h = c.tier_h;
     o.profile = c.profile;
     o.fast = c.fast;

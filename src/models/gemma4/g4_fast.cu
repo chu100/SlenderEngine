@@ -54,7 +54,16 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, in
 
 // ---- M1: coalesced warp-per-row FP32-activation GEMV kernels (4 warps/CTA, warp-shuffle reduction) ----------------
 
-template <bool Pair>
+template <bool StreamLoad>
+__device__ __forceinline__ uint16_t ld_u16(const uint16_t* p) {
+    if constexpr (StreamLoad) {
+        return __ldcs(p);
+    } else {
+        return *p;
+    }
+}
+
+template <bool Pair, bool StreamLoad = false>
 __global__ void k_fp32_gemv_q8_0(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                  const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                  int n_in, int n_out) {
@@ -71,10 +80,10 @@ __global__ void k_fp32_gemv_q8_0(const uint8_t* __restrict__ w0, const uint8_t* 
         const float4 xv = reinterpret_cast<const float4*>(x + b * 32)[sub];
         {
             const uint8_t* bp = r0 + (size_t) b * 34;
-            const float d = ld_f16(bp);
+            const float d = __half2float(__ushort_as_half(ld_u16<StreamLoad>(reinterpret_cast<const uint16_t*>(bp))));
             const uint16_t* qp = reinterpret_cast<const uint16_t*>(bp + 2 + sub * 4);
-            const uint16_t q01 = qp[0];
-            const uint16_t q23 = qp[1];
+            const uint16_t q01 = ld_u16<StreamLoad>(qp);
+            const uint16_t q23 = ld_u16<StreamLoad>(qp + 1);
             float dot4 = (float) (int8_t) (q01 & 0xFFu) * xv.x;
             dot4 = fmaf((float) (int8_t) (q01 >> 8), xv.y, dot4);
             dot4 = fmaf((float) (int8_t) (q23 & 0xFFu), xv.z, dot4);
@@ -83,10 +92,10 @@ __global__ void k_fp32_gemv_q8_0(const uint8_t* __restrict__ w0, const uint8_t* 
         }
         if constexpr (Pair) {
             const uint8_t* bp = r1 + (size_t) b * 34;
-            const float d = ld_f16(bp);
+            const float d = __half2float(__ushort_as_half(ld_u16<StreamLoad>(reinterpret_cast<const uint16_t*>(bp))));
             const uint16_t* qp = reinterpret_cast<const uint16_t*>(bp + 2 + sub * 4);
-            const uint16_t q01 = qp[0];
-            const uint16_t q23 = qp[1];
+            const uint16_t q01 = ld_u16<StreamLoad>(qp);
+            const uint16_t q23 = ld_u16<StreamLoad>(qp + 1);
             float dot4 = (float) (int8_t) (q01 & 0xFFu) * xv.x;
             dot4 = fmaf((float) (int8_t) (q01 >> 8), xv.y, dot4);
             dot4 = fmaf((float) (int8_t) (q23 & 0xFFu), xv.z, dot4);
@@ -436,7 +445,15 @@ void launch_fp32_gemv(int type, const void* w0, const void* w1, size_t row_bytes
     case T_F32:  k_fp32_gemv_f32<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     case T_F16:  k_fp32_gemv_f16<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     case T_Q5_1: k_fp32_gemv_q5_1<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
-    case T_Q8_0: k_fp32_gemv_q8_0<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_Q8_0:
+        if constexpr (!Pair) {
+            if (n_out >= 65536) {
+                k_fp32_gemv_q8_0<false, true><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out);
+                break;
+            }
+        }
+        k_fp32_gemv_q8_0<Pair, false><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out);
+        break;
     case T_Q4_K: k_fp32_gemv_q4_k<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     case T_Q6_K: k_fp32_gemv_q6_k<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     case T_BF16: k_fp32_gemv_bf16<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
@@ -628,11 +645,11 @@ namespace {
 
 __global__ void k_route_and_plan(const float* __restrict__ logits, const float* __restrict__ down_scale,
                                  const uint64_t* __restrict__ d_slot_ptrs_l, const uint8_t* __restrict__ d_is_cold_l,
-                                 uint64_t blob_bytes, unsigned long long* __restrict__ d_stats,
-                                 int n_expert, int top_k, int32_t* __restrict__ ids, float* __restrict__ wts,
-                                 int32_t* __restrict__ grp_start, int32_t* __restrict__ n_groups,
-                                 int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok,
-                                 uint64_t* __restrict__ eptr) {
+                                 uint32_t* __restrict__ d_cold_hits_l, uint64_t blob_bytes,
+                                 unsigned long long* __restrict__ d_stats, int n_expert, int top_k,
+                                 int32_t* __restrict__ ids, float* __restrict__ wts, int32_t* __restrict__ grp_start,
+                                 int32_t* __restrict__ n_groups, int32_t* __restrict__ ent_dst,
+                                 int32_t* __restrict__ ent_tok, uint64_t* __restrict__ eptr) {
     const int lane = (int) threadIdx.x;
     const int i0 = lane;
     const int i1 = lane + 32;
@@ -717,13 +734,17 @@ __global__ void k_route_and_plan(const float* __restrict__ logits, const float* 
         unsigned long long n_cold = 0;
         for (int i = 0; i < top_k;) {
             const int32_t id = sh_id[i];
+            const uint8_t cold = d_is_cold_l[id];
             grp_start[g] = i;
             eptr[g] = d_slot_ptrs_l[id];
             ++g;
             while (i < top_k && sh_id[i] == id) {
                 ent_dst[i] = sh_sel[i];
                 ent_tok[i] = 0;
-                n_cold += (unsigned long long) d_is_cold_l[id];
+                if (cold) {
+                    ++n_cold;
+                    if (d_cold_hits_l) atomicAdd(&d_cold_hits_l[id], 1u);
+                }
                 ++i;
             }
         }
@@ -1254,10 +1275,10 @@ __global__ void k_softcap_argmax_stage2(const float* __restrict__ blk_val, const
 void route_and_plan(const float* logits, const float* down_scale, const uint64_t* d_slot_ptrs_l,
                     const uint8_t* d_is_cold_l, uint64_t blob_bytes, unsigned long long* d_stats,
                     int n_expert, int top_k, int32_t* ids, float* wts, int32_t* grp_start, int32_t* n_groups,
-                    int32_t* ent_dst, int32_t* ent_tok, uint64_t* eptr, void* stream) {
-    k_route_and_plan<<<1, 32, 0, (cudaStream_t) stream>>>(logits, down_scale, d_slot_ptrs_l, d_is_cold_l, blob_bytes,
-                                                          d_stats, n_expert, top_k, ids, wts, grp_start, n_groups,
-                                                          ent_dst, ent_tok, eptr);
+                    int32_t* ent_dst, int32_t* ent_tok, uint64_t* eptr, void* stream, uint32_t* d_cold_hits_l) {
+    k_route_and_plan<<<1, 32, 0, (cudaStream_t) stream>>>(logits, down_scale, d_slot_ptrs_l, d_is_cold_l,
+                                                          d_cold_hits_l, blob_bytes, d_stats, n_expert, top_k, ids, wts,
+                                                          grp_start, n_groups, ent_dst, ent_tok, eptr);
     FCK(cudaGetLastError());
 }
 

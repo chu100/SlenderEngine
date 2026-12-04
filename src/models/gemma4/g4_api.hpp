@@ -18,13 +18,14 @@ struct G4Opts {
     KvType kv = KvType::F32;          // cache element type: F32 (exact lane), F16, Fp8 (unit scale, normed k/v)
     int attn = 3;                     // 0 exact (g4ref's kernel), 1 split, 2 mma, 3 Split-K FlashDecoding (M3 default)
     bool kv_derive = true;            // the k_eq_v layers: K derived per read from the one stored cell (no key cache)
-    double host_cap_gib = 7.5;        // pinned host memory the off-card experts may take
+    double host_cap_gib = 0.0;        // <= 0: auto (7.5 GiB on <=36 GiB RAM; min(0.45*avail, 24) GiB on >36 GiB)
     int gpu_exp_layers = -1;          // < 0: place by free VRAM; >= 0: the first N layers' experts on the card
     size_t reserve_bytes = (size_t) 1024 << 20;   // VRAM that must stay free (1 GiB: below it WDDM spilled, 0.30 tok/s)
     // ---- G1b-2: the fast lane, the per-expert tier and the router
     bool tier = true;                 // per-expert hot/cold placement (h from both budgets) instead of whole layers
+    bool slru = true;                 // M4: dynamic SLRU recency tail cache (~10% of arena)
     int tier_h = -1;                  // -1: size h from the budgets; > 0: the plan's h (the budgets still gate it)
-    std::string profile;              // a G4P1 / basalt expert profile; empty = the built-in layer order
+    std::string profile;              // a G4P1 / basalt profile; empty = auto-probe default; "none" = built-in layer order
     // `fast` / `fast_experts_only` are TWO LANES and the difference is measured, not stylistic:
     //
     //   fast_experts_only  dp4a for the routed experts, the exact GEMV for the dense set and the head.  On the p1 gate this

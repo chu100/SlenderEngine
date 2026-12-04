@@ -1,7 +1,18 @@
 // src/models/gemma4/g4_profile.cpp - the tier's ranking file and the two-budget `h` (G1b-2).
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "g4_profile.hpp"
 
@@ -123,9 +134,39 @@ int G4Profile::resident_in_layer(int layer, int h) const {
     return n;
 }
 
+double g4_resolve_host_cap_gib(double requested_gib) {
+    if (requested_gib > 0.0) return requested_gib;
+    double total_gib = 0.0;
+    double avail_gib = 0.0;
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        total_gib = (double) ms.ullTotalPhys / (double) (1ULL << 30);
+        avail_gib = (double) ms.ullAvailPhys / (double) (1ULL << 30);
+    }
+#elif defined(__linux__)
+    if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof line, f)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) {
+                total_gib = (double) kb / (1024.0 * 1024.0);
+            } else if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                avail_gib = (double) kb / (1024.0 * 1024.0);
+            }
+        }
+        std::fclose(f);
+    }
+#endif
+    if (total_gib <= 36.0) return 7.5;
+    if (avail_gib <= 0.0) return 7.5;
+    return std::min(0.45 * avail_gib, 24.0);
+}
+
 G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& per_layer, const std::vector<int32_t>& rank,
                         size_t vram_free, size_t reserve_bytes, size_t staging_bytes, double host_cap_gib, int want_h,
-                        int want_slots) {
+                        int want_slots, double recency_frac) {
     (void) staging_bytes;
     (void) want_slots;
     G4TierPlan p;
@@ -144,27 +185,36 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
     p.slot_bytes_max = mx;
     // ---- what one resident expert of each layer costs, with the slot's own alignment
     std::vector<size_t> slot((size_t) n_layers);
-    for (int l = 0; l < n_layers; ++l) slot[(size_t) l] = align_up(per_layer[(size_t) l], kAlign);
+    size_t widest = 0;
+    for (int l = 0; l < n_layers; ++l) {
+        slot[(size_t) l] = align_up(per_layer[(size_t) l], kAlign);
+        widest = std::max(widest, slot[(size_t) l]);
+    }
+    const size_t stg_fixed = align_up(widest * (size_t) kStageSlabs, 4096);
 
-    // ---- VRAM: the arena, plus the COLD STAGING buffer, plus the allocator's own charge, must leave `reserve_bytes` free.
-    // The staging is sized by the worst layer's cold set (g4_tier allocates exactly that), so it shrinks as h rises and
-    // cannot be treated as a fixed constant: at h = 0 it is the whole file, at h = 128 a layer it is nothing.  Solving it
-    // together with the arena is what keeps the 1,024 MiB floor from being spent by a buffer the plan never counted.
-    //
-    // `kAllocFloor` / `kAllocFrac` are MEASURED, not assumed, and the charge is a FRACTION of the allocation as well as a
-    // floor: on this driver (CUDA 13.4, RTX 4070 Ti, WDDM) a 6.39 GiB arena plus a 529 MiB staging buffer left 977.6 MiB
-    // free where the raw subtraction predicted 1,078.3 - a ~101 MiB charge - and at 64K a 2% smaller arena was still 2 MiB
-    // over.  So the charge tracks the allocation.  0.5% + 32 MiB covers both observations, and `g4_tier` ALSO re-checks
-    // cudaMemGetInfo after its allocations and refuses to open if the floor is missed: a wrong estimate here can never
-    // become a silent breach, only a named failure.
     const size_t kAllocFloor = (size_t) 32 << 20;
     const double kAllocFrac = 0.005;
     auto overhead_for = [&](double arena_bytes) { return (size_t) (arena_bytes * kAllocFrac) + kAllocFloor; };
-    const double host_cap = host_cap_gib;
-    // `h` is a SLOT count over the whole table (h ranks resident), not a per-layer count: the ranking decides where they
-    // land, and a routing profile is free to put 100 of layer 4's experts and 40 of layer 11's in the same budget.
+    const double host_cap = g4_resolve_host_cap_gib(host_cap_gib);
     const int h_max = n_layers * n_expert;
-    // Per-layer resident counts for a given h: rank < h is resident, so the count follows from the ranking.
+
+    // Prefix sums over rank order so every budget evaluation is O(1).
+    std::vector<size_t> rank_slot((size_t) h_max, 0);
+    size_t total_all_bytes = 0;
+    for (int l = 0; l < n_layers; ++l) {
+        total_all_bytes += (size_t) n_expert * slot[(size_t) l];
+        for (int e = 0; e < n_expert; ++e) {
+            const int32_t rk = rank.empty() ? -1 : rank[(size_t) l * (size_t) n_expert + (size_t) e];
+            if (rk >= 0 && rk < h_max) rank_slot[(size_t) rk] = slot[(size_t) l];
+        }
+    }
+    std::vector<size_t> pref_bytes((size_t) h_max + 1, 0);
+    std::vector<int> pref_res((size_t) h_max + 1, 0);
+    for (int i = 0; i < h_max; ++i) {
+        pref_bytes[(size_t) i + 1] = pref_bytes[(size_t) i] + rank_slot[(size_t) i];
+        pref_res[(size_t) i + 1] = pref_res[(size_t) i] + (rank_slot[(size_t) i] > 0 ? 1 : 0);
+    }
+
     auto lay_h = [&](int h, std::vector<int>& lh) {
         lh.assign((size_t) n_layers, 0);
         for (int l = 0; l < n_layers; ++l)
@@ -173,97 +223,124 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
                 if (r >= 0 && r < h) ++lh[(size_t) l];
             }
     };
-    // The staging the tier will allocate for this h: one ENTRY slab per pick of a step (16 covers every top-k these models
-    // use), never the layer's whole cold set - a step does not stage its layer, it stages its eight picks.
-    auto staging_for = [&](const std::vector<int>& lh) -> size_t {
-        (void) lh;
-        size_t widest = 0;
-        for (int l = 0; l < n_layers; ++l) widest = std::max(widest, slot[(size_t) l]);
-        return align_up(widest * (size_t) kStageSlabs, 4096);
-    };
-    auto cost = [&](const std::vector<int>& lh, double& arena_gib, double& cold_gib, int& resident, size_t& stage) {
-        double arena = 0, cold = 0;
-        resident = 0;
-        for (int l = 0; l < n_layers; ++l) {
-            // The arena is ONE allocation whose slot offsets are packed per layer, so the whole thing is rounded up to a
-            // page (4 KiB) at the end - counted here so the budget sees the bytes cudaMalloc will really reserve.
-            arena += (double) slot[(size_t) l] * (double) lh[(size_t) l];
-            cold += (double) slot[(size_t) l] * (double) (n_expert - lh[(size_t) l]);
-            resident += lh[(size_t) l];
-        }
-        arena = (double) (((size_t) arena + 4095) & ~(size_t) 4095);
-        arena_gib = arena / (double) (1 << 30);
-        cold_gib = cold / (double) (1 << 30);
-        stage = staging_for(lh);
-    };
-    // The binding one is whichever leaves the smaller h.  Both are monotone in h (arena rises, cold falls), so a sweep
-    // from the top is exact and cheap (30 layers x 128 ranks).
-    //
-    // `want_h` PINS h when it fits both budgets - that is what makes an A/B against the plan's h = 62 reproducible.  When
-    // it does not (the pinned cap needs h >= ~56 on this card), the plan says so and falls through to the largest h that
-    // does fit, rather than refusing to open: a --tier-h past the cap is a request the hardware cannot honour, and the
-    // log line names it.
-    std::vector<int> lh, lh_up;
-    const int h_start = std::min(h_max, want_h > 0 ? want_h : h_max);
-    int h = h_start;
-    auto try_h = [&](int hh, double& a, double& c, int& r, size_t& stg) {
-        lay_h(hh, lh);
-        cost(lh, a, c, r, stg);
-        const size_t need = reserve_bytes + stg + overhead_for((double) a * (double) (1 << 30));
+    auto vram_fits = [&](int hh, int slru_s) -> bool {
+        const size_t core_b = align_up(pref_bytes[(size_t) hh], 4096);
+        const size_t slru_b = slru_s > 0 ? align_up((size_t) slru_s * widest, 4096) : 0;
+        const size_t tot_a = core_b + slru_b;
+        const size_t need = reserve_bytes + stg_fixed + overhead_for((double) tot_a);
         const size_t room = vram_free > need ? vram_free - need : 0;
-        return a * (double) (1 << 30) <= (double) room && c <= host_cap;
+        return tot_a <= room;
     };
-    for (; h >= 0; --h) {
-        double a = 0, c = 0;
-        int r = 0;
-        size_t stg = 0;
-        if (try_h(h, a, c, r, stg)) break;
+    auto cold_gib_of = [&](int hh) -> double {
+        return (double) (total_all_bytes - pref_bytes[(size_t) hh]) / (double) (1 << 30);
+    };
+
+    const int h_start = std::min(h_max, want_h > 0 ? want_h : h_max);
+    int h_full = h_start;
+    for (; h_full >= 0; --h_full) {
+        if (vram_fits(h_full, 0) && cold_gib_of(h_full) <= host_cap) break;
     }
-    if (h < 0) {   // not even h = 0 fits: report it, with the numbers that made it impossible
-        lay_h(0, lh);
-        double a0 = 0, c0 = 0;
-        int r0 = 0;
-        size_t st0 = 0;
-        cost(lh, a0, c0, r0, st0);
+    if (h_full < 0) {
+        const double c0 = cold_gib_of(0);
         char b[400];
         std::snprintf(b, sizeof b,
                       "no expert fits: VRAM free %.2f GiB, reserve %zu MiB, cold-set staging %.2f GiB -> arena room "
                       "%.2f GiB, and the cold set at h = 0 would be %.2f GiB against a %.2f GiB pinned cap",
-                      (double) vram_free / (double) (1 << 30), reserve_bytes >> 20, (double) st0 / (double) (1 << 30),
-                      (a0 == 0 ? (double) vram_free / (double) (1 << 30) : 0.0), c0, host_cap);
+                      (double) vram_free / (double) (1 << 30), reserve_bytes >> 20,
+                      (double) stg_fixed / (double) (1 << 30), (double) vram_free / (double) (1 << 30), c0, host_cap);
         p.why = b;
         return p;
     }
-    lay_h(h, lh);
-    double a = 0, c = 0;
-    int r = 0;
-    size_t stg = 0;
-    cost(lh, a, c, r, stg);
-    p.stage_bytes = stg;
-    p.h = h;
+
+    int core_h = h_full;
+    int slru_slots = 0;
+    const int res_full = pref_res[(size_t) h_full];
+    const int cold_full = h_max - res_full;
+    if (recency_frac > 0.0 && cold_full > 0 && res_full >= 64 && widest > 0) {
+        const size_t full_arena_b = align_up(pref_bytes[(size_t) h_full], 4096);
+        int target_slru = (int) std::floor((double) full_arena_b * recency_frac / (double) widest);
+        target_slru = std::min(target_slru, std::max(0, h_max - 64));
+        auto find_core_for_slru = [&](int s, int& out_ch) -> bool {
+            // Find largest ch in [1, h_full] that fits VRAM with `s` SLRU slots.
+            int lo = 1, hi = h_full, best = -1;
+            while (lo <= hi) {
+                const int mid = lo + (hi - lo) / 2;
+                if (vram_fits(mid, s)) {
+                    best = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if (best < 0) return false;
+            const int r_best = pref_res[(size_t) best];
+            const int c_best = h_max - r_best;
+            if (r_best < 64 || s > c_best || cold_gib_of(best) > host_cap) return false;
+            out_ch = best;
+            return true;
+        };
+        int lo = 0, hi = target_slru, best_s = 0, best_ch = h_full;
+        while (lo <= hi) {
+            const int mid = lo + (hi - lo) / 2;
+            int ch = h_full;
+            if (mid == 0 || find_core_for_slru(mid, ch)) {
+                best_s = mid;
+                best_ch = (mid == 0) ? h_full : ch;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        core_h = best_ch;
+        slru_slots = best_s;
+    }
+
+    std::vector<int> lh;
+    lay_h(core_h, lh);
+    const size_t core_b = align_up(pref_bytes[(size_t) core_h], 4096);
+    const size_t slru_b = slru_slots > 0 ? align_up((size_t) slru_slots * widest, 4096) : 0;
+    const double a = (double) core_b / (double) (1 << 30);
+    const double slru_g = (double) slru_b / (double) (1 << 30);
+    const double c = cold_gib_of(core_h);
+    const int r = pref_res[(size_t) core_h];
+
+    p.stage_bytes = stg_fixed;
+    p.h = core_h;
     p.lay_h = lh;
     p.resident = r;
-    p.cold = (n_layers * n_expert) - r;
+    p.cold = h_max - r;
+    p.slru_slots = slru_slots;
+    p.slru_bytes = slru_b;
+    p.slru_gib = slru_g;
     p.arena_gib = a;
     p.cold_gib = c;
-    lay_h(std::min(h_max, h + 1), lh_up);
-    double a_up = 0, c_up = 0;
-    int r_up = 0;
-    size_t st_up = 0;
-    cost(lh_up, a_up, c_up, r_up, st_up);
-    const size_t room_at_h = vram_free > reserve_bytes + stg + overhead_for(a * (double) (1 << 30)) ? vram_free - reserve_bytes - stg - overhead_for(a * (double) (1 << 30)) : 0;
-    const size_t room_up = vram_free > reserve_bytes + st_up + overhead_for(a_up * (double) (1 << 30)) ? vram_free - reserve_bytes - st_up - overhead_for(a_up * (double) (1 << 30)) : 0;
-    const bool vram_bound = a_up * (double) (1 << 30) > (double) room_up;
-    const bool host_bound = c_up > host_cap;
-    char b[360];
-    std::snprintf(b, sizeof b,
-                  "h %d of %d (%s; arena %.2f of %.2f GiB, cold-set staging %.1f MiB, %zu MiB reserve; cold %.2f of "
-                  "%.2f GiB pinned; slot %.2f-%.2f MiB)",
-                  h, n_layers * n_expert,
-                  vram_bound ? (host_bound ? "bound by VRAM and pinned RAM" : "bound by VRAM")
-                             : (host_bound ? "bound by pinned RAM" : "fits both budgets"),
-                  a, (double) room_at_h / (double) (1 << 30), (double) stg / 1048576.0, reserve_bytes >> 20, c, host_cap,
-                  (double) mn / 1048576.0, (double) mx / 1048576.0);
+
+    const int h_up = std::min(h_max, h_full + 1);
+    const bool vram_bound = (h_full < h_max) && !vram_fits(h_up, 0);
+    const bool host_bound = (h_full < h_max) && (cold_gib_of(h_up) > host_cap);
+    const size_t tot_a = core_b + slru_b;
+    const size_t need_at_h = reserve_bytes + stg_fixed + overhead_for((double) tot_a);
+    const size_t room_at_h = vram_free > need_at_h ? vram_free - need_at_h : 0;
+    char b[440];
+    if (slru_slots > 0) {
+        std::snprintf(b, sizeof b,
+                      "h %d core + %d SLRU of %d (%s; arena %.2f+%.2f of %.2f GiB, cold-set staging %.1f MiB, %zu MiB "
+                      "reserve; cold %.2f of %.2f GiB pinned; slot %.2f-%.2f MiB)",
+                      core_h, slru_slots, h_max,
+                      vram_bound ? (host_bound ? "bound by VRAM and pinned RAM" : "bound by VRAM")
+                                 : (host_bound ? "bound by pinned RAM" : "fits both budgets"),
+                      a, slru_g, (double) room_at_h / (double) (1 << 30), (double) stg_fixed / 1048576.0,
+                      reserve_bytes >> 20, c, host_cap, (double) mn / 1048576.0, (double) mx / 1048576.0);
+    } else {
+        std::snprintf(b, sizeof b,
+                      "h %d of %d (%s; arena %.2f of %.2f GiB, cold-set staging %.1f MiB, %zu MiB reserve; cold %.2f of "
+                      "%.2f GiB pinned; slot %.2f-%.2f MiB)",
+                      core_h, h_max,
+                      vram_bound ? (host_bound ? "bound by VRAM and pinned RAM" : "bound by VRAM")
+                                 : (host_bound ? "bound by pinned RAM" : "fits both budgets"),
+                      a, (double) room_at_h / (double) (1 << 30), (double) stg_fixed / 1048576.0, reserve_bytes >> 20, c,
+                      host_cap, (double) mn / 1048576.0, (double) mx / 1048576.0);
+    }
     p.why = b;
     return p;
 }

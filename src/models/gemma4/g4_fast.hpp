@@ -70,11 +70,12 @@ void group_picks(const int32_t* ids, int n_sel, int32_t* grp_start, int32_t* n_g
 
 // ---- M2: zero-doorbell device router, fused norm/RoPE/KV/combine kernels, and GPU argmax ---------------------------
 
-/// Single-warp zero-spill device router + grouping + expert pointer resolution + GPU tier stats update.
+/// Single-warp zero-spill device router + grouping + expert pointer resolution + GPU tier stats / SLRU cold-hit update.
 void route_and_plan(const float* logits, const float* down_scale, const uint64_t* d_slot_ptrs_l,
                     const uint8_t* d_is_cold_l, uint64_t blob_bytes, unsigned long long* d_stats,
                     int n_expert, int top_k, int32_t* ids, float* wts, int32_t* grp_start, int32_t* n_groups,
-                    int32_t* ent_dst, int32_t* ent_tok, uint64_t* eptr, void* stream);
+                    int32_t* ent_dst, int32_t* ent_tok, uint64_t* eptr, void* stream,
+                    uint32_t* d_cold_hits_l = nullptr);
 
 /// Device-arg embedding row gather (`tok = d_args->tok`), coalesced, zero stack/local spill.
 void embed_row_dev(const W& w, const G4StepArgs* d_args, float scale, float* out, void* stream);

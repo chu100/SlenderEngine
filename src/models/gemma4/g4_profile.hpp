@@ -76,25 +76,36 @@ struct G4TierLayer {
 
 /// The budget decision, logged at open so the run can be reproduced from its own output.
 struct G4TierPlan {
-    int h = 0;                 // resident experts of each layer (uniform: the plan's single h)
-    int resident = 0;          // h * n_layers
-    int cold = 0;              // (n_expert - h) * n_layers
-    double arena_gib = 0;      // VRAM the slots take
+    int h = 0;                 // resident static-core experts (top `h` ranks in the profile)
+    int resident = 0;          // static-core resident experts
+    int cold = 0;              // non-core experts (pinned in host RAM; eligible for SLRU caching when enabled)
+    int slru_slots = 0;        // M4: uniform-stride dynamic SLRU recency tail slots carved from arena
+    size_t slru_bytes = 0;     // M4: VRAM bytes of the dynamic SLRU tail arena
+    double slru_gib = 0;       // M4: GiB of the dynamic SLRU tail arena
+    double arena_gib = 0;      // VRAM the static-core slots take
     double cold_gib = 0;       // pinned host RAM the cold copies take
     double vram_free_gib = 0;  // cudaMemGetInfo before the arena was sized
     size_t slot_bytes_min = 0, slot_bytes_max = 0;
     size_t stage_bytes = 0;    // the cold-staging buffer the plan's h implies (a dedicated allocation, never the arena)
-    std::vector<int> lay_h;    // resident experts, per layer, for the ranking this plan was made for
+    std::vector<int> lay_h;    // static-core resident experts, per layer, for the ranking this plan was made for
     std::string why;           // the one line that says which budget bound it
 };
+
+/// Resolves `--host-cap` when `requested_gib <= 0.0` ("auto"):
+///   - `<= 36 GiB` total system RAM -> `7.5 GiB` (preserves 32 GB Windows guardrail)
+///   - `> 36 GiB` total system RAM  -> `min(0.45 * avail_gib, 24.0)` GiB
+/// When `requested_gib > 0.0`, honors `requested_gib` strictly.
+double g4_resolve_host_cap_gib(double requested_gib);
 
 /// Sizes `h` from both budgets, for a GIVEN ranking.  `per_layer` holds the byte size of one expert of each layer (its own
 /// down type, so layer 29 is larger).  `rank` is the profile's per-(layer, expert) rank, -1 for an expert it does not
 /// rank; `h` is how many of those ranks are resident, so the per-layer counts follow from the ranking and are NOT
 /// uniform - a routing profile concentrates experts in the layers that use them, which is exactly the freedom the
-/// whole-layer placement does not have.
+/// whole-layer placement does not have.  When `recency_frac > 0` and there are cold experts (`cold > 0`, `resident >= 64`),
+/// carves up to `recency_frac` of the arena bytes into uniform `slot_bytes_max`-stride SLRU slots while strictly respecting
+/// both VRAM (`reserve_bytes`) and pinned host RAM (`host_cap_gib`) budgets.
 G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& per_layer, const std::vector<int32_t>& rank,
                         size_t vram_free, size_t reserve_bytes, size_t staging_bytes, double host_cap_gib, int want_h = -1,
-                        int want_slots = -1);
+                        int want_slots = -1, double recency_frac = 0.0);
 
 }  // namespace strata::models::gemma4
