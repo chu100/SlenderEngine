@@ -50,6 +50,72 @@ bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool que
 size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(ss.qsa_alloc, 0); }
 const QsaState& owned(const SessionState& ss, size_t j) { return ss.qsa_states[(size_t) ss.qsa_ord0 + j]; }
 
+// Exact byte count for `gdn_alloc` GDN layer rows under `dtype` (recurrent S in F32 or BF16 + FP32 conv_state).
+bool gdn_bytes_for_dtype(const ModelGeometry& g, int64_t gdn_alloc, GdnStateDtype dtype,
+                         size_t& out, std::string& error) {
+    out = 0;
+    if (gdn_alloc < 0) return fail(error, "invalid session layer carve");
+    if (gdn_alloc == 0) return true;
+    size_t rec_elems = 0, rec_bytes = 0, conv_bytes = 0;
+    if (!product(rec_elems, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
+        !product(rec_bytes, {rec_elems, gdn_state_elem_bytes(dtype)}) ||
+        rec_bytes > std::numeric_limits<size_t>::max() - 3u ||
+        !product(conv_bytes, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1), sizeof(float)}))
+        return fail(error, "running-state byte count overflow");
+    const size_t rec_aligned = (rec_bytes + 3u) & ~size_t(3u);
+    size_t per_layer = rec_aligned;
+    if (!add(per_layer, conv_bytes) || !product(out, {(uint64_t) gdn_alloc, per_layer}))
+        return fail(error, "running-state byte count overflow");
+    return true;
+}
+
+uint16_t host_f32_to_bf16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+float host_bf16_to_f32(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+// Convert a contiguous host GDN state payload (`gdn_alloc` layers) between F32 and BF16 recurrent matrices,
+// preserving each layer's FP32 conv_state verbatim.
+void convert_gdn_host_bytes(const ModelGeometry& g, int64_t gdn_alloc, const uint8_t* src, GdnStateDtype src_dt,
+                            uint8_t* dst, GdnStateDtype dst_dt) {
+    const size_t rec_elems = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size;
+    const size_t src_rec = (rec_elems * gdn_state_elem_bytes(src_dt) + 3u) & ~size_t(3u);
+    const size_t dst_rec = (rec_elems * gdn_state_elem_bytes(dst_dt) + 3u) & ~size_t(3u);
+    const size_t conv_bytes = (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1) * sizeof(float);
+    const size_t src_stride = src_rec + conv_bytes;
+    const size_t dst_stride = dst_rec + conv_bytes;
+    for (int64_t l = 0; l < gdn_alloc; ++l) {
+        const uint8_t* sp = src + (size_t) l * src_stride;
+        uint8_t* dp = dst + (size_t) l * dst_stride;
+        if (src_dt == dst_dt) {
+            std::memcpy(dp, sp, src_stride);
+            continue;
+        }
+        if (src_dt == GdnStateDtype::F32 && dst_dt == GdnStateDtype::BF16) {
+            const float* sf = reinterpret_cast<const float*>(sp);
+            uint16_t* db = reinterpret_cast<uint16_t*>(dp);
+            for (size_t i = 0; i < rec_elems; ++i) db[i] = host_f32_to_bf16(sf[i]);
+            if (dst_rec > rec_elems * sizeof(uint16_t))
+                std::memset(dp + rec_elems * sizeof(uint16_t), 0, dst_rec - rec_elems * sizeof(uint16_t));
+        } else {
+            const uint16_t* sb = reinterpret_cast<const uint16_t*>(sp);
+            float* df = reinterpret_cast<float*>(dp);
+            for (size_t i = 0; i < rec_elems; ++i) df[i] = host_bf16_to_f32(sb[i]);
+        }
+        if (conv_bytes > 0) std::memcpy(dp + dst_rec, sp + src_rec, conv_bytes);
+    }
+}
+
 bool image_keys(const std::vector<ConversationImageKey>& images, size_t tokens) {
     int64_t previous = -1;
     for (const auto& image : images) {
@@ -141,8 +207,8 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
     if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
         ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)
         return fail(error, "invalid session layer carve");
-    // z.gdn is n_gdn whole rows; the session holds gdn_alloc of them (all of them for the default full range)
-    z.gdn = n_gdn > 0 ? z.gdn / (size_t) n_gdn * (size_t) ss.gdn_alloc : 0;
+    // z.gdn covers ss.gdn_alloc rows in ss.gdn_state_dtype (F32 or BF16 recurrent S + FP32 conv_state).
+    if (!gdn_bytes_for_dtype(g, ss.gdn_alloc, ss.gdn_state_dtype, z.gdn, error)) return false;
     return true;
 }
 
@@ -151,7 +217,11 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
-    if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
+    const GdnStateDtype alt_dtype = ss.gdn_state_dtype == GdnStateDtype::BF16 ? GdnStateDtype::F32 : GdnStateDtype::BF16;
+    size_t alt_gdn = 0;
+    if (!gdn_bytes_for_dtype(g, ss.gdn_alloc, alt_dtype, alt_gdn, error)) return false;
+    const bool gdn_ok = (c.gdn.size() == z.gdn) || (ss.gdn_alloc > 0 && c.gdn.size() == alt_gdn);
+    if (!gdn_ok || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
         c.tails.size() != layers * z.tail || c.dead.size() != layers * z.dead ||
         c.block_pos.size() != layers * z.block_pos || !image_keys(c.imgs, c.ids.size()))
         return fail(error, "invalid checkpoint running-state payload");
@@ -410,8 +480,17 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
-    if (!copy(ss.gdn_state, hit != nullptr ? hit->p : (const void*) c.gdn.data(), c.gdn.size(), error) ||
-        !copy(ss.ple_hist, c.ple.data(), c.ple.size(), error)) return false;
+    if (c.gdn.size() == z.gdn) {
+        if (!copy(ss.gdn_state, hit != nullptr ? hit->p : (const void*) c.gdn.data(), c.gdn.size(), error)) return false;
+    } else {
+        // Cross-dtype restore (F32 <-> BF16): ensure host bytes landed before converting recurrent S (conv_state stays FP32).
+        conversation_checkpoint_join(c.gdn.data());
+        const GdnStateDtype src_dt = ss.gdn_state_dtype == GdnStateDtype::BF16 ? GdnStateDtype::F32 : GdnStateDtype::BF16;
+        std::vector<uint8_t> converted(z.gdn);
+        convert_gdn_host_bytes(g, ss.gdn_alloc, c.gdn.data(), src_dt, converted.data(), ss.gdn_state_dtype);
+        if (!copy(ss.gdn_state, converted.data(), converted.size(), error)) return false;
+    }
+    if (!copy(ss.ple_hist, c.ple.data(), c.ple.size(), error)) return false;
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
         if (!copy(st.idx_tail, c.tails.data() + j * z.tail, z.tail, error) ||
@@ -437,12 +516,20 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     ConversationStateSizes zf, zt;
     if (!checkpoint_targets(from, g, ids.size(), zf, error) || !checkpoint_targets(to, g, ids.size(), zt, error))
         return false;
-    if (zf.gdn != zt.gdn || zf.tail != zt.tail || zf.dead != zt.dead || zf.block_pos != zt.block_pos ||
+    if (from.gdn_alloc != to.gdn_alloc || zf.tail != zt.tail || zf.dead != zt.dead || zf.block_pos != zt.block_pos ||
         owned_qsa(from) != owned_qsa(to) || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
         return fail(error, "direct copy between differently carved sessions");
     auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, queued); };
-    if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
-        !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
+    if (from.gdn_state_dtype == to.gdn_state_dtype) {
+        if (!acopy(to.gdn_state, from.gdn_state, zf.gdn)) return false;
+    } else if (zf.gdn > 0 || zt.gdn > 0) {
+        std::vector<uint8_t> src_host(zf.gdn), dst_host(zt.gdn);
+        if (!copy(src_host.data(), from.gdn_state, zf.gdn, error, false)) return false;
+        convert_gdn_host_bytes(g, from.gdn_alloc, src_host.data(), from.gdn_state_dtype,
+                               dst_host.data(), to.gdn_state_dtype);
+        if (!copy(to.gdn_state, dst_host.data(), zt.gdn, error, false)) return false;
+    }
+    if (!acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
     for (size_t j = 0; j < owned_qsa(from); ++j) {
         const auto& a = owned(from, j);
         const auto& b = owned(to, j);
@@ -672,7 +759,9 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     l.max_kv_layers = layers + (draft ? 1 : 0);
     l.geometry = geometry_key(g);
     l.layer_range = std::make_pair(ss.layer_lo, ss.layer_hi);
-    l.max_state_bytes = {z.gdn, ss.ple_hist ? z.ple : 0, tails, dead, block_pos};
+    size_t gdn_f32_max = 0;
+    if (!gdn_bytes_for_dtype(g, ss.gdn_alloc, GdnStateDtype::F32, gdn_f32_max, error)) return false;
+    l.max_state_bytes = {std::max(z.gdn, gdn_f32_max), ss.ple_hist ? z.ple : 0, tails, dead, block_pos};
     l.max_kv_bytes.assign(layers + (draft ? 1 : 0), {});
     for (size_t j = 0; j < layers; ++j) {
         const auto& st = owned(ss, j);

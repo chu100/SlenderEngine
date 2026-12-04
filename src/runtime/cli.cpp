@@ -58,6 +58,7 @@ const ConfigFlag kConfigFlags[] = {
     {"pipeline-windows", true}, {"peer-device", true}, {"vram-reserve-mib", true}, {"adapt-every", true},
     {"adapt-swaps", true},  {"adapt-async", true},  {"pcie-frac", true},    {"prompt-cache", true},
     {"conversation-cache-mib", true}, {"eos-ids", true}, {"stop-eos", false},
+    {"gdn-state", true},    {"shared-kv-pool", false}, {"shared-kv-pool-mib", true}, {"prompt-logprobs", false},
 };
 
 const ConfigFlag* config_flag(const std::string& name) {

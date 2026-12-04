@@ -94,4 +94,19 @@ void qsa_block_scores_long(const float* pooled, const float* dead, const float* 
 /// path: pass null).
 int64_t qsa_topk_multi_scratch_ints(int64_t nq);
 
+/// Queue 6.15 (STRATA_QSA_MTP_SHARE): share row 0's selected KV indices across rows 1..n_q-1 of the same
+/// contiguous speculative verify chain, preserving causal visibility of the newly appended window positions
+/// `pos_0 + 1 .. pos_0 + r` (and writing the exact identity `[0..n_kv_r-1]` when `n_kv_r <= width_r`).
+/// `ids` is [n_q, cap] (row 0 already populated by `qsa_block_topk`), `steps` is [n_q, kStepCount].
+/// Capturable: reads positions and selection widths on-device from `steps`.
+void qsa_share_selection_tail(int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, void* stream);
+
+/// Queue 6.15: translate logical selected token indices `ids [n_q, cap]` through `page_table` into flat physical
+/// base-row slots `phys_slots [n_q, cap]` once per QSA layer before attention:
+///   phys_slots[q, j] = (page >= 0) ? (page * n_head_kv * page_size + cell % page_size) : -1
+/// so decode attention resolves KV head `kvh` as `base_row + kvh * page_size` without per-head / per-split
+/// page-table indirections or integer divisions. Capturable: reads widths from `steps [n_q, kStepCount]`.
+void qsa_translate_slots(const int32_t* ids, const int32_t* page_table, const int32_t* steps, int64_t n_q,
+                         int64_t cap, const QsaShapes& s, int32_t* phys_slots, void* stream);
+
 }  // namespace strata::kernels

@@ -26,13 +26,54 @@
 
 namespace strata::core {
 
+/// Storage dtype for the per-layer GDN recurrent state matrix S[K, H, V] (conv_state stays FP32).
+/// Default is F32 so existing callers and snapshots are 100% unchanged; BF16 halves GDN recurrent VRAM.
+enum class GdnStateDtype : uint8_t { F32 = 0, BF16 = 1 };
+
+/// Element byte size for a GDN recurrent state dtype (2 for BF16, 4 for F32).
+inline size_t gdn_state_elem_bytes(GdnStateDtype dtype) {
+    return dtype == GdnStateDtype::BF16 ? sizeof(uint16_t) : sizeof(float);
+}
+
+/// Byte size of ONE GDN layer's recurrent matrix S[K, H, V], rounded up to 4-byte alignment so the
+/// following FP32 conv_state is always 4-byte aligned.
+inline uint64_t gdn_recurrent_state_bytes(const ModelGeometry& g, GdnStateDtype dtype = GdnStateDtype::F32) {
+    const uint64_t raw = (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size *
+                         (uint64_t) gdn_state_elem_bytes(dtype);
+    return (raw + 3u) & ~3ull;
+}
+
+/// Byte size of ONE GDN layer's causal convolution history (always FP32).
+inline uint64_t gdn_conv_state_bytes(const ModelGeometry& g) {
+    return (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1) * sizeof(float);
+}
+
+/// Total byte size of ONE GDN layer's state row (recurrent matrix S in `dtype` + FP32 conv_state).
+inline uint64_t gdn_layer_state_bytes(const ModelGeometry& g, GdnStateDtype dtype = GdnStateDtype::F32) {
+    return gdn_recurrent_state_bytes(g, dtype) + gdn_conv_state_bytes(g);
+}
+
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
     int64_t max_cells = 0;
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
-    float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+    float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_layer_state_bytes(g, gdn_state_dtype)); BF16 or F32 S + FP32 conv
+    GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;  ///< recurrent state storage dtype (conv_state stays FP32)
+    size_t gdn_state_elem_bytes() const { return strata::core::gdn_state_elem_bytes(gdn_state_dtype); }
+    bool gdn_state_is_bf16() const { return gdn_state_dtype == GdnStateDtype::BF16; }
+    uint64_t gdn_layer_stride_bytes(const ModelGeometry& g) const {
+        return gdn_layer_state_bytes(g, gdn_state_dtype);
+    }
+    void* gdn_layer_state_ptr(const ModelGeometry& g, int64_t local_idx) const {
+        return reinterpret_cast<uint8_t*>(gdn_state) + (size_t) local_idx * (size_t) gdn_layer_stride_bytes(g);
+    }
+    float* gdn_layer_conv_ptr(const ModelGeometry& g, int64_t local_idx) const {
+        return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(gdn_state) +
+                                        (size_t) local_idx * (size_t) gdn_layer_stride_bytes(g) +
+                                        (size_t) gdn_recurrent_state_bytes(g, gdn_state_dtype));
+    }
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;
@@ -100,12 +141,14 @@ struct SessionState {
 /// persistent state (`gdn_state`, `qsa_states` borrowing RoPE, `R`, and `ple_hist`), skipping the single-token
 /// scratch arenas (`gdn`, `qsa_bufs`, `moe`, `block`) and returning the exact byte count `session_init` carves.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1, bool state_only = false);
+                       int64_t layer_hi = -1, bool state_only = false,
+                       GdnStateDtype gdn_dtype = GdnStateDtype::F32);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 /// When `share_rope_from != nullptr`, runs in state-only mode: borrows `cos_tab`/`sin_tab` from
 /// `share_rope_from`'s primary QSA state (`owns_rope = false`) and skips allocating single-token scratch arenas.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1, const SessionState* share_rope_from = nullptr);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const SessionState* share_rope_from = nullptr,
+                      GdnStateDtype gdn_dtype = GdnStateDtype::F32);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

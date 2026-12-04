@@ -94,6 +94,13 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 /// either.  Declared here for the CUDA build; the SYCL tree keeps its own recurrence and does not reference it.
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream);
+void set_prefill_gdn_state_bf16(bool enabled);
+bool prefill_gdn_state_bf16();
+void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
+                    const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16,
+                    bool state_bf16);
+void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
+                               int64_t T, void* stream, bool state_bf16);
 
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).

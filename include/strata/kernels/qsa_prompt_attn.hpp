@@ -25,14 +25,17 @@
 namespace strata::kernels {
 
 /// Same arguments and output as `qsa_decode_attn_batch` minus the scratch. Returns false (nothing launched) when the
-/// geometry is not 24 heads / 2 KV heads / 256: the caller then uses the old kernel.
+/// geometry is not G = 12 (24/2) or G = 8 (16/2) / head_dim 256: the caller then uses the old kernel.
+/// On sm_80+ CUDA with G = 8 and int8 KV, pairs adjacent queries (2 queries/CTA) with block-union KV page grouping
+/// (`prompt_attn_i8v3_2q_kernel`; `STRATA_QSA_PATTN_2Q=0` opts out).
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 
-/// HIP only (false in every other build and for every pool/device the matrix-core kernel does not take): the same attention
-/// with the layer's output gate applied in the epilogue - o16[t * ld16 + h * 256 + d] = half(attn * sigmoid(gate)) with
-/// gate = qf[t, h, 256 + d] (qf is [n_q, 24, 512], q | gate per head): the bits `qsa_prompt_attn_batch` followed by the
-/// prefill's gate_attn gives (STRATA_QSA_FUSE_GATE).  Nothing is launched on false; the caller runs the two-step path.
+/// CUDA (sm_75+) and HIP (gfx11/gfx12 WMMA): the same attention with the layer's output gate applied in the epilogue:
+///   o16[t * ld16 + h * 256 + d] = half(attn * sigmoid(gate))
+/// with gate = qf[t, h, 256 + d] (qf is [n_q, n_head, 512], q | gate per head), matching `qsa_prompt_attn_batch`
+/// followed by the prefill's `gate_attn` (`STRATA_QSA_FUSE_GATE`). Nothing is launched on false; the caller runs the
+/// two-step path.
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
                                  void* stream);

@@ -4143,6 +4143,244 @@ void fused_gr_persist_init() {}
 bool fused_gr_read_persist(const FusedGrArgs*, int, void*) { return false; }
 #endif
 
+// ================================ Delayed HC Combine + Gated Shared-Expert Residual Add (6.16) ================
+namespace {
+
+__device__ __forceinline__ float gr_rn_mul(float a, float b) {
+#if defined(__HIPCC__)
+    return a * b;
+#else
+    return __fmul_rn(a, b);
+#endif
+}
+
+__device__ __forceinline__ float gr_rn_add(float a, float b) {
+#if defined(__HIPCC__)
+    return a + b;
+#else
+    return __fadd_rn(a, b);
+#endif
+}
+
+__device__ __forceinline__ float gr_rn_fma(float a, float b, float c) {
+#if defined(__HIPCC__)
+    return fmaf(a, b, c);
+#else
+    return __fmaf_rn(a, b, c);
+#endif
+}
+
+__device__ __forceinline__ float gr_fast_sigmoid_gate(float x) {
+#if defined(__HIPCC__)
+    return 1.0f / (1.0f + __expf(-x));
+#else
+    return __fdividef(1.0f, 1.0f + __expf(-x));
+#endif
+}
+
+template <bool NATIVE_SIG>
+__device__ __forceinline__ float gr_inject_weight(float inj, int hc) {
+    if constexpr (NATIVE_SIG) {
+        const float scaled = gr_rn_fma(1.0f / (float) hc, inj, 0.0f);
+        const float sig = 1.0f / (1.0f + expf(-scaled));
+        return gr_rn_fma(2.0f, sig, 0.0f);
+    } else {
+        return 2.0f * sigmoidf_(inj / (float) hc);
+    }
+}
+
+__device__ __forceinline__ float gr_combine_routed_shared(float r, float sh, float g, bool has_gate) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const float term = has_gate ? gr_rn_mul(sh, g) : sh;
+    return gr_rn_add(r, term);
+}
+
+template <int HC_FIXED, bool HAS_SHARED, bool HAS_GATE, bool GATE_IS_LOGIT, bool NATIVE_SIG, bool STORE_COMBINED>
+__global__ void __launch_bounds__(128) fused_gr_write_combine_vec4_kernel(
+    const float4* __restrict__ R, float4* __restrict__ R_out,
+    const float4* __restrict__ routed, const float* __restrict__ inject,
+    const float4* __restrict__ shared_out, const float* __restrict__ shared_gate,
+    float4* __restrict__ combined_out, int n4, int64_t r_stride4, int64_t b_stride4,
+    int64_t s_stride4, int64_t i_stride) {
+    const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d4 >= n4) return;
+    const int64_t t = (int64_t) blockIdx.y;
+
+    float4 y = routed[t * b_stride4 + d4];
+    if constexpr (HAS_SHARED) {
+        const float4 s = shared_out[t * s_stride4 + d4];
+        float g = 1.0f;
+        if constexpr (HAS_GATE) {
+            const float raw_g = __ldg(shared_gate + t);
+            g = GATE_IS_LOGIT ? gr_fast_sigmoid_gate(raw_g) : raw_g;
+        }
+        y.x = gr_combine_routed_shared(y.x, s.x, g, HAS_GATE);
+        y.y = gr_combine_routed_shared(y.y, s.y, g, HAS_GATE);
+        y.z = gr_combine_routed_shared(y.z, s.z, g, HAS_GATE);
+        y.w = gr_combine_routed_shared(y.w, s.w, g, HAS_GATE);
+    }
+    if constexpr (STORE_COMBINED) {
+        combined_out[t * b_stride4 + d4] = y;
+    }
+
+    const float* inj_t = inject + t * i_stride;
+    const float4* R_t = R + t * r_stride4;
+    float4* Ro_t = R_out + t * r_stride4;
+#pragma unroll
+    for (int c = 0; c < HC_FIXED; ++c) {
+        const float gw = gr_inject_weight<NATIVE_SIG>(__ldg(inj_t + c), HC_FIXED);
+        const int64_t off = (int64_t) c * n4 + d4;
+        const float4 rv = R_t[off];
+        float4 out;
+        out.x = gr_rn_fma(y.x, gw, rv.x);
+        out.y = gr_rn_fma(y.y, gw, rv.y);
+        out.z = gr_rn_fma(y.z, gw, rv.z);
+        out.w = gr_rn_fma(y.w, gw, rv.w);
+        Ro_t[off] = out;
+    }
+}
+
+template <bool NATIVE_SIG>
+__global__ void __launch_bounds__(256) fused_gr_write_combine_scalar_kernel(
+    const float* __restrict__ R, float* __restrict__ R_out,
+    const float* __restrict__ routed, const float* __restrict__ inject,
+    const float* __restrict__ shared_out, const float* __restrict__ shared_gate,
+    float* __restrict__ combined_out, int n_embd, int hc, int64_t r_stride,
+    int64_t b_stride, int64_t s_stride, int64_t i_stride, bool gate_is_logit) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= n_embd) return;
+    const int64_t t = (int64_t) blockIdx.y;
+
+    float y = routed[t * b_stride + d];
+    if (shared_out != nullptr) {
+        const float s = shared_out[t * s_stride + d];
+        const bool has_gate = shared_gate != nullptr;
+        float g = 1.0f;
+        if (has_gate) {
+            const float raw_g = __ldg(shared_gate + t);
+            g = gate_is_logit ? gr_fast_sigmoid_gate(raw_g) : raw_g;
+        }
+        y = gr_combine_routed_shared(y, s, g, has_gate);
+    }
+    if (combined_out != nullptr) {
+        combined_out[t * b_stride + d] = y;
+    }
+
+    const float* inj_t = inject + t * i_stride;
+    const float* R_t = R + t * r_stride;
+    float* Ro_t = R_out + t * r_stride;
+    for (int c = 0; c < hc; ++c) {
+        const float gw = gr_inject_weight<NATIVE_SIG>(__ldg(inj_t + c), hc);
+        const int64_t off = (int64_t) c * n_embd + d;
+        Ro_t[off] = gr_rn_fma(y, gw, R_t[off]);
+    }
+}
+
+template <bool NATIVE_SIG, bool STORE_COMBINED>
+void launch_write_combine_vec4_impl(const FusedGrWriteArgs& a, int n4, int64_t r_s4, int64_t b_s4,
+                                    int64_t s_s4, int64_t i_s, cudaStream_t st) {
+    const dim3 grid((unsigned) ((n4 + 127) / 128), (unsigned) a.n_tok);
+    const auto* R4 = reinterpret_cast<const float4*>(a.R);
+    auto* Ro4 = reinterpret_cast<float4*>(a.R_out);
+    const auto* ro4 = reinterpret_cast<const float4*>(a.routed);
+    const auto* sh4 = reinterpret_cast<const float4*>(a.shared_out);
+    auto* co4 = reinterpret_cast<float4*>(a.combined_out);
+
+    if (a.shared_out == nullptr) {
+        fused_gr_write_combine_vec4_kernel<HC, false, false, false, NATIVE_SIG, STORE_COMBINED>
+            <<<grid, 128, 0, st>>>(R4, Ro4, ro4, a.inject, nullptr, nullptr, co4, n4, r_s4, b_s4, s_s4, i_s);
+    } else if (a.shared_gate == nullptr) {
+        fused_gr_write_combine_vec4_kernel<HC, true, false, false, NATIVE_SIG, STORE_COMBINED>
+            <<<grid, 128, 0, st>>>(R4, Ro4, ro4, a.inject, sh4, nullptr, co4, n4, r_s4, b_s4, s_s4, i_s);
+    } else if (a.shared_gate_is_logit) {
+        fused_gr_write_combine_vec4_kernel<HC, true, true, true, NATIVE_SIG, STORE_COMBINED>
+            <<<grid, 128, 0, st>>>(R4, Ro4, ro4, a.inject, sh4, a.shared_gate, co4, n4, r_s4, b_s4, s_s4, i_s);
+    } else {
+        fused_gr_write_combine_vec4_kernel<HC, true, true, false, NATIVE_SIG, STORE_COMBINED>
+            <<<grid, 128, 0, st>>>(R4, Ro4, ro4, a.inject, sh4, a.shared_gate, co4, n4, r_s4, b_s4, s_s4, i_s);
+    }
+}
+
+}  // namespace
+
+bool fused_gr_delayed_combine_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DELAYED_HC_COMBINE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+void fused_gr_write_combine(const FusedGrWriteArgs& a, void* stream) {
+    if (a.n_tok <= 0) return;
+    const int n_embd = a.n_embd > 0 ? a.n_embd : 2560;
+    const int hc = a.hc > 0 ? a.hc : HC;
+    if (!a.R || !a.R_out || !a.routed || !a.inject || n_embd <= 0 || hc <= 0) {
+        std::fprintf(stderr, "fused_gr_write_combine: invalid arguments (R/R_out/routed/inject/dims)\n");
+        std::exit(1);
+    }
+    const int64_t r_stride = a.r_stride > 0 ? a.r_stride : (int64_t) hc * n_embd;
+    const int64_t b_stride = a.b_stride > 0 ? a.b_stride : (int64_t) n_embd;
+    const int64_t s_stride = a.s_stride > 0 ? a.s_stride : (int64_t) n_embd;
+    const int64_t i_stride = a.i_stride > 0 ? a.i_stride : (int64_t) hc;
+
+    const bool aligned16 = (((uintptr_t) a.R | (uintptr_t) a.R_out | (uintptr_t) a.routed |
+                             (uintptr_t) a.shared_out | (uintptr_t) a.combined_out) & 15u) == 0;
+    const bool vec4_ok = (hc == HC) && ((n_embd & 3) == 0) && ((r_stride & 3) == 0) &&
+                         ((b_stride & 3) == 0) && ((s_stride & 3) == 0) && aligned16;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (vec4_ok) {
+        const int n4 = n_embd >> 2;
+        const int64_t r_s4 = r_stride >> 2, b_s4 = b_stride >> 2, s_s4 = s_stride >> 2;
+        if (a.native_inject_sigmoid) {
+            if (a.combined_out != nullptr)
+                launch_write_combine_vec4_impl<true, true>(a, n4, r_s4, b_s4, s_s4, i_stride, st);
+            else
+                launch_write_combine_vec4_impl<true, false>(a, n4, r_s4, b_s4, s_s4, i_stride, st);
+        } else {
+            if (a.combined_out != nullptr)
+                launch_write_combine_vec4_impl<false, true>(a, n4, r_s4, b_s4, s_s4, i_stride, st);
+            else
+                launch_write_combine_vec4_impl<false, false>(a, n4, r_s4, b_s4, s_s4, i_stride, st);
+        }
+    } else {
+        const dim3 grid((unsigned) ((n_embd + 255) / 256), (unsigned) a.n_tok);
+        if (a.native_inject_sigmoid) {
+            fused_gr_write_combine_scalar_kernel<true><<<grid, 256, 0, st>>>(
+                a.R, a.R_out, a.routed, a.inject, a.shared_out, a.shared_gate, a.combined_out,
+                n_embd, hc, r_stride, b_stride, s_stride, i_stride, a.shared_gate_is_logit);
+        } else {
+            fused_gr_write_combine_scalar_kernel<false><<<grid, 256, 0, st>>>(
+                a.R, a.R_out, a.routed, a.inject, a.shared_out, a.shared_gate, a.combined_out,
+                n_embd, hc, r_stride, b_stride, s_stride, i_stride, a.shared_gate_is_logit);
+        }
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "fused_gr_write_combine: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void fused_gr_write_combine(const float* R, const float* routed, const float* inject, float* R_out,
+                            int n_embd, int hc, int n_tok, void* stream,
+                            const float* shared_out, const float* shared_gate, float* combined_out) {
+    FusedGrWriteArgs a;
+    a.R = R;
+    a.R_out = R_out;
+    a.routed = routed;
+    a.inject = inject;
+    a.shared_out = shared_out;
+    a.shared_gate = shared_gate;
+    a.combined_out = combined_out;
+    a.n_embd = n_embd;
+    a.hc = hc;
+    a.n_tok = n_tok;
+    fused_gr_write_combine(a, stream);
+}
+
 }  // namespace strata::kernels
 
 

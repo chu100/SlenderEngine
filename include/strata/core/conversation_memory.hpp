@@ -1,9 +1,11 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <istream>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace strata::core {
 
@@ -83,5 +85,80 @@ inline bool conversation_memory_admit(std::optional<uint64_t> available,
                                       uint64_t allocation, uint64_t floor) {
     return available && *available >= floor && allocation <= *available - floor;
 }
+
+// =================================================================================================
+// Queue 6 Item 6.14: Sparse GDN Prefix Checkpoints & `_FALLBACK_TIP` Tiered LRU Eviction Policy
+// =================================================================================================
+
+/// Sparse GDN prefix checkpoint policy for parked GDN + QSA conversations.
+/// Retains checkpoints at sparse prefix intervals (system prompt / tool-schema boundary / every
+/// `checkpoint_stride` tokens) rather than dense intermediate states. Configurable via
+/// `STRATA_GDN_SPARSE_CKPT` (default ON for parked conversations) and `STRATA_GDN_CKPT_STRIDE`.
+struct SparseGdnCheckpointPolicy {
+    bool enabled = true;               ///< STRATA_GDN_SPARSE_CKPT (default ON)
+    int64_t checkpoint_stride = 4096;  ///< retain periodic checkpoints spaced >= stride tokens apart
+    int64_t min_prefix_tokens = 256;   ///< minimum prefix length for non-boundary stride checkpoints
+    size_t max_sparse_checkpoints = 8; ///< cap on retained non-pinned sparse checkpoints per conversation
+    bool keep_fallback_tip = true;     ///< retain at most one `_FALLBACK_TIP` tail snapshot
+};
+
+/// Returns whether sparse GDN prefix checkpointing is enabled (reads `STRATA_GDN_SPARSE_CKPT`, default ON).
+bool gdn_sparse_ckpt_enabled();
+/// Process-wide override for `gdn_sparse_ckpt_enabled()` (useful for CLI/tests).
+void set_gdn_sparse_ckpt_enabled(bool enabled);
+/// Builds the default sparse checkpoint policy from environment (`STRATA_GDN_SPARSE_CKPT`, `STRATA_GDN_CKPT_STRIDE`).
+SparseGdnCheckpointPolicy default_sparse_gdn_checkpoint_policy();
+
+/// Decides whether `token_pos` should retain a sparse GDN checkpoint given the previous checkpoint at `last_ckpt_pos`.
+bool sparse_gdn_should_checkpoint(int64_t token_pos, int64_t last_ckpt_pos, bool is_prefix_boundary,
+                                  const SparseGdnCheckpointPolicy& policy);
+bool sparse_gdn_should_checkpoint(int64_t token_pos, int64_t last_ckpt_pos, bool is_prefix_boundary = false);
+
+/// Lightweight metadata view for selecting which checkpoints in a chain to keep under sparse GDN retention.
+struct SparseCheckpointMeta {
+    int64_t tokens = 0;
+    bool pinned = false;
+    bool is_fallback_tip = false;
+    bool sparse_boundary = false;
+    uint64_t used = 0;
+};
+
+/// Returns the ascending indices of checkpoints to retain under `policy`.
+/// Preserves pinned checkpoints, explicit `sparse_boundary` anchors, the root checkpoint, periodic stride
+/// checkpoints, and at most one `_FALLBACK_TIP` tail snapshot.
+std::vector<size_t> select_sparse_gdn_checkpoints(const SparseCheckpointMeta* metas, size_t n,
+                                                  const SparseGdnCheckpointPolicy& policy);
+
+/// Tiered LRU eviction candidate (`_FALLBACK_TIP` deprioritization):
+///   Tier 0 (evict FIRST):  `is_fallback_tip` entries (auto-saved decode tips; not pinned, not guarded)
+///   Tier 1 (evict SECOND): ordinary unpinned, unguarded entries
+///   Tier 2 (evict THIRD):  reused/shared prefix entries (`reused_prefix == true`; not pinned, not guarded)
+///   Protected (never evicted): `pinned` or `guarded` entries.
+/// Within each tier, evicts the least-recently-used item (smallest `lru_stamp`, tie-broken by lowest index).
+struct EvictionCandidate {
+    uint64_t lru_stamp = 0;
+    bool pinned = false;
+    bool guarded = false;
+    bool is_fallback_tip = false;
+    bool reused_prefix = false;
+};
+
+/// Selects the next eviction victim index, or `SIZE_MAX` if no entry can be evicted.
+size_t select_eviction_victim_tiered(const EvictionCandidate* items, size_t n);
+
+struct ConversationCheckpoint;
+struct SavedConversation;
+
+/// Tag a checkpoint with sparse GDN prefix boundary vs `_FALLBACK_TIP` metadata (implemented in conversation_snapshot.cpp).
+void conversation_snapshot_tag_sparse_gdn(ConversationCheckpoint& checkpoint,
+                                          int64_t last_boundary_tokens,
+                                          bool is_prefix_boundary,
+                                          bool is_fallback_tip);
+
+/// Prune dense intermediate checkpoints and tag `_FALLBACK_TIP` metadata on a parked SavedConversation
+/// (implemented in conversation_snapshot.cpp). Returns the number of dense intermediate checkpoints removed.
+size_t conversation_snapshot_prepare_sparse_parked(SavedConversation& image,
+                                                   const SparseGdnCheckpointPolicy& policy);
+size_t conversation_snapshot_prepare_sparse_parked(SavedConversation& image);
 
 } // namespace strata::core

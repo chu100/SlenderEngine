@@ -54,7 +54,9 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/prefill/kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -754,6 +756,10 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
+    std::string gdn_state = "auto";    ///< Queue 6.13: GDN recurrent state dtype: f32 | bf16 | auto (bf16 for batch>=2 on sm_80+)
+    bool shared_kv_pool = false;       ///< Queue 6.14: unified shared paged --kv int8 pool (kv_mode == 3)
+    int64_t shared_kv_pool_mib = 0;    ///< Queue 6.14: VRAM budget for shared KV pool in MiB (0 = auto)
+    bool prompt_logprobs = false;      ///< Queue 6.14: allocate prompt logprobs buffer only when requested
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
@@ -3700,6 +3706,10 @@ int main(int argc, char** argv) {
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
+        else if (a == "--gdn-state") o.gdn_state = next("--gdn-state");
+        else if (a == "--shared-kv-pool") o.shared_kv_pool = true;
+        else if (a == "--shared-kv-pool-mib") { o.shared_kv_pool = true; o.shared_kv_pool_mib = std::atoll(next("--shared-kv-pool-mib")); }
+        else if (a == "--prompt-logprobs") o.prompt_logprobs = true;
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--gr-fp32-activations") o.gr_fp32_activations = true;
@@ -5102,6 +5112,29 @@ int main(int argc, char** argv) {
     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
     strata::core::ModelGeometry g;
     int64_t K = g.n_expert_used;
+    // Queue 6.13: resolve GDN recurrent state dtype (f32 | bf16 | auto).
+    // "auto" keeps F32 (0-ULP) for solo c=1 and uses BF16 (-50% GDN state VRAM, -360 MiB @ c=12) on sm_80+ CUDA when --batch >= 2.
+    const strata::core::GdnStateDtype gdn_dtype = [&] {
+        if (o.gdn_state == "bf16") return strata::core::GdnStateDtype::BF16;
+        if (o.gdn_state == "f32") return strata::core::GdnStateDtype::F32;
+        if (o.gdn_state != "auto") {
+            std::fprintf(stderr, "strata generate: WARNING: unknown --gdn-state '%s', using f32\n", o.gdn_state.c_str());
+            return strata::core::GdnStateDtype::F32;
+        }
+        const char* env = std::getenv("STRATA_GDN_STATE");
+        if (env && std::strcmp(env, "bf16") == 0) return strata::core::GdnStateDtype::BF16;
+        if (env && std::strcmp(env, "f32") == 0) return strata::core::GdnStateDtype::F32;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        int major = 0;
+        if (o.batch >= 2 && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && major >= 8)
+            return strata::core::GdnStateDtype::BF16;
+#endif
+        return strata::core::GdnStateDtype::F32;
+    }();
+    strata::prefill::set_prefill_gdn_state_bf16(gdn_dtype == strata::core::GdnStateDtype::BF16);
+    if (gdn_dtype == strata::core::GdnStateDtype::BF16) {
+        std::fprintf(stderr, "strata generate: GDN recurrent state: BF16 (-50%% GDN state VRAM, FP32 recurrence math)\n");
+    }
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -5324,7 +5357,7 @@ int main(int argc, char** argv) {
             std::vector<int> devs{primary_device};
             devs.insert(devs.end(), split_devs.begin(), split_devs.end());
             const int nd = (int) devs.size();
-            wm.session_mib = (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, (g.n_layers + nd - 1) / nd) >> 20);
+            wm.session_mib = (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, (g.n_layers + nd - 1) / nd, false, gdn_dtype) >> 20);
             if (!o.native_head_gguf.empty()) wm.head_mib = 410;   // the Q5_K head of this model family (0.41 GiB); the exact figure is read once the head loads
             wm.drafter_mib = (!o.mtp.empty() || o.draft == "dflash2") ? strata::program::stage_reserve::kDrafterMib : 0;
             wm.slot_mib = 3;
@@ -5346,7 +5379,7 @@ int main(int argc, char** argv) {
             }
             // FEWER CARDS (step 6): when even the whole walk (the drafter and the head moved off) does not pay for every layer on these cards, the card with the least room is left
             // out, one at a time, said plainly; with only CUDA0 left the start is the single card's, with its own walk and the rest of the experts in RAM.
-            const int64_t per_layer_f = (wm.dense_mib + (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers) >> 20)) / std::max<int64_t>(g.n_layers, 1);
+            const int64_t per_layer_f = (wm.dense_mib + (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers, false, gdn_dtype) >> 20)) / std::max<int64_t>(g.n_layers, 1);
             auto base_room_of = [&](int i) {
                 return free_mib[(size_t) i] - sw::kContextMib - (i == 0 ? (int64_t) o.vram_reserve_mib : later_reserve) - sw::kStageLateAllocMib;
             };
@@ -5541,7 +5574,7 @@ int main(int argc, char** argv) {
         strata::program::split_walk::Model wm;
         wm.dense_mib = (int64_t) ((pool_bytes + (o.native_dense_gguf.empty() ? 0 : native_dense.weight_bytes())) >> 20);
         const int ns_w = (int) split_devs.size() + 1;
-        wm.session_mib = (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, (g.n_layers + ns_w - 1) / ns_w) >> 20);
+        wm.session_mib = (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, (g.n_layers + ns_w - 1) / ns_w, false, gdn_dtype) >> 20);
         if (const strata::core::WeightRef* wo_w = wt.find("output.weight"); wo_w != nullptr && !o.native_head_gguf.empty())
             wm.head_mib = (int64_t) (((uint64_t) wo_w->ne1 * (uint64_t) (g.n_embd / 256) * 176ull) >> 20);   // Q5_K: 176 bytes per 256 values
         wm.drafter_mib = (!o.mtp.empty() || o.draft == "dflash2") ? strata::program::stage_reserve::kDrafterMib : 0;
@@ -5965,7 +5998,7 @@ int main(int argc, char** argv) {
                                            : (int64_t) lay.max_blob;
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            const int64_t session = (int64_t) strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers);
+            const int64_t session = (int64_t) strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers, false, gdn_dtype);
             const int64_t held_back = session + (((int64_t) o.vram_reserve_mib + 1000 + 96) << 20);   // + drafter/head, windows
             const int64_t room = (int64_t) fb - held_back;
             cudaDeviceProp dp{};
@@ -6466,7 +6499,7 @@ int main(int argc, char** argv) {
         std::vector<int64_t> cap((size_t) ns), used((size_t) ns);
         // what stage i has left for experts if it runs [lb, le): its room, minus its session and (a later stage) its weights
         auto stage_left = [&](int i, int64_t lb, int64_t le) -> int64_t {
-            return cap[(size_t) i] - (int64_t) strata::core::session_bytes(g, o.max_context, K, lb, le) -
+            return cap[(size_t) i] - (int64_t) strata::core::session_bytes(g, o.max_context, K, lb, le, false, gdn_dtype) -
                    (i == 0 ? 0 : (int64_t) carve_bytes(lb, le));
         };
         auto probe_vram_d2d_gbps = [](int dev) -> double {
@@ -7160,6 +7193,7 @@ int main(int argc, char** argv) {
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
+    strata::core::SharedKvPool shared_kv_pool;
     {
         const strata::core::OnDevice on0(primary_device);   // STRATA_PRIMARY_DEVICE (upstream: a literal 0)
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
@@ -7182,13 +7216,49 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
-        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+        if (o.shared_kv_pool && !multi_gpu) {
+            if (o.kv != "int8") {
+                std::fprintf(stderr, "strata generate: --shared-kv-pool enforces --kv int8 floor (overriding --kv %s)\n", o.kv.c_str());
+                o.kv = "int8";
+            }
+            strata::core::qsa_set_kv_int8(true);
+            strata::core::qsa_set_kv_q4(false);
+            strata::core::qsa_set_kv_hybrid(false);
+            strata::core::SharedKvPoolConfig pcfg;
+            pcfg.geometry = g;
+            pcfg.max_slots = std::max<int64_t>(o.batch > 0 ? o.batch + 2 : 8, 16);
+            pcfg.max_tokens_per_slot = o.max_context;
+            pcfg.include_indexer_keys = false;
+            pcfg.device = primary_device;
+            const uint64_t blk_b = strata::core::SharedKvPool::block_bytes_for_geometry(g, 0, pcfg.include_indexer_keys);
+            pcfg.budget_bytes = o.shared_kv_pool_mib > 0
+                ? (uint64_t) o.shared_kv_pool_mib << 20
+                : std::max<uint64_t>(256ull << 20, blk_b * (uint64_t) ((o.max_context + strata::core::kSharedKvBlockTokens - 1) / strata::core::kSharedKvBlockTokens));
+            pcfg.active_gdn_slots = std::max<int64_t>(1, o.batch > 0 ? o.batch : 1);
+            std::string pool_err;
+            if (!shared_kv_pool.init(pcfg, &pool_err)) {
+                std::fprintf(stderr, "strata generate: %s\n", pool_err.c_str());
+                return 1;
+            }
+            strata::core::qsa_set_shared_kv_pool(&shared_kv_pool);
+            shared_kv_pool.log_kv_ledger(stderr, nullptr);
+        }
+        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0, false, gdn_dtype)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
         }
-        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0, nullptr, gdn_dtype) == 0) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
+        }
+        if (shared_kv_pool.initialized()) {
+            const int main_kv_slot = shared_kv_pool.alloc_slot();
+            if (main_kv_slot < 0) {
+                std::fprintf(stderr, "strata generate: SharedKvPool::alloc_slot failed for primary session\n");
+                return 1;
+            }
+            for (int64_t ord = 0; ord < ss.qsa_alloc; ++ord)
+                strata::core::qsa_state_attach_shared_pool(ss.qsa_states[ss.qsa_ord0 + ord], &shared_kv_pool, main_kv_slot, ord, main_cs);
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
@@ -7220,8 +7290,8 @@ int main(int argc, char** argv) {
         GpuStage& st = *stages[i];
         const strata::core::OnDevice on(st.dev);
         void* sbuf_s = nullptr;
-        if (cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
-            strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
+        if (cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le, false, gdn_dtype)) != cudaSuccess ||
+            strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le, nullptr, gdn_dtype) == 0) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: the session state failed\n", st.dev);
             return 1;
         }
@@ -7418,14 +7488,14 @@ int main(int argc, char** argv) {
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, /*state_only=*/true);
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, /*state_only=*/true, gdn_dtype);
             if (k == 0) bytes0 = bytes;
             const strata::core::SessionState& rope_src = k == 0 ? ss : stages[k - 1]->ss;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
                 if (cudaMalloc(&buf, bytes) != cudaSuccess ||
-                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, /*share_rope_from=*/&rope_src) == 0) {
+                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, /*share_rope_from=*/&rope_src, gdn_dtype) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -7437,6 +7507,13 @@ int main(int argc, char** argv) {
                     break;
                 }
                 strata::core::session_zero(*u, g, nullptr, nullptr);
+                if (k == 0 && shared_kv_pool.initialized()) {
+                    const int bslot = shared_kv_pool.alloc_slot();
+                    if (bslot >= 0) {
+                        for (int64_t ord = 0; ord < u->qsa_alloc; ++ord)
+                            strata::core::qsa_state_attach_shared_pool(u->qsa_states[u->qsa_ord0 + ord], &shared_kv_pool, bslot, ord, nullptr);
+                    }
+                }
                 bslot_ss[k].push_back(std::move(u));
             }
             cudaDeviceSynchronize();
@@ -8639,7 +8716,7 @@ int main(int argc, char** argv) {
             const int64_t need_b = (((int64_t) at_reserve + prefill_mib) << 20) + mtp_bind + pipe_first + min_slots * blob;
             const int64_t short_mib = std::max<int64_t>(1, (need_b - (int64_t) free_b + (1 << 20) - 1) >> 20);
             const int64_t session_mib =
-                (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers) >> 20);
+                (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers, false, gdn_dtype) >> 20);
             const std::string reserve_tip =
                 o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib
                     ? ", a smaller --vram-reserve-mib (" + std::to_string(o.vram_reserve_mib) + " now; " +
@@ -12638,6 +12715,13 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
+        {
+            const auto sparse_policy = strata::core::default_sparse_gdn_checkpoint_policy();
+            conversations.set_sparse_checkpoint_policy(
+                sparse_policy.enabled, sparse_policy.checkpoint_stride,
+                sparse_policy.max_sparse_checkpoints, sparse_policy.keep_fallback_tip,
+                sparse_policy.min_prefix_tokens);
+        }
         // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the

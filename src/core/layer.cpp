@@ -1,6 +1,7 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
@@ -362,8 +363,16 @@ st_begin(layer, 12, stream);
 if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
                     w_qkv->native_data != nullptr && w_gate->native_data != nullptr)) return false;
 try {
-    if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
-                                       (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
+    if (fused_gdn) {
+        if (b.state_bf16) {
+            fused_gdn_step_norm_regdirect(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS,
+                                          b.y, (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream, /*state_bf16=*/true,
+                                          /*silu=*/false);
+        } else {
+            fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
+                                (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream, /*state_bf16=*/false);
+        }
+    }
     else if (native_gdn_enabled()) native_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
     else gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
 } catch (const std::exception& error) { err = v.name("gdn_out_norm") + ": " + error.what(); return false; }
@@ -574,6 +583,8 @@ namespace {
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
+// Queue 6 Item 6.14: Unified Shared Paged INT8 KV Pool (kv_mode == 3, strictly --kv int8 floor).
+SharedKvPool* g_shared_kv_pool = nullptr;
 
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, but under WSL2 the driver caps what
 // cudaHostAlloc(Mapped) may pin at about 1 GiB in all, while cudaHostRegister of ordinary memory is not capped there:
@@ -741,6 +752,11 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
+    if (g_shared_kv_pool != nullptr && ring_cells <= 0) {
+        p.mode = 3;
+        p.slots = g_shared_kv_pool->total_subpages();
+        return p;
+    }
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
@@ -786,13 +802,70 @@ int64_t qsa_kv_resident_min() {
     }();
     return v;
 }
-uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+uint64_t qsa_kv_host_bytes() {
+    uint64_t total = g_kv_host_bytes;
+    if (g_shared_kv_pool != nullptr) total += g_shared_kv_pool->host_overflow_bytes();
+    return total;
+}
+
+void qsa_set_shared_kv_pool(SharedKvPool* pool) { g_shared_kv_pool = pool; }
+SharedKvPool* qsa_shared_kv_pool() { return g_shared_kv_pool; }
+
+bool qsa_state_attach_shared_pool(QsaState& st, SharedKvPool* pool, int slot, int64_t qsa_layer_ordinal,
+                                  void* stream) {
+    if (pool == nullptr || !pool->initialized() || slot < 0 || qsa_layer_ordinal < 0 ||
+        qsa_layer_ordinal >= pool->n_qsa_layers() || pool->slot_table(slot) == nullptr) {
+        return false;
+    }
+    // Strictly enforce --kv int8 floor for shared paged KV pool (kv_mode == 3).
+    st.kv_mode = 3;
+    st.kv_int8 = true;
+    st.kv_q4 = false;
+    st.kv_hybrid = false;
+    st.kv_rot = g_kv_int8_rot;
+    st.k_pool = nullptr;
+    st.v_pool = nullptr;
+    st.k_q4 = nullptr;
+    st.v_q4 = nullptr;
+    const SharedKvLayerPointers lp = pool->layer_pointers(qsa_layer_ordinal);
+    st.k_q = lp.k_q;
+    st.v_q = lp.v_q;
+    st.k_scale = lp.k_scale;
+    st.v_scale = lp.v_scale;
+    st.shared_kv_pool = pool;
+    st.shared_kv_slot = slot;
+    st.shared_kv_layer_ordinal = qsa_layer_ordinal;
+    st.n_slots = pool->total_subpages();
+    if (int32_t* dev_pt = pool->slot_device_subpage_table_mut(slot)) {
+        st.page_table = dev_pt;
+        st.map.page_table = dev_pt;
+        (void) pool->sync_slot_page_table(slot, stream);
+    } else if (st.page_table != nullptr) {
+        (void) pool->sync_slot_to_device_table(slot, st.page_table, st.n_pages, stream);
+    }
+    return true;
+}
+
+void qsa_state_detach_shared_pool(QsaState& st, bool release_slot) {
+    if (st.shared_kv_pool != nullptr && release_slot && st.shared_kv_slot >= 0) {
+        st.shared_kv_pool->free_slot(st.shared_kv_slot);
+    }
+    if (st.kv_mode == 3) {
+        st.k_q = nullptr;
+        st.v_q = nullptr;
+        st.k_scale = nullptr;
+        st.v_scale = nullptr;
+    }
+    st.shared_kv_pool = nullptr;
+    st.shared_kv_slot = -1;
+    st.shared_kv_layer_ordinal = -1;
+}
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
-    if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
+    if (p.mode != 3 && !(g_kv_elastic && p.mode == 0))   // mode 3 lives in SharedKvPool; elastic in its VMM range
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     n += (uint64_t) p.pages * 4;                                               // page_table
@@ -825,10 +898,29 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_rot = st.kv_q4 || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
+    st.shared_kv_pool = nullptr;
+    st.shared_kv_slot = -1;
+    st.shared_kv_layer_ordinal = -1;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
-    if (g_kv_elastic && p.mode == 0) {
+    if (p.mode == 3) {
+        // Queue 6 Item 6.14: Shared Paged INT8 KV Pool (strictly --kv int8 floor).
+        // Zero per-session contiguous KV allocation; layer pointers and slot subpage table bind via SharedKvPool.
+        st.kv_int8 = true;
+        st.kv_q4 = false;
+        st.kv_hybrid = false;
+        st.kv_rot = g_kv_int8_rot;
+        st.k_pool = nullptr;
+        st.v_pool = nullptr;
+        st.k_q4 = nullptr;
+        st.v_q4 = nullptr;
+        st.k_q = nullptr;
+        st.v_q = nullptr;
+        st.k_scale = nullptr;
+        st.v_scale = nullptr;
+        st.shared_kv_pool = g_shared_kv_pool;
+    } else if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
@@ -919,7 +1011,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
-    if (p.mode != 0) {
+    if (p.mode == 1 || p.mode == 2) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
@@ -976,6 +1068,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     } else if (p.mode == 1) {
         strata::kernels::kv_stream_reset(st.map, nullptr);
+    } else if (p.mode == 3) {
+        cudaMemset(st.page_table, 0xFF, (size_t) pages * sizeof(int32_t));
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
@@ -986,6 +1080,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
+    if (st.kv_mode == 3 && st.shared_kv_pool != nullptr) {
+        // Shared paged INT8 pool: NEVER wipe the shared GPU slab (other active slots live in it).
+        // Release this slot's logical blocks back to the pool and clear only this sequence's indexer state.
+        if (st.shared_kv_slot >= 0) {
+            (void) st.shared_kv_pool->trim_slot(st.shared_kv_slot, 0, stream);
+        }
+        cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
+        cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+        cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+        return;
+    }
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
@@ -1016,6 +1121,23 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     strata::kernels::QsaAttnPools pools;
+    if (st.kv_mode == 3 && st.shared_kv_pool != nullptr) {
+        const int32_t* pt = st.shared_kv_slot >= 0 ? st.shared_kv_pool->slot_device_subpage_table(st.shared_kv_slot) : nullptr;
+        pools.page_table = pt != nullptr ? pt : st.page_table;
+        if (st.k_q != nullptr) {
+            pools.k_q = st.k_q;
+            pools.v_q = st.v_q;
+            pools.k_scale = st.k_scale;
+            pools.v_scale = st.v_scale;
+        } else if (st.shared_kv_layer_ordinal >= 0) {
+            const SharedKvLayerPointers lp = st.shared_kv_pool->layer_pointers(st.shared_kv_layer_ordinal);
+            pools.k_q = lp.k_q;
+            pools.v_q = lp.v_q;
+            pools.k_scale = lp.k_scale;
+            pools.v_scale = lp.v_scale;
+        }
+        return pools;
+    }
     pools.page_table = st.page_table;
     if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
@@ -1026,6 +1148,10 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
+    if (st.kv_mode == 3) {
+        // SharedKvPool reserves and syncs the fixed-address device subpage table on the host before graph launch / prefill.
+        return;
+    }
     if (st.kv_mode != 1) return;
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
@@ -1223,7 +1349,36 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
 // host-scalar wrappers would be correct here today and silently wrong in a graph.
-if (st.kv_hybrid) {
+if (st.kv_mode == 3 && st.shared_kv_pool != nullptr) {
+    // Queue 6 Item 6.14: Shared Paged INT8 KV Pool (strictly --kv int8 floor, CoW-safe on-demand allocation).
+    if (!st.kv_int8 || st.kv_q4 || st.kv_hybrid) {
+        err = "qsa_layer: shared KV pool (kv_mode == 3) enforces strictly INT8 KV";
+        return false;
+    }
+    if (st.shared_kv_slot < 0) {
+        err = "qsa_layer: shared KV pool state has no attached slot";
+        return false;
+    }
+    if (!st.shared_kv_pool->ensure_unique_token(st.shared_kv_slot, pos, stream)) {
+        err = "qsa_layer: shared KV pool failed to reserve/CoW block for pos " + std::to_string(pos);
+        return false;
+    }
+    SharedKvLayerPointers lp{st.k_q, st.v_q, st.k_scale, st.v_scale, nullptr};
+    if (lp.k_q == nullptr && st.shared_kv_layer_ordinal >= 0) {
+        lp = st.shared_kv_pool->layer_pointers(st.shared_kv_layer_ordinal);
+    }
+    const int32_t* active_pt = st.shared_kv_pool->slot_device_subpage_table(st.shared_kv_slot);
+    if (active_pt == nullptr) active_pt = st.page_table;
+    if (!lp.k_q || !lp.v_q || !lp.k_scale || !lp.v_scale || !active_pt) {
+        err = "qsa_layer: shared KV pool layer pointers or subpage table missing";
+        return false;
+    }
+    if (st.kv_rot) {
+        strata::kernels::fwht256_inplace_cuda(b.kcur, g.n_head_kv, stream);
+        strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
+    }
+    kv_append_q8_step(lp.k_q, lp.v_q, lp.k_scale, lp.v_scale, active_pt, st.step, b.kcur, b.vcur, s, stream, nullptr);
+} else if (st.kv_hybrid) {
     // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the
     // output - a mix of rotated values - is rotated back after attention. Each append/gather call folds the
     // unused half's lanes onto the used pool (a bit-identical duplicate write), so no kernel variants exist.
@@ -1284,7 +1439,11 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
         const strata::kernels::QsaAttnPools pools = qsa_attn_pools(st);
         strata::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);
     } else {
-    if (st.kv_hybrid) {
+    if (st.kv_mode == 3 && st.shared_kv_pool != nullptr) {
+        const strata::kernels::QsaAttnPools pools = qsa_attn_pools(st);
+        kv_gather_q8_step(pools.k_q, pools.v_q, pools.k_scale, pools.v_scale, pools.page_table, b.ids, st.step, cap, s,
+                          b.k_scratch, b.v_scratch, stream);
+    } else if (st.kv_hybrid) {
         kv_gather_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, b.ids, st.step, cap, s,
                           b.k_scratch, b.k_scratch, stream);
         strata::kernels::kv_gather_q4_step(st.v_q4, st.v_q4, st.page_table, b.ids, st.step, cap, s,

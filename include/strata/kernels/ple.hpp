@@ -134,4 +134,87 @@ bool ple_block_available();
 /// `head_dim` floats each (160 for Flash-Next, 128 for Qwen4-35B-A3B), on `stream`.
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim = 160);
 
+// ================================ Async Side-Stream Quantized PLE Prefetch & GPU Dequant (6.16) ================
+
+/// Compact on-wire / device-staging format for PLE (Engram) rows.
+enum class PleQuantFormat : uint8_t {
+    IQ4_NL = 0,  ///< 18 B per 32-elem block: 72 B/row (head_dim=128) or 90 B/row (head_dim=160)
+    Q8_0 = 1,    ///< 34 B per 32-elem block: 136 B/row (head_dim=128) or 170 B/row (head_dim=160)
+    BF16 = 2,    ///< 2 B per elem: 256 B/row (head_dim=128) or 320 B/row (head_dim=160)
+};
+
+/// Env gate for async compact quantized PLE upload + GPU dequant (default ON; `STRATA_PLE_ASYNC_QUANT=0` opts out).
+bool ple_async_quant_enabled();
+
+/// Compact byte width of one `head_dim`-wide PLE row for `fmt` (0 if `head_dim` is invalid for `fmt`).
+uint32_t ple_quant_row_bytes(PleQuantFormat fmt, int head_dim);
+
+/// GPU dequantizer for `rows` raw Q8_0 PLE rows (`(head_dim/32)*34` bytes each: 136 B @ 128, 170 B @ 160) -> F32.
+void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim = 160);
+
+/// GPU dequantizer for `rows` raw BF16 PLE rows (`head_dim*2` bytes each) -> F32.
+void ple_bf16_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim = 160);
+
+/// Dispatch GPU dequantizer for `fmt` (`IQ4_NL`, `Q8_0`, or `BF16`).
+void ple_quant_dequant(PleQuantFormat fmt, const uint8_t* raw, int64_t rows, float* out, void* stream,
+                       int head_dim = 160);
+
+/// Fixed-address staging buffers + `cudaEventDisableTiming` event for CUDA-graph-safe async compact PLE upload.
+/// Allocated once at setup (never inside graph capture or the token decode loop) so graph replay reads fresh
+/// compact quantized bytes from the fixed pinned host / device staging addresses without re-capture.
+struct PleQuantStaging {
+    uint8_t* host_raw = nullptr;   ///< pinned host staging buffer (`max_rows * row_bytes`)
+    uint8_t* dev_raw = nullptr;    ///< fixed-address device staging buffer (`max_rows * row_bytes`)
+    void* ready_event = nullptr;   ///< `cudaEvent_t` (`cudaEventDisableTiming`) recorded on aux_stream
+    int64_t max_rows = 0;          ///< capacity in head rows (e.g. `max_tokens * PLE_N_HEADS`)
+    int head_dim = 0;              ///< 160 (Flash-Next) or 128 (Qwen4-35B-A3B)
+    uint32_t row_bytes = 0;        ///< compact bytes per head row (72..320)
+    PleQuantFormat format = PleQuantFormat::IQ4_NL;
+    bool owns_host = false;
+    bool owns_dev = false;
+    bool owns_event = false;
+
+    PleQuantStaging() = default;
+    ~PleQuantStaging() { reset(); }
+    PleQuantStaging(const PleQuantStaging&) = delete;
+    PleQuantStaging& operator=(const PleQuantStaging&) = delete;
+    PleQuantStaging(PleQuantStaging&& o) noexcept;
+    PleQuantStaging& operator=(PleQuantStaging&& o) noexcept;
+
+    /// Allocate fixed-address device staging (+ optional pinned host staging) and ready event outside capture.
+    bool init(int64_t max_rows_cap, int head_dim_val, PleQuantFormat fmt, bool alloc_pinned_host = true);
+    void reset();
+    bool valid() const { return dev_raw != nullptr && max_rows > 0 && row_bytes > 0; }
+    size_t capacity_bytes() const { return (size_t) max_rows * (size_t) row_bytes; }
+};
+
+/// Async compact quantized PLE upload + GPU-side dequant directly into `dev_emb_out` (PLE post-op input buffer).
+///
+/// Transfers compact quantized rows (`72 B/row` IQ4_NL@128, `136 B/row` Q8_0@128, `90 B/row` IQ4_NL@160,
+/// `170 B/row` Q8_0@160) from `host_raw` -> fixed-address `dev_raw_staging` on `aux_stream` (falling back to
+/// `compute_stream` if `aux_stream == nullptr`) and dequantizes on GPU directly into `dev_emb_out` (`rows * head_dim`
+/// floats). Zero allocations, zero host sync, CUDA-graph capture & replay safe.
+///
+/// - If `fork_event != nullptr` and `aux_stream != nullptr && compute_stream != nullptr && aux_stream != compute_stream`:
+///   forks `aux_stream` from `compute_stream` before the H2D copy (for in-graph capture).
+/// - If `ready_event != nullptr`: records `ready_event` on the upload stream after GPU dequant.
+/// - If `join_compute_stream` is true (and `compute_stream != upload_stream` with `ready_event != nullptr`):
+///   immediately enqueues `cudaStreamWaitEvent(compute_stream, ready_event, 0)`; leave false to overlap with
+///   layer 0 and call `ple_wait_async_ready(compute_stream, ready_event)` right before layer 1's `ple_block`.
+/// - Returns false (launches nothing) if `respect_env && !ple_async_quant_enabled()` or arguments are invalid.
+bool ple_upload_and_dequant_async(PleQuantFormat fmt, const uint8_t* host_raw, uint8_t* dev_raw_staging,
+                                  float* dev_emb_out, int64_t rows, int head_dim, void* aux_stream,
+                                  void* compute_stream = nullptr, void* ready_event = nullptr,
+                                  void* fork_event = nullptr, bool join_compute_stream = false,
+                                  bool respect_env = true);
+
+/// Convenience overload backed by `PleQuantStaging` (uses `staging.host_raw`, `staging.dev_raw`, `staging.ready_event`).
+bool ple_upload_and_dequant_async(const PleQuantStaging& staging, int64_t rows, float* dev_emb_out,
+                                  void* aux_stream, void* compute_stream = nullptr,
+                                  void* fork_event = nullptr, bool join_compute_stream = false,
+                                  bool respect_env = true);
+
+/// Enqueue `cudaStreamWaitEvent(compute_stream, ready_event, 0)` before layer 1's `ple_block` consumes `dev_emb_out`.
+void ple_wait_async_ready(void* compute_stream, void* ready_event);
+
 }  // namespace strata::kernels

@@ -83,8 +83,9 @@ struct GdnBuffers {
     uint8_t* y_q8_0 = nullptr;     ///< value_dim, block_q8_0
 
     // the recurrent state, which outlives the call
-    float* state = nullptr;        ///< S * h_v * S
-    float* conv_state = nullptr;   ///< conv_channels * (d_conv-1)
+    float* state = nullptr;        ///< S * h_v * S (F32 or BF16 when state_bf16 is true)
+    float* conv_state = nullptr;   ///< conv_channels * (d_conv-1) (always FP32)
+    bool state_bf16 = false;       ///< true when `state` stores BF16 elements (Queue 6.13)
 };
 
 /// Bytes needed for `b`, 16-byte aligned between regions.
@@ -200,6 +201,8 @@ bool layer_shared_early();
 
 // ================================ the QSA mixer ================================
 
+class SharedKvPool;  // Queue 6 Item 6.14: unified shared paged INT8 KV pool (shared_kv_pool.hpp)
+
 /// THE PERSISTENT STATE OF ONE QSA LAYER FOR ONE SEQUENCE: the KV cache, the indexer's pooled keys, the rope
 /// tables, and the per-token step buffer.  None of it is scratch - it survives every token.
 ///
@@ -233,7 +236,9 @@ struct QsaState {
     /// KV STREAMING (docs/kv-streaming-design.md, `kv_stream.hpp`). `kv_mode` 0: every page in VRAM, identity
     /// table (n_slots == n_pages, no host copy). 1: streamed - the authoritative K/V in `host`, `n_slots` pages
     /// in VRAM, `map` resolves the selection's blocks on device. 2: a ring (the MTP drafter's window) - `n_slots`
-    /// pages at `block % n_slots`, with the host copy for a resume. The pool pointers above point at the slots.
+    /// pages at `block % n_slots`, with the host copy for a resume. 3: shared paged INT8 pool (`SharedKvPool`,
+    /// strictly `--kv int8` floor, zero upfront per-session max_context reservation). The pool pointers above
+    /// point at the slots (or into the unified SharedKvPool GPU slab in mode 3).
     int kv_mode = 0;
     int64_t n_slots = 0;
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
@@ -275,6 +280,12 @@ struct QsaState {
     /// copy and give back the overlap the doorbell protocol exists for.
     int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
+
+    /// Queue 6 Item 6.14: Shared Paged INT8 KV Pool (`kv_mode == 3`, strictly `--kv int8` floor).
+    /// Non-null only when attached to a unified SharedKvPool; all kv_mode 0/1/2 paths stay untouched when null.
+    SharedKvPool* shared_kv_pool = nullptr;
+    int shared_kv_slot = -1;
+    int64_t shared_kv_layer_ordinal = -1;
 };
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
@@ -308,8 +319,18 @@ int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
-/// Pinned host bytes the streamed states hold (their host copies).
+/// Pinned host bytes the streamed states hold (their host copies) plus any pooled host overflow in SharedKvPool.
 uint64_t qsa_kv_host_bytes();
+/// Queue 6 Item 6.14: Unified Shared Paged INT8 KV Pool (`kv_mode == 3`, strictly `--kv int8` floor).
+/// Set before `qsa_state_bytes` / `qsa_state_init` to omit per-session contiguous KV arrays and bind to `pool`.
+/// Pass nullptr to restore standard per-session KV allocation (`kv_mode` 0/1/2).
+void qsa_set_shared_kv_pool(SharedKvPool* pool);
+SharedKvPool* qsa_shared_kv_pool();
+/// Attach an initialized QsaState to a SharedKvPool slot and QSA layer ordinal (strictly INT8).
+bool qsa_state_attach_shared_pool(QsaState& st, SharedKvPool* pool, int slot, int64_t qsa_layer_ordinal,
+                                  void* stream = nullptr);
+/// Detach a QsaState from its SharedKvPool (optionally releasing `st.shared_kv_slot`).
+void qsa_state_detach_shared_pool(QsaState& st, bool release_slot = false);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

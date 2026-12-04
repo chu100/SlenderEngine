@@ -438,13 +438,25 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
 // 8 warps, 2 a sub-partition, may have 255).
 // NORM (step 5: the output norm fused, the FP16 output written here) is not implemented yet; oc_out takes the FP32
 // output as gdn_chunk_scan_kernel writes it.
+// BF16 <-> FP32 boundary conversion for initial/final GDN state S (internal chunk math remains FP32/f16x3).
+// Self-contained (no #include) because gdn_tc.cuh is included inside inner/anonymous namespaces.
+__device__ __forceinline__ float gtc_bf16_to_f32(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+__device__ __forceinline__ uint16_t gtc_f32_to_bf16(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
 template <bool NORM, bool SPLIT = false, int NP = 3, int NTL = 1>
 __global__ void __launch_bounds__(GTC_CW * 32, 1)
 gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
                    const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
                    const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T,
                    const float* __restrict__ zg = nullptr, const float* __restrict__ gamma = nullptr, float eps = 0.0f,
-                   uint16_t* __restrict__ y16 = nullptr, int64_t ld16 = 0) {
+                   uint16_t* __restrict__ y16 = nullptr, int64_t ld16 = 0, bool state_bf16 = false) {
     // NORM (SPLIT only): the output norm of gdn_out_norm_kernel fused: the scan writes the FP16 y16 = o rsqrt(mean(o^2) + eps) gamma
     // sigmoid(z) itself (the sums of squares across the block's 8 warps through shared memory), and not the FP32 o: one pass less
     // over the 24 KB-a-token output.  Another summation order than the kernel's 4 partials (not bitwise).
@@ -515,10 +527,22 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
     // the state slice as S^T fragments: tile j = rows 8j..8j+7; s[j][0] = S[8j + 2tig][c0 + gid], [1] the row after,
     // [2] column + 8, [3] both (64 scalar loads a lane, 32-B runs, once a launch)
     float s[16][4];
+    if (state_bf16) {
+        const uint16_t* state16 = reinterpret_cast<const uint16_t*>(state);
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const float* p = state + (size_t) (8 * j + 2 * tig) * rs + (size_t) vh * S + ca + gid;
-        s[j][0] = p[0]; s[j][1] = p[rs]; s[j][2] = p[8]; s[j][3] = p[rs + 8];
+        for (int j = 0; j < 16; ++j) {
+            const uint16_t* p = state16 + (size_t) (8 * j + 2 * tig) * rs + (size_t) vh * S + ca + gid;
+            s[j][0] = gtc_bf16_to_f32(p[0]);
+            s[j][1] = gtc_bf16_to_f32(p[rs]);
+            s[j][2] = gtc_bf16_to_f32(p[8]);
+            s[j][3] = gtc_bf16_to_f32(p[rs + 8]);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const float* p = state + (size_t) (8 * j + 2 * tig) * rs + (size_t) vh * S + ca + gid;
+            s[j][0] = p[0]; s[j][1] = p[rs]; s[j][2] = p[8]; s[j][3] = p[rs + 8];
+        }
     }
     stage(0, 0, 3);
     const float out_scale = rsqrtf((float) S);
@@ -674,10 +698,22 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 #pragma unroll
             for (int q = 0; q < 4; ++q) s[j][q] *= sOi;
     }
+    if (state_bf16) {
+        uint16_t* state16 = reinterpret_cast<uint16_t*>(state);
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        float* p = state + (size_t) (8 * j + 2 * tig) * rs + (size_t) vh * S + ca + gid;
-        p[0] = s[j][0]; p[rs] = s[j][1]; p[8] = s[j][2]; p[rs + 8] = s[j][3];
+        for (int j = 0; j < 16; ++j) {
+            uint16_t* p = state16 + (size_t) (8 * j + 2 * tig) * rs + (size_t) vh * S + ca + gid;
+            p[0] = gtc_f32_to_bf16(s[j][0]);
+            p[rs] = gtc_f32_to_bf16(s[j][1]);
+            p[8] = gtc_f32_to_bf16(s[j][2]);
+            p[rs + 8] = gtc_f32_to_bf16(s[j][3]);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            float* p = state + (size_t) (8 * j + 2 * tig) * rs + (size_t) vh * S + ca + gid;
+            p[0] = s[j][0]; p[rs] = s[j][1]; p[8] = s[j][2]; p[rs + 8] = s[j][3];
+        }
     }
 }
 #endif   // !__HIPCC__

@@ -3143,4 +3143,113 @@ void qsa_block_scores_long(const float* pooled, const float* dead, const float* 
     qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
 }
 
+namespace {
+
+constexpr int SHARE_TAIL_T = 256;
+
+__global__ void __launch_bounds__(SHARE_TAIL_T) qsa_share_selection_tail_kernel(int32_t* __restrict__ ids,
+                                                                                const int32_t* __restrict__ steps,
+                                                                                int64_t cap) {
+    const int64_t r = (int64_t) blockIdx.x + 1;   // target row 1..n_q-1 of the contiguous speculative chain
+    const int32_t* st0 = steps;
+    const int32_t* str = steps + r * kStepCount;
+    const int64_t pos0 = (int64_t) __ldg(st0 + kStepPos);
+    const int64_t w0 = (int64_t) __ldg(st0 + kStepWidth);
+    const int64_t pos_r = (int64_t) __ldg(str + kStepPos);
+    const int64_t n_kv_r = (int64_t) __ldg(str + kStepNKv);
+    const int64_t wr = (int64_t) __ldg(str + kStepWidth);
+    const int32_t* src = ids;
+    int32_t* dst = ids + r * cap;
+    const int t = threadIdx.x;
+    if (wr <= 0) return;
+    if (n_kv_r <= wr) {
+        // Short context (seq_len <= topk): exact identity [0..n_kv_r-1]
+        for (int64_t j = t; j < n_kv_r; j += SHARE_TAIL_T) dst[j] = (int32_t) j;
+        return;
+    }
+    // Long context (seq_len > topk): reuse row 0's selected indices (preserving front attention sinks and recent
+    // local tokens up to pos0) and append all newly added causal positions pos0 + 1 .. pos_r.
+    int64_t n_new = pos_r - pos0;
+    if (n_new < 0) n_new = 0;
+    if (n_new > wr) n_new = wr;
+    const int64_t keep = wr - n_new;
+    const int64_t drop = w0 > keep ? (w0 - keep) : 0;
+    const int64_t sink = keep < 64 ? keep : 64;
+    const int64_t last0 = w0 > 0 ? (w0 - 1) : 0;
+    for (int64_t j = t; j < wr; j += SHARE_TAIL_T) {
+        int32_t val;
+        if (j < sink) {
+            val = __ldg(src + (j <= last0 ? j : last0));
+        } else if (j < keep) {
+            const int64_t si = j + drop;
+            val = __ldg(src + (si <= last0 ? si : last0));
+        } else {
+            val = (int32_t) (pos0 + 1 + (j - keep));
+        }
+        dst[j] = val;
+    }
+}
+
+constexpr int TRANSLATE_T = 256;
+
+__global__ void __launch_bounds__(TRANSLATE_T) qsa_translate_slots_kernel(const int32_t* __restrict__ ids,
+                                                                          const int32_t* __restrict__ page_table,
+                                                                          const int32_t* __restrict__ steps,
+                                                                          int64_t cap, int n_kv_heads, int page_size,
+                                                                          int page_shift,
+                                                                          int32_t* __restrict__ phys_slots) {
+    const int64_t qi = (int64_t) blockIdx.y;
+    const int64_t j = (int64_t) blockIdx.x * TRANSLATE_T + threadIdx.x;
+    if (j >= cap) return;
+    const int width = __ldg(steps + qi * kStepCount + kStepWidth);
+    if (j >= width) return;
+    const int cell = __ldg(ids + qi * cap + j);
+    int pg_idx, pg_off;
+    if (page_shift >= 0) {
+        pg_idx = cell >> page_shift;
+        pg_off = cell & (page_size - 1);
+    } else {
+        pg_idx = cell / page_size;
+        pg_off = cell % page_size;
+    }
+    const int32_t page = __ldg(page_table + pg_idx);
+    phys_slots[qi * cap + j] =
+        (page >= 0) ? (int32_t) ((int64_t) page * n_kv_heads * page_size + pg_off) : -1;
+}
+
+}  // namespace
+
+void qsa_share_selection_tail(int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, void* stream) {
+    if (n_q <= 1 || !ids || !steps || cap <= 0) return;
+    qsa_share_selection_tail_kernel<<<(unsigned) (n_q - 1), SHARE_TAIL_T, 0, (cudaStream_t) stream>>>(ids, steps, cap);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_share_selection_tail: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void qsa_translate_slots(const int32_t* ids, const int32_t* page_table, const int32_t* steps, int64_t n_q,
+                         int64_t cap, const QsaShapes& s, int32_t* phys_slots, void* stream) {
+    if (n_q <= 0 || cap <= 0) return;
+    if (!ids || !page_table || !steps || !phys_slots || s.page_size <= 0 || s.n_head_kv <= 0) {
+        std::fprintf(stderr, "qsa_translate_slots: missing buffers or invalid geometry\n");
+        std::exit(1);
+    }
+    const int ps = (int) s.page_size;
+    int shift = -1;
+    if ((ps & (ps - 1)) == 0) {
+        shift = 0;
+        for (int v = ps; v > 1; v >>= 1) ++shift;
+    }
+    const dim3 grid((unsigned) ((cap + TRANSLATE_T - 1) / TRANSLATE_T), (unsigned) n_q);
+    qsa_translate_slots_kernel<<<grid, TRANSLATE_T, 0, (cudaStream_t) stream>>>(
+        ids, page_table, steps, cap, (int) s.n_head_kv, ps, shift, phys_slots);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_translate_slots: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 }  // namespace strata::kernels

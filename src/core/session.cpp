@@ -32,14 +32,6 @@ constexpr uint64_t SESSION_STATE_ALIGN = 256;
 
 uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 
-/// The floats one GDN layer's recurrent + conv state needs.  `gdn_buffers_bytes` carves them for ONE layer and
-/// `GdnBuffers::state`/`conv_state` point INTO that carve, so a session with 36 GDN layers has to give each one
-/// its own - they cannot share, because the recurrence is the whole point.
-uint64_t gdn_state_floats(const ModelGeometry& g) {
-    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-           (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
-}
-
 }  // namespace
 
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
@@ -49,7 +41,7 @@ static uint64_t ple_hist_bytes(const ModelGeometry& g) {
 }
 
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
-                       bool state_only) {
+                       bool state_only, GdnStateDtype gdn_dtype) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
@@ -58,9 +50,10 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const int64_t q_n_range = std::max<int64_t>(q_hi - q_lo, 0);
     const int64_t q_n = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    const uint64_t gdn_row_bytes = gdn_layer_state_bytes(g, gdn_dtype);
     if (state_only) {
         uint64_t n = 0;
-        n += align_up((uint64_t) gdn_n * gdn_state_floats(g) * 4, SESSION_STATE_ALIGN);
+        n += align_up((uint64_t) gdn_n * gdn_row_bytes, SESSION_STATE_ALIGN);
         if (g.n_qsa_layers() > 0)
             n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false), SESSION_STATE_ALIGN);
         n += align_up((uint64_t) g.hc * (uint64_t) g.n_embd * sizeof(float), SESSION_STATE_ALIGN);
@@ -69,7 +62,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     }
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
-    n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+    n += (uint64_t) gdn_n * gdn_row_bytes;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
@@ -81,7 +74,8 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi, const SessionState* share_rope_from) {
+                      int64_t layer_lo, int64_t layer_hi, const SessionState* share_rope_from,
+                      GdnStateDtype gdn_dtype) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -108,12 +102,14 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
+    s.gdn_state_dtype = gdn_dtype;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_n_range = std::max<int64_t>(layer_hi / I - layer_lo / I, 0);
     s.qsa_ord0 = layer_lo / I;
     s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
     s.gdn_ord0 = layer_lo - layer_lo / I;
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    const uint64_t gdn_row_bytes = gdn_layer_state_bytes(g, gdn_dtype);
 
     if (state_only) {
         s.gdn = GdnBuffers{};
@@ -124,7 +120,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         s.block = BlockBuffers{};
         s.block_arena = nullptr;
 
-        s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+        s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_row_bytes);
         const uint64_t rest = qsa_state_bytes(g, max_cells, false);
         s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
         s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
@@ -139,7 +135,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     }
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
-    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_row_bytes);
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
@@ -211,9 +207,9 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
             cudaMemsetAsync(s.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
         }
     }
-    // every owned GDN layer's recurrence and conv history
+    // every owned GDN layer's recurrence (F32 or BF16) and FP32 conv history
     if (s.gdn_state != nullptr && s.gdn_alloc > 0)
-        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * (size_t) gdn_layer_state_bytes(g, s.gdn_state_dtype), cs);
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
@@ -235,8 +231,10 @@ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     if (is_qsa_layer(g, layer)) return;
     int64_t gdn_index = 0;
     for (int64_t l = 0; l < layer; ++l) if (!is_qsa_layer(g, l)) ++gdn_index;
-    s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
-    s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const int64_t local_idx = gdn_index - s.gdn_ord0;
+    s.gdn.state = reinterpret_cast<float*>(s.gdn_layer_state_ptr(g, local_idx));
+    s.gdn.conv_state = s.gdn_layer_conv_ptr(g, local_idx);
+    s.gdn.state_bf16 = s.gdn_state_is_bf16();
 }
 
 /// The per-token staging every QSA layer's captured H2D reads FROM.  Must run before each replay: the graphs
@@ -863,8 +861,8 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
         // shared scratch at the right slice before each call.  Sharing one state across 36 layers would make
         // every layer start from the previous layer's recurrence, which produces a perfectly finite answer.
         if (!is_qsa_layer(g, l)) {
-            s.gdn.state = s.gdn_state + (size_t) gdn_index * gdn_state_floats(g);
-            s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            s.gdn.state = reinterpret_cast<float*>(s.gdn_layer_state_ptr(g, gdn_index));
+            s.gdn.conv_state = s.gdn_layer_conv_ptr(g, gdn_index);
             ++gdn_index;
         }
 

@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace strata::kernels {
 namespace {
@@ -461,6 +462,251 @@ void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* strea
         ple_iq4nl_dequant_kernel<128><<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, out);
     else
         ple_iq4nl_dequant_kernel_rt<<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, head_dim, (head_dim / 32) * 18, out);
+}
+
+// ================================ Async Side-Stream Quantized PLE Prefetch & GPU Dequant (6.16) ================
+namespace {
+
+// Q8_0 block: 2-byte FP16 scale `d` + 32 signed int8 values = 34 bytes per 32 elements.
+// Bitwise identical to `strata::dequantize_q8_0` (`out[j] = d * (float) qs[j]`).
+template <int HeadDim>
+__global__ void ple_q8_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
+    constexpr int RowBytes = (HeadDim / 32) * 34;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t r = i / HeadDim;
+    const int e = (int) (i - r * HeadDim), b = e >> 5, j = e & 31;
+    const uint8_t* blk = raw + r * RowBytes + b * 34;
+    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    out[i] = d * (float) (int8_t) blk[2 + j];
+}
+
+__global__ void ple_q8_0_dequant_kernel_rt(const uint8_t* __restrict__ raw, int64_t n, int head_dim,
+                                           int row_bytes, float* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t r = i / head_dim;
+    const int e = (int) (i - r * head_dim), b = e >> 5, j = e & 31;
+    const uint8_t* blk = raw + r * row_bytes + b * 34;
+    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    out[i] = d * (float) (int8_t) blk[2 + j];
+}
+
+__global__ void ple_bf16_dequant_kernel(const uint16_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = __uint_as_float((uint32_t) raw[i] << 16);
+}
+
+}  // namespace
+
+bool ple_async_quant_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_ASYNC_QUANT");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+uint32_t ple_quant_row_bytes(PleQuantFormat fmt, int head_dim) {
+    if (head_dim <= 0) return 0;
+    switch (fmt) {
+        case PleQuantFormat::IQ4_NL:
+            return (head_dim % 32) == 0 ? (uint32_t) ((head_dim / 32) * 18) : 0u;
+        case PleQuantFormat::Q8_0:
+            return (head_dim % 32) == 0 ? (uint32_t) ((head_dim / 32) * 34) : 0u;
+        case PleQuantFormat::BF16:
+            return (uint32_t) (head_dim * 2);
+    }
+    return 0u;
+}
+
+void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim) {
+    if (head_dim <= 0 || (head_dim % 32) != 0)
+        throw std::invalid_argument("ple_q8_0_dequant: head_dim must be a positive multiple of 32");
+    const int64_t n = rows * (int64_t) head_dim;
+    if (n <= 0) return;
+    const unsigned grid = (unsigned) ((n + 255) / 256);
+    if (head_dim == 160)
+        ple_q8_0_dequant_kernel<160><<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    else if (head_dim == 128)
+        ple_q8_0_dequant_kernel<128><<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    else
+        ple_q8_0_dequant_kernel_rt<<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, head_dim, (head_dim / 32) * 34, out);
+    ck(cudaGetLastError(), "ple_q8_0_dequant launch");
+}
+
+void ple_bf16_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim) {
+    if (head_dim <= 0)
+        throw std::invalid_argument("ple_bf16_dequant: head_dim must be positive");
+    const int64_t n = rows * (int64_t) head_dim;
+    if (n <= 0) return;
+    const unsigned grid = (unsigned) ((n + 255) / 256);
+    ple_bf16_dequant_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const uint16_t*>(raw), n, out);
+    ck(cudaGetLastError(), "ple_bf16_dequant launch");
+}
+
+void ple_quant_dequant(PleQuantFormat fmt, const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim) {
+    switch (fmt) {
+        case PleQuantFormat::IQ4_NL:
+            ple_iq4nl_dequant(raw, rows, out, stream, head_dim);
+            ck(cudaGetLastError(), "ple_iq4nl_dequant launch");
+            return;
+        case PleQuantFormat::Q8_0:
+            ple_q8_0_dequant(raw, rows, out, stream, head_dim);
+            return;
+        case PleQuantFormat::BF16:
+            ple_bf16_dequant(raw, rows, out, stream, head_dim);
+            return;
+    }
+    throw std::invalid_argument("ple_quant_dequant: unsupported PleQuantFormat");
+}
+
+PleQuantStaging::PleQuantStaging(PleQuantStaging&& o) noexcept {
+    *this = std::move(o);
+}
+
+PleQuantStaging& PleQuantStaging::operator=(PleQuantStaging&& o) noexcept {
+    if (this != &o) {
+        reset();
+        host_raw = o.host_raw;
+        dev_raw = o.dev_raw;
+        ready_event = o.ready_event;
+        max_rows = o.max_rows;
+        head_dim = o.head_dim;
+        row_bytes = o.row_bytes;
+        format = o.format;
+        owns_host = o.owns_host;
+        owns_dev = o.owns_dev;
+        owns_event = o.owns_event;
+        o.host_raw = nullptr;
+        o.dev_raw = nullptr;
+        o.ready_event = nullptr;
+        o.max_rows = 0;
+        o.head_dim = 0;
+        o.row_bytes = 0;
+        o.owns_host = false;
+        o.owns_dev = false;
+        o.owns_event = false;
+    }
+    return *this;
+}
+
+bool PleQuantStaging::init(int64_t max_rows_cap, int head_dim_val, PleQuantFormat fmt, bool alloc_pinned_host) {
+    reset();
+    const uint32_t rb = ple_quant_row_bytes(fmt, head_dim_val);
+    if (max_rows_cap <= 0 || rb == 0) return false;
+    const size_t bytes = (size_t) max_rows_cap * (size_t) rb;
+
+    uint8_t* d_ptr = nullptr;
+    if (cudaMalloc((void**) &d_ptr, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    uint8_t* h_ptr = nullptr;
+    if (alloc_pinned_host) {
+        if (cudaMallocHost((void**) &h_ptr, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            cudaFree(d_ptr);
+            return false;
+        }
+    }
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        if (h_ptr) cudaFreeHost(h_ptr);
+        cudaFree(d_ptr);
+        return false;
+    }
+    host_raw = h_ptr;
+    dev_raw = d_ptr;
+    ready_event = ev;
+    max_rows = max_rows_cap;
+    head_dim = head_dim_val;
+    row_bytes = rb;
+    format = fmt;
+    owns_host = (h_ptr != nullptr);
+    owns_dev = true;
+    owns_event = true;
+    return true;
+}
+
+void PleQuantStaging::reset() {
+    if (owns_event && ready_event) cudaEventDestroy(static_cast<cudaEvent_t>(ready_event));
+    if (owns_host && host_raw) cudaFreeHost(host_raw);
+    if (owns_dev && dev_raw) cudaFree(dev_raw);
+    host_raw = nullptr;
+    dev_raw = nullptr;
+    ready_event = nullptr;
+    max_rows = 0;
+    head_dim = 0;
+    row_bytes = 0;
+    owns_host = false;
+    owns_dev = false;
+    owns_event = false;
+}
+
+bool ple_upload_and_dequant_async(PleQuantFormat fmt, const uint8_t* host_raw, uint8_t* dev_raw_staging,
+                                  float* dev_emb_out, int64_t rows, int head_dim, void* aux_stream,
+                                  void* compute_stream, void* ready_event, void* fork_event,
+                                  bool join_compute_stream, bool respect_env) {
+    if (respect_env && !ple_async_quant_enabled()) return false;
+    if (!host_raw || !dev_raw_staging || !dev_emb_out || rows <= 0) return false;
+    const uint32_t rb = ple_quant_row_bytes(fmt, head_dim);
+    if (rb == 0) return false;
+
+    void* upload_void = aux_stream != nullptr ? aux_stream : compute_stream;
+    cudaStream_t upload_st = static_cast<cudaStream_t>(upload_void);
+    cudaStream_t comp_st = static_cast<cudaStream_t>(compute_stream);
+    const bool separate_streams = (aux_stream != nullptr && compute_stream != nullptr && aux_stream != compute_stream);
+
+    // Optional in-graph fork so stream capture tracks the side-stream dependency edge cleanly.
+    if (separate_streams && fork_event != nullptr) {
+        cudaEvent_t fev = static_cast<cudaEvent_t>(fork_event);
+        if (cudaEventRecord(fev, comp_st) != cudaSuccess || cudaStreamWaitEvent(upload_st, fev, 0) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+    }
+
+    const size_t bytes = (size_t) rows * (size_t) rb;
+    if (cudaMemcpyAsync(dev_raw_staging, host_raw, bytes, cudaMemcpyHostToDevice, upload_st) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+
+    ple_quant_dequant(fmt, dev_raw_staging, rows, dev_emb_out, upload_void, head_dim);
+
+    if (ready_event != nullptr) {
+        cudaEvent_t rev = static_cast<cudaEvent_t>(ready_event);
+        if (cudaEventRecord(rev, upload_st) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (join_compute_stream && separate_streams) {
+            if (cudaStreamWaitEvent(comp_st, rev, 0) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool ple_upload_and_dequant_async(const PleQuantStaging& staging, int64_t rows, float* dev_emb_out,
+                                  void* aux_stream, void* compute_stream, void* fork_event,
+                                  bool join_compute_stream, bool respect_env) {
+    if (!staging.valid() || !staging.host_raw || rows <= 0 || rows > staging.max_rows) return false;
+    return ple_upload_and_dequant_async(staging.format, staging.host_raw, staging.dev_raw, dev_emb_out, rows,
+                                        staging.head_dim, aux_stream, compute_stream, staging.ready_event,
+                                        fork_event, join_compute_stream, respect_env);
+}
+
+void ple_wait_async_ready(void* compute_stream, void* ready_event) {
+    if (!compute_stream || !ready_event) return;
+    ck(cudaStreamWaitEvent(static_cast<cudaStream_t>(compute_stream), static_cast<cudaEvent_t>(ready_event), 0),
+       "ple_wait_async_ready");
 }
 
 }  // namespace strata::kernels

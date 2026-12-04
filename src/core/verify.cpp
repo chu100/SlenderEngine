@@ -10,6 +10,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -335,6 +336,27 @@ inline int64_t select_long_at() {
         return v != nullptr && v[0] != 0 ? (int64_t) std::atoll(v) : (int64_t) 65536;
     }();
     return at;
+}
+// Queue 6.15 (STRATA_QSA_MTP_SHARE, default ON = 1, =0 opts out): share row 0's QSA top-k KV selection across rows
+// 1..n-1 of the SAME contiguous speculative verify chain (appending newly added causal positions pos_0+1..pos_0+r;
+// exact identity when seq_len <= topk), skipping redundant indexer GEMV + top-k sort on rows 1..n-1.
+// In batched verify (--batch-mtp), sharing is strictly restricted to contiguous rows belonging to the SAME slot.
+inline bool qsa_mtp_share_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_MTP_SHARE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+// Queue 6.15 (STRATA_QSA_PRETRANSLATE, default ON = 1, =0 opts out): translate selected logical cell IDs through the
+// page table once per QSA layer (qsa_translate_slots) before decode attention so attention avoids redundant per-head
+// and per-split page-table indirections.
+inline bool qsa_pretranslate_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_PRETRANSLATE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
 }
 // 143-amdk: STRATA_QFUSE_HC - only the hyper-connection read writes its consumer's q8_1 image (not the GDN recurrence): gfx12 default (=0 / 1 forces off / on)
 inline bool g_qfuse_hc() {
@@ -1308,6 +1330,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         idx_raw_L_ = b.take<float>(nQ * T * ID); qidx_ = b.take<float>(T * IQ * ID);
         scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+        phys_slots_ = b.take<int32_t>(T * (uint64_t) cap_);
         if (select_long_on() && strata::kernels::qsa_topk_multi_scratch_ints(T) > 0)   // STRATA_SELECT_LONG only
             topk_scratch_ = b.take<int32_t>((uint64_t) strata::kernels::qsa_topk_multi_scratch_ints(T));
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
@@ -1927,8 +1950,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     !native_of(wout, v.name("ssm_out.weight"), err))
                     return false;
                 const int64_t gi = gdn_idx[(size_t) l];
-                float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                float* state = reinterpret_cast<float*>(ss.gdn_layer_state_ptr(g, gi - ss.gdn_ord0));
+                float* conv = ss.gdn_layer_conv_ptr(g, gi - ss.gdn_ord0);
+                const bool gdn_bf16 = ss.gdn_state_is_bf16();
                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
@@ -1979,8 +2003,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
-                                    (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        float* cx = sx.gdn_layer_conv_ptr(g, gi - sx.gdn_ord0);
                         if (fits && ca.n_groups < strata::kernels::kGdnMaxGroups) {
                             ca.conv_state[ca.n_groups] = cx;
                             ca.row0[ca.n_groups] = first;
@@ -2002,8 +2025,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             const int first = t;
                             while (t < te && brow_[t] == brow_[first]) ++t;
                             SessionState& sx = slot_ss(first);
-                            const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
-                                              (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                            const float* cx = sx.gdn_layer_conv_ptr(g, gi - sx.gdn_ord0);
                             gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
                                               hb + (size_t) first * C, (int) C, (int) (2 * HK), EPS, t - first, cs, 0,
                                               keep_rows);
@@ -2047,29 +2069,31 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        gg.state[gg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                        gg.state[gg.n] = reinterpret_cast<float*>(sx.gdn_layer_state_ptr(g, gi - sx.gdn_ord0));
                         gg.first[gg.n] = first;
                         gg.ntok[gg.n] = t - first;
                         gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // STRATA_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
                         ++gg.n;
                     }
                     strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
-                                                          y_, (int) HK, (int) HV, keep_rows, cs);
+                                                          y_, (int) HK, (int) HV, keep_rows, cs, gdn_bf16);
                 } else
                 if (batch_rec_) {   // each slot's recurrence over its own proposed-token group
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        float* stx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                        float* stx = reinterpret_cast<float*>(sx.gdn_layer_state_ptr(g, gi - sx.gdn_ord0));
                         gdn_step_norm_multi(stx, hb + (size_t) first * C, (int) C, gate + (size_t) first * HV,
                                             beta + (size_t) first * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
-                                            (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
+                                            (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0, nullptr,
+                                            sx.gdn_state_is_bf16());
                     }
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr,
+                                    gdn_bf16);
                 stamp(l, 6, grp);
                 // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
@@ -2121,6 +2145,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return e == nullptr || std::atoi(e) != 0;
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
+                // Queue 6.15 (STRATA_QSA_MTP_SHARE): reuse row 0's QSA selection (+ newly appended causal window
+                // positions) across rows 1..n-1 of a contiguous speculative chain of the same sequence/slot.
+#if !defined(STRATA_GPU_METAL)
+                const bool mtp_share = !batch_rec_ && n >= 2 && qsa_mtp_share_on();
+                bool batch_mtp_share = false;
+                if (batch_rec_ && qsa_mtp_share_on()) {
+                    for (int t = tb + 1; t < te; ++t) {
+                        if (brow_[t] == brow_[t - 1]) { batch_mtp_share = true; break; }
+                    }
+                }
+#else
+                const bool mtp_share = false;
+                const bool batch_mtp_share = false;
+#endif
                 if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
@@ -2134,9 +2172,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
                     if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
                     fork(1);
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
-                                              IQ * ID, N, IQ * ID, n, df_side_[1]);
-                    norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+                    if (mtp_share) {
+                        bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                            (int) N, (int) (IQ * ID), df_side_[1]);
+                        norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID, pos_ + tb * NH, df_side_[1]);
+                    } else {
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                                  IQ * ID, N, IQ * ID, n, df_side_[1]);
+                        norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+                    }
                 }
                 // STRATA_SIDE_MIXER=1 / =2 (fork Eddoursul 34a35db + b063c13): the indexer's key projection,
                 // the tail's snapshot, its keys appended, its query projection, norm and RoPE, the block scores and the
@@ -2218,7 +2262,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 };
                 auto idx_query = [&](cudaStream_t ns) {
-                    if (qb) {
+                    if (mtp_share) {
+                        // Only anchor row tb runs the indexer Q projection + norm/RoPE; rows tb+1..te-1 share its selection
+                        float* qx = qidx_ + tb * IQ * ID;
+                        bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) wiq->data, qx, (int) N, (int) (IQ * ID), ns);
+                        norm_rope_s(qx, wiqn, (int) IQ, (int) ID, pos_ + tb * NH, ns);
+                    } else if (batch_mtp_share) {
+                        // Batched MTP: only the anchor row of each contiguous same-slot group runs indexer Q
+                        for (int t = tb; t < te; ++t) {
+                            if (t > tb && brow_[t] == brow_[t - 1]) continue;
+                            float* qx = qidx_ + t * IQ * ID;
+                            bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wiq->data, qx, (int) N, (int) (IQ * ID), ns);
+                            norm_rope_s(qx, wiqn, (int) IQ, (int) ID, pos_ + t * NH, ns);
+                        }
+                    } else if (qb) {
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
                                                   N, IQ * ID, n, ns);
                         norm_rope_s(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, ns);
@@ -2230,17 +2287,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                 };
                 auto idx_select = [&](cudaStream_t ns) {
+                    const int64_t n_sel = mtp_share ? 1 : n;
                     if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
-                        qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
+                        qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_sel,
                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
-                        qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
+                        qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_sel, max_blocks_,
                                             cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
-                        return;
+                    } else {
+                        qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_sel,
+                                         max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns);
+                        qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_sel, max_blocks_, cap_,
+                                       s, sel_ + (size_t) tb * cap_, ns);
                     }
-                    qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
-                                     s, scores_ + (size_t) tb * max_blocks_, ns);
-                    qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
-                                   sel_ + (size_t) tb * cap_, ns);
+#if !defined(STRATA_GPU_METAL)
+                    if (mtp_share)
+                        qsa_share_selection_tail(sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, ns);
+#endif
                 };
                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
@@ -2472,6 +2534,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }();
                 bool rows_ok = batch_rec_ && attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
+                auto batch_mtp_select = [&](cudaStream_t ns, bool resolve_kv) {
+                    // Share selection strictly within each contiguous same-slot chain [first, t), never across slots.
+                    for (int t = tb; t < te;) {
+                        const int first = t;
+                        while (t < te && brow_[t] == brow_[first]) ++t;
+                        const int len = t - first;
+                        const QsaState& sx = slot_ss(first).qsa_states[qi];
+                        qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + first * IQ * ID, step_ + first * kStepCount, 1,
+                                         max_blocks_, s, scores_ + (size_t) first * max_blocks_, ns);
+                        qsa_block_topk(scores_ + (size_t) first * max_blocks_, step_ + first * kStepCount, 1, max_blocks_, cap_,
+                                       s, sel_ + (size_t) first * cap_, ns);
+#if !defined(STRATA_GPU_METAL)
+                        if (len >= 2)
+                            qsa_share_selection_tail(sel_ + (size_t) first * cap_, step_ + first * kStepCount, len, cap_, ns);
+#endif
+                        if (resolve_kv)
+                            qsa_kv_resolve(sx, *g_, sel_ + (size_t) first * cap_, step_ + first * kStepCount, len, cap_, ns);
+                    }
+                };
                 if (rows_ok) {
                     const int n_rows = te - tb;
                     strata::kernels::QsaScoreRows sr;
@@ -2483,10 +2564,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         sr.dead[t - tb] = sx.idx_dead;
                         pr.p[t - tb] = qsa_attn_pools(sx);
                     }
-                    qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
-                                          scores_ + (size_t) tb * max_blocks_, cs);
-                    qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows, max_blocks_, cap_,
-                                   s, sel_ + (size_t) tb * cap_, cs);
+                    if (batch_mtp_share) {
+                        batch_mtp_select(cs, false);
+                    } else {
+                        qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
+                                              scores_ + (size_t) tb * max_blocks_, cs);
+                        qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows, max_blocks_, cap_,
+                                       s, sel_ + (size_t) tb * cap_, cs);
+                    }
                     if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
@@ -2496,6 +2581,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                attn_ + tb * NH * HD, n_rows, cs);
                 } else
                 if (batch_rec_ && g_qsa_slots && !streamed) {
+                    if (batch_mtp_share) batch_mtp_select(cs, false);
                     // the rows' block scores, top-k and attention, up to 8 rows per launch.  The rows only read
                     // their slots' keys and K/V here and write their own scores/sel/scratch/attn rows, so running
                     // each step for all rows before the next is the per-row loop's result
@@ -2510,21 +2596,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             dead[i] = sx.idx_dead;
                             px.p[i] = qsa_attn_pools(sx);
                         }
-                        // a launcher that would not run the per-row call's kernel launches nothing: per-row calls.
-                        // qsa_block_scores_slots takes at most 8 rows per launch (qsa_select.cu MQ = 8), so chunk by 8
-                        // while top-k and qsa_decode_attn_slots run all m <= kQsaAttnMaxSlots (16) rows in one launch.
-                        for (int s0 = 0; s0 < m; s0 += 8) {
-                            const int sm = std::min(m - s0, 8);
-                            if (!qsa_block_scores_slots(pooled + s0, dead + s0, qidx_ + (t0 + s0) * IQ * ID,
-                                                        step_ + (t0 + s0) * kStepCount, sm, max_blocks_, s,
-                                                        scores_ + (size_t) (t0 + s0) * max_blocks_, cs))
-                                for (int t = t0 + s0; t < t0 + s0 + sm; ++t)
-                                    qsa_block_scores(pooled[t - t0], dead[t - t0], qidx_ + t * IQ * ID,
-                                                     step_ + t * kStepCount, 1, max_blocks_, s,
-                                                     scores_ + (size_t) t * max_blocks_, cs);
+                        if (!batch_mtp_share) {
+                            // a launcher that would not run the per-row call's kernel launches nothing: per-row calls.
+                            // qsa_block_scores_slots takes at most 8 rows per launch (qsa_select.cu MQ = 8), so chunk by 8
+                            // while top-k and qsa_decode_attn_slots run all m <= kQsaAttnMaxSlots (16) rows in one launch.
+                            for (int s0 = 0; s0 < m; s0 += 8) {
+                                const int sm = std::min(m - s0, 8);
+                                if (!qsa_block_scores_slots(pooled + s0, dead + s0, qidx_ + (t0 + s0) * IQ * ID,
+                                                            step_ + (t0 + s0) * kStepCount, sm, max_blocks_, s,
+                                                            scores_ + (size_t) (t0 + s0) * max_blocks_, cs))
+                                    for (int t = t0 + s0; t < t0 + s0 + sm; ++t)
+                                        qsa_block_scores(pooled[t - t0], dead[t - t0], qidx_ + t * IQ * ID,
+                                                         step_ + t * kStepCount, 1, max_blocks_, s,
+                                                         scores_ + (size_t) t * max_blocks_, cs);
+                            }
+                            qsa_block_topk(scores_ + (size_t) t0 * max_blocks_, step_ + t0 * kStepCount, m, max_blocks_,
+                                           cap_, s, sel_ + (size_t) t0 * cap_, cs);
                         }
-                        qsa_block_topk(scores_ + (size_t) t0 * max_blocks_, step_ + t0 * kStepCount, m, max_blocks_,
-                                       cap_, s, sel_ + (size_t) t0 * cap_, cs);
                         if (t0 == tb && side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                             err = "verify: the queries' branch could not join";
                             return false;
@@ -2544,17 +2632,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
-                    for (int t = tb; t < te; ++t) {
-                        const QsaState& sx = slot_ss(t).qsa_states[qi];
-                        qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + t * IQ * ID, step_ + t * kStepCount, 1,
-                                         max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
-                        qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_ + t * kStepCount, 1, max_blocks_, cap_, s,
-                                       sel_ + (size_t) t * cap_, cs);
-                        qsa_kv_resolve(sx, *g_, sel_ + (size_t) t * cap_, step_ + t * kStepCount, 1, cap_, cs);
-                        const QsaAttnPools px = qsa_attn_pools(sx);
-                        qsa_decode_attn_batch(qcur_ + t * NH * HD, px, sel_ + (size_t) t * cap_, step_ + t * kStepCount,
-                                              cap_, s, attn_scratch_ + (size_t) t * attn_scratch_floats_,
-                                              attn_ + t * NH * HD, 1, cs);
+                    if (batch_mtp_share) {
+                        batch_mtp_select(cs, true);
+                        for (int t = tb; t < te;) {
+                            const int first = t;
+                            while (t < te && brow_[t] == brow_[first]) ++t;
+                            const int len = t - first;
+                            const QsaState& sx = slot_ss(first).qsa_states[qi];
+                            const QsaAttnPools px = qsa_attn_pools(sx);
+                            qsa_decode_attn_batch(qcur_ + first * NH * HD, px, sel_ + (size_t) first * cap_,
+                                                  step_ + first * kStepCount, cap_, s,
+                                                  attn_scratch_ + (size_t) first * attn_scratch_floats_,
+                                                  attn_ + first * NH * HD, len, cs);
+                        }
+                    } else {
+                        for (int t = tb; t < te; ++t) {
+                            const QsaState& sx = slot_ss(t).qsa_states[qi];
+                            qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + t * IQ * ID, step_ + t * kStepCount, 1,
+                                             max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
+                            qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_ + t * kStepCount, 1, max_blocks_, cap_, s,
+                                           sel_ + (size_t) t * cap_, cs);
+                            qsa_kv_resolve(sx, *g_, sel_ + (size_t) t * cap_, step_ + t * kStepCount, 1, cap_, cs);
+                            const QsaAttnPools px = qsa_attn_pools(sx);
+                            qsa_decode_attn_batch(qcur_ + t * NH * HD, px, sel_ + (size_t) t * cap_, step_ + t * kStepCount,
+                                                  cap_, s, attn_scratch_ + (size_t) t * attn_scratch_floats_,
+                                                  attn_ + t * NH * HD, 1, cs);
+                        }
                     }
                 } else {
                 if (!sidem) idx_select(cs);
@@ -2580,6 +2683,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                           (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
                 {
                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
+#if !defined(STRATA_GPU_METAL)
+                if (qsa_pretranslate_on()) {
+                    int32_t* pslots = phys_slots_ + (size_t) tb * cap_;
+                    qsa_translate_slots(sel_ + (size_t) tb * cap_, pools.page_table, step_ + tb * kStepCount, n, cap_, s,
+                                        pslots, cs);
+                    qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
+                                          s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs,
+                                          pslots);
+                } else
+#endif
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
                 }
@@ -3396,11 +3509,13 @@ bool Verifier::capture_commit(std::string& err) {
             if (!norms_ok) ok = false;
             else if (n_gdn > 0)
                 gdn_batched = gdn_commit_layers(
-                    ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
-                    (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
+                    reinterpret_cast<float*>(ss.gdn_layer_state_ptr(g, gdn_index - ss.gdn_ord0)),
+                    (int64_t) (ss.gdn_layer_stride_bytes(g) / 4),
+                    (int64_t) (strata::core::gdn_recurrent_state_bytes(g, ss.gdn_state_dtype) / 4),
+                    qkv_L_ + (size_t) gdn_index * MT * C,
                     MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
-                    (int) n_gdn, commit_, cs_);
+                    (int) n_gdn, commit_, cs_, ss.gdn_state_is_bf16());
         }
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;
@@ -3444,14 +3559,14 @@ bool Verifier::capture_commit(std::string& err) {
                 }
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
-                float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                float* state = reinterpret_cast<float*>(ss.gdn_layer_state_ptr(g, gdn_index - ss.gdn_ord0));
+                float* conv = ss.gdn_layer_conv_ptr(g, gdn_index - ss.gdn_ord0);
                 const float* qkv = qkv_L_ + (size_t) gdn_index * MT * C;
                 gdn_conv_commit(conv, qkv, (int) C, commit_, cs_);
                 gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C, (int) C, gate_L_ + (size_t) gdn_index * MT * HV,
                                     beta_L_ + (size_t) gdn_index * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
                                     (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs_,
-                                    (int) MT);   // S26: t_out_begin = MT - the replay's outputs (y_dummy_) are never read
+                                    (int) MT, nullptr, ss.gdn_state_is_bf16());   // S26: t_out_begin = MT - the replay's outputs (y_dummy_) are never read
                 ++gdn_index;
             } else {
                 const QsaState& st = ss.qsa_states[qsa_index];
@@ -3498,6 +3613,12 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
+    if (ss_->qsa_alloc > 0) {
+        const QsaState& q0 = ss_->qsa_states[ss_->qsa_primary()];
+        if (q0.kv_mode == 3 && q0.shared_kv_pool != nullptr && q0.shared_kv_slot >= 0) {
+            (void) q0.shared_kv_pool->reserve_tokens(q0.shared_kv_slot, pos0 + T, cs_);
+        }
+    }
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < T; ++t) {
@@ -4526,8 +4647,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     while (t < S && rows[t] == rows[first]) ++t;
                     SessionState& sx = *slots_[(size_t) rows[first]];
                     const int32_t* keep = commitb_ + (size_t) rows[first] * CB;
-                    float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
-                    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                    float* state = reinterpret_cast<float*>(sx.gdn_layer_state_ptr(g, gdn_index - sx.gdn_ord0));
+                    float* conv = sx.gdn_layer_conv_ptr(g, gdn_index - sx.gdn_ord0);
                     if (conv_fits && cca.n_groups < strata::kernels::kGdnMaxGroups) {
                         cca.conv_state[cca.n_groups] = conv;
                         cca.n_keep[cca.n_groups] = keep;
@@ -4550,7 +4671,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                         z_ + (size_t) first * ZV, (const float*) wnm->data, EPS,
                                         y_dummy_ + (size_t) first * ZV, (int) g.ssm_k_heads,
                                         (int) HV, t - first, keep, cs_,
-                                        t - first > 1 ? t - first : 0);   // a 1-row group keeps the 0.1.39 kernel
+                                        t - first > 1 ? t - first : 0, nullptr, sx.gdn_state_is_bf16());   // a 1-row group keeps the 0.1.39 kernel
                 }
                 if (conv_fits && cca.n_groups > 1) {
                     gdn_conv_commit_batch(cca, qkv_L_ + (size_t) gdn_index * MT * C, (int) C, cs_);
@@ -4560,8 +4681,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                         while (t < S && rows[t] == rows[first]) ++t;
                         SessionState& sx = *slots_[(size_t) rows[first]];
                         const int32_t* keep = commitb_ + (size_t) rows[first] * CB;
-                        float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
-                        float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        float* conv = sx.gdn_layer_conv_ptr(g, gdn_index - sx.gdn_ord0);
                         gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
                                         (int) C, keep, cs_);
                     }
@@ -4570,7 +4690,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     gdn_step_norm_groups(gg, h_L_ + (size_t) gdn_index * MT * C, (int) C,
                                          gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV,
                                          z_, (const float*) wnm->data, EPS, y_dummy_, (int) g.ssm_k_heads, (int) HV, true,
-                                         cs_);
+                                         cs_, slots_[(size_t) rows[0]]->gdn_state_is_bf16());
                 ++gdn_index;
             } else {
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
@@ -4767,8 +4887,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         while (t < S && rows[t] == rows[first]) ++t;
                         SessionState& sx = *slots_[(size_t) rows[first]];
                         const int32_t* keep = commitd_ + (size_t) rows[first] * CB;
-                        float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
-                        float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        float* state = reinterpret_cast<float*>(sx.gdn_layer_state_ptr(g, gdn_index - sx.gdn_ord0));
+                        float* conv = sx.gdn_layer_conv_ptr(g, gdn_index - sx.gdn_ord0);
                         const int64_t row = gdn_index * R + hbase + first;
                         if (conv_fits && cca.n_groups < strata::kernels::kGdnMaxGroups) {
                             cca.conv_state[cca.n_groups] = conv;
@@ -4783,7 +4903,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                             dc_beta_ + (size_t) row * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_dummy_ + (size_t) first * ZV,
                                             (int) g.ssm_k_heads, (int) HV, t - first, keep, cs_,
-                                            t - first > 1 ? t - first : 0);
+                                            t - first > 1 ? t - first : 0, nullptr, sx.gdn_state_is_bf16());
                     }
                     if (conv_fits && cca.n_groups > 1) {
                         gdn_conv_commit_batch(cca, dc_qkv_ + (size_t) (gdn_index * R + hbase) * C, (int) C, cs_);
@@ -4793,8 +4913,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                             while (t < S && rows[t] == rows[first]) ++t;
                             SessionState& sx = *slots_[(size_t) rows[first]];
                             const int32_t* keep = commitd_ + (size_t) rows[first] * CB;
-                            float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
-                            float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                            float* conv = sx.gdn_layer_conv_ptr(g, gdn_index - sx.gdn_ord0);
                             const int64_t row = gdn_index * R + hbase + first;
                             gdn_conv_commit(conv, dc_qkv_ + (size_t) row * C, (int) C, keep, cs_);
                         }
@@ -5144,11 +5263,19 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
-    for (int t = 0; t < S; ++t)
-        if (pos[t] < 0 || pos[t] + 1 > slots_[(size_t) rows[t]]->max_cells) {
+    for (int t = 0; t < S; ++t) {
+        SessionState* sx = slots_[(size_t) rows[t]];
+        if (pos[t] < 0 || pos[t] + 1 > sx->max_cells) {
             err = "verify: slot " + std::to_string(rows[t]) + " runs past its context";
             return false;
         }
+        if (sx->qsa_alloc > 0) {
+            const QsaState& q0 = sx->qsa_states[sx->qsa_primary()];
+            if (q0.kv_mode == 3 && q0.shared_kv_pool != nullptr && q0.shared_kv_slot >= 0) {
+                (void) q0.shared_kv_pool->reserve_tokens(q0.shared_kv_slot, pos[t] + 1, cs_);
+            }
+        }
+    }
     refresh_ar();
     // Bound the captured batch graph pairs (LRU) when set_batch_graph_limit(N) is active (--batch and --batch-mtp):
     // slot combinations / rotation create many layouts; evict the least recently used layouts until below the limit.

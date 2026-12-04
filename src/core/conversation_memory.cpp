@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <charconv>
 #include <filesystem>
 #include <fstream>
@@ -29,6 +30,19 @@ namespace fs = std::filesystem;
 namespace {
 
 std::atomic<uint64_t> g_memory_limit_bytes{0};
+// -1 = unset (read STRATA_GDN_SPARSE_CKPT, default ON), 0 = explicitly disabled, 1 = explicitly enabled.
+std::atomic<int> g_sparse_gdn_ckpt_override{-1};
+
+bool parse_env_bool_default_true(const char* name) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return true;
+    std::string s(v);
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (s == "0" || s == "false" || s == "off" || s == "no") return false;
+    return true;
+}
 
 // "<key> <n> kB", exactly once, nothing else on the line; the value in bytes.  Anything else is unknown.
 std::optional<uint64_t> meminfo_kb_bytes(std::istream& meminfo, const char* wanted) {
@@ -312,6 +326,172 @@ std::optional<uint64_t> available_host_bytes() {
     const auto reading = sample_host_memory();
     if (!reading) return {};
     return reading->available;
+}
+
+bool gdn_sparse_ckpt_enabled() {
+    const int ov = g_sparse_gdn_ckpt_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return parse_env_bool_default_true("STRATA_GDN_SPARSE_CKPT");
+}
+
+void set_gdn_sparse_ckpt_enabled(bool enabled) {
+    g_sparse_gdn_ckpt_override.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
+SparseGdnCheckpointPolicy default_sparse_gdn_checkpoint_policy() {
+    SparseGdnCheckpointPolicy p;
+    p.enabled = gdn_sparse_ckpt_enabled();
+    if (const char* stride_env = std::getenv("STRATA_GDN_CKPT_STRIDE"); stride_env != nullptr && stride_env[0] != '\0') {
+        const long long s = std::atoll(stride_env);
+        if (s >= 64) p.checkpoint_stride = static_cast<int64_t>(s);
+    }
+    return p;
+}
+
+bool sparse_gdn_should_checkpoint(int64_t token_pos, int64_t last_ckpt_pos, bool is_prefix_boundary,
+                                  const SparseGdnCheckpointPolicy& policy) {
+    if (token_pos <= 0) return false;
+    if (!policy.enabled) return true;
+    if (is_prefix_boundary) return true;
+    const int64_t stride = policy.checkpoint_stride > 0 ? policy.checkpoint_stride : 4096;
+    if (token_pos < policy.min_prefix_tokens) return false;
+    if (last_ckpt_pos <= 0) return token_pos >= stride;
+    return (token_pos - last_ckpt_pos) >= stride;
+}
+
+bool sparse_gdn_should_checkpoint(int64_t token_pos, int64_t last_ckpt_pos, bool is_prefix_boundary) {
+    return sparse_gdn_should_checkpoint(token_pos, last_ckpt_pos, is_prefix_boundary,
+                                          default_sparse_gdn_checkpoint_policy());
+}
+
+std::vector<size_t> select_sparse_gdn_checkpoints(const SparseCheckpointMeta* metas, size_t n,
+                                                  const SparseGdnCheckpointPolicy& policy) {
+    std::vector<size_t> kept;
+    if (metas == nullptr || n == 0) return kept;
+    if (!policy.enabled) {
+        kept.reserve(n);
+        for (size_t i = 0; i < n; ++i) kept.push_back(i);
+        return kept;
+    }
+
+    // Sort indices by ascending token length (preserving original order on ties).
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t a, size_t b) { return metas[a].tokens < metas[b].tokens; });
+
+    const int64_t stride = policy.checkpoint_stride > 0 ? policy.checkpoint_stride : 4096;
+    std::vector<uint8_t> keep(n, 0);
+
+    // 1. Identify root anchor (shortest non-fallback checkpoint) and always keep pinned & explicit boundaries.
+    size_t root_idx = SIZE_MAX;
+    for (size_t idx : order) {
+        if (!metas[idx].is_fallback_tip && metas[idx].tokens > 0) {
+            root_idx = idx;
+            break;
+        }
+    }
+    int64_t last_kept_tokens = -1;
+    size_t best_fallback = SIZE_MAX;
+
+    for (size_t idx : order) {
+        const auto& m = metas[idx];
+        if (m.pinned) {
+            keep[idx] = 1;
+            if (m.tokens > last_kept_tokens) last_kept_tokens = m.tokens;
+            continue;
+        }
+        if (m.is_fallback_tip) {
+            // Keep track of the deepest fallback tip; only retain one at the end if no exact boundary matches it.
+            if (best_fallback == SIZE_MAX || m.tokens >= metas[best_fallback].tokens) {
+                best_fallback = idx;
+            }
+            continue;
+        }
+        if (idx == root_idx || m.sparse_boundary) {
+            keep[idx] = 1;
+            if (m.tokens > last_kept_tokens) last_kept_tokens = m.tokens;
+            continue;
+        }
+        if (m.tokens >= policy.min_prefix_tokens &&
+            (last_kept_tokens < 0 || (m.tokens - last_kept_tokens) >= stride)) {
+            keep[idx] = 1;
+            last_kept_tokens = m.tokens;
+        }
+    }
+
+    if (policy.keep_fallback_tip && best_fallback != SIZE_MAX) {
+        bool covered = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (keep[i] && metas[i].tokens == metas[best_fallback].tokens) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) keep[best_fallback] = 1;
+    }
+
+    // Enforce max_sparse_checkpoints cap on non-pinned entries: drop _FALLBACK_TIP first, then oldest stride items.
+    if (policy.max_sparse_checkpoints > 0) {
+        auto non_pinned_count = [&] {
+            size_t c = 0;
+            for (size_t i = 0; i < n; ++i)
+                if (keep[i] && !metas[i].pinned) ++c;
+            return c;
+        };
+        while (non_pinned_count() > policy.max_sparse_checkpoints) {
+            size_t victim = SIZE_MAX;
+            // Tier 0: _FALLBACK_TIP first.
+            for (size_t idx : order) {
+                if (!keep[idx] || metas[idx].pinned || !metas[idx].is_fallback_tip) continue;
+                victim = idx;
+                break;
+            }
+            // Tier 1: non-root, non-boundary periodic checkpoints (oldest `used` first).
+            if (victim == SIZE_MAX) {
+                for (size_t idx : order) {
+                    if (!keep[idx] || metas[idx].pinned || idx == root_idx || metas[idx].sparse_boundary) continue;
+                    if (victim == SIZE_MAX || metas[idx].used < metas[victim].used) victim = idx;
+                }
+            }
+            // Tier 2: non-root boundary checkpoints (oldest `used` first).
+            if (victim == SIZE_MAX) {
+                for (size_t idx : order) {
+                    if (!keep[idx] || metas[idx].pinned || idx == root_idx) continue;
+                    if (victim == SIZE_MAX || metas[idx].used < metas[victim].used) victim = idx;
+                }
+            }
+            if (victim == SIZE_MAX) break;
+            keep[victim] = 0;
+        }
+    }
+
+    kept.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (keep[i]) kept.push_back(i);
+    }
+    return kept;
+}
+
+size_t select_eviction_victim_tiered(const EvictionCandidate* items, size_t n) {
+    if (items == nullptr || n == 0) return SIZE_MAX;
+    size_t best_idx = SIZE_MAX;
+    int best_tier = 3;
+    uint64_t best_stamp = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& c = items[i];
+        if (c.pinned || c.guarded) continue;
+        // Tier 0: _FALLBACK_TIP (evicted first)
+        // Tier 1: ordinary unpinned entries
+        // Tier 2: reused/shared prefix checkpoints (protected over fallback tips & cold entries)
+        const int tier = c.is_fallback_tip ? 0 : (c.reused_prefix ? 2 : 1);
+        if (best_idx == SIZE_MAX || tier < best_tier || (tier == best_tier && c.lru_stamp < best_stamp)) {
+            best_idx = i;
+            best_tier = tier;
+            best_stamp = c.lru_stamp;
+        }
+    }
+    return best_idx;
 }
 
 } // namespace strata::core

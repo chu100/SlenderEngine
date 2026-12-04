@@ -1,9 +1,12 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/conversation_memory.hpp"
+#include "strata/core/shared_kv_pool.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -13,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace strata::core {
 namespace {
@@ -78,7 +82,14 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 }
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
-    const bool host = st.kv_mode != 0 && !resident;
+    if (st.kv_mode == 3 && st.shared_kv_pool != nullptr) {
+        SharedKvLayerPointers lp{st.k_q, st.v_q, st.k_scale, st.v_scale, nullptr};
+        if (lp.k_q == nullptr && st.shared_kv_layer_ordinal >= 0) {
+            lp = st.shared_kv_pool->layer_pointers(st.shared_kv_layer_ordinal);
+        }
+        return {lp.k_q, lp.v_q, lp.k_scale, lp.v_scale, st.idx_pooled};
+    }
+    const bool host = (st.kv_mode == 1 || st.kv_mode == 2) && !resident;
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
                 nullptr, st.idx_pooled};
@@ -92,11 +103,24 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
-        st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
+        st.kv_mode < 0 || st.kv_mode > 3 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
-        l.pooled_rows > st.idx_pooled_rows || (st.kv_mode != 0 && !st.host.present())) {
+        l.pooled_rows > st.idx_pooled_rows || ((st.kv_mode == 1 || st.kv_mode == 2) && !st.host.present())) {
         error = "conversation snapshot: invalid K/V extent or missing authoritative host pool";
         return false;
+    }
+    if (st.kv_mode == 3) {
+        if (!st.kv_int8 || st.kv_q4 || st.kv_hybrid || st.shared_kv_pool == nullptr ||
+            !st.shared_kv_pool->initialized() || st.shared_kv_slot < 0 ||
+            st.shared_kv_pool->slot_table(st.shared_kv_slot) == nullptr) {
+            error = "conversation snapshot: invalid shared INT8 KV pool binding";
+            return false;
+        }
+        const auto p = pools(st);
+        if (!p[0] || !p[1] || !p[2] || !p[3]) {
+            error = "conversation snapshot: missing shared INT8 KV pool slab pointers";
+            return false;
+        }
     }
     if (st.kv_mode == 1) {
         const auto& m = st.map;
@@ -264,6 +288,68 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
     return false;
 }
+
+// Queue 6 Item 6.14: Block-by-block transfer helper for `kv_mode == 3` (SharedKvPool paged INT8 blocks).
+// Maps contiguous logical offsets `[offset, offset + n)` for part `part` (0:k_q, 1:v_q, 2:k_scale, 3:v_scale)
+// to physical 64-token blocks in the unified GPU slab via `SlotPageTable`.
+bool transfer_shared_pool_part(const QsaState& st, size_t part, void* slab_base,
+                               size_t logical_offset, void* host_buf, size_t n, bool to_device,
+                               std::string& error) {
+    if (n == 0) return true;
+    if (st.shared_kv_pool == nullptr || st.shared_kv_slot < 0 || slab_base == nullptr || host_buf == nullptr) {
+        error = "conversation snapshot: missing shared KV pool buffer";
+        return false;
+    }
+    const SlotPageTable* spt = st.shared_kv_pool->slot_table(st.shared_kv_slot);
+    if (spt == nullptr) {
+        error = "conversation snapshot: invalid shared KV pool slot";
+        return false;
+    }
+    const size_t blk_bytes = (part < 2) ? static_cast<size_t>(st.shared_kv_pool->k_block_bytes_per_layer())
+                                        : static_cast<size_t>(st.shared_kv_pool->scale_block_bytes_per_layer());
+    if (blk_bytes == 0) {
+        error = "conversation snapshot: zero shared KV pool block stride";
+        return false;
+    }
+    size_t done = 0;
+    while (done < n) {
+        const size_t cur = logical_offset + done;
+        const int64_t logical_b = static_cast<int64_t>(cur / blk_bytes);
+        const size_t intra = cur % blk_bytes;
+        const size_t chunk = std::min(n - done, blk_bytes - intra);
+        const int32_t phys_b = spt->logical_to_physical_block(logical_b);
+        if (phys_b < 0) {
+            error = "conversation snapshot: unmapped shared KV pool block";
+            return false;
+        }
+        auto* dev_ptr = static_cast<uint8_t*>(slab_base) + static_cast<size_t>(phys_b) * blk_bytes + intra;
+        auto* h_ptr = static_cast<uint8_t*>(host_buf) + done;
+        if (to_device) {
+            if (!transfer(dev_ptr, h_ptr, chunk, error)) return false;
+        } else {
+            if (!transfer(h_ptr, dev_ptr, chunk, error)) return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
+bool prepare_shared_pool_write(const QsaState& st, int64_t upto, std::string& error) {
+    if (st.kv_mode != 3 || st.shared_kv_pool == nullptr) return true;
+    if (upto <= 0) return true;
+    if (!st.shared_kv_pool->reserve_tokens(st.shared_kv_slot, upto)) {
+        error = "conversation snapshot: shared KV pool out of blocks on restore";
+        return false;
+    }
+    const int64_t n_blocks = (upto + kSharedKvBlockTokens - 1) / kSharedKvBlockTokens;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        if (!st.shared_kv_pool->ensure_unique(st.shared_kv_slot, b)) {
+            error = "conversation snapshot: shared KV pool CoW split failed on restore";
+            return false;
+        }
+    }
+    return true;
+}
 } // namespace
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -311,13 +397,21 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
-    image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
+    image.dev_tag = (st.kv_mode != 3 && park_async().slot != nullptr) ? vram_kv().next_tag++ : 0;
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        if (st.kv_mode == 3 && i < 4) {
+            dst[i]->resize(sizes[i]);
+            if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                    return transfer_shared_pool_part(st, i, src[i], at, p, n, false, error);
+                })) return false;
+            if (reused_bytes) *reused_bytes += keep;
+            continue;
+        }
         {   // STRATA_PARK_VRAM_MIB: with a slot, the whole part goes device to device into it (a restore of this image
             // reads it from there) and the host buffer gets only the bytes past the kept prefix, read from the slot on
             // the background thread; a part the slot cannot take is copied synchronously - never through the stage,
@@ -439,6 +533,53 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
+    if (from.kv_mode == 3 || to.kv_mode == 3) {
+        if (from.kv_mode == 3 && to.kv_mode == 3 && from.shared_kv_pool == to.shared_kv_pool &&
+            from.shared_kv_slot != to.shared_kv_slot) {
+            // Zero-copy CoW prefix sharing inside the same SharedKvPool (idempotent across QSA layers).
+            const int64_t n_blocks = (upto + kSharedKvBlockTokens - 1) / kSharedKvBlockTokens;
+            const SlotPageTable* sf = from.shared_kv_pool->slot_table(from.shared_kv_slot);
+            const SlotPageTable* st_to = to.shared_kv_pool->slot_table(to.shared_kv_slot);
+            bool already_cloned = sf != nullptr && st_to != nullptr &&
+                                  static_cast<int64_t>(st_to->block_table.size()) >= n_blocks &&
+                                  static_cast<int64_t>(sf->block_table.size()) >= n_blocks;
+            for (int64_t b = 0; already_cloned && b < n_blocks; ++b) {
+                if (st_to->block_table[static_cast<size_t>(b)] != sf->block_table[static_cast<size_t>(b)]) {
+                    already_cloned = false;
+                }
+            }
+            if (!already_cloned && !to.shared_kv_pool->clone_prefix(to.shared_kv_slot, from.shared_kv_slot, upto)) {
+                error = "conversation snapshot direct copy: shared KV pool clone_prefix failed";
+                return false;
+            }
+            if (sizes[4] > 0) {
+                if (!src[4] || !dst[4]) { error = "conversation snapshot: missing state buffer"; return false; }
+                const cudaError_t e = conversation_detail::copy_nonblocking(dst[4], src[4], sizes[4], queued);
+                if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+            }
+            return refresh_residency(to, g, upto, error);
+        }
+        if (to.kv_mode == 3 && !prepare_shared_pool_write(to, upto, error)) return false;
+        std::vector<uint8_t> bounce;
+        for (size_t i = 0; i < 4; ++i) {
+            if (!sizes[i]) continue;
+            bounce.resize(sizes[i]);
+            if (from.kv_mode == 3) {
+                if (!transfer_shared_pool_part(from, i, src[i], 0, bounce.data(), sizes[i], false, error)) return false;
+            } else {
+                if (!transfer(bounce.data(), src[i], sizes[i], error)) return false;
+            }
+            if (to.kv_mode == 3) {
+                if (!transfer_shared_pool_part(to, i, dst[i], 0, bounce.data(), sizes[i], true, error)) return false;
+            } else {
+                if (!transfer(dst[i], bounce.data(), sizes[i], error)) return false;
+            }
+        }
+        if (sizes[4] > 0) {
+            if (!transfer(dst[4], src[4], sizes[4], error)) return false;
+        }
+        return refresh_residency(to, g, upto, error);
+    }
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -460,6 +601,22 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+    if (st.kv_mode == 3) {
+        conversation_park_join();
+        if (!prepare_shared_pool_write(st, upto, error)) return false;
+        for (size_t i = 0; i < src.size(); ++i) {
+            if (i < 4) {
+                if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer_shared_pool_part(st, i, dst[i], at, const_cast<uint8_t*>(p), n, true, error);
+                    })) return false;
+            } else {
+                if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                    })) return false;
+            }
+        }
+        return refresh_residency(st, g, upto, error);
+    }
     std::array<size_t,5> sizes{}, off{};
     for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
@@ -491,6 +648,22 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
     const auto dst = pools(st);
+    if (st.kv_mode == 3) {
+        conversation_park_join();
+        if (!prepare_shared_pool_write(st, upto, error)) return false;
+        for (size_t i = 0; i < src.size(); ++i) {
+            if (i < 4) {
+                if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer_shared_pool_part(st, i, dst[i], at, const_cast<uint8_t*>(p), n, true, error);
+                    })) return false;
+            } else {
+                if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                    })) return false;
+            }
+        }
+        return refresh_residency(st, g, upto, error);
+    }
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
@@ -525,8 +698,12 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     const auto src = pools(st);
     const auto sizes = s.sizes;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    const QsaState st_ref = st;
+    s.read = [src, sizes, why, st_ref](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+        if (st_ref.kv_mode == 3 && part < 4) {
+            return transfer_shared_pool_part(st_ref, part, src[part], offset, dst, n, false, *why);
+        }
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
     };
     s.error = [why] { return *why; };
@@ -555,10 +732,28 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     };
     const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto authoritative = pools(st);
-    for (size_t i = 0; i < saved.size(); ++i)
+    for (size_t i = 0; i < saved.size(); ++i) {
+        if (st.kv_mode == 3 && i < 4) {
+            if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                    for (size_t off = 0; off < n;) {
+                        const size_t chunk = std::min(buffer.size(), n - off);
+                        if (!transfer_shared_pool_part(st, i, authoritative[i], at + off, buffer.data(), chunk, false, error))
+                            return false;
+                        if (std::memcmp(buffer.data(), p + off, chunk) != 0) {
+                            error = "conversation snapshot: restored K/V bytes differ";
+                            return false;
+                        }
+                        for (size_t k = 0; k < chunk; ++k) { hash ^= buffer[k]; hash *= 1099511628211ull; }
+                        off += chunk;
+                    }
+                    return true;
+                })) return false;
+            continue;
+        }
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
             })) return false;
+    }
     if (st.kv_mode == 2 && image.cells > 0) {
         const auto resident = pools(st, true);
         const int64_t end = image.cells / image.page_size;
@@ -765,6 +960,78 @@ void conversation_park_join_for(const SavedConversation& image) {
     if (park_trace() && park_vram_budget() != 0)
         std::fprintf(stderr, "strata parktrace: kv restore: %zu of %zu layers from the slot\n", hits, image.kv.size());
     if (hits < image.kv.size()) conversation_park_join();
+}
+
+// =================================================================================================
+// Queue 6 Item 6.14: Sparse GDN Prefix Checkpoint Tagging & `_FALLBACK_TIP` Metadata Support
+// =================================================================================================
+
+void conversation_snapshot_tag_sparse_gdn(ConversationCheckpoint& checkpoint,
+                                          int64_t last_boundary_tokens,
+                                          bool is_prefix_boundary,
+                                          bool is_fallback_tip) {
+    checkpoint.is_fallback_tip = is_fallback_tip && !checkpoint.pinned;
+    if (checkpoint.is_fallback_tip) {
+        checkpoint.sparse_boundary = false;
+        return;
+    }
+    checkpoint.sparse_boundary =
+        checkpoint.pinned || is_prefix_boundary ||
+        sparse_gdn_should_checkpoint(static_cast<int64_t>(checkpoint.ids.size()), last_boundary_tokens,
+                                     is_prefix_boundary);
+}
+
+size_t conversation_snapshot_prepare_sparse_parked(SavedConversation& image,
+                                                   const SparseGdnCheckpointPolicy& policy) {
+    size_t pruned = 0;
+    if (policy.enabled && image.checkpoints.size() > 1) {
+        std::vector<SparseCheckpointMeta> metas;
+        metas.reserve(image.checkpoints.size());
+        for (const auto& cp : image.checkpoints) {
+            SparseCheckpointMeta m;
+            m.tokens = static_cast<int64_t>(cp.ids.size());
+            m.pinned = cp.pinned;
+            m.is_fallback_tip = cp.is_fallback_tip;
+            m.sparse_boundary = cp.sparse_boundary;
+            m.used = cp.used;
+            metas.push_back(m);
+        }
+        const std::vector<size_t> keep = select_sparse_gdn_checkpoints(metas.data(), metas.size(), policy);
+        if (keep.size() < image.checkpoints.size()) {
+            pruned += image.checkpoints.size() - keep.size();
+            std::vector<ConversationCheckpoint> filtered;
+            filtered.reserve(keep.size());
+            for (size_t idx : keep) filtered.push_back(std::move(image.checkpoints[idx]));
+            image.checkpoints = std::move(filtered);
+        }
+    }
+
+    // Mark retained non-fallback checkpoints as sparse boundaries when sparse policy is active, and
+    // tag live tip as `_FALLBACK_TIP` if it does not sit on an exact retained prefix boundary.
+    bool live_hits_boundary = false;
+    bool has_prefix_anchor = false;
+    for (auto& cp : image.checkpoints) {
+        if (!cp.is_fallback_tip && !cp.ids.empty()) {
+            if (policy.enabled && (cp.pinned || cp.sparse_boundary)) has_prefix_anchor = true;
+            if (cp.ids.size() == image.live.ids.size()) live_hits_boundary = true;
+        }
+    }
+    if (policy.enabled && !live_hits_boundary && !image.live.ids.empty()) {
+        image.live.is_fallback_tip = true;
+        image.live.sparse_boundary = false;
+        if (!image.pinned() && !has_prefix_anchor && image.prefix_reuse_count == 0) {
+            image.is_fallback_tip = true;
+        }
+    }
+
+    for (auto& st : image.stage_images) {
+        pruned += conversation_snapshot_prepare_sparse_parked(st, policy);
+    }
+    return pruned;
+}
+
+size_t conversation_snapshot_prepare_sparse_parked(SavedConversation& image) {
+    return conversation_snapshot_prepare_sparse_parked(image, default_sparse_gdn_checkpoint_policy());
 }
 
 } // namespace strata::core

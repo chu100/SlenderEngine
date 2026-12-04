@@ -30,12 +30,53 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void fused_gdn_step_norm(float* state, const float* q, const float* k, const float* v, const float* gate,
                          const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                         void* stream);
+                         void* stream, bool state_bf16 = false);
 
 /// The same step with the SiLU output gate, y = rmsnorm(o) * gamma * silu(z): Qwen3.6-35B-A3B's (qwen35moe) GDN
 /// (CUDA / HIP; the SYCL port has no qwen35moe path).
 void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, const float* v, const float* gate,
                               const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k,
-                              int h_v, void* stream);
+                              int h_v, void* stream, bool state_bf16 = false);
+
+/// cake_gdn register-direct decode: uint4 16B vectorized BF16 (or float4 FP32) loads/stores with L2 prefetching
+/// and warp-shuffle RMS norm (no 4th block barrier). All recurrence math and accumulators stay strictly FP32.
+void fused_gdn_step_norm_regdirect(void* state, const float* q, const float* k, const float* v, const float* gate,
+                                   const float* beta, const float* z, const float* gamma, float eps, float* y,
+                                   int h_k, int h_v, void* stream, bool state_bf16 = false, bool silu = false);
+
+// ---- ReplaySSM: 16-step lazy state flush for solo non-MTP decode ----
+
+inline constexpr int kReplaySsmMaxSteps = 16;
+
+/// Per-layer tiny device scratch buffer for ReplaySSM lazy state flush.
+/// Accumulates per-step (k_norm, corr, gate) vectors for up to `max_steps` (default 16) decode steps so the
+/// recurrent matrix S stays read-only in HBM until `fused_gdn_replay_flush`, cutting GDN HBM traffic by ~44%.
+struct ReplaySsmBuf {
+    float* k_buf = nullptr;      ///< [max_steps, h_k, 128] FP32 L2-normalized k vectors
+    float* corr_buf = nullptr;   ///< [max_steps, h_v, 128] FP32 delta/correction vectors
+    float* gate_buf = nullptr;   ///< [max_steps, h_v]      FP32 raw pre-exp log-decay gates
+    int h_k = 0;
+    int h_v = 0;
+    int max_steps = kReplaySsmMaxSteps;
+};
+
+/// Total device bytes needed for ONE layer's ReplaySsmBuf (256-byte aligned).
+uint64_t replay_ssm_buf_bytes(int h_k, int h_v, int max_steps = kReplaySsmMaxSteps);
+/// Carves `base` (DEVICE memory) into `buf`. Returns bytes used.
+uint64_t replay_ssm_buf_init(int h_k, int h_v, void* base, ReplaySsmBuf& buf,
+                             int max_steps = kReplaySsmMaxSteps);
+
+/// ReplaySSM decode step (`0 <= step_idx < buf.max_steps`): reads `state` (S_0) read-only, applies exact
+/// rank-`step_idx` correction from `buf`, appends `(k, corr, gate)` to slot `step_idx`, and writes normed `y`.
+void fused_gdn_replay_step(const void* state, ReplaySsmBuf buf, int step_idx, const float* q, const float* k,
+                           const float* v, const float* gate, const float* beta, const float* z, const float* gamma,
+                           float eps, float* y, int h_k, int h_v, void* stream, bool state_bf16 = false,
+                           bool silu = false);
+
+/// ReplaySSM batched rank-R flush (`0 <= n_steps <= buf.max_steps`): folds all `n_steps` accumulated outer
+/// products into `state` (S_0 -> S_{n_steps}) in ONE read+write pass with zero intra-loop barriers.
+/// If `n_steps_dev != nullptr`, reads the step count from device memory (CUDA-Graph capturable).
+void fused_gdn_replay_flush(void* state, ReplaySsmBuf buf, int n_steps, void* stream, bool state_bf16 = false,
+                            const int32_t* n_steps_dev = nullptr);
 
 }  // namespace strata::kernels

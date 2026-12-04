@@ -3,8 +3,10 @@
 
 #include "strata/platform/cpu_relax.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 
 namespace strata::core {
 namespace {
@@ -101,8 +103,7 @@ bool CapturedGraph::wait_ms(int timeout_ms) const {
     }
 }
 
-bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<void()>& body, std::string& err) {
-    const Key k{(int) type, n_tokens};
+bool GraphRegistry::record_key(const Key& k, const std::function<void()>& body, std::string& err) {
     if (graphs_.count(k)) return true;              // already recorded: the point of a registry
 
     CapturedGraph g;
@@ -125,8 +126,16 @@ bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<voi
     return true;
 }
 
+int GraphRegistry::effective_phase(GraphPhase phase) const {
+    return graph_split_grid_enabled() ? (int) phase : (int) GraphPhase::Decode;
+}
+
+bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<void()>& body, std::string& err) {
+    return record_key(Key{(int) GraphPhase::Decode, (int) type, n_tokens}, body, err);
+}
+
 const CapturedGraph* GraphRegistry::find(LayerType type, int n_tokens) const {
-    const auto it = graphs_.find(Key{(int) type, n_tokens});
+    const auto it = graphs_.find(Key{(int) GraphPhase::Decode, (int) type, n_tokens});
     return it == graphs_.end() ? nullptr : &it->second;
 }
 
@@ -141,6 +150,194 @@ bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::st
     if (!g->launch(stream_, err)) return false;
     if (!g->wait_ms(timeout_ms)) { err = "launch: timed out waiting for the graph to complete"; return false; }
     return true;
+}
+
+// ================================ Split Prefill/Decode Graph Grids & Aux Stream (6.16) ================================
+
+bool graph_split_grid_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GRAPH_SPLIT_GRID");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+GraphGridPolicy GraphGridPolicy::defaults(int max_decode_batch, int max_prefill_chunk) {
+    GraphGridPolicy p;
+    p.decode_buckets.clear();
+    // Compact decode/verify grid: exact 1..8 plus batch verify sizes (12, 16, 24, 32, ...)
+    for (int n = 1; n <= 8 && n <= max_decode_batch; ++n) p.decode_buckets.push_back(n);
+    static constexpr int kBatchVerify[] = {12, 16, 24, 32};
+    for (int b : kBatchVerify) {
+        if (b <= max_decode_batch) p.decode_buckets.push_back(b);
+    }
+    if (max_decode_batch > 0 && (p.decode_buckets.empty() || p.decode_buckets.back() < max_decode_batch)) {
+        p.decode_buckets.push_back(max_decode_batch);
+    }
+
+    p.prefill_buckets.clear();
+    // Separate prefill/chunk grid: powers of two [1, 2, 4, 8, 16, 32, 64, 128, ...]
+    for (int b = 1; b <= max_prefill_chunk; b <<= 1) {
+        p.prefill_buckets.push_back(b);
+        if (b > (1 << 29)) break;
+    }
+    if (max_prefill_chunk > 0 && (p.prefill_buckets.empty() || p.prefill_buckets.back() < max_prefill_chunk)) {
+        p.prefill_buckets.push_back(max_prefill_chunk);
+    }
+    return p;
+}
+
+int GraphGridPolicy::bucket_for(GraphPhase phase, int n_tokens, bool respect_env) const {
+    if (n_tokens <= 0) return 0;
+    const bool split = !respect_env || graph_split_grid_enabled();
+    if (!split) {
+        // Unified fallback when STRATA_GRAPH_SPLIT_GRID=0: keep exact 1..8, otherwise snap to prefill buckets.
+        if (n_tokens <= 8) return n_tokens;
+        for (int b : prefill_buckets) {
+            if (b >= n_tokens) return b;
+        }
+        return 0;
+    }
+    const std::vector<int>& grid = (phase == GraphPhase::Decode) ? decode_buckets : prefill_buckets;
+    for (int b : grid) {
+        if (b >= n_tokens) return b;
+    }
+    return 0;
+}
+
+int GraphGridPolicy::max_tokens(GraphPhase phase, bool respect_env) const {
+    const bool split = !respect_env || graph_split_grid_enabled();
+    if (!split) {
+        int m = 8;
+        if (!prefill_buckets.empty()) m = std::max(m, prefill_buckets.back());
+        if (!decode_buckets.empty()) m = std::max(m, decode_buckets.back());
+        return m;
+    }
+    const std::vector<int>& grid = (phase == GraphPhase::Decode) ? decode_buckets : prefill_buckets;
+    return grid.empty() ? 0 : grid.back();
+}
+
+int GraphGridPolicy::scratch_tokens(GraphPhase phase, bool respect_env) const {
+    return max_tokens(phase, respect_env);
+}
+
+bool GraphRegistry::record(GraphPhase phase, LayerType type, int n_tokens, const std::function<void()>& body,
+                           std::string& err) {
+    const int bucket = bucket_for(phase, n_tokens);
+    if (bucket <= 0) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "record: %s n_tokens=%d exceeds grid policy max=%d",
+                      to_string(phase), n_tokens, policy_.max_tokens(phase));
+        err = buf;
+        return false;
+    }
+    return record_key(Key{effective_phase(phase), (int) type, bucket}, body, err);
+}
+
+bool GraphRegistry::record_with_aux(GraphPhase phase, LayerType type, int n_tokens,
+                                    const std::function<void(const GraphExecContext&)>& body, std::string& err) {
+    const GraphExecContext ctx = exec_context();
+    return record(phase, type, n_tokens, [&] { body(ctx); }, err);
+}
+
+const CapturedGraph* GraphRegistry::find(GraphPhase phase, LayerType type, int n_tokens) const {
+    const int bucket = bucket_for(phase, n_tokens);
+    if (bucket <= 0) return nullptr;
+    const auto it = graphs_.find(Key{effective_phase(phase), (int) type, bucket});
+    return it == graphs_.end() ? nullptr : &it->second;
+}
+
+bool GraphRegistry::launch(GraphPhase phase, LayerType type, int n_tokens, int timeout_ms, std::string& err) const {
+    const int bucket = bucket_for(phase, n_tokens);
+    const CapturedGraph* g = (bucket > 0) ? find(phase, type, n_tokens) : nullptr;
+    if (!g) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "launch: no %s graph recorded for %s n=%d (bucket=%d)",
+                      to_string(phase), to_string(type), n_tokens, bucket);
+        err = buf;
+        return false;
+    }
+    if (!g->launch(stream_, err)) return false;
+    if (!g->wait_ms(timeout_ms)) { err = "launch: timed out waiting for the graph to complete"; return false; }
+    return true;
+}
+
+size_t GraphRegistry::size(GraphPhase phase) const {
+    const int p = (int) phase;
+    size_t n = 0;
+    for (const auto& kv : graphs_) {
+        if (kv.first.phase == p) ++n;
+    }
+    return n;
+}
+
+void GraphRegistry::clear(GraphPhase phase) {
+    const int p = (int) phase;
+    for (auto it = graphs_.begin(); it != graphs_.end(); ) {
+        if (it->first.phase == p) it = graphs_.erase(it);
+        else ++it;
+    }
+}
+
+bool GraphRegistry::init_aux_stream(std::string& err, int priority) {
+    if (aux_stream_ && fork_event_ && join_event_) return true;
+    reset_aux_stream();
+
+    cudaStream_t st = nullptr;
+    cudaError_t e = cudaSuccess;
+    if (priority != 0) {
+        int least = 0, greatest = 0;
+        if (cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess) {
+            int p = priority;
+            if (p < greatest) p = greatest;
+            if (p > least) p = least;
+            e = cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, p);
+        } else {
+            cudaGetLastError();
+            e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+        }
+    } else {
+        e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+    }
+    if (e != cudaSuccess) return fail(err, "GraphRegistry::init_aux_stream: stream create", e);
+
+    cudaEvent_t fev = nullptr, jev = nullptr;
+    e = cudaEventCreateWithFlags(&fev, cudaEventDisableTiming);
+    if (e != cudaSuccess) {
+        cudaStreamDestroy(st);
+        return fail(err, "GraphRegistry::init_aux_stream: fork_event create", e);
+    }
+    e = cudaEventCreateWithFlags(&jev, cudaEventDisableTiming);
+    if (e != cudaSuccess) {
+        cudaEventDestroy(fev);
+        cudaStreamDestroy(st);
+        return fail(err, "GraphRegistry::init_aux_stream: join_event create", e);
+    }
+    aux_stream_ = st;
+    fork_event_ = fev;
+    join_event_ = jev;
+    owns_aux_ = true;
+    return true;
+}
+
+void GraphRegistry::attach_aux_stream(void* aux_stream, void* fork_event, void* join_event) {
+    reset_aux_stream();
+    aux_stream_ = aux_stream;
+    fork_event_ = fork_event;
+    join_event_ = join_event;
+    owns_aux_ = false;
+}
+
+void GraphRegistry::reset_aux_stream() {
+    if (owns_aux_) {
+        if (join_event_) cudaEventDestroy((cudaEvent_t) join_event_);
+        if (fork_event_) cudaEventDestroy((cudaEvent_t) fork_event_);
+        if (aux_stream_) cudaStreamDestroy((cudaStream_t) aux_stream_);
+    }
+    aux_stream_ = nullptr;
+    fork_event_ = nullptr;
+    join_event_ = nullptr;
+    owns_aux_ = false;
 }
 
 }  // namespace strata::core

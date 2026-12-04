@@ -44,11 +44,23 @@ uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s);
 
 void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream);
+/// Queue 6.15: same as above, accepting optional pre-translated physical base-row slots `phys_slots` (from
+/// `qsa_translate_slots`, [cap] int32; nullptr falls back to page-table lookup).
+/// On sm_120 CUDA, uses 8 warps with CHUNK=32 when `base_programs <= 24` (`STRATA_QSA_SM120_8W=0` opts out);
+/// on sm_80+ CUDA with `--kv int8`, uses FP16 half2 `P@V` dot with FP32 tile reduction (`STRATA_QSA_FP16_PV=0` opts out).
+void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
+                          int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream,
+                          const int32_t* phys_slots);
 
 /// Plan v0.3 P5: `n_q` queries at once, each with its own selection: q [n_q, n_head, 256], ids [n_q, cap], steps
 /// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+/// Queue 6.15: same as above, accepting optional pre-translated physical base-row slots `phys_slots [n_q, cap]`
+/// (from `qsa_translate_slots`; nullptr falls back to page-table lookup).
+void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                           const int32_t* phys_slots);
 
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
 constexpr int kQsaAttnMaxSlots = 16;

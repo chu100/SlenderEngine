@@ -105,4 +105,49 @@ int fused_gr_variant();
 void fused_gr_persist_init();
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream);
 
+/// Delayed HC combine + optional gated shared-expert residual add (Queue 6 Item 6.16).
+///
+/// Computes `y[t, d] = routed[t, d] + g[t] * shared_out[t, d]` in registers directly inside the HC write-back
+/// kernel (`R_out[t, c, d] = fmaf(y[t, d], 2 * sigmoid(inject[t, c] / hc), R[t, c, d])`), eliminating an
+/// extra `[T, n_embd]` HBM write+read pass per MoE layer while remaining 0-ULP bitwise-equivalent to
+/// `sigmoid_scale_rows` + `routed + shared` followed by HC combine.
+///
+/// - `shared_out == nullptr`: pure HC combine of `routed` into `R_out`.
+/// - `shared_out != nullptr && shared_gate == nullptr`: adds pre-scaled `shared_out` (`y = routed + shared_out`).
+/// - `shared_out != nullptr && shared_gate != nullptr`: computes `g = sigmoid(shared_gate[t])` (or uses
+///   `shared_gate[t]` directly when `shared_gate_is_logit == false`) and `y = routed + g * shared_out` with
+///   non-contracted mul/add rounding.
+/// - `combined_out != nullptr`: optionally writes `y[t, d]` out (e.g. for taps or control vectors).
+/// - `R_out` may alias `R` (in-place update). Zero allocations, zero host sync, CUDA-graph capture safe.
+struct FusedGrWriteArgs {
+    const float* R = nullptr;            ///< [T, hc, n_embd] residual streams (strided by r_stride)
+    float* R_out = nullptr;              ///< [T, hc, n_embd] output streams (may alias R)
+    const float* routed = nullptr;       ///< [T, n_embd] routed MoE / block output (strided by b_stride)
+    const float* inject = nullptr;       ///< [T, hc] per-stream injection logits (strided by i_stride)
+    const float* shared_out = nullptr;   ///< optional [T, n_embd] shared expert output (strided by s_stride)
+    const float* shared_gate = nullptr;  ///< optional [T] per-token scalar gate (raw logit if shared_gate_is_logit)
+    float* combined_out = nullptr;       ///< optional [T, n_embd] materialised combined y (null = register-only)
+    int n_embd = 0;                      ///< embedding width (0 -> default 2560)
+    int hc = 4;                          ///< residual stream count (default 4)
+    int n_tok = 1;                       ///< number of tokens T >= 1
+    int64_t r_stride = 0;                ///< floats between tokens in R / R_out (0 -> hc * n_embd)
+    int64_t b_stride = 0;                ///< floats between tokens in routed / combined_out (0 -> n_embd)
+    int64_t s_stride = 0;                ///< floats between tokens in shared_out (0 -> n_embd)
+    int64_t i_stride = 0;                ///< floats between tokens in inject (0 -> hc)
+    bool shared_gate_is_logit = true;    ///< true: apply sigmoid(shared_gate[t]); false: already-activated scalar
+    bool native_inject_sigmoid = false;  ///< true: match native_gr_post (expf + scale_zero_bias); false: fused_gr (__expf)
+};
+
+/// Env toggle for delayed HC combine (default ON; `STRATA_DELAYED_HC_COMBINE=0` opts out).
+bool fused_gr_delayed_combine_enabled();
+
+/// Launch the delayed HC combine (+ optional register-fused gated shared-expert add).
+void fused_gr_write_combine(const FusedGrWriteArgs& a, void* stream);
+
+/// Convenience overload for tightly packed `[T, ...]` buffers with optional `shared_out` / `shared_gate`.
+void fused_gr_write_combine(const float* R, const float* routed, const float* inject, float* R_out,
+                            int n_embd, int hc, int n_tok, void* stream,
+                            const float* shared_out = nullptr, const float* shared_gate = nullptr,
+                            float* combined_out = nullptr);
+
 }  // namespace strata::kernels

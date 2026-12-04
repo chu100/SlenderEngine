@@ -33,6 +33,11 @@ struct ConversationCheckpoint {
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
     // mark only: it is not in the session file, a request that pins the same prefix again sets it.
     bool pinned = false;
+    // Queue 6 Item 6.14: Sparse GDN prefix checkpointing & `_FALLBACK_TIP` deprioritization (run-time marks).
+    // `is_fallback_tip`: auto-saved tail/decode tip when an exact prefix boundary isn't hit; evicted FIRST.
+    // `sparse_boundary`: intentional sparse prefix boundary (system prompt / tool-schema / stride anchor).
+    bool is_fallback_tip = false;
+    bool sparse_boundary = false;
     // --prefill-pipe on a layer split: the plan a prompt segment [from, to) is read in - its chunk (0: none), the loan
     // its buffers were laid out for (which experts the prompt reads in place and which it streams: that sets bits
     // too), the pipe value it was planned with, whether it is one chunk and whether the plan changed the buffers'
@@ -126,6 +131,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         for (size_t k = 0; k < stages; ++k) {
             ConversationCheckpoint part;
             part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned;
+            part.is_fallback_tip = c.is_fallback_tip; part.sparse_boundary = c.sparse_boundary;
             out.parts[k].push_back(std::move(part));
         }
     }
@@ -187,11 +193,35 @@ struct SavedConversation {
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
+    // Queue 6 Item 6.14: `_FALLBACK_TIP` deprioritization & reused prefix protection for tiered LRU eviction.
+    bool is_fallback_tip = false;
+    uint64_t prefix_reuse_count = 0;
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
         for (const auto& c : checkpoints) if (c.pinned) return true;
         return false;
+    }
+
+    /// True when this parked conversation holds reused or sparse prefix boundary checkpoints (Tier 2 protection).
+    bool has_reused_prefix() const {
+        if (prefix_reuse_count > 0) return true;
+        for (const auto& c : checkpoints)
+            if (!c.is_fallback_tip && c.sparse_boundary) return true;
+        return false;
+    }
+
+    /// True when this parked conversation is a `_FALLBACK_TIP` entry (Tier 0: evicted BEFORE ordinary & reused
+    /// prefix checkpoints). Never true when holding a pinned or reused/sparse prefix checkpoint.
+    bool fallback_tip() const {
+        if (pinned() || has_reused_prefix()) return false;
+        if (is_fallback_tip) return true;
+        bool all_cp_fallback = true;
+        for (const auto& c : checkpoints) {
+            if (!c.is_fallback_tip) { all_cp_fallback = false; break; }
+        }
+        if (live.is_fallback_tip && (checkpoints.empty() || all_cp_fallback)) return true;
+        return !checkpoints.empty() && all_cp_fallback;
     }
 
     size_t bytes() const {
@@ -237,6 +267,115 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     return (int64_t) n;
 }
 
+/// Queue 6 Item 6.14: Prune dense intermediate checkpoints in `checkpoints` down to sparse prefix intervals
+/// (retaining pinned checkpoints, explicit `sparse_boundary` anchors, the root anchor, periodic checkpoints
+/// spaced >= `checkpoint_stride` tokens apart, and at most one `_FALLBACK_TIP`).
+/// Returns the number of dense intermediate checkpoints removed.
+inline size_t prune_sparse_gdn_checkpoints(std::vector<ConversationCheckpoint>& checkpoints,
+                                           int64_t checkpoint_stride = 4096,
+                                           size_t max_sparse_checkpoints = 8,
+                                           bool keep_fallback_tip = true,
+                                           int64_t min_prefix_tokens = 256) {
+    const size_t n = checkpoints.size();
+    if (n <= 1) return 0;
+    const int64_t stride = checkpoint_stride > 0 ? checkpoint_stride : 4096;
+
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return checkpoints[a].ids.size() < checkpoints[b].ids.size();
+    });
+
+    size_t root_idx = SIZE_MAX;
+    for (size_t idx : order) {
+        if (!checkpoints[idx].is_fallback_tip && !checkpoints[idx].ids.empty()) {
+            root_idx = idx;
+            break;
+        }
+    }
+
+    std::vector<uint8_t> keep(n, 0);
+    int64_t last_kept = -1;
+    size_t best_fallback = SIZE_MAX;
+
+    for (size_t idx : order) {
+        const auto& c = checkpoints[idx];
+        const int64_t len = (int64_t) c.ids.size();
+        if (c.pinned) {
+            keep[idx] = 1;
+            if (len > last_kept) last_kept = len;
+            continue;
+        }
+        if (c.is_fallback_tip) {
+            if (best_fallback == SIZE_MAX || c.ids.size() >= checkpoints[best_fallback].ids.size())
+                best_fallback = idx;
+            continue;
+        }
+        if (idx == root_idx || c.sparse_boundary) {
+            keep[idx] = 1;
+            if (len > last_kept) last_kept = len;
+            continue;
+        }
+        if (len >= min_prefix_tokens && (last_kept < 0 || (len - last_kept) >= stride)) {
+            keep[idx] = 1;
+            last_kept = len;
+        }
+    }
+
+    if (keep_fallback_tip && best_fallback != SIZE_MAX) {
+        bool covered = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (keep[i] && checkpoints[i].ids.size() == checkpoints[best_fallback].ids.size()) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) keep[best_fallback] = 1;
+    }
+
+    if (max_sparse_checkpoints > 0) {
+        auto non_pinned_kept = [&] {
+            size_t count = 0;
+            for (size_t i = 0; i < n; ++i)
+                if (keep[i] && !checkpoints[i].pinned) ++count;
+            return count;
+        };
+        while (non_pinned_kept() > max_sparse_checkpoints) {
+            size_t victim = SIZE_MAX;
+            for (size_t idx : order) {
+                if (!keep[idx] || checkpoints[idx].pinned || !checkpoints[idx].is_fallback_tip) continue;
+                victim = idx;
+                break;
+            }
+            if (victim == SIZE_MAX) {
+                for (size_t idx : order) {
+                    if (!keep[idx] || checkpoints[idx].pinned || idx == root_idx || checkpoints[idx].sparse_boundary)
+                        continue;
+                    if (victim == SIZE_MAX || checkpoints[idx].used < checkpoints[victim].used) victim = idx;
+                }
+            }
+            if (victim == SIZE_MAX) {
+                for (size_t idx : order) {
+                    if (!keep[idx] || checkpoints[idx].pinned || idx == root_idx) continue;
+                    if (victim == SIZE_MAX || checkpoints[idx].used < checkpoints[victim].used) victim = idx;
+                }
+            }
+            if (victim == SIZE_MAX) break;
+            keep[victim] = 0;
+        }
+    }
+
+    size_t w = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!keep[i]) continue;
+        if (w != i) checkpoints[w] = std::move(checkpoints[i]);
+        ++w;
+    }
+    const size_t removed = n - w;
+    checkpoints.resize(w);
+    return removed;
+}
+
 class ConversationCache {
 public:
     struct Match {
@@ -257,6 +396,18 @@ public:
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
     size_t size() const { return entries_.size(); }
     size_t evictions() const { return evictions_; }
+    size_t fallback_tip_evictions() const { return fallback_tip_evictions_; }
+    /// Queue 6 Item 6.14: Configure sparse GDN prefix checkpoint pruning on put() for parked conversations.
+    void set_sparse_checkpoint_policy(bool enabled, int64_t stride = 4096, size_t max_checkpoints = 8,
+                                      bool keep_fallback_tip = true, int64_t min_prefix_tokens = 256) {
+        sparse_enabled_ = enabled;
+        sparse_stride_ = stride > 0 ? stride : 4096;
+        sparse_max_checkpoints_ = max_checkpoints;
+        sparse_keep_fallback_tip_ = keep_fallback_tip;
+        sparse_min_prefix_tokens_ = min_prefix_tokens;
+    }
+    bool sparse_checkpoints_enabled() const { return sparse_enabled_; }
+    int64_t sparse_checkpoint_stride() const { return sparse_stride_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
     int64_t longest_tokens() const {
         int64_t n = 0;
@@ -376,7 +527,14 @@ public:
     void unguard() { guarded_ = 0; }
     bool guard_blocked() const { return guard_blocked_; }
     size_t borrowed() const { return borrowed_; }
-    void count_borrow() { ++borrowed_; }
+    void count_borrow(uint64_t serial = 0) {
+        ++borrowed_;
+        if (serial != 0) mark_reused(serial);
+    }
+    void mark_reused(uint64_t serial) {
+        const size_t idx = index_of(serial);
+        if (idx != SIZE_MAX) ++entries_[idx].prefix_reuse_count;
+    }
 
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
@@ -400,22 +558,31 @@ public:
         return true;
     }
 
-    // The parked conversation that has gone unused the longest.  This is make_room()'s loop body, so
-    // the parking path can also free RAM one entry at a time on demand (see the physical-RAM admission
-    // gate in generate.cpp).  A ConversationBuffer is a list of 16 MiB segments and each segment is its
-    // own allocation, far above glibc's mmap threshold, so dropping an entry returns the whole footprint
-    // to the kernel at once - the next admission check reads it back from /proc/meminfo.
-    // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
+    // The parked conversation selected by tiered LRU eviction (`_FALLBACK_TIP` deprioritization).
+    // Eviction tiers (lowest tier evicted first; least-recently-used / oldest first within each tier):
+    //   Tier 0: `_FALLBACK_TIP` entries (auto-saved tail/decode tips; not pinned, not guarded)
+    //   Tier 1: ordinary unpinned, unguarded entries (identical to oldest-first when no tier marks are set)
+    //   Tier 2: reused/sparse prefix checkpoint entries (protected over fallback tips and cold entries)
+    // Protected: pinned shared prefixes and the guarded (borrowed) donor are never evicted.
+    // False when none can go (empty, or only pinned / guarded entries are left).
     bool evict_oldest() {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
+        size_t victim = SIZE_MAX;
+        int victim_tier = 3;
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
-            bytes_ -= entries_[i].bytes();
-            erase(i);
-            ++evictions_;
-            return true;
+            const int tier = entries_[i].fallback_tip() ? 0 : (entries_[i].has_reused_prefix() ? 2 : 1);
+            if (victim == SIZE_MAX || tier < victim_tier) {
+                victim = i;
+                victim_tier = tier;
+                if (victim_tier == 0) break;  // oldest Tier 0 (_FALLBACK_TIP) cannot be beaten
+            }
         }
-        return false;
+        if (victim == SIZE_MAX) return false;
+        if (victim_tier == 0) ++fallback_tip_evictions_;
+        bytes_ -= entries_[victim].bytes();
+        erase(victim);
+        ++evictions_;
+        return true;
     }
 
     // #879: every parked conversation (pinned ones too) and the retained K/V go - after non-finite logits any of them
@@ -515,6 +682,10 @@ public:
     }
 
     bool put(SavedConversation&& image, size_t held = 0) {
+        if (sparse_enabled_ && image.checkpoints.size() > 1) {
+            (void) prune_sparse_gdn_checkpoints(image.checkpoints, sparse_stride_, sparse_max_checkpoints_,
+                                                sparse_keep_fallback_tip_, sparse_min_prefix_tokens_);
+        }
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
@@ -525,13 +696,26 @@ public:
         return true;
     }
 
+    /// Park an auto-saved tail/decode tip snapshot tagged as `_FALLBACK_TIP` so it is evicted before
+    /// pinned/reused prefix checkpoints under memory or slot pressure.
+    bool put_fallback_tip(SavedConversation&& image, size_t held = 0) {
+        image.is_fallback_tip = true;
+        image.live.is_fallback_tip = true;
+        return put(std::move(image), held);
+    }
+
 private:
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
     }
-    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
+    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, fallback_tip_evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
+    bool sparse_enabled_ = false;
+    int64_t sparse_stride_ = 4096;
+    size_t sparse_max_checkpoints_ = 8;
+    bool sparse_keep_fallback_tip_ = true;
+    int64_t sparse_min_prefix_tokens_ = 256;
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     uint64_t next_serial_ = 1, guarded_ = 0;

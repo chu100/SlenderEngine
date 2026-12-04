@@ -282,7 +282,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
                    const SForm& down_form, const uint8_t* down_codes, const float* down_scales,
                    const float* down_off, const uint16_t* gate_inp_bf16, float* scratch, float* out,
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32,
-                   const NativeSharedWeights* native) {
+                   const NativeSharedWeights* native, float* raw_gate_out) {
     if (n_embd <= 0 || n_ff <= 0) return;
     const bool use_native = native_bf16;
     const bool native_gate = native && native->gate_data && native_mmvq_supported(native->gate_type);
@@ -471,7 +471,16 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     // native branch uses the pinned CUDA FP32 activation contract.
     // `<<<1, 256>>>`: one block, because the output is ONE scalar and a second block would only add a global
     // round trip.  256 threads is the reduction's width, not the problem's size.
-    if (use_native) {
+    if (raw_gate_out != nullptr) {
+        // Delayed HC combine mode (Queue 6 Item 6.16): compute the scalar gate into `raw_gate_out`
+        // and leave `out` unscaled so `fused_gr_write_combine` fuses `routed + sigmoid(gate) * out`
+        // in registers during the HC residual write-back.
+        if (use_native) {
+            bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, raw_gate_out, n_embd, 1, stream);
+        } else {
+            scalar_gate_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(x_bf16, gate_inp_bf16, raw_gate_out, (int) n_embd);
+        }
+    } else if (use_native) {
         bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
         launch_sigmoid_scale_rows(out, g, (int) n_embd, 1, (cudaStream_t) stream);
     } else {
@@ -507,6 +516,252 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
             std::exit(1);
         }
     }
+}
+
+// ================================ Aux-Stream Overlap for Shared Expert & in_proj_ba (6.16) ================================
+
+bool aux_stream_overlap_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_AUX_STREAM_OVERLAP");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool aux_stream_fork(void* main_stream, void* aux_stream, void* fork_event) {
+    if (!aux_stream_overlap_enabled() || !main_stream || !aux_stream || !fork_event || main_stream == aux_stream) {
+        return false;
+    }
+    cudaStream_t ms = static_cast<cudaStream_t>(main_stream);
+    cudaStream_t as = static_cast<cudaStream_t>(aux_stream);
+    cudaEvent_t fev = static_cast<cudaEvent_t>(fork_event);
+    const cudaError_t e1 = cudaEventRecord(fev, ms);
+    if (e1 != cudaSuccess) {
+        throw std::runtime_error(std::string("aux_stream_fork: cudaEventRecord: ") + cudaGetErrorString(e1));
+    }
+    const cudaError_t e2 = cudaStreamWaitEvent(as, fev, 0);
+    if (e2 != cudaSuccess) {
+        throw std::runtime_error(std::string("aux_stream_fork: cudaStreamWaitEvent: ") + cudaGetErrorString(e2));
+    }
+    return true;
+}
+
+void aux_stream_record_done(void* aux_stream, void* join_event) {
+    if (!aux_stream || !join_event) return;
+    const cudaError_t e = cudaEventRecord(static_cast<cudaEvent_t>(join_event), static_cast<cudaStream_t>(aux_stream));
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string("aux_stream_record_done: cudaEventRecord: ") + cudaGetErrorString(e));
+    }
+}
+
+void aux_stream_join(void* main_stream, void* join_event) {
+    if (!main_stream || !join_event) return;
+    const cudaError_t e = cudaStreamWaitEvent(static_cast<cudaStream_t>(main_stream),
+                                              static_cast<cudaEvent_t>(join_event), 0);
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string("aux_stream_join: cudaStreamWaitEvent: ") + cudaGetErrorString(e));
+    }
+}
+
+AuxStreamOverlap& AuxStreamOverlap::operator=(AuxStreamOverlap&& o) noexcept {
+    if (this != &o) {
+        reset();
+        aux_stream_ = o.aux_stream_;
+        fork_event_ = o.fork_event_;
+        join_event_ = o.join_event_;
+        owns_ = o.owns_;
+        pending_ = o.pending_;
+        done_recorded_ = o.done_recorded_;
+        o.aux_stream_ = nullptr;
+        o.fork_event_ = nullptr;
+        o.join_event_ = nullptr;
+        o.owns_ = false;
+        o.pending_ = false;
+        o.done_recorded_ = false;
+    }
+    return *this;
+}
+
+bool AuxStreamOverlap::init(int priority, std::string* err) {
+    reset();
+    cudaStream_t st = nullptr;
+    cudaError_t e = cudaSuccess;
+    if (priority != 0) {
+        int least = 0, greatest = 0;
+        if (cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess) {
+            int p = priority;
+            if (p < greatest) p = greatest;
+            if (p > least) p = least;
+            e = cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, p);
+        } else {
+            cudaGetLastError();
+            e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+        }
+    } else {
+        e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+    }
+    if (e != cudaSuccess) {
+        if (err) *err = std::string("AuxStreamOverlap::init: stream create: ") + cudaGetErrorString(e);
+        return false;
+    }
+    cudaEvent_t fev = nullptr, jev = nullptr;
+    e = cudaEventCreateWithFlags(&fev, cudaEventDisableTiming);
+    if (e != cudaSuccess) {
+        cudaStreamDestroy(st);
+        if (err) *err = std::string("AuxStreamOverlap::init: fork event create: ") + cudaGetErrorString(e);
+        return false;
+    }
+    e = cudaEventCreateWithFlags(&jev, cudaEventDisableTiming);
+    if (e != cudaSuccess) {
+        cudaEventDestroy(fev);
+        cudaStreamDestroy(st);
+        if (err) *err = std::string("AuxStreamOverlap::init: join event create: ") + cudaGetErrorString(e);
+        return false;
+    }
+    aux_stream_ = st;
+    fork_event_ = fev;
+    join_event_ = jev;
+    owns_ = true;
+    pending_ = false;
+    done_recorded_ = false;
+    return true;
+}
+
+AuxStreamOverlap AuxStreamOverlap::wrap(void* aux_stream, void* fork_event, void* join_event) {
+    AuxStreamOverlap ov;
+    ov.aux_stream_ = aux_stream;
+    ov.fork_event_ = fork_event;
+    ov.join_event_ = join_event;
+    ov.owns_ = false;
+    ov.pending_ = false;
+    ov.done_recorded_ = false;
+    return ov;
+}
+
+void AuxStreamOverlap::reset() {
+    if (owns_) {
+        if (join_event_) cudaEventDestroy(static_cast<cudaEvent_t>(join_event_));
+        if (fork_event_) cudaEventDestroy(static_cast<cudaEvent_t>(fork_event_));
+        if (aux_stream_) cudaStreamDestroy(static_cast<cudaStream_t>(aux_stream_));
+    }
+    aux_stream_ = nullptr;
+    fork_event_ = nullptr;
+    join_event_ = nullptr;
+    owns_ = false;
+    pending_ = false;
+    done_recorded_ = false;
+}
+
+bool AuxStreamOverlap::available() const {
+    return aux_stream_overlap_enabled() && aux_stream_ != nullptr && fork_event_ != nullptr && join_event_ != nullptr;
+}
+
+bool AuxStreamOverlap::begin_fork(void* main_stream) {
+    if (!available() || !main_stream || main_stream == aux_stream_) return false;
+    if (pending_) {
+        throw std::logic_error("AuxStreamOverlap::begin_fork: previous aux fork was not joined");
+    }
+    if (!aux_stream_fork(main_stream, aux_stream_, fork_event_)) return false;
+    pending_ = true;
+    done_recorded_ = false;
+    return true;
+}
+
+void AuxStreamOverlap::mark_aux_done() {
+    if (!pending_ || done_recorded_) return;
+    aux_stream_record_done(aux_stream_, join_event_);
+    done_recorded_ = true;
+}
+
+void AuxStreamOverlap::join(void* main_stream) {
+    if (!pending_) return;
+    if (!done_recorded_) {
+        aux_stream_record_done(aux_stream_, join_event_);
+        done_recorded_ = true;
+    }
+    aux_stream_join(main_stream, join_event_);
+    pending_ = false;
+    done_recorded_ = false;
+}
+
+bool shared_expert_launch_aux(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* x_bf16,
+                              const SForm& gate_form, const uint8_t* gate_codes, const float* gate_scales,
+                              const float* gate_off, const SForm& up_form, const uint8_t* up_codes,
+                              const float* up_scales, const float* up_off, const SForm& down_form,
+                              const uint8_t* down_codes, const float* down_scales, const float* down_off,
+                              const uint16_t* gate_inp_bf16, float* scratch, float* out, int64_t n_embd,
+                              int64_t n_ff, int tpr, void* main_stream, AuxStreamOverlap& aux,
+                              const float* x_f32, const NativeSharedWeights* native, float* raw_gate_out) {
+    const bool forked = aux.begin_fork(main_stream);
+    void* target = forked ? aux.aux_stream() : main_stream;
+    try {
+        shared_expert(x_q8_0, x_q8k, x_bf16, gate_form, gate_codes, gate_scales, gate_off, up_form, up_codes,
+                      up_scales, up_off, down_form, down_codes, down_scales, down_off, gate_inp_bf16, scratch,
+                      out, n_embd, n_ff, tpr, target, x_f32, native, raw_gate_out);
+    } catch (...) {
+        if (forked) aux.join(main_stream);   // never leave an unjoined fork in a CUDA graph capture
+        throw;
+    }
+    if (forked) aux.mark_aux_done();
+    return forked;
+}
+
+bool shared_expert_multi_launch_aux(int n_tok, const float* x, const uint16_t* x_bf16,
+                                    const NativeSharedWeights& nw, const uint16_t* gate_inp_bf16,
+                                    float* gate, float* up, float* g, float* out, int64_t n_embd,
+                                    int64_t n_ff, void* main_stream, AuxStreamOverlap& aux,
+                                    const void* x_q8_1_ready, int lfuse) {
+    const bool forked = aux.begin_fork(main_stream);
+    void* target = forked ? aux.aux_stream() : main_stream;
+    try {
+        shared_expert_multi(n_tok, x, x_bf16, nw, gate_inp_bf16, gate, up, g, out, n_embd, n_ff, target,
+                            x_q8_1_ready, lfuse);
+    } catch (...) {
+        if (forked) aux.join(main_stream);   // never leave an unjoined fork in a CUDA graph capture
+        throw;
+    }
+    if (forked) aux.mark_aux_done();
+    return forked;
+}
+
+bool in_proj_ba_launch_aux(const float* x, const uint16_t* w_alpha_bf16, const uint16_t* w_beta_bf16,
+                           float* alpha_out, float* beta_out, int64_t n_embd, int64_t n_heads, int n_tok,
+                           void* main_stream, AuxStreamOverlap& aux) {
+    if (n_tok <= 0 || n_embd <= 0 || n_heads <= 0) return false;
+    if (!x || !w_alpha_bf16 || !w_beta_bf16 || !alpha_out || !beta_out) {
+        throw std::invalid_argument("in_proj_ba_launch_aux: null input/weight/output pointer");
+    }
+    const bool forked = aux.begin_fork(main_stream);
+    void* target = forked ? aux.aux_stream() : main_stream;
+    try {
+        if (n_tok == 1) {
+            bf16_gemv_fp32_mmvf(x, w_alpha_bf16, alpha_out, n_embd, n_heads, target);
+            bf16_gemv_fp32_mmvf(x, w_beta_bf16, beta_out, n_embd, n_heads, target);
+        } else {
+            bf16_gemv_fp32_mmvf_multi(x, n_embd, w_alpha_bf16, alpha_out, n_heads, n_embd, n_heads, n_tok, target);
+            bf16_gemv_fp32_mmvf_multi(x, n_embd, w_beta_bf16, beta_out, n_heads, n_embd, n_heads, n_tok, target);
+        }
+    } catch (...) {
+        if (forked) aux.join(main_stream);   // never leave an unjoined fork in a CUDA graph capture
+        throw;
+    }
+    if (forked) aux.mark_aux_done();
+    return forked;
+}
+
+bool in_proj_ba_launch_aux(void* main_stream, AuxStreamOverlap& aux,
+                           const std::function<void(void* stream)>& launch_fn) {
+    if (!launch_fn) return false;
+    const bool forked = aux.begin_fork(main_stream);
+    void* target = forked ? aux.aux_stream() : main_stream;
+    try {
+        launch_fn(target);
+    } catch (...) {
+        if (forked) aux.join(main_stream);   // never leave an unjoined fork in a CUDA graph capture
+        throw;
+    }
+    if (forked) aux.mark_aux_done();
+    return forked;
 }
 
 }  // namespace strata::kernels
