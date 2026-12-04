@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <cstdlib>
@@ -306,6 +307,28 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     return true;
 }
 
+double resolve_cache_recency_frac(int64_t usable_slots, bool per_layer_admission, bool sealed, bool batch) {
+    (void) per_layer_admission; (void) batch;
+    if (sealed || usable_slots < 2) return 0.0;
+    const char* v = std::getenv("STRATA_CACHE_RECENCY_FRAC");
+    if (v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const double parsed = std::strtod(v, &end);
+        if (end == v || !std::isfinite(parsed) || parsed <= 0.0) return 0.0;
+        return std::clamp(parsed, 0.0, 0.30);
+    }
+    // Opt-in (0.0 default): eager LRU tail swaps can contend with --adapt-async LFU convergence on PCIe x8.
+    // Set STRATA_CACHE_RECENCY_FRAC=0.10 on fast PCIe x16 / high-locality workloads to enable Segmented SLRU.
+    return 0.0;
+}
+
+bool resolve_write_through_tail(bool recency_active) {
+    if (!recency_active) return false;
+    const char* v = std::getenv("STRATA_WRITE_THROUGH_TAIL");
+    if (v == nullptr || v[0] == '\0') return true;
+    return std::atoi(v) != 0;
+}
+
 ExpertCache::~ExpertCache() { close(); }
 
 // ---- #533: the segmented arena (--vram-elastic).  The driver API's virtual memory functions, looked up through the
@@ -511,12 +534,14 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
             v.release((CUmemGenericAllocationHandle) segs_[(size_t) i]) != CUDA_SUCCESS) {
             err = "the driver refused to release an expert-cache segment";
             live_slots_ = slots_within(mapped_bytes());
+            clamp_slru_usable(live_slots_);
             return false;
         }
         segs_[(size_t) i] = 0;
         mapped_segs_ = i;
     }
     live_slots_ = slots_within(mapped_bytes());
+    clamp_slru_usable(live_slots_);
     return true;
 #endif
 }
@@ -735,7 +760,62 @@ void ExpertCache::close() {
     fills_ = 0;
     admitted_ = 0;
     sealed_ = false;
+    slru_usable_ = 0;
+    slru_core_slots_ = 0;
+    slru_tail_slots_ = 0;
+    slru_frac_ = 0.0;
+    slot_recency_.clear();
     layer_next_.clear();
+}
+
+void ExpertCache::configure_slru(int64_t usable_slots, double recency_frac) {
+    const int64_t usable = std::clamp<int64_t>(usable_slots, 0, live_slots_);
+    slru_usable_ = usable;
+    slot_recency_.clear();
+    slru_core_slots_ = usable;
+    slru_tail_slots_ = 0;
+    slru_frac_ = 0.0;
+    if (sealed_ || usable < 2 || slots_ <= 0 || !std::isfinite(recency_frac) || recency_frac <= 0.0) return;
+    const double clamped = std::clamp(recency_frac, 0.0, 0.30);
+    const int64_t tail = std::clamp<int64_t>((int64_t) std::llround((double) usable * clamped), 1, usable - 1);
+    slru_tail_slots_ = tail;
+    slru_core_slots_ = usable - tail;
+    slru_frac_ = (double) tail / (double) usable;
+    slot_recency_.assign((size_t) slots_, (uint8_t) 0);
+    for (int64_t s = slru_core_slots_; s < slru_core_slots_ + slru_tail_slots_; ++s)
+        slot_recency_[(size_t) s] = 1;
+}
+
+void ExpertCache::clamp_slru_usable(int64_t max_usable) {
+    const int64_t next_usable = std::clamp<int64_t>(max_usable, 0, live_slots_);
+    if (next_usable >= slru_usable_) return;
+    slru_usable_ = next_usable;
+    if (slot_recency_.empty()) {
+        slru_core_slots_ = slru_usable_;
+        slru_tail_slots_ = 0;
+        slru_frac_ = 0.0;
+        return;
+    }
+    for (int64_t s = slru_usable_; s < (int64_t) slot_recency_.size(); ++s)
+        slot_recency_[(size_t) s] = 0;
+    int64_t tail = 0;
+    for (int64_t s = 0; s < slru_usable_ && s < (int64_t) slot_recency_.size(); ++s)
+        tail += slot_recency_[(size_t) s] != 0 ? 1 : 0;
+    slru_tail_slots_ = tail;
+    slru_core_slots_ = slru_usable_ - tail;
+    slru_frac_ = slru_usable_ > 0 ? (double) tail / (double) slru_usable_ : 0.0;
+    if (slru_tail_slots_ == 0) slot_recency_.clear();
+}
+
+bool ExpertCache::swap_slot_segments(int32_t slot_a, int32_t slot_b) {
+    if (slot_recency_.empty() || slot_a < 0 || slot_b < 0 ||
+        slot_a >= live_slots_ || slot_b >= live_slots_ ||
+        slot_a >= slru_usable_ || slot_b >= slru_usable_ ||
+        (size_t) slot_a >= slot_recency_.size() || (size_t) slot_b >= slot_recency_.size())
+        return false;
+    if (slot_recency_[(size_t) slot_a] == slot_recency_[(size_t) slot_b]) return false;
+    std::swap(slot_recency_[(size_t) slot_a], slot_recency_[(size_t) slot_b]);
+    return true;
 }
 
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is

@@ -80,6 +80,13 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 /// cudaMemGetInfo does not count what other processes hold.  It can only make the figure smaller.
 size_t device_free_bytes();
 
+/// Queue 9 (Item 9.3): resolves STRATA_CACHE_RECENCY_FRAC (in [0.0, 0.30]).
+/// Default 0.10 when `usable_slots >= 512 && !per_layer_admission && !sealed && !batch`, else 0.0 unless explicitly set.
+double resolve_cache_recency_frac(int64_t usable_slots, bool per_layer_admission, bool sealed, bool batch);
+
+/// Queue 9 (Item 9.3): resolves STRATA_WRITE_THROUGH_TAIL (default 1 when recency tail is active).
+bool resolve_write_through_tail(bool recency_active);
+
 /// One piece of an expert blob that lives contiguously in a source's own memory: `n` bytes at `p`, to land `at` bytes into the blob.
 struct BlobPart { const uint8_t* p; uint64_t n; uint64_t at; };
 
@@ -224,8 +231,36 @@ public:
     /// this class: the fill_slot calls stop the engine (they would write GGUF bytes, possibly into a 4-bit slot, and a
     /// wrong expert gives a plausible token, never an error), and `admit` claims nothing.  Never called with the switch
     /// off: an unsealed cache is the one above.
-    void seal() { sealed_ = true; }
+    void seal() {
+        sealed_ = true;
+        configure_slru(0, 0.0);
+    }
     bool sealed() const { return sealed_; }
+
+    /// Queue 9 (Item 9.3): Segmented SLRU partition of `[0, usable_slots)` into a protected LFU core
+    /// `[0, core_slots)` and an on-demand LRU recency tail `[core_slots, core_slots + tail_slots)`.
+    /// `usable_slots` is clamped to `live_slots_` so the recency tail NEVER overlaps shrunk elastic slots
+    /// or prompt-lend tail slots (`[usable_slots, live_slots_)`).
+    void configure_slru(int64_t usable_slots, double recency_frac);
+    /// Shrinks the SLRU usable prefix when VMM elastic KV or `--vram-elastic` reclaims tail slots.
+    void clamp_slru_usable(int64_t max_usable);
+    bool slru_active() const { return slru_tail_slots_ > 0; }
+    int64_t slru_usable_slots() const { return slru_usable_; }
+    int64_t slru_core_slots() const { return slru_core_slots_; }
+    int64_t slru_recency_slots() const { return slru_tail_slots_; }
+    double slru_recency_frac() const { return slru_frac_; }
+    bool is_recency_slot(int32_t slot) const {
+        return slot >= 0 && slot < live_slots_ && slot < slru_usable_ &&
+               (size_t) slot < slot_recency_.size() && slot_recency_[(size_t) slot] != 0;
+    }
+    bool is_core_slot(int32_t slot) const {
+        return slot >= 0 && slot < live_slots_ && slot < slru_usable_ && !is_recency_slot(slot);
+    }
+    /// Zero-copy graduation metadata swap between one recency-tail slot and one protected LFU-core slot
+    /// inside `[0, slru_usable_)`.  Returns false if either slot is out of bounds or in the same segment.
+    bool swap_slot_segments(int32_t slot_a, int32_t slot_b);
+    /// Snapshot of per-slot recency tags (for lock-free async adaptive picking).
+    const std::vector<uint8_t>& slru_slot_tags() const { return slot_recency_; }
 
     /// The elastic K/V (--kv-grow): the arena in a VMM range (vmm.hpp) instead of one cudaMalloc, so the K/V can take
     /// single chunks of it and give them back. Applies to the next `open`; ignored where VMM is not available.
@@ -277,6 +312,11 @@ private:
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)
+    int64_t slru_usable_ = 0;           ///< Queue 9 (9.3): active prefix [0, slru_usable_) eligible for SLRU segments
+    int64_t slru_core_slots_ = 0;       ///< protected LFU-decay core slot count
+    int64_t slru_tail_slots_ = 0;       ///< on-demand LRU recency tail slot count
+    double slru_frac_ = 0.0;            ///< effective recency tail fraction of slru_usable_
+    std::vector<uint8_t> slot_recency_; ///< [slots_]: 1 = recency tail slot, 0 = LFU core or outside slru_usable_
 };
 
 }  // namespace strata::core

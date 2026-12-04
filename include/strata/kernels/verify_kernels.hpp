@@ -271,6 +271,47 @@ void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* i
 /// into dst + k * blob_bytes with coalesced 16-byte loads - the PCIe share of a layer's missed experts, staged
 /// into VRAM before the grouped expert kernel reads them.  Launched for a capacity of `cap` blobs.
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream);
+/// Queue 9.1 (STRATA_PCIE_OVERLAP): narrow-grid variant of fetch_blobs launching `grid_blocks` blocks of 256 threads
+/// on a side stream so PCIe blob staging overlaps with VRAM grouped experts without saturating all SMs.
+void fetch_blobs_narrow(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
+                        int grid_blocks, void* stream);
+/// Queue 9.4 (STRATA_GPU_HIT_PLAN): 1-block GPU-side partial-hit planner. Reads routed `ids[0..n_entries)` and
+/// `res_layer`, emitting ONLY resident hits (`slot >= 0`, deduped in first-occurrence routing order) into `hit_plan`
+/// without aborting on misses and without waiting on the host pool.
+void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                        const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                        int32_t* hit_plan, long long capx, void* stream);
+/// Queue 9.2 (STRATA_LOOKAHEAD_PRECOPY): 1-block GPU-side lookahead predictor for layer l+1. Computes dot products
+/// `x @ w_router_next^T` (w_dtype: 0=BF16, 1=F32, 2=F16) for `n_tok <= 4`, selecting up to `cap` highest-scoring
+/// non-resident pinned experts (`res_next[e] < 0 && host_ptrs_next[e] != 0`) into `la_src[0..*la_n)`.
+void lookahead_plan(const float* x, const void* w_router_next, int w_dtype, const int32_t* res_next,
+                    const unsigned long long* host_ptrs_next, int n_tok, int n_embd, int n_expert, int cap,
+                    unsigned long long* la_src, int32_t* la_n, void* stream);
+/// Queue 9.2 (STRATA_LOOKAHEAD_PRECOPY): match layer's PCIe miss UVA pointers `p_ptr2[0..*p_n2)` against pre-copied
+/// `la_src[0..*la_n)`. Exact UVA pointer matches rewrite `p_ptr2[i]` straight to `la_stage + s * blob_bytes` (zero PCIe
+/// copy); misses compact into `fetch_src_tmp[0..*fetch_n_tmp)` and rewrite `p_ptr2[i]` to `stage + m * blob_bytes`.
+void lookahead_match(unsigned long long* p_ptr2, const int32_t* p_n2, const unsigned long long* la_src,
+                     const int32_t* la_n, const uint8_t* la_stage, uint8_t* stage, int64_t blob_bytes,
+                     int staging_cap, int la_cap, unsigned long long* fetch_src_tmp, int32_t* fetch_dst_idx_tmp,
+                     int32_t* fetch_n_tmp, void* stream);
+/// Queue 9.5 (STRATA_ZERO_DOORBELL): 1-block all-GPU device-paged planner. Splits routed `ids[0..n_entries)` into
+/// resident hits (`p_ptr`/`p_start`/`counts[0]`) and pinned misses (`p_ptr2`/`p_start2`/`counts[2]`). When EVERY miss
+/// is pinned (`host_ptrs_layer[e] != 0`) and unique misses <= `staging_cap`, sets `*skip = ring` and `counts[1] = n_entries`;
+/// otherwise sets `*skip = 0` so the graph seamlessly falls back to the host doorbell.
+void device_paged_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer,
+                       const unsigned long long* host_ptrs_layer, int n_expert, const uint8_t* cache_base,
+                       const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx,
+                       int staging_cap, uint32_t* skip, uint32_t ring, void* stream);
+/// Queue 9.5 (STRATA_ZERO_DOORBELL): doorbell publish paired with `device_paged_plan`. When `*skip == ring`, skips
+/// copying `x`/`ids` over PCIe, marks `gpu_handled[ring - 1] = 1` (mapped host), and raises `*d_seq = ring`; otherwise
+/// copies `x` and `ids`, marks `gpu_handled[ring - 1] = 0`, and raises `*d_seq = ring`.
+void doorbell_publish_skip(const float* x, const int32_t* ids, int64_t n, int64_t k, float* x_out, int32_t* ids_out,
+                           uint32_t* d_seq, const uint32_t* skip, uint32_t* gpu_handled, uint32_t ring, void* stream);
+/// Queue 9.5 (STRATA_ZERO_DOORBELL): when `*skip == value`, zeroes all `rows` of `dst` in VRAM (zero PCIe traffic);
+/// otherwise zeroes the GPU-computed rows listed in `hit_rows[0..*n_hits)` and copies only CPU rows from mapped `src`.
+void copy_rows_or_zero_from_mapped(float* dst, const float* src, int64_t rows, int64_t width,
+                                   const int32_t* hit_rows, const int32_t* n_hits,
+                                   const uint32_t* skip, uint32_t value, void* stream);
 /// table[pairs[2k]] = pairs[2k + 1] for k < n, `pairs` in mapped host memory: a residency table's changed entries,
 /// stream-ordered before the window that reads it, without the copy engine (where the tier's swaps may queue).
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream);

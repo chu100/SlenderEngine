@@ -226,6 +226,10 @@ public:
     virtual void begin_layer(int64_t layer, const int32_t* ids, int64_t k) { (void) layer; (void) ids; (void) k; }
     /// Plan v0.3 P6: the DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
     virtual const uint8_t* device_alias(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
+    /// Queue 9 (9.2 / 9.5): true ONLY when every non-null `device_alias(layer, expert)` address is immutable for the
+    /// lifetime of the run (safe to bake into captured CUDA graphs via `Verifier::set_host_expert_ptrs`).
+    /// Dynamic resident-RAM / complement sources whose offsets move on adaptive swaps MUST return false.
+    virtual bool stable_device_aliases() const { return false; }
     /// A file-backed source: start reading this expert's pages now (it will be needed by the CPU); no-op elsewhere.
     virtual void prefetch(int64_t layer, int64_t expert) { (void) layer; (void) expert; }
     /// A file-backed source: this expert lives in VRAM, so its pages need not stay in RAM - hand them back to the
@@ -676,6 +680,61 @@ struct ExpertDispatch {
     void tally_committed_usage(int64_t n_committed, int64_t k_per_tok, float weight = 1.0f);
     /// Discard any recorded deferred usage without modifying `usage` (retaining buffer capacity).
     void clear_deferred_usage();
+    // ---- Queue 9 (Item 9.3): Segmented SLRU write-through recency tail tracking (empty = SLRU off, zero overhead).
+    uint32_t slru_tick = 0;                 ///< monotonic decode window tick (deterministic)
+    uint32_t slru_last_adapt_tick = 0;      ///< tick at the previous adaptive round
+    bool slru_write_through = false;        ///< STRATA_WRITE_THROUGH_TAIL: prioritize PCIe-fetched misses into recency tail
+    std::vector<uint32_t> slru_last_tick;   ///< [n_layers * n_expert]: last window tick routed (hit or miss)
+    std::vector<uint16_t> slru_tail_hits;   ///< [n_layers * n_expert]: distinct windows hit while in a recency-tail slot
+    std::vector<uint32_t> slru_pcie_tick;   ///< [n_layers * n_expert]: last window tick fetched over PCIe (kind == 1)
+    const ExpertCache* slru_stage_cache[8] = {};
+    int64_t slru_stage_end[8] = {};
+    int slru_stage_n = 0;
+    int64_t slru_graduations = 0;           ///< cumulative zero-copy tail -> core metadata graduations
+    int64_t slru_tail_swaps = 0;            ///< cumulative fast recency-tail admissions
+    void slru_init(size_t n_total, bool write_through) {
+        slru_tick = 0;
+        slru_last_adapt_tick = 0;
+        slru_write_through = write_through;
+        slru_last_tick.assign(n_total, 0);
+        slru_tail_hits.assign(n_total, 0);
+        slru_pcie_tick.assign(write_through ? n_total : 0, 0);
+        slru_graduations = 0;
+        slru_tail_swaps = 0;
+    }
+    bool slru_enabled() const { return !slru_last_tick.empty(); }
+    const ExpertCache* slru_cache_for_layer(int64_t layer) const {
+        if (slru_stage_n > 0) {
+            for (int i = 0; i < slru_stage_n; ++i)
+                if (layer < slru_stage_end[i]) return slru_stage_cache[i];
+            return slru_stage_cache[slru_stage_n - 1];
+        }
+        return cache;
+    }
+    void slru_note_route(int64_t layer, int32_t expert, uint32_t tick) {
+        if (slru_last_tick.empty() || layer < 0 || expert < 0 || expert >= n_expert) return;
+        const size_t idx = (size_t) layer * (size_t) n_expert + (size_t) expert;
+        if (idx >= slru_last_tick.size()) return;
+        if (slru_last_tick[idx] == tick) return;
+        slru_last_tick[idx] = tick;
+        const int32_t slot = host_res != nullptr ? host_res[idx] : kNotResident;
+        const ExpertCache* xc = slot >= 0 ? slru_cache_for_layer(layer) : nullptr;
+        if (xc != nullptr && xc->is_recency_slot(slot)) {
+            if (slru_tail_hits[idx] < 65535u) ++slru_tail_hits[idx];
+        } else if (slot < 0) {
+            slru_tail_hits[idx] = 0;
+        }
+    }
+    void slru_note_pcie_miss(int64_t layer, int32_t expert, uint32_t tick) {
+        if (!slru_write_through || slru_pcie_tick.empty() || layer < 0 || expert < 0 || expert >= n_expert) return;
+        const size_t idx = (size_t) layer * (size_t) n_expert + (size_t) expert;
+        if (idx < slru_pcie_tick.size()) slru_pcie_tick[idx] = tick;
+    }
+    void slru_reset_tail_hits(int64_t layer, int32_t expert) {
+        if (slru_tail_hits.empty() || layer < 0 || expert < 0 || expert >= n_expert) return;
+        const size_t idx = (size_t) layer * (size_t) n_expert + (size_t) expert;
+        if (idx < slru_tail_hits.size()) slru_tail_hits[idx] = 0;
+    }
     /// The adaptive tier's evictions reach the device's table before the next window, not when the round's copies
     /// land: until then doorbell_publish_res can skip a layer's activation while the pool computes an evicted expert
     /// from the one published before.  The driver sets it where the tier does not wait for its copies
@@ -720,6 +779,70 @@ void set_tail_skip_rank(int r);
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic = strata::kernels::cpu::NativeArithmetic::Default);
+
+/// Queue 9 (Item 9.3): 2-Segment SLRU adaptive swap & zero-copy graduation planner (deterministic).
+struct SlruSwap {
+    float gain = 0.0f;
+    int32_t layer = 0;
+    int32_t in = 0;
+    int32_t out = 0;
+    int32_t out_layer = 0;
+    bool tail_swap = false;
+    bool pcie_wt = false;
+    uint32_t cand_tick = 0;
+};
+
+struct SlruGraduation {
+    int home = 0;
+    int32_t tail_slot = -1;
+    int32_t core_slot = -1;
+    int32_t tail_idx = -1;
+    int32_t core_idx = -1;
+};
+
+struct SlruPoolInput {
+    int home = 0;
+    const std::vector<int32_t>* layers = nullptr;
+    const ExpertCache* cache = nullptr;
+    int64_t usable_slots = 0;
+    uint64_t min_room = 0;
+    bool allow_cross = false;
+};
+
+struct SlruPlanConfig {
+    int64_t n_expert = 0;
+    const float* usage = nullptr;
+    const int32_t* host_res = nullptr;
+    const int32_t* profile_rank = nullptr;
+    const uint32_t* last_tick = nullptr;
+    const uint16_t* tail_hits = nullptr;
+    const uint32_t* pcie_tick = nullptr;
+    size_t total_experts = 0;
+    uint32_t last_adapt_tick = 0;
+    float cand_floor = 1.0f;
+    float eff_min_gain = 1.5f;
+    float min_gain_tail = 1.0f;
+    bool write_through = true;
+    float ssd_boost = 1.0f;
+    std::function<bool(int32_t, int32_t)> skip_cand;
+    std::function<bool(int32_t, int32_t)> is_ssd;
+};
+
+/// Scores one size-class (or single-layer) pool under 2-segment SLRU:
+///   1) Zero-copy graduation (recency tail -> LFU core metadata tag swap for experts with >= 2 window hits).
+///   2) Protected LFU core swaps (existing `eff_min_gain` threshold; never evicts core for a 1-hit miss).
+///   3) Fast on-demand LRU recency-tail admission (`min_gain_tail = 1.0`, write-through PCIe priority,
+///      evicting ONLY within the recency tail and respecting `slot_room >= min_room`).
+void slru_score_pool(const SlruPoolInput& pool, const SlruPlanConfig& cfg,
+                     std::vector<uint8_t>& local_recency,
+                     std::vector<SlruGraduation>& out_grads,
+                     std::vector<SlruSwap>& out_core_swaps,
+                     std::vector<SlruSwap>& out_tail_swaps);
+
+/// Deterministically merges core and recency-tail swaps up to `max_swaps`, giving PCIe write-through &
+/// recency-tail fast admissions a protected share of the swap budget.
+void slru_merge_swaps(std::vector<SlruSwap>& core_swaps, std::vector<SlruSwap>& tail_swaps,
+                      int max_swaps, std::vector<SlruSwap>& out_swaps);
 
 /// **THE HITS, LAUNCHED AFTER THE MISSES ARE STAGED AND BEFORE `post[l]`.**  Same shape as `PoolFn` and for the
 /// same reason: `session_loop` owns the ORDER and this owns the work, so the loop needs to know nothing about
@@ -1447,6 +1570,9 @@ public:
     int64_t reads() const { return reads_.load(std::memory_order_relaxed); }
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
+    bool stable_device_aliases() const override {
+        return base_ != nullptr && pinned_bytes_ > 0 && (!dev_slice_.empty() || !pin_dev_.empty());
+    }
     /// Prefix pinning: the old rule (device_alias(layer, 0)); pin by need: at least one pinned range in the layer.
     bool pcie_layer(int64_t layer) const override;
     void prefetch(int64_t layer, int64_t expert) override;

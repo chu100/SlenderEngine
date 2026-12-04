@@ -532,6 +532,76 @@ bool sh_stream_on() {
     return on;
 }
 
+// Queue 9.1 (STRATA_PCIE_OVERLAP, default ON = 1 on CUDA): overlap narrow-grid fetch_blobs on a side stream
+// (`pcie_cs_`) with VRAM grouped experts when `pcie_mode == 2`.
+bool pcie_overlap_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PCIE_OVERLAP");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
+// Queue 9.4 (STRATA_GPU_HIT_PLAN, opt-in = 0 by default on CUDA): plan & launch resident VRAM hits on GPU immediately
+// after routing, before waiting on the host pool's m_flagA_. Kept opt-in so Queue 9.1 (STRATA_PCIE_OVERLAP=1) can
+// overlap narrow-grid fetch_blobs with VRAM hits (which measured +7.5% on Q8_0 and +6.9% per window on UD-Q4_K_M);
+// set STRATA_GPU_HIT_PLAN=1 on high-doorbell-latency / pcie_frac=0 hosts.
+bool gpu_hit_plan_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GPU_HIT_PLAN");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
+// Queue 9.2 (STRATA_LOOKAHEAD_PRECOPY, opt-in = 0 by default on CUDA): layer-pipelined lookahead pre-copy (L -> L+1)
+// into a 2-buffer ping-pong VRAM staging region on `pcie_cs_`, matched by exact UVA pointer equality.
+// Kept opt-in for high-bandwidth PCIe Gen5 x16 / high-pcie_frac hosts so speculative copies do not contend with
+// PCIe x8 / DDR4 host memory controllers.
+bool lookahead_precopy_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_LOOKAHEAD_PRECOPY");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
+// Queue 9.5 (STRATA_ZERO_DOORBELL): -1 = auto (enabled when pcie_frac_hint_ >= 0.85 && T <= 4), 1 = force ON, 0 = OFF.
+int zero_doorbell_mode() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_ZERO_DOORBELL");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    return mode;
+#endif
+}
+
+bool foresight_slots_on() {
+    const char* v = std::getenv("STRATA_FS_SLOTS");
+    return v != nullptr && std::atoi(v) > 0;
+}
+
+bool adapt_evict_sync_disabled() {
+    const char* v = std::getenv("STRATA_ADAPT_EVICT_SYNC");
+    return v != nullptr && v[0] == '0';
+}
+
 // 0.2.2: the zero-doorbell window graph has one host wait, the PLE flag (layer 1's wait kernel spins until the host has read
 // the window's PLE rows).  Raised after the launch returns, it can deadlock HIP on the very first launch of a graph: the
 // stall report of a hung first window (gfx1151, 910-token prompt, about 1 run in 6) shows the host inside hipGraphLaunch
@@ -789,7 +859,7 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     strata_store_fence();
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
-    for (cudaStream_t s : {cs_, copy_}) {
+    for (cudaStream_t s : {cs_, copy_, pcie_cs_}) {
         if (s == nullptr) continue;
         while (cudaStreamQuery(s) == cudaErrorNotReady) {
             if (ms_since(t0) > timeout_ms) {
@@ -888,6 +958,7 @@ Verifier::~Verifier() {
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
+    if (pcie_cs_) cudaStreamSynchronize(pcie_cs_);
     for (auto& row : exec_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
@@ -922,6 +993,7 @@ Verifier::~Verifier() {
     if (slot_hist_h_) cudaFreeHost(slot_hist_h_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
+    if (pcie_cs_) cudaStreamDestroy(pcie_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (side_) cudaStreamDestroy(side_);
     if (side2_) cudaStreamDestroy(side2_);
@@ -933,6 +1005,17 @@ Verifier::~Verifier() {
     if (prof_pin_) cudaFreeHost(prof_pin_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
+    if (ev_pcie_fork_) cudaEventDestroy(ev_pcie_fork_);
+    if (ev_pcie_join_) cudaEventDestroy(ev_pcie_join_);
+    for (cudaEvent_t e : ev_la_done_)
+        if (e) cudaEventDestroy(e);
+    if (ev_la_plan_done_) cudaEventDestroy(ev_la_plan_done_);
+    for (uint8_t* p : la_stage_)
+        if (p) cudaFree(p);
+    if (la_meta_) cudaFree(la_meta_);
+    if (d_host_ptrs_) cudaFree(d_host_ptrs_);
+    if (slot_off_d_) cudaFree(slot_off_d_);
+    if (skip_) cudaFree(skip_);
     for (cudaStream_t s : df_side_)
         if (s) cudaStreamDestroy(s);
     if (df_fork_) cudaEventDestroy(df_fork_);
@@ -942,7 +1025,7 @@ Verifier::~Verifier() {
     if (p2p_hand_buf_) cudaFree(p2p_hand_buf_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_gpu_handled_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -952,8 +1035,125 @@ void Verifier::set_next(Verifier* next, void* next_user) {
     next_user_ = next_user;
     if (next_ != nullptr) {
         next_->prev_ = this;
+        if (!host_expert_ptrs_h_.empty() && next_->host_expert_ptrs_h_.empty())
+            next_->set_host_expert_ptrs(host_expert_ptrs_h_.data(), (int64_t) host_expert_ptrs_h_.size());
         attach_p2p_handoff();
     }
+}
+
+void Verifier::upload_host_expert_ptrs() {
+#if !defined(STRATA_GPU_METAL)
+    if (device_ < 0) return;
+    const OnDevice on_device(device_);
+    if (host_expert_ptrs_h_.empty()) {
+        if (d_host_ptrs_ != nullptr) {
+            cudaFree(d_host_ptrs_);
+            d_host_ptrs_ = nullptr;
+        }
+        d_host_ptrs_count_ = 0;
+        d_host_ptrs_cap_ = 0;
+        return;
+    }
+    const int64_t count = (int64_t) host_expert_ptrs_h_.size();
+    const size_t bytes = (size_t) count * sizeof(unsigned long long);
+    if (d_host_ptrs_ == nullptr || count > d_host_ptrs_cap_) {
+        unsigned long long* p = nullptr;
+        if (cudaMalloc((void**) &p, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (d_host_ptrs_ != nullptr) { cudaFree(d_host_ptrs_); d_host_ptrs_ = nullptr; }
+            d_host_ptrs_count_ = 0;
+            d_host_ptrs_cap_ = 0;
+            return;
+        }
+        if (d_host_ptrs_ != nullptr) cudaFree(d_host_ptrs_);
+        d_host_ptrs_ = p;
+        d_host_ptrs_cap_ = count;
+    }
+    if (cudaMemcpy(d_host_ptrs_, host_expert_ptrs_h_.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(d_host_ptrs_);
+        d_host_ptrs_ = nullptr;
+        d_host_ptrs_count_ = 0;
+        d_host_ptrs_cap_ = 0;
+        return;
+    }
+    d_host_ptrs_count_ = count;
+#endif
+}
+
+void Verifier::set_host_expert_ptrs(const uint64_t* h_ptrs, int64_t count) {
+    if (h_ptrs == nullptr || count <= 0) {
+        host_expert_ptrs_h_.clear();
+        upload_host_expert_ptrs();
+        if (next_ != nullptr) next_->set_host_expert_ptrs(nullptr, 0);
+        return;
+    }
+    host_expert_ptrs_h_.assign(h_ptrs, h_ptrs + count);
+    upload_host_expert_ptrs();
+    if (next_ != nullptr && next_->host_expert_ptrs_h_.empty())
+        next_->set_host_expert_ptrs(h_ptrs, count);
+}
+
+void Verifier::set_pcie_frac_hint(double frac) {
+    pcie_frac_hint_ = frac;
+}
+
+void Verifier::ensure_lookahead_alloc() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (la_alloc_tried_) return;
+    la_alloc_tried_ = true;
+    la_ready_ = false;
+    const size_t max_blob = (size_t) strata::kernels::cpu::expert_layout().max_blob;
+    if (max_blob == 0 || (max_blob % 16) != 0) return;
+    const size_t buf_bytes = (size_t) kLookaheadCap * max_blob;
+    constexpr size_t kMinFreeAfter = 128ull << 20;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        if (free_b < 2 * buf_bytes + kMinFreeAfter) return;
+    } else {
+        (void) cudaGetLastError();
+    }
+    Bump mb;
+    auto carve_meta = [&](Bump& b) {
+        la_src_[0] = b.take<unsigned long long>(kLookaheadCap);
+        la_src_[1] = b.take<unsigned long long>(kLookaheadCap);
+        la_n_[0] = b.take<int32_t>(4);
+        la_n_[1] = b.take<int32_t>(4);
+        fetch_src_tmp_ = b.take<unsigned long long>((uint64_t) kStagingBlobs);
+        fetch_dst_idx_tmp_ = b.take<int32_t>((uint64_t) kStagingBlobs);
+        fetch_n_tmp_ = b.take<int32_t>(4);
+    };
+    carve_meta(mb);
+    bool ok = cudaMalloc((void**) &la_stage_[0], buf_bytes) == cudaSuccess &&
+              cudaMalloc((void**) &la_stage_[1], buf_bytes) == cudaSuccess &&
+              cudaMalloc(&la_meta_, mb.used) == cudaSuccess &&
+              cudaMemset(la_meta_, 0, mb.used) == cudaSuccess;
+    if (ok) {
+        size_t free_after = 0, total_after = 0;
+        if (cudaMemGetInfo(&free_after, &total_after) == cudaSuccess) {
+            if (free_after < kMinFreeAfter) ok = false;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    if (!ok) {
+        (void) cudaGetLastError();
+        for (uint8_t*& p : la_stage_) { if (p) { cudaFree(p); p = nullptr; } }
+        if (la_meta_) { cudaFree(la_meta_); la_meta_ = nullptr; }
+        la_src_[0] = la_src_[1] = nullptr;
+        la_n_[0] = la_n_[1] = nullptr;
+        fetch_src_tmp_ = nullptr;
+        fetch_dst_idx_tmp_ = nullptr;
+        fetch_n_tmp_ = nullptr;
+        return;
+    }
+    Bump real_mb;
+    real_mb.base = (uint8_t*) la_meta_;
+    carve_meta(real_mb);
+    la_ready_ = true;
+    std::fprintf(stderr, "strata verify: lookahead pre-copy staging allocated (2 x %d blobs, %.1f MiB)\n",
+                 kLookaheadCap, (double) (2 * buf_bytes) / 1048576.0);
+#endif
 }
 
 bool Verifier::has_captured_graphs() const {
@@ -1223,6 +1423,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
+              mapped((size_t) g.n_layers * 2 * sizeof(uint32_t) + 64, (void**) &h_gpu_handled_, (void**) &m_gpu_handled_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
@@ -1340,6 +1541,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
+        hit_pl_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
@@ -1489,6 +1691,24 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: event create failed";
         return false;
     }
+    // Queue 9 (Items 9.1 / 9.2): SM count + non-blocking PCIe overlap side-stream and fork/join/lookahead events.
+    if (cudaDeviceGetAttribute(&sm_count_, cudaDevAttrMultiProcessorCount, device_) != cudaSuccess || sm_count_ <= 0) {
+        (void) cudaGetLastError();
+        sm_count_ = 32;
+    }
+    if (cudaStreamCreateWithFlags(&pcie_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_pcie_fork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_pcie_join_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_la_done_[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_la_done_[1], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_la_plan_done_, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (pcie_cs_) { cudaStreamDestroy(pcie_cs_); pcie_cs_ = nullptr; }
+        if (ev_pcie_fork_) { cudaEventDestroy(ev_pcie_fork_); ev_pcie_fork_ = nullptr; }
+        if (ev_pcie_join_) { cudaEventDestroy(ev_pcie_join_); ev_pcie_join_ = nullptr; }
+        for (cudaEvent_t& e : ev_la_done_) { if (e) { cudaEventDestroy(e); e = nullptr; } }
+        if (ev_la_plan_done_) { cudaEventDestroy(ev_la_plan_done_); ev_la_plan_done_ = nullptr; }
+    }
     {   // STRATA_DF_BRANCH=1 (opt-in): the mixer's side branches.  Off by default: on Linux (open modules, GSP) a
         // stage's window with the branches stopped inside its graph when an NVML query (nvidia-smi) came between
         // requests (2x RTX 3090 and 2x RTX 2080 Ti, #905); never seen on Windows.  0 / unset: one stream, as before
@@ -1555,17 +1775,24 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             qcnt_ = nullptr;
         }
     }
-    if (all_resident_ || device_plan_) {
-        bool ok2 = true;
-        if (device_plan_)
-            ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
-        if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
-            ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
-                  cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
-                             cudaMemcpyHostToDevice) == cudaSuccess;
-        }
-        if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; }
+    // Queue 9.4 / 9.5: always allocate skip_ (64 B) and upload slot_off_d_ whenever hits.slot_off is present,
+    // not only when all_resident_ || device_plan_, so GPU hit planning and zero-doorbell paging can use them.
+    if (cudaMalloc((void**) &skip_, 64) != cudaSuccess || cudaMemset(skip_, 0, 64) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (skip_) { cudaFree(skip_); skip_ = nullptr; }
+        device_plan_ = false;
     }
+    if (hits.slot_off != nullptr && hits.n_slots > 0) {
+        if (cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) != cudaSuccess ||
+            cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (slot_off_d_) { cudaFree(slot_off_d_); slot_off_d_ = nullptr; }
+            all_resident_ = false;
+            device_plan_ = false;
+        }
+    }
+    if (!host_expert_ptrs_h_.empty()) upload_host_expert_ptrs();
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
@@ -1645,7 +1872,43 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // BW-MEASURE (dispatch counters, include/strata/core/dispatch_stats.hpp): the window's counts go to the bin of this T and graph kind
     // (0 = zero-doorbell all-resident, 1 = doorbell graph with CPU / PCIe experts, 2 = batch)
     strata::dispatch::Scope dsp_scope(T, batch_rec_ ? 2 : (ar_on() ? 0 : 1));
+    const auto& lay_win = strata::kernels::cpu::expert_layout();
+    const bool slot_off_ready = (hits_.slot_off == nullptr || slot_off_d_ != nullptr);
+    const bool dres_coherent = hits_.d_res != nullptr && hits_.cache_base != nullptr && hits_.blob > 0 &&
+                               !always_publish_ && adapt_gate_ == nullptr && !foresight_slots_on() &&
+                               !adapt_evict_sync_disabled() && slot_off_ready;
+    const int narrow_blocks = std::clamp(sm_count_ > 0 ? sm_count_ / 2 : 16, 8, 32);
+    const int zd_env = zero_doorbell_mode();
+    const bool zd_eligible = zd_env != 0 && dres_coherent && d_host_ptrs_ != nullptr &&
+                             d_host_ptrs_count_ >= g.n_layers * g.n_expert &&
+                             sink_.pcie_mode == 2 && !ar_on() && !remote_opt_ && !prof_on_ &&
+                             !device_plan_ && !batch_rec_ && G == 1 && skip_ != nullptr &&
+                             m_gpu_handled_ != nullptr && m_bal_ == nullptr &&
+                             (int64_t) T * K <= 256;
+    const bool zero_doorbell = zd_eligible &&
+                               (zd_env == 1 || (pcie_frac_hint_ >= 0.85 && T <= 4 && strata::core::tail_skip_rank() == 0));
+    const bool gpu_hit_plan = gpu_hit_plan_on() && dres_coherent && !ar_on() && !device_plan_ &&
+                              !zero_doorbell && !remote_opt_ && !prof_on_ && hit_pl_ != nullptr &&
+                              (int64_t) ((G == 2 ? (T + 1) / 2 : T) * K) <= 256;
+    const bool pcie_overlap = pcie_overlap_on() && sink_.pcie_mode == 2 && !prof_on_ && !ar_on() &&
+                              (!gpu_hit_plan || lookahead_precopy_on()) &&
+                              pcie_cs_ != nullptr && ev_pcie_fork_ != nullptr && ev_pcie_join_ != nullptr;
+    const bool lookahead_on = lookahead_precopy_on() && pcie_overlap && la_ready_ &&
+                              d_host_ptrs_ != nullptr && d_host_ptrs_count_ >= g.n_layers * g.n_expert &&
+                              hits_.d_res != nullptr && !ar_on() && !remote_opt_ && !prof_on_ &&
+                              T <= 4 && !batch_rec_ && G == 1 &&
+                              ev_la_done_[0] != nullptr && ev_la_done_[1] != nullptr && ev_la_plan_done_ != nullptr &&
+                              lay_win.max_blob > 0;
+    if (gpu_hit_plan) gpu_hit_plan_used_ = true;
+    if (zero_doorbell) zero_doorbell_used_ = true;
+    bool la_pending = false;
+    int la_buf = 0;
+    (void) narrow_blocks; (void) lookahead_on; (void) la_pending; (void) la_buf;
     strata::dispatch::notef("win groups=%ld all_resident=%ld device_plan=%ld", (long) G, (long) ar_on(), (long) device_plan_);
+    strata::dispatch::notef("win q9 pcie_overlap=%ld gpu_hit_plan=%ld lookahead=%ld",
+                            (long) pcie_overlap, (long) gpu_hit_plan, (long) lookahead_on);
+    strata::dispatch::notef("win q9 zero_doorbell=%ld narrow_blocks=%ld",
+                            (long) zero_doorbell, (long) narrow_blocks);
     strata::dispatch::notef("win pdl=%ld side_mixer=%ld side_proj=%ld", (long) (G == 1 && pdl_supported() && (std::getenv("STRATA_DF_PDL") != nullptr || (ar_on() && !batch_rec_))), (long) side_mixer_mode, (long) side_proj);
     strata::dispatch::notef("win df_branch=%ld sh_stream=%ld prof=%ld", (long) (df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer), (long) sh_stream_on(), (long) prof_on_);
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input runs on a side stream inside the graph.  fork(i)
@@ -1726,6 +1989,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
+#if !defined(STRATA_GPU_METAL)
+        // Queue 9.2: ensure previous layer's lookahead_plan finished reading mixed_ before this layer overwrites it.
+        if (la_pending && grp == 0) cudaStreamWaitEvent(cs, ev_la_plan_done_, 0);
+#endif
         stamp(l, 0, grp);
         const LayerView v(wt, l);
         const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
@@ -1742,7 +2009,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool pending = l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
-                if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
+                if (ar_on() || zero_doorbell || device_plan_) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes((int) N));
@@ -2793,6 +3060,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+        } else if (zero_doorbell) {
+#if !defined(STRATA_GPU_METAL)
+            const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
+            const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+            device_paged_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert,
+                              d_host_ptrs_ + l * g.n_expert, (int) g.n_expert, hits_.cache_base, slot_off_d_,
+                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                              (long long) max_t_ * K, (int) per, skip_ + grp, ring, cs);
+            doorbell_publish_skip(xm, ids_ + tb * K, (int64_t) n * N, (int64_t) n * K,
+                                  m_x_ + tb * N, m_ids_ + tb * K, m_seq_, skip_ + grp, m_gpu_handled_, ring, cs);
+#endif
+            if (sh_fork_late) {
+                note_prio_fork(cs);
+                cudaEventRecord(ev_fork_, cs);
+                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+            }
         } else {
             if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -2904,8 +3187,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
         // `vram`: the groups point into this GPU's expert slots - a layer STRATA_EXPERT_NIBBLE converted holds its
         // gate/up there as 4-bit codes (expert_nibble.hpp); the PCIe share's blobs (host memory, staging) never do.
-        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
-                           bool vram) {
+        auto grouped_with = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn,
+                                const int32_t* gdst, const int32_t* gtok, int64_t gy, float* dst_buf, bool vram) {
             if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
@@ -2918,21 +3201,120 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
-                native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
+                native_expert_grouped(L, gp, gs, gn, gdst, gtok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
             } else {
-                moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
+                moe_grouped_s2_window(gp, gs, gn, gdst, gtok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                       hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs, n);   // (a group holds <= n entries)
             }
         };
+        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
+                           bool vram) {
+            grouped_with(gp, gs, gn, p_dst, p_tok, gy, dst_buf, vram);
+        };
+#if !defined(STRATA_GPU_METAL)
+        auto launch_pcie_overlap = [&]() {
+            const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+            uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+            const int64_t bb = (int64_t) lay.blob_bytes(l);
+            cudaEventRecord(ev_pcie_fork_, cs);
+            cudaStreamWaitEvent(pcie_cs_, ev_pcie_fork_, 0);
+            if (la_pending) {
+                cudaStreamWaitEvent(pcie_cs_, ev_la_done_[la_buf], 0);
+                lookahead_match(const_cast<unsigned long long*>(p_ptr2), p_counts + 2, la_src_[la_buf], la_n_[la_buf],
+                                la_stage_[la_buf], stage, bb, (int) per, kLookaheadCap,
+                                fetch_src_tmp_, fetch_dst_idx_tmp_, fetch_n_tmp_, pcie_cs_);
+                fetch_blobs_narrow(fetch_src_tmp_, fetch_n_tmp_, stage, bb, (int) per, narrow_blocks, pcie_cs_);
+                la_pending = false;
+            } else {
+                fetch_blobs_narrow(p_ptr2, p_counts + 2, stage, bb, (int) per, narrow_blocks, pcie_cs_);
+                rebase_ptrs(const_cast<unsigned long long*>(p_ptr2), p_counts + 2, stage, bb, pcie_cs_);
+            }
+            cudaEventRecord(ev_pcie_join_, pcie_cs_);
+            // Queue 9.2: launch layer l+1 lookahead pre-copy on pcie_cs_ right after ev_pcie_join_,
+            // overlapping the PCIe fetch with layer l's grouped(p_ptr2)+combine and layer l+1's mixer!
+            if (lookahead_on && l + 1 < le_ && grp == 0) {
+                const WeightRef* wr_next = LayerView(wt, l + 1).get("ffn_gate_inp.weight");
+                int w_dtype = -1;
+                if (wr_next != nullptr && wr_next->data != nullptr && !wr_next->quantized()) {
+                    if (wr_next->kind == WeightKind::Bf16InF32) w_dtype = 0;
+                    else if (wr_next->kind == WeightKind::F32) w_dtype = 1;
+                    else if (wr_next->kind == WeightKind::F16InF32 ||
+                             (wr_next->kind == WeightKind::Verbatim && wr_next->bytes == (uint64_t) NE * (uint64_t) N * 2))
+                        w_dtype = 2;
+                }
+                const int64_t bb_next = (int64_t) lay.blob_bytes(l + 1);
+                if (w_dtype >= 0 && bb_next > 0 && (bb_next % 16) == 0 && (uint64_t) bb_next <= lay.max_blob) {
+                    const int nb = (int) (l & 1);
+                    lookahead_plan(mixed_ + tb * N, wr_next->data, w_dtype, hits_.d_res + (l + 1) * g.n_expert,
+                                   d_host_ptrs_ + (l + 1) * g.n_expert, n, (int) N, (int) NE, kLookaheadCap,
+                                   la_src_[nb], la_n_[nb], pcie_cs_);
+                    cudaEventRecord(ev_la_plan_done_, pcie_cs_);
+                    fetch_blobs_narrow(la_src_[nb], la_n_[nb], la_stage_[nb], bb_next, kLookaheadCap, narrow_blocks, pcie_cs_);
+                    cudaEventRecord(ev_la_done_[nb], pcie_cs_);
+                    la_pending = true;
+                    la_buf = nb;
+                }
+            }
+        };
+#endif
         bool hits_in_combine = false;
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
             stamp(l, 20, grp);
+        } else if (zero_doorbell) {
+#if !defined(STRATA_GPU_METAL)
+            strata::dispatch::notef("experts layer: zero-doorbell device-paged plan, pcie_overlap=%ld, lookahead=%ld",
+                                    (long) pcie_overlap, (long) lookahead_on);
+            wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
+            copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
+            if (pcie_overlap) {
+                launch_pcie_overlap();
+                stamp(l, 19, grp);
+                grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+                stamp(l, 20, grp);
+                cudaStreamWaitEvent(cs, ev_pcie_join_, 0);
+            } else {
+                stamp(l, 19, grp);
+                grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+                stamp(l, 20, grp);
+                wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
+                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
+                rebase_ptrs(const_cast<unsigned long long*>(p_ptr2), p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            }
+            stamp(l, 21, grp);
+            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+            stamp(l, 22, grp);
+            wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
+            copy_rows_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                          p_dst, p_counts + 1, skip_ + grp, ring, cs);
+            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+                              native_moe_combine_enabled() && n <= 8 &&
+                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+            if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+#endif
         } else {
-            strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool), pcie_mode=%ld, remote_opt=%ld", (long) device_plan_, (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
+            strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool), pcie_mode=%ld, remote_opt=%ld",
+                                    (long) device_plan_, (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
+            strata::dispatch::notef("experts layer q9: gpu_hit_plan=%ld pcie_overlap=%ld", (long) gpu_hit_plan, (long) pcie_overlap);
+#if !defined(STRATA_GPU_METAL)
+            if (gpu_hit_plan) {
+                // Queue 9.4: plan & execute resident VRAM hits on GPU immediately, BEFORE waiting on m_flagA_!
+                int32_t* hpl = hit_pl_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                const int32_t* h_counts = hpl;
+                const int32_t* h_start = hpl + 4;
+                const int32_t* h_dst = h_start + capx + 1;
+                const int32_t* h_tok = h_dst + capx;
+                const unsigned long long* h_ptr = (const unsigned long long*) (hpl + ptr_off);
+                resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                   hits_.cache_base, slot_off_d_, (long long) hits_.blob, hpl, capx, cs);
+                grouped_with(h_ptr, h_start, h_counts, h_dst, h_tok, 0, hit_out, true);
+            }
+#endif
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
                 wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
@@ -2947,18 +3329,33 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 }
             }
-            stamp(l, 19, grp);
-            grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
-            stamp(l, 20, grp);
-            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
-            else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
-                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
-            else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
-            if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
-                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+#if !defined(STRATA_GPU_METAL)
+            if (pcie_overlap) {
+                // Queue 9.1 (+ 9.2): in pcie_mode == 2, P.ptr2 / P.counts[2] are published before m_flagA_,
+                // so fork pcie_cs_ immediately after pl is copied to overlap PCIe staging with VRAM hits.
+                launch_pcie_overlap();
+                stamp(l, 19, grp);
+                if (!gpu_hit_plan) grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+                stamp(l, 20, grp);
+                if (m_bal_ != nullptr)
+                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
+                cudaStreamWaitEvent(cs, ev_pcie_join_, 0);
+            } else
+#endif
+            {
+                stamp(l, 19, grp);
+                if (!gpu_hit_plan) grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+                stamp(l, 20, grp);
+                if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
+                else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
+                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
+                else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+                if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+                    const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                    uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+                }
             }
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
@@ -3314,6 +3711,9 @@ bool Verifier::capture(int T, std::string& err) {
         else
             (void) cudaGetLastError();
     }
+    if (lookahead_precopy_on() && sink_.pcie_mode == 2 && d_host_ptrs_ != nullptr &&
+        !ar_on() && !remote_opt_ && !prof_on_ && T <= 4)
+        ensure_lookahead_alloc();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
@@ -3633,6 +4033,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    if (h_gpu_handled_ != nullptr) std::memset(h_gpu_handled_, 0, (size_t) g_->n_layers * 2 * sizeof(uint32_t));
     // the overlapped split: the next stage's graph is launched after this, and must see THIS window's raise
     if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0;
     if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0;
@@ -3772,7 +4173,8 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
-    if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
+    if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) &&
+        (ar_on() || gpu_hit_plan_used_ || zero_doorbell_used_) &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
@@ -3887,7 +4289,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
         if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
-        if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
+        if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) &&
+            (ar_on() || gpu_hit_plan_used_ || zero_doorbell_used_) &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
@@ -4034,6 +4437,21 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         strata_load_fence();   // the layer rang: the GPU's activations are read after it (a no-op on x86)
         const Clock::time_point b = Clock::now();
+        if (h_gpu_handled_ != nullptr && ((const volatile uint32_t*) h_gpu_handled_)[k] != 0u) {
+            // Queue 9.5 (STRATA_ZERO_DOORBELL): GPU planned and paged all experts for this layer; skip CPU pool.
+            if (k == 0 && do_ple) {
+                const Clock::time_point tp = Clock::now();
+                if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                strata_store_fence();
+                ms_host += ms_since(tp);
+            }
+            *(volatile uint32_t*) h_flagA_ = want;
+            raise_flag(h_flagB_, want);
+            if (!(test_stall && k + 1 == steps)) *flag = want;
+            ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
+            continue;
+        }
         if (probe_this && k == 0)
             std::fprintf(stderr, "strata tdr-probe: window %d T=%d: the first doorbell (layer %lld) seen %.2f ms after the launch began\n", probe_idx, T,
                          (long long) l, ms_since(probe_t0));
@@ -5340,6 +5758,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    if (h_gpu_handled_ != nullptr) std::memset(h_gpu_handled_, 0, (size_t) g_->n_layers * 2 * sizeof(uint32_t));
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = S;
     for (int t = 0; t < S; ++t) last_rows_[t] = rows[t];
@@ -5471,6 +5890,23 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         }
         strata_load_fence();   // as above, for the batch loop's wait
         const Clock::time_point b = Clock::now();
+        if (h_gpu_handled_ != nullptr && ((const volatile uint32_t*) h_gpu_handled_)[k] != 0u) {
+            if (k == 0 && defer_ple.deferred) {
+                const Clock::time_point tp = Clock::now();
+                if (!ss_->ple.table->gather_batch(defer_ple.rows, (size_t) S, h_ple_, err)) {
+                    (void) release_gpu_waits(5000);
+                    return false;
+                }
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                strata_store_fence();
+                ms_host += ms_since(tp);
+            }
+            *(volatile uint32_t*) h_flagA_ = want;
+            raise_flag(h_flagB_, want);
+            *flag = want;
+            ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
+            continue;
+        }
         cur_layer_ = want - 1;
         set_plan_slot(0);
         progress_at("verify batch: the CPU experts of layer", l);
@@ -5787,6 +6223,15 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         if (ar_on() || k >= b_steps_) break;
         const uint32_t want = (uint32_t) (k + 1);
         if (*seq < want) return 0;
+        strata_load_fence();
+        if (h_gpu_handled_ != nullptr && ((const volatile uint32_t*) h_gpu_handled_)[k] != 0u) {
+            *(volatile uint32_t*) h_flagA_ = want;
+            raise_flag(h_flagB_, want);
+            *(volatile uint32_t*) h_flag_ = want;
+            ring_now();
+            b_k_.fetch_add(1, std::memory_order_release);
+            continue;
+        }
         const int S = last_t_;
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
@@ -6138,7 +6583,17 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             return 0;
         }
         const Clock::time_point b = Clock::now();
+        strata_load_fence();
         ms_wait += now_ms() - fl_since_ms_;
+        if (h_gpu_handled_ != nullptr && ((const volatile uint32_t*) h_gpu_handled_)[fl_k_] != 0u) {
+            if (fl_k_ == 0 && !gather_ple()) return -1;
+            *(volatile uint32_t*) h_flagA_ = want;
+            raise_flag(h_flagB_, want);
+            *(volatile uint32_t*) h_flag_ = want;
+            ++fl_k_;
+            fl_since_ms_ = fl_flush_ms_ = now_ms();
+            continue;
+        }
         const int grp = (int) (fl_k_ % G);
         cur_layer_ = want - 1;
         set_plan_slot(grp);

@@ -6267,6 +6267,7 @@ void ExpertDispatch::tally_committed_usage(int64_t n_committed, int64_t k_per_to
                 if (id >= 0 && id < n_expert && base + (size_t) id < usage_n) {
                     const float w = (usage_tail > 0 && r >= usage_tail) ? (weight * usage_tail_w) : weight;
                     usage[base + (size_t) id] += w;
+                    if (slru_enabled()) slru_note_route(rec.layer, id, slru_tick);
                 }
             }
         }
@@ -6346,6 +6347,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // STRATA_ADAPT_TAIL_WEIGHT=W (opt-in, default 1): what a route at the skip rank or lower counts for the caches.  Missed there it
     // costs nothing (STRATA_ROUTE_TAIL_SKIP), so a slot it holds saves no CPU time.  Below 1 changes the output, as the skip does.
     const float usage_tail_w = adapt_usage_tail_weight();
+    if (d.layers == 0 && d.slru_enabled()) {
+        ++d.slru_tick;
+        if (d.slru_tick == 0) d.slru_tick = 1;
+    }
     if (!d.usage.empty()) {
         if (d.defer_usage) {
             if (d.layers >= 0) {
@@ -6355,9 +6360,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         } else {
             const int usage_tail = usage_tail_w != 1.0f ? tail_skip_rank() : 0;
+            const bool slru_on = d.slru_enabled();
             for (int64_t i = 0; i < n_tok * k; ++i)
-                if (ids[i] >= 0 && ids[i] < d.n_expert)
+                if (ids[i] >= 0 && ids[i] < d.n_expert) {
                     d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += usage_tail > 0 && i % k >= usage_tail ? usage_tail_w : 1.0f;
+                    if (slru_on) d.slru_note_route(d.layers, ids[i], d.slru_tick);
+                }
         }
     }
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
@@ -6651,6 +6659,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ++entries;
             }
             ++d.pcie_experts;
+            if (d.slru_write_through) d.slru_note_pcie_miss(d.layers, ids[i0], d.slru_tick);
         }
         P.start2[fetches] = entries;
         P.counts[0] = groups;
@@ -8108,6 +8117,234 @@ const uint8_t* ArenaExpertSource::blob_at(int64_t layer, int64_t expert) const {
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
     return base_ + arena_off(layer, expert);   // (the padded layout of pin by need too)
+}
+
+void slru_score_pool(const SlruPoolInput& pool, const SlruPlanConfig& cfg,
+                     std::vector<uint8_t>& local_recency,
+                     std::vector<SlruGraduation>& out_grads,
+                     std::vector<SlruSwap>& out_core_swaps,
+                     std::vector<SlruSwap>& out_tail_swaps) {
+    if (pool.layers == nullptr || pool.layers->empty() || pool.cache == nullptr ||
+        cfg.usage == nullptr || cfg.host_res == nullptr || cfg.profile_rank == nullptr || cfg.n_expert <= 0)
+        return;
+
+    const int64_t usable = std::min<int64_t>(pool.usable_slots, (int64_t) local_recency.size());
+    auto is_tail_slot = [&](int32_t s) -> bool {
+        return s >= 0 && s < usable && local_recency[(size_t) s] != 0;
+    };
+    auto is_core_slru_slot = [&](int32_t s) -> bool {
+        return s >= 0 && s < usable && local_recency[(size_t) s] == 0;
+    };
+
+    // ---- Step A: Zero-copy graduation (recency tail -> protected LFU core metadata tag swap) ----
+    if (usable >= 2 && cfg.tail_hits != nullptr && cfg.last_tick != nullptr) {
+        struct GradEntry {
+            float u;
+            uint32_t tick;
+            uint16_t hits;
+            int32_t rank;
+            int32_t layer;
+            int32_t e;
+            int32_t slot;
+            int32_t idx;
+            uint64_t room;
+        };
+        std::vector<GradEntry> grad_tail, grad_core;
+        for (const int32_t l : *pool.layers) {
+            const size_t base = (size_t) l * (size_t) cfg.n_expert;
+            for (int32_t e = 0; e < (int32_t) cfg.n_expert; ++e) {
+                const size_t idx = base + (size_t) e;
+                if (idx >= cfg.total_experts) break;
+                const int32_t s = cfg.host_res[idx];
+                if (s < 0 || s >= usable) continue;
+                const uint64_t room = pool.cache->slot_room(s);
+                if (is_tail_slot(s)) {
+                    if (cfg.tail_hits[idx] >= 2) {
+                        grad_tail.push_back({cfg.usage[idx], cfg.last_tick[idx], cfg.tail_hits[idx],
+                                             cfg.profile_rank[idx], l, e, s, (int32_t) idx, room});
+                    }
+                } else if (is_core_slru_slot(s)) {
+                    grad_core.push_back({cfg.usage[idx], cfg.last_tick[idx], 0,
+                                         cfg.profile_rank[idx], l, e, s, (int32_t) idx, room});
+                }
+            }
+        }
+        if (!grad_tail.empty() && !grad_core.empty()) {
+            std::sort(grad_tail.begin(), grad_tail.end(), [](const GradEntry& a, const GradEntry& b) {
+                if (a.hits != b.hits) return a.hits > b.hits;
+                if (a.u != b.u) return a.u > b.u;
+                if (a.tick != b.tick) return a.tick > b.tick;
+                if (a.rank != b.rank) return a.rank < b.rank;
+                if (a.layer != b.layer) return a.layer < b.layer;
+                return a.e < b.e;
+            });
+            std::sort(grad_core.begin(), grad_core.end(), [](const GradEntry& a, const GradEntry& b) {
+                if (a.u != b.u) return a.u < b.u;
+                if (a.tick != b.tick) return a.tick < b.tick;
+                if (a.rank != b.rank) return a.rank > b.rank;
+                if (a.layer != b.layer) return a.layer > b.layer;
+                return a.e > b.e;
+            });
+            std::vector<uint8_t> core_used(grad_core.size(), 0);
+            for (const GradEntry& gt : grad_tail) {
+                for (size_t ci = 0; ci < grad_core.size(); ++ci) {
+                    if (core_used[ci]) continue;
+                    const GradEntry& gc = grad_core[ci];
+                    // Exact size-class preservation: never alter the byte-size inventory of core vs tail.
+                    if (gc.room != gt.room) continue;
+                    // Only demote a core expert that is genuinely colder (or equally cold & older).
+                    if (gt.u < gc.u) continue;
+                    if (gt.u == gc.u && gt.tick < gc.tick) continue;
+                    core_used[ci] = 1;
+                    local_recency[(size_t) gt.slot] = 0;
+                    local_recency[(size_t) gc.slot] = 1;
+                    out_grads.push_back({pool.home, gt.slot, gc.slot, gt.idx, gc.idx});
+                    break;
+                }
+            }
+        }
+    }
+
+    // ---- Step B: Protected LFU core swaps (existing LFU-decay rule, never evicts core for a 1-hit miss) ----
+    struct Entry {
+        float u;
+        uint32_t tick;
+        uint16_t tail_hits;
+        bool pcie_wt;
+        int32_t rank;
+        int32_t layer;
+        int32_t e;
+    };
+    std::vector<Entry> core_cand, core_vict, tail_cand, tail_vict;
+    std::vector<uint8_t> promoted_in_core;
+    const size_t layer_stride = (size_t) cfg.n_expert;
+
+    for (const int32_t l : *pool.layers) {
+        const size_t base = (size_t) l * layer_stride;
+        for (int32_t e = 0; e < (int32_t) cfg.n_expert; ++e) {
+            const size_t idx = base + (size_t) e;
+            if (idx >= cfg.total_experts) break;
+            const int32_t s = cfg.host_res[idx];
+            const int32_t rk = cfg.profile_rank[idx];
+            const float raw_u = cfg.usage[idx];
+            const uint32_t tk = cfg.last_tick != nullptr ? cfg.last_tick[idx] : 0u;
+            if (s < 0) {
+                if (cfg.skip_cand && cfg.skip_cand(l, e)) continue;
+                const float eff_u = (cfg.ssd_boost != 1.0f && cfg.is_ssd && cfg.is_ssd(l, e))
+                                        ? raw_u * cfg.ssd_boost : raw_u;
+                const bool wt = cfg.write_through && cfg.pcie_tick != nullptr &&
+                                cfg.pcie_tick[idx] > cfg.last_adapt_tick;
+                if (eff_u >= cfg.cand_floor) {
+                    core_cand.push_back({eff_u, tk, 0, wt, rk, l, e});
+                }
+                if (eff_u >= cfg.min_gain_tail || (wt && eff_u > 0.0f)) {
+                    tail_cand.push_back({eff_u, tk, 0, wt, rk, l, e});
+                }
+            } else if (!pool.allow_cross || pool.cache->slot_room(s) >= pool.min_room) {
+                if (is_tail_slot(s)) {
+                    const uint16_t th = cfg.tail_hits != nullptr ? cfg.tail_hits[idx] : 0u;
+                    tail_vict.push_back({raw_u, tk, th, false, rk, l, e});
+                } else {
+                    core_vict.push_back({raw_u, tk, 0, false, rk, l, e});
+                }
+            }
+        }
+    }
+
+    if (!core_cand.empty() && !core_vict.empty()) {
+        std::sort(core_cand.begin(), core_cand.end(), [](const Entry& a, const Entry& b) {
+            if (a.u != b.u) return a.u > b.u;
+            if (a.rank != b.rank) return a.rank < b.rank;
+            if (a.layer != b.layer) return a.layer < b.layer;
+            return a.e < b.e;
+        });
+        const size_t nc = std::min(core_cand.size(), core_vict.size());
+        std::partial_sort(core_vict.begin(), core_vict.begin() + (ptrdiff_t) nc, core_vict.end(),
+                          [](const Entry& a, const Entry& b) {
+                              if (a.u != b.u) return a.u < b.u;
+                              if (a.rank != b.rank) return a.rank > b.rank;
+                              if (a.layer != b.layer) return a.layer > b.layer;
+                              return a.e > b.e;
+                          });
+        for (size_t i = 0; i < nc; ++i) {
+            if (core_cand[i].u < core_vict[i].u + cfg.eff_min_gain) break;
+            out_core_swaps.push_back({core_cand[i].u - core_vict[i].u, core_cand[i].layer,
+                                      core_cand[i].e, core_vict[i].e, core_vict[i].layer,
+                                      false, core_cand[i].pcie_wt, core_cand[i].tick});
+            if (promoted_in_core.empty()) promoted_in_core.assign(cfg.total_experts, 0);
+            const size_t cidx = (size_t) core_cand[i].layer * layer_stride + (size_t) core_cand[i].e;
+            if (cidx < promoted_in_core.size()) promoted_in_core[cidx] = 1;
+        }
+    }
+
+    // ---- Step C: Fast on-demand LRU recency-tail admission (evicts ONLY within the recency tail) ----
+    if (!tail_cand.empty() && !tail_vict.empty()) {
+        std::sort(tail_cand.begin(), tail_cand.end(), [](const Entry& a, const Entry& b) {
+            if (a.pcie_wt != b.pcie_wt) return a.pcie_wt;   // write-through PCIe misses first
+            if (a.tick != b.tick) return a.tick > b.tick;
+            if (a.u != b.u) return a.u > b.u;
+            if (a.rank != b.rank) return a.rank < b.rank;
+            if (a.layer != b.layer) return a.layer < b.layer;
+            return a.e < b.e;
+        });
+        std::sort(tail_vict.begin(), tail_vict.end(), [](const Entry& a, const Entry& b) {
+            if (a.tick != b.tick) return a.tick < b.tick;   // LRU: oldest stamp first
+            if (a.u != b.u) return a.u < b.u;
+            if (a.tail_hits != b.tail_hits) return a.tail_hits < b.tail_hits;
+            if (a.rank != b.rank) return a.rank > b.rank;
+            if (a.layer != b.layer) return a.layer > b.layer;
+            return a.e > b.e;
+        });
+        size_t vi = 0;
+        for (size_t ci = 0; ci < tail_cand.size() && vi < tail_vict.size(); ++ci) {
+            const Entry& c = tail_cand[ci];
+            const size_t cidx = (size_t) c.layer * layer_stride + (size_t) c.e;
+            if (!promoted_in_core.empty() && cidx < promoted_in_core.size() && promoted_in_core[cidx])
+                continue;
+            const Entry& v = tail_vict[vi];
+            const bool beats_gain = c.u >= v.u + cfg.min_gain_tail;
+            const bool lru_stale = v.tick < c.tick && v.tail_hits == 0 &&
+                                   c.u >= v.u && (c.u >= cfg.min_gain_tail || c.pcie_wt);
+            if (!beats_gain && !lru_stale) continue;
+            const float gain = std::max(0.01f, c.u - v.u);
+            out_tail_swaps.push_back({gain, c.layer, c.e, v.e, v.layer, true, c.pcie_wt, c.tick});
+            ++vi;
+        }
+    }
+}
+
+void slru_merge_swaps(std::vector<SlruSwap>& core_swaps, std::vector<SlruSwap>& tail_swaps,
+                      int max_swaps, std::vector<SlruSwap>& out_swaps) {
+    out_swaps.clear();
+    if (max_swaps <= 0) return;
+    auto core_cmp = [](const SlruSwap& a, const SlruSwap& b) {
+        if (a.gain != b.gain) return a.gain > b.gain;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        if (a.in != b.in) return a.in < b.in;
+        if (a.out_layer != b.out_layer) return a.out_layer < b.out_layer;
+        return a.out < b.out;
+    };
+    auto tail_cmp = [](const SlruSwap& a, const SlruSwap& b) {
+        if (a.pcie_wt != b.pcie_wt) return a.pcie_wt;
+        if (a.cand_tick != b.cand_tick) return a.cand_tick > b.cand_tick;
+        if (a.gain != b.gain) return a.gain > b.gain;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        if (a.in != b.in) return a.in < b.in;
+        if (a.out_layer != b.out_layer) return a.out_layer < b.out_layer;
+        return a.out < b.out;
+    };
+    std::sort(core_swaps.begin(), core_swaps.end(), core_cmp);
+    std::sort(tail_swaps.begin(), tail_swaps.end(), tail_cmp);
+
+    const size_t cap = (size_t) max_swaps;
+    const size_t tail_reserve = !tail_swaps.empty() ? std::min(tail_swaps.size(), std::max<size_t>(1, cap / 3)) : 0;
+    const size_t core_take = std::min(core_swaps.size(), cap - tail_reserve);
+    const size_t tail_take = std::min(tail_swaps.size(), cap - core_take);
+    const size_t core_extra = std::min(core_swaps.size() - core_take, cap - core_take - tail_take);
+
+    out_swaps.reserve(core_take + core_extra + tail_take);
+    for (size_t i = 0; i < tail_take; ++i) out_swaps.push_back(tail_swaps[i]);
+    for (size_t i = 0; i < core_take + core_extra; ++i) out_swaps.push_back(core_swaps[i]);
 }
 
 }  // namespace strata::core

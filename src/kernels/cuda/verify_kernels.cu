@@ -1242,6 +1242,15 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
     check("fetch_blobs");
 }
 
+void fetch_blobs_narrow(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
+                        int grid_blocks, void* stream) {
+    if (cap <= 0) return;
+    if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs_narrow: blob size must be a multiple of 16\n"); std::exit(1); }
+    const int blocks = grid_blocks > 0 ? grid_blocks : 16;
+    fetch_blobs_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16));
+    check("fetch_blobs_narrow");
+}
+
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream) {
     if (n <= 0) return;
     res_patch_kernel<<<(n + 255) / 256 < 64 ? (n + 255) / 256 : 64, 256, 0, (cudaStream_t) stream>>>(table, pairs, n);
@@ -2403,6 +2412,573 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
     copy_or_zero_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4, skip,
                                                                     value);
     check("copy_or_zero_from_mapped");
+}
+
+namespace {
+
+// Queue 9.4 (STRATA_GPU_HIT_PLAN): 1-block partial-hit planner. Emits ONLY resident hits (slot >= 0),
+// deduped by expert ID in deterministic first-occurrence routing order, without aborting on misses.
+__global__ void __launch_bounds__(256) resident_hits_plan_kernel(
+    const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res, int n_expert,
+    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+    int32_t* __restrict__ pl, long long capx) {
+    constexpr int NT = 256;
+    constexpr int NW = NT / 32;
+    __shared__ int32_t s_ids[NT];
+    __shared__ int32_t s_excl[NT];
+    __shared__ int32_t s_wsum[NW];
+    const int tid = (int) threadIdx.x;
+
+    int32_t eid = -1;
+    int32_t slot = -1;
+    if (tid < n) {
+        const int32_t raw_e = ids[tid];
+        if (raw_e >= 0 && raw_e < n_expert) {
+            slot = res[raw_e];
+            if (slot >= 0) eid = raw_e;
+        }
+    }
+    s_ids[tid] = eid;
+    __syncthreads();
+
+    int first_j = tid;
+    int rank_in_group = 0;
+    int count_same = 0;
+    const bool is_hit = (tid < n && slot >= 0);
+    if (is_hit) {
+        for (int j = 0; j < n; ++j) {
+            if (s_ids[j] == eid) {
+                if (j < first_j) first_j = j;
+                if (j < tid) ++rank_in_group;
+                ++count_same;
+            }
+        }
+    }
+    const bool is_first = (is_hit && first_j == tid);
+    const int my_cnt = is_first ? count_same : 0;
+    const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    int pref = my_pack;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int up = __shfl_up_sync(0xffffffffu, pref, d);
+        if (lane >= d) pref += up;
+    }
+    s_excl[tid] = pref - my_pack;
+    if (lane == 31) s_wsum[warp] = pref;
+    __syncthreads();
+
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+
+    if (is_first) {
+        int tot = s_excl[tid];
+#pragma unroll
+        for (int w = 0; w < NW; ++w)
+            if (w < warp) tot += s_wsum[w];
+        const int grp_idx = tot & 0xffff;
+        const int ent_start = tot >> 16;
+        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp_idx] = ent_start;
+    }
+    if (is_hit) {
+        const int fj_warp = first_j >> 5;
+        int fj_tot = s_excl[first_j];
+#pragma unroll
+        for (int w = 0; w < NW; ++w)
+            if (w < fj_warp) fj_tot += s_wsum[w];
+        const int out_idx = (fj_tot >> 16) + rank_in_group;
+        dst[out_idx] = tid;
+        tok[out_idx] = tid / k;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int total_pack = 0;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) total_pack += s_wsum[w];
+        const int groups = total_pack & 0xffff;
+        const int entries = total_pack >> 16;
+        start[groups] = entries;
+        counts[0] = groups;
+        counts[1] = entries;
+        counts[2] = 0;
+    }
+}
+
+// Queue 9.2 (STRATA_LOOKAHEAD_PRECOPY): 1-block predictor computing max_t(mixed_L[t] @ W_router[l+1]^T)
+// over non-resident pinned experts (`res_next[e] < 0 && host_ptrs_next[e] != 0`), emitting top `cap <= 4` UVA ptrs.
+__global__ void __launch_bounds__(256) lookahead_plan_kernel(
+    const float* __restrict__ x, const void* __restrict__ w_router_next, int w_dtype,
+    const int32_t* __restrict__ res_next, const unsigned long long* __restrict__ host_ptrs_next,
+    int n_tok, int n_embd, int n_expert, int cap,
+    unsigned long long* __restrict__ la_src, int32_t* __restrict__ la_n) {
+    constexpr int kLocalK = 4;
+    constexpr int kWarps = 8;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (n_tok <= 0 || n_tok > 4 || cap <= 0 || n_embd <= 0 || n_expert <= 0) {
+        if (tid == 0) *la_n = 0;
+        return;
+    }
+    const int k_cap = cap < kLocalK ? cap : kLocalK;
+    float best_sc[kLocalK];
+    int32_t best_id[kLocalK];
+#pragma unroll
+    for (int i = 0; i < kLocalK; ++i) { best_sc[i] = -1e30f; best_id[i] = -1; }
+
+    const uint16_t* w16 = static_cast<const uint16_t*>(w_router_next);
+    const float* w32 = static_cast<const float*>(w_router_next);
+
+    for (int e = warp; e < n_expert; e += kWarps) {
+        if (res_next[e] >= 0) continue;
+        if (host_ptrs_next[e] == 0ull) continue;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (w_dtype == 0) {
+            if ((n_embd & 7) == 0) {
+                const uint4* w4 = reinterpret_cast<const uint4*>(w16 + (size_t) e * (size_t) n_embd);
+                const int n8 = n_embd >> 3;
+                for (int j = lane; j < n8; j += 32) {
+                    const uint4 wv = __ldg(w4 + j);
+                    const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                    const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                    const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                    const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+                    for (int t = 0; t < n_tok; ++t) {
+                        const float* xt = x + (size_t) t * (size_t) n_embd + (size_t) (j << 3);
+                        const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
+                        const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
+                        float a = acc[t];
+                        a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                        a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                        a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                        a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                        acc[t] = a;
+                    }
+                }
+            } else {
+                const uint16_t* wr = w16 + (size_t) e * (size_t) n_embd;
+                for (int j = lane; j < n_embd; j += 32) {
+                    const float wv = __uint_as_float(((uint32_t) __ldg(wr + j)) << 16);
+                    for (int t = 0; t < n_tok; ++t)
+                        acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+                }
+            }
+        } else if (w_dtype == 1) {
+            if ((n_embd & 3) == 0) {
+                const float4* w4 = reinterpret_cast<const float4*>(w32 + (size_t) e * (size_t) n_embd);
+                const int n4 = n_embd >> 2;
+                for (int j = lane; j < n4; j += 32) {
+                    const float4 wv = __ldg(w4 + j);
+                    for (int t = 0; t < n_tok; ++t) {
+                        const float4 xv = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * (size_t) n_embd + (size_t) (j << 2)));
+                        float a = acc[t];
+                        a = fmaf(wv.x, xv.x, a); a = fmaf(wv.y, xv.y, a);
+                        a = fmaf(wv.z, xv.z, a); a = fmaf(wv.w, xv.w, a);
+                        acc[t] = a;
+                    }
+                }
+            } else {
+                const float* wr = w32 + (size_t) e * (size_t) n_embd;
+                for (int j = lane; j < n_embd; j += 32) {
+                    const float wv = __ldg(wr + j);
+                    for (int t = 0; t < n_tok; ++t)
+                        acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+                }
+            }
+        } else {
+            if ((n_embd & 7) == 0) {
+                const uint4* w4 = reinterpret_cast<const uint4*>(w16 + (size_t) e * (size_t) n_embd);
+                const int n8 = n_embd >> 3;
+                for (int j = lane; j < n8; j += 32) {
+                    const uint4 wv = __ldg(w4 + j);
+                    const float w0 = f32_from_f16((uint16_t) (wv.x & 0xffffu)), w1 = f32_from_f16((uint16_t) (wv.x >> 16));
+                    const float w2 = f32_from_f16((uint16_t) (wv.y & 0xffffu)), w3 = f32_from_f16((uint16_t) (wv.y >> 16));
+                    const float w4f = f32_from_f16((uint16_t) (wv.z & 0xffffu)), w5 = f32_from_f16((uint16_t) (wv.z >> 16));
+                    const float w6 = f32_from_f16((uint16_t) (wv.w & 0xffffu)), w7 = f32_from_f16((uint16_t) (wv.w >> 16));
+                    for (int t = 0; t < n_tok; ++t) {
+                        const float* xt = x + (size_t) t * (size_t) n_embd + (size_t) (j << 3);
+                        const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
+                        const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
+                        float a = acc[t];
+                        a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                        a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                        a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                        a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                        acc[t] = a;
+                    }
+                }
+            } else {
+                const uint16_t* wr = w16 + (size_t) e * (size_t) n_embd;
+                for (int j = lane; j < n_embd; j += 32) {
+                    const float wv = f32_from_f16(__ldg(wr + j));
+                    for (int t = 0; t < n_tok; ++t)
+                        acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+                }
+            }
+        }
+        float sc = -1e30f;
+        for (int t = 0; t < n_tok; ++t) {
+            float a = acc[t];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+            if (t == 0 || a > sc) sc = a;
+        }
+        if (lane == 0 && sc > best_sc[kLocalK - 1]) {
+            int pos = kLocalK - 1;
+            while (pos > 0 && (best_id[pos - 1] < 0 || sc > best_sc[pos - 1])) {
+                best_sc[pos] = best_sc[pos - 1];
+                best_id[pos] = best_id[pos - 1];
+                --pos;
+            }
+            best_sc[pos] = sc;
+            best_id[pos] = e;
+        }
+    }
+
+    __shared__ float s_sc[kWarps * kLocalK];
+    __shared__ int32_t s_id[kWarps * kLocalK];
+    if (lane == 0) {
+#pragma unroll
+        for (int i = 0; i < kLocalK; ++i) {
+            s_sc[warp * kLocalK + i] = best_sc[i];
+            s_id[warp * kLocalK + i] = best_id[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int out_n = 0;
+        for (int c = 0; c < k_cap; ++c) {
+            int best_idx = -1;
+            float bsc = -1e30f;
+            int32_t bid = -1;
+            for (int i = 0; i < kWarps * kLocalK; ++i) {
+                const int32_t id = s_id[i];
+                if (id < 0) continue;
+                const float sc = s_sc[i];
+                if (best_idx < 0 || sc > bsc || (sc == bsc && id < bid)) {
+                    best_idx = i;
+                    bsc = sc;
+                    bid = id;
+                }
+            }
+            if (best_idx < 0) break;
+            s_id[best_idx] = -1;
+            la_src[out_n++] = host_ptrs_next[bid];
+        }
+        *la_n = out_n;
+    }
+}
+
+// Queue 9.2 (STRATA_LOOKAHEAD_PRECOPY): match layer's PCIe UVA pointers against pre-copied lookahead blobs.
+// Exact 64-bit UVA pointer match -> zero PCIe copy (point straight to la_stage); miss -> compact into fetch_src_tmp.
+__global__ void lookahead_match_kernel(
+    unsigned long long* __restrict__ p_ptr2, const int32_t* __restrict__ p_n2,
+    const unsigned long long* __restrict__ la_src, const int32_t* __restrict__ la_n,
+    unsigned long long la_stage_base, unsigned long long stage_base, long long blob_bytes,
+    int staging_cap, int la_cap,
+    unsigned long long* __restrict__ fetch_src_tmp, int32_t* __restrict__ fetch_dst_idx_tmp,
+    int32_t* __restrict__ fetch_n_tmp) {
+    if (threadIdx.x != 0) return;
+    int n2 = *p_n2;
+    if (n2 < 0) n2 = 0;
+    if (n2 > staging_cap) n2 = staging_cap;
+    int ln = *la_n;
+    if (ln < 0) ln = 0;
+    if (ln > la_cap) ln = la_cap;
+    int m = 0;
+    for (int i = 0; i < n2; ++i) {
+        const unsigned long long want = p_ptr2[i];
+        int hit = -1;
+        if (want != 0ull) {
+            for (int s = 0; s < ln; ++s) {
+                if (la_src[s] == want) { hit = s; break; }
+            }
+        }
+        if (hit >= 0) {
+            p_ptr2[i] = la_stage_base + (unsigned long long) hit * (unsigned long long) blob_bytes;
+        } else {
+            fetch_src_tmp[m] = want;
+            if (fetch_dst_idx_tmp != nullptr) fetch_dst_idx_tmp[m] = i;
+            p_ptr2[i] = stage_base + (unsigned long long) m * (unsigned long long) blob_bytes;
+            ++m;
+        }
+    }
+    *fetch_n_tmp = m;
+}
+
+// Queue 9.5 (STRATA_ZERO_DOORBELL): 1-block all-GPU device-paged planner.
+// Splits routed entries into resident VRAM hits (ptr/start/counts[0]) and pinned PCIe misses (ptr2/start2/counts[2]).
+// Sets *skip = ring iff EVERY miss is pinned (host_ptrs_layer[e] != 0) and unique misses <= staging_cap; else *skip = 0.
+__global__ void __launch_bounds__(256) device_paged_plan_kernel(
+    const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+    const unsigned long long* __restrict__ host_ptrs, int n_expert,
+    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+    int32_t* __restrict__ pl, long long capx, int staging_cap, uint32_t* skip, uint32_t ring) {
+    constexpr int NT = 256;
+    constexpr int NW = NT / 32;
+    __shared__ int32_t s_ids[NT];
+    __shared__ int32_t s_hit_excl[NT];
+    __shared__ int32_t s_hit_wsum[NW];
+    __shared__ int32_t s_miss_excl[NT];
+    __shared__ int32_t s_miss_wsum[NW];
+    __shared__ int s_fallback;
+    const int tid = (int) threadIdx.x;
+    if (tid == 0) s_fallback = 0;
+    __syncthreads();
+
+    int32_t eid = -1;
+    int32_t slot = -1;
+    unsigned long long hptr = 0ull;
+    if (tid < n) {
+        eid = ids[tid];
+        s_ids[tid] = eid;
+        if (eid >= 0 && eid < n_expert) {
+            slot = res[eid];
+            if (slot < 0) {
+                hptr = host_ptrs[eid];
+                if (hptr == 0ull) atomicOr(&s_fallback, 1);
+            }
+        } else {
+            atomicOr(&s_fallback, 1);
+        }
+    }
+    __syncthreads();
+    if (s_fallback != 0) {
+        if (tid == 0) *skip = 0u;
+        return;
+    }
+
+    int first_j = tid;
+    int rank_in_group = 0;
+    int count_same = 0;
+    if (tid < n) {
+        for (int j = 0; j < n; ++j) {
+            if (s_ids[j] == eid) {
+                if (j < first_j) first_j = j;
+                if (j < tid) ++rank_in_group;
+                ++count_same;
+            }
+        }
+    }
+    const bool is_first_hit = (tid < n && first_j == tid && slot >= 0);
+    const bool is_first_miss = (tid < n && first_j == tid && slot < 0);
+    const int hit_pack = is_first_hit ? ((count_same << 16) | 1) : 0;
+    const int miss_pack = is_first_miss ? ((count_same << 16) | 1) : 0;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    int hpref = hit_pack;
+    int mpref = miss_pack;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int hup = __shfl_up_sync(0xffffffffu, hpref, d);
+        const int mup = __shfl_up_sync(0xffffffffu, mpref, d);
+        if (lane >= d) { hpref += hup; mpref += mup; }
+    }
+    s_hit_excl[tid] = hpref - hit_pack;
+    s_miss_excl[tid] = mpref - miss_pack;
+    if (lane == 31) {
+        s_hit_wsum[warp] = hpref;
+        s_miss_wsum[warp] = mpref;
+    }
+    __syncthreads();
+
+    int total_hit_pack = 0, total_miss_pack = 0;
+#pragma unroll
+    for (int w = 0; w < NW; ++w) {
+        total_hit_pack += s_hit_wsum[w];
+        total_miss_pack += s_miss_wsum[w];
+    }
+    const int hit_groups = total_hit_pack & 0xffff;
+    const int hit_entries = total_hit_pack >> 16;
+    const int miss_groups = total_miss_pack & 0xffff;
+    if (miss_groups > staging_cap) {
+        if (tid == 0) *skip = 0u;
+        return;
+    }
+
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    unsigned long long* ptr2 = ptr + capx;
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+
+    if (is_first_hit) {
+        int tot = s_hit_excl[tid];
+#pragma unroll
+        for (int w = 0; w < NW; ++w)
+            if (w < warp) tot += s_hit_wsum[w];
+        const int grp_idx = tot & 0xffff;
+        const int ent_start = tot >> 16;
+        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp_idx] = ent_start;
+    } else if (is_first_miss) {
+        int tot = s_miss_excl[tid];
+#pragma unroll
+        for (int w = 0; w < NW; ++w)
+            if (w < warp) tot += s_miss_wsum[w];
+        const int grp_idx = tot & 0xffff;
+        const int ent_start = hit_entries + (tot >> 16);
+        ptr2[grp_idx] = hptr;
+        start2[grp_idx] = ent_start;
+    }
+    if (tid < n) {
+        const int fj_warp = first_j >> 5;
+        int out_idx;
+        if (slot >= 0) {
+            int fj_tot = s_hit_excl[first_j];
+#pragma unroll
+            for (int w = 0; w < NW; ++w)
+                if (w < fj_warp) fj_tot += s_hit_wsum[w];
+            out_idx = (fj_tot >> 16) + rank_in_group;
+        } else {
+            int fj_tot = s_miss_excl[first_j];
+#pragma unroll
+            for (int w = 0; w < NW; ++w)
+                if (w < fj_warp) fj_tot += s_miss_wsum[w];
+            out_idx = hit_entries + (fj_tot >> 16) + rank_in_group;
+        }
+        dst[out_idx] = tid;
+        tok[out_idx] = tid / k;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        start[hit_groups] = hit_entries;
+        start2[miss_groups] = n;
+        counts[0] = hit_groups;
+        counts[1] = n;
+        counts[2] = miss_groups;
+        __threadfence();
+        *skip = ring;
+    }
+}
+
+// Queue 9.5 (STRATA_ZERO_DOORBELL): doorbell publish paired with device_paged_plan.
+// When *skip == ring, avoids copying x/ids over PCIe, signals gpu_handled[ring-1] = 1, and raises *seq = ring.
+__global__ void doorbell_publish_skip_kernel(
+    const float* __restrict__ x, const int32_t* __restrict__ ids, int n, int k,
+    float* x_out, int32_t* ids_out, uint32_t* seq, const volatile uint32_t* skip,
+    uint32_t* gpu_handled, uint32_t ring) {
+    const bool skipped = (*skip == ring);
+    if (!skipped) {
+        for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) x_out[i] = x[i];
+        if ((int) threadIdx.x < k) ids_out[threadIdx.x] = ids[threadIdx.x];
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        ((volatile uint32_t*) gpu_handled)[ring - 1] = skipped ? 1u : 0u;
+        __threadfence_system();
+        *(volatile uint32_t*) seq = ring;
+        __threadfence_system();
+    }
+}
+
+// Queue 9.5: zeroes all rows when *skip == value; otherwise zeroes GPU-planned rows in hit_rows[0..*n_hits)
+// and copies only CPU rows from mapped src (safe for both zero-doorbell fast path and host fallback).
+__global__ void copy_rows_or_zero_from_mapped_kernel(
+    float4* __restrict__ dst, const volatile float4* src, int64_t row4,
+    const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
+    const volatile uint32_t* skip, uint32_t value) {
+    const int row = (int) blockIdx.x;
+    __shared__ int zero_row;
+    if (threadIdx.x == 0) {
+        if (*skip == value) {
+            zero_row = 1;
+        } else {
+            int h = 0;
+            const int c = *count;
+            for (int i = 0; i < c; ++i) h |= (hit_rows[i] == row);
+            zero_row = h;
+        }
+    }
+    __syncthreads();
+    float4* d = dst + (int64_t) row * row4;
+    if (zero_row) {
+        for (int64_t i = (int64_t) threadIdx.x; i < row4; i += (int64_t) blockDim.x)
+            d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        const volatile float4* sr = src + (int64_t) row * row4;
+        for (int64_t i = (int64_t) threadIdx.x; i < row4; i += (int64_t) blockDim.x)
+            d[i] = const_cast<const float4*>(sr)[i];
+    }
+}
+
+}  // namespace
+
+void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                        const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                        int32_t* hit_plan, long long capx, void* stream) {
+    if (n_entries <= 0 || n_entries > 256) {
+        std::fprintf(stderr, "resident_hits_plan: %d entries out of range (1..256)\n", n_entries);
+        std::exit(1);
+    }
+    resident_hits_plan_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, hit_plan, capx);
+    check("resident_hits_plan");
+}
+
+void lookahead_plan(const float* x, const void* w_router_next, int w_dtype, const int32_t* res_next,
+                    const unsigned long long* host_ptrs_next, int n_tok, int n_embd, int n_expert, int cap,
+                    unsigned long long* la_src, int32_t* la_n, void* stream) {
+    lookahead_plan_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        x, w_router_next, w_dtype, res_next, host_ptrs_next, n_tok, n_embd, n_expert, cap, la_src, la_n);
+    check("lookahead_plan");
+}
+
+void lookahead_match(unsigned long long* p_ptr2, const int32_t* p_n2, const unsigned long long* la_src,
+                     const int32_t* la_n, const uint8_t* la_stage, uint8_t* stage, int64_t blob_bytes,
+                     int staging_cap, int la_cap, unsigned long long* fetch_src_tmp, int32_t* fetch_dst_idx_tmp,
+                     int32_t* fetch_n_tmp, void* stream) {
+    lookahead_match_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
+        p_ptr2, p_n2, la_src, la_n, (unsigned long long) la_stage, (unsigned long long) stage,
+        (long long) blob_bytes, staging_cap, la_cap, fetch_src_tmp, fetch_dst_idx_tmp, fetch_n_tmp);
+    check("lookahead_match");
+}
+
+void device_paged_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer,
+                       const unsigned long long* host_ptrs_layer, int n_expert, const uint8_t* cache_base,
+                       const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx,
+                       int staging_cap, uint32_t* skip, uint32_t ring, void* stream) {
+    if (n_entries <= 0 || n_entries > 256) {
+        std::fprintf(stderr, "device_paged_plan: %d entries out of range (1..256)\n", n_entries);
+        std::exit(1);
+    }
+    device_paged_plan_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        ids, n_entries, k, res_layer, host_ptrs_layer, n_expert, cache_base, slot_off, blob,
+        plan, capx, staging_cap, skip, ring);
+    check("device_paged_plan");
+}
+
+void doorbell_publish_skip(const float* x, const int32_t* ids, int64_t n, int64_t k, float* x_out, int32_t* ids_out,
+                           uint32_t* d_seq, const uint32_t* skip, uint32_t* gpu_handled, uint32_t ring, void* stream) {
+    if (k > 1024) { std::fprintf(stderr, "doorbell_publish_skip: k too large\n"); std::exit(1); }
+    doorbell_publish_skip_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
+        x, ids, (int) n, (int) k, x_out, ids_out, d_seq, skip, gpu_handled, ring);
+    check("doorbell_publish_skip");
+}
+
+void copy_rows_or_zero_from_mapped(float* dst, const float* src, int64_t rows, int64_t width,
+                                   const int32_t* hit_rows, const int32_t* n_hits,
+                                   const uint32_t* skip, uint32_t value, void* stream) {
+    if (rows <= 0 || width <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        std::fprintf(stderr, "copy_rows_or_zero_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned\n");
+        std::exit(1);
+    }
+    copy_rows_or_zero_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, n_hits, skip, value);
+    check("copy_rows_or_zero_from_mapped");
 }
 
 namespace {

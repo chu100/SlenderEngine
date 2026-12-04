@@ -10887,6 +10887,8 @@ int main(int argc, char** argv) {
         kvg.fresh += fresh;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         ++kvg.grows;
+        if (xcache.slru_active() && kvg.lo < xcache.slru_usable_slots())
+            xcache.clamp_slru_usable(kvg.lo);
         std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
                              "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
                      (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
@@ -12342,6 +12344,22 @@ int main(int argc, char** argv) {
                 }
             split_drive.base = &drive;
             split_drive.n = n_stages;
+            // Queue 9 (9.2 / 9.5): flat [n_layers * n_expert] UVA host-expert pointer table ONLY when pointers
+            // are guaranteed immutable for the lifetime of the run (pinned ArenaExpertSource, never FileExpertSource).
+            std::vector<uint64_t> q9_host_ptrs;
+            if (srcp != nullptr && srcp->stable_device_aliases()) {
+                const int64_t total_ex = g.n_layers * g.n_expert;
+                q9_host_ptrs.resize((size_t) total_ex, 0);
+                bool any_ptr = false;
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    for (int64_t e = 0; e < g.n_expert; ++e) {
+                        const uint64_t u = (uint64_t) (uintptr_t) srcp->device_alias(l, e);
+                        q9_host_ptrs[(size_t) (l * g.n_expert + e)] = u;
+                        if (u != 0) any_ptr = true;
+                    }
+                }
+                if (!any_ptr) q9_host_ptrs.clear();
+            }
             for (int st = 0; st < n_stages; ++st) {
                 stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
@@ -12363,7 +12381,10 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
                 if (split_same) {
+                    ver_same.set_pcie_frac_hint(o.pcie_frac);
                     ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
+                    if (ok_s && !q9_host_ptrs.empty())
+                        ver_same.set_host_expert_ptrs(q9_host_ptrs.data(), (int64_t) q9_host_ptrs.size());
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
                     const strata::core::OnDevice on(gs.dev);
@@ -12377,9 +12398,12 @@ int main(int argc, char** argv) {
                     gs.ver.set_remote_expert_opt(remote_opt.get());
                     // --batch / --batch-mtp: cap captured batch graph cache (LRU) to bound VRAM across active slot subsets
                     if (o.batch > 0 || batch_mtp) gs.ver.set_batch_graph_limit(64);
+                    gs.ver.set_pcie_frac_hint(gs.pcie_frac);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
+                    if (ok_s && !q9_host_ptrs.empty())
+                        gs.ver.set_host_expert_ptrs(q9_host_ptrs.data(), (int64_t) q9_host_ptrs.size());
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                     split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
@@ -12396,6 +12420,22 @@ int main(int argc, char** argv) {
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
             std::fprintf(stderr, "strata serve: layer split: layers %s, one hand-off per window%s\n", plan_s.c_str(),
                          overlap ? " (overlapped: STRATA_SPLIT_OVERLAP=1)" : "");
+        }
+        // Queue 9 (9.2 / 9.5): flat [n_layers * n_expert] UVA host-expert pointer table for primary/pipelined verifiers
+        // (populated ONLY when ExpertSource::stable_device_aliases() guarantees immutable pointers for the run).
+        std::vector<uint64_t> q9_host_ptrs_main;
+        if (srcp != nullptr && srcp->stable_device_aliases()) {
+            const int64_t total_ex = g.n_layers * g.n_expert;
+            q9_host_ptrs_main.resize((size_t) total_ex, 0);
+            bool any_ptr = false;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const uint64_t u = (uint64_t) (uintptr_t) srcp->device_alias(l, e);
+                    q9_host_ptrs_main[(size_t) (l * g.n_expert + e)] = u;
+                    if (u != 0) any_ptr = true;
+                }
+            }
+            if (!any_ptr) q9_host_ptrs_main.clear();
         }
         // --pipeline-windows: the odd windows' verifiers and their hand-off (initialized before `ver`, which stays the
         // watchdog's verifier), and the drafter's own row buffer, which either parity's rows are copied into
@@ -12427,12 +12467,15 @@ int main(int argc, char** argv) {
                 vs.blob = thits.blob;
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
+                gs.ver_b.set_pcie_frac_hint(gs.pcie_frac);
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
                                  gs.dev, st + 1, err.c_str());
                     return 1;
                 }
+                if (!q9_host_ptrs_main.empty())
+                    gs.ver_b.set_host_expert_ptrs(q9_host_ptrs_main.data(), (int64_t) q9_host_ptrs_main.size());
                 if (last && !mtp_first && cudaMalloc((void**) &pl_mtp_R, (size_t) strata::kernels::kVerifyNarrowT * (size_t) (g.hc * g.n_embd) *
                                                                sizeof(float)) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the drafter's row buffer does not fit\n");
@@ -12447,11 +12490,14 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            ver_b.set_pcie_frac_hint(o.pcie_frac);
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
                 return 1;
             }
+            if (!q9_host_ptrs_main.empty())
+                ver_b.set_host_expert_ptrs(q9_host_ptrs_main.data(), (int64_t) q9_host_ptrs_main.size());
             // the setters reach the later stages; the pipeline never chains run/commit
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
@@ -12462,6 +12508,7 @@ int main(int argc, char** argv) {
         if (use_df2) ver.set_taps(df2.tap_layers());
         if (batch_df2) ver.set_batch_taps(true);
 #endif
+        ver.set_pcie_frac_hint(o.pcie_frac);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -12469,6 +12516,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
+        if (!q9_host_ptrs_main.empty())
+            ver.set_host_expert_ptrs(q9_host_ptrs_main.data(), (int64_t) q9_host_ptrs_main.size());
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_HAVE_DFLASH2)
@@ -13661,8 +13710,54 @@ int main(int argc, char** argv) {
                                      "STRATA_ROUTE_TAIL_SKIP=0 turns it off\n", strata::core::tail_skip_rank(),
                              tse == nullptr ? " (default)" : "", strata::core::tail_skip_rank());
         }
-        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
+        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident) {
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+            // Queue 9 (Item 9.3): Segmented SLRU (protected LFU core + on-demand LRU recency tail).
+            // Partition strictly inside [0, usable_slots) so the recency tail NEVER overlaps prompt-lend tail
+            // slots or shrunk elastic slots.
+            int64_t slru_usable0 = (borrow != nullptr && lend_first > 0) ? (int64_t) lend_first : xcache.slots();
+            if (kvg.on && kvg.lo < slru_usable0) slru_usable0 = kvg.lo;
+            const double rf0 = strata::core::resolve_cache_recency_frac(
+                slru_usable0, xcache.per_layer_admission(), xcache.sealed(), o.batch > 0);
+            xcache.configure_slru(slru_usable0, rf0);
+            bool any_slru = xcache.slru_active();
+            int64_t slru_tail_total = any_slru ? xcache.slru_recency_slots() : 0;
+            int64_t slru_core_total = any_slru ? xcache.slru_core_slots() : 0;
+            int64_t slru_usable_total = any_slru ? xcache.slru_usable_slots() : 0;
+            if (multi_gpu && !stages.empty()) {
+                drive.d.slru_stage_n = std::min<int>(n_stages, 8);
+                for (int st = 0; st < drive.d.slru_stage_n; ++st) {
+                    strata::core::ExpertCache* xc_s = st == 0 ? &xcache : &stages[(size_t) st - 1]->cache;
+                    if (st > 0) {
+                        int64_t us = xc_s->slots();
+                        if ((size_t) st < pf_parts.size() && pf_parts[(size_t) st].first > 0 &&
+                            pf_parts[(size_t) st].first < us)
+                            us = pf_parts[(size_t) st].first;
+                        const double rfs = strata::core::resolve_cache_recency_frac(
+                            us, xc_s->per_layer_admission(), xc_s->sealed(), o.batch > 0);
+                        xc_s->configure_slru(us, rfs);
+                        if (xc_s->slru_active()) {
+                            any_slru = true;
+                            slru_tail_total += xc_s->slru_recency_slots();
+                            slru_core_total += xc_s->slru_core_slots();
+                            slru_usable_total += xc_s->slru_usable_slots();
+                        }
+                    }
+                    drive.d.slru_stage_cache[st] = xc_s;
+                    drive.d.slru_stage_end[st] = st + 1 < n_stages ? split_at[(size_t) st] : g.n_layers;
+                }
+            } else {
+                drive.d.slru_stage_n = 0;
+            }
+            if (any_slru) {
+                const bool wt = strata::core::resolve_write_through_tail(true);
+                drive.d.slru_init(drive.d.usage.size(), wt);
+                const double pct = slru_usable_total > 0 ? 100.0 * (double) slru_tail_total / (double) slru_usable_total : 0.0;
+                std::fprintf(stderr, "strata serve: SLRU recency tail: %lld slots (%.1f%% of %lld usable, %lld protected LFU core; write-through=%d)\n",
+                             (long long) slru_tail_total, pct, (long long) slru_usable_total,
+                             (long long) slru_core_total, wt ? 1 : 0);
+            }
+        }
         // STRATA_RAM_THROUGH: only on the one-GPU path it was tested on; the floor follows --adapt-decay (through_retarget)
         if (!drive.d.usage.empty() && srcp == &src && !multi_gpu && o.peer_device < 0 && o.pipeline_windows <= 0 && o.batch == 0)
             src.set_through_floor(2.0f * o.adapt_decay);
@@ -13744,6 +13839,9 @@ int main(int argc, char** argv) {
             drive.d.pcie_num = num_of(nf);
             split_drive.pcie_num[0] = drive.d.pcie_num;
             split_drive_b.pcie_num[0] = drive.d.pcie_num;
+            ver.set_pcie_frac_hint(nf);
+            if (pipe) ver_b.set_pcie_frac_hint(nf);
+            if (split_same) ver_same.set_pcie_frac_hint(nf);
             for (int st = 1; st < n_stages; ++st) {
                 GpuStage& gs = *stages[(size_t) st - 1];
                 if (!(gs.link_gbps > 0.0)) continue;
@@ -13753,6 +13851,8 @@ int main(int argc, char** argv) {
                                    st_k * rate) * 20.0) / 20.0));
                 split_drive.pcie_num[st] = num_of(gs.pcie_frac);
                 split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
+                gs.ver.set_pcie_frac_hint(gs.pcie_frac);
+                if (pipe) gs.ver_b.set_pcie_frac_hint(gs.pcie_frac);
                 std::fprintf(stderr, "strata serve: PCIe share: stage %d (link %.1f GB/s) -> pcie_frac %.2f\n", st + 1,
                              gs.link_gbps, gs.pcie_frac);
             }
@@ -14080,21 +14180,131 @@ int main(int argc, char** argv) {
                     const int stn = multi_gpu ? stage_of(l) : 0;
                     pools[{stn, (uint64_t) lay.blob_bytes(l)}].push_back((int32_t) l);
                 }
-                for (const auto& [key, layers] : pools) {
-                    const strata::core::ExpertCache* xc_st = (multi_gpu && key.first > 0) ? &stages[(size_t) key.first - 1]->cache : &xcache;
-                    score_pool(layers, xc_st, key.second + (uint64_t) xc_st->slot_guard());
+                if (drive.d.slru_enabled()) {
+                    const int nh = multi_gpu ? (int) stages.size() + 1 : 1;
+                    std::vector<std::vector<uint8_t>> local_rec((size_t) nh);
+                    for (int hi = 0; hi < nh; ++hi) {
+                        const strata::core::ExpertCache* xch = hi > 0 ? &stages[(size_t) hi - 1]->cache : &xcache;
+                        local_rec[(size_t) hi] = xch->slru_slot_tags();
+                    }
+                    strata::core::SlruPlanConfig cfg;
+                    cfg.n_expert = g.n_expert;
+                    cfg.usage = drive.d.usage.data();
+                    cfg.host_res = host_res.data();
+                    cfg.profile_rank = profile_rank.data();
+                    cfg.last_tick = drive.d.slru_last_tick.data();
+                    cfg.tail_hits = drive.d.slru_tail_hits.data();
+                    cfg.pcie_tick = drive.d.slru_pcie_tick.empty() ? nullptr : drive.d.slru_pcie_tick.data();
+                    cfg.total_experts = drive.d.usage.size();
+                    cfg.last_adapt_tick = drive.d.slru_last_adapt_tick;
+                    cfg.cand_floor = cand_floor;
+                    cfg.eff_min_gain = eff_min_gain;
+                    cfg.min_gain_tail = 1.0f;
+                    cfg.write_through = drive.d.slru_write_through;
+                    cfg.skip_cand = [&](int32_t l, int32_t e) {
+                        return (peer.valid() && peer.has(l, e)) ||
+                               (remote_opt && remote_opt->owns(l, e)) || helper_holds(l, e);
+                    };
+                    std::vector<strata::core::SlruGraduation> grads;
+                    std::vector<strata::core::SlruSwap> core_sw, tail_sw, merged;
+                    for (const auto& [key, layers] : pools) {
+                        const strata::core::ExpertCache* xc_st = (multi_gpu && key.first > 0) ? &stages[(size_t) key.first - 1]->cache : &xcache;
+                        strata::core::SlruPoolInput pin{key.first, &layers, xc_st, xc_st->slru_usable_slots(),
+                                                        key.second + (uint64_t) xc_st->slot_guard(), true};
+                        strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) key.first], grads, core_sw, tail_sw);
+                    }
+                    for (const auto& gr : grads) {
+                        strata::core::ExpertCache* xc_m = (multi_gpu && gr.home > 0) ? &stages[(size_t) gr.home - 1]->cache : &xcache;
+                        if (xc_m->swap_slot_segments(gr.tail_slot, gr.core_slot)) {
+                            if (gr.tail_idx >= 0 && (size_t) gr.tail_idx < drive.d.slru_tail_hits.size())
+                                drive.d.slru_tail_hits[(size_t) gr.tail_idx] = 0;
+                            if (gr.core_idx >= 0 && (size_t) gr.core_idx < drive.d.slru_tail_hits.size())
+                                drive.d.slru_tail_hits[(size_t) gr.core_idx] = 0;
+                            ++drive.d.slru_graduations;
+                        }
+                    }
+                    strata::core::slru_merge_swaps(core_sw, tail_sw, eff_swaps, merged);
+                    for (const auto& ms : merged) {
+                        swaps.push_back({ms.gain, ms.layer, ms.in, ms.out, ms.out_layer});
+                        drive.d.slru_reset_tail_hits(ms.layer, ms.in);
+                        drive.d.slru_reset_tail_hits(ms.out_layer, ms.out);
+                        if (ms.tail_swap) ++drive.d.slru_tail_swaps;
+                    }
+                    drive.d.slru_last_adapt_tick = drive.d.slru_tick;
+                } else {
+                    for (const auto& [key, layers] : pools) {
+                        const strata::core::ExpertCache* xc_st = (multi_gpu && key.first > 0) ? &stages[(size_t) key.first - 1]->cache : &xcache;
+                        score_pool(layers, xc_st, key.second + (uint64_t) xc_st->slot_guard());
+                    }
                 }
             } else {
-                std::vector<int32_t> one(1);
-                for (int64_t l = 0; l < g.n_layers; ++l) {
-                    one[0] = (int32_t) l;
-                    const int stn = multi_gpu ? stage_of(l) : 0;
-                    const strata::core::ExpertCache* xc_st = (multi_gpu && stn > 0) ? &stages[(size_t) stn - 1]->cache : &xcache;
-                    score_pool(one, xc_st, 0);
+                if (drive.d.slru_enabled()) {
+                    const int nh = multi_gpu ? (int) stages.size() + 1 : 1;
+                    std::vector<std::vector<uint8_t>> local_rec((size_t) nh);
+                    for (int hi = 0; hi < nh; ++hi) {
+                        const strata::core::ExpertCache* xch = hi > 0 ? &stages[(size_t) hi - 1]->cache : &xcache;
+                        local_rec[(size_t) hi] = xch->slru_slot_tags();
+                    }
+                    strata::core::SlruPlanConfig cfg;
+                    cfg.n_expert = g.n_expert;
+                    cfg.usage = drive.d.usage.data();
+                    cfg.host_res = host_res.data();
+                    cfg.profile_rank = profile_rank.data();
+                    cfg.last_tick = drive.d.slru_last_tick.data();
+                    cfg.tail_hits = drive.d.slru_tail_hits.data();
+                    cfg.pcie_tick = drive.d.slru_pcie_tick.empty() ? nullptr : drive.d.slru_pcie_tick.data();
+                    cfg.total_experts = drive.d.usage.size();
+                    cfg.last_adapt_tick = drive.d.slru_last_adapt_tick;
+                    cfg.cand_floor = cand_floor;
+                    cfg.eff_min_gain = eff_min_gain;
+                    cfg.min_gain_tail = 1.0f;
+                    cfg.write_through = drive.d.slru_write_through;
+                    cfg.skip_cand = [&](int32_t l, int32_t e) {
+                        return (peer.valid() && peer.has(l, e)) ||
+                               (remote_opt && remote_opt->owns(l, e)) || helper_holds(l, e);
+                    };
+                    std::vector<strata::core::SlruGraduation> grads;
+                    std::vector<strata::core::SlruSwap> core_sw, tail_sw, merged;
+                    std::vector<int32_t> one(1);
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        one[0] = (int32_t) l;
+                        const int stn = multi_gpu ? stage_of(l) : 0;
+                        const strata::core::ExpertCache* xc_st = (multi_gpu && stn > 0) ? &stages[(size_t) stn - 1]->cache : &xcache;
+                        strata::core::SlruPoolInput pin{stn, &one, xc_st, xc_st->slru_usable_slots(), 0, false};
+                        strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) stn], grads, core_sw, tail_sw);
+                    }
+                    for (const auto& gr : grads) {
+                        strata::core::ExpertCache* xc_m = (multi_gpu && gr.home > 0) ? &stages[(size_t) gr.home - 1]->cache : &xcache;
+                        if (xc_m->swap_slot_segments(gr.tail_slot, gr.core_slot)) {
+                            if (gr.tail_idx >= 0 && (size_t) gr.tail_idx < drive.d.slru_tail_hits.size())
+                                drive.d.slru_tail_hits[(size_t) gr.tail_idx] = 0;
+                            if (gr.core_idx >= 0 && (size_t) gr.core_idx < drive.d.slru_tail_hits.size())
+                                drive.d.slru_tail_hits[(size_t) gr.core_idx] = 0;
+                            ++drive.d.slru_graduations;
+                        }
+                    }
+                    strata::core::slru_merge_swaps(core_sw, tail_sw, eff_swaps, merged);
+                    for (const auto& ms : merged) {
+                        swaps.push_back({ms.gain, ms.layer, ms.in, ms.out, ms.out_layer});
+                        drive.d.slru_reset_tail_hits(ms.layer, ms.in);
+                        drive.d.slru_reset_tail_hits(ms.out_layer, ms.out);
+                        if (ms.tail_swap) ++drive.d.slru_tail_swaps;
+                    }
+                    drive.d.slru_last_adapt_tick = drive.d.slru_tick;
+                } else {
+                    std::vector<int32_t> one(1);
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        one[0] = (int32_t) l;
+                        const int stn = multi_gpu ? stage_of(l) : 0;
+                        const strata::core::ExpertCache* xc_st = (multi_gpu && stn > 0) ? &stages[(size_t) stn - 1]->cache : &xcache;
+                        score_pool(one, xc_st, 0);
+                    }
                 }
             }
-            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > eff_swaps) swaps.resize((size_t) eff_swaps);
+            if (!drive.d.slru_enabled()) {
+                std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+                if ((int) swaps.size() > eff_swaps) swaps.resize((size_t) eff_swaps);
+            }
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -14297,6 +14507,13 @@ int main(int argc, char** argv) {
         std::vector<ASwap> aswaps;
         std::vector<float> a_usage;
         std::vector<int32_t> a_res;
+        std::vector<uint32_t> a_slru_tick, a_slru_pcie;
+        std::vector<uint16_t> a_slru_hits;
+        uint32_t a_slru_now = 0, a_slru_prev = 0;
+        std::vector<std::vector<uint8_t>> a_slot_rec;
+        std::vector<int64_t> a_slot_usable;
+        std::vector<strata::core::SlruGraduation> a_grads;
+        int64_t a_tail_swaps_round = 0;
         int64_t a_win = 0, a_last = 0, a_rounds = 0, a_swapped = 0;
         double a_ms = 0;                  // wall time from a round's start to its flip, summed (the "ms/round" stat)
         Clock::time_point a_t0;
@@ -14398,6 +14615,62 @@ int main(int argc, char** argv) {
                     all.push_back({cand[i].u - vict[i].u, cand[i].layer, vict[i].layer, cand[i].e, vict[i].e});
                 }
             };
+            a_grads.clear();
+            a_tail_swaps_round = 0;
+            if (!a_slru_tick.empty()) {
+                std::vector<std::vector<uint8_t>> local_rec = a_slot_rec;
+                strata::core::SlruPlanConfig cfg;
+                cfg.n_expert = g.n_expert;
+                cfg.usage = a_usage.data();
+                cfg.host_res = a_res.data();
+                cfg.profile_rank = profile_rank.data();
+                cfg.last_tick = a_slru_tick.data();
+                cfg.tail_hits = a_slru_hits.data();
+                cfg.pcie_tick = a_slru_pcie.empty() ? nullptr : a_slru_pcie.data();
+                cfg.total_experts = a_usage.size();
+                cfg.last_adapt_tick = a_slru_prev;
+                cfg.cand_floor = a_cand_floor;
+                cfg.eff_min_gain = a_eff_min_gain;
+                cfg.min_gain_tail = 1.0f;
+                cfg.write_through = drive.d.slru_write_through;
+                cfg.ssd_boost = a_ssd_boost;
+                cfg.skip_cand = [&](int32_t l, int32_t e) { return helper_holds(l, e); };
+                if (a_ssd_boost != 1.0f) cfg.is_ssd = [&](int32_t l, int32_t e) { return !src.has_resident(l, e); };
+                std::vector<strata::core::SlruSwap> core_sw, tail_sw, merged;
+                if (allow_cross) {
+                    std::map<std::pair<int, uint64_t>, std::vector<int32_t>> pools;
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        const int stn = multi_gpu ? stage_of(l) : 0;
+                        pools[{stn, (uint64_t) lay.blob_bytes(l)}].push_back((int32_t) l);
+                    }
+                    for (const auto& [key, layers] : pools) {
+                        const strata::core::ExpertCache* xc_st = ahomes[(size_t) key.first].cache;
+                        strata::core::SlruPoolInput pin{key.first, &layers, xc_st, a_slot_usable[(size_t) key.first],
+                                                        key.second + (uint64_t) xc_st->slot_guard(), true};
+                        strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) key.first], a_grads, core_sw, tail_sw);
+                    }
+                } else {
+                    std::vector<int32_t> one(1);
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        one[0] = (int32_t) l;
+                        const int stn = multi_gpu ? stage_of(l) : 0;
+                        strata::core::SlruPoolInput pin{stn, &one, ahomes[(size_t) stn].cache, a_slot_usable[(size_t) stn], 0, false};
+                        strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) stn], a_grads, core_sw, tail_sw);
+                    }
+                }
+                strata::core::slru_merge_swaps(core_sw, tail_sw, (int) a_eff_cap, merged);
+                aswaps.clear();
+                for (const auto& c : merged) {
+                    if ((int64_t) aswaps.size() >= a_eff_cap) break;
+                    const int32_t slot = a_res[(size_t) c.out_layer * g.n_expert + c.out];
+                    if (slot < 0) continue;
+                    const bool x = !a_arena && src.has_resident(c.layer, c.in) && !src.has_resident(c.out_layer, c.out);
+                    if (c.tail_swap) ++a_tail_swaps_round;
+                    aswaps.push_back({c.layer, c.out_layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) aswaps.size(), x,
+                                      nullptr});
+                }
+                return;
+            }
             if (allow_cross) {
                 std::map<std::pair<int, uint64_t>, std::vector<int32_t>> pools;
                 for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -14575,6 +14848,21 @@ int main(int argc, char** argv) {
                         a_eff_cap = (a_arena && cold_burst) ? std::max<int64_t>(a_cap, 256) : a_cap;
                         a_usage = drive.d.usage;
                         a_res = host_res;
+                        if (drive.d.slru_enabled()) {
+                            a_slru_tick = drive.d.slru_last_tick;
+                            a_slru_hits = drive.d.slru_tail_hits;
+                            a_slru_pcie = drive.d.slru_pcie_tick;
+                            a_slru_now = drive.d.slru_tick;
+                            a_slru_prev = drive.d.slru_last_adapt_tick;
+                            a_slot_rec.resize(ahomes.size());
+                            a_slot_usable.resize(ahomes.size());
+                            for (size_t hi = 0; hi < ahomes.size(); ++hi) {
+                                a_slot_rec[hi] = ahomes[hi].cache->slru_slot_tags();
+                                a_slot_usable[hi] = ahomes[hi].cache->slru_usable_slots();
+                            }
+                        } else {
+                            a_slru_tick.clear();
+                        }
                         // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
                         for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
                         for (float& v : drive.d.usage) v *= o.adapt_decay;
@@ -14607,6 +14895,25 @@ int main(int argc, char** argv) {
                     if (!a_ready(drain)) return true;
                     if (a_err.load()) return false;
                     const AtT at_b{at_back};
+                    if (!a_grads.empty()) {
+                        for (const auto& gr : a_grads) {
+                            if (gr.home < 0 || (size_t) gr.home >= ahomes.size()) continue;
+                            if (gr.tail_idx < 0 || gr.core_idx < 0 ||
+                                (size_t) gr.tail_idx >= host_res.size() || (size_t) gr.core_idx >= host_res.size()) continue;
+                            if (host_res[(size_t) gr.tail_idx] != gr.tail_slot || host_res[(size_t) gr.core_idx] != gr.core_slot) continue;
+                            if (ahomes[(size_t) gr.home].cache->swap_slot_segments(gr.tail_slot, gr.core_slot)) {
+                                if ((size_t) gr.tail_idx < drive.d.slru_tail_hits.size()) drive.d.slru_tail_hits[(size_t) gr.tail_idx] = 0;
+                                if ((size_t) gr.core_idx < drive.d.slru_tail_hits.size()) drive.d.slru_tail_hits[(size_t) gr.core_idx] = 0;
+                                ++drive.d.slru_graduations;
+                            }
+                        }
+                        a_grads.clear();
+                    }
+                    if (!a_slru_tick.empty()) {
+                        drive.d.slru_last_adapt_tick = a_slru_now;
+                        drive.d.slru_tail_swaps += a_tail_swaps_round;
+                        a_tail_swaps_round = 0;
+                    }
                     size_t k = 0;
                     for (size_t i = 0; i < aswaps.size(); ++i) {
                         const ASwap w = aswaps[i];
@@ -14618,6 +14925,8 @@ int main(int argc, char** argv) {
                             return false;
                         }
                         host_res[out] = strata::core::kNotResident;   // the CPU computes it from the next window on
+                        drive.d.slru_reset_tail_hits(w.layer, w.in);
+                        drive.d.slru_reset_tail_hits(w.out_layer, w.out);
                         srcp->prefetch(w.out_layer, w.out);
                         aswaps[k++] = w;
                     }
@@ -19295,6 +19604,14 @@ int main(int argc, char** argv) {
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
                                                ? drive.d.pcie_num : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
             if (pipe) for (int st = 0; st < split_drive.n; ++st) split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
+            ver.set_pcie_frac_hint(req_pcie_frac);
+            if (pipe) ver_b.set_pcie_frac_hint(req_pcie_frac);
+            if (split_same) ver_same.set_pcie_frac_hint(req_pcie_frac);
+            for (size_t k = 0; k < stages.size(); ++k) {
+                const double st_pf = req_pcie_frac != o.pcie_frac ? req_pcie_frac : stages[k]->pcie_frac;
+                stages[k]->ver.set_pcie_frac_hint(st_pf);
+                if (pipe) stages[k]->ver_b.set_pcie_frac_hint(st_pf);
+            }
             const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
             // #4590: the repeat / frequency / presence penalties count the tokens this reply has written, not the prompt's last
             // tokens (the prompt's own numbers and quoted answers were penalised, and a conversation whose last turn asks for
@@ -22042,9 +22359,24 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers());
 #endif
+        ver.set_pcie_frac_hint(o.pcie_frac);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
+        }
+        // Queue 9 (9.2 / 9.5): pass immutable host-expert UVA pointer table ONLY when stable_device_aliases() is true.
+        if (srcp != nullptr && srcp->stable_device_aliases()) {
+            const int64_t total_ex = g.n_layers * g.n_expert;
+            std::vector<uint64_t> q9_host_ptrs((size_t) total_ex, 0);
+            bool any_ptr = false;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const uint64_t u = (uint64_t) (uintptr_t) srcp->device_alias(l, e);
+                    q9_host_ptrs[(size_t) (l * g.n_expert + e)] = u;
+                    if (u != 0) any_ptr = true;
+                }
+            }
+            if (any_ptr) ver.set_host_expert_ptrs(q9_host_ptrs.data(), total_ex);
         }
         const bool use_mtp = !o.mtp.empty();
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
@@ -22098,6 +22430,19 @@ int main(int argc, char** argv) {
         const double fms0 = src.file_ms();
         if (o.adapt_every > 0 && o.adapt_swaps > 0) {
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+            // Queue 9 (Item 9.3): Segmented SLRU partition inside [0, usable_slots).
+            const int64_t slru_usable0 = (kvg.on && kvg.lo < xcache.slots()) ? kvg.lo : xcache.slots();
+            const double rf0 = strata::core::resolve_cache_recency_frac(
+                slru_usable0, xcache.per_layer_admission(), xcache.sealed(), false);
+            xcache.configure_slru(slru_usable0, rf0);
+            drive.d.slru_stage_n = 0;
+            if (xcache.slru_active()) {
+                const bool wt = strata::core::resolve_write_through_tail(true);
+                drive.d.slru_init(drive.d.usage.size(), wt);
+                std::fprintf(stderr, "strata generate: SLRU recency tail: %lld slots (%.1f%% of %lld usable, %lld protected LFU core; write-through=%d)\n",
+                             (long long) xcache.slru_recency_slots(), 100.0 * xcache.slru_recency_frac(),
+                             (long long) xcache.slru_usable_slots(), (long long) xcache.slru_core_slots(), wt ? 1 : 0);
+            }
             static const bool prefill_warm_on = [] {
                 const char* v = std::getenv("STRATA_PREFILL_WARM");
                 return v == nullptr || std::atoi(v) != 0;
@@ -22295,21 +22640,76 @@ int main(int argc, char** argv) {
                     swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});
                 }
             };
-            if (allow_cross) {
-                std::map<uint64_t, std::vector<int32_t>> pools;
-                for (int64_t l = 0; l < g.n_layers; ++l)
-                    pools[(uint64_t) lay.blob_bytes(l)].push_back((int32_t) l);
-                for (const auto& [bb, layers] : pools)
-                    score_pool(layers, bb + (uint64_t) xcache.slot_guard());
-            } else {
-                std::vector<int32_t> one(1);
-                for (int64_t l = 0; l < g.n_layers; ++l) {
-                    one[0] = (int32_t) l;
-                    score_pool(one, 0);
+            if (drive.d.slru_enabled()) {
+                std::vector<uint8_t> local_rec = xcache.slru_slot_tags();
+                strata::core::SlruPlanConfig cfg;
+                cfg.n_expert = g.n_expert;
+                cfg.usage = drive.d.usage.data();
+                cfg.host_res = host_res.data();
+                cfg.profile_rank = profile_rank.data();
+                cfg.last_tick = drive.d.slru_last_tick.data();
+                cfg.tail_hits = drive.d.slru_tail_hits.data();
+                cfg.pcie_tick = drive.d.slru_pcie_tick.empty() ? nullptr : drive.d.slru_pcie_tick.data();
+                cfg.total_experts = drive.d.usage.size();
+                cfg.last_adapt_tick = drive.d.slru_last_adapt_tick;
+                cfg.cand_floor = cand_floor;
+                cfg.eff_min_gain = eff_min_gain;
+                cfg.min_gain_tail = 1.0f;
+                cfg.write_through = drive.d.slru_write_through;
+                cfg.skip_cand = [&](int32_t l, int32_t e) { return helper_holds(l, e); };
+                std::vector<strata::core::SlruGraduation> grads;
+                std::vector<strata::core::SlruSwap> core_sw, tail_sw, merged;
+                if (allow_cross) {
+                    std::map<uint64_t, std::vector<int32_t>> pools;
+                    for (int64_t l = 0; l < g.n_layers; ++l)
+                        pools[(uint64_t) lay.blob_bytes(l)].push_back((int32_t) l);
+                    for (const auto& [bb, layers] : pools) {
+                        strata::core::SlruPoolInput pin{0, &layers, &xcache, xcache.slru_usable_slots(),
+                                                        bb + (uint64_t) xcache.slot_guard(), true};
+                        strata::core::slru_score_pool(pin, cfg, local_rec, grads, core_sw, tail_sw);
+                    }
+                } else {
+                    std::vector<int32_t> one(1);
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        one[0] = (int32_t) l;
+                        strata::core::SlruPoolInput pin{0, &one, &xcache, xcache.slru_usable_slots(), 0, false};
+                        strata::core::slru_score_pool(pin, cfg, local_rec, grads, core_sw, tail_sw);
+                    }
                 }
+                for (const auto& gr : grads) {
+                    if (xcache.swap_slot_segments(gr.tail_slot, gr.core_slot)) {
+                        if (gr.tail_idx >= 0 && (size_t) gr.tail_idx < drive.d.slru_tail_hits.size())
+                            drive.d.slru_tail_hits[(size_t) gr.tail_idx] = 0;
+                        if (gr.core_idx >= 0 && (size_t) gr.core_idx < drive.d.slru_tail_hits.size())
+                            drive.d.slru_tail_hits[(size_t) gr.core_idx] = 0;
+                        ++drive.d.slru_graduations;
+                    }
+                }
+                strata::core::slru_merge_swaps(core_sw, tail_sw, eff_swaps, merged);
+                for (const auto& ms : merged) {
+                    swaps.push_back({ms.gain, ms.layer, ms.in, ms.out, ms.out_layer});
+                    drive.d.slru_reset_tail_hits(ms.layer, ms.in);
+                    drive.d.slru_reset_tail_hits(ms.out_layer, ms.out);
+                    if (ms.tail_swap) ++drive.d.slru_tail_swaps;
+                }
+                drive.d.slru_last_adapt_tick = drive.d.slru_tick;
+            } else {
+                if (allow_cross) {
+                    std::map<uint64_t, std::vector<int32_t>> pools;
+                    for (int64_t l = 0; l < g.n_layers; ++l)
+                        pools[(uint64_t) lay.blob_bytes(l)].push_back((int32_t) l);
+                    for (const auto& [bb, layers] : pools)
+                        score_pool(layers, bb + (uint64_t) xcache.slot_guard());
+                } else {
+                    std::vector<int32_t> one(1);
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        one[0] = (int32_t) l;
+                        score_pool(one, 0);
+                    }
+                }
+                std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+                if ((int) swaps.size() > eff_swaps) swaps.resize((size_t) eff_swaps);
             }
-            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > eff_swaps) swaps.resize((size_t) eff_swaps);
             // this (non-serve) path refills CUDA0's cache only, so its copies back read CUDA0's cache too
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps,
                                       [&](int64_t) -> SwapHome { return {&xcache, adapt_stream, -1}; })) {
