@@ -6039,6 +6039,13 @@ bool FileExpertSource::pcie_layer(int64_t layer) const {
 
 // ================================ THE ADAPTER ================================
 
+bool ExpertDispatch::fetch_can(int64_t layer) const {
+    return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->pcie_mode == 2 &&
+           plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
+           cache_base != nullptr && (cache_slot_off != nullptr || cache_blob > 0) &&
+           src != nullptr && src->pcie_layer(layer);
+}
+
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
                           int64_t k, float* out) {
     (void) weights;   // clause 2: `moe_combine` applies it on the device.  Not an oversight.
@@ -6740,25 +6747,55 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             ++groups;
         }
-        // Smart pinned-miss selection: scan real misses back-to-front and pick up to m misses that actually satisfy
-        // pinned(...) (and device_alias when pcie_mode != 0), instead of giving up if the last m misses are unpinned.
+        // Smart pinned-miss selection: under STRATA_ADAPT_FETCH, prioritize the layer's most-routed pinned misses
+        // (`usage` descending) so hot misses cross PCIe and can admit straight into evicted VRAM slots; otherwise scan
+        // real misses back-to-front so tail misses run over PCIe while head misses run on CPU.
+        const bool fetch_on = m > 0 && d.fetch_can(d.layers);
+        const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         if (m > 0 && pcie_ok && n_real_miss > 0) {
             const int max_fetch = std::min(m, (int) std::min<int64_t>(P.staging_cap, 64));
-            for (int mi = n_real_miss - 1; mi >= 0 && fetches < max_fetch; --mi) {
-                const int64_t i0 = distinct[miss_q[mi]];
-                const int32_t e = ids[i0];
-                if (!d.src->pinned(d.layers, e)) continue;
-                if (P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr) continue;
-                const uint8_t* src = d.src->blob(d.layers, e);
-                if (src == nullptr) continue;
-                for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = 1;
-                dma_src[fetches] = src;
-                pcie_i0[fetches] = i0;
-                ++fetches;
-            }
-            for (int a = 0, b = fetches - 1; a < b; ++a, --b) {
-                std::swap(dma_src[a], dma_src[b]);
-                std::swap(pcie_i0[a], pcie_i0[b]);
+            if (fetch_on) {
+                int cand_q[kMaxWindowEntries];
+                int n_cand = 0;
+                for (int mi = 0; mi < n_real_miss; ++mi) {
+                    const int q = miss_q[mi];
+                    const int64_t i0 = distinct[q];
+                    const int32_t e = ids[i0];
+                    if (!d.src->pinned(d.layers, e)) continue;
+                    if (P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr) continue;
+                    if (d.src->blob(d.layers, e) == nullptr) continue;
+                    cand_q[n_cand++] = q;
+                }
+                std::stable_sort(cand_q, cand_q + n_cand, [&](int a, int b) {
+                    return use[ids[distinct[a]]] > use[ids[distinct[b]]];
+                });
+                for (int j = 0; j < max_fetch && j < n_cand; ++j) {
+                    const int64_t i0 = distinct[cand_q[j]];
+                    const int32_t e = ids[i0];
+                    const uint8_t* src = d.src->blob(d.layers, e);
+                    if (src == nullptr) continue;
+                    for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = 1;
+                    dma_src[fetches] = src;
+                    pcie_i0[fetches] = i0;
+                    ++fetches;
+                }
+            } else {
+                for (int mi = n_real_miss - 1; mi >= 0 && fetches < max_fetch; --mi) {
+                    const int64_t i0 = distinct[miss_q[mi]];
+                    const int32_t e = ids[i0];
+                    if (!d.src->pinned(d.layers, e)) continue;
+                    if (P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr) continue;
+                    const uint8_t* src = d.src->blob(d.layers, e);
+                    if (src == nullptr) continue;
+                    for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = 1;
+                    dma_src[fetches] = src;
+                    pcie_i0[fetches] = i0;
+                    ++fetches;
+                }
+                for (int a = 0, b = fetches - 1; a < b; ++a, --b) {
+                    std::swap(dma_src[a], dma_src[b]);
+                    std::swap(pcie_i0[a], pcie_i0[b]);
+                }
             }
         }
         P.start[groups] = entries;
@@ -6774,7 +6811,56 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ++entries;
             }
             ++d.pcie_experts;
-            if (d.slru_write_through) d.slru_note_pcie_miss(d.layers, ids[i0], d.slru_tick);
+        }
+        if (d.fetch_admit > 0 && P.dst2 != nullptr)
+            for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
+        if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
+        if (fetch_on && fetches > 0) {
+            // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
+            // of the layer that the window does not route (its slot is read by nothing until the next window)
+            const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
+            if (d.fetch_mark.size() != (size_t) d.n_expert) d.fetch_mark.assign((size_t) d.n_expert, 0);
+            for (int64_t i = 0; i < n; ++i)
+                if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 1;
+            int cq[64], nc = 0;
+            for (int q = 0; q < fetches; ++q) {
+                const int32_t e = ids[pcie_i0[q]];
+                if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0)) cq[nc++] = q;
+            }
+            std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
+            int32_t vic[64];
+            int nv = 0;
+            for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
+                if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
+                    (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
+                if (nv < nc) vic[nv++] = e;
+                else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
+                else continue;
+                for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
+            }
+            for (int j = 0; j < nc && j < nv; ++j) {
+                const int q = cq[j];
+                const int32_t e = ids[pcie_i0[q]], v = vic[j];
+                if (use[e] < use[v] + d.fetch_margin) break;
+                const int32_t slot = d.res_mut[lb + (size_t) v];
+                P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                   : (size_t) slot * (size_t) d.cache_blob));
+                d.res_mut[lb + (size_t) v] = -1;   // kNotResident
+                d.res_mut[lb + (size_t) e] = slot;
+                d.slru_reset_tail_hits(d.layers, e);
+                d.slru_reset_tail_hits(d.layers, v);
+                ++d.fetch_admitted;
+                d.res_dirty = true;
+                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
+                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
+                if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
+            }
+            for (int64_t i = 0; i < n; ++i)
+                if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;
+        }
+        if (d.slru_write_through) {
+            for (int q = 0; q < fetches; ++q)
+                if (P.dst2 == nullptr || P.dst2[q] == 0) d.slru_note_pcie_miss(d.layers, ids[pcie_i0[q]], d.slru_tick);
         }
         P.start2[fetches] = entries;
         P.counts[0] = groups;

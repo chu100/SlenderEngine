@@ -1457,22 +1457,26 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 // block (each row its own partials), so every output is the same bits.  q8_gemv_bench, 2-4 columns:
 //   gfx1201 (R9700): n_in <= 4096 with n_out >= 4096 (qkv 2560->10240 73-79% -> 83-84% of the 644 GB/s, gate 2560->6144
 //     51-68% -> 76-78%, q 2560->12288 74-80% -> 85-86%); 6144->2560 is slower there (79% -> 55-59%) and keeps two rows.
-//   sm_86 (RTX A4000): every n_out >= 2048 (+1-4% at 2-4 columns, 6144->2560 at 6 columns 70% -> 76%).
-// Other cards keep two rows until measured (STRATA_NO_MMVQ_ROWS2=1 forces one row everywhere; =0 keeps two everywhere).
-int dev_class() {   // 1 = gfx12, 2 = sm_80+ (Ampere/Ada/Hopper/Blackwell), 0 = the rest; per device
-    static int cls[16];   // 0 unknown, else class + 1
+//   sm_80+/sm_86 (RTX A4000 / 3090): every n_out >= 2048 (+1-4% at 2-4 columns, 6144->2560 at 6 columns 70% -> 76%).
+//   sm_89 / sm_120 (Ada / Blackwell): every shape the one-row kernel exists for (n_in / 32 >= BPI) by default unless
+//     STRATA_Q80_ROWS1=0, giving higher SM fill on smaller Q8_0 GDN/QSA/shared-expert projections (n_out < 2048).
+// STRATA_Q80_ROWS1=1 forces one-row Q8_0 on any device; STRATA_NO_MMVQ_ROWS2=1 forces one row everywhere; =0 keeps two.
+int dev_class() {   // 1 = gfx12, 2 = sm_80+ (non-89/120), 3 = sm_89 / sm_120, 0 = the rest; per device
+    static int cls[64];   // 0 unknown, else class + 1
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
     if (cls[dev] == 0) {
         int c = 0;
 #if defined(__HIPCC__)
         cudaDeviceProp p;
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) c = 1;
 #else
-        int major = 0;
+        int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            major >= 8)
-            c = 2;
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            if ((major == 8 && minor == 9) || (major == 12 && minor == 0)) c = 3;
+            else if (major >= 8) c = 2;
+        }
 #endif
         (void) cudaGetLastError();
         cls[dev] = c + 1;
@@ -1490,7 +1494,13 @@ bool q8_0_rows1(int n_in, int n_out) {
             return v == nullptr || v[0] == '\0' ? -1 : v[0] != '0';
         }();
         if (env == 0) return false;
+        static const int q80_env = [] {
+            const char* v = std::getenv("STRATA_Q80_ROWS1");
+            return v == nullptr || v[0] == '\0' ? -1 : (v[0] != '0' ? 1 : 0);
+        }();
+        if (q80_env == 1) return true;
         const int c = dev_class();
+        if (c == 3) return q80_env != 0;   // sm_89 and sm_120: default ON unless STRATA_Q80_ROWS1=0
         return (c == 1 && n_in <= 4096 && n_out >= 4096) || (c == 2 && n_out >= 2048);
     }
 }
@@ -1724,6 +1734,21 @@ template<typename F>
 void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                   void* stream) {
     const auto s = static_cast<cudaStream_t>(stream);
+    // Avoid instantiating NCOLS=9..16 (which spill registers in b6_mmvq_rows_kernel / native_mmvq_multi_kernel).
+    // Any ncols > 8 splits into <= 8-column chunks (each in 2..8, since rem == 9 splits as 5 + 4), bit-exact per column.
+    if (ncols > 8) {
+        const std::size_t x_col_bytes = std::size_t(n_in / 32) * sizeof(Q81Block);
+        const auto* xb = static_cast<const uint8_t*>(x_q8_1);
+        int c0 = 0;
+        while (c0 < ncols) {
+            int rem = ncols - c0;
+            int chunk = rem > 8 ? (rem == 9 ? 5 : 8) : rem;
+            launch_multi<F>(weights, xb + std::size_t(c0) * x_col_bytes, y + std::size_t(c0) * std::size_t(n_out),
+                            n_in, n_out, chunk, stream);
+            c0 += chunk;
+        }
+        return;
+    }
     switch (ncols) {
         case 2: launch_multi_n<F, 2>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 3: launch_multi_n<F, 3>(weights, x_q8_1, y, n_in, n_out, s); break;
@@ -1732,18 +1757,6 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
         case 6: launch_multi_n<F, 6>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 7: launch_multi_n<F, 7>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 8: launch_multi_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
-#if STRATA_VERIFY_MAX_T > 8
-        case 9: launch_multi_n<F, 9>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 10: launch_multi_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 11: launch_multi_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 12: launch_multi_n<F, 12>(weights, x_q8_1, y, n_in, n_out, s); break;
-#if STRATA_VERIFY_MAX_T > 12
-        case 13: launch_multi_n<F, 13>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 14: launch_multi_n<F, 14>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 15: launch_multi_n<F, 15>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 16: launch_multi_n<F, 16>(weights, x_q8_1, y, n_in, n_out, s); break;
-#endif
-#endif
         default: throw std::invalid_argument("native MMVQ multi-column launch requires 2 <= ncols <= MAX_NCOLS");
     }
 }

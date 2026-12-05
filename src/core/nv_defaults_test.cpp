@@ -193,6 +193,61 @@ int main() {
     put("STRATA_NV_DEFAULTS", "0");
     CHECK(strata::small_unr_default(8, 9, false) == 0 && strata::small_unr_default(12, 0, false) == 0);
     unset("STRATA_NV_DEFAULTS");
+    // STRATA_ADAPT_FETCH=2 auto-default: <= 16 GiB sm_120/sm_121 and <= 13 GiB sm_86/sm_89
+    {
+        CHECK(!adapt_fetch_default_card(12, 0, 0));
+        CHECK(adapt_fetch_default_card(12, 0, 16ull << 30));
+        CHECK(!adapt_fetch_default_card(12, 0, (16ull << 30) + 1));
+        CHECK(!adapt_fetch_default_card(12, 0, 32ull << 30));
+        CHECK(adapt_fetch_default_card(12, 1, 16ull << 30));
+        CHECK(!adapt_fetch_default_card(12, 1, 128ull << 30));
+        CHECK(!adapt_fetch_default_card(8, 6, 0));
+        CHECK(adapt_fetch_default_card(8, 6, 8ull << 30));
+        CHECK(adapt_fetch_default_card(8, 6, 12ull << 30));
+        CHECK(adapt_fetch_default_card(8, 6, 13ull << 30));
+        CHECK(!adapt_fetch_default_card(8, 6, 16ull << 30));
+        CHECK(!adapt_fetch_default_card(8, 6, 24ull << 30));
+        CHECK(adapt_fetch_default_card(8, 9, 12ull << 30));
+        CHECK(adapt_fetch_default_card(8, 9, 13ull << 30));
+        CHECK(!adapt_fetch_default_card(8, 9, 16ull << 30));
+        CHECK(!adapt_fetch_default_card(8, 9, 24ull << 30));
+        CHECK(!adapt_fetch_default_card(8, 0, 12ull << 30));
+        CHECK(!adapt_fetch_default_card(9, 0, 12ull << 30));
+        CHECK(!adapt_fetch_default_card(10, 0, 12ull << 30));
+        CHECK(!adapt_fetch_default_card(7, 5, 12ull << 30));
+        CHECK(!adapt_fetch_default_card(6, 0, 12ull << 30));
+
+        const auto b16 = nv_default_env(12, 0, false, 16ull << 30);
+        CHECK(b16.size() == 19 && find(b16, "STRATA_ADAPT_FETCH") && *find(b16, "STRATA_ADAPT_FETCH") == "2");
+        const auto b32 = nv_default_env(12, 0, false, 32ull << 30);
+        CHECK(b32.size() == 18 && !find(b32, "STRATA_ADAPT_FETCH"));
+        CHECK(nv_default_env(12, 0, true, 16ull << 30).empty());
+
+        const auto a12 = nv_default_env(8, 6, false, 12ull << 30);
+        CHECK(a12.size() == 21 && find(a12, "STRATA_ADAPT_FETCH") && *find(a12, "STRATA_ADAPT_FETCH") == "2");
+        const auto a12_026 = nv_default_env(8, 6, true, 12ull << 30);
+        CHECK(a12_026.size() == 20 && !find(a12_026, "STRATA_ADAPT_FETCH"));
+        const auto a16 = nv_default_env(8, 6, false, 16ull << 30);
+        CHECK(a16.size() == 20 && !find(a16, "STRATA_ADAPT_FETCH"));
+
+        const auto ada12 = nv_default_env(8, 9, false, 12ull << 30);
+        CHECK(ada12.size() == 21 && find(ada12, "STRATA_ADAPT_FETCH") && *find(ada12, "STRATA_ADAPT_FETCH") == "2");
+        const auto ada12_026 = nv_default_env(8, 9, true, 12ull << 30);
+        CHECK(ada12_026.size() == 20 && !find(ada12_026, "STRATA_ADAPT_FETCH"));
+        const auto ada24 = nv_default_env(8, 9, false, 24ull << 30);
+        CHECK(ada24.size() == 20 && !find(ada24, "STRATA_ADAPT_FETCH"));
+
+        put("STRATA_SM120_PERF", "0");
+        CHECK(nv_default_env(12, 0, false, 16ull << 30).empty());
+        unset("STRATA_SM120_PERF");
+        put("STRATA_SM86_PERF", "0");
+        CHECK(nv_default_env(8, 6, false, 12ull << 30).empty());
+        unset("STRATA_SM86_PERF");
+        put("STRATA_NV_DEFAULTS", "0");
+        CHECK(nv_default_env(12, 0, false, 16ull << 30).empty());
+        CHECK(nv_default_env(8, 9, false, 12ull << 30).empty());
+        unset("STRATA_NV_DEFAULTS");
+    }
     // the one-argument form reads STRATA_DEFAULTS
     put("STRATA_DEFAULTS", "026");
     CHECK(nv_default_env(12, 1).empty());

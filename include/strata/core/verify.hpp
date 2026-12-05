@@ -409,6 +409,9 @@ public:
     /// Queue 9 (Item 9.5): hint for the configured PCIe miss fraction (default 0.0; auto-enables zero-doorbell
     /// GPU paging when `pcie_frac_hint_ >= 0.85`).
     void set_pcie_frac_hint(double frac);
+    /// STRATA_ADAPT_FETCH: host pool may populate `GpuPlanSink::dst2` so `fetch_blobs` / `fetch_blobs_narrow`
+    /// copies admitted PCIe misses straight into evicted VRAM slots (disables zero-doorbell and lookahead precopy).
+    void set_adapt_fetch(bool on) { adapt_fetch_ = on; }
     /// Called before every window this verifier launches (run, the batch and pipelined launches): the device's
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight).
     /// It gets this verifier's stream; false (with the message in `err`) fails the launch.
@@ -728,6 +731,7 @@ private:
     static void raise_flag(uint32_t* flag, uint32_t value);
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
+    int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);
@@ -789,6 +793,7 @@ private:
     uint32_t* m_gpu_handled_ = nullptr;
     bool gpu_hit_plan_used_ = false;                              ///< runtime safeguard for AdaptGate
     bool zero_doorbell_used_ = false;                             ///< runtime safeguard for AdaptGate
+    bool adapt_fetch_ = false;                                    ///< STRATA_ADAPT_FETCH direct VRAM slot admission
     static constexpr int kLookaheadCap = 4;
     bool la_alloc_tried_ = false;
     bool la_ready_ = false;

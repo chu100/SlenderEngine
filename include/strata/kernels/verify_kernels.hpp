@@ -243,6 +243,13 @@ void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, in
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr);
+/// Fused router top-8 (256 experts) + all-resident plan in a single launch (n_tok in 1..8); CUDA sm_70+ only.
+/// `route_and_plan_256x8_supported()` says whether the device takes it (false on HIP and on Pascal).
+bool route_and_plan_256x8_supported();
+void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                          const int32_t* res_layer, const uint8_t* cache_base,
+                          const unsigned long long* slot_off, long long blob, int32_t* plan,
+                          long long capx, void* stream, uint32_t* plan_err = nullptr);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.
@@ -271,10 +278,14 @@ void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* i
 /// into dst + k * blob_bytes with coalesced 16-byte loads - the PCIe share of a layer's missed experts, staged
 /// into VRAM before the grouped expert kernel reads them.  Launched for a capacity of `cap` blobs.
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream);
+/// The same with `dst2` (device memory, may be null): blob k goes to dst2[k] instead where that is not 0
+/// (STRATA_ADAPT_FETCH: a VRAM cache slot).  A separate overload, so the SYCL copy keeps the one above.
+void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
+                 void* stream, const unsigned long long* dst2);
 /// Queue 9.1 (STRATA_PCIE_OVERLAP): narrow-grid variant of fetch_blobs launching `grid_blocks` blocks of 256 threads
 /// on a side stream so PCIe blob staging overlaps with VRAM grouped experts without saturating all SMs.
 void fetch_blobs_narrow(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
-                        int grid_blocks, void* stream);
+                        int grid_blocks, void* stream, const unsigned long long* dst2 = nullptr);
 /// Queue 9.4 (STRATA_GPU_HIT_PLAN): 1-block GPU-side partial-hit planner. Reads routed `ids[0..n_entries)` and
 /// `res_layer`, emitting ONLY resident hits (`slot >= 0`, deduped in first-occurrence routing order) into `hit_plan`
 /// without aborting on misses and without waiting on the host pool.
@@ -317,6 +328,9 @@ void copy_rows_or_zero_from_mapped(float* dst, const float* src, int64_t rows, i
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream);
 /// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream);
+/// The same, or dst2[k] where `dst2` (may be null) is not 0 (fetch_blobs' second target).
+void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
+                 const unsigned long long* dst2);
 
 // ---- the MTP draft layer (src/core/mtp.cpp)
 /// R[t][c][:] = h[t][c][:] + e[t][:]  (the embedding branch added to every stream).

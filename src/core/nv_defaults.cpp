@@ -16,11 +16,23 @@ bool off(const char* name) {
 }
 }  // namespace
 
+bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
+    const int mj = strata::cc_major_of(major), mn = strata::cc_minor_of(minor);
+    if (vram_bytes == 0) return false;
+    if (mj == 12) return vram_bytes <= kAdaptFetchMaxVramBytes;
+    if (mj == 8 && (mn == 6 || mn == 9)) return vram_bytes <= kAdaptFetchLowVramBytes;
+    return false;
+}
+
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor) {
     return nv_default_env(major, minor, strata::qwen_defaults_026());
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026) {
+    return nv_default_env(major, minor, defaults026, 0);
+}
+
+std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes) {
     std::vector<std::pair<std::string, std::string>> t;
     if (off("STRATA_NV_DEFAULTS")) return t;
     const int mj = strata::cc_major_of(major), mn = strata::cc_minor_of(minor);
@@ -47,6 +59,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_DEQUANT_SIDE", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
         };
+        if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
     } else if (mj == 12 && mn == 1) {
         // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory): only what was measured on that part goes in.  New in 0.2.7.1, so
         // STRATA_DEFAULTS=026 (the master switch of everything since 0.2.6) leaves the table out, like STRATA_SM121_PERF=0.
@@ -76,6 +89,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             // It only changes which drafts are attempted, and every draft is verified, so the answers cannot drift.
             {"STRATA_SPEC_COST", "1"},
         };
+        if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
     } else if (mj >= 9 || (mj == 8 && (mn == 0 || mn == 6 || mn == 7 || mn == 9))) {
         // First-class Ampere (sm_80 A100/CMP 170HX, sm_86 RTX 30/A4000/A6000, sm_87 Orin), Ada (sm_89 RTX 40),
         // Hopper (sm_90 H100/H200), and Blackwell DC (sm_100/sm_103 B200/B300):
@@ -110,6 +124,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_LFUSE", "1"},
         };
+        if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
     } else if ((mj == 7 && (mn == 0 || mn == 5)) || (mj == 6 && mn == 1)) {
         // Pre-sm_80 (Volta sm_70 V100, Turing sm_75 RTX 20/T4, Pascal sm_61 P40/1080 Ti):
         // safe 0-ULP / fork-verified speed switches (no sm_80+-only GDN_TC).
@@ -142,10 +157,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
     return t;
 }
 
-std::vector<std::string> apply_nv_defaults(int major, int minor) {
+std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes) {
     const int mj = strata::cc_major_of(major), mn = strata::cc_minor_of(minor);
     std::vector<std::string> set;
-    for (const auto& kv : nv_default_env(major, minor)) {
+    bool fetch_set = false;
+    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
         _putenv_s(kv.first.c_str(), kv.second.c_str());
@@ -153,7 +169,9 @@ std::vector<std::string> apply_nv_defaults(int major, int minor) {
         setenv(kv.first.c_str(), kv.second.c_str(), 0);
 #endif
         set.push_back(kv.first);
+        if (kv.first == "STRATA_ADAPT_FETCH") fetch_set = true;
     }
+    adapt_fetch_default_flag() = fetch_set;
     if (!set.empty()) {
         const bool sm60 = mj == 6 && mn == 0;
         const bool sm120 = mj == 12 && mn == 0;
@@ -183,11 +201,15 @@ std::vector<std::string> apply_nv_defaults(int major, int minor) {
                              : (mj == 7 && mn == 0) ? "STRATA_SM70_PERF"
                              : (mj == 6 && mn == 1) ? "STRATA_SM61_PERF"
                                                     : "STRATA_SM60_PERF";
-        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 or STRATA_NV_DEFAULTS=0 turns them off%s; a switch you set is kept): ",
+        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 or STRATA_NV_DEFAULTS=0 turns them off%s; a switch you set is kept%s): ",
                      arch_label,
-                     set.size(), sm60 ? "exact " : "",
+                     set.size(), (sm60 && !fetch_set) ? "exact " : "",
                      perf_env,
-                     (sm120 || sm121) ? ", as does STRATA_DEFAULTS=026" : "");
+                     (sm120 || sm121) ? ", as does STRATA_DEFAULTS=026" : "",
+                     fetch_set ? (mj == 12
+                                      ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off"
+                                      : "; ADAPT_FETCH is on because this card has 13 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off")
+                               : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
     }

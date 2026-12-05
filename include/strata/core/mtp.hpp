@@ -296,7 +296,12 @@ private:
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
+    /// Single-launch chained graph (STRATA_MTP_CHAIN_GRAPH=1): catch-up over T rows + `steps` greedy draft steps
+    /// (2 <= steps <= kMaxChainGraphSteps) in one CUDA graph, eliminating per-step launch + host-sync roundtrips.
+    static constexpr int kMaxChainGraphSteps = 4;
+    bool capture_chain(int T, int steps, std::string& err);
     cudaGraphExec_t step_exec_[9] = {};
+    cudaGraphExec_t chain_exec_[9][kMaxChainGraphSteps + 1] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err, const MtpDrafter* shared = nullptr);
