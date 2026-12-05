@@ -2245,6 +2245,7 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self.prefill_tok_s_mean = None
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
@@ -2290,6 +2291,7 @@ class StrataEngine:
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{keys}{pf} {embeddings}" if embeddings else f"GEN {left}{keys}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
+                    self.progress, self.progress_ms, self.reused, self.prefill_tok_s_mean = None, 0, 0, None
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
@@ -2430,6 +2432,7 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
+                    self.progress, self.progress_ms, self.reused, self.prefill_tok_s_mean = None, 0, 0, None
                     if COALESCE_PREFILL > 1 and not embeddings:
                         self._coalesce(cancel, prompt)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
@@ -5091,10 +5094,12 @@ class Service:
                 self.admission_changed.wait(left)
             return self.admission_reserved
 
-    def cancel_owned_requests(self) -> int:
-        """Cancel only requests admitted by this Service, never unrelated GPU work."""
+    def cancel_owned_requests(self, request_id: str | None = None) -> int:
+        """Cancel requests admitted by this Service (all, or one matching request_id), never unrelated GPU work."""
         with self.status_lock:
             active = list(self.active_cancels)
+        if request_id is not None:
+            active = [c for c in active if getattr(c, "_strata_request_id", None) == request_id]
         for cancel in active:
             cancel.set()
         return len(active)
@@ -5743,17 +5748,70 @@ class Service:
                     for r in reversed(records)]
 
     def live_view(self) -> dict:
-        """GET /v1/live: what the web app's Analytics tab polls each second - what the engine is doing, the last
-        request's speeds and the hardware with its minute of history.  Cheap: no log reading, no request list."""
+        """GET /v1/live: what the web app's Analytics tab polls each second - what the engine is doing, the active
+        and recent requests, the last request's speeds and the hardware with its minute of history."""
         live = self.metrics(live_only=True)
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
+        now = time.time()
         with self.status_lock:
             last = dict(self.last_timings) if self.last_timings else None
             t = dict(self.totals)
-        return {"live": live, "last": last, "model": self.model, "max_context": self.reported_ctx(),
+            hist_recent = list(self.history)[-25:]
+            active_entries = [(dict(st), list(rt)) for st, rt in self.live_reqs.values()]
+            if not active_entries and self.status.get("busy"):
+                active_entries = [(dict(self.status), list(self.rate))]
+        progress = getattr(self.engine, "progress", None)
+        prefill_mean = getattr(self.engine, "prefill_tok_s_mean", None)
+        reused_now = int(getattr(self.engine, "reused", 0) or 0)
+        active = []
+        for st, rt in active_entries:
+            is_reading = st.get("first_token") is None
+            started = st.get("started")
+            active.append({
+                "id": st.get("id"),
+                "state": "reading" if is_reading else "generating",
+                "phase": st.get("phase"),
+                "prompt_tokens": st.get("prompt_tokens"),
+                "prompt_read": progress[0] if is_reading and progress else None,
+                "prompt_total": progress[1] if is_reading and progress else st.get("prompt_tokens"),
+                "reused": reused_now if is_reading else None,
+                "generated": st.get("generated", 0),
+                "max_tokens": st.get("max_tokens"),
+                "thinking_budget": st.get("thinking_budget"),
+                "elapsed_s": round(now - started, 1) if started else None,
+                "tok_s": round(self._rate_of(st, rt), 1) if not is_reading else None,
+                "prefill_tok_s": round(prefill_mean, 1) if isinstance(prefill_mean, (int, float)) and prefill_mean > 0 else None,
+            })
+        requests = []
+        for r in reversed(hist_recent):
+            pt = r.get("prompt_tokens") or 0
+            ru = r.get("reused") or 0
+            pr = r.get("prompt_read")
+            fresh = int(pr) if isinstance(pr, (int, float)) else max(0, int(pt) - int(ru))
+            pms = r.get("prompt_ms") or 0.0
+            pf_rate = round(fresh / (pms / 1000.0), 1) if fresh > 0 and pms > 0 else None
+            requests.append({
+                "id": r.get("id"),
+                "time": r.get("time"),
+                "duration_s": r.get("duration_s"),
+                "finish": r.get("finish"),
+                "prompt_tokens": pt,
+                "prompt_fresh": fresh,
+                "reused": ru,
+                "output_tokens": r.get("output_tokens", 0),
+                "prompt_ms": r.get("prompt_ms"),
+                "decode_ms": r.get("decode_ms"),
+                "prefill_tok_s": pf_rate,
+                "decode_tok_s": r.get("decode_tok_s"),
+                "hit_rate": r.get("hit_rate"),
+                "drafts_accepted": r.get("drafts_accepted"),
+                "drafts_offered": r.get("drafts_offered"),
+            })
+        return {"live": live, "last": last, "active": active, "requests": requests,
+                "model": self.model, "max_context": self.reported_ctx(),
                 "totals": {k: t.get(k) for k in ("requests", "output_tokens", "prompt_tokens", "reused", "prompt_ms",
                                                  "decode_ms")},
-                "hardware": tel["now"], "history": tel["history"], "static": tel["static"], "time": time.time()}
+                "hardware": tel["now"], "history": tel["history"], "static": tel["static"], "time": now}
 
     def metrics(self, all_requests=False, live_only=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
@@ -5775,8 +5833,11 @@ class Service:
         else:
             state = "idle"
         live = {"state": state, "queued": s.get("queued", 0), "phase": s.get("phase") if s.get("busy") else None,
+                "id": s.get("id") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
-                "prompt_read": None, "prompt_total": None, "generated": s.get("generated") if s.get("busy") else None,
+                "prompt_read": None, "prompt_total": None,
+                "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
+                "generated": s.get("generated") if s.get("busy") else None,
                 "max_tokens": s.get("max_tokens") if s.get("busy") else None,
                 "elapsed_s": round(now - s["started"], 1) if s.get("busy") and s.get("started") else None,
                 "tok_s": round(self._tok_s(), 1) if state == "generating" else None,
@@ -6493,7 +6554,7 @@ class Service:
                             queued_counted = False
                             self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
                             self._terminal_event_locked(request_id, "admitted")
-                        st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                        st.update(id=request_id, busy=True, phase="reading the prompt", prompt_tokens=len(ids),
                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
                                   max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
                         if par:
@@ -7831,14 +7892,40 @@ def make_handler(svc: Service):
             def watch():
                 while not done.wait(0.5) and not cancel.is_set():
                     try:
-                        readable, _, _ = select.select([sock], [], [], 0)
-                        gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+                        readable, _, errored = select.select([sock], [], [sock], 0)
+                        if errored:
+                            gone = True
+                        elif readable:
+                            peek = sock.recv(1, socket.MSG_PEEK)
+                            if peek == b"":
+                                gone = True
+                            else:
+                                # HTTP/1.0 request body is already read; discard unexpected trailing bytes
+                                # (e.g. stray CRLF) so they cannot mask a subsequent peer EOF forever.
+                                gone = False
+                                if self.body_read:
+                                    try:
+                                        if sock.recv(64) == b"":
+                                            gone = True
+                                    except (BlockingIOError, InterruptedError):
+                                        pass
+                        else:
+                            gone = False
+                    except (BlockingIOError, InterruptedError):
+                        continue
                     except (ConnectionError, TimeoutError):
                         gone = True
                     except (OSError, ValueError):            # the socket was closed here: the request has ended
                         return
                     if gone and not done.is_set():
                         self._note(outcome="disconnected")
+                        with svc.status_lock:
+                            req_id = getattr(cancel, "_strata_request_id", None)
+                            st_now = dict(svc.status) if svc.status.get("busy") else None
+                        if st_now:
+                            print(f"[server] client disconnected: cancelling active request "
+                                  f"(id={req_id or '-'}, phase={st_now.get('phase')}, "
+                                  f"generated={st_now.get('generated', 0)})", flush=True)
                         svc.note_client_disconnect(cancel)
                         return
 
@@ -8520,6 +8607,18 @@ def make_handler(svc: Service):
                             self._json(403, {"error": {"message": "SearXNG can be removed only from this PC itself"}})
                             return
                         self._json(200, b.searx.uninstall(method))
+                    return
+                if path == "/v1/cancel":                     # stop active/stuck request(s) from Analytics
+                    if not self._own_page("requests can be stopped"):
+                        return
+                    req_id = req.get("id")
+                    if req_id is not None and not isinstance(req_id, str):
+                        raise ValueError("id: a request id string, or null to stop all active requests")
+                    n_cancelled = svc.cancel_owned_requests(request_id=req_id)
+                    if n_cancelled:
+                        print(f"[server] cancelled {n_cancelled} active request(s) from the web app"
+                              + (f" (id={req_id})" if req_id else ""), flush=True)
+                    self._json(200, {"cancelled": n_cancelled})
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):

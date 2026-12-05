@@ -101,25 +101,33 @@
         <div class="an__strip">
           <span class="an-state" id="an-state"><span class="dot"></span><span id="an-state-text">Connecting…</span></span>
           <span class="an__facts" id="an-facts"></span>
+          <button class="an__stop" id="an-stop" type="button" hidden>Stop active</button>
         </div>
         <div class="an__gauges">
           <div class="gauge-card" id="g-decode">
-            <div class="gauge-card__head"><span>Decode</span><small>tokens per second while writing</small></div>
+            <div class="gauge-card__head"><span>Decode</span><small>tokens per second while writing</small><span class="gauge-card__badge" id="g-decode-badge"></span></div>
             <div class="gauge"><svg viewBox="0 0 200 116" aria-hidden="true"><path class="gauge__track" d="M20 106 A80 80 0 0 1 180 106"/><path class="gauge__arc" pathLength="100" d="M20 106 A80 80 0 0 1 180 106"/><g class="gauge__ticks"></g></svg>
               <div class="gauge__needle"></div><div class="gauge__hub"></div>
               <div class="gauge__value"><b>0</b><span>tok/s</span></div>
               <div class="gauge__scale"><span>0</span><span class="gauge__max">60</span></div></div>
+            <canvas class="gauge-card__spark" id="g-decode-spark" aria-hidden="true"></canvas>
             <div class="gauge-card__foot"></div>
           </div>
           <div class="gauge-card" id="g-prefill">
-            <div class="gauge-card__head"><span>Prefill</span><small>tokens per second while reading the prompt</small></div>
+            <div class="gauge-card__head"><span>Prefill</span><small>fresh prompt tokens per second (excludes cache)</small><span class="gauge-card__badge" id="g-prefill-badge"></span></div>
             <div class="gauge"><svg viewBox="0 0 200 116" aria-hidden="true"><path class="gauge__track" d="M20 106 A80 80 0 0 1 180 106"/><path class="gauge__arc" pathLength="100" d="M20 106 A80 80 0 0 1 180 106"/><g class="gauge__ticks"></g></svg>
               <div class="gauge__needle"></div><div class="gauge__hub"></div>
               <div class="gauge__value"><b>0</b><span>tok/s</span></div>
               <div class="gauge__scale"><span>0</span><span class="gauge__max">1000</span></div></div>
+            <canvas class="gauge-card__spark" id="g-prefill-spark" aria-hidden="true"></canvas>
             <div class="gauge-card__foot"></div>
           </div>
         </div>
+        <div class="an__req-head">
+          <h3 class="an__h">Recent requests</h3>
+          <span class="an__req-meta" id="an-req-meta"></span>
+        </div>
+        <div class="an-reqs" id="an-reqs"></div>
         <h3 class="an__h">Hardware</h3>
         <div class="an__cards" id="an-cards"></div>
         <h3 class="an__h" id="an-disks-h">Disks</h3>

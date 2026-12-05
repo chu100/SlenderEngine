@@ -745,9 +745,15 @@ struct Server {
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
-    std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq](int done, int total) {
-            say("PP " + std::to_string(done) + " " + std::to_string(total));
+    std::function<void(int, int)> progress(int slot, long seq, const fnx::GenStats& st) {
+        const auto t0 = std::chrono::steady_clock::now();
+        return [this, slot, seq, &st, t0](int done, int total) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const int fresh = std::max(0, done - st.reused);
+            char buf[128];
+            std::snprintf(buf, sizeof buf, "PP %d %d %.0f %.1f", done, total, ms,
+                          ms > 0.0 ? 1000.0 * (double) fresh / ms : 0.0);
+            say(buf);
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
@@ -835,7 +841,7 @@ struct Server {
         try {
             reading = slot;
             e.set_pass_rows(any_decoding() ? 8192 : 0);   // other requests decode: they run between passes, so a pass stays at most 8192 rows (what 2 chunks of 4096 were)
-            s.read(r.ids, st, progress(-1, r.seq), r.hints);
+            s.read(r.ids, st, progress(-1, r.seq, st), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
@@ -922,7 +928,7 @@ struct Server {
         try {
             reading = i;
             e.set_pass_rows(any_decoding() ? 8192 : 0);
-            s.read(r.ids, st, progress(i, r.seq), r.hints);
+            s.read(r.ids, st, progress(i, r.seq, st), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
