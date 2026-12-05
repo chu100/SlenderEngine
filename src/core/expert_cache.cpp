@@ -32,6 +32,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "strata/platform/memory.hpp"
 #define STRATA_EC_NVML_FREE 1
 #endif
 
@@ -162,6 +163,33 @@ size_t device_free_bytes() {
                                      "VRAM stays CUDA's figure for this process\n");
         }
         if (got) free_b = (std::min)(free_b, nvml_b);
+    }
+    // Windows WDDM: clamp against DXGI LOCAL budget headroom so auto expert-cache sizing never crosses the
+    // OS desktop/WDDM local VRAM budget and triggers silent VRAM->system-RAM paging (STRATA_WDDM_BUDGET=0 opts out).
+    static const bool wddm_budget_on = [] {
+        const char* v = std::getenv("STRATA_WDDM_BUDGET");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (wddm_budget_on) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            uint64_t budget = 0, usage = 0;
+            std::string why;
+            if (strata::platform::gpu_local_memory_budget(prop.luid, budget, usage, why)) {
+                const size_t dxgi_headroom = budget > usage ? (size_t) (budget - usage) : 0;
+                static std::atomic<bool> said_dxgi{false};
+                if (!said_dxgi.exchange(true)) {
+                    std::fprintf(stderr, "strata generate: Windows WDDM local VRAM budget: %lld MiB budget, %lld MiB used "
+                                         "(%lld MiB headroom; STRATA_WDDM_BUDGET=0 opts out)\n",
+                                 (long long) (budget >> 20), (long long) (usage >> 20),
+                                 (long long) (dxgi_headroom >> 20));
+                }
+                free_b = (std::min)(free_b, dxgi_headroom);
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
     }
 #endif
     return free_b;

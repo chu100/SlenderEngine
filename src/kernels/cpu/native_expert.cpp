@@ -44,7 +44,7 @@ const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((
 int kq_prefetch_rows() {
     static const int k = [] {
         const char* v = std::getenv("STRATA_KQ_PREFETCH");
-        const int x = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
+        const int x = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 2;
         return x > 0 ? x : 0;
     }();
     return k;

@@ -36,6 +36,11 @@ void unlock_resident(void* p, uint64_t bytes);
 /// `why` says so) when the query is not possible - always elsewhere than Windows.
 bool gpu_shared_memory_budget(const void* luid, uint64_t& budget, uint64_t& usage, std::string& why);
 
+/// Windows WDDM: the GPU's dedicated (local) VRAM budget and this process's current usage from DXGI
+/// (IDXGIAdapter3::QueryVideoMemoryInfo, DXGI_MEMORY_SEGMENT_GROUP_LOCAL) for the adapter whose LUID is at `luid`.
+/// Exceeding `budget` causes WDDM to silently demote VRAM allocations to system RAM over PCIe.
+bool gpu_local_memory_budget(const void* luid, uint64_t& budget, uint64_t& usage, std::string& why);
+
 /// The machine's physical RAM in bytes (0 when unknown).
 uint64_t total_physical_memory();
 

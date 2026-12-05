@@ -618,19 +618,18 @@ bool pcie_overlap_on() {
 #endif
 }
 
-// Queue 9.4 (STRATA_GPU_HIT_PLAN, opt-in = 0 by default on CUDA): plan & launch resident VRAM hits on GPU immediately
-// after routing, before waiting on the host pool's m_flagA_. Kept opt-in so Queue 9.1 (STRATA_PCIE_OVERLAP=1) can
-// overlap narrow-grid fetch_blobs with VRAM hits (which measured +7.5% on Q8_0 and +6.9% per window on UD-Q4_K_M);
-// set STRATA_GPU_HIT_PLAN=1 on high-doorbell-latency / pcie_frac=0 hosts.
-bool gpu_hit_plan_on() {
+// Queue 9.4 (STRATA_GPU_HIT_PLAN): -1 = auto (enabled when pcie_frac_hint_ == 0.0 so resident VRAM hits launch
+// immediately without a host roundtrip on m_flagA_), 1 = force ON, 0 = force OFF.
+int gpu_hit_plan_mode() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-    return false;
+    return 0;
 #else
-    static const bool on = [] {
+    static const int mode = [] {
         const char* v = std::getenv("STRATA_GPU_HIT_PLAN");
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v) != 0 ? 1 : 0;
     }();
-    return on;
+    return mode;
 #endif
 }
 
@@ -2081,7 +2080,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              (int64_t) T * K <= 256;
     const bool zero_doorbell = zd_eligible &&
                                (zd_env == 1 || (pcie_frac_hint_ >= 0.85 && T <= 4 && strata::core::tail_skip_rank() == 0));
-    const bool gpu_hit_plan = gpu_hit_plan_on() && dres_coherent && !ar_on() && !device_plan_ &&
+    const int ghp_env = gpu_hit_plan_mode();
+    const bool gpu_hit_plan = (ghp_env == 1 || (ghp_env < 0 && pcie_frac_hint_ == 0.0)) &&
+                              dres_coherent && !ar_on() && !device_plan_ &&
                               !zero_doorbell && !remote_opt_ && !prof_on_ && hit_pl_ != nullptr &&
                               (int64_t) ((G == 2 ? (T + 1) / 2 : T) * K) <= 256;
     const bool pcie_overlap = pcie_overlap_on() && sink_.pcie_mode == 2 && !prof_on_ && !ar_on() &&
@@ -5123,6 +5124,10 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     fs.flag = v->h_flagB_;
     fs.value = want;
     cudaLaunchHostFunc(v->copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    // WDDM batches stream submissions until flushed; query forces immediate DMA + host-func dispatch to avoid stalling flagB.
+    (void) cudaStreamQuery(v->copy_);
+#endif
 }
 
 void Verifier::publish_plan(void* ctx) {

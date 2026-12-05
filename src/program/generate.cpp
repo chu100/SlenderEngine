@@ -4536,6 +4536,17 @@ int main(int argc, char** argv) {
     if (multi_gpu && !o.expert_cache_given && o.expert_cache == 0 && !o.cpu_oracle_q8_0 && !o.no_pool) {
         o.expert_cache = -1;
     }
+    // Plug-and-play: --resident-experts implies --mmap-experts (unless --shared-expert-arena is set), auto cache,
+    // and --spec 2 when using a native model so `--resident-experts` works without extra boilerplate flags.
+    if (o.resident_cpu_experts && !o.mmap_experts && o.shared_expert_arena.empty()) {
+        o.mmap_experts = true;
+    }
+    if (o.resident_cpu_experts && o.spec < 2 && !o.native_preset.empty()) {
+        o.spec = 2;
+    }
+    if (o.resident_cpu_experts && !o.expert_cache_given && o.expert_cache == 0 && !o.cpu_oracle_q8_0 && !o.no_pool) {
+        o.expert_cache = -1;
+    }
     const bool auto_profile_elig = o.expert_cache != 0 && o.spec >= 2 && !o.cpu_oracle_q8_0 && !o.no_pool;
     if (o.resident_cpu_experts && (!o.mmap_experts || (o.expert_profile.empty() && !auto_profile_elig))) {
         std::fprintf(stderr, "strata generate: --resident-cpu-experts requires --mmap-experts and either a static --expert-profile or an auto-synthesized profile (--expert-cache != 0, --spec >= 2)\n");
@@ -5292,7 +5303,7 @@ int main(int argc, char** argv) {
 #else
         const bool on = e != nullptr && std::strcmp(e, "1") == 0;
 #endif
-        return !pcie_given && native_pack && !multi_gpu && o.batch <= 0 && on;
+        return !pcie_given && o.pcie_frac > 0.0 && native_pack && !multi_gpu && o.batch <= 0 && on;
     };
     // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack runs on AVX2 CPUs as well
     if (!native_pack) {
@@ -5471,6 +5482,19 @@ int main(int argc, char** argv) {
     }
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
+        // Plug-and-play defaults for native packs: auto-enable --spec 2 and --prefill auto when omitted.
+        if (!o.native_preset.empty() && !o.keep_canonical) {
+            if (o.spec < 2) {
+                o.spec = 2;
+                std::fprintf(stderr, "strata generate: native pack: auto-enabling --spec 2\n");
+            }
+            if (o.prefill_chunk <= 0 && (o.tokens.size() > 1 || o.serve)) {
+                o.prefill_auto = true;
+                o.prefill_auto_bare = true;
+                o.prefill_chunk = 8192;
+                std::fprintf(stderr, "strata generate: native pack: auto-enabling --prefill auto\n");
+            }
+        }
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
             std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
@@ -8047,6 +8071,26 @@ int main(int argc, char** argv) {
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         if (!o.mtp.empty()) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        // Auto-enable --mtp-q4 all on <= 13 GiB CUDA GPUs when unset so 8-12 GB cards keep ~350-400 MiB more
+        // VRAM for the expert cache and faster drafting (STRATA_MTP_Q4_AUTO=0 opts out).
+        if (o.mtp_q4.empty()) {
+            const char* qa = std::getenv("STRATA_MTP_Q4_AUTO");
+            if (qa == nullptr || qa[0] == '\0' || std::atoi(qa) != 0) {
+                const int mdev = last_st && !mtp_first ? last_st->dev : primary_device;
+                cudaDeviceProp mp{};
+                if (cudaGetDeviceProperties(&mp, mdev) == cudaSuccess &&
+                    mp.totalGlobalMem > 0 && mp.totalGlobalMem <= (13ull << 30)) {
+                    o.mtp_q4 = "all";
+                    std::fprintf(stderr, "strata generate: GPU has %.1f GiB VRAM (<= 12 GB class): auto-enabling "
+                                         "--mtp-q4 all to free ~350 MiB VRAM for expert slots (STRATA_MTP_Q4_AUTO=0 opts out)\n",
+                                 (double) mp.totalGlobalMem / 1073741824.0);
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+#endif
         mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm stream (opt-in), before any capture
         mtp.set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");   // before load
         if (!o.mtp_draft_vocab.empty()) mtp.set_draft_vocab(o.mtp_draft_vocab);
@@ -8946,6 +8990,18 @@ int main(int argc, char** argv) {
                                      "--vram-reserve-mib N sets it\n", kWddmAutoReserveMib, o.vram_reserve_mib);
                 o.vram_reserve_mib = kWddmAutoReserveMib;
             }
+#elif defined(_WIN32) && !defined(STRATA_GPU_METAL)
+            constexpr int kWddmCudaReserveMib = 1280;
+            size_t fb_now = 0, tb_now = 0;
+            // Windows WDDM CUDA on <= 16 GB desktop GPUs: keep 1280 MiB reserve so post-cache MTP bind, Verifier
+            // arena, and CUDA graphs stay strictly inside WDDM's local budget and never silently page to system RAM.
+            if (o.vram_reserve_mib < kWddmCudaReserveMib &&
+                cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess && tb_now >= (10ull << 30) && tb_now <= (17ull << 30)) {
+                std::fprintf(stderr, "strata generate: expert cache auto: Windows CUDA keeps %d MiB free after the cache "
+                                     "on a %.1f GiB desktop card to stay inside WDDM local VRAM budget (--vram-reserve-mib N overrides)\n",
+                             kWddmCudaReserveMib, (double) tb_now / 1073741824.0);
+                o.vram_reserve_mib = kWddmCudaReserveMib;
+            }
 #endif
         }
         const int64_t prefill_mib = owned_prefill_mib();
@@ -9370,7 +9426,12 @@ int main(int argc, char** argv) {
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             free_b = strata::core::device_free_bytes(); (void) total_b;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            const int64_t late_wddm = strata::qwen_defaults_026() ? 0 : ((int64_t) strata::core::kLateAllocMib << 20);
+            const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first + mtp_bind + late_wddm;
+#else
             const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first;
+#endif
             if ((int64_t) free_b >= want - (64ll << 20)) break;
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
             // each (under WDDM the free figure read before the allocation runs ~0.7 GiB high), later ones a quarter
@@ -23300,6 +23361,8 @@ int main(int argc, char** argv) {
             for (int64_t t : produced) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
         }
         const double pool_ms0 = drive.cpu_ms;
+        const double gu0 = pool.ms_multi_gu, q0 = pool.ms_multi_q, dn0 = pool.ms_multi_down;
+        const int64_t mb0 = pool.multi_bytes;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
         // STRATA_SPEC_WATCH=<seconds> (diagnostics, off by default): the serve watchdog for this loop.  A run whose verify
         // windows and prompt chunks stop beating for that long prints the stage it is in and the stall report, then ends.
@@ -23668,12 +23731,17 @@ int main(int argc, char** argv) {
                         ver.ms_commit / rounds,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
-        if (rounds > 0)
+        if (rounds > 0) {
+            const double d_gu = std::max(0.0, pool.ms_multi_gu - gu0);
+            const double d_q = std::max(0.0, pool.ms_multi_q - q0);
+            const double d_dn = std::max(0.0, pool.ms_multi_down - dn0);
+            const int64_t d_mb = std::max<int64_t>(0, pool.multi_bytes - mb0);
             std::printf("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
-                        "CPU pool call %.3f ms/round", "pool multi", pool.ms_multi_gu / rounds,
-                        pool.ms_multi_q / rounds, pool.ms_multi_down / rounds,
-                        (double) pool.multi_bytes / 1e6 / std::max(1e-9, pool.ms_multi_gu + pool.ms_multi_down),
+                        "CPU pool call %.3f ms/round", "pool multi", d_gu / rounds,
+                        d_q / rounds, d_dn / rounds,
+                        (double) d_mb / 1e6 / std::max(1e-9, d_gu + d_dn),
                         (drive.cpu_ms - pool_ms0) / rounds);
+        }
         if (rounds > 0 && pool.numa_slices() == 2)   // STRATA_NUMA_SPLIT: each slice's drain, publish to its last task
             std::printf("; numa slices: s0 %.3f ms  s1 %.3f ms", pool.numa_slice_ms(0) / rounds, pool.numa_slice_ms(1) / rounds);
         if (rounds > 0) std::printf("\n");
