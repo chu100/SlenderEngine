@@ -78,6 +78,11 @@ DEEPSEEK3_PATTERNS = (
 )
 
 
+# Gemma 4 (llama.cpp LLAMA_VOCAB_PRE_TYPE_GEMMA4): SPM-style BPE on raw UTF-8 with space -> U+2581 ('▁')
+# and <0xXX> byte fallback; only splits on newline runs so BPE merges run across whole lines.
+GEMMA4_PATTERN = r"[^\n]+|[\n]+"
+
+
 def _sequence_findall(patterns, text: str) -> list[str]:
     """llama.cpp's unicode_regex_split: the pieces of `text` after each pattern in turn splits every piece into its
     matches and the unmatched spans between them."""
@@ -100,9 +105,14 @@ def _sequence_findall(patterns, text: str) -> list[str]:
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None,
-                 ignore_merges: bool | None = None):
+                 ignore_merges: bool | None = None, model: str | None = None,
+                 add_bos_token: bool | None = None):
         self.tokens = tokens
         self.pre = pre
+        self.model = ("gemma4" if str(pre) == "gemma4" else "gpt2") if model is None else str(model)
+        self.byte_encode = (self.model != "gemma4")
+        self.escape_whitespaces = (self.model == "gemma4")
+        self.add_bos_token = (self.model == "gemma4") if add_bos_token is None else bool(add_bos_token)
         # Qwen4 (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35 + ignore_merges=true): tiktoken-style whole-piece vocab lookup
         # before BPE merges. Explicit `ignore_merges` overrides; default activates automatically for pre == "qwen4".
         self.ignore_merges = (str(pre) == "qwen4") if ignore_merges is None else bool(ignore_merges)
@@ -123,7 +133,10 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        if str(pre).startswith("deepseek"):
+        if self.model == "gemma4" or str(pre) == "gemma4":
+            self._re = regex.compile(GEMMA4_PATTERN)
+            self._split = self._re.findall
+        elif str(pre).startswith("deepseek"):
             seq = [regex.compile(x) for x in DEEPSEEK3_PATTERNS]
             self._split = lambda text: _sequence_findall(seq, text)
         else:
@@ -178,15 +191,41 @@ class Tokenizer:
         if missing:
             raise ValueError("GGUF is missing %s; it does not carry a tokenizer" % ", ".join(missing))
         model = md.get("tokenizer.ggml.model")
-        if model != "gpt2":
-            raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
+        if model not in ("gpt2", "gemma4"):
+            raise ValueError("expected a byte-level or SPM-BPE tokenizer (model 'gpt2' or 'gemma4'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
-        pre = md.get("tokenizer.ggml.pre", "qwen35")
-        ignore_merges = bool(md.get("tokenizer.ggml.ignore_merges", False)) or (str(pre) == "qwen4")
+        if model == "gemma4":
+            pre = md.get("tokenizer.ggml.pre") or "gemma4"
+            add_bos = bool(md.get("tokenizer.ggml.add_bos_token", True))
+            ignore_merges = bool(md.get("tokenizer.ggml.ignore_merges", False))
+        else:
+            pre = md.get("tokenizer.ggml.pre", "qwen35")
+            add_bos = bool(md.get("tokenizer.ggml.add_bos_token", False))
+            ignore_merges = bool(md.get("tokenizer.ggml.ignore_merges", False)) or (str(pre) == "qwen4")
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   pre, special, ignore_merges=ignore_merges)
+                   pre, special, ignore_merges=ignore_merges, model=model, add_bos_token=add_bos)
+
+    @classmethod
+    def from_dir(cls, path) -> "Tokenizer":
+        t = pathlib.Path(path)
+        vocab = json.loads((t / "vocab.json").read_text(encoding="utf-8"))
+        tokens = [None] * len(vocab)
+        for s, i in vocab.items():
+            tokens[i] = s
+        if (t / "merges.json").exists():
+            merges = json.loads((t / "merges.json").read_text(encoding="utf-8"))
+        else:
+            raw = (t / "merges.txt").read_text(encoding="utf-8")
+            merges = [m for m in raw.split("\n") if m]
+        types = json.loads((t / "token_type.json").read_text(encoding="utf-8"))
+        tcfg = {}
+        if (t / "tokenizer.json").exists():
+            tcfg = json.loads((t / "tokenizer.json").read_text(encoding="utf-8"))
+        return cls(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None,
+                   ignore_merges=tcfg.get("ignore_merges"), model=tcfg.get("model"),
+                   add_bos_token=tcfg.get("add_bos_token"))
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
@@ -269,6 +308,38 @@ class Tokenizer:
         ignore_merges = self.ignore_merges
         ids = self.ids
         special_id_set = self._special_id_set
+        if not self.byte_encode:
+            # Gemma 4 SPM-style BPE: spaces -> U+2581 ('▁'), BPE over raw UTF-8 symbols, <0xXX> byte fallback.
+            if self.escape_whitespaces:
+                text = text.replace(" ", "\u2581")
+            for piece in self._split(text):
+                got = cache.get(piece)
+                if got is None:
+                    # llama.cpp llama-vocab.cpp:743: pure-newline runs match a whole vocab token when present.
+                    if piece and piece[0] == "\n" and piece == "\n" * len(piece):
+                        whole = ids.get(piece)
+                        if whole is not None and whole not in special_id_set:
+                            got = [whole]
+                    if got is None and ignore_merges:
+                        whole = ids.get(piece)
+                        if whole is not None and whole not in special_id_set:
+                            got = [whole]
+                    if got is None:
+                        got = []
+                        for tok in self._bpe(piece):
+                            i = ids.get(tok)
+                            if i is not None:
+                                got.append(i)
+                            else:
+                                for b in tok.encode("utf-8"):
+                                    bi = ids.get("<0x%02X>" % b)
+                                    if bi is None:
+                                        raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
+                                    got.append(bi)
+                    if len(cache) < self.PIECE_CACHE_MAX:
+                        cache[piece] = got
+                out.extend(got)
+            return out
         for piece in self._split(text):
             got = cache.get(piece)
             if got is None:
@@ -362,6 +433,16 @@ class Tokenizer:
                 # a special token's string is the literal text (DeepSeek's `<｜User｜>`, `｜DSML｜` hold characters outside
                 # the byte alphabet); for Qwen's ASCII specials it is the same bytes the alphabet would give
                 b = cache[i] = self.tokens[i].encode("utf-8")
+                return b
+            if not self.byte_encode:
+                tok = self.tokens[i]
+                is_byte = ((self.token_types and i < len(self.token_types) and self.token_types[i] == 6) or
+                           (len(tok) == 6 and tok.startswith("<0x") and tok.endswith(">")))
+                if is_byte:
+                    b = cache[i] = bytes([int(tok[3:5], 16)])
+                    return b
+                text = tok.replace("\u2581", " ") if self.escape_whitespaces else tok
+                b = cache[i] = text.encode("utf-8")
                 return b
             raw = bytearray()
             for ch in self.tokens[i]:
@@ -489,22 +570,45 @@ def extract(gguf_path, out_dir) -> dict:
     out = pathlib.Path(out_dir) / "tokenizer"
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
-    cfg = {
-        "model": "gpt2",
-        "pre": tk.pre,
-        "ignore_merges": tk.ignore_merges,
-        "vocab_size": len(tk.tokens),
-        "n_merges": len(tk.ranks),
-        "special_ids": tk.special_ids,
-        "add_bos_token": False,
-        # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
-        # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": QWEN35_PATTERN,
-        "pre_pattern_source": ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
-    }
+    ordered_merges = ["%s %s" % k for k, _ in sorted(tk.ranks.items(), key=lambda kv: kv[1])]
+    if tk.model == "gemma4":
+        cfg = {
+            "model": "gemma4",
+            "pre": tk.pre,
+            "ignore_merges": tk.ignore_merges,
+            "vocab_size": len(tk.tokens),
+            "n_merges": len(tk.ranks),
+            "special_ids": tk.special_ids,
+            "add_bos_token": tk.add_bos_token,
+            "escape_whitespaces": tk.escape_whitespaces,
+            "byte_encode": tk.byte_encode,
+            "merges_format": "json",
+            "pre_pattern": GEMMA4_PATTERN,
+            "pre_pattern_source": "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4)",
+        }
+    else:
+        cfg = {
+            "model": "gpt2",
+            "pre": tk.pre,
+            "ignore_merges": tk.ignore_merges,
+            "vocab_size": len(tk.tokens),
+            "n_merges": len(tk.ranks),
+            "special_ids": tk.special_ids,
+            "add_bos_token": False,
+            # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
+            # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
+            "pre_pattern": QWEN35_PATTERN,
+            "pre_pattern_source": ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+        }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
-    (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
-                                              sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8")
+    if tk.model == "gemma4":
+        # Gemma 4 merges contain literal newlines (e.g. '\n\n \n'): store losslessly in merges.json, and keep
+        # single-line merges in merges.txt so line-oriented readers never encounter malformed entries.
+        (out / "merges.json").write_text(json.dumps(ordered_merges, ensure_ascii=False), encoding="utf-8")
+        (out / "merges.txt").write_text(
+            "\n".join(m for m in ordered_merges if "\n" not in m and "\r" not in m), encoding="utf-8")
+    else:
+        (out / "merges.txt").write_text("\n".join(ordered_merges), encoding="utf-8")
     (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
     (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
     # the model's own chat template: fine-tunes change it (Swift 1.5 differs from Qwen3.8-Flash-Next's)

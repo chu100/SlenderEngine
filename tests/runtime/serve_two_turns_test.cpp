@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -98,7 +99,9 @@ private:
 
 class ScriptBackend final : public strata::runtime::ModelBackend {
 public:
-    explicit ScriptBackend(int delay_us) : script_{3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, delay_us_(delay_us) {}
+    explicit ScriptBackend(int delay_us, std::vector<int32_t> default_eos = {})
+        : script_{3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, delay_us_(delay_us),
+          default_eos_(std::move(default_eos)) {}
 
     const strata::runtime::BackendInfo& info() const override {
         static const strata::runtime::BackendInfo i{"serve-two-turns-test", "Two turns (test backend)"};
@@ -107,6 +110,7 @@ public:
     strata::runtime::BackendCaps caps() const override { return strata::runtime::BackendCaps{}; }
     int64_t vocab() const override { return kVocab; }
     int slots() const override { return 1; }
+    std::vector<int32_t> default_eos_ids() const override { return default_eos_; }
     strata::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
         if (!s_) s_ = std::make_unique<ScriptSession>(&script_, delay_us_);
@@ -119,6 +123,7 @@ public:
 private:
     std::vector<int32_t> script_;
     int delay_us_ = 0;
+    std::vector<int32_t> default_eos_;
     std::unique_ptr<ScriptSession> s_;
 };
 
@@ -144,6 +149,8 @@ struct Protocol {
         saved_out = dup(fileno(stdout));
         check(dup2(in_pipe[0], fileno(stdin)) >= 0 && dup2(out_pipe[1], fileno(stdout)) >= 0,
               "stdin and stdout are the pipes");
+        std::clearerr(stdin);
+        std::cin.clear();
         // the descriptor table holds the pipes now: the originals would keep the write end open and turn EOF into a wait
         if (in_pipe[0] >= 0) close(in_pipe[0]);
         if (out_pipe[1] >= 0) close(out_pipe[1]);
@@ -171,15 +178,17 @@ struct Protocol {
                 eof = true;
             }
             cv.notify_one();
+            std::fclose(from_engine);
         });
     }
 
     ~Protocol() {
+        std::fflush(stdout);
         if (to_engine) std::fclose(to_engine);
         to_engine = nullptr;
-        if (saved_in >= 0) dup2(saved_in, fileno(stdin));
-        if (saved_out >= 0) dup2(saved_out, fileno(stdout));   // closes the pipe's write end: the pump sees EOF
-        if (pump.joinable()) pump.detach();                     // (it may still be in fgets on the reader's side)
+        if (saved_in >= 0) { dup2(saved_in, fileno(stdin)); close(saved_in); saved_in = -1; }
+        if (saved_out >= 0) { dup2(saved_out, fileno(stdout)); close(saved_out); saved_out = -1; }
+        if (pump.joinable()) pump.join();
     }
 
     void send(const std::string& line) {
@@ -247,6 +256,7 @@ int main() {
     using namespace strata::runtime;   // NOLINT(google-build-using-namespace) - a test of these names
 
     // 200 us a step: a 5,000-token cap a live STOP can reach, and no measurable cost on the short turns.
+    {
     ScriptBackend backend(200);
     Protocol p;
     // The loop's stdin reader is a detached thread blocked in std::getline, so Serve::run() runs to EOF on its own
@@ -314,6 +324,72 @@ int main() {
         cv.wait_for(lk, std::chrono::seconds(20), [&] { return done; });
     }
     check(done && rc == 0, "the loop ends cleanly at EOF");
+    }
+
+    // ---- BUG 1: model-aware default_eos_ids() and --eos-ids in run_serve
+    {
+        // parse_serve_opts reads --eos-ids and --ignore-eos
+        char s0[] = "slenderengine", s1[] = "--eos-ids", s2[] = "1,106";
+        char* s_argv[] = {s0, s1, s2};
+        const ServeOpts parsed = parse_serve_opts(3, s_argv);
+        check(parsed.eos_ids.size() == 2 && parsed.eos_ids[0] == 1 && parsed.eos_ids[1] == 106 && !parsed.ignore_eos,
+              "parse_serve_opts reads --eos-ids");
+    }
+    {
+        // Script emits 3, 4, 5, 6, ...; default_eos_ids {6} stops on token 6 with finish "stop"
+        ScriptBackend eos_backend(0, {6});
+        Protocol p2;
+        std::mutex mu2;
+        std::condition_variable cv2;
+        bool done2 = false;
+        int rc2 = -1;
+        std::thread([&] {
+            rc2 = run_serve(eos_backend, ServeOpts{});
+            std::lock_guard<std::mutex> lk(mu2);
+            done2 = true;
+            cv2.notify_one();
+        }).detach();
+        check(p2.read().rfind("READY ", 0) == 0, "eos serve reports READY");
+        p2.send("GEN 10 1,2");
+        const Reply r = read_reply(p2);
+        check(r.tokens.size() == 4 && r.tokens.back() == 6,
+              "serve stops at backend default_eos_ids token 6 (3,4,5,6)");
+        check(finish_of(r.done) == "stop" && produced_of(r.done) == 4,
+              "serve reports finish \"stop\" on model-aware EOS");
+        std::fclose(p2.to_engine);
+        p2.to_engine = nullptr;
+        std::unique_lock<std::mutex> lk(mu2);
+        cv2.wait_for(lk, std::chrono::seconds(10), [&] { return done2; });
+        check(done2 && rc2 == 0, "eos serve ends cleanly at EOF");
+    }
+    {
+        // Explicit ServeOpts::eos_ids overrides backend default_eos_ids
+        ScriptBackend eos_backend(0, {9});
+        ServeOpts opts;
+        opts.eos_ids = {5};
+        Protocol p3;
+        std::mutex mu3;
+        std::condition_variable cv3;
+        bool done3 = false;
+        int rc3 = -1;
+        std::thread([&] {
+            rc3 = run_serve(eos_backend, opts);
+            std::lock_guard<std::mutex> lk(mu3);
+            done3 = true;
+            cv3.notify_one();
+        }).detach();
+        check(p3.read().rfind("READY ", 0) == 0, "explicit eos serve reports READY");
+        p3.send("GEN 10 1,2");
+        const Reply r = read_reply(p3);
+        check(r.tokens.size() == 3 && r.tokens.back() == 5,
+              "explicit --eos-ids 5 overrides default_eos_ids and stops at 5 (3,4,5)");
+        check(finish_of(r.done) == "stop", "explicit --eos-ids reports finish \"stop\"");
+        std::fclose(p3.to_engine);
+        p3.to_engine = nullptr;
+        std::unique_lock<std::mutex> lk(mu3);
+        cv3.wait_for(lk, std::chrono::seconds(10), [&] { return done3; });
+        check(done3 && rc3 == 0, "explicit eos serve ends cleanly at EOF");
+    }
 
     std::fprintf(stderr, "runtime serve two turns: %d checks passed\n", checks);
     return 0;

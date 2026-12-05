@@ -18,7 +18,7 @@ struct G4Opts {
     KvType kv = KvType::F32;          // cache element type: F32 (exact lane), F16, Fp8 (unit scale, normed k/v)
     int attn = 3;                     // 0 exact (g4ref's kernel), 1 split, 2 mma, 3 Split-K FlashDecoding (M3 default)
     bool kv_derive = true;            // the k_eq_v layers: K derived per read from the one stored cell (no key cache)
-    double host_cap_gib = 0.0;        // <= 0: auto (7.5 GiB on <=36 GiB RAM; min(0.45*avail, 24) GiB on >36 GiB)
+    double host_cap_gib = 0.0;        // <= 0: auto (avail-aware up to 12 GiB on <=36 GiB RAM; min(0.45*avail, 24) GiB on >36 GiB)
     int gpu_exp_layers = -1;          // < 0: place by free VRAM; >= 0: the first N layers' experts on the card
     size_t reserve_bytes = (size_t) 1024 << 20;   // VRAM that must stay free (1 GiB: below it WDDM spilled, 0.30 tok/s)
     // ---- G1b-2: the fast lane, the per-expert tier and the router

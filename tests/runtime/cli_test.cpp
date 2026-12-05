@@ -251,6 +251,41 @@ int main() {
         check(kv_name_for("weird") == "weird", "an unknown value is returned unchanged for the family to refuse");
     }
 
+    // ---- --max-new, --n, --eos-ids, --stop-eos, --ignore-eos
+    {
+        strata::runtime::EngineOpts o;
+        check(parse({"slenderengine", "--model", "m.gguf", "--max-new", "512"}, o) == 0, "--max-new parses");
+        check(o.n_gen == 512, "--max-new sets n_gen");
+    }
+    {
+        strata::runtime::EngineOpts o;
+        check(parse({"slenderengine", "--model", "m.gguf", "--n", "128"}, o) == 0, "--n parses");
+        check(o.n_gen == 128, "--n sets n_gen");
+    }
+    {
+        strata::runtime::EngineOpts o;
+        check(parse({"slenderengine", "--model", "m.gguf", "--eos-ids", "1,106"}, o) == 0, "--eos-ids parses");
+        check(o.stop_eos && !o.ignore_eos, "--eos-ids enables stop_eos");
+        check(o.eos_ids.size() == 2 && o.eos_ids[0] == 1 && o.eos_ids[1] == 106, "--eos-ids stores parsed ids");
+    }
+    {
+        strata::runtime::EngineOpts o;
+        check(parse({"slenderengine", "--model", "m.gguf", "--stop-eos"}, o) == 0, "--stop-eos parses");
+        check(o.stop_eos && !o.ignore_eos, "--stop-eos enables stop_eos");
+    }
+    {
+        strata::runtime::EngineOpts o;
+        check(parse({"slenderengine", "--model", "m.gguf", "--stop-eos", "--ignore-eos"}, o) == 0, "--ignore-eos parses");
+        check(!o.stop_eos && o.ignore_eos, "--ignore-eos overrides --stop-eos");
+    }
+    {
+        const std::string cfg = write_temp("strata_eos_cfg.json",
+                                           R"({"max-new": 256, "eos-ids": "1,106", "stop-eos": true, "ignore-eos": false})");
+        std::vector<std::string> args;
+        std::string err;
+        check(strata::runtime::load_config(cfg, args, err), "config accepts max-new, eos-ids, stop-eos, ignore-eos");
+    }
+
     std::fprintf(stderr, "runtime cli: %d checks passed\n", checks);
     return 0;
 }

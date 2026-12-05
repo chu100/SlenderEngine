@@ -57,7 +57,7 @@ const ConfigFlag kConfigFlags[] = {
     {"layer-split", true},  {"split-device", true}, {"batch-groups", true}, {"trim-stage-weights", false},
     {"pipeline-windows", true}, {"peer-device", true}, {"vram-reserve-mib", true}, {"adapt-every", true},
     {"adapt-swaps", true},  {"adapt-async", true},  {"pcie-frac", true},    {"prompt-cache", true},
-    {"conversation-cache-mib", true}, {"eos-ids", true}, {"stop-eos", false},
+    {"conversation-cache-mib", true}, {"eos-ids", true}, {"stop-eos", false}, {"ignore-eos", false},
     {"gdn-state", true},    {"shared-kv-pool", false}, {"shared-kv-pool-mib", true}, {"prompt-logprobs", false},
 };
 
@@ -208,6 +208,9 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
             }
         }
         else if (a == "--n") o.n_gen = std::atoi(next().c_str());
+        else if (a == "--stop-eos") { o.stop_eos = true; o.ignore_eos = false; }
+        else if (a == "--ignore-eos") { o.ignore_eos = true; o.stop_eos = false; }
+        else if (a == "--eos-ids") { o.eos_ids = parse_ids(next()); o.stop_eos = true; o.ignore_eos = false; }
         else if (a == "--force") o.force = next();
         else if (a == "--emb") o.emb_file = next();   // --tokens with pictures: a strata-vision file (the ids carry <|image_pad|> runs)
         else if (a == "--dump-full-logits") o.dump_full = next();

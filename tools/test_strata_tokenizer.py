@@ -391,5 +391,129 @@ class ByteCache(unittest.TestCase):
             self.assertEqual(list(pool.map(decode, texts)), texts)
 
 
+class Gemma4Tokenizer(unittest.TestCase):
+    """Gemma 4 SPM-style BPE: space -> U+2581 ('▁'), raw UTF-8 merges, <0xXX> byte fallback, newline merges."""
+
+    @staticmethod
+    def _toy_gemma4() -> ST.Tokenizer:
+        tokens = [
+            "<pad>", "<eos>", "<bos>", "<unk>",
+            "<|turn>", "<turn|>", "<|channel>", "<channel|>",
+            "\n", "\n\n", "\n\n\n",
+            "\u2581", "H", "e", "l", "o", "w", "r", "d",
+            "He", "ll", "Hell", "Hello", "\u2581w", "\u2581wo", "\u2581wor", "\u2581world",
+        ]
+        types = [3, 3, 3, 3, 3, 3, 4, 4] + [1] * (len(tokens) - 8)
+        for b in range(256):
+            tokens.append("<0x%02X>" % b)
+            types.append(6)
+        merges = [
+            "\n\n \n",
+            "H e", "l l", "He ll", "Hell o",
+            "\u2581 w", "\u2581w o", "\u2581wo r", "\u2581wor l", "\u2581worl d",
+        ]
+        # add intermediate symbol "\u2581worl" so every merge part is in vocab
+        tokens.append("\u2581worl")
+        types.append(1)
+        specials = {
+            "tokenizer.ggml.bos_token_id": 2,
+            "tokenizer.ggml.eos_token_id": 1,
+            "tokenizer.ggml.padding_token_id": 0,
+        }
+        return ST.Tokenizer(tokens, merges, types, pre="gemma4", special_ids=specials,
+                            model="gemma4", add_bos_token=True)
+
+    def test_synthetic_encode_decode_and_byte_fallback(self):
+        tk = self._toy_gemma4()
+        self.assertEqual(tk.model, "gemma4")
+        self.assertFalse(tk.byte_encode)
+        self.assertTrue(tk.escape_whitespaces)
+        self.assertTrue(tk.add_bos_token)
+        # Normal text with spaces -> U+2581 + merges + newline runs + byte fallback for UTF-8/controls
+        samples = [
+            "Hello world",
+            "Hello\n\nworld",
+            "Hello\n\n\n\nworld",
+            "café \U0001f600 \x00\x01!",
+        ]
+        for s in samples:
+            ids = tk.encode(s)
+            self.assertEqual(tk.decode(ids, errors="strict"), s, repr(s))
+        # Special tokens: type 3 only with parse_special=True, type 4 always
+        self.assertEqual(tk.encode("<bos><|turn>Hello world<turn|>", parse_special=True),
+                         [2, 4, tk.ids["Hello"], tk.ids["\u2581world"], 5])
+        self.assertIn(tk.ids["<|channel>"], tk.encode("<|channel>Hello", parse_special=False))
+
+    def test_extract_and_from_dir_preserve_gemma4_and_gpt2(self):
+        import tempfile
+        from unittest import mock
+        tk = self._toy_gemma4()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ST.Tokenizer, "from_gguf", return_value=tk):
+                with mock.patch("gguf_reader.GGUFFile") as fake_gguf:
+                    fake_gguf.return_value.metadata = {"tokenizer.chat_template": "{{ bos_token }}"}
+                    cfg = ST.extract("fake.gguf", tmp)
+            self.assertEqual(cfg["model"], "gemma4")
+            self.assertEqual(cfg["pre"], "gemma4")
+            self.assertTrue(cfg["add_bos_token"])
+            self.assertTrue(cfg["escape_whitespaces"])
+            self.assertFalse(cfg["byte_encode"])
+            self.assertEqual(cfg["merges_format"], "json")
+            self.assertEqual(cfg["pre_pattern"], ST.GEMMA4_PATTERN)
+            tdir = Path(tmp) / "tokenizer"
+            self.assertTrue((tdir / "merges.json").is_file())
+            reloaded = ST.Tokenizer.from_dir(tdir)
+            self.assertEqual(reloaded.model, "gemma4")
+            self.assertEqual(reloaded.ranks, tk.ranks)
+            self.assertEqual(reloaded.encode("Hello\n\n\n\nworld"), tk.encode("Hello\n\n\n\nworld"))
+            self.assertEqual(reloaded.decode(reloaded.encode("Hello world!\x00")), "Hello world!\x00")
+
+        # gpt2 extraction stays unchanged (no merges.json, model == "gpt2", byte_encode == True)
+        gpt = toy()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ST.Tokenizer, "from_gguf", return_value=gpt):
+                with mock.patch("gguf_reader.GGUFFile") as fake_gguf:
+                    fake_gguf.return_value.metadata = {}
+                    cfg = ST.extract("fake_gpt2.gguf", tmp)
+            self.assertEqual(cfg["model"], "gpt2")
+            self.assertFalse(cfg["add_bos_token"])
+            self.assertFalse((Path(tmp) / "tokenizer" / "merges.json").exists())
+            reloaded_gpt = ST.Tokenizer.from_dir(Path(tmp) / "tokenizer")
+            self.assertEqual(reloaded_gpt.model, "gpt2")
+            self.assertEqual(reloaded_gpt.encode("the other"), gpt.encode("the other"))
+
+    def test_llama_cpp_gemma4_vectors(self):
+        cands = [
+            Path("/data/slenderenginestuff/llama.cpp/models/ggml-vocab-gemma-4.gguf"),
+            ROOT.parent / "llama.cpp" / "models" / "ggml-vocab-gemma-4.gguf",
+        ]
+        path = next((p for p in cands if p.is_file()), None)
+        if path is None or not path.with_suffix(".gguf.inp").is_file():
+            self.skipTest("llama.cpp ggml-vocab-gemma-4.gguf vectors not present")
+        tk = ST.Tokenizer.from_gguf(path)
+        self.assertEqual(tk.model, "gemma4")
+        self.assertEqual(tk.pre, "gemma4")
+        self.assertTrue(tk.add_bos_token)
+        inp = path.with_suffix(".gguf.inp").read_text(encoding="utf-8").split("\n__ggml_vocab_test__\n")
+        out = path.with_suffix(".gguf.out").read_text(encoding="utf-8").split("\n")
+        n = 0
+        for text, want in zip(inp, out):
+            if text.endswith("\n__ggml_vocab_test__"):
+                text = text[:-len("\n__ggml_vocab_test__")]
+            ids = tk.encode(text)
+            self.assertEqual(ids, [int(x) for x in want.split()], repr(text[:40]))
+            self.assertEqual(tk.decode(ids), text, repr(text[:40]))
+            n += 1
+        self.assertGreater(n, 40)
+        # Verify extract() + from_dir() round-trips on the real Gemma 4 vocab GGUF
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ST.extract(path, tmp)
+            self.assertEqual(cfg["model"], "gemma4")
+            tk2 = ST.Tokenizer.from_dir(Path(tmp) / "tokenizer")
+            self.assertEqual(tk2.encode("Hello world\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"),
+                             tk.encode("Hello world\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

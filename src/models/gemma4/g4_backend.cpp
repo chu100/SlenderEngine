@@ -17,6 +17,7 @@
 #include "strata/runtime/backend.hpp"
 #include "strata/runtime/cli.hpp"
 #include "strata/runtime/driver.hpp"
+#include "strata/runtime/gguf_eos.hpp"
 #include "strata/runtime/serve.hpp"
 
 #include "g4_api.hpp"
@@ -44,7 +45,7 @@ struct Cli {
     std::string kv = "q8_0";
     std::string attn = "flash";
     int gpu_exp_layers = -1;
-    double host_cap = 0.0;     // <= 0: auto (7.5 GiB on <=36 GiB RAM; min(0.45*avail, 24) GiB on >36 GiB)
+    double host_cap = 0.0;     // <= 0: auto (avail-aware up to 12 GiB on <=36 GiB RAM; min(0.45*avail, 24) GiB on >36 GiB)
     int reserve_mib = 1024;
     bool kv_derive = true;
     bool tier = true;          // G1b-2: per-expert hot/cold placement instead of whole layers
@@ -255,8 +256,10 @@ private:
 
 class G4Backend final : public strata::runtime::ModelBackend {
 public:
-    G4Backend(G4Engine* e, int64_t ctx, int draft_n, float draft_pmin)
-        : e_(e), ctx_(ctx), s_(e), proposals_(e, draft_n, draft_pmin) { s_.set_ctx(ctx); }
+    G4Backend(G4Engine* e, int64_t ctx, int draft_n, float draft_pmin, std::vector<int32_t> eos_ids)
+        : e_(e), ctx_(ctx), eos_ids_(std::move(eos_ids)), s_(e), proposals_(e, draft_n, draft_pmin) {
+        s_.set_ctx(ctx);
+    }
     ~G4Backend() override { strata::models::gemma4::g4_close(e_); }
 
     const strata::runtime::BackendInfo& info() const override {
@@ -270,6 +273,7 @@ public:
         return c;
     }
     int64_t vocab() const override { return strata::models::gemma4::g4_vocab(e_); }
+    std::vector<int32_t> default_eos_ids() const override { return eos_ids_; }
     int slots() const override { return 1; }
     strata::runtime::Session* session(int slot) override { return slot == 0 ? &s_ : nullptr; }
     strata::runtime::ProposalHooks* proposals() override {
@@ -296,6 +300,7 @@ public:
 private:
     G4Engine* e_ = nullptr;
     int64_t ctx_ = 4096;
+    std::vector<int32_t> eos_ids_;
     G4Session s_;
     G4Proposals proposals_;
 };
@@ -330,7 +335,21 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.draft_pmin = c.draft_pmin;
     G4Engine* e = strata::models::gemma4::g4_open(c.model, o, err);
     if (!e) return nullptr;
-    return std::make_unique<G4Backend>(e, c.ctx, c.draft_n, c.draft_pmin);
+    const int64_t vocab = strata::models::gemma4::g4_vocab(e);
+    std::string first_shard = c.model;
+    try {
+        const auto shards = strata::gguf_split_paths(c.model);
+        if (!shards.empty()) first_shard = shards.front();
+    } catch (const std::exception&) {}
+    bool scanned_tokens = false;
+    std::vector<int32_t> eos_ids =
+        strata::runtime::read_gguf_eos_ids(first_shard, {"<eos>", "<turn|>"}, vocab, &scanned_tokens);
+    if (!scanned_tokens || eos_ids.empty()) {
+        // Fallback for Gemma 4 variants / stripped GGUFs without tokenizer.ggml.tokens: <eos>=1, <turn|>=106
+        strata::runtime::append_unique_eos(eos_ids, 1, vocab);
+        strata::runtime::append_unique_eos(eos_ids, 106, vocab);
+    }
+    return std::make_unique<G4Backend>(e, c.ctx, c.draft_n, c.draft_pmin, std::move(eos_ids));
 }
 
 }  // namespace strata::models

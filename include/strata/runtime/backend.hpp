@@ -132,6 +132,9 @@ public:
     /// M2: a backend's decode step ledger, when it was asked for one by its own switch.  Defaulted to nothing, so no
     /// other family compiles or behaves differently; the plain modes call it once, after the last step.
     virtual void print_profile() {}
+    /// Model-aware default end-of-turn / EOS token ids (e.g. GGUF eos_token_id + eot_token_id + family turn end).
+    /// Empty when a backend does not supply its own; runtime drivers fall back to GGUF metadata or legacy defaults.
+    virtual std::vector<int32_t> default_eos_ids() const { return {}; }
 
     // ---- MR-3c: the optional capabilities the serve loop drives.  Defaulted to nullptr, so a backend without one
     // compiles unchanged and the loop answers the requests that need it with ERR (see serve.hpp).  No model's name

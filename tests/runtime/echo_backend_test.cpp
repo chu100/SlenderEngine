@@ -8,6 +8,7 @@
 // detection and its prefill/pick/step/logits use are exercised without a model file.
 #include "strata/runtime/backend.hpp"
 #include "strata/runtime/driver.hpp"
+#include "strata/runtime/gguf_eos.hpp"
 #include "strata/runtime/registry.hpp"
 
 #include <cstdio>
@@ -78,9 +79,12 @@ public:
     void reset_all() override {
         if (s_) s_->reset();
     }
+    std::vector<int32_t> default_eos_ids() const override { return default_eos_; }
+    void set_default_eos(std::vector<int32_t> ids) { default_eos_ = std::move(ids); }
 
 private:
     std::unique_ptr<EchoSession> s_;
+    std::vector<int32_t> default_eos_;
 };
 
 std::unique_ptr<strata::runtime::ModelBackend> echo_open(const strata::runtime::OpenRequest&, std::string&) {
@@ -135,6 +139,65 @@ int main() {
     char* argv[] = {a0, a1, a2, a3, a4};
     be->reset_all();
     check(run_plain(*be, 5, argv) == 0, "runtime::run_plain runs --tokens over a non-transformer backend");
+    // prompt(3) + 2 steps (3 generated tokens: 4, 5, 6) -> position 5
+    check(s->position() == 5, "--n 3 generates 3 tokens (2 decode steps after prefill)");
+
+    // BUG 3: --max-new is honored and takes precedence over --n
+    {
+        char m0[] = "echo-test", m1[] = "--tokens", m2[] = "1,2,3", m3[] = "--max-new", m4[] = "5";
+        char* m_argv[] = {m0, m1, m2, m3, m4};
+        be->reset_all();
+        check(run_plain(*be, 5, m_argv) == 0, "--max-new runs cleanly");
+        check(s->position() == 7, "--max-new 5 generates 5 tokens (4 decode steps after 3-token prefill)");
+    }
+    {
+        char m0[] = "echo-test", m1[] = "--tokens", m2[] = "1,2,3", m3[] = "--n", m4[] = "2",
+             m5[] = "--max-new", m6[] = "6";
+        char* m_argv[] = {m0, m1, m2, m3, m4, m5, m6};
+        be->reset_all();
+        check(run_plain(*be, 7, m_argv) == 0, "--max-new with --n runs cleanly");
+        check(s->position() == 8, "--max-new takes precedence over --n");
+    }
+
+    // BUG 1: --eos-ids stops early at the emitted EOS token
+    {
+        // Prompt 1,2,3 -> picks 4 (step), picks 5 (EOS -> stops after 1 step, position 4)
+        char e0[] = "echo-test", e1[] = "--tokens", e2[] = "1,2,3", e3[] = "--max-new", e4[] = "10",
+             e5[] = "--eos-ids", e6[] = "5";
+        char* e_argv[] = {e0, e1, e2, e3, e4, e5, e6};
+        be->reset_all();
+        check(run_plain(*be, 7, e_argv) == 0, "--eos-ids runs cleanly");
+        check(s->position() == 4, "--eos-ids 5 stops immediately when token 5 is emitted");
+    }
+
+    // BUG 1: model-aware default_eos_ids() stops automatically, --ignore-eos disables it, --force disables it
+    {
+        auto* echo = static_cast<EchoBackend*>(be.get());
+        echo->set_default_eos({6});
+        // Prompt 1,2,3 -> picks 4 (step), 5 (step), 6 (EOS -> stops at position 5)
+        char d0[] = "echo-test", d1[] = "--tokens", d2[] = "1,2,3", d3[] = "--max-new", d4[] = "10";
+        char* d_argv[] = {d0, d1, d2, d3, d4};
+        be->reset_all();
+        check(run_plain(*be, 5, d_argv) == 0, "default_eos_ids stops cleanly");
+        check(s->position() == 5, "default_eos_ids {6} stops when token 6 is emitted");
+
+        // --ignore-eos runs full max-new (10 tokens -> 9 steps -> position 12)
+        char ig[] = "--ignore-eos";
+        char* ig_argv[] = {d0, d1, d2, d3, d4, ig};
+        be->reset_all();
+        check(run_plain(*be, 6, ig_argv) == 0, "--ignore-eos runs cleanly");
+        check(s->position() == 12, "--ignore-eos bypasses default_eos_ids and runs full --max-new");
+
+        // --force runs all forced tokens + 1 even when default_eos_ids would match
+        char f0[] = "--force", f1[] = "5,6,7,0";
+        char* f_argv[] = {d0, d1, d2, f0, f1};
+        be->reset_all();
+        check(run_plain(*be, 5, f_argv) == 0, "--force runs cleanly");
+        check(s->position() == 7, "--force ignores EOS and feeds all 4 forced tokens");
+
+        echo->set_default_eos({});
+    }
+
     char b0[] = "echo-test";
     char* bench_argv[] = {b0};
     be->reset_all();

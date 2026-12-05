@@ -134,6 +134,20 @@ int G4Profile::resident_in_layer(int layer, int h) const {
     return n;
 }
 
+double g4_compute_auto_host_cap_gib(double total_gib, double avail_gib) {
+    if (avail_gib <= 0.0) return 7.5;
+    if (total_gib > 0.0 && total_gib <= 36.0) {
+        // On <= 36 GiB RAM systems (e.g. 32 GB Windows/Linux PCs), size pinned RAM from actual
+        // available physical memory instead of a flat 7.5 GiB cliff: keep at least 7 GiB unpinned
+        // for OS/WDDM/app working set, never pin more than 55% of available RAM, and cap at 12 GiB.
+        const double safe_margin = (std::max)(0.0, avail_gib - 7.0);
+        const double frac_cap = 0.55 * avail_gib;
+        const double cap = (std::min)((std::min)(safe_margin, frac_cap), 12.0);
+        return (std::max)(cap, (std::min)(0.40 * avail_gib, 7.5));
+    }
+    return (std::min)(0.45 * avail_gib, 24.0);
+}
+
 double g4_resolve_host_cap_gib(double requested_gib) {
     if (requested_gib > 0.0) return requested_gib;
     double total_gib = 0.0;
@@ -159,9 +173,7 @@ double g4_resolve_host_cap_gib(double requested_gib) {
         std::fclose(f);
     }
 #endif
-    if (total_gib <= 36.0) return 7.5;
-    if (avail_gib <= 0.0) return 7.5;
-    return std::min(0.45 * avail_gib, 24.0);
+    return g4_compute_auto_host_cap_gib(total_gib, avail_gib);
 }
 
 G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& per_layer, const std::vector<int32_t>& rank,
@@ -241,13 +253,30 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
         if (vram_fits(h_full, 0) && cold_gib_of(h_full) <= host_cap) break;
     }
     if (h_full < 0) {
-        const double c0 = cold_gib_of(0);
-        char b[400];
-        std::snprintf(b, sizeof b,
-                      "no expert fits: VRAM free %.2f GiB, reserve %zu MiB, cold-set staging %.2f GiB -> arena room "
-                      "%.2f GiB, and the cold set at h = 0 would be %.2f GiB against a %.2f GiB pinned cap",
-                      (double) vram_free / (double) (1 << 30), reserve_bytes >> 20,
-                      (double) stg_fixed / (double) (1 << 30), (double) vram_free / (double) (1 << 30), c0, host_cap);
+        int h_vram = h_start;
+        for (; h_vram >= 0; --h_vram) {
+            if (vram_fits(h_vram, 0)) break;
+        }
+        const size_t need0 = reserve_bytes + stg_fixed + overhead_for(0.0);
+        const size_t room0 = vram_free > need0 ? vram_free - need0 : 0;
+        const double c_vram = h_vram >= 0 ? cold_gib_of(h_vram) : cold_gib_of(0);
+        char b[512];
+        if (h_vram > 0) {
+            std::snprintf(b, sizeof b,
+                          "no expert fits both budgets: VRAM free %.2f GiB, reserve %zu MiB, cold-set staging %.2f GiB "
+                          "-> arena room %.2f GiB (fits up to h = %d), where the cold set is %.2f GiB against a "
+                          "%.2f GiB pinned cap (try --host-cap %.1f or smaller --max-context)",
+                          (double) vram_free / (double) (1 << 30), reserve_bytes >> 20,
+                          (double) stg_fixed / (double) (1 << 30), (double) room0 / (double) (1 << 30), h_vram, c_vram,
+                          host_cap, c_vram + 0.5);
+        } else {
+            std::snprintf(b, sizeof b,
+                          "no expert fits: VRAM free %.2f GiB, reserve %zu MiB, cold-set staging %.2f GiB -> arena room "
+                          "%.2f GiB, and the cold set at h = 0 would be %.2f GiB against a %.2f GiB pinned cap",
+                          (double) vram_free / (double) (1 << 30), reserve_bytes >> 20,
+                          (double) stg_fixed / (double) (1 << 30), (double) room0 / (double) (1 << 30), c_vram,
+                          host_cap);
+        }
         p.why = b;
         return p;
     }

@@ -57,6 +57,10 @@ struct EngineOpts {
     /// for (empty when the run named no --config).
     std::string kv, drafter, drafter_path, config;
     std::vector<std::string> config_args;
+    /// Stop-on-EOS switches (`--eos-ids`, `--stop-eos`, `--ignore-eos`) shared across all runtime backends.
+    bool stop_eos = false;
+    bool ignore_eos = false;
+    std::vector<int32_t> eos_ids;
 };
 
 /// 0 = parsed, 2 = usage (printed).  `--tokens @file` reads the ids from the file.

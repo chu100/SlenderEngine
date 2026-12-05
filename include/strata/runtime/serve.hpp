@@ -124,6 +124,12 @@ struct ServeOpts {
     bool batch_mtp = false;  ///< --batch-mtp: the batch windows verify MTP proposals
     /// Decode windows of the other slots between two chunks of a prompt read (STRATA_Q36_READ_WINDOWS, default 1).
     int read_windows = 1;
+    /// Explicit `--eos-ids` stop tokens (empty: use backend default_eos_ids() / GGUF metadata).
+    std::vector<int32_t> eos_ids;
+    /// `--ignore-eos`: disable EOS stopping in serve mode.
+    bool ignore_eos = false;
+    /// `--model` / `--native`: fallback GGUF path for EOS/EOT metadata when a backend supplies no default_eos_ids().
+    std::string model;
 };
 
 /// Reads the flags above off the command line and STRATA_Q36_READ_WINDOWS off the environment.

@@ -91,10 +91,15 @@ struct G4TierPlan {
     std::string why;           // the one line that says which budget bound it
 };
 
-/// Resolves `--host-cap` when `requested_gib <= 0.0` ("auto"):
-///   - `<= 36 GiB` total system RAM -> `7.5 GiB` (preserves 32 GB Windows guardrail)
+/// Pure sizing rule behind `g4_resolve_host_cap_gib`, exposed for deterministic unit tests:
+///   - `avail_gib <= 0`             -> `7.5 GiB` fallback
+///   - `<= 36 GiB` total system RAM -> `max(min(avail - 7.0, 0.55 * avail, 12.0), min(0.40 * avail, 7.5))` GiB
+///     (leaves >= 7 GiB unpinned for OS/WDDM while giving 32 GB PCs ~10-12 GiB so 12 GB VRAM GPUs open cleanly)
 ///   - `> 36 GiB` total system RAM  -> `min(0.45 * avail_gib, 24.0)` GiB
-/// When `requested_gib > 0.0`, honors `requested_gib` strictly.
+double g4_compute_auto_host_cap_gib(double total_gib, double avail_gib);
+
+/// Resolves `--host-cap` when `requested_gib <= 0.0` ("auto") by querying OS physical RAM and applying
+/// `g4_compute_auto_host_cap_gib`.  When `requested_gib > 0.0`, honors `requested_gib` strictly.
 double g4_resolve_host_cap_gib(double requested_gib);
 
 /// Sizes `h` from both budgets, for a GIVEN ranking.  `per_layer` holds the byte size of one expert of each layer (its own

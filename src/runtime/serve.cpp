@@ -36,6 +36,7 @@
 #include <thread>
 
 #include "strata/runtime/cli.hpp"
+#include "strata/runtime/gguf_eos.hpp"
 #include "strata/runtime/sampling.hpp"
 
 namespace strata::runtime {
@@ -46,9 +47,6 @@ using Clock = std::chrono::steady_clock;
 double ms_since(const Clock::time_point& t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
-
-/// The end of a reply: the tokenizer's two end ids (the engine's is_eos).
-bool is_eos(int t) { return t == 248044 || t == 248046; }
 
 /// The largest candidate set the device top-k carries (the engine's kTkMax).  A row whose penalties need more
 /// candidates than this is read whole, exactly as before.
@@ -92,6 +90,22 @@ public:
             sess_.push_back(s);
         }
         batch_mtp_ = o_.batch_mtp && proposals_ != nullptr && proposals_->drafts() > 0 && n > 1;
+        if (!o_.ignore_eos) {
+            if (!o_.eos_ids.empty()) {
+                eos_ids_ = o_.eos_ids;
+            } else {
+                eos_ids_ = be_.default_eos_ids();
+                if (eos_ids_.empty()) {
+                    if (!o_.model.empty()) {
+                        eos_ids_ = read_gguf_eos_ids(o_.model, {}, be_.vocab());
+                    }
+                    if (be_.info().arch && std::strcmp(be_.info().arch, "qwen35moe") == 0) {
+                        append_unique_eos(eos_ids_, 248044, be_.vocab());
+                        append_unique_eos(eos_ids_, 248046, be_.vocab());
+                    }
+                }
+            }
+        }
     }
 
     int run() {
@@ -146,6 +160,10 @@ public:
 private:
     /// The state's cells (the context, or a cache window): what one more token costs.
     int64_t capacity() const { return sess_.empty() ? 0 : sess_[0]->capacity(); }
+    /// Whether `t` is one of this run's end-of-turn / EOS token ids.
+    bool is_eos(int t) const {
+        return std::find(eos_ids_.begin(), eos_ids_.end(), (int32_t) t) != eos_ids_.end();
+    }
 
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
     void poll_control() {
@@ -849,6 +867,7 @@ private:
 
     ModelBackend& be_;
     ServeOpts o_;
+    std::vector<int32_t> eos_ids_;
     
     std::vector<Session*> sess_;
     std::vector<Slot> slots_;
@@ -869,10 +888,14 @@ private:
 
 ServeOpts parse_serve_opts(int argc, char** argv) {
     ServeOpts o;
+    o.model = model_path(argc, argv);
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if ((a == "--batch" || a == "--slots") && i + 1 < argc) o.slots = std::max(1, std::atoi(argv[++i]));
         else if (a == "--batch-mtp") o.batch_mtp = true;
+        else if (a == "--eos-ids" && i + 1 < argc) { o.eos_ids = parse_ids(argv[++i]); o.ignore_eos = false; }
+        else if (a == "--stop-eos") { o.ignore_eos = false; }
+        else if (a == "--ignore-eos") { o.ignore_eos = true; o.eos_ids.clear(); }
     }
     if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) o.read_windows = std::max(0, std::min(64, std::atoi(v)));
     return o;

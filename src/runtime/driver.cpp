@@ -2,6 +2,7 @@
 // moved verbatim (MR-4): same random bench prompt (seed 1234), same three reps, same "gen:"/"bench" lines, same
 // "prompt N tokens in ..." summary, so a run's output is comparable across the move.
 #include "strata/runtime/driver.hpp"
+#include "strata/runtime/gguf_eos.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -27,9 +28,17 @@ struct NoopSink final : ChunkSink {
 };
 
 std::string arg(int argc, char** argv, const char* name) {
+    std::string found;
     for (int i = 1; i + 1 < argc; ++i)
-        if (std::strcmp(argv[i], name) == 0) return argv[i + 1];
-    return {};
+        if (std::strcmp(argv[i], name) == 0) found = argv[i + 1];
+    return found;
+}
+
+std::string model_arg(int argc, char** argv) {
+    std::string found;
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--model") == 0 || std::strcmp(argv[i], "--native") == 0) found = argv[i + 1];
+    return found;
 }
 
 
@@ -75,13 +84,20 @@ int run_bench(ModelBackend& be, int bench_pp, int bench_tg) {
     return 0;
 }
 
-int run_tokens(ModelBackend& be, std::string tokens, std::string force, std::string dump, int n_gen) {
+int run_tokens(ModelBackend& be, std::string tokens, std::string force, std::string dump, int n_gen,
+               const std::vector<int32_t>& eos_ids, bool stop_on_eos) {
     const std::vector<int32_t> prompt = parse_ids(tokens), forced = parse_ids(force);
     if (prompt.empty()) {
         std::fprintf(stderr, "strata-q36: --tokens, --serve or --bench-pp is required\n");
         return 2;
     }
-    if (!forced.empty()) n_gen = (int) forced.size() + 1;
+    if (!forced.empty()) {
+        n_gen = (int) forced.size() + 1;
+        stop_on_eos = false;
+    }
+    auto is_eos = [&](int32_t tok) {
+        return stop_on_eos && std::find(eos_ids.begin(), eos_ids.end(), tok) != eos_ids.end();
+    };
     FILE* ff = dump.empty() ? nullptr : std::fopen(dump.c_str(), "wb");
     Session* s = be.session(0);
     if (!s) { std::fprintf(stderr, "strata-q36: the backend has no session\n"); if (ff) std::fclose(ff); return 1; }
@@ -103,6 +119,7 @@ int run_tokens(ModelBackend& be, std::string tokens, std::string force, std::str
             s->logits(0, lg.data(), (int64_t) lg.size());
             std::fwrite(lg.data(), 4, lg.size(), ff);
         }
+        if (is_eos((int32_t) a)) break;
         if (i + 1 == n_gen) break;
         const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : (int32_t) a;
         const Row r{0, {nx, 0}, 1};
@@ -141,8 +158,36 @@ int run_plain(ModelBackend& be, int argc, char** argv) {
         std::ifstream tf(tokens.substr(1));
         tokens.assign(std::istreambuf_iterator<char>(tf), std::istreambuf_iterator<char>());
     }
-    const int n = has_flag(argc, argv, "--n") ? std::atoi(arg(argc, argv, "--n").c_str()) : 64;
-    return run_tokens(be, tokens, arg(argc, argv, "--force"), arg(argc, argv, "--dump-full-logits"), n);
+    const std::string max_new_s = arg(argc, argv, "--max-new");
+    const std::string n_s = arg(argc, argv, "--n");
+    const int n = !max_new_s.empty() ? std::atoi(max_new_s.c_str())
+                : !n_s.empty()       ? std::atoi(n_s.c_str())
+                                     : 64;
+    const std::string force = arg(argc, argv, "--force");
+    const std::string dump = arg(argc, argv, "--dump-full-logits");
+    const bool ignore_eos = has_flag(argc, argv, "--ignore-eos");
+    const bool explicit_stop_eos = has_flag(argc, argv, "--stop-eos");
+    const std::string eos_arg = arg(argc, argv, "--eos-ids");
+    const bool explicit_eos_ids = !eos_arg.empty();
+    std::vector<int32_t> eos_ids;
+    if (!ignore_eos) {
+        if (explicit_eos_ids) {
+            eos_ids = parse_ids(eos_arg);
+        } else {
+            eos_ids = be.default_eos_ids();
+            if (eos_ids.empty()) {
+                const std::string mp = model_arg(argc, argv);
+                if (!mp.empty()) eos_ids = read_gguf_eos_ids(mp, {}, be.vocab());
+                if (be.info().arch && std::strcmp(be.info().arch, "qwen35moe") == 0) {
+                    append_unique_eos(eos_ids, 248044, be.vocab());
+                    append_unique_eos(eos_ids, 248046, be.vocab());
+                }
+            }
+        }
+    }
+    const bool stop_on_eos = !ignore_eos && !eos_ids.empty() && force.empty() &&
+                             (dump.empty() || explicit_eos_ids || explicit_stop_eos);
+    return run_tokens(be, tokens, force, dump, n, eos_ids, stop_on_eos);
 }
 
 }  // namespace strata::runtime

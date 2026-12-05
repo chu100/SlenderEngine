@@ -4647,7 +4647,7 @@ def end_token_ids(tokenizer) -> set[int]:
     "|" in #4137).  Those ids are left out.  The end id the tokenizer itself names (special_ids, either spelling - see
     declared_eos_ids) is always one of them: Inkling 2's own end token is not <|endoftext|> (which it also has, as a pad)."""
     ids: set[int] = set()
-    for marker in (IM_END, "<|endoftext|>"):
+    for marker in (IM_END, "<|endoftext|>", "<turn|>", "<eos>"):
         got = one_token_id(tokenizer, marker)
         if got is not None:
             ids.add(got)
@@ -10034,7 +10034,8 @@ def check_request_sampling(req) -> None:
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
 FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b",
-                      "deepseek41": "deepseek-v4.1-flash", "inkling2": "inkling-2-mini"}
+                      "deepseek41": "deepseek-v4.1-flash", "inkling2": "inkling-2-mini",
+                      "gemma4": "gemma-4-26b-a4b"}
 
 #: The families whose text is not the Qwen form the server was written for: Service.set_family() gives each its own
 #: output parser and end tokens.
@@ -10075,6 +10076,8 @@ def arch_from_tokenizer(arch, pre) -> str | None:
         return "deepseek41"
     if pre.startswith("inkling"):
         return "inkling2"
+    if pre.startswith("gemma4"):
+        return "gemma4"
     return None
 
 
@@ -10491,14 +10494,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+        if (tpath / "merges.json").exists():
+            merges = json.loads((tpath / "merges.json").read_text(encoding="utf-8"))
+        else:
+            merges = [m for m in (tpath / "merges.txt").read_text(encoding="utf-8").split("\n") if m]
         types = json.loads((tpath / "token_type.json").read_text())
         try:                                            # the pack's pre-tokenizer name and special ids (DeepSeek's differ)
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
         tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None,
-                           ignore_merges=tcfg.get("ignore_merges"))
+                           ignore_merges=tcfg.get("ignore_merges"), model=tcfg.get("model"),
+                           add_bos_token=tcfg.get("add_bos_token"))
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
         said = {"deepseek41": "its end token, DSML tool calls and effort words",
