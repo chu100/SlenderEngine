@@ -9007,17 +9007,10 @@ int main(int argc, char** argv) {
                 o.vram_reserve_mib = kWddmAutoReserveMib;
             }
 #elif defined(_WIN32) && !defined(STRATA_GPU_METAL)
-            constexpr int kWddmCudaReserveMib = 1280;
-            size_t fb_now = 0, tb_now = 0;
-            // Windows WDDM CUDA on <= 16 GB desktop GPUs: keep 1280 MiB reserve so post-cache MTP bind, Verifier
-            // arena, and CUDA graphs stay strictly inside WDDM's local budget and never silently page to system RAM.
-            if (o.vram_reserve_mib < kWddmCudaReserveMib &&
-                cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess && tb_now >= (10ull << 30) && tb_now <= (17ull << 30)) {
-                std::fprintf(stderr, "strata generate: expert cache auto: Windows CUDA keeps %d MiB free after the cache "
-                                     "on a %.1f GiB desktop card to stay inside WDDM local VRAM budget (--vram-reserve-mib N overrides)\n",
-                             kWddmCudaReserveMib, (double) tb_now / 1073741824.0);
-                o.vram_reserve_mib = kWddmCudaReserveMib;
-            }
+            // Windows WDDM CUDA: device_free_bytes() already clamps against DXGI LOCAL budget headroom
+            // (~1 GiB below physical VRAM for DWM/desktop), and both auto_slots and the post-write-back
+            // check already add mtp_bind + kLateAllocMib (256 MiB). Keep the standard 700 MiB reserve so
+            // 12 GB cards don't double-count the desktop reserve and lose ~320 VRAM expert slots.
 #endif
         }
         const int64_t prefill_mib = owned_prefill_mib();
