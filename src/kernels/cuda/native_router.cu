@@ -223,10 +223,10 @@ __global__ void route_topk_plan_kernel(const float* __restrict__ logits, int32_t
                                        volatile uint32_t* plan_err) {
     static_assert(NE % 32 == 0 && NE >= 32 && NE <= 512, "experts in whole warps up to 512");
     static_assert(K >= 1 && K <= 16, "top-k in 1..16");
-    static_assert(MAX_WARPS == 8 || MAX_WARPS == 16, "MAX_WARPS must be 8 or 16");
+    static_assert(MAX_WARPS == 4 || MAX_WARPS == 8 || MAX_WARPS == 16, "MAX_WARPS must be 4, 8, or 16");
     constexpr int V = NE / 32;
-    constexpr int PLAN_MAX = MAX_WARPS * 16;   // 128 for T<=8, 256 for T<=16 (always >= n_tok * K)
-    constexpr int PLAN_NW = PLAN_MAX / 32;     // 4 warps for T<=8, 8 warps for T<=16
+    constexpr int PLAN_MAX = MAX_WARPS * 16;   // 64 for T<=4, 128 for T<=8, 256 for T<=16 (always >= n_tok * K)
+    constexpr int PLAN_NW = PLAN_MAX / 32;     // 2 warps for T<=4, 4 warps for T<=8, 8 warps for T<=16
 
     __shared__ int32_t s_ids[PLAN_MAX];
     __shared__ int32_t s_excl[PLAN_MAX];
@@ -290,6 +290,64 @@ __global__ void route_topk_plan_kernel(const float* __restrict__ logits, int32_t
     __syncthreads();
 
     const int n = n_tok * K;
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    // W5-D1: 1-warp __match_any_sync Phase 2 for n <= 32 (zero extra barriers, zero O(n^2) SMEM scan).
+    if (n <= 32) {
+        if (warp != 0) return;
+        const int32_t eid = (lane < n) ? s_ids[lane] : (-2 - lane);
+        const int32_t slot = (lane < n && eid >= 0 && eid < NE) ? res[eid] : -1;
+        if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
+            if (lane == 0) {
+                pl[0] = 0; pl[1] = 0; pl[2] = 0;
+                if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+            }
+            return;
+        }
+        int32_t* counts = pl;
+        int32_t* start = pl + 4;
+        int32_t* dst = start + capx + 1;
+        int32_t* tok = dst + capx;
+        const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+        unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+        int32_t* start2 = pl + ptr_off + 4 * capx;
+
+        const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
+        const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
+        const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
+        const bool is_first = (lane < n) && (first_j == lane);
+        const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
+        const int my_cnt = is_first ? __popc(match) : 0;
+        const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        const int excl = pref - my_pack;
+        const int fj_tot = __shfl_sync(0xffffffffu, excl, first_j);
+        if (is_first) {
+            const int grp_idx = excl & 0xffff;
+            const int ent_start = excl >> 16;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = ent_start;
+        }
+        if (lane < n) {
+            const int out_idx = (fj_tot >> 16) + rank_in_group;
+            dst[out_idx] = lane;
+            tok[out_idx] = lane / K;
+        }
+        if (lane == 31) {
+            const int n_grp = pref & 0xffff;
+            start[n_grp] = n;
+            start2[0] = n;
+            counts[0] = n_grp;
+            counts[1] = n;
+            counts[2] = 0;
+        }
+        return;
+    }
+#endif
     int32_t eid = -1;
     int32_t slot = -1;
     if (tid < n) {
@@ -385,7 +443,7 @@ __global__ void route_topk_plan_generic_kernel(const float* __restrict__ logits,
                                                const unsigned long long* slot_off, long long blob,
                                                int32_t* __restrict__ pl, long long capx,
                                                volatile uint32_t* plan_err) {
-    static_assert(MAX_WARPS == 8 || MAX_WARPS == 16, "MAX_WARPS must be 8 or 16");
+    static_assert(MAX_WARPS == 4 || MAX_WARPS == 8 || MAX_WARPS == 16, "MAX_WARPS must be 4, 8, or 16");
     constexpr int PLAN_MAX = MAX_WARPS * 16;
     constexpr int PLAN_NW = PLAN_MAX / 32;
 
@@ -447,6 +505,64 @@ __global__ void route_topk_plan_generic_kernel(const float* __restrict__ logits,
     __syncthreads();
 
     const int n = n_tok * k;
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    // W5-D1: 1-warp __match_any_sync Phase 2 for n <= 32.
+    if (n <= 32) {
+        if (warp != 0) return;
+        const int32_t eid = (lane < n) ? s_ids[lane] : (-2 - lane);
+        const int32_t slot = (lane < n && eid >= 0 && eid < n_expert) ? res[eid] : -1;
+        if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
+            if (lane == 0) {
+                pl[0] = 0; pl[1] = 0; pl[2] = 0;
+                if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+            }
+            return;
+        }
+        int32_t* counts = pl;
+        int32_t* start = pl + 4;
+        int32_t* dst = start + capx + 1;
+        int32_t* tok = dst + capx;
+        const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+        unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+        int32_t* start2 = pl + ptr_off + 4 * capx;
+
+        const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
+        const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
+        const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
+        const bool is_first = (lane < n) && (first_j == lane);
+        const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
+        const int my_cnt = is_first ? __popc(match) : 0;
+        const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        const int excl = pref - my_pack;
+        const int fj_tot = __shfl_sync(0xffffffffu, excl, first_j);
+        if (is_first) {
+            const int grp_idx = excl & 0xffff;
+            const int ent_start = excl >> 16;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = ent_start;
+        }
+        if (lane < n) {
+            const int out_idx = (fj_tot >> 16) + rank_in_group;
+            dst[out_idx] = lane;
+            tok[out_idx] = lane / k;
+        }
+        if (lane == 31) {
+            const int n_grp = pref & 0xffff;
+            start[n_grp] = n;
+            start2[0] = n;
+            counts[0] = n_grp;
+            counts[1] = n;
+            counts[2] = 0;
+        }
+        return;
+    }
+#endif
     int32_t eid = -1;
     int32_t slot = -1;
     if (tid < n) {
@@ -532,6 +648,177 @@ __global__ void route_topk_plan_generic_kernel(const float* __restrict__ logits,
         counts[2] = 0;
     }
 }
+
+// W5-D1: Fused 1-CTA (128 threads = 4 warps) top-K router + conditional float4 doorbell publish +
+// 1-warp __match_any_sync partial-hit plan builder for partial-VRAM gpu_hit_overlap / gpu_hit_plan.
+// Collapses route_topk + doorbell_publish_res_value + resident_hits_plan into 1 CTA (0-ULP bit-exact).
+template <int NE, int K>
+__launch_bounds__(128, 1)
+__global__ void route_topk_doorbell_hitplan_kernel(
+    const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
+    const float* __restrict__ x, int n_x, float* x_out, int32_t* ids_out, uint32_t* seq, uint32_t ring,
+    const int32_t* __restrict__ res, const uint8_t* cache_base, const unsigned long long* slot_off,
+    long long blob, int32_t* __restrict__ hit_pl, long long capx) {
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    static_assert(NE % 32 == 0 && NE >= 32 && NE <= 512, "experts in whole warps up to 512");
+    static_assert(K >= 1 && K <= 16, "top-k in 1..16");
+    constexpr int V = NE / 32;
+
+    __shared__ int32_t s_ids[32];
+    __shared__ int s_any_miss;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // Phase 1: Exact 0-ULP softmax-before-top-K + normalized top-K weights (identical to route_topk<NE, K>).
+    if (warp < n_tok) {
+        const float* row_logits = logits + (size_t) warp * NE;
+        int32_t* row_ids = ids + (size_t) warp * K;
+        float* row_weights = weights + (size_t) warp * K;
+        float values[V];
+#pragma unroll
+        for (int i = 0; i < V; ++i) values[i] = row_logits[lane + i * 32];
+        float maximum = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
+        maximum = warp_max(maximum);
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            values[i] = expf(values[i] - maximum);
+            sum += values[i];
+        }
+        const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            values[i] *= reciprocal;
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float selected = 0.0f, selected_sum = 0.0f;
+        for (int rank = 0; rank < K; ++rank) {
+            float best = values[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < V; ++i) {
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if ((expert & 31) == lane) {
+                values[expert / 32] = -INFINITY;
+                row_ids[rank] = expert;
+                s_ids[warp * K + rank] = expert;
+                selected_sum += best;
+            }
+            if (rank == lane) selected = best;
+        }
+        selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+        const float inverse_selected_sum = 1.0f / selected_sum;
+        if (lane < K) row_weights[lane] = selected * inverse_selected_sum;
+    }
+    __syncthreads();
+
+    // Phase 2: Warp 0 publishes ids_out and checks residency in res[], keeping (eid, slot) in registers for Phase 3.
+    const int n = n_tok * K;
+    int32_t eid = -2 - lane;   // unique negative sentinel so misses and inactive lanes never match hits or each other
+    int32_t slot = -1;
+    if (warp == 0) {
+        int is_miss = 0;
+        if (lane < n) {
+            const int32_t raw_e = s_ids[lane];
+            ids_out[lane] = raw_e;
+            if (raw_e >= 0 && raw_e < NE) {
+                slot = res[raw_e];
+                if (slot >= 0) eid = raw_e;
+                else is_miss = 1;
+            } else {
+                is_miss = 1;
+            }
+        }
+        const unsigned miss_mask = __ballot_sync(0xffffffffu, is_miss != 0);
+        if (lane == 0) s_any_miss = (miss_mask != 0u) ? 1 : 0;
+    }
+    __syncthreads();
+
+    // Conditional coalesced float4 copy of x -> x_out over PCIe iff any routed expert missed.
+    if (s_any_miss) {
+        if ((n_x & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15u) == 0) {
+            const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+            float4* x_out4 = reinterpret_cast<float4*>(x_out);
+            const int n4 = n_x >> 2;
+            for (int i = tid; i < n4; i += 128) x_out4[i] = x4[i];
+        } else {
+            for (int i = tid; i < n_x; i += 128) x_out[i] = x[i];
+        }
+        __threadfence_system();
+    } else if (tid < n) {
+        __threadfence_system();
+    }
+    __syncthreads();
+
+    if (warp != 0) return;
+
+    // Ring host doorbell immediately once x_out + ids_out are system-fenced so CPU pool wakes up earliest.
+    if (lane == 0) {
+        *(volatile uint32_t*) seq = ring;
+    }
+
+    // Phase 3: Exact 1-warp __match_any_sync resident_hits_plan into hit_pl using (eid, slot) already in registers.
+    const bool is_hit = (lane < n && slot >= 0);
+    const unsigned hit_mask = __ballot_sync(0xffffffffu, is_hit);
+    const unsigned match = __match_any_sync(0xffffffffu, eid) & hit_mask;
+    const int first_j = is_hit ? (__ffs(match) - 1) : lane;
+    const bool is_first = is_hit && (first_j == lane);
+    const int rank_in_group = is_hit ? __popc(match & ((1u << lane) - 1u)) : 0;
+    const int my_cnt = is_first ? __popc(match) : 0;
+    const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+    int pref = my_pack;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int up = __shfl_up_sync(0xffffffffu, pref, d);
+        if (lane >= d) pref += up;
+    }
+    const int excl = pref - my_pack;
+    const int fj_tot = __shfl_sync(0xffffffffu, excl, first_j);
+
+    int32_t* counts = hit_pl;
+    int32_t* start = hit_pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (hit_pl + ptr_off);
+
+    if (is_first) {
+        const int grp_idx = excl & 0xffff;
+        const int ent_start = excl >> 16;
+        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp_idx] = ent_start;
+    }
+    if (is_hit) {
+        const int out_idx = (fj_tot >> 16) + rank_in_group;
+        dst[out_idx] = lane;
+        tok[out_idx] = lane / K;
+    }
+    const int total_pack = __shfl_sync(0xffffffffu, pref, 31);
+    if (lane == 0) {
+        const int groups = total_pack & 0xffff;
+        const int entries = total_pack >> 16;
+        start[groups] = entries;
+        counts[0] = groups;
+        counts[1] = entries;
+        counts[2] = 0;
+    }
+#else
+    (void) logits; (void) ids; (void) weights; (void) n_tok;
+    (void) x; (void) n_x; (void) x_out; (void) ids_out; (void) seq; (void) ring;
+    (void) res; (void) cache_base; (void) slot_off; (void) blob; (void) hit_pl; (void) capx;
+#endif
+}
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -601,7 +888,21 @@ void native_router_topk_plan(const float* logits, int32_t* ids, float* weights, 
         throw std::invalid_argument("native_router_topk_plan: invalid arguments or unsupported shape");
     const auto s = static_cast<cudaStream_t>(stream);
     volatile uint32_t* perr = static_cast<volatile uint32_t*>(plan_err);
-    if (n_tok <= 8) {
+    if (n_tok <= 4) {
+        if (n_expert == 512 && k == 10) {
+            route_topk_plan_kernel<512, 10, 4><<<1, 128, 0, s>>>(
+                logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        } else if (n_expert == 256 && k == 8) {
+            route_topk_plan_kernel<256, 8, 4><<<1, 128, 0, s>>>(
+                logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        } else if (n_expert == 128 && k == 8) {
+            route_topk_plan_kernel<128, 8, 4><<<1, 128, 0, s>>>(
+                logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        } else {
+            route_topk_plan_generic_kernel<4><<<1, 128, 0, s>>>(
+                logits, ids, weights, n_expert, k, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
+        }
+    } else if (n_tok <= 8) {
         if (n_expert == 512 && k == 10) {
             route_topk_plan_kernel<512, 10, 8><<<1, 256, 0, s>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
@@ -629,6 +930,60 @@ void native_router_topk_plan(const float* logits, int32_t* ids, float* weights, 
             route_topk_plan_generic_kernel<16><<<1, 512, 0, s>>>(
                 logits, ids, weights, n_expert, k, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, perr);
         }
+    }
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+bool native_router_topk_doorbell_hitplan_supported(int n_expert, int k, int n_tok) {
+#if defined(__HIPCC__)
+    (void) n_expert; (void) k; (void) n_tok;
+    return false;
+#else
+    if (n_tok < 1 || n_tok > 4 || n_tok * k > 32) return false;
+    if (!((n_expert == 256 && k == 8) || (n_expert == 128 && k == 8) || (n_expert == 512 && k == 10))) return false;
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (!per_dev[dev]) {
+        int maj = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        per_dev[dev] = (ok && maj >= 7) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+#endif
+}
+
+void native_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, float* weights,
+                                         int n_expert, int k, int n_tok,
+                                         const float* x, int64_t n_x, float* x_out, int32_t* ids_out,
+                                         uint32_t* d_seq, uint32_t ring,
+                                         const int32_t* res_layer, const uint8_t* cache_base,
+                                         const unsigned long long* slot_off, long long blob,
+                                         int32_t* hit_pl, long long capx, void* stream) {
+    if (!stream || !native_router_topk_doorbell_hitplan_supported(n_expert, k, n_tok) ||
+        !x || n_x < 0 || n_x > INT32_MAX || !x_out || !ids_out || !d_seq ||
+        !res_layer || !cache_base || !hit_pl || capx < (long long) n_tok * k ||
+        !valid(logits, (size_t) n_tok * (size_t) n_expert * 4) ||
+        !valid(ids, (size_t) n_tok * (size_t) k * 4) ||
+        !valid(weights, (size_t) n_tok * (size_t) k * 4))
+        throw std::invalid_argument("native_router_topk_doorbell_hitplan: invalid arguments or unsupported shape");
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (n_expert == 256 && k == 8) {
+        route_topk_doorbell_hitplan_kernel<256, 8><<<1, 128, 0, s>>>(
+            logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+            res_layer, cache_base, slot_off, blob, hit_pl, capx);
+    } else if (n_expert == 128 && k == 8) {
+        route_topk_doorbell_hitplan_kernel<128, 8><<<1, 128, 0, s>>>(
+            logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+            res_layer, cache_base, slot_off, blob, hit_pl, capx);
+    } else if (n_expert == 512 && k == 10) {
+        route_topk_doorbell_hitplan_kernel<512, 10><<<1, 128, 0, s>>>(
+            logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+            res_layer, cache_base, slot_off, blob, hit_pl, capx);
+    } else {
+        throw std::invalid_argument("native_router_topk_doorbell_hitplan: unsupported (n_expert, k)");
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

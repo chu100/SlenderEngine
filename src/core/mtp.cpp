@@ -1,5 +1,6 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#include "strata/core/sm120_series.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -108,6 +109,90 @@ bool mtp_chain_graph_on() {
         return v == nullptr || v[0] != '0';
     }();
     return on;
+}
+// STRATA_MTP_COND_GRAPH (default 1 on CUDA >= 12.4): wrap steps 1..steps-1 in nested cudaGraphNodeTypeConditional
+// (If) nodes inside chain_exec_ so early-stopped rounds skip unexecuted draft steps on the GPU. Set =0 for fallback.
+bool mtp_cond_graph_on() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_COND_GRAPH");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+// STRATA_MTP_SHARED_MULTI (default 1): use shared_expert_multi (fuses SwiGLU+Q8_1 and reuses pre-quantized Q8_1
+// input) instead of legacy 7-launch shared_expert. Set =0 to revert to legacy shared_expert for A/B testing.
+bool mtp_shared_multi_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_SHARED_MULTI");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+// STRATA_FUSE_ROUTER_PLAN (default 1 on CUDA, matching verify.cpp): fuse top-K router + all-resident grouped plan
+// into one 1-CTA launch (native_router_topk_plan, 0-ULP exact). Set =0 to fall back to router + moe_group_resident.
+bool mtp_fuse_router_plan_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_FUSE_ROUTER_PLAN");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+bool mtp_device_is_sm89_or_sm120() {
+    static int per_dev[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        const int cc = ok ? 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr) : 0;
+        const char* nv_off = std::getenv("STRATA_NV_DEFAULTS");
+        const char* sm89_off = std::getenv("STRATA_SM89_PERF");
+        const bool allow_nv = !(nv_off != nullptr && nv_off[0] == '0');
+        const bool allow_89 = allow_nv && !(sm89_off != nullptr && sm89_off[0] == '0');
+        const bool is_89 = cc == 89 && allow_89;
+        const bool is_120 = allow_nv && strata::sm120_default(maj, mnr);
+        per_dev[dev] = (is_89 || is_120) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+#endif
+// STRATA_FUSE_HEAD_GR (default on sm_89/sm_120 CUDA, matching verify.cpp): fold the MLP gr_write into the final
+// hyper-connection mixer read (eliminates gr_write_multi + 40 KB R_ round-trip per step). Set =0 to disable.
+bool mtp_fuse_head_gr_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    return mtp_device_is_sm89_or_sm120();
+#else
+    return false;
+#endif
+}
+int64_t mtp_plan_words(int64_t capx) {
+    const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    return ptr_off + 5 * capx + 16;
+}
+void mtp_plan_unpack(int32_t* plan, int64_t capx, unsigned long long*& ptr, int32_t*& start, int32_t*& counts,
+                     int32_t*& dst, int32_t*& tok) {
+    counts = plan;
+    start = plan + 4;
+    dst = start + capx + 1;
+    tok = dst + capx;
+    const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    ptr = reinterpret_cast<unsigned long long*>(plan + ptr_off);
 }
 // STRATA_MTP_Q8_SM60=1 (opt-in, with STRATA_Q8_SM60=1): the drafter's own Q8_0 matrices (the draft head's subset,
 // the projections) run on the Pascal GEMV too (the drafts differ in rounding only: the Pascal kernel sums in another
@@ -504,6 +589,8 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& row : chain_exec_)
         for (auto& e : row) if (e) cudaGraphExecDestroy(e);
+    for (auto& row : chain_exec_noprob_)
+        for (auto& e : row) if (e) cudaGraphExecDestroy(e);
     for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_c_) if (e) cudaGraphExecDestroy(e);
     if (cparams_) cudaFree(cparams_);
@@ -538,7 +625,7 @@ MtpDrafter::~MtpDrafter() {
     if (owns_draft_head_ && dyn_ids_dev_) cudaFree(dyn_ids_dev_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_floor_};
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_kpos_, h_row_, h_out_, h_prob_, h_min_p_, h_force_, h_floor_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
 
@@ -670,7 +757,8 @@ bool MtpDrafter::upload_dense(const std::vector<uint8_t>& blob, std::string& err
 
 void MtpDrafter::copy_arena_from(const MtpDrafter& src) {
     arena_ = src.arena_;
-    tok_ = src.tok_; step_ = src.step_; pos_ = src.pos_; row_ = src.row_; ident_ = src.ident_;
+    tok_ = src.tok_; step_ = src.step_; pos_ = src.pos_; kpos_ = src.kpos_; row_ = src.row_; ident_ = src.ident_;
+    res_ident_ = src.res_ident_; plan_ = src.plan_;
     Rin_ = src.Rin_; R_ = src.R_; emb_ = src.emb_; en_ = src.en_; e2_ = src.e2_;
     hn_ = src.hn_; h2_ = src.h2_;
     mixed_ = src.mixed_; inj_ = src.inj_; inj2_ = src.inj2_; lo_ = src.lo_; rs_ = src.rs_; bo_ = src.bo_;
@@ -1252,9 +1340,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
               mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
+              mapped(R2 * NKV * 4 + 64, (void**) &h_kpos_, (void**) &m_kpos_) &&
               mapped(64, (void**) &h_row_, (void**) &m_row_) &&
               mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
               mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
+              mapped(64, (void**) &h_min_p_, (void**) &m_min_p_) &&
               (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_));
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
@@ -1288,8 +1378,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         auto carve = [&](Bump& b) {
             // Buffers used by record_front(T) / prefill(T) / capture_round(T) keep T rows;
             // buffers used only by record_rest() (which always runs T = 1) are sized for 1 row.
-            tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
+            tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH);
+            kpos_ = b.take<int32_t>(R2 * NKV); row_ = b.take<int32_t>(4);
             ident_ = b.take<int32_t>((uint64_t) cap_);
+            res_ident_ = b.take<int32_t>((uint64_t) g.n_expert);
+            plan_ = b.take<int32_t>((uint64_t) mtp_plan_words((int64_t) K));
             Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);
             emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);
             hn_ = b.take<float>(T * HC * N); h2_ = b.take<float>(T * HC * N);
@@ -1341,6 +1434,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             std::vector<int32_t> id((size_t) cap_);
             for (int64_t i = 0; i < cap_; ++i) id[(size_t) i] = (int32_t) i;
             cudaMemcpy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
+            std::vector<int32_t> rid((size_t) g.n_expert);
+            for (int64_t e = 0; e < g.n_expert; ++e) rid[(size_t) e] = (int32_t) e;
+            cudaMemcpy(res_ident_, rid.data(), rid.size() * 4, cudaMemcpyHostToDevice);
         }
         // --pipeline-windows 2 (the forcing graphs): the chain shares its card with stage 1's windows and the next launch
         // on stage 0 waits for it, so its stream gets the highest priority there (STRATA_MTP_PRIORITY=0: the default)
@@ -2416,9 +2512,10 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         // check 6; STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes). K rows of one token
         // are consecutive in `pos`, tokens are NH apart, so a one-token window is the fusable case.
         const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
-        if (T == 1 && fuse_nr) {
-            native_qsa_rms_norm_rope(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) NKV, (int) HD,
-                                     (int) s.n_rot, EPS, rope_scaling(), pos, cs);
+        const int32_t* kpos = kpos_ + row0 * NKV;
+        if (fuse_nr) {
+            native_qsa_rms_norm_rope(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) (T * NKV), (int) HD,
+                                     (int) s.n_rot, EPS, rope_scaling(), T == 1 ? pos : kpos, cs);
         } else {
             native_qsa_rms_norm_weighted(kcur_, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS, cs);
             for (int t = 0; t < T; ++t) {
@@ -2535,7 +2632,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 fa[t].n_embd = (int) g.n_embd; fa[t].hc_lr = (int) g.hc_lr;
-                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                if (qfuse_hc) fa[t].q8_mixed = (exp_fmt_ == 8 ? (uint8_t*) nat_xq_ : xq_) + (size_t) t * (N / 32) * 36;
             }
             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
         } else {
@@ -2550,22 +2647,23 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         g_mp.stamp(8, cs);
         // ---- MoE: router, the resident experts, the shared expert (on a branch beside them on CUDA), the
-        // combine, the write
+        // combine, the write.  For native routed experts (exp_fmt_ == 8), quantize mixed_ ONCE into nat_xq_
+        // before sh_fork_ so BOTH shared_expert_multi (read-only x_q8_1_ready; writes SwiGLU q8_1 into disjoint xq_)
+        // and native_expert_grouped share the exact same Q8_1 image with zero data race and zero duplicate quantize.
+        if (exp_fmt_ == 8 && !q8_mlp) native_quantize_q8_1(mixed_, nat_xq_, (int) N, T, cs);
         NativeSharedWeights nsw;
         nsw.gate_data = wq("mlp.shared_expert.gate_proj.weight", nsw.gate_type);
         nsw.up_data = wq("mlp.shared_expert.up_proj.weight", nsw.up_type);
         nsw.down_data = wq("mlp.shared_expert.down_proj.weight", nsw.down_type);
-        nsw.q8_1 = xq_;   // the routed experts read hit_xq_
-        if (q8_mlp && T == 1) nsw.x_q8_1 = xq_;
+        nsw.q8_1 = xq_;   // disjoint from nat_xq_ / hit_xq_; written only on sh_cs before sh_join_
+        const void* const sh_x_q8_1 = exp_fmt_ == 8 ? (const void*) nat_xq_
+                                                    : ((q8_mlp && T == 1) ? (const void*) xq_ : nullptr);
+        nsw.x_q8_1 = sh_x_q8_1;
         const SForm none{};
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
-        static const bool fuse_head_gr_env = [] {
-            const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
-        const bool fuse_head_gr = fuse_head_gr_env && fused_gr_ok;
+        const bool fuse_head_gr = mtp_fuse_head_gr_on() && fused_gr_ok;
         const bool head_mix_multi_on = mtp_head_mix_multi_on() && fused_gr_ok;
-        // the shared expert only reads mixed_ / xq_ and writes shared_: a branch beside the router and the routed
+        // the shared expert only reads mixed_ / sh_x_q8_1 and writes shared_: a branch beside the router and the routed
         // experts, joined before the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
         static const bool branch_on = [] {
 #if defined(STRATA_USE_HIP)
@@ -2584,12 +2682,30 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             sh_cs = side_;
         }
         const int64_t sh_ff = g.n_ff_shexp > 0 ? g.n_ff_shexp : g.n_ff;
+        uint8_t* const sh_p = (uint8_t*) sh_scratch_;
+        const uint64_t sh_a = ((uint64_t) sh_ff * 4 + 15) & ~15ull;
+        const uint64_t sh_q0 = ((uint64_t) (sh_ff / 32) * 34 + 15) & ~15ull;
+        const uint64_t sh_qk = ((uint64_t) (sh_ff / 256) * 292 + 15) & ~15ull;
+        float* const sh_gate = (float*) sh_p;
+        float* const sh_up = (float*) (sh_p + sh_a);
+        float* const sh_g = (float*) (sh_p + sh_a * 2 + sh_q0 + sh_qk);
+        const bool use_sh_multi = mtp_shared_multi_on();
+        const bool defer_sh_gate =
+            use_sh_multi && native_moe_combine_enabled() && shared_expert_native_bf16_enabled() && K >= 1 && K <= 15;
         auto shared_rows = [&]() {
-            for (int t = 0; t < T; ++t) {
-                if (need_bf16_x) f32_to_bf16_bulk(mixed_ + t * N, x_bf16_, N, sh_cs);
-                shared_expert(nullptr, nullptr, x_bf16_, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr,
-                              none, nullptr, nullptr, nullptr, bf16("mlp.shared_expert_gate.weight"), sh_scratch_,
-                              shared_ + t * N, N, sh_ff, 32, sh_cs, mixed_ + t * N, &nsw);
+            if (use_sh_multi) {
+                if (need_bf16_x) f32_to_bf16_bulk(mixed_, x_bf16_, (int64_t) T * N, sh_cs);
+                if (defer_sh_gate)
+                    bf16_gemv_fp32_mmvf(mixed_, bf16("mlp.shared_expert_gate.weight"), sh_g, (int) N, 1, sh_cs);
+                shared_expert_multi(T, mixed_, x_bf16_, nsw, bf16("mlp.shared_expert_gate.weight"), sh_gate, sh_up,
+                                    sh_g, shared_, N, sh_ff, sh_cs, sh_x_q8_1, (defer_sh_gate ? 1 : 0) | 2);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    if (need_bf16_x) f32_to_bf16_bulk(mixed_ + t * N, x_bf16_, N, sh_cs);
+                    shared_expert(nullptr, nullptr, x_bf16_, none, nullptr, nullptr, nullptr, none, nullptr, nullptr,
+                                  nullptr, none, nullptr, nullptr, nullptr, bf16("mlp.shared_expert_gate.weight"),
+                                  sh_scratch_, shared_ + t * N, N, sh_ff, 32, sh_cs, mixed_ + t * N, &nsw);
+                }
             }
         };
         if (branch_on) {
@@ -2598,61 +2714,96 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
         // one top-k over all rows - each row bitwise the single-token call) and combines in one.
-        // Uses native_router_topk for any supported (n_expert, K) pair (512/10 Flash-Next and 256/8 Qwen4-35B-A3B).
+        // Uses native_router_topk_plan on CUDA when all experts are resident (always true for MTP) and no residency
+        // override is active, collapsing topk + moe_group_resident into one 0-ULP 1-CTA launch.
+        const bool has_rr = (rr_res_ != nullptr && rr_margin_ > 0.0f);
         const bool fast_router = native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K);
-        if (T > 1 && fast_router) {
-            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
-            native_router_topk(logits_, ids_, w_, (int) g.n_expert, (int) K, T, cs);
-        } else {
-        for (int t = 0; t < T; ++t) {
-            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            if (fast_router) native_router_topk(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, 1, cs);
-            else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
-        }
-        }
-        if (rr_res_ != nullptr && rr_margin_ > 0.0f) {
-            if (g.n_expert == 512 && K == 10) {
-                try {
-                    native_route_resident(logits_, ids_, w_, rr_res_, T, rr_margin_, rr_lo_, rr_hi_, nullptr, cs);
-                } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
-            } else if (T == 1 && native_router_topk_supported((int) g.n_expert, (int) K) &&
-                       g.n_expert < 512 && K < 10 && g.n_expert + (10 - K) <= 512) {
-                const int eff_lo = std::max(0, rr_lo_);
-                const int eff_hi = std::min(rr_hi_, (int) K - 1);
-                if (eff_lo <= eff_hi) {
-                    const RrPadBuf pad = rr_pad_get(this);
-                    if (pad.base != nullptr) {
-                        try {
-                            if (cudaMemcpyAsync(pad.logits, logits_, (size_t) g.n_expert * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
-                                cudaMemcpyAsync(pad.res, rr_res_, (size_t) g.n_expert * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
-                                cudaMemcpyAsync(pad.ids, ids_, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
-                                cudaMemcpyAsync(pad.w, w_, (size_t) K * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
-                                err = "mtp route-resident: staging copy failed";
-                                return false;
-                            }
-                            native_route_resident(pad.logits, pad.ids, pad.w, pad.res, T, rr_margin_, eff_lo, eff_hi, nullptr, cs);
-                            if (cudaMemcpyAsync(ids_, pad.ids, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
-                                cudaMemcpyAsync(w_, pad.w, (size_t) K * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
-                                err = "mtp route-resident: writeback copy failed";
-                                return false;
-                            }
-                        } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
+        const bool use_fused_router_plan =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            mtp_fuse_router_plan_on() && !has_rr && native_router_enabled() &&
+            native_router_topk_plan_supported((int) g.n_expert, (int) K) &&
+            res_ident_ != nullptr && plan_ != nullptr;
+#else
+            false;
+#endif
+        unsigned long long* e_ptr = grp_ptr_;
+        int32_t* e_start = grp_start_;
+        int32_t* e_counts = grp_counts_;
+        int32_t* e_dst = hit_dst_;
+        int32_t* e_tok = hit_slot_;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (use_fused_router_plan) {
+            if (T > 1)
+                bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N,
+                                          (int) g.n_expert, T, cs);
+            else
+                bf16_gemv_fp32_mmvf(mixed_, bf16("mlp.gate.weight"), logits_, (int) N, (int) g.n_expert, cs);
+            native_router_topk_plan(logits_, ids_, w_, (int) g.n_expert, (int) K, T, res_ident_, experts_, nullptr,
+                                    (long long) blob_bytes_, plan_, (long long) (T * K), cs, nullptr);
+            mtp_plan_unpack(plan_, (int64_t) (T * K), e_ptr, e_start, e_counts, e_dst, e_tok);
+            g_mp.stamp(9, cs);
+        } else
+#endif
+        {
+            if (T > 1 && fast_router) {
+                bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N,
+                                          (int) g.n_expert, T, cs);
+                native_router_topk(logits_, ids_, w_, (int) g.n_expert, (int) K, T, cs);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N,
+                                        (int) g.n_expert, cs);
+                    if (fast_router)
+                        native_router_topk(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert,
+                                           (int) K, 1, cs);
+                    else
+                        router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K,
+                                     cs);
+                }
+            }
+            if (has_rr) {
+                if (g.n_expert == 512 && K == 10) {
+                    try {
+                        native_route_resident(logits_, ids_, w_, rr_res_, T, rr_margin_, rr_lo_, rr_hi_, nullptr, cs);
+                    } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
+                } else if (T == 1 && native_router_topk_supported((int) g.n_expert, (int) K) &&
+                           g.n_expert < 512 && K < 10 && g.n_expert + (10 - K) <= 512) {
+                    const int eff_lo = std::max(0, rr_lo_);
+                    const int eff_hi = std::min(rr_hi_, (int) K - 1);
+                    if (eff_lo <= eff_hi) {
+                        const RrPadBuf pad = rr_pad_get(this);
+                        if (pad.base != nullptr) {
+                            try {
+                                if (cudaMemcpyAsync(pad.logits, logits_, (size_t) g.n_expert * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+                                    cudaMemcpyAsync(pad.res, rr_res_, (size_t) g.n_expert * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+                                    cudaMemcpyAsync(pad.ids, ids_, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+                                    cudaMemcpyAsync(pad.w, w_, (size_t) K * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                                    err = "mtp route-resident: staging copy failed";
+                                    return false;
+                                }
+                                native_route_resident(pad.logits, pad.ids, pad.w, pad.res, T, rr_margin_, eff_lo, eff_hi, nullptr, cs);
+                                if (cudaMemcpyAsync(ids_, pad.ids, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+                                    cudaMemcpyAsync(w_, pad.w, (size_t) K * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                                    err = "mtp route-resident: writeback copy failed";
+                                    return false;
+                                }
+                            } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
+                        }
                     }
                 }
             }
+            g_mp.stamp(9, cs);
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) blob_bytes_, grp_ptr_,
+                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
         }
-        g_mp.stamp(9, cs);
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) blob_bytes_, grp_ptr_,
-                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-        if (exp_fmt_ == 8) {   // DRAFT-QUANT: native draft experts (the main model's grouped kernel, q8_1 activations)
+        if (exp_fmt_ == 8) {   // DRAFT-QUANT: native draft experts (reuses nat_xq_ quantized once before sh_fork_)
             const strata::kernels::NativeExpertLayout& nl = nat_l_;
-            strata::kernels::quantize_q8_1_rows(mixed_, (int64_t) T, (int64_t) N, nat_xq_, cs);
-            strata::kernels::native_expert_grouped(nl, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K,
+            strata::kernels::native_expert_grouped(nl, e_ptr, e_start, e_counts, e_dst, e_tok, (int64_t) T * K,
                                                    (int64_t) T * K, nat_xq_, nat_scratch_, parts_, cs);
         } else {
-        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                       hit_xs_, hit_scratch_, parts_, cs);
+            quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+            moe_grouped_s2(e_ptr, e_start, e_counts, e_dst, e_tok, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+                           hit_xs_, hit_scratch_, parts_, cs);
         }
         g_mp.stamp(10, cs);
         if (branch_on) {
@@ -2665,18 +2816,25 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             const char* v = std::getenv("STRATA_NO_MULTI_GR");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
-        for (int t = 0; t < T; ++t) {
-            if (!(T > 1 && native_moe_combine_enabled())) {
-                if (native_moe_combine_enabled())
-                    native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
-                else
-                    moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
-            }
+        if (defer_sh_gate) {
+            native_moe_combine_multi_hits_gated(parts_, w_, shared_, sh_g, y_, N, K, T, cs);
             if (!fuse_head_gr && no_multi_gr)
-                gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);
+                for (int t = 0; t < T; ++t)
+                    gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                if (!(T > 1 && native_moe_combine_enabled())) {
+                    if (native_moe_combine_enabled())
+                        native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
+                    else
+                        moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
+                }
+                if (!fuse_head_gr && no_multi_gr)
+                    gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);
+            }
+            if (T > 1 && native_moe_combine_enabled())
+                native_moe_combine_multi(parts_, w_, shared_, y_, N, K, T, cs);
         }
-        if (T > 1 && native_moe_combine_enabled())
-            native_moe_combine_multi(parts_, w_, shared_, y_, N, K, T, cs);
         // #783 PR-g (stuchapin909): the T residual writes in one launch (each token's R, block output and injection are
         // its own, so doing them after the loop changes nothing)
         if (!fuse_head_gr && !no_multi_gr)
@@ -2756,9 +2914,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             sp.temperature = 0.0f;
             sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
         }
-        if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
-        else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
-        if (has_dvocab) map_ids(out_ids_, dvocab_, T, cs);
+        if (!skip_prob_rec_) {
+            if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
+            else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
+        }
+        if (has_dvocab && !map_in_select_rec_) map_ids(out_ids_, dvocab_, T, cs);
         g_mp.stamp(15, cs);
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
@@ -2768,6 +2928,27 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
 }
 
 namespace {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+bool graph_leaf_nodes(cudaGraph_t g, std::vector<cudaGraphNode_t>& leaves) {
+    leaves.clear();
+    size_t nn = 0;
+    if (cudaGraphGetNodes(g, nullptr, &nn) != cudaSuccess) return false;
+    if (nn == 0) return true;
+    std::vector<cudaGraphNode_t> nodes(nn);
+    if (cudaGraphGetNodes(g, nodes.data(), &nn) != cudaSuccess) return false;
+    for (size_t i = 0; i < nn; ++i) {
+        size_t ndep = 0;
+#if CUDART_VERSION >= 13000
+        if (cudaGraphNodeGetDependentNodes(nodes[i], nullptr, nullptr, &ndep) != cudaSuccess) return false;
+#else
+        if (cudaGraphNodeGetDependentNodes(nodes[i], nullptr, &ndep) != cudaSuccess) return false;
+#endif
+        if (ndep == 0) leaves.push_back(nodes[i]);
+    }
+    return true;
+}
+#endif
+
 bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
@@ -2796,9 +2977,10 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    copy_i32_from_mapped(tok_, m_tok_, T, cs_);
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
+    const MappedCopy in[4] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) T * 4},
+                              {pos_, m_pos_, (int64_t) T * g_->n_head},
+                              {kpos_, m_kpos_, (int64_t) T * g_->n_head_kv}};
+    copy_from_mapped_multi(in, 4, cs_);
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
     return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
 }
@@ -2825,13 +3007,19 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     // a's intermediates copied to row 0, at the cell the host staged in step row 2*max_t - 1; the draft chain is
     // one graph per step (`capture_step`) so the host can stop it when a draft is unlikely
     const int ra = 2 * max_t_ - 1;
-    const int64_t N = g_->n_embd, NH = g_->n_head;
-    // the draft round's seven inputs in one launch (STRATA_MTP_MULTI_COPY=0 keeps the separate copies)
-    const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
-                              {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
-                              {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
-    copy_from_mapped_multi(in, 7, cs_);
+    const int64_t N = g_->n_embd, NH = g_->n_head, NKV = g_->n_head_kv;
+    // the draft round's eight inputs in one launch (STRATA_MTP_MULTI_COPY=0 keeps the separate copies)
+    const MappedCopy in[8] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
+                              {kpos_, m_kpos_, (int64_t) 2 * T * NKV}, {row_, m_row_, 2}, {Rin_, window_R_, T * HCN},
+                              {step_ + ra * 4, m_step_ + ra * 4, 4}, {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
+    copy_from_mapped_multi(in, 8, cs_);
     ok = record_front(T, 0, cs_, err);
+    const bool fold_map =
+#if !defined(STRATA_GPU_METAL)
+        !coupled;
+#else
+        false;
+#endif
     if (ok) {
         if (T > 1) {
             copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
@@ -2839,10 +3027,20 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;
+        skip_prob_rec_ = false;
+        map_in_select_rec_ = fold_map;
         ok = record_rest(ra, cs_, err);
         coupled_rec_ = false;
+        map_in_select_rec_ = false;
     }
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
+    if (ok) {
+#if !defined(STRATA_GPU_METAL)
+        if (fold_map)
+            mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_, dvocab_);
+        else
+#endif
+            mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
+    }
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
@@ -2862,12 +3060,28 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
                               {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
     copy_from_mapped_multi(in, 2, cs_);
+    const bool fold_map =
+#if !defined(STRATA_GPU_METAL)
+        !coupled;
+#else
+        false;
+#endif
     coupled_rec_ = coupled;
     coupled_j_ = j;
+    skip_prob_rec_ = false;
+    map_in_select_rec_ = fold_map;
     g_mp.base = j < kMpGraphs ? j : -1;
     bool ok = record_forward(1, row, cs_, err);
     coupled_rec_ = false;
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+    map_in_select_rec_ = false;
+    if (ok) {
+#if !defined(STRATA_GPU_METAL)
+        if (fold_map)
+            mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_, dvocab_);
+        else
+#endif
+            mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+    }
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
@@ -2875,35 +3089,153 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
 }
 
 // Single-launch chained graph (STRATA_MTP_CHAIN_GRAPH=1): catch-up over T rows + `steps` greedy draft steps
-// (0..steps-1) captured back-to-back in ONE CUDA graph.  All step/pos rows (0..T-1 catch-up, ra = 2*max_t_-1
-// draft 0, and max_t_+j-1 steps 1..steps-1) are disjoint and staged in a single 5-entry copy_from_mapped_multi.
-// Each step writes its (m_prob_[j], m_out_[j]) to mapped host memory via mtp_select with __threadfence_system(),
-// so host-side min_p / chain_rule_ truncation and PLE prefetching remain 100% bit-exact identical to per-step launches.
-bool MtpDrafter::capture_chain(int T, int steps, std::string& err) {
+// (0..steps-1) captured back-to-back in ONE CUDA graph.  All step/pos/kpos rows (0..T-1 catch-up, ra = 2*max_t_-1
+// draft 0, and max_t_+j-1 steps 1..steps-1) are disjoint and staged in a single 6-entry copy_from_mapped_multi.
+// When `need_prob == false` (!has_gate && probs == nullptr), omits row_top_prob_split completely; when `need_prob == true`
+// on CUDA >= 12.4 (STRATA_MTP_COND_GRAPH=1), wraps steps 1..steps-1 in nested cudaGraphNodeTypeConditional (If) nodes
+// keyed on `*m_min_p_` so early-stopped rounds skip unused draft steps on the GPU.
+bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& err) {
     if (T < 1 || T > max_t_ || steps < 2 || steps > kMaxChainGraphSteps) {
         err = "mtp: chain graph arguments out of range";
         return false;
     }
-    cudaGraphExec_t& exec = chain_exec_[T][steps];
+    cudaGraphExec_t& exec = need_prob ? chain_exec_[T][steps] : chain_exec_noprob_[T][steps];
     if (exec) return true;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
-    const int64_t N = g_->n_embd, NH = g_->n_head;
+    const int64_t N = g_->n_embd, NH = g_->n_head, NKV = g_->n_head_kv;
     const int ra = 2 * max_t_ - 1;
     g_mp.init();   // (its allocation before the capture)
+    const MappedCopy in[6] = {
+        {tok_, m_tok_, T},
+        {step_, m_step_, (int64_t) 2 * max_t_ * 4},
+        {pos_, m_pos_, (int64_t) 2 * max_t_ * NH},
+        {kpos_, m_kpos_, (int64_t) 2 * max_t_ * NKV},
+        {row_, m_row_, 2},
+        {Rin_, window_R_, T * HCN},
+    };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    if (need_prob && mtp_cond_graph_on() && cond_graph_ok_ && m_min_p_ != nullptr) {
+        cudaGraph_t root_graph = nullptr;
+        cudaGraphConditionalHandle cond_h[kMaxChainGraphSteps] = {};
+        bool cond_setup_ok = cudaGraphCreate(&root_graph, 0) == cudaSuccess;
+        for (int j = 1; cond_setup_ok && j < steps; ++j) {
+            if (cudaGraphConditionalHandleCreate(&cond_h[j], root_graph, 0u, cudaGraphCondAssignDefault) != cudaSuccess)
+                cond_setup_ok = false;
+        }
+        if (cond_setup_ok) {
+            bool rec_ok = true;
+            cudaGraph_t captured = nullptr;
+            if (cudaStreamBeginCaptureToGraph(cs_, root_graph, nullptr, nullptr, 0,
+                                              cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                cond_setup_ok = false;
+            } else {
+                g_mp.base = 0;
+                copy_from_mapped_multi(in, 6, cs_);
+                rec_ok = record_front(T, 0, cs_, err);
+                if (rec_ok) {
+                    if (T > 1) {
+                        copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
+                        native_quantize_q8_1(mixed_, xq_, (int) N, 1, cs_);
+                    }
+                    coupled_rec_ = false;
+                    coupled_j_ = 0;
+                    skip_prob_rec_ = false;
+                    map_in_select_rec_ = true;
+                    rec_ok = record_rest(ra, cs_, err);
+                    map_in_select_rec_ = false;
+                }
+                if (rec_ok)
+                    mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_, dvocab_,
+                               (unsigned long long) cond_h[1], m_min_p_);
+                if (rec_ok) g_mp.stamp(16, cs_);
+                if (cudaStreamEndCapture(cs_, &captured) != cudaSuccess) cond_setup_ok = false;
+                g_mp.base = -1;
+            }
+            if (!rec_ok) {
+                if (root_graph) cudaGraphDestroy(root_graph);
+                return false;
+            }
+            cudaGraph_t parent_graph = root_graph;
+            std::vector<cudaGraphNode_t> leaves;
+            for (int j = 1; cond_setup_ok && j < steps; ++j) {
+                if (!graph_leaf_nodes(parent_graph, leaves)) { cond_setup_ok = false; break; }
+                cudaGraphNodeParams np{};
+                np.type = cudaGraphNodeTypeConditional;
+                np.conditional.handle = cond_h[j];
+                np.conditional.type = cudaGraphCondTypeIf;
+                np.conditional.size = 1;
+                cudaGraphNode_t cnode = nullptr;
+                if (cudaGraphAddNode(&cnode, parent_graph, leaves.empty() ? nullptr : leaves.data(), nullptr,
+                                     leaves.size(), &np) != cudaSuccess ||
+                    np.conditional.phGraph_out == nullptr || np.conditional.phGraph_out[0] == nullptr) {
+                    cond_setup_ok = false;
+                    break;
+                }
+                cudaGraph_t body = np.conditional.phGraph_out[0];
+                if (cudaStreamBeginCaptureToGraph(cs_, body, nullptr, nullptr, 0,
+                                                  cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                    cond_setup_ok = false;
+                    break;
+                }
+                const int row = max_t_ + j - 1;
+                coupled_rec_ = false;
+                coupled_j_ = j;
+                skip_prob_rec_ = false;
+                map_in_select_rec_ = true;
+                g_mp.base = j < kMpGraphs ? j : -1;
+                rec_ok = record_forward(1, row, cs_, err);
+                map_in_select_rec_ = false;
+                if (rec_ok) {
+                    const bool last = (j + 1 == steps);
+                    mtp_select(last ? nullptr : R_, last ? 0 : HCN, out_ids_, row_ + 1, last ? nullptr : Rin_,
+                               last ? nullptr : tok_, m_out_, j, cs_, probs_, m_prob_, dvocab_,
+                               last ? 0ull : (unsigned long long) cond_h[j + 1], last ? nullptr : m_min_p_);
+                }
+                if (rec_ok) g_mp.stamp(16, cs_);
+                if (cudaStreamEndCapture(cs_, &captured) != cudaSuccess) cond_setup_ok = false;
+                g_mp.base = -1;
+                if (!rec_ok) {
+                    if (root_graph) cudaGraphDestroy(root_graph);
+                    return false;
+                }
+                parent_graph = body;
+            }
+            if (cond_setup_ok) {
+                cudaGraphExec_t got = nullptr;
+                const cudaError_t ie = cudaGraphInstantiate(&got, root_graph, 0);
+                if (ie == cudaSuccess) {
+                    exec = got;
+                    chain_exec_cond_[T][steps] = true;
+                    char what[64];
+                    std::snprintf(what, sizeof(what), "chain-cond (T=%d, steps=%d)", T, steps);
+                    mtp_list_nodes(root_graph, what);
+                    cudaGraphDestroy(root_graph);
+                    if (cudaGraphUpload(exec, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
+                        (void) cudaGetLastError();
+                    return true;
+                }
+            }
+        }
+        if (root_graph) cudaGraphDestroy(root_graph);
+        const cudaError_t ce = cudaGetLastError();
+        cond_graph_ok_ = false;
+        std::fprintf(stderr, "strata mtp: conditional chain graph unavailable (%s); falling back to unconditional chain\n",
+                     ce != cudaSuccess ? cudaGetErrorString(ce) : "unsupported");
+    }
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp: begin capture";
         return false;
     }
     g_mp.base = 0;
-    const MappedCopy in[5] = {
-        {tok_, m_tok_, T},
-        {step_, m_step_, (int64_t) 2 * max_t_ * 4},
-        {pos_, m_pos_, (int64_t) 2 * max_t_ * NH},
-        {row_, m_row_, 2},
-        {Rin_, window_R_, T * HCN},
-    };
-    copy_from_mapped_multi(in, 5, cs_);
+    copy_from_mapped_multi(in, 6, cs_);
+    const bool fold_map =
+#if !defined(STRATA_GPU_METAL)
+        true;
+#else
+        false;
+#endif
     bool ok = record_front(T, 0, cs_, err);
     if (ok) {
         if (T > 1) {
@@ -2912,22 +3244,49 @@ bool MtpDrafter::capture_chain(int T, int steps, std::string& err) {
         }
         coupled_rec_ = false;
         coupled_j_ = 0;
+        skip_prob_rec_ = !need_prob;
+        map_in_select_rec_ = fold_map;
         ok = record_rest(ra, cs_, err);
+        skip_prob_rec_ = false;
+        map_in_select_rec_ = false;
     }
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
+    if (ok) {
+        const float* const p_src = need_prob ? probs_ : nullptr;
+        float* const p_dst = need_prob ? m_prob_ : nullptr;
+#if !defined(STRATA_GPU_METAL)
+        mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, p_src, p_dst, dvocab_);
+#else
+        mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, p_src, p_dst);
+#endif
+    }
     if (ok) g_mp.stamp(16, cs_);
     for (int j = 1; ok && j < steps; ++j) {
         const int row = max_t_ + j - 1;
         coupled_rec_ = false;
         coupled_j_ = j;
+        skip_prob_rec_ = !need_prob;
+        map_in_select_rec_ = fold_map;
         g_mp.base = j < kMpGraphs ? j : -1;
         ok = record_forward(1, row, cs_, err);
-        if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+        skip_prob_rec_ = false;
+        map_in_select_rec_ = false;
+        if (ok) {
+            const bool last = (j + 1 == steps);
+            const float* const p_src = need_prob ? probs_ : nullptr;
+            float* const p_dst = need_prob ? m_prob_ : nullptr;
+#if !defined(STRATA_GPU_METAL)
+            mtp_select(last ? nullptr : R_, last ? 0 : HCN, out_ids_, row_ + 1, last ? nullptr : Rin_,
+                       last ? nullptr : tok_, m_out_, j, cs_, p_src, p_dst, dvocab_);
+#else
+            mtp_select(last ? nullptr : R_, last ? 0 : HCN, out_ids_, row_ + 1, last ? nullptr : Rin_,
+                       last ? nullptr : tok_, m_out_, j, cs_, p_src, p_dst);
+#endif
+        }
         if (ok) g_mp.stamp(16, cs_);
     }
     g_mp.base = -1;
-    char what[40];
-    std::snprintf(what, sizeof(what), "chain (T=%d, steps=%d)", T, steps);
+    char what[56];
+    std::snprintf(what, sizeof(what), "chain%s (T=%d, steps=%d)", need_prob ? "" : "-noprob", T, steps);
     return finish_capture(cs_, ok, exec, what, err);
 }
 
@@ -2943,7 +3302,7 @@ void MtpDrafter::kv_restore(int64_t upto) {
 
 bool MtpDrafter::prepare_prefill(std::string& err) {
     const OnDevice on_device(device_);
-    const int64_t per_row = 1 + 4 + g_->n_head;
+    const int64_t per_row = 1 + 4 + g_->n_head + g_->n_head_kv;
     if (pf_cap_ < (int64_t) max_t_ * per_row) {
         if (pf_dev_) cudaFree(pf_dev_);
         pf_dev_ = nullptr;
@@ -2980,7 +3339,7 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
         return true;
     }
     if (!prepare_prefill(err)) return false;
-    const int64_t per_row = 1 + 4 + g_->n_head;
+    const int64_t per_row = 1 + 4 + g_->n_head + g_->n_head_kv;
     if (n <= 0) return true;
     // the records' pinned upload slots too (#1996's ring grows a slot at its first larger upload: a pinned free and
     // allocation, which take the driver's lock)
@@ -3021,7 +3380,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     // 32768, mixed load (chats, 32K and 7K prompts, deep follow-ups): E-4 hung in the first round on 2 of 2 tries,
     // the old loop ran 30 of 30 rounds clean, prompt speed unchanged.
     const bool per_group_sync = prefill_per_group_sync();
-    const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
+    const int64_t NHp = g_->n_head, NKVp = g_->n_head_kv, per_row = 1 + 4 + NHp + NKVp;
     if (!per_group_sync && n > 0) {
         if (pf_cap_ < n * per_row) {
             if (pf_dev_) cudaFree(pf_dev_);
@@ -3037,6 +3396,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         int32_t* tk = rec.data();
         int32_t* stp = tk + n;
         int32_t* ps = stp + 4 * n;
+        int32_t* kps = ps + NHp * n;
         const int64_t idx_blk = g_->idx_block > 0 ? g_->idx_block : 4;
         for (int64_t i = 0; i < n; ++i) {
             const int64_t cell = cell0 + i;
@@ -3046,6 +3406,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             stp[i * 4 + 2] = (int32_t) ((cell + 1) / idx_blk);
             stp[i * 4 + 3] = (int32_t) (cell + 1);
             for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
+            for (int64_t h = 0; h < NKVp; ++h) kps[i * NKVp + h] = (int32_t) cell;
         }
         if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != cudaSuccess) {
             err = "mtp prefill: the input records upload failed";
@@ -3054,6 +3415,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         const int32_t* d_tk = pf_dev_;
         const int32_t* d_stp = d_tk + n;
         const int32_t* d_ps = d_stp + 4 * n;
+        const int32_t* d_kps = d_ps + NHp * n;
         for (int64_t c = 0; c < n; c += max_t_) {
             const int T = (int) std::min<int64_t>(max_t_, n - c);
             if (cell0 + c + T <= first_needed) continue;
@@ -3061,6 +3423,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                cudaMemcpyAsync(kpos_, d_kps + c * NKVp, (size_t) (T * NKVp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 copy_peer_or_d2d_async(Rin_, device_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cs_) != cudaSuccess ||
                 cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
@@ -3092,6 +3455,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             h_step_[t * 4 + 2] = (int32_t) ((cell + 1) / idx_blk);
             h_step_[t * 4 + 3] = (int32_t) (cell + 1);
             for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
+            for (int64_t h = 0; h < NKVp; ++h) h_kpos_[t * NKVp + h] = (int32_t) cell;
         }
         if (copy_peer_or_d2d_async(Rin_, device_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cs_) != cudaSuccess ||
             cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess ||
@@ -3166,17 +3530,19 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
     const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
+    const bool has_gate = (min_p > 0.0f) || (bool) chain_rule_;
+    const bool need_prob = has_gate || (probs != nullptr);
     const bool use_chain_graph = mtp_chain_graph_on() && !cp && !force_on_ && !top2_env() &&
                                  max_steps >= 2 && max_steps <= kMaxChainGraphSteps;
     if (use_chain_graph) {
-        if (!capture_chain(T, max_steps, err)) return false;
+        if (!capture_chain(T, max_steps, need_prob, err)) return false;
     } else {
         if (!capture_round(T, cp, err)) return false;
         for (int j = 1; j < max_steps; ++j)
             if (!capture_step(j, cp, err)) return false;
     }
     const Clock::time_point t0 = Clock::now();
-    const int64_t NH = g_->n_head;
+    const int64_t NH = g_->n_head, NKV = g_->n_head_kv;
     const int64_t idx_blk = g_->idx_block > 0 ? g_->idx_block : 4;
     auto put = [&](int row, int64_t cell) {
         h_step_[row * 4 + 0] = (int32_t) cell;
@@ -3184,6 +3550,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / idx_blk);
         h_step_[row * 4 + 3] = (int32_t) (cell + 1);
         for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+        for (int64_t h = 0; h < NKV; ++h) h_kpos_[row * NKV + h] = (int32_t) cell;
     };
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
@@ -3195,6 +3562,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
     h_row_[0] = a;
     h_row_[1] = 0;
+    // Conservative GPU early-exit floor: exact min_p when min_p decides, 0.0f when chain_rule_ decides
+    // (so GPU conditional never stops earlier than host chain_rule_ would).
+    if (h_min_p_ != nullptr) *(volatile float*) h_min_p_ = (!chain_rule_ && min_p > 0.0f) ? min_p : 0.0f;
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (n_dvocab_cap_ > 0) {
@@ -3233,17 +3603,17 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         strata_load_fence();   // the token was seen: its probability is read after it (a no-op on x86)
     };
     if (use_chain_graph) {
-        // Single-launch chained graph: 1 cudaGraphLaunch + 1 WDDM flush (cudaStreamQuery) + 1 sync for all
-        // `max_steps` drafts.  KV cells p+a+1..p+a+max_steps-1 are always overwritten by the next verify round's
-        // catch-up (cells >= p+a+1) before being read, so truncating drafts[0..n) on host with the exact
-        // chain_rule_ / min_p predicate is 100% bit-exact identical to per-step launches.
-        const bool has_gate = (min_p > 0.0f) || (bool) chain_rule_;
+        // Single-launch chained graph: 1 cudaGraphLaunch + 1 WDDM flush (cudaStreamQuery) + 1 sync for up to
+        // `max_steps` drafts.  When need_prob == false, uses chain_exec_noprob_ (omits row_top_prob_split).
+        // When need_prob == true on CUDA >= 12.4 (STRATA_MTP_COND_GRAPH=1), conditional graph nodes skip unused
+        // steps on the GPU whenever prob < min_p, while host still applies exact chain_rule_ / min_p truncation.
         g_dt.init();
         const bool dt = has_gate && g_dt.on;
         if (dt) g_dt.pre_ms += hms(t0);
         if (dt) cudaEventRecord(g_dt.eb[0], cs_);
         Clock::time_point tl = Clock::now();
-        if (cudaGraphLaunch(chain_exec_[T][max_steps], cs_) != cudaSuccess) {
+        cudaGraphExec_t chain_exec = need_prob ? chain_exec_[T][max_steps] : chain_exec_noprob_[T][max_steps];
+        if (cudaGraphLaunch(chain_exec, cs_) != cudaSuccess) {
             err = std::string("mtp draft chain: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -3308,7 +3678,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 if (g_dt.rounds % 300 == 0) g_dt.report();
             }
             if (g_mp.on) {
-                g_mp.collect(max_steps);
+                g_mp.collect(chain_exec_cond_[T][max_steps] ? n : max_steps);
                 if (g_mp.n[0] % 300 == 0) g_mp.report();
             }
         }
@@ -3486,7 +3856,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     for (int j = 1; j < n_out; ++j)
         if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
     const Clock::time_point t0 = Clock::now();
-    const int64_t NH = g_->n_head;
+    const int64_t NH = g_->n_head, NKV = g_->n_head_kv;
     const int64_t idx_blk = g_->idx_block > 0 ? g_->idx_block : 4;
     auto put = [&](int row, int64_t cell) {
         h_step_[row * 4 + 0] = (int32_t) cell;
@@ -3494,6 +3864,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / idx_blk);
         h_step_[row * 4 + 3] = (int32_t) (cell + 1);
         for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+        for (int64_t h = 0; h < NKV; ++h) h_kpos_[row * NKV + h] = (int32_t) cell;
     };
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
@@ -3736,6 +4107,7 @@ void MtpDrafter::free_batch_arena() {
     if (ba_.h_tok) cudaFreeHost(ba_.h_tok);
     if (ba_.h_step) cudaFreeHost(ba_.h_step);
     if (ba_.h_pos) cudaFreeHost(ba_.h_pos);
+    if (ba_.h_kpos) cudaFreeHost(ba_.h_kpos);
     if (ba_.h_out) cudaFreeHost(ba_.h_out);
     if (ba_.h_prob) cudaFreeHost(ba_.h_prob);
 #endif
@@ -3770,6 +4142,7 @@ bool MtpDrafter::ensure_batch_arena(std::string& err) {
         ba_.tok = b.take<int32_t>(B);
         ba_.step = b.take<int32_t>(B * 4);
         ba_.pos = b.take<int32_t>(B * NH);
+        ba_.kpos = b.take<int32_t>(B * NKV);
         ba_.out_ids = b.take<int32_t>(B + 4);
         ba_.Rin = b.take<float>(B * HC * N);
         ba_.R = b.take<float>(B * HC * N);
@@ -3811,6 +4184,7 @@ bool MtpDrafter::ensure_batch_arena(std::string& err) {
         ba_.grp_ptr = b.take<unsigned long long>(B * K);
         ba_.grp_start = b.take<int32_t>(B * K + 1);
         ba_.grp_counts = b.take<int32_t>(4);
+        ba_.plan = b.take<int32_t>((uint64_t) mtp_plan_words((int64_t) (B * K)));
         if (exp_fmt_ == 8) {
             ba_.nat_xq = b.take<uint8_t>(B * (N / 32) * 36);
             ba_.nat_scratch = b.take<uint8_t>(strata::kernels::native_expert_scratch_bytes((int64_t) (B * K), g.n_ff));
@@ -3850,6 +4224,7 @@ bool MtpDrafter::ensure_batch_arena(std::string& err) {
         cudaHostAlloc((void**) &ba_.h_tok, (size_t) B * sizeof(int32_t), hflags) != cudaSuccess ||
         cudaHostAlloc((void**) &ba_.h_step, (size_t) (B * 4) * sizeof(int32_t), hflags) != cudaSuccess ||
         cudaHostAlloc((void**) &ba_.h_pos, (size_t) (B * NH) * sizeof(int32_t), hflags) != cudaSuccess ||
+        cudaHostAlloc((void**) &ba_.h_kpos, (size_t) (B * NKV) * sizeof(int32_t), hflags) != cudaSuccess ||
         cudaHostAlloc((void**) &ba_.h_out, (size_t) (B + 4) * sizeof(int32_t), hflags) != cudaSuccess ||
         cudaHostAlloc((void**) &ba_.h_prob, (size_t) (B + 4) * sizeof(float), hflags) != cudaSuccess) {
         err = "mtp draft_batch: pinned host staging allocation failed";
@@ -3896,10 +4271,12 @@ bool MtpDrafter::batch_front_kv(int B, MtpDrafter* const* slot_ptrs, const float
         ba_.h_step[i * 4 + 2] = (int32_t) ((cell + 1) / idx_blk);
         ba_.h_step[i * 4 + 3] = (int32_t) (cell + 1);
         for (int64_t h = 0; h < NH; ++h) ba_.h_pos[i * NH + h] = (int32_t) cell;
+        for (int64_t h = 0; h < NKV; ++h) ba_.h_kpos[i * NKV + h] = (int32_t) cell;
     }
     if (cudaMemcpyAsync(ba_.tok, ba_.h_tok, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
         cudaMemcpyAsync(ba_.step, ba_.h_step, (size_t) (B * 4) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
         cudaMemcpyAsync(ba_.pos, ba_.h_pos, (size_t) (B * NH) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+        cudaMemcpyAsync(ba_.kpos, ba_.h_kpos, (size_t) (B * NKV) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
         cudaEventRecord(ba_.ev_h2d, cs_) != cudaSuccess) {
         err = "mtp draft_batch: H2D metadata upload failed";
         return false;
@@ -3997,9 +4374,9 @@ bool MtpDrafter::batch_front_kv(int B, MtpDrafter* const* slot_ptrs, const float
 
         // ---- K norm + RoPE + batched per-slot KV append
         const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
-        if (B == 1 && fuse_nr) {
-            native_qsa_rms_norm_rope(ba_.kcur, (int) HD, f32("self_attn.k_norm.weight"), ba_.kcur, (int) NKV, (int) HD,
-                                     (int) s.n_rot, EPS, rope_scaling(), ba_.pos, cs_);
+        if (fuse_nr) {
+            native_qsa_rms_norm_rope(ba_.kcur, (int) HD, f32("self_attn.k_norm.weight"), ba_.kcur, (int) (B * NKV), (int) HD,
+                                     (int) s.n_rot, EPS, rope_scaling(), B == 1 ? ba_.pos : ba_.kpos, cs_);
         } else {
             native_qsa_rms_norm_weighted(ba_.kcur, f32("self_attn.k_norm.weight"), ba_.kcur, (int) HD, (int) (B * NKV), EPS, cs_);
             for (int t = 0; t < B; ++t) {
@@ -4237,6 +4614,7 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
             }
 
             // ---- MLP hyper-connection (batched over all B slots)
+            bool q8_mlp_b = false;
             if (fused_gr_ok) {
                 FusedGrArgs fa[kFusedGrMaxT];
                 for (int t = 0; t < B; ++t) {
@@ -4249,8 +4627,9 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
                     fa[t].eps = EPS; fa[t].lo = ba_.lo + t * g.hc_lr; fa[t].rs = ba_.rs + t * HC;
                     fa[t].inject_out = ba_.inj2 + t * HC; fa[t].mixed = ba_.mixed + t * N;
                     fa[t].n_embd = (int) g.n_embd; fa[t].hc_lr = (int) g.hc_lr;
+                    if (qfuse_hc && exp_fmt_ == 8) fa[t].q8_mixed = ba_.nat_xq + (size_t) t * (N / 32) * 36;
                 }
-                (void) fused_gr_read_multi(fa, B, ba_.xn, cs_);
+                q8_mlp_b = fused_gr_read_multi(fa, B, ba_.xn, cs_);
             } else {
                 for (int t = 0; t < B; ++t) {
                     gr_write(ba_.R + (size_t) t * HCN, ba_.bo + t * N, ba_.inj + t * HC, gs, ba_.R + (size_t) t * HCN, cs_);
@@ -4261,6 +4640,7 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
                             ba_.mixed + t * N, ba_.inj2 + t * HC, cs_);
                 }
             }
+            if (exp_fmt_ == 8 && !q8_mlp_b) native_quantize_q8_1(ba_.mixed, ba_.nat_xq, (int) N, B, cs_);
 
             // ---- Shared expert (batched multi-column, reading weights ONCE, overlapped on side_ stream on CUDA)
             cudaStream_t sh_cs = cs_;
@@ -4274,7 +4654,9 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
             auto launch_shared_b = [&]() {
                 if (need_bf16_x) f32_to_bf16_bulk(ba_.mixed, ba_.x_bf16, (int64_t) B * N, sh_cs);
                 shared_expert_multi(B, ba_.mixed, ba_.x_bf16, nsw, bf16("mlp.shared_expert_gate.weight"),
-                                    ba_.sh_gate, ba_.sh_up, ba_.sh_g, ba_.shared, N, sh_ff, sh_cs);
+                                    ba_.sh_gate, ba_.sh_up, ba_.sh_g, ba_.shared, N, sh_ff, sh_cs,
+                                    exp_fmt_ == 8 ? (const void*) ba_.nat_xq : nullptr,
+                                    (B > 1 && shared_expert_native_bf16_enabled()) ? 2 : 0);
             };
             if (sh_cs != cs_) {
                 launch_shared_b();
@@ -4284,34 +4666,61 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
                 }
             }
 
-            // ---- Router (batched over all B slots in ONE multi-column BF16 GEMV + ONE top-k)
-            if (B > 1 && fast_router) {
-                bf16_gemv_fp32_mmvf_multi(ba_.mixed, N, bf16("mlp.gate.weight"), ba_.logits, g.n_expert,
-                                          (int) N, (int) g.n_expert, B, cs_);
-                native_router_topk(ba_.logits, ba_.ids, ba_.w, (int) g.n_expert, (int) K, B, cs_);
-            } else {
-                for (int t = 0; t < B; ++t) {
-                    bf16_gemv_fp32_mmvf(ba_.mixed + t * N, bf16("mlp.gate.weight"), ba_.logits + t * g.n_expert,
-                                        (int) N, (int) g.n_expert, cs_);
-                    if (fast_router)
-                        native_router_topk(ba_.logits + t * g.n_expert, ba_.ids + t * K, ba_.w + t * K,
-                                           (int) g.n_expert, (int) K, 1, cs_);
-                    else
-                        router_top10(ba_.logits + t * g.n_expert, 1, (int) g.n_expert, (int) K,
-                                     ba_.ids + t * K, ba_.w + t * K, cs_);
+            // ---- Router + grouped plan (fused 1-CTA native_router_topk_plan on CUDA when supported)
+            const bool use_fused_rp_b =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                mtp_fuse_router_plan_on() && native_router_enabled() &&
+                native_router_topk_plan_supported((int) g.n_expert, (int) K) &&
+                res_ident_ != nullptr && ba_.plan != nullptr;
+#else
+                false;
+#endif
+            unsigned long long* eb_ptr = ba_.grp_ptr;
+            int32_t* eb_start = ba_.grp_start;
+            int32_t* eb_counts = ba_.grp_counts;
+            int32_t* eb_dst = ba_.hit_dst;
+            int32_t* eb_tok = ba_.hit_slot;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (use_fused_rp_b) {
+                if (B > 1)
+                    bf16_gemv_fp32_mmvf_multi(ba_.mixed, N, bf16("mlp.gate.weight"), ba_.logits, g.n_expert,
+                                              (int) N, (int) g.n_expert, B, cs_);
+                else
+                    bf16_gemv_fp32_mmvf(ba_.mixed, bf16("mlp.gate.weight"), ba_.logits, (int) N, (int) g.n_expert, cs_);
+                native_router_topk_plan(ba_.logits, ba_.ids, ba_.w, (int) g.n_expert, (int) K, B, res_ident_,
+                                        experts_, nullptr, (long long) blob_bytes_, ba_.plan, (long long) (B * K),
+                                        cs_, nullptr);
+                mtp_plan_unpack(ba_.plan, (int64_t) (B * K), eb_ptr, eb_start, eb_counts, eb_dst, eb_tok);
+            } else
+#endif
+            {
+                if (B > 1 && fast_router) {
+                    bf16_gemv_fp32_mmvf_multi(ba_.mixed, N, bf16("mlp.gate.weight"), ba_.logits, g.n_expert,
+                                              (int) N, (int) g.n_expert, B, cs_);
+                    native_router_topk(ba_.logits, ba_.ids, ba_.w, (int) g.n_expert, (int) K, B, cs_);
+                } else {
+                    for (int t = 0; t < B; ++t) {
+                        bf16_gemv_fp32_mmvf(ba_.mixed + t * N, bf16("mlp.gate.weight"), ba_.logits + t * g.n_expert,
+                                            (int) N, (int) g.n_expert, cs_);
+                        if (fast_router)
+                            native_router_topk(ba_.logits + t * g.n_expert, ba_.ids + t * K, ba_.w + t * K,
+                                               (int) g.n_expert, (int) K, 1, cs_);
+                        else
+                            router_top10(ba_.logits + t * g.n_expert, 1, (int) g.n_expert, (int) K,
+                                         ba_.ids + t * K, ba_.w + t * K, cs_);
+                    }
                 }
+                moe_group_resident(ba_.ids, (int) (B * K), (int) K, experts_, (int64_t) blob_bytes_,
+                                   ba_.grp_ptr, ba_.grp_start, ba_.grp_counts, ba_.hit_dst, ba_.hit_slot, cs_);
             }
 
             // ---- Routed MoE (all B*K experts grouped in ONE launch, deduplicating shared experts across slots)
-            moe_group_resident(ba_.ids, (int) (B * K), (int) K, experts_, (int64_t) blob_bytes_,
-                               ba_.grp_ptr, ba_.grp_start, ba_.grp_counts, ba_.hit_dst, ba_.hit_slot, cs_);
             if (exp_fmt_ == 8) {
-                quantize_q8_1_rows(ba_.mixed, (int64_t) B, (int64_t) N, ba_.nat_xq, cs_);
-                native_expert_grouped(nat_l_, ba_.grp_ptr, ba_.grp_start, ba_.grp_counts, ba_.hit_dst, ba_.hit_slot,
+                native_expert_grouped(nat_l_, eb_ptr, eb_start, eb_counts, eb_dst, eb_tok,
                                       (int64_t) B * K, (int64_t) B * K, ba_.nat_xq, ba_.nat_scratch, ba_.parts, cs_);
             } else {
                 quantize_q8_0_scaled(ba_.mixed, ba_.hit_xq, ba_.hit_xs, (int64_t) B * N, cs_);
-                moe_grouped_s2(ba_.grp_ptr, ba_.grp_start, ba_.grp_counts, ba_.hit_dst, ba_.hit_slot,
+                moe_grouped_s2(eb_ptr, eb_start, eb_counts, eb_dst, eb_tok,
                                (int64_t) B * K, (int64_t) B * K, ba_.hit_xq, ba_.hit_xs, ba_.hit_scratch, ba_.parts, cs_);
             }
 
@@ -4337,11 +4746,27 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
                                     ba_.y + t * N, N, K, cs_);
                 }
             }
-            gr_write_multi(ba_.R, ba_.y, ba_.inj2, gs, ba_.R, B, cs_);
+            const bool fuse_head_gr_b = mtp_fuse_head_gr_on() && fused_gr_ok;
+            if (!fuse_head_gr_b) gr_write_multi(ba_.R, ba_.y, ba_.inj2, gs, ba_.R, B, cs_);
 
             // ---- Final mixer (batched over all B slots)
             bool q8_head = false;
-            if (head_mix_multi_on) {
+            if (fuse_head_gr_b) {
+                FusedGrArgs fa[kFusedGrMaxT];
+                for (int t = 0; t < B; ++t) {
+                    fa[t].R = ba_.R + (size_t) t * HCN; fa[t].R_out = ba_.R + (size_t) t * HCN; fa[t].apply = true;
+                    fa[t].bo_prev = ba_.y + t * N; fa[t].inj_prev = ba_.inj2 + t * HC;
+                    fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
+                    fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
+                    fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                    fa[t].w_inject = nullptr;
+                    fa[t].eps = EPS; fa[t].lo = ba_.lo + t * g.hc_lr; fa[t].rs = ba_.rs + t * HC;
+                    fa[t].inject_out = ba_.dummy_inj + t * HC; fa[t].mixed = ba_.sample + t * N;
+                    fa[t].n_embd = (int) g.n_embd; fa[t].hc_lr = (int) g.hc_lr;
+                    if (qfuse_hc) fa[t].q8_mixed = ba_.xq + (size_t) t * (N / 32) * 36;
+                }
+                q8_head = fused_gr_read_multi(fa, B, ba_.xn, cs_);
+            } else if (head_mix_multi_on) {
                 FusedGrArgs fa[kFusedGrMaxT];
                 for (int t = 0; t < B; ++t) {
                     fa[t].R = ba_.R + (size_t) t * HCN; fa[t].R_out = ba_.R + (size_t) t * HCN; fa[t].apply = false;

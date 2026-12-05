@@ -1209,17 +1209,48 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
     }
 }
 
+template <bool HAS_COND>
 __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
                                   const int32_t* __restrict__ row_dev, float* __restrict__ R_dst,
-                                  int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) {
+                                  int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs,
+                                  float* out_p, const int32_t* __restrict__ dvocab_map,
+                                  unsigned long long cond_handle, const float* min_p_dev) {
     const int row = *row_dev;
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < stride; i += (int64_t) gridDim.x * blockDim.x)
-        R_dst[i] = R_src[(size_t) row * stride + i];
-    __syncthreads();
+    if (R_dst != nullptr && R_src != nullptr && stride > 0) {
+        const float* src = R_src + (size_t) row * (size_t) stride;
+        if ((stride & 3) == 0 && ((uintptr_t) R_dst & 15u) == 0 && ((uintptr_t) src & 15u) == 0) {
+            const float4* __restrict__ src4 = reinterpret_cast<const float4*>(src);
+            float4* __restrict__ dst4 = reinterpret_cast<float4*>(R_dst);
+            const int64_t stride4 = stride >> 2;
+            for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < stride4;
+                 i += (int64_t) gridDim.x * blockDim.x)
+                dst4[i] = src4[i];
+        } else {
+            for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < stride;
+                 i += (int64_t) gridDim.x * blockDim.x)
+                R_dst[i] = src[i];
+        }
+        __syncthreads();
+    }
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        const int32_t tok = ids[row];
-        *tok_dst = tok;
-        if (probs != nullptr && out_p != nullptr) ((volatile float*) out_p)[j] = probs[row];
+        int32_t tok = ids[row];
+        if (dvocab_map != nullptr) tok = dvocab_map[tok];
+        if (tok_dst != nullptr) *tok_dst = tok;
+        float p = 1.0f;
+        if (probs != nullptr) {
+            p = probs[row];
+            if (out_p != nullptr) ((volatile float*) out_p)[j] = p;
+        }
+#if !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+        if constexpr (HAS_COND) {
+            const float thr = min_p_dev != nullptr ? *((const volatile float*) min_p_dev) : 0.0f;
+            const unsigned int go = (thr <= 0.0f || p >= thr) ? 1u : 0u;
+            cudaGraphSetConditional((cudaGraphConditionalHandle) cond_handle, go);
+        }
+#else
+        (void) cond_handle;
+        (void) min_p_dev;
+#endif
         __threadfence_system();
         if (out != nullptr) ((volatile int32_t*) out)[j] = tok;
     }
@@ -1311,10 +1342,25 @@ void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, 
 }
 
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
-                int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p) {
-    mtp_select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
-                                                            probs, out_p);
+                int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p,
+                const int32_t* dvocab_map, unsigned long long cond_handle, const float* min_p_dev) {
+    const unsigned threads = (R_dst != nullptr && R_src != nullptr && R_stride > 0) ? 256u : 1u;
+#if !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    if (cond_handle != 0ull && min_p_dev != nullptr) {
+        mtp_select_kernel<true><<<1, threads, 0, (cudaStream_t) stream>>>(
+            R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j, probs, out_p, dvocab_map, cond_handle, min_p_dev);
+        check("mtp_select");
+        return;
+    }
+#endif
+    mtp_select_kernel<false><<<1, threads, 0, (cudaStream_t) stream>>>(
+        R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j, probs, out_p, dvocab_map, 0ull, nullptr);
     check("mtp_select");
+}
+
+void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
+                int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p) {
+    mtp_select(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j, stream, probs, out_p, nullptr, 0ull, nullptr);
 }
 
 void force_token(int32_t* tok, const int32_t* force, int j, void* stream) {
@@ -1349,7 +1395,7 @@ namespace {
 #if defined(__HIPCC__)
 constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 32;   // RDNA HIP (#3264): single-warp blocks, no block barrier
 #else
-constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 8;
+constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 32;   // 32 single-warp CTAs: 4x SM occupancy, 0 __syncthreads, 0-ULP bitwise equal to row_top_prob
 #endif
 
 // the larger value, on equality the lower index: sampler_greedy_kernel's order
@@ -1451,9 +1497,9 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
     for (int i = vt; i < n_vocab; i += 1024) s += __expf(l[i] - m);
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     if ((threadIdx.x & 31) == 0) parts[vt >> 5] = s;
-    __threadfence();
     if (blockDim.x > 32) __syncthreads();
     if (threadIdx.x != 0) return;
+    __threadfence();
     if (atomicAdd(&rows[row].counter, 1u) != (unsigned) (gridDim.x - 1)) return;
     __threadfence();
     float tot = 0.0f;

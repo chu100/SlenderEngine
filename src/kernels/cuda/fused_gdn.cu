@@ -570,6 +570,194 @@ __device__ __forceinline__ uint32_t gdn_load_u32_b2_ldg(const void* base, int wo
     return uint32_t(__ldg(p)) | (uint32_t(__ldg(p + 1)) << 16);
 }
 
+// W5-C: Direct aligned 32-bit __ldg + 2-shuffle warp decode for 8 consecutive Q8_0 blocks (272 B = 68 uint32_t).
+// Every lane reads its own aligned 32-bit pair (wa, wb = 64 of 68 words) plus 4 lanes read the remaining 4 words
+// (words 8, 25, 42, 59), then only 2 __shfl_sync instructions assemble exact (v0, v1, d0) with ZERO LDG.U16s!
+struct GdnQ80ChunkRaw {
+    uint32_t wa, wb, w_tail;
+};
+
+__device__ __forceinline__ GdnQ80ChunkRaw gdn_q80_load_chunk_raw(const GdnQ80Block* __restrict__ chunk_ptr, int lane) {
+    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(chunk_ptr);
+    const int b = lane >> 2;
+    const int p = lane & 3;
+    const int qs_w = (34 * b + 2 + 8 * p) >> 2;
+    GdnQ80ChunkRaw r;
+    r.wa = __ldg(p32 + qs_w);
+    r.wb = __ldg(p32 + qs_w + 1);
+    r.w_tail = ((lane & 7) == 3) ? __ldg(p32 + qs_w + 2) : 0u;
+    return r;
+}
+
+__device__ __forceinline__ void gdn_q80_warp_decode_chunk(
+    const GdnQ80ChunkRaw& raw, int lane, int& v0, int& v1, float& d0) {
+    const int b = lane >> 2;
+    const int p = lane & 3;
+    const uint32_t wa_next = __shfl_down_sync(0xffffffffu, raw.wa, 1);
+    const uint32_t wc = (p == 3) ? raw.w_tail : wa_next;
+    const uint32_t d_src = (p == 0) ? raw.wa : raw.w_tail;
+    const uint32_t wd = __shfl_sync(0xffffffffu, d_src, 4 * b - (b & 1));
+    const uint16_t d_bits = (b & 1) ? uint16_t(wd >> 16) : uint16_t(wd & 0xffffu);
+    d0 = __half2float(__ushort_as_half(d_bits));
+    if ((b & 1) == 0) {
+        v0 = int(__funnelshift_r(raw.wa, raw.wb, 16));
+        v1 = int(__funnelshift_r(raw.wb, wc, 16));
+    } else {
+        v0 = int(raw.wa);
+        v1 = int(raw.wb);
+    }
+}
+
+template <int NB, int NC>
+__launch_bounds__(128, (NC <= 4 ? 4 : 2))
+__global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ w_qkv,
+                                                const GdnQ80Block* __restrict__ w_z,
+                                                const GdnQ81Block* __restrict__ x,
+                                                float* __restrict__ qkv_out,
+                                                float* __restrict__ z_out,
+                                                int n_qkv, int n_z) {
+    static_assert(NB % 8 == 0, "gdn_qkv_z_q8_0_coalesced_kernel requires NB % 8 == 0");
+    constexpr int WPB = 4;
+    constexpr int NP = (NB + 31) / 32;  // 2 for NB=64 (N=2048), 3 for NB=80 (N=2560)
+    __shared__ int2 sq[NC][NB * 4];
+    __shared__ float sd[NC][NB];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    for (int i = tid; i < NC * NB * 4; i += WPB * 32) {
+        const int c = i / (NB * 4);
+        const int rem = i - c * (NB * 4);
+        const int b = rem >> 2;
+        const int p = rem & 3;
+        const GdnQ81Block* blk = x + (size_t) c * NB + b;
+        const int* q = reinterpret_cast<const int*>(blk->qs);
+        sq[c][rem] = make_int2(__ldg(q + 2 * p), __ldg(q + 2 * p + 1));
+        if (p == 0) {
+            const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+            sd[c][b] = __low2float(*reinterpret_cast<const half2*>(&dsb));
+        }
+    }
+    __syncthreads();
+
+    const int total_rows = n_qkv + n_z;
+    const int grp0 = (int) blockIdx.x * WPB + warp;
+    const int grp_stride = (int) gridDim.x * WPB;
+    const int p = lane & 3;
+    const int b0 = lane >> 2;
+
+    // R = 2 rows/warp sharing SMEM sq/sd loads across both rows, exact v = 0..3 / iter = 0..NP-1 order (0-ULP bit-exact).
+    for (int grp = grp0; grp * 2 < total_rows; grp += grp_stride) {
+        const int r0 = grp * 2;
+        const int r1 = r0 + 1;
+        const bool has_r1 = (r1 < total_rows);
+
+        const bool is_z0 = (r0 >= n_qkv);
+        const int lr0 = is_z0 ? (r0 - n_qkv) : r0;
+        const GdnQ80Block* ptr0 = (is_z0 ? w_z : w_qkv) + (size_t) lr0 * NB;
+
+        const bool is_z1 = has_r1 ? (r1 >= n_qkv) : is_z0;
+        const int lr1 = has_r1 ? (is_z1 ? (r1 - n_qkv) : r1) : lr0;
+        const GdnQ80Block* ptr1 = has_r1 ? ((is_z1 ? w_z : w_qkv) + (size_t) lr1 * NB) : ptr0;
+
+        float out[2][NC];
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) out[r][c] = 0.0f;
+
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            float sv[2][NC];
+#pragma unroll
+            for (int r = 0; r < 2; ++r)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) sv[r][c] = 0.0f;
+
+            // Preload first chunk for both rows before entering the inner iter pipeline
+            GdnQ80ChunkRaw cur0, cur1;
+            if (8 * v < NB) {
+                cur0 = gdn_q80_load_chunk_raw(ptr0 + 8 * v, lane);
+                cur1 = gdn_q80_load_chunk_raw(ptr1 + 8 * v, lane);
+            }
+
+#pragma unroll
+            for (int iter = 0; iter < NP; ++iter) {
+                const int kbx0 = 8 * v + 32 * iter;
+                if (kbx0 < NB) {
+                    GdnQ80ChunkRaw nxt0, nxt1;
+                    const int nxt_kbx0 = kbx0 + 32;
+                    if (iter + 1 < NP && nxt_kbx0 < NB) {
+                        nxt0 = gdn_q80_load_chunk_raw(ptr0 + nxt_kbx0, lane);
+                        nxt1 = gdn_q80_load_chunk_raw(ptr1 + nxt_kbx0, lane);
+                    }
+                    const int kbx = kbx0 + b0;
+                    const int sidx = kbx * 4 + p;
+                    int2 qv[NC];
+                    float dv[NC];
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        qv[c] = sq[c][sidx];
+                        dv[c] = sd[c][kbx];
+                    }
+                    int v0_0, v1_0, v0_1, v1_1;
+                    float d0_0, d0_1;
+                    gdn_q80_warp_decode_chunk(cur0, lane, v0_0, v1_0, d0_0);
+                    gdn_q80_warp_decode_chunk(cur1, lane, v0_1, v1_1, d0_1);
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        int sumi0 = STRATA_DP4A(v0_0, qv[c].x, 0);
+                        sumi0 = STRATA_DP4A(v1_0, qv[c].y, sumi0);
+                        sv[0][c] += d0_0 * dv[c] * float(sumi0);
+
+                        int sumi1 = STRATA_DP4A(v0_1, qv[c].x, 0);
+                        sumi1 = STRATA_DP4A(v1_1, qv[c].y, sumi1);
+                        sv[1][c] += d0_1 * dv[c] * float(sumi1);
+                    }
+                    if (iter + 1 < NP && nxt_kbx0 < NB) {
+                        cur0 = nxt0;
+                        cur1 = nxt1;
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    out[r][c] = (v == 0) ? sv[r][c] : (out[r][c] + sv[r][c]);
+                }
+        }
+
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            float val0 = out[0][c];
+            float val1 = out[1][c];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                val0 += __shfl_xor_sync(0xffffffffu, val0, off, 32);
+                val1 += __shfl_xor_sync(0xffffffffu, val1, off, 32);
+            }
+            if (lane == 0) {
+                if (is_z0) z_out[(size_t) c * n_z + lr0] = val0;
+                else qkv_out[(size_t) c * n_qkv + lr0] = val0;
+                if (has_r1) {
+                    if (is_z1) z_out[(size_t) c * n_z + lr1] = val1;
+                    else qkv_out[(size_t) c * n_qkv + lr1] = val1;
+                }
+            }
+        }
+    }
+}
+
+bool gdn_q80_coalesced_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q80_COALESCED");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
+
 template <int NB, int NC>
 __launch_bounds__(128, (NC <= 4 ? 4 : 2))
 __global__ void gdn_qkv_z_q8_0_kernel(const GdnQ80Block* __restrict__ w_qkv,
@@ -685,9 +873,25 @@ int gdn_sm_count_cached() {
 template <int NB>
 void dispatch_gdn_qkv_z_nb(const GdnQ80Block* w_qkv, const GdnQ80Block* w_z, const GdnQ81Block* x,
                            float* qkv_out, float* z_out, int n_qkv, int n_z, int ncols, cudaStream_t cs) {
-    const int total_blocks = (n_qkv + n_z + 3) / 4;
     const int sms = gdn_sm_count_cached();
     const int target = sms * (ncols <= 4 ? 8 : 4);
+    const bool aligned4 = (((uintptr_t) w_qkv & 3u) == 0) && (((uintptr_t) w_z & 3u) == 0);
+    if (gdn_q80_coalesced_on() && aligned4) {
+        const int total_blocks = (n_qkv + n_z + 7) / 8;
+        const unsigned grid = (unsigned) (total_blocks < target ? total_blocks : target);
+        switch (ncols) {
+            case 1: gdn_qkv_z_q8_0_coalesced_kernel<NB, 1><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+            case 2: gdn_qkv_z_q8_0_coalesced_kernel<NB, 2><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+            case 3: gdn_qkv_z_q8_0_coalesced_kernel<NB, 3><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+            case 4: gdn_qkv_z_q8_0_coalesced_kernel<NB, 4><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+            case 5: gdn_qkv_z_q8_0_coalesced_kernel<NB, 5><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+            case 6: gdn_qkv_z_q8_0_coalesced_kernel<NB, 6><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+            case 7: gdn_qkv_z_q8_0_coalesced_kernel<NB, 7><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+            default: gdn_qkv_z_q8_0_coalesced_kernel<NB, 8><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+        }
+        return;
+    }
+    const int total_blocks = (n_qkv + n_z + 3) / 4;
     const unsigned grid = (unsigned) (total_blocks < target ? total_blocks : target);
     switch (ncols) {
         case 1: gdn_qkv_z_q8_0_kernel<NB, 1><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;

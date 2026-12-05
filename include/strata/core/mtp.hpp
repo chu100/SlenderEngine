@@ -298,10 +298,17 @@ private:
     bool capture_step(int j, bool coupled, std::string& err);
     /// Single-launch chained graph (STRATA_MTP_CHAIN_GRAPH=1): catch-up over T rows + `steps` greedy draft steps
     /// (2 <= steps <= kMaxChainGraphSteps) in one CUDA graph, eliminating per-step launch + host-sync roundtrips.
+    /// `need_prob == false` captures a leaner graph without `row_top_prob_split`; `need_prob == true` uses CUDA >= 12.4
+    /// conditional early-exit (`STRATA_MTP_COND_GRAPH=1`) when supported.
     static constexpr int kMaxChainGraphSteps = 4;
-    bool capture_chain(int T, int steps, std::string& err);
+    bool capture_chain(int T, int steps, bool need_prob, std::string& err);
     cudaGraphExec_t step_exec_[9] = {};
     cudaGraphExec_t chain_exec_[9][kMaxChainGraphSteps + 1] = {};
+    cudaGraphExec_t chain_exec_noprob_[9][kMaxChainGraphSteps + 1] = {};
+    bool chain_exec_cond_[9][kMaxChainGraphSteps + 1] = {};
+    bool skip_prob_rec_ = false;
+    bool map_in_select_rec_ = false;
+    bool cond_graph_ok_ = true;
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err, const MtpDrafter* shared = nullptr);
@@ -402,9 +409,10 @@ private:
     // mapped staging: tokens, step records (2*max_t rows), positions per head (2*max_t rows), the selected row,
     // the drafts out
     int32_t *h_tok_ = nullptr, *m_tok_ = nullptr, *h_step_ = nullptr, *m_step_ = nullptr;
-    int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
+    int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_kpos_ = nullptr, *m_kpos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
+    float *h_min_p_ = nullptr, *m_min_p_ = nullptr;   // mapped early-exit probability floor for conditional chain graphs
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
@@ -422,7 +430,8 @@ private:
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' and row_top_prob_split's partials and counters
     uint8_t* top_scratch_ = nullptr;
     // device
-    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *row_ = nullptr, *ident_ = nullptr;
+    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *kpos_ = nullptr, *row_ = nullptr, *ident_ = nullptr;
+    int32_t *res_ident_ = nullptr, *plan_ = nullptr;
     float *Rin_ = nullptr, *R_ = nullptr, *emb_ = nullptr, *en_ = nullptr, *e2_ = nullptr, *hn_ = nullptr, *h2_ = nullptr;
     float *mixed_ = nullptr, *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *bo_ = nullptr;
     float* xn_ = nullptr;
@@ -449,7 +458,7 @@ private:
         void* mem = nullptr;
         uint64_t bytes = 0;
         int64_t head_nv = 0;
-        int32_t *tok = nullptr, *step = nullptr, *pos = nullptr, *out_ids = nullptr;
+        int32_t *tok = nullptr, *step = nullptr, *pos = nullptr, *kpos = nullptr, *out_ids = nullptr;
         float *Rin = nullptr, *R = nullptr, *emb = nullptr, *en = nullptr, *e2 = nullptr;
         float *hn = nullptr, *h2 = nullptr, *mixed = nullptr, *inj = nullptr, *inj2 = nullptr;
         float *lo = nullptr, *rs = nullptr, *bo = nullptr, *xn = nullptr;
@@ -458,6 +467,7 @@ private:
         float *logits = nullptr, *w = nullptr, *shared = nullptr, *parts = nullptr, *y = nullptr, *sample = nullptr;
         float *probs = nullptr, *sh_gate = nullptr, *sh_up = nullptr, *sh_g = nullptr;
         int32_t *ids = nullptr, *hit_slot = nullptr, *hit_dst = nullptr, *grp_start = nullptr, *grp_counts = nullptr;
+        int32_t *plan = nullptr;
         unsigned long long* grp_ptr = nullptr;
         uint8_t *nat_xq = nullptr, *nat_scratch = nullptr, *hit_xq = nullptr, *hit_scratch = nullptr;
         float* hit_xs = nullptr;
@@ -465,7 +475,7 @@ private:
         float* head_logits = nullptr;
         uint8_t *arg_scratch = nullptr, *top_scratch = nullptr;
         float* dummy_inj = nullptr;
-        int32_t *h_tok = nullptr, *h_step = nullptr, *h_pos = nullptr, *h_out = nullptr;
+        int32_t *h_tok = nullptr, *h_step = nullptr, *h_pos = nullptr, *h_kpos = nullptr, *h_out = nullptr;
         float* h_prob = nullptr;
         int32_t* ident = nullptr;
         bool ident_dirty = false;

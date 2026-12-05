@@ -326,7 +326,14 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                         float* w_out, uint32_t* seq) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    if ((n & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15u) == 0) {
+        const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+        float4* x_out4 = reinterpret_cast<float4*>(x_out);
+        const int n4 = n >> 2;
+        for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) x_out4[i] = x4[i];
+    } else {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    }
     if ((int) threadIdx.x < k) {
         ids_out[threadIdx.x] = ids[threadIdx.x];
         if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
@@ -351,7 +358,14 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+        if ((n & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15u) == 0) {
+            const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+            float4* x_out4 = reinterpret_cast<float4*>(x_out);
+            const int n4 = n >> 2;
+            for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) x_out4[i] = x4[i];
+        } else {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+        }
         __threadfence_system();
     } else if ((int) threadIdx.x < k) {
         __threadfence_system();
@@ -370,7 +384,14 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
 __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                               const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                               float* w_out, uint32_t* seq, uint32_t value) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    if ((n & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15u) == 0) {
+        const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+        float4* x_out4 = reinterpret_cast<float4*>(x_out);
+        const int n4 = n >> 2;
+        for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) x_out4[i] = x4[i];
+    } else {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    }
     if ((int) threadIdx.x < k) {
         ids_out[threadIdx.x] = ids[threadIdx.x];
         if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
@@ -395,7 +416,14 @@ __global__ void doorbell_publish_res_value_kernel(const float* __restrict__ x, c
         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+        if ((n & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15u) == 0) {
+            const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+            float4* x_out4 = reinterpret_cast<float4*>(x_out);
+            const int n4 = n >> 2;
+            for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) x_out4[i] = x4[i];
+        } else {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+        }
         __threadfence_system();
     } else if ((int) threadIdx.x < k) {
         __threadfence_system();

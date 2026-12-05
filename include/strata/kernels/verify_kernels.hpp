@@ -337,11 +337,17 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream);
 /// Every routed expert is resident (slot = expert id): slot[i] = ids[i], dst[i] = i, *count = n.
 void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t* count, void* stream);
-/// The draft chain's next input: R_dst[:] = R_src[row], tok_dst[0] = ids[row], out[j] = ids[row], with
-/// row = *row_dev (device memory).  `out` may be mapped host memory.
+/// The draft chain's next input: R_dst[:] = R_src[row] (skipped when R_dst == nullptr), tok_dst[0] = tok (skipped
+/// when tok_dst == nullptr), out[j] = tok, with row = *row_dev (device memory).  `out` may be mapped host memory.
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs = nullptr,
                 float* out_p = nullptr);
+/// Extended overload (separate from the 11-arg form so SYCL/Metal keep their stub): optional `dvocab_map` lookup
+/// (`tok = dvocab_map[ids[row]]`, folding `map_ids` into `mtp_select`), and optional CUDA >= 12.4 conditional graph
+/// handle (`cond_handle != 0 && min_p_dev != nullptr` sets `cond_handle` to 1 iff `*min_p_dev <= 0 || probs[row] >= *min_p_dev`).
+void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
+                int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p,
+                const int32_t* dvocab_map, unsigned long long cond_handle = 0, const float* min_p_dev = nullptr);
 /// --pipeline-windows, the drafter's chain teacher forced: `*tok = force[j]` when force[j] >= 0 (`force` is mapped
 /// host memory, read when the kernel runs), else `*tok` is left as it is.
 void force_token(int32_t* tok, const int32_t* force, int j, void* stream);

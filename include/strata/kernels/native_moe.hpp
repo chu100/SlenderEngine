@@ -34,4 +34,23 @@ void native_moe_combine_multi_hits(const float* hits, const float* weights, cons
 void native_moe_combine_multi_hits_gated(const float* hits, const float* weights, const float* shared,
                                          const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok,
                                          void* stream);
+/// W5-D1: native_moe_combine_multi_hits_added with deferred shared-expert gate (shared_gate[t] raw logit).
+void native_moe_combine_multi_hits_added_gated(const float* parts, const float* hits, const int32_t* dst,
+                                               const int32_t* count, const float* weights, const float* shared,
+                                               const float* shared_gate, float* output, int64_t n_embd, int64_t k,
+                                               int n_tok, void* stream);
+/// W5-D1: native_moe_combine_multi with deferred shared-expert gate (shared_gate[t] raw logit, no ZADD).
+void native_moe_combine_multi_gated(const float* parts, const float* weights, const float* shared,
+                                    const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok,
+                                    void* stream);
+/// W5-D1: Fused mapped-host CPU miss read + GPU hit combine (0-ULP bit-exact with copy_rows_from_mapped +
+/// moe_hit_add + combine). Hit rows listed in dst[0, *count) read ONLY hits[row] with 0.0f + hit normalization
+/// (zero read of parts_out or mapped); CPU miss rows read directly from mapped host memory (already fenced by
+/// wait_flag_ge). Optional shared_gate[t] applies deferred sigmoid(shared_gate[t]) * shared[t] in registers.
+bool native_moe_combine_hits_mapped_supported(const float* mapped, const float* hits, const float* shared,
+                                              const float* output, int64_t n_embd, int64_t k, int n_tok);
+void native_moe_combine_multi_hits_mapped(const float* mapped, const float* hits, const int32_t* dst,
+                                          const int32_t* count, const float* weights, const float* shared,
+                                          float* output, int64_t n_embd, int64_t k, int n_tok, void* stream,
+                                          const float* shared_gate = nullptr);
 }
