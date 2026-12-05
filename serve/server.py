@@ -4835,6 +4835,8 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        import serve.frontend as _frontend
+        _frontend.use_template_efforts(template)
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -4981,7 +4983,7 @@ class Service:
             self._force_text = inkling.to_inkling_force
             self.reasoning_close, self.reasoning_wrap_up = inkling.REASONING_CLOSE, inkling.REASONING_WRAP_UP
         import serve.frontend as _frontend
-        _frontend.use_family(family)
+        _frontend.use_family(family, template=self.template)
 
     _force_text = None
 
@@ -5969,7 +5971,9 @@ class Service:
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
-        if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
+        is_qwen4_eff = getattr(self.template, "effort_profile", "qwen38") == "qwen4"
+        default_effs = (None, "", "high") if is_qwen4_eff else (None, "", "xhigh", "high")
+        if not self.effort_end or (not off and effort in default_effs):
             return self.template.render(messages, tools=tools, **kwargs)
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
@@ -5977,7 +5981,12 @@ class Service:
         mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
         if not full.startswith(mine):                  # a template this cannot take apart: rendered as asked
             return full
-        tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
+        if off:
+            tail = ""
+        elif is_qwen4_eff:
+            tail = EFFORT_TURN.format(f"Reasoning effort is set to {effort}.")
+        else:
+            tail = EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
@@ -8364,6 +8373,8 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
+                                 "reasoning_efforts": getattr(svc.template, "effort_options", None),
+                                 "default_reasoning_effort": getattr(svc.template, "default_effort", "high"),
                                  "loaded": svc.loaded(), "service": "strata"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
@@ -9629,8 +9640,8 @@ def clean_shared_defaults(d) -> dict:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
-            if value not in ("none", "low", "medium", "high"):
-                raise ValueError("reasoning_effort: none, low, medium or high")
+            if value not in ("none", "low", "medium", "high", "xhigh", "max"):
+                raise ValueError("reasoning_effort: none, low, medium, high, xhigh or max")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")

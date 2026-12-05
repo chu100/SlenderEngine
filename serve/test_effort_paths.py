@@ -190,5 +190,97 @@ class EffortPaths(unittest.TestCase):
         self.assertEqual(self.level("/v1/chat/completions", {"messages": MSG, "chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none"}), "none")
 
 
+class Qwen4EffortPaths(unittest.TestCase):
+    """Qwen4-35B-A3B's actual chat template supports ('xhigh', 'high', 'low', 'off') with default 'high'
+    and rejects 'medium'. Verify /health exposes Off/Low/High/XHigh, 'high' stays 'high' (not aliased to
+    xhigh), 'xhigh' emits xhigh, and external 'medium' maps safely to 'high' instead of crashing Jinja."""
+
+    QWEN4_TPL = """\
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if enable_thinking is false -%}
+{%- set effort = 'off' -%}
+{%- else -%}
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- endif -%}
+{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}
+{%- for m in messages -%}
+{{- '<|im_start|>' + m['role'] + '\\n' + (m['content'] or '') + '<|im_end|>\\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|im_start|>assistant\\n<think>' -}}
+{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        cls._td = tempfile.TemporaryDirectory()
+        tpl_path = Path(cls._td.name) / "qwen4_chat_template.jinja"
+        tpl_path.write_text(cls.QWEN4_TPL, encoding="utf-8")
+        cls.tok = ByteTokenizer()
+        cls.engine = MockEngine(cls.tok, "hm</think>\n\nok", max_context=8192)
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(tpl_path), model_name="Qwen4-35B-A3B-Q8_0")
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls._td.cleanup()
+        import serve.frontend as _fe
+        _fe.use_family(None)
+
+    def _post(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        self.engine.last_prompt = []
+        with urllib.request.urlopen(req, timeout=30) as r:
+            r.read()
+            return r.status, self.tok.decode(self.engine.last_prompt)
+
+    def test_health_exposes_qwen4_efforts_including_xhigh(self):
+        with urllib.request.urlopen(self.base + "/health", timeout=10) as r:
+            h = json.loads(r.read().decode())
+        vals = [e["value"] for e in h["reasoning_efforts"]]
+        self.assertEqual(vals, ["none", "low", "high", "xhigh"])
+        self.assertEqual(h["default_reasoning_effort"], "high")
+
+    def test_actual_qwen4_efforts_reach_prompt(self):
+        cases = [
+            (None, "Reasoning effort is set to high."),
+            ("low", "Reasoning effort is set to low."),
+            ("medium", "Reasoning effort is set to high."),
+            ("high", "Reasoning effort is set to high."),
+            ("xhigh", "Reasoning effort is set to xhigh."),
+            ("max", "Reasoning effort is set to xhigh."),
+            ("none", "Reasoning effort is set to off."),
+            ("off", "Reasoning effort is set to off."),
+        ]
+        for given, want in cases:
+            body = {"messages": MSG, **({} if given is None else {"reasoning_effort": given})}
+            with self.subTest(given=given):
+                status, prompt = self._post("/v1/chat/completions", body)
+                self.assertEqual(status, 200)
+                self.assertIn(want, prompt)
+                if given in ("none", "off"):
+                    self.assertTrue(prompt.rstrip().endswith("</think>"))
+
+    def test_anthropic_budget_never_emits_invalid_medium(self):
+        for budget, want in ((500, "low"), (4096, "high"), (16384, "xhigh")):
+            with self.subTest(budget=budget):
+                status, prompt = self._post("/v1/messages", {
+                    "messages": MSG, "max_tokens": 50,
+                    "thinking": {"type": "enabled", "budget_tokens": budget},
+                })
+                self.assertEqual(status, 200)
+                self.assertIn(f"Reasoning effort is set to {want}.", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

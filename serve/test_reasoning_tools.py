@@ -144,6 +144,13 @@ class QuotedThinkEnd(unittest.TestCase):
                     evs = run(thought + "</think>\n\nanswer", width)
                     self.assertEqual(joined(evs, "reasoning"), thought)
                     self.assertEqual(joined(evs, "content"), "answer")
+        # Qwen4-35B-A3B emits no newline after </think>: a closing quote before </think> must still end thinking.
+        for thought in ('So I should reply with just "OK."', "return `42`", "answer 'yes'"):
+            for width in (1, 7, 100_000):
+                with self.subTest(qwen4_thought=thought, width=width):
+                    evs = run(thought + "</think>OK", width)
+                    self.assertEqual(joined(evs, "reasoning"), thought)
+                    self.assertEqual(joined(evs, "content"), "OK")
 
     def test_an_output_that_ends_on_the_tag(self):
         for width in (1, 100_000):

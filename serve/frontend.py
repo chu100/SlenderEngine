@@ -99,6 +99,7 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
+        self.effort_profile, self.effort_options, self.default_effort = self._detect_efforts()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -159,6 +160,70 @@ class ChatTemplate:
                 "supports_parallel_tool_calls": calls_supported(2),
                 "supports_preserve_reasoning": "strata_caps_reasoning" in render(history)}
 
+    def _detect_efforts(self) -> tuple[str, list[dict[str, str]], str]:
+        """Probe which reasoning_effort values this chat template actually accepts and distinguishes.
+
+        - Qwen4-35B-A3B supports ('xhigh', 'high', 'low', 'off') with default 'high' and rejects 'medium'.
+        - Qwen3.8-Flash-Next supports ('xhigh', 'medium', 'low') where 'high' aliases 'xhigh'.
+        - DeepSeek-V4.1 supports ('low', 'medium', 'high', 'max') with default 'high'."""
+        probe = [{"role": "user", "content": "strata_effort_probe"}]
+
+        def try_render(**kw) -> str | None:
+            try:
+                return self.render(probe, **kw)
+            except Exception:  # noqa: BLE001 - template rejects unsupported effort via raise_exception
+                return None
+
+        default_out = try_render()
+        outputs: dict[str, str] = {}
+        for lvl in ("low", "medium", "high", "xhigh", "max"):
+            rendered = try_render(reasoning_effort=lvl)
+            if rendered is not None:
+                outputs[lvl] = rendered
+
+        has_high = "high" in outputs
+        has_xhigh = "xhigh" in outputs
+        has_medium = "medium" in outputs
+        has_max = "max" in outputs
+        distinct_xhigh = has_high and has_xhigh and outputs["high"] != outputs["xhigh"]
+        distinct_max = has_high and has_max and outputs["high"] != outputs["max"]
+
+        # Qwen4-35B-A3B: distinct 'high' and 'xhigh', no 'medium'.
+        if distinct_xhigh and not has_medium:
+            opts = [
+                {"value": "none", "label": "Off", "note": "Answers straight away, no thinking"},
+                {"value": "low", "label": "Low", "note": "A short think first"},
+                {"value": "high", "label": "High", "note": "Thinks it through (the model's default)"},
+                {"value": "xhigh", "label": "XHigh", "note": "Maximum depth reasoning"},
+            ]
+            default_lvl = "high" if default_out == outputs.get("high") else (
+                "xhigh" if default_out == outputs.get("xhigh") else "high"
+            )
+            return "qwen4", opts, default_lvl
+
+        # DeepSeek-V4.1: distinct 'low', 'medium', 'high', 'max'
+        if distinct_max and has_medium:
+            opts = [
+                {"value": "none", "label": "Off", "note": "Answers straight away, no thinking"},
+                {"value": "low", "label": "Low", "note": "A short think first"},
+                {"value": "medium", "label": "Medium", "note": "Thinks as much as the task needs"},
+                {"value": "high", "label": "High", "note": "Thinks it through (the model's default)"},
+                {"value": "max", "label": "Max", "note": "Maximum reasoning budget"},
+            ]
+            return "deepseek41", opts, "high"
+
+        # Default (Qwen3.8-Flash-Next / generic): Off, Low, Medium, High (plus XHigh only if distinct)
+        opts = [
+            {"value": "none", "label": "Off", "note": "Answers straight away, no thinking"},
+            {"value": "low", "label": "Low", "note": "A short think first"},
+            {"value": "medium", "label": "Medium", "note": "Thinks as much as the task needs"},
+            {"value": "high", "label": "High", "note": "Thinks it through (the model's default)"},
+        ]
+        if distinct_xhigh:
+            opts.append({"value": "xhigh", "label": "XHigh", "note": "Maximum depth reasoning"})
+            return "qwen4", opts, "high"
+        return "qwen38", opts, "high"
+
 
 # ------------------------------------------------------------------------------------------------ requests
 # The content-part types the readers take as text (a part with no type that has a "text" field reads as text too)
@@ -183,11 +248,17 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 
 
 # DeepSeek-V4.1's template takes low, medium, high (its default) and max, or a whole number 1..100 (the "Reasoning
-# Effort: N" line of its prompt).  use_family("deepseek41") switches the table; the other families keep the one above.
+# Effort: N" line of its prompt).  use_family("deepseek41") switches the table.
 EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
                    "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
+# Qwen4-35B-A3B's template takes ('xhigh', 'high', 'low', 'off') with default 'high' and rejects 'medium'.
+# Keep distinct 'high' and 'xhigh' instead of aliasing high->xhigh, and map 'medium'->'high' so external
+# clients sending 'medium' do not fail template rendering.
+EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+                "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 _EFFORT_QWEN = dict(EFFORT)
 _FAMILY: str | None = None
+_EFFORT_PROFILE: str = "qwen38"
 _NUMERIC_EFFORT = False
 
 
@@ -195,13 +266,46 @@ def _is_qwen4_family(family: str | None) -> bool:
     return bool(family) and str(family).strip().lower().startswith("qwen4")
 
 
-def use_family(family: str | None) -> None:
-    """The reasoning-effort words and parser policy of the model family this server runs (module state, like ENV_TO_USER)."""
-    global _FAMILY, _NUMERIC_EFFORT
-    _FAMILY = family
+def use_template_efforts(template: ChatTemplate | None) -> None:
+    """Apply the reasoning-effort table detected from the loaded ChatTemplate."""
+    global _EFFORT_PROFILE, _NUMERIC_EFFORT
+    profile = getattr(template, "effort_profile", "qwen38") if template is not None else "qwen38"
+    if _FAMILY == "deepseek41":
+        profile = "deepseek41"
+    _EFFORT_PROFILE = profile
     EFFORT.clear()
-    EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
-    _NUMERIC_EFFORT = family == "deepseek41"
+    if profile == "deepseek41":
+        EFFORT.update(EFFORT_DEEPSEEK)
+        _NUMERIC_EFFORT = True
+    elif profile == "qwen4":
+        EFFORT.update(EFFORT_QWEN4)
+        _NUMERIC_EFFORT = False
+    else:
+        EFFORT.update(_EFFORT_QWEN)
+        _NUMERIC_EFFORT = False
+
+
+def use_family(family: str | None, template: ChatTemplate | None = None) -> None:
+    """The reasoning-effort words and parser policy of the model family this server runs (module state, like ENV_TO_USER)."""
+    global _FAMILY, _EFFORT_PROFILE, _NUMERIC_EFFORT
+    _FAMILY = family
+    if family == "deepseek41":
+        _EFFORT_PROFILE = "deepseek41"
+        EFFORT.clear()
+        EFFORT.update(EFFORT_DEEPSEEK)
+        _NUMERIC_EFFORT = True
+    elif template is not None:
+        use_template_efforts(template)
+    elif family in ("qwen4", "qwen4_35b"):
+        _EFFORT_PROFILE = "qwen4"
+        EFFORT.clear()
+        EFFORT.update(EFFORT_QWEN4)
+        _NUMERIC_EFFORT = False
+    else:
+        _EFFORT_PROFILE = "qwen38"
+        EFFORT.clear()
+        EFFORT.update(_EFFORT_QWEN)
+        _NUMERIC_EFFORT = False
 
 
 def effort_kwargs(value) -> dict:
@@ -216,6 +320,8 @@ def effort_kwargs(value) -> dict:
         return {"reasoning_effort": value}
     key = str(value).strip().lower()
     if key not in EFFORT:
+        if _EFFORT_PROFILE == "qwen4":
+            raise ValueError(f"unknown reasoning effort {value!r}: use off/none, low, high or xhigh")
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high"
                          + (", max or 1..100" if _NUMERIC_EFFORT else ""))
     level = EFFORT[key]
@@ -223,11 +329,13 @@ def effort_kwargs(value) -> dict:
 
 
 def budget_effort(tokens) -> dict:
-    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, else high."""
+    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium/high, else high/xhigh."""
     try:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
+    if _EFFORT_PROFILE == "qwen4":
+        return {"reasoning_effort": "low" if n < 2048 else "high" if n < 8192 else "xhigh"}
     return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else EFFORT["high"]}
 
 
@@ -1510,11 +1618,16 @@ class OutputParser:
 
     def _quoted_think_end(self, i: int) -> bool | None:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the
-        thinking: written right after a quote or backtick and followed by anything but a line break, as in `</think>`
-        or "</think>...".  The end of the thinking is followed by a line break.  None while the character after the
-        tag has not arrived."""
+        thinking: written right after an OPENING quote or backtick and followed by anything but a line break, as in
+        `</think>` or "</think>...".  A CLOSING quote right before `</think>` (even count on the current line, e.g.
+        `say "OK."</think>OK` in Qwen4 which emits no newline after `</think>`) is a real end of thinking.
+        None while the character after the tag has not arrived."""
         before = self.buf[i - 1] if i else self.line[-1:]
         if before not in ('"', "'", "`"):
+            return False
+        prefix = self.buf[:i]
+        cur_line = prefix.rsplit("\n", 1)[1] if "\n" in prefix else self.line + prefix
+        if cur_line.count(before) % 2 == 0:
             return False
         after = self.buf[i + len(THINK_END):]
         if not after:

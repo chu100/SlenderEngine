@@ -1078,18 +1078,36 @@ viewChat.addEventListener("drop", (e) => {
 });
 
 // ------------------------------------------------------------------ reasoning effort
-const EFFORTS = [
+const DEFAULT_EFFORTS = [
   {v: "none", label: "Off", note: "Answers straight away, no thinking"},
   {v: "low", label: "Low", note: "A short think first"},
   {v: "medium", label: "Medium", note: "Thinks as much as the task needs"},
   {v: "high", label: "High", note: "Thinks it through (the model's default)"},
 ];
+function effortOptions() {
+  if (Array.isArray(health.reasoning_efforts) && health.reasoning_efforts.length) {
+    return health.reasoning_efforts.map((e) => ({
+      v: e.value || e.v,
+      label: e.label || e.value || e.v,
+      note: e.note || "",
+    }));
+  }
+  return DEFAULT_EFFORTS;
+}
 function renderEffort() {
-  const cur = EFFORTS.find((e) => e.v === settings.effort) || EFFORTS[3];
+  const opts = effortOptions();
+  const defVal = health.default_reasoning_effort || "high";
+  let cur = opts.find((e) => e.v === settings.effort);
+  if (!cur) {
+    cur = opts.find((e) => e.v === defVal) || opts[opts.length - 1];
+    if (Array.isArray(health.reasoning_efforts) && health.reasoning_efforts.length && cur) {
+      settings.effort = cur.v;
+    }
+  }
   $("effort-label").textContent = cur.label;
   const menu = $("effort-menu");
   menu.innerHTML = '<div class="menu-label" style="padding:6px 10px 4px;font-size:12px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.4px">Reasoning effort</div>' +
-    EFFORTS.map((e) => `<button type="button" class="opt" role="option" data-v="${e.v}" aria-selected="${e.v === cur.v}">` +
+    opts.map((e) => `<button type="button" class="opt" role="option" data-v="${e.v}" aria-selected="${e.v === cur.v}">` +
       `<span>${esc(e.label)}<small>${esc(e.note)}</small></span><span class="check">${icon("check", "ico--sm")}</span></button>`).join("");
   for (const b of menu.querySelectorAll(".opt")) b.onclick = () => { settings.effort = b.dataset.v; saveSettings(); renderEffort(); closeEffort(); input.focus(); };
 }
@@ -1415,6 +1433,7 @@ async function loadHealth() {
     $("model-name").textContent = "Server not reachable";
   }
   paintDot();
+  renderEffort();
   renderCtx();
 }
 async function loadMcp() {
