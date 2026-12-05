@@ -123,7 +123,10 @@ template <int NB, int MODE>
 __global__ void __launch_bounds__(NB) q80_bp_pack_kernel(const uint8_t* __restrict__ src_q80,
                                                          uint8_t* __restrict__ hi_base, std::size_t hi_stride,
                                                          uint8_t* __restrict__ lo_base, std::size_t lo_stride) {
-    // MODE: 0 = split (src -> hi + lo), 1 = hi_only (src -> hi), 2 = inplace (buf -> hi | lo in same row)
+    // MODE: 0 = split (src -> hi + lo), 1 = hi_only (src -> hi).
+    // In-place packing uses q80_bp_pack_inplace_kernel below (single non-restrict pointer) so the
+    // compiler can never emit non-coherent LDG.CONSTANT or hoist __syncthreads() across aliased loads/stores.
+    static_assert(MODE == 0 || MODE == 1, "q80_bp_pack_kernel is out-of-place only");
     constexpr std::size_t kQ80RowBytes = std::size_t(NB) * 34u;
     constexpr std::size_t kNibOff = std::size_t(NB) * 2u;
     constexpr std::size_t kTopOff = std::size_t(NB) * 18u;
@@ -137,10 +140,6 @@ __global__ void __launch_bounds__(NB) q80_bp_pack_kernel(const uint8_t* __restri
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         w[k] = load_u32_b2(blk->qs, k) ^ 0x80808080u;
-    }
-
-    if constexpr (MODE == 2) {
-        __syncthreads();
     }
 
     uint32_t nib[4];
@@ -182,7 +181,60 @@ __global__ void __launch_bounds__(NB) q80_bp_pack_kernel(const uint8_t* __restri
 }
 
 template <int NB>
-__global__ void __launch_bounds__(NB) q80_bp_unpack_inplace_kernel(uint8_t* __restrict__ buf) {
+__global__ void __launch_bounds__(NB) q80_bp_pack_inplace_kernel(uint8_t* buf) {
+    constexpr std::size_t kRowBytes = std::size_t(NB) * 34u;
+    constexpr std::size_t kNibOff = std::size_t(NB) * 2u;
+    constexpr std::size_t kTopOff = std::size_t(NB) * 18u;
+    constexpr std::size_t kLowOff = std::size_t(NB) * 26u;
+
+    const int b = int(threadIdx.x);
+    uint8_t* row = buf + std::size_t(blockIdx.x) * kRowBytes;
+    const Q80Block* blk = reinterpret_cast<const Q80Block*>(row) + b;
+
+    const uint16_t dh = *reinterpret_cast<const uint16_t*>(&blk->d);
+    uint32_t w[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        w[k] = load_u32_b2(blk->qs, k) ^ 0x80808080u;
+    }
+
+    uint32_t nib[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t u0 = w[2 * p];
+        const uint32_t u1 = w[2 * p + 1];
+        nib[p] = ((u0 >> 2) & 0x0F0F0F0Fu) | (((u1 >> 2) & 0x0F0F0F0Fu) << 4);
+    }
+
+    uint32_t top[2];
+    uint32_t low[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint32_t a = w[4 * h + 0];
+        const uint32_t c0 = w[4 * h + 1];
+        const uint32_t c1 = w[4 * h + 2];
+        const uint32_t d = w[4 * h + 3];
+        top[h] = ((a >> 6) & 0x03030303u) |
+                 (((c0 >> 6) & 0x03030303u) << 2) |
+                 (((c1 >> 6) & 0x03030303u) << 4) |
+                 (((d >> 6) & 0x03030303u) << 6);
+        low[h] = (a & 0x03030303u) |
+                 ((c0 & 0x03030303u) << 2) |
+                 ((c1 & 0x03030303u) << 4) |
+                 ((d & 0x03030303u) << 6);
+    }
+
+    // All threads in the row must finish loading raw Q8_0 before any thread overwrites `row`.
+    __syncthreads();
+
+    reinterpret_cast<uint16_t*>(row)[b] = dh;
+    reinterpret_cast<uint4*>(row + kNibOff)[b] = make_uint4(nib[0], nib[1], nib[2], nib[3]);
+    reinterpret_cast<uint2*>(row + kTopOff)[b] = make_uint2(top[0], top[1]);
+    reinterpret_cast<uint2*>(row + kLowOff)[b] = make_uint2(low[0], low[1]);
+}
+
+template <int NB>
+__global__ void __launch_bounds__(NB) q80_bp_unpack_inplace_kernel(uint8_t* buf) {
     constexpr std::size_t kRowBytes = std::size_t(NB) * 34u;
     constexpr std::size_t kNibOff = std::size_t(NB) * 2u;
     constexpr std::size_t kTopOff = std::size_t(NB) * 18u;
@@ -593,7 +645,8 @@ __global__ void __launch_bounds__(WPB * WARP, 2) q80_bp_exact_argmax_kernel(
     __threadfence();
 
     if (tid < NC) {
-        const unsigned long long p = hdr->best_packed[col0 + tid];
+        // Read via atomicAdd(..., 0) so the last CTA bypasses any stale L1 cache line written by prior waves.
+        const unsigned long long p = atomicAdd(&hdr->best_packed[col0 + tid], 0ull);
         if (p == 0ull) {
             out_ids[col0 + tid] = 0;
             if (out_logits != nullptr) out_logits[col0 + tid] = __int_as_float(0xff800000);
@@ -820,14 +873,11 @@ void q80_bp_pack_inplace(void* q80_weights, int n_in, int n_out, void* stream) {
     validate_args(n_in, n_out, 1, "q80_bp_pack_inplace");
     if (!q80_weights) throw std::invalid_argument("q80_bp_pack_inplace: null pointer");
     const auto s = static_cast<cudaStream_t>(stream);
-    const std::size_t nb = std::size_t(n_in / 32);
     auto* base = static_cast<uint8_t*>(q80_weights);
     if (n_in == 2048) {
-        q80_bp_pack_kernel<64, 2><<<unsigned(n_out), 64, 0, s>>>(
-            base, base, nb * 34u, base + nb * 26u, nb * 34u);
+        q80_bp_pack_inplace_kernel<64><<<unsigned(n_out), 64, 0, s>>>(base);
     } else {
-        q80_bp_pack_kernel<80, 2><<<unsigned(n_out), 80, 0, s>>>(
-            base, base, nb * 34u, base + nb * 26u, nb * 34u);
+        q80_bp_pack_inplace_kernel<80><<<unsigned(n_out), 80, 0, s>>>(base);
     }
     check_cuda("q80_bp_pack_inplace");
 }

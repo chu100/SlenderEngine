@@ -104,7 +104,7 @@ Measured on **RTX 5060 Ti 16 GB (`sm_120`, Linux)** with strictly `--kv int8`, f
 | Single user, plain (`c=1`) | `UD-Q4_K_M` | **81.8 tok/s** | 3.35× llama.cpp (`24.4 tok/s`) · Bit-exact |
 | Single user + MTP draft (`c=1`) | `UD-Q4_K_M` | **135.7–147.1 tok/s** | 5.56–6.02× llama.cpp · `135.7 tok/s` after `pp4080` (`65%` accept, `2.50 tok/round`) · Bit-exact final output |
 | 12 GB / 8 GB GPU budget + MTP (`c=1`) | `UD-Q4_K_M` | **120.2 / 86.4 tok/s** | 32 GB RAM budget · zero OOM · Bit-exact final output |
-| Prompt read (`4K` tokens, `pp4080`) | `UD-Q4_K_M` | **3,519–3,875 tok/s** | **3,652 tok/s** pure (`3,518.5` wall w/ `16K` ctx) · fused MoE + Q8 HC TC + dense causal QSA fast path |
+| Prompt read (`4K` tokens, `pp4080`) | `UD-Q4_K_M` | **3,519–3,875 tok/s** | 1× RTX 5060 Ti `4K` chunk (**3,652** pure / **3,518.5** wall w/ `16K` ctx; short `pp512` is smaller-batch expert-stream bound) |
 | Multi-user server (`12` chats, 16 GB / 12 GB) | `UD-Q4_K_M` | **286.8 / 196.3 tok/s** | Continuous batching · Bit-exact |
 | Single user, plain (`c=1`, `4K` ctx) | `Q8_0` | **43.4 tok/s** | 1.49× llama.cpp (`29.2 tok/s`) · Bit-exact |
 | Single user + MTP (`Q8` / compact `Q4` draft) | `Q8_0` | **58.6 / 75.3 tok/s** | Up to 2.58× llama.cpp · cold first turn **86.8 tok/s** · Bit-exact final output |
@@ -305,9 +305,13 @@ slenderengine --config examples/config.qwen4-12gb-16gb.json \
 
 # Qwen4-35B-A3B quick benchmark on a 12 GB GPU + 32 GB Windows PC (no SSD spill, built-in blk.40 MTP active)
 # Note: `--mtp <shard1.gguf>` is REQUIRED to activate MTP drafting (`--mtp-q4 head` alone does not load MTP).
-# Native packs require `--spec >= 2` (set automatically by `--bench-pp`/`--bench-tg`); cold startup includes ~10–15 s of graph capture & expert cache warmup.
+# Add `--ple-gguf <engram.gguf_file>` if you downloaded a separate Unsloth engram instead of shard 2.
+# Native packs require `--spec >= 2` (set automatically by `--bench-pp`/`--bench-tg`); when passing real `--tokens`,
+# also pass `--prefill auto` (use `python3 tools/strata_tokenizer.py` or `Tokenizer.from_gguf()` to encode/decode IDs).
+# Cold startup includes ~10–18 s of graph capture & expert cache warmup.
 slenderengine --pack pack/qwen4-ud-q4km \
   --model models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --ple-gguf models/engram/Qwen4-35B-A3B-Q8_0-engram.gguf_file \
   --mtp models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
   --mtp-q4 head --mtp-draft-vocab en --spec 4 --kv int8 \
   --ple-io direct --resident-experts --ram-keep-gib 4 \
@@ -359,7 +363,7 @@ slenderengine --model models/MiniCPM5-15B-A2.5B-Q8_0.gguf --drafter auto --spec 
 | Port `8080` is already in use | Add `--port 8081` when launching `slenderengine` or your generated launcher script. |
 | PC feels sluggish or Qwen4 streams experts from SSD on 32 GB RAM | Close heavy apps (browsers/games), run `tools/windows/prep_ram.ps1` on Windows, and pass `--ple-io direct --resident-experts --ram-keep-gib 4` so non-GPU experts stay in RAM instead of spilling to SSD. |
 | Qwen4 MTP shows ~0–2% draft acceptance | Make sure you passed `--mtp <shard1.gguf>` in addition to `--spec 4` and `--mtp-q4 head`. Without `--mtp`, Qwen4's built-in `blk.40` drafter is not loaded (the engine logs a warning). |
-| First Qwen4 CLI run takes ~10–15 s before first token | Cold startup captures CUDA verify graphs and warms the VRAM expert cache once at launch. Subsequent turns in `--serve` mode reuse both and skip this setup. |
+| First Qwen4 CLI run takes ~10–18 s before first token | Cold startup captures CUDA verify graphs and warms the VRAM expert cache once at launch (~10–18 s on 12 GB Windows). Subsequent turns in `--serve` mode reuse both and skip this setup. |
 
 ---
 
