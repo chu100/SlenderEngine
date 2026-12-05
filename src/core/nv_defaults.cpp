@@ -28,6 +28,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (off("STRATA_SM120_PERF") || defaults026) return t;
         t = {
             // 0-ULP & fork-verified Blackwell (sm_120) defaults (all verified safe for N=2048/2560, HC=4, LR=256/320, HV=32/48, C=8192/10240)
+            {"STRATA_QSA_ROWS", "1"},
+            {"STRATA_B6_MMVQ_ROWS", "1"},
             {"STRATA_SPEC_COST", "1"},
             {"STRATA_GDN_SPLIT", "1"},
             {"STRATA_FUSE_CONVAB", "1"},

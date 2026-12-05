@@ -705,6 +705,7 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
+    invalidate_act_cache();
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     hipblaslt_state_ = create_hipblaslt_state(workspace_, ws_bytes).release();
 #endif
@@ -718,6 +719,7 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
+    invalidate_act_cache();
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
@@ -731,6 +733,7 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
     side_scratch_ = scratch2;
     side_cur_ = 0;
+    invalidate_act_cache();
     if (scratch2 == nullptr) return true;
     if (side_stream_ == nullptr) {   // once: the stream and the four events outlive every rebind
         cudaStream_t s = nullptr;
@@ -792,6 +795,7 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
         }
     }
     scratch_elems_ = scratch_elems;
+    invalidate_act_cache();
     return true;
 }
 
@@ -1079,6 +1083,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #endif
 #if defined(__HIPCC__)
     if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16
+        invalidate_act_cache();
         // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
         if (beta != 0.0f) { std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n"); std::exit(1); }
         const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
@@ -1317,6 +1322,7 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
     const int32_t* ident = (const int32_t*) ((uint8_t*) mmq_buf_ + ident_off);
     int32_t* bounds = (int32_t*) ((uint8_t*) mmq_buf_ + bounds_off);
     float* xf = (float*) scratch_;
+    invalidate_act_cache();
     auto* ctx = static_cast<mmq::Context*>(mmq_ctx_);
 
     for (int64_t r0 = 0; r0 < T; r0 += R) {
@@ -1382,6 +1388,105 @@ void Gemm::layer_cache_release() {
     lc_cur_ = 0;
 }
 
+#if !defined(__HIPCC__)
+namespace {
+// Vectorized BF16 -> block-32 Q8 activation quantizer matching q8tc::gemm_q8_0's exact plane layout
+// (`int8_t[T][K]` at offset 0, `float[T][K/32]` at align256(T*K)). Supports 4-aligned row stride `ldx >= K`.
+__global__ void __launch_bounds__(256)
+quantize_q8_act_bf16_kernel(const uint16_t* __restrict__ x_bf16, int8_t* __restrict__ codes,
+                            float* __restrict__ scales, int T, int K, int ldx) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int nb = K >> 5;
+    const int t = (int) blockIdx.x;
+    const int blk = (int) blockIdx.y * 32 + ((int) threadIdx.x >> 3);
+    const int sub = (int) threadIdx.x & 7;
+    if (t >= T) return;
+
+    const bool active = (blk < nb);
+    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+    const int col = (blk << 5) + (sub << 2);
+    if (active) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(x_bf16 + (size_t) t * ldx + col);
+        f0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+        f1 = __uint_as_float(raw.x & 0xFFFF0000u);
+        f2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+        f3 = __uint_as_float(raw.y & 0xFFFF0000u);
+    }
+    float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+
+    if (active) {
+        const float d = amax * (1.0f / 127.0f);
+        const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        const uint32_t q0 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(f0 * inv_d);
+        const uint32_t q1 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(f1 * inv_d);
+        const uint32_t q2 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(f2 * inv_d);
+        const uint32_t q3 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(f3 * inv_d);
+        *reinterpret_cast<uint32_t*>(codes + (size_t) t * K + col) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        if (sub == 0) scales[(size_t) t * nb + blk] = d;
+    }
+#else
+    (void) x_bf16; (void) codes; (void) scales; (void) T; (void) K; (void) ldx;
+#endif
+}
+
+inline void launch_quantize_act_bf16(const uint16_t* x_bf16, void* act_buf, int T, int K, int ldx, void* stream) {
+    if (T <= 0 || K <= 0) return;
+    const size_t codes_bytes = ((size_t) T * (size_t) K + 255u) & ~size_t(255u);
+    int8_t* codes = static_cast<int8_t*>(act_buf);
+    float* scales = reinterpret_cast<float*>(static_cast<uint8_t*>(act_buf) + codes_bytes);
+    const int nb = K >> 5;
+    const dim3 grid((unsigned) T, (unsigned) ((nb + 31) / 32));
+    quantize_q8_act_bf16_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x_bf16, codes, scales, T, K, ldx);
+}
+}  // namespace
+#endif
+
+bool Gemm::bf16_q8_0(const uint16_t* X_bf16, const void* W_q8_0, float* Y, int64_t T, int64_t N, int64_t K,
+                     int64_t ldy, int64_t ldx) {
+#if defined(__HIPCC__)
+    (void) X_bf16; (void) W_q8_0; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) ldx;
+    return false;
+#else
+    if (T <= 0 || N <= 0) return true;
+    const int64_t ldy_eff = ldy > 0 ? ldy : N;
+    const int64_t ldx_eff = ldx > 0 ? ldx : K;
+    if (K < 256 || (K % 256) != 0 || ldx_eff < K || (ldx_eff % 4) != 0 ||
+        T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy_eff > INT_MAX || ldx_eff > INT_MAX ||
+        ((uintptr_t) W_q8_0 & 15u) != 0 || ((uintptr_t) X_bf16 & 7u) != 0 ||
+        scratch_ == nullptr || scratch_elems_ <= 0 ||
+        (size_t) scratch_elems_ * 2 < strata::kernels::q8tc::act_bytes(1, (int) K) ||
+        !strata::kernels::q8tc::available()) {
+        return false;
+    }
+    invalidate_act_cache();
+    const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
+    const size_t need_all = strata::kernels::q8tc::act_bytes((int) T, (int) K);
+    if (need_all <= scratch_bytes) {
+        launch_quantize_act_bf16(X_bf16, scratch_, (int) T, (int) K, (int) ldx_eff, stream_);
+        strata::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y, (int) T, (int) N, (int) K, (int) ldy_eff, stream_);
+    } else {
+        const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float);
+        int64_t max_t = (int64_t) (scratch_bytes / per_tok);
+        if (max_t > T) max_t = T;
+        while (max_t > 1 && strata::kernels::q8tc::act_bytes((int) max_t, (int) K) > scratch_bytes) --max_t;
+        if (max_t >= 128) max_t = (max_t / 128) * 128;
+        else if (max_t >= 64) max_t = (max_t / 64) * 64;
+        if (max_t < 1) max_t = 1;
+        for (int64_t t0 = 0; t0 < T; t0 += max_t) {
+            const int64_t chunk = (T - t0 < max_t) ? (T - t0) : max_t;
+            launch_quantize_act_bf16(X_bf16 + t0 * ldx_eff, scratch_, (int) chunk, (int) K, (int) ldx_eff, stream_);
+            strata::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y + t0 * ldy_eff,
+                                             (int) chunk, (int) N, (int) K, (int) ldy_eff, stream_);
+        }
+    }
+    if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+    return true;
+#endif
+}
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx) {
     if (ggml_type == strata::kernels::fp8blk::kGgmlTypeFp8Block) {
@@ -1415,11 +1520,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             return;
         }
         // Prefill path: dequantize Block-FP8 into reusable scratch_ + cuBLAS FP16 Tensor-Core GEMM (zero persistent VRAM).
+        invalidate_act_cache();
         if (scratch_ == nullptr || scratch_elems_ <= 0) {
             std::fprintf(stderr, "prefill gemm: fp8_block requires non-empty dequant scratch\n");
             std::exit(1);
         }
-        if (N * K > scratch_elems_) {
+        invalidate_act_cache();
+    if (N * K > scratch_elems_) {
             const int64_t rows = scratch_elems_ / K;
             if (rows <= 0) {
                 std::fprintf(stderr, "prefill gemm: scratch too small for fp8_block K=%lld\n", (long long) K);
@@ -1464,6 +1571,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     // is on for both stages; the gfx12 stage would dequantize the weight padded, find no product, and do it again unpadded below.)
     if (pad_on && pf_on && T >= pf_min_t && T >= 64 && N >= 512 && K % 32 == 0 && N * (K + 64) <= scratch_elems_ &&
         strata_pf_padded_gemm_available()) {
+        invalidate_act_cache();
         const int64_t ldw = K + 64;
         if (strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, scratch_, stream_) &&
             strata_pf_gemm_f16_ld(X, ldx > 0 ? ldx : K, scratch_, ldw, Y, T, N, K, ldy, beta, stream_)) {
@@ -1478,6 +1586,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         const int64_t rows = scratch_elems_ / K;
         bool ok = rows > 0 && strata_pf_padded_gemm_available();
         if (ldy <= 0) ldy = N;
+        invalidate_act_cache();
         for (int64_t r0 = 0; ok && r0 < N; r0 += rows) {
             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
             strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
@@ -1548,6 +1657,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     // Direct INT8 Tensor-Core GEMM for GGML Q8_0 (type 8) on CUDA sm_80+ (STRATA_PF_Q8_TC=0 opts out).
     // Runs before the FP16 weight cache (w16_) and side_scratch_ so gemm_w16_parity stays bitwise exact and
     // Q8_0 weights are never duplicated into FP16 cache allocations. Reuses scratch_ for quantized activations.
+    static const bool act_cache_env = [] {
+        const char* v = std::getenv("STRATA_PF_ACT_CACHE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    const bool use_act_cache = act_cache_env && act_cache_enabled_;
     static const bool q8_tc_on = [] {
         const char* v = std::getenv("STRATA_PF_Q8_TC");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
@@ -1564,9 +1678,24 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
             const size_t need_all = strata::kernels::q8tc::act_bytes((int) T, (int) K);
             if (need_all <= scratch_bytes) {
-                strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
+                const bool hit = use_act_cache && act_cache_valid_ && act_cache_x_ == X && act_cache_t_ == T &&
+                                 act_cache_k_ == K && act_cache_stream_ == stream_;
+                if (!hit) {
+                    strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
+                    if (use_act_cache) {
+                        act_cache_valid_ = true;
+                        act_cache_has_sum_ = false;
+                        act_cache_x_ = X;
+                        act_cache_t_ = T;
+                        act_cache_k_ = K;
+                        act_cache_stream_ = stream_;
+                    } else {
+                        invalidate_act_cache();
+                    }
+                }
                 strata::kernels::q8tc::gemm_q8_0(W_blocks, scratch_, Y, (int) T, (int) N, (int) K, (int) ldy_eff, stream_);
             } else {
+                invalidate_act_cache();
                 const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float);
                 int64_t max_t = (int64_t) (scratch_bytes / per_tok);
                 if (max_t > T) max_t = T;
@@ -1607,11 +1736,26 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             const size_t need_all = need_sum ? strata::kernels::q8tc::act_bytes_kq((int) T, (int) K)
                                              : strata::kernels::q8tc::act_bytes((int) T, (int) K);
             if (need_all <= scratch_bytes) {
-                if (need_sum) strata::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
-                else strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
+                const bool hit = use_act_cache && act_cache_valid_ && act_cache_x_ == X && act_cache_t_ == T &&
+                                 act_cache_k_ == K && act_cache_stream_ == stream_ && (!need_sum || act_cache_has_sum_);
+                if (!hit) {
+                    if (need_sum) strata::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
+                    else strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
+                    if (use_act_cache) {
+                        act_cache_valid_ = true;
+                        act_cache_has_sum_ = need_sum;
+                        act_cache_x_ = X;
+                        act_cache_t_ = T;
+                        act_cache_k_ = K;
+                        act_cache_stream_ = stream_;
+                    } else {
+                        invalidate_act_cache();
+                    }
+                }
                 strata::kernels::q8tc::gemm_kq(ggml_type, W_blocks, scratch_, Y, (int) T, (int) N, (int) K,
                                                (int) ldy_eff, stream_);
             } else {
+                invalidate_act_cache();
                 const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float) * (need_sum ? 2u : 1u);
                 int64_t max_t = (int64_t) (scratch_bytes / per_tok);
                 if (max_t > T) max_t = T;
@@ -1697,6 +1841,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
     }
 #endif
+    invalidate_act_cache();
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.
         const int64_t rows = scratch_elems_ / K;

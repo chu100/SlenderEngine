@@ -1754,6 +1754,7 @@ struct DevInfo {
     uint64_t ok_nt_2048_d = 0;       // sm_80+: per-format (2048, 512) down WideBatch availability (NT = 256)
     uint8_t occ_nt_2048_gu[64] = {}; // per-format occupancy of (2048, 512) gate/up WideBatch (NT = 256)
     uint8_t occ_nt_2048_d[64] = {};  // per-format occupancy of (2048, 512) down WideBatch (NT = 256)
+    bool s89 = false;   // compute capability 8.9 (Ada: RTX 4070 Ti / 4080 / 4090)
     bool s120 = false;  // compute capability 12.0 (sm120_series.hpp): the default for the formats measured there
     bool s121 = false;  // GB10 (sm_121, DGX Spark): 128-row tiles win from 65,536 routed rows a launch up (pick_ww)
     int sms = 0, occ = 1;
@@ -1925,6 +1926,7 @@ const DevInfo& dev_info() {
     d.s121 = major == 12 && minor == 1;             // GB10 (DGX Spark): its own tile threshold, see pick_ww
     major = strata::cc_major_of(major);   // STRATA_EMULATE_CC counts (tests)
     minor = strata::cc_minor_of(minor);
+    d.s89 = (major == 8 && minor == 9);
     cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
     // Turing (sm_75): the same kernels with plain copies and m8n8k16 MMAs, opt-in (STRATA_PF_FUSED_SM75=1)
     static const bool sm75 = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75"); return v != nullptr && v[0] == '1'; }();
@@ -2310,16 +2312,20 @@ bool native_supported(int gu_type, int d_type, int n_embd, int n_ff) {
     const DevInfo& d = dev_info();
     if (!gu_covered_on(gu_type, n_embd, n_ff, d) || !d_covered_geom(d_type, n_embd, n_ff, d)) return false;
 #if !defined(__HIPCC__)
-    // CUDA: unset, on by default on a compute capability 12.0 card with 80+ SMs (sm120_series.hpp, STRATA_SM120_PERF=0 off) for the gate/up
-    // formats measured there - the IQ3_S pack's IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS layers with IQ4_NL / Q2_0 down.
-    // Keep (2048, 512) and K-quants/Q8_0 opt-in via STRATA_PF_FUSED=1 when unset so A/B runs stay clean before flipping default.
+    // CUDA: unset, on by default on sm_89 and sm_120 cards with 32+ SMs (e.g. RTX 5060 Ti 36 SMs, RTX 4070 Ti 60 SMs,
+    // RTX 5080/5090/PRO 5000; STRATA_SM120_PERF=0 turns sm_120 default off; STRATA_PF_FUSED=0 turns off everywhere).
+    // Covers all per-format-validated (2048, 512) pairs (Qwen4-35B-A3B: Q8_0, Q4_K, Q5_K, Q6_K, IQ2..4, Q2_0, etc.)
+    // and the measured (2560, 640) IQ3_S pack pairs (IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS gate/up with IQ4_NL / Q2_0 down).
     if (env < 0) {
+        if (n_embd == 2048 && n_ff == 512) {
+            return (d.s120 || d.s89) && d.sms >= 32 && !d.t75;
+        }
         if (n_embd != 2560 || n_ff != 640) return false;
         // the native Q2_0 pack's Q2_0 / Q2_0 layers: only with STRATA_PF_FUSED_Q2N=1 (d.q2n), on any sm_80+ card
         if (gu_type == T_Q2_0) return d.ok && d.q2n && d_type == T_Q2_0;
         if (gu_type != T_IQ2_S && gu_type != T_IQ3_XXS && gu_type != T_IQ3_S && gu_type != T_IQ4_XS) return false;
         if (d_type != T_Q2_0 && d_type != T_IQ4_NL) return false;
-        return d.ok && d.s120 && d.sms >= 80 && !d.t75;
+        return d.ok && (d.s120 || d.s89) && d.sms >= 32 && !d.t75;
     }
     if (n_embd == 2560 && gu_type == T_Q2_0 && d_type != T_Q2_0) return false;   // the opt-in takes the Q2_0 / Q2_0 pair only for (2560, 640)
     return requested();

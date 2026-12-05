@@ -66,13 +66,15 @@ int main() {
     put("STRATA_SM121_PERF", "1");
     CHECK(nv_default_env(12, 1, false).size() == 5);
     unset("STRATA_SM121_PERF");
-    // sm_120 (RTX 50 Blackwell): 9 audited 0-ULP / fork-verified switches; STRATA_DEFAULTS=026 and STRATA_SM120_PERF=0 empty it
+    // sm_120 (RTX 50 Blackwell): 11 audited 0-ULP / fork-verified switches; STRATA_DEFAULTS=026 and STRATA_SM120_PERF=0 empty it
     {
         const auto t = nv_default_env(12, 0, false);
-        CHECK(t.size() == 9);
+        CHECK(t.size() == 11);
         CHECK(find(t, "STRATA_SPEC_COST") && *find(t, "STRATA_SPEC_COST") == "1");
         CHECK(find(t, "STRATA_GDN_TC") && *find(t, "STRATA_GDN_TC") == "1");
         CHECK(find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
+        CHECK(find(t, "STRATA_QSA_ROWS") && *find(t, "STRATA_QSA_ROWS") == "1");
+        CHECK(find(t, "STRATA_B6_MMVQ_ROWS") && *find(t, "STRATA_B6_MMVQ_ROWS") == "1");
     }
     CHECK(nv_default_env(12, 0, true).empty());
     put("STRATA_SM120_PERF", "0");
@@ -151,7 +153,7 @@ int main() {
     CHECK(nv_kq_default_env(12, 0, false).empty());    // its own off switch
     unset("STRATA_NV_KQ_DEFAULT");
     // the other tables are unchanged by it
-    CHECK(nv_default_env(12, 0, false).size() == 9);
+    CHECK(nv_default_env(12, 0, false).size() == 11);
     // round 0212: the NVIDIA prompt-chunk ceiling of a bare `--prefill auto` (nv_chunk.hpp)
     CHECK(nv_chunk_ceiling(nullptr, false) == 32768);
     CHECK(nv_chunk_ceiling("1", false) == 32768);

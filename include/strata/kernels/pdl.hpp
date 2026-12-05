@@ -22,6 +22,7 @@
 
 #include "strata/core/dispatch_stats.hpp"
 
+#include <cstdlib>
 #include <utility>
 
 namespace strata::kernels {
@@ -32,6 +33,63 @@ bool& pdl_scope();
 /// The current device runs PDL: a CUDA 12.3+ build, sm_90+ (STRATA_EMULATE_CC counts), code built for it, and
 /// STRATA_DF_PDL is set (1, or 2 for single-predecessor edges only).  Always false on HIP.
 bool pdl_supported();
+
+/// Unified STRATA_PDL override: -1 unset (use pdl_supported() default), 0 explicitly off, 1 explicitly on.
+inline int pdl_env_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_PDL");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    return mode;
+}
+
+/// Whether PDL is enabled on the current device (default ON on sm_120/cc>=90 via pdl_supported(), OFF on < sm_90 or STRATA_PDL=0).
+inline bool pdl_enabled() {
+    const int m = pdl_env_mode();
+    if (m == 0) return false;
+    return pdl_supported();
+}
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+/// Self-contained launch config + attribute storage for cudaLaunchKernelEx with Programmatic Dependent Launch.
+struct PdlLaunchConfig {
+    cudaLaunchConfig_t cfg{};
+    cudaLaunchAttribute attrs[1]{};
+
+    PdlLaunchConfig() = default;
+    PdlLaunchConfig(const PdlLaunchConfig& o) : cfg(o.cfg) {
+        attrs[0] = o.attrs[0];
+        cfg.attrs = cfg.numAttrs ? attrs : nullptr;
+    }
+    PdlLaunchConfig& operator=(const PdlLaunchConfig& o) {
+        if (this != &o) {
+            cfg = o.cfg;
+            attrs[0] = o.attrs[0];
+            cfg.attrs = cfg.numAttrs ? attrs : nullptr;
+        }
+        return *this;
+    }
+};
+
+inline PdlLaunchConfig pdl_launch_config(dim3 grid, dim3 block, size_t smem, cudaStream_t stream, bool enable_pdl) {
+    PdlLaunchConfig r{};
+    r.cfg.gridDim = grid;
+    r.cfg.blockDim = block;
+    r.cfg.dynamicSmemBytes = smem;
+    r.cfg.stream = stream;
+    if (enable_pdl) {
+        r.attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        r.attrs[0].val.programmaticStreamSerializationAllowed = 1;
+        r.cfg.attrs = r.attrs;
+        r.cfg.numAttrs = 1;
+    } else {
+        r.cfg.attrs = nullptr;
+        r.cfg.numAttrs = 0;
+    }
+    return r;
+}
+#endif
 
 #if (defined(__CUDACC__) || defined(__HIPCC__))
 
@@ -69,7 +127,7 @@ __device__ __forceinline__ void pdl_wait() {
 
 __device__ __forceinline__ void pdl_trigger() {
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("griddepcontrol.launch_dependents;" :::);
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
 
@@ -78,21 +136,12 @@ __device__ __forceinline__ void pdl_trigger() {
 template <typename... KArgs, typename... Args>
 inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
                        Args&&... args) {
-#if !defined(__HIPCC__)
-    // BW-MEASURE: inside the verify recorder with STRATA_DF_PDL on, the two notes below say whether a launch got the programmatic edge
+#if !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    // BW-MEASURE: inside the verify recorder with STRATA_PDL / STRATA_DF_PDL on, the two notes below say whether a launch got the programmatic edge
     if (pdl_scope() && pdl_launch_ok((const void*) kernel, stream)) {
         strata::dispatch::note("pdl: launch with a programmatic edge");
-        cudaLaunchConfig_t cfg = {};
-        cfg.gridDim = grid;
-        cfg.blockDim = block;
-        cfg.dynamicSmemBytes = smem;
-        cfg.stream = stream;
-        cudaLaunchAttribute attr[1];
-        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attr[0].val.programmaticStreamSerializationAllowed = 1;
-        cfg.attrs = attr;
-        cfg.numAttrs = 1;
-        (void) cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+        PdlLaunchConfig plc = pdl_launch_config(grid, block, smem, stream, true);
+        (void) cudaLaunchKernelEx(&plc.cfg, kernel, std::forward<Args>(args)...);
         return;
     }
     if (pdl_scope()) strata::dispatch::note("pdl: ordinary launch inside a PDL window (kernel not sm_90 code, or a predecessor is not a kernel)");

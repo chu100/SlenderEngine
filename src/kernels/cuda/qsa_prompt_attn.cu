@@ -1216,6 +1216,14 @@ struct Smem3 {
 static_assert(sizeof(Smem3<8>) <= 21504 && sizeof(Smem3<12>) <= 24576,
               "Smem3 fits <= 24 KiB per block (2-3 blocks/SM on sm_86/sm_89/sm_120)");
 
+bool pattn_dense_fast_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_DENSE_FAST");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 template <int G, bool GATE = false>
 __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                       const int32_t* __restrict__ ids,
@@ -1224,7 +1232,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                                                                       float* __restrict__ attn, int cap,
                                                                       const float* __restrict__ qf = nullptr,
                                                                       uint16_t* __restrict__ o16 = nullptr,
-                                                                      int64_t ld16 = 0) {
+                                                                      int64_t ld16 = 0, bool dense_fast = true) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3<G>& S = *reinterpret_cast<Smem3<G>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
@@ -1277,7 +1285,8 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     }
 
     const int n_chunks = (n + CH2 - 1) / CH2;
-    auto cell_of = [&](int c) -> int { return c < n ? __ldg(ids + c) : -1; };
+    const bool dense = dense_fast && (n > 0) && (__ldg(ids) == 0 && __ldg(ids + n - 1) == n - 1);
+    auto cell_of = [&](int c) -> int { return c < n ? (dense ? c : __ldg(ids + c)) : -1; };
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1;
         const long long page = (long long) __ldg(p.page_table + cell / page_size);
@@ -1510,13 +1519,14 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         attr[dev] = true;
     }
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+    const bool dense_fast = pattn_dense_fast_on();
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
         prompt_attn_i8v3_kernel<G, GATE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, GATE ? nullptr : (attn + q0 * s.n_head * HD), (int) cap,
             GATE ? (qf + (size_t) q0 * s.n_head * 2 * HD) : nullptr,
-            GATE ? (o16 + (size_t) q0 * ld16) : nullptr, ld16);
+            GATE ? (o16 + (size_t) q0 * ld16) : nullptr, ld16, dense_fast);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -1561,7 +1571,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
                                                                          int cap, int n_q,
                                                                          const float* __restrict__ qf = nullptr,
                                                                          uint16_t* __restrict__ o16 = nullptr,
-                                                                         int64_t ld16 = 0) {
+                                                                         int64_t ld16 = 0, bool dense_fast = true) {
     constexpr int G = 8;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3_2Q& S = *reinterpret_cast<Smem3_2Q*>(smem_raw);
@@ -1676,22 +1686,46 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
         __syncthreads();
     };
 
-    __syncthreads();
-    produce_union(0);
+    // Dense causal prefix fast path (STRATA_QSA_DENSE_FAST=0 disables): since ids0 / ids1 are strictly ascending
+    // non-negative cell ids, `ids[0] == 0 && ids[n - 1] == n - 1` guarantees `ids[k] == k` for all k < n.
+    // Skips all ids0/ids1 loads, serial 32-step 2-pointer union merges, and 2 of 3 __syncthreads() per 32-cell chunk
+    // with 100% bit-exact results.
+    const bool dense_pair = dense_fast &&
+                            (n0 == 0 || (__ldg(ids0) == 0 && __ldg(ids0 + n0 - 1) == n0 - 1)) &&
+                            (!has_q1 || n1 == 0 || (__ldg(ids1) == 0 && __ldg(ids1 + n1 - 1) == n1 - 1));
+    const int nmax = has_q1 ? (n0 > n1 ? n0 : n1) : n0;
+    uint32_t v_cur = 0u, v_nxt = 0u;
     long long r_nxt = -1;
-    if (S.u_cnt[0] > 0) {
-        const long long r0 = row_of(S.u_cell[0][lane]);
-        const uint32_t v0 = __ballot_sync(0xffffffffu, r0 >= 0);
-        if (t == 0) S.u_valid[0] = v0;
-        issue(r0, 0);
-        cp_async_commit();
-        issue(r0, 1);
-        cp_async_commit();
-        produce_union(1);
-        r_nxt = (S.u_cnt[1] > 0) ? row_of(S.u_cell[1][lane]) : -1;
-        const uint32_t v1 = __ballot_sync(0xffffffffu, r_nxt >= 0);
-        if (t == 0) S.u_valid[1] = v1;
-        __syncthreads();
+    __syncthreads();
+    if (dense_pair) {
+        if (nmax > 0) {
+            const long long r0 = row_of(lane < nmax ? lane : -1);
+            v_cur = __ballot_sync(0xffffffffu, r0 >= 0);
+            issue(r0, 0);
+            cp_async_commit();
+            issue(r0, 1);
+            cp_async_commit();
+            if (CH2 < nmax) {
+                r_nxt = row_of(CH2 + lane < nmax ? (CH2 + lane) : -1);
+                v_nxt = __ballot_sync(0xffffffffu, r_nxt >= 0);
+            }
+        }
+    } else {
+        produce_union(0);
+        if (S.u_cnt[0] > 0) {
+            const long long r0 = row_of(S.u_cell[0][lane]);
+            const uint32_t v0 = __ballot_sync(0xffffffffu, r0 >= 0);
+            if (t == 0) S.u_valid[0] = v0;
+            issue(r0, 0);
+            cp_async_commit();
+            issue(r0, 1);
+            cp_async_commit();
+            produce_union(1);
+            r_nxt = (S.u_cnt[1] > 0) ? row_of(S.u_cell[1][lane]) : -1;
+            const uint32_t v1 = __ballot_sync(0xffffffffu, r_nxt >= 0);
+            if (t == 0) S.u_valid[1] = v1;
+            __syncthreads();
+        }
     }
 
     float acc[8][4];
@@ -1702,10 +1736,22 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
 
     for (int ci = 0; ; ++ci) {
         const int st = ci & 1, nst = st ^ 1;
-        if (S.u_cnt[st] == 0) break;
-        const bool more = S.u_cnt[nst] > 0;
-        const uint32_t m0 = S.u_mask0[st] & S.u_valid[st];
-        const uint32_t m1 = S.u_mask1[st] & S.u_valid[st];
+        bool more = false;
+        uint32_t m0 = 0u, m1 = 0u;
+        if (dense_pair) {
+            const int c0 = ci * CH2;
+            if (c0 >= nmax) break;
+            more = (c0 + CH2) < nmax;
+            const int rem0 = n0 - c0;
+            const int rem1 = has_q1 ? (n1 - c0) : 0;
+            m0 = ((rem0 >= 32) ? 0xffffffffu : (rem0 > 0 ? ((1u << rem0) - 1u) : 0u)) & v_cur;
+            m1 = ((rem1 >= 32) ? 0xffffffffu : (rem1 > 0 ? ((1u << rem1) - 1u) : 0u)) & v_cur;
+        } else {
+            if (S.u_cnt[st] == 0) break;
+            more = S.u_cnt[nst] > 0;
+            m0 = S.u_mask0[st] & S.u_valid[st];
+            m1 = S.u_mask1[st] & S.u_valid[st];
+        }
         cp_async_wait1();   // K(ci) ready (V(ci) pending)
         __syncwarp();
         // Q.K over this warp's 64 dims: rows 0..7 = q0, rows 8..15 = q1
@@ -1837,11 +1883,24 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_2q_kernel(const f
             }
         }
         if (more) {
-            __syncthreads();
-            produce_union(st);
-            r_nxt = (S.u_cnt[st] > 0) ? row_of(S.u_cell[st][lane]) : -1;
-            const uint32_t vn = __ballot_sync(0xffffffffu, r_nxt >= 0);
-            if (t == 0) S.u_valid[st] = vn;
+            if (dense_pair) {
+                v_cur = v_nxt;
+                const int c_nn = (ci + 2) * CH2;
+                if (c_nn < nmax) {
+                    r_nxt = row_of(c_nn + lane < nmax ? (c_nn + lane) : -1);
+                    v_nxt = __ballot_sync(0xffffffffu, r_nxt >= 0);
+                } else {
+                    r_nxt = -1;
+                    v_nxt = 0u;
+                }
+                __syncthreads();   // all warps finished reading S.part[0] (p) before next chunk writes S.part[0]
+            } else {
+                __syncthreads();
+                produce_union(st);
+                r_nxt = (S.u_cnt[st] > 0) ? row_of(S.u_cell[st][lane]) : -1;
+                const uint32_t vn = __ballot_sync(0xffffffffu, r_nxt >= 0);
+                if (t == 0) S.u_valid[st] = vn;
+            }
         }
     }
     __syncthreads();
@@ -1895,6 +1954,7 @@ bool launch_i8v3_2q(const float* q, const QsaAttnPools& pools, const int32_t* id
         attr[dev] = true;
     }
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+    const bool dense_fast = pattn_dense_fast_on();
     for (int64_t q0 = 0; q0 < n_q; q0 += 65534) {
         const int64_t nb = n_q - q0 < 65534 ? n_q - q0 : 65534;
         const unsigned n_pairs = (unsigned) ((nb + 1) / 2);
@@ -1902,7 +1962,7 @@ bool launch_i8v3_2q(const float* q, const QsaAttnPools& pools, const int32_t* id
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, GATE ? nullptr : (attn + q0 * s.n_head * HD), (int) cap, (int) nb,
             GATE ? (qf + (size_t) q0 * s.n_head * 2 * HD) : nullptr,
-            GATE ? (o16 + (size_t) q0 * ld16) : nullptr, ld16);
+            GATE ? (o16 + (size_t) q0 * ld16) : nullptr, ld16, dense_fast);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

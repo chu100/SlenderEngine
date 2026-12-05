@@ -737,6 +737,9 @@ struct Options {
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
     int64_t max_context = 4096;
+    int64_t bench_pp = 0;             // --bench-pp N: synthetic prompt benchmark length
+    int64_t bench_tg = 0;             // --bench-tg N: synthetic generation benchmark length
+    bool mtp_max_t_given = false;     // tracks explicit --mtp-max-t for missing-`--mtp` warning
     bool greedy = true;
     uint64_t seed = 0;
     int top_k = 20;
@@ -1214,17 +1217,20 @@ void usage() {
                  "  --native-ple-postops  experimental pinned PLE postprojection arithmetic\n"
                  "  --native-router       experimental pinned CUDA 512-expert top-10 routing\n"
                  "  --cpu-oracle-q8-0     experimental pinned CPU expert quantization and dot reduction\n"
-                 "  --native SHARD1      every full-context native path at once (plan v0.3 P1): stream-token,\n"
-                 "                       GR MMVF, BF16, head, dense + PLE key, MoE combine, GDN, router, QSA,\n"
-                 "                       indexer, RoPE, PLE postops, and the CPU q8_0 contract unless the\n"
-                 "                       expert cache is on. Individual --native-* flags stay for A/B.\n"
+                 "  --native SHARD1      every full-context native path at once (alias: --model)\n"
+                 "                       (plan v0.3 P1: stream-token, GR MMVF, BF16, head, dense + PLE key,\n"
+                 "                       MoE combine, GDN, router, QSA, indexer, RoPE, PLE postops)\n"
+                 "  --model SHARD1       alias for --native SHARD1\n"
                  "  --native-head-gguf PATH  native Q5_K head from model shard 1; requires --stream-token\n"
                  "  --embd-gguf PATH     the token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py:\n"
                  "                       BF16 as the checkpoint ships it; mapped host memory, no VRAM)\n"
                  "  --native-dense-gguf PATH native GDN/QSA/shared projections; repeat for each source model shard\n"
                  "  --expert-cache-cpu-order  experimental GPU expert reduction matching CPU order\n"
                  "  --max-new N          tokens to generate (default 16)\n"
-                 "  --max-context N      KV/state capacity (default 4096)\n"
+                 "  --max-context N      KV/state capacity (default 4096; alias: --ctx)\n"
+                 "  --ctx N              alias for --max-context N\n"
+                 "  --bench-pp N         synthetic prompt benchmark of N valid tokens (no --tokens needed)\n"
+                 "  --bench-tg N         synthetic decode benchmark of N tokens (sets --max-new N)\n"
                  "  --rope-scaling T     extend the context past the trained one: none, linear\n"
                  "                       (position interpolation) or yarn - llama.cpp's types and names.\n"
                  "                       Default: the model file's rope keys, else none. Fixed at startup:\n"
@@ -3741,7 +3747,15 @@ int main(int argc, char** argv) {
             have_tokens = true;
         }
         else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
-        else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
+        else if (a == "--max-context" || a == "--ctx") o.max_context = std::atoll(next(a.c_str()));
+        else if (a == "--bench-pp") {
+            o.bench_pp = std::atoll(next("--bench-pp"));
+            if (o.bench_pp < 0) { std::fprintf(stderr, "strata generate: --bench-pp needs N >= 0\n"); return 2; }
+        }
+        else if (a == "--bench-tg") {
+            o.bench_tg = std::atoll(next("--bench-tg"));
+            if (o.bench_tg < 0) { std::fprintf(stderr, "strata generate: --bench-tg needs N >= 0\n"); return 2; }
+        }
         else if (a == "--rope-scaling") o.rope_scaling = next("--rope-scaling");
         else if (a == "--rope-scale") o.rope_scale = std::atof(next("--rope-scale"));
         else if (a == "--rope-freq-base") o.rope_freq_base = std::atof(next("--rope-freq-base"));
@@ -3800,7 +3814,7 @@ int main(int argc, char** argv) {
         else if (a == "--native-ple-postops") o.native_ple_postops = true;
         else if (a == "--native-router") o.native_router = true;
         else if (a == "--cpu-oracle-q8-0") o.cpu_oracle_q8_0 = true;
-        else if (a == "--native") o.native_preset = next("--native");
+        else if (a == "--native" || a == "--model") o.native_preset = next(a.c_str());
         else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
         else if (a == "--embd-gguf") o.embd_gguf = next("--embd-gguf");
         else if (a == "--native-dense-gguf") o.native_dense_gguf.push_back(next("--native-dense-gguf"));
@@ -3971,7 +3985,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
-        else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
+        else if (a == "--mtp-max-t") { o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t"))); o.mtp_max_t_given = true; }
         else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
         else if (a == "--lookup-chain") { o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7); o.lookup_chain_given = true; }
@@ -4642,6 +4656,26 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    if (o.bench_pp > 0 || o.bench_tg > 0) {
+        if (o.bench_tg > 0) o.max_new = o.bench_tg;
+        if (!have_tokens) {
+            const int64_t n_pp = std::max<int64_t>(o.bench_pp, 1);
+            o.tokens.resize((size_t) n_pp);
+            uint32_t rng = 1234u;
+            for (int64_t i = 0; i < n_pp; ++i) {
+                rng = rng * 1664525u + 1013904223u;
+                o.tokens[(size_t) i] = 256 + (int64_t) ((rng >> 8) % 100000u);
+            }
+            have_tokens = true;
+        }
+        if (!o.native_preset.empty()) {
+            if (o.spec < 2) o.spec = o.mtp.empty() ? 2 : 4;
+            if (o.prefill_chunk <= 0 && !o.prefill_auto) {
+                o.prefill_auto = true;
+                o.prefill_chunk = o.prefill_auto_max;
+            }
+        }
+    }
     if (o.prefill_auto && (o.no_prefill_borrow || (o.expert_profile.empty() && !auto_profile_elig))) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         // 0.2.8 Strix Halo: the gfx1151 rule above chose a chunk that fits this box; the "keep them small" 2048 would throw
@@ -4655,10 +4689,17 @@ int main(int argc, char** argv) {
         o.stop_eos = true;
     }
     if (!have_tokens) {
-        std::fprintf(stderr, "strata generate: --tokens is required (this build has no tokenizer; see the "
-                             "header of src/program/generate.cpp)\n");
+        std::fprintf(stderr, "strata generate: --tokens (or --bench-pp / --serve) is required (this build has no "
+                             "tokenizer; see the header of src/program/generate.cpp)\n");
         usage();
         return 2;
+    }
+    if (o.mtp.empty() && o.draft != "dflash2" &&
+        (!o.mtp_q4.empty() || !o.mtp_draft_vocab.empty() || o.mtp_max_t_given || o.mtp_hnorm_stream)) {
+        std::fprintf(stderr,
+                     "strata generate: WARNING: --mtp-q4/--mtp-draft-vocab/--mtp-max-t/--mtp-hnorm has no effect "
+                     "without --mtp <shard1.gguf>; speculative MTP drafting is OFF (pass --mtp <shard1.gguf> to "
+                     "enable Qwen4's built-in blk.40 MTP drafter)\n");
     }
 
     if ((o.ple_io != "direct" && o.ple_io != "mmap" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
@@ -4667,6 +4708,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
+    if (o.kv == "q8_0" || o.kv == "q8" || o.kv == "i8") o.kv = "int8";
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
         std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
         return 2;
@@ -5419,6 +5461,14 @@ int main(int argc, char** argv) {
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
     }
+    for (size_t ti = 0; ti < o.tokens.size(); ++ti) {
+        if (o.tokens[ti] < 0 || o.tokens[ti] >= g.n_vocab) {
+            std::fprintf(stderr,
+                         "strata generate: prompt token[%zu]=%lld is out of range [0, %lld)\n",
+                         ti, (long long) o.tokens[ti], (long long) g.n_vocab);
+            return 2;
+        }
+    }
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -5505,10 +5555,11 @@ int main(int argc, char** argv) {
         }
         if (native_pack) skip.insert("token_embd.weight");
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-        // 8-12 GB VRAM cards (totalGlobalMem <= 13 GiB) on CUDA (single- or multi-GPU) with a native pack whose GGUF
+        // 8-16 GB VRAM cards (totalGlobalMem <= 17 GiB) on CUDA (single- or multi-GPU) with a native pack whose GGUF
         // hyper-connection projections are natively Q8_0 (g.n_embd == 2048, e.g. Qwen4-35B-A3B): auto-enable
-        // STRATA_HC_Q8=1 before the first hc_q8_requested() query when unset/auto, freeing BF16 HC VRAM for
-        // the expert cache.  An explicit STRATA_HC_Q8=0 keeps BF16.
+        // STRATA_HC_Q8=1 before the first hc_q8_requested() query when unset/auto, cutting per-token HC weight traffic
+        // in half (~671 -> ~336 MB) and freeing ~335 MB of VRAM for the expert cache (covers 8 GB, 12 GB RTX 4070 Ti,
+        // and 16 GB RTX 5060 Ti).  An explicit STRATA_HC_Q8=0 keeps BF16.
         {
             const char* hc_env = std::getenv("STRATA_HC_Q8");
             if (native_pack && !o.native_dense_gguf.empty() && g.n_embd == 2048 &&
@@ -5526,13 +5577,13 @@ int main(int argc, char** argv) {
                         (void) cudaGetLastError();
                     }
                 }
-                if (min_vram > 0 && min_vram <= (13ull << 30)) {
+                if (min_vram > 0 && min_vram <= (17ull << 30)) {
 #if defined(_WIN32)
                     _putenv_s("STRATA_HC_Q8", "1");
 #else
                     setenv("STRATA_HC_Q8", "1", 1);
 #endif
-                    std::fprintf(stderr, "strata generate: GPU has %.1f GiB VRAM (<= 12 GB class): auto-enabling "
+                    std::fprintf(stderr, "strata generate: GPU has %.1f GiB VRAM (<= 16 GB class): auto-enabling "
                                          "STRATA_HC_Q8=1 to keep native Q8_0 hyper-connection weights and free VRAM "
                                          "for the expert cache (STRATA_HC_Q8=0 keeps BF16)\n",
                                  (double) min_vram / 1073741824.0);

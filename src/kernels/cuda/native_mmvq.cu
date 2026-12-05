@@ -180,10 +180,14 @@ __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n
 }
 
 __launch_bounds__(QUANT_THREADS, 1)
-__global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
-                                                   const float* __restrict__ up,
-                                                   Q81Block* __restrict__ y, int n_in) {
+__global__ void native_swiglu_quantize_q8_1_kernel(const float* gate_,
+                                                   const float* up_,
+                                                   Q81Block* y_, int n_in) {
+    const float* STRATA_PDL_RESTRICT gate = gate_;
+    const float* STRATA_PDL_RESTRICT up = up_;
+    Q81Block* STRATA_PDL_RESTRICT y = y_;
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    pdl_wait();
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float gi = gate[i];
     const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
@@ -193,6 +197,7 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     const int8_t q = q8_1_quant(xi, d, amax);
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+    pdl_trigger();
 }
 
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
@@ -1589,16 +1594,44 @@ template<> struct B6X<IQ4XSTraits> {
 
 template<typename F, int NCOLS, int ROWS>
 __launch_bounds__(WARPS * WARP, 1)
-__global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
-                                    float* __restrict__ y, int n_in, int n_out) {
+__global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_,
+                                    float* y_, int n_in, int n_out) {
     using XB = B6X<F>;
+    const Q81Block* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT y = y_;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;
     const int kqs = F::kqs(tid);
     float tmp[NCOLS][ROWS] = {};
-    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+    int kbx = tid / F::T;
+    if constexpr (kPdlPrefetch) {
+        typename XB::W w0[ROWS];
+        if (kbx < blocks_per_row) {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i)
+                if (row0 + i < n_out) w0[i] = XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+        }
+        pdl_wait();
+        if (kbx < blocks_per_row) {
+            const int kby = kbx * F::KBY;
+            typename XB::X xv[NCOLS];
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) xv[j] = XB::xload(x + std::size_t(j) * x_stride + kby, kqs);
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) tmp[j][i] += XB::dot(w0[i], xv[j]);
+                }
+            }
+        }
+        kbx += F::BPI;
+    } else {
+        pdl_wait();
+    }
+    for (; kbx < blocks_per_row; kbx += F::BPI) {
         const int kby = kbx * F::KBY;
         typename XB::X xv[NCOLS];
 #pragma unroll
@@ -1631,6 +1664,7 @@ __global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, con
             if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
         }
     }
+    pdl_trigger();
 }
 
 // the B6 launch for a format that has a B6X: true when it ran.  g_b6_rows: 1 = 2 rows per block (the fastest on both
@@ -1644,11 +1678,11 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         const int rows = b6_rows_mode() == 1 ? 2 : b6_rows_mode();
         const dim3 threads(WARP, WARPS);
         if (rows == 2)
-            b6_mmvq_rows_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
+            launch_pdl(b6_mmvq_rows_kernel<F, NCOLS, 2>, dim3(unsigned((n_out + 1) / 2)), threads, 0, s, w, x, y, n_in, n_out);
         else if (rows == 8)
-            b6_mmvq_rows_kernel<F, NCOLS, 8><<<unsigned((n_out + 7) / 8), threads, 0, s>>>(w, x, y, n_in, n_out);
+            launch_pdl(b6_mmvq_rows_kernel<F, NCOLS, 8>, dim3(unsigned((n_out + 7) / 8)), threads, 0, s, w, x, y, n_in, n_out);
         else
-            b6_mmvq_rows_kernel<F, NCOLS, 4><<<unsigned((n_out + 3) / 4), threads, 0, s>>>(w, x, y, n_in, n_out);
+            launch_pdl(b6_mmvq_rows_kernel<F, NCOLS, 4>, dim3(unsigned((n_out + 3) / 4)), threads, 0, s, w, x, y, n_in, n_out);
         return true;
     }
 }
@@ -2341,6 +2375,7 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
                 if (c < NOUT && lane == 0 && row0 + i < n_out) y[std::size_t(c) * n_out + row0 + i] = s;
             }
     }
+    pdl_trigger();
 }
 
 int g_il_pf = -1;   // native_mmvq_il_pf (tests, benchmarks): the variant for every launch; -1: STRATA_MMVQ_IL_PF
@@ -2429,24 +2464,38 @@ void launch_il_rows(int r, const void* weights, const void* x_il, float* y, int 
 
 // The interleaved copy (native_mmvq.hpp) of columns already quantized into plain q8_1 blocks, whoever wrote them (the
 // quantizer, a fused norm): the same bytes, one int of a block a thread.
-__global__ void native_q8_1_interleave_kernel(const Q81Block* __restrict__ y, int* __restrict__ bm, int* __restrict__ pm,
-                                              float* __restrict__ dl, int nb, int n_total, int cp) {
+__global__ void native_q8_1_interleave_kernel(const Q81Block* y_, int* bm_, int* pm_,
+                                              float* dl_, int nb, int n_total, int cp) {
+    const Q81Block* STRATA_PDL_RESTRICT y = y_;
+    int* STRATA_PDL_RESTRICT bm = bm_;
+    int* STRATA_PDL_RESTRICT pm = pm_;
+    float* STRATA_PDL_RESTRICT dl = dl_;
     const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
-    if (i >= n_total) return;
     const int c = i / (nb * 8), r = i - c * nb * 8, b = r / 8, p = r % 8;
+    pdl_wait();
+    if (i >= n_total) return;
     const Q81Block& blk = y[std::size_t(c) * nb + b];
     const int q = reinterpret_cast<const int*>(blk.qs)[p];
     bm[(std::size_t(b) * 8 + p) * cp + c] = q;
     pm[(std::size_t(p) * nb + b) * cp + c] = q;
     if (p == 0) dl[std::size_t(b) * cp + c] = __low2float(blk.ds);
+    pdl_trigger();
 }
 
 // native_quantize_q8_1_kernel and native_q8_1_interleave_kernel in one launch: the same q8_1 blocks, and the
 // interleaved copy's ints and scales (an int is four codes, gathered from lanes 4p..4p+3 with two shuffles).
-__global__ void native_quantize_q8_1_il_kernel(const float* __restrict__ x, Q81Block* __restrict__ y,
-                                               int* __restrict__ bm, int* __restrict__ pm, float* __restrict__ dl,
+__global__ void native_quantize_q8_1_il_kernel(const float* x_, Q81Block* y_,
+                                               int* bm_, int* pm_, float* dl_,
                                                int n_in, int n_total, int cp) {
+    const float* STRATA_PDL_RESTRICT x = x_;
+    Q81Block* STRATA_PDL_RESTRICT y = y_;
+    int* STRATA_PDL_RESTRICT bm = bm_;
+    int* STRATA_PDL_RESTRICT pm = pm_;
+    float* STRATA_PDL_RESTRICT dl = dl_;
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    const int lane = int(threadIdx.x) & 31;
+    const int nb = n_in / Q8K, c = i / n_in, b = (i - c * n_in) / Q8K, pp = lane >> 2;
+    pdl_wait();
     if (i >= n_total) return;   // n_total is a multiple of 32: only whole warps return
     const float xi = x[i];
     const float amax = warp_max(fabsf(xi));
@@ -2456,16 +2505,15 @@ __global__ void native_quantize_q8_1_il_kernel(const float* __restrict__ x, Q81B
     y[i / Q8K].qs[i % Q8K] = q;
     const auto ds = q8_1_ds(d, sum);
     if (i % Q8K == 0) y[i / Q8K].ds = ds;
-    const int lane = int(threadIdx.x) & 31;
     unsigned v = unsigned(uint8_t(q)) << (8 * (lane & 3));
     v |= __shfl_xor_sync(0xffffffffu, v, 1);
     v |= __shfl_xor_sync(0xffffffffu, v, 2);
-    const int nb = n_in / Q8K, c = i / n_in, b = (i - c * n_in) / Q8K, pp = lane >> 2;
     if ((lane & 3) == 0) {
         bm[(std::size_t(b) * 8 + pp) * cp + c] = int(v);
         pm[(std::size_t(pp) * nb + b) * cp + c] = int(v);
     }
     if (lane == 0) dl[std::size_t(b) * cp + c] = __low2float(ds);
+    pdl_trigger();
 }
 
 #endif  // !__HIPCC__
@@ -3240,9 +3288,8 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     validate_stream(stream);
     const int n_total = n_in * ncols;
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
-    native_swiglu_quantize_q8_1_kernel<<<blocks, QUANT_THREADS, 0,
-                                         static_cast<cudaStream_t>(stream)>>>(
-        gate, up, static_cast<Q81Block*>(x_q8_1), n_total);
+    launch_pdl(native_swiglu_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0,
+               static_cast<cudaStream_t>(stream), gate, up, static_cast<Q81Block*>(x_q8_1), n_total);
     launch_check();
 }
 
@@ -3628,9 +3675,11 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
     using F = SmallTraits<Q80Block, 8>;
     const dim3 threads(WARP, WARPS);
     if (s26_tsum_on())
-        native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true>, dim3(unsigned(2 * n_out)), threads, 0, s,
+                   w1, x, y1, n_in, n_out, w2, y2);
     else
-        native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true>, dim3(unsigned(2 * n_out)), threads, 0, s,
+                   w1, x, y1, n_in, n_out, w2, y2);
 }
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
@@ -3771,10 +3820,10 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
     const int cp = native_q8_1_il_cp(ncols);
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
     const int n_total = n_in * ncols;
-    native_quantize_q8_1_il_kernel<<<unsigned((n_total + QUANT_THREADS - 1) / QUANT_THREADS), QUANT_THREADS, 0,
-                                     static_cast<cudaStream_t>(stream)>>>(
-        x, static_cast<Q81Block*>(x_q8_1), const_cast<int*>(parts.bm), const_cast<int*>(parts.pm),
-        const_cast<float*>(parts.d), n_in, n_total, cp);
+    launch_pdl(native_quantize_q8_1_il_kernel, dim3(unsigned((n_total + QUANT_THREADS - 1) / QUANT_THREADS)),
+               dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream),
+               x, static_cast<Q81Block*>(x_q8_1), const_cast<int*>(parts.bm), const_cast<int*>(parts.pm),
+               const_cast<float*>(parts.d), n_in, n_total, cp);
     launch_check();
 }
 
@@ -3787,9 +3836,10 @@ void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols,
     const int nb = n_in / Q8K, cp = native_q8_1_il_cp(ncols);
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
     const int n_total = nb * 8 * ncols;
-    native_q8_1_interleave_kernel<<<unsigned((n_total + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const Q81Block*>(x_q8_1), const_cast<int*>(parts.bm), const_cast<int*>(parts.pm),
-        const_cast<float*>(parts.d), nb, n_total, cp);
+    launch_pdl(native_q8_1_interleave_kernel, dim3(unsigned((n_total + 255) / 256)), dim3(256), 0,
+               static_cast<cudaStream_t>(stream),
+               static_cast<const Q81Block*>(x_q8_1), const_cast<int*>(parts.bm), const_cast<int*>(parts.pm),
+               const_cast<float*>(parts.d), nb, n_total, cp);
     launch_check();
 }
 

@@ -122,7 +122,62 @@ constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
-inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+inline bool device_is_sm89_or_sm120() {
+    if (strata::qwen_defaults_026()) return false;
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        const int cc = ok ? 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr) : 0;
+        const char* nv_off = std::getenv("STRATA_NV_DEFAULTS");
+        const char* sm89_off = std::getenv("STRATA_SM89_PERF");
+        const bool allow_nv = !(nv_off != nullptr && nv_off[0] == '0');
+        const bool allow_89 = allow_nv && !(sm89_off != nullptr && sm89_off[0] == '0');
+        const bool is_89 = cc == 89 && allow_89;
+        const bool is_120 = allow_nv && strata::sm120_default(maj, mnr);
+        per_dev[dev] = (is_89 || is_120) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+// L2 cache residency pinning for contiguous GDN state (sm_80+, STRATA_L2_PIN=0 disables).
+inline bool l2_pin_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_L2_PIN");
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    return !strata::qwen_defaults_026();
+}
+#endif
+inline bool g_lfuse() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_LFUSE");
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    return device_is_sm89_or_sm120();
+#else
+    return false;
+#endif
+}
+inline bool fuse_head_gr_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    return device_is_sm89_or_sm120();
+#else
+    return false;
+#endif
+}
 // STRATA_ROUTE_RESIDENT=<margin logits> (+ STRATA_ROUTE_RESIDENT_RANKS=lo-hi, default 6-9): residency-biased routing.
 struct RouteResidentCfg;
 RouteResidentCfg& route_resident_cfg();
@@ -363,7 +418,8 @@ inline bool qsa_pretranslate_on() {
     }();
     return on;
 }
-// 143-amdk: STRATA_QFUSE_HC - only the hyper-connection read writes its consumer's q8_1 image (not the GDN recurrence): gfx12 default (=0 / 1 forces off / on)
+// 143-amdk: STRATA_QFUSE_HC - only the hyper-connection read writes its consumer's q8_1 image (not the GDN recurrence):
+// HIP gfx12 and CUDA sm_89/sm_120 default (=0 / 1 forces off / on)
 inline bool g_qfuse_hc() {
 #if defined(STRATA_USE_HIP)
     static const bool on = [] {
@@ -375,18 +431,29 @@ inline bool g_qfuse_hc() {
                strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
     }();
     return on;
+#elif !defined(STRATA_GPU_METAL)
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_QFUSE_HC");
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    return device_is_sm89_or_sm120();
 #else
     return false;
 #endif
 }
-// STRATA_GRAPH_PRIO=1 (opt-in): the window graph's kernel nodes keep their capturing stream's
-// priority (side_ high, sh_cs_ low).  Unset / 0: every node at the launch stream's priority, as before.
+// STRATA_GRAPH_PRIO=1 (CUDA sm_89/sm_120 default; =0 disables): the window graph's kernel nodes keep their capturing
+// stream's priority (side_ high, cs_/side2_ mid, sh_cs_ low).  0: every node at the launch stream's priority.
 [[maybe_unused]] inline bool graph_prio_on() {   // (every HIP caller is guarded off)
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    static const bool on = [] { const char* v = std::getenv("STRATA_GRAPH_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
-    return on;
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_GRAPH_PRIO");
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    return device_is_sm89_or_sm120();
 #endif
 }
 // STRATA_GRAPH_PRIO: the capture and graph queries by CUDA version (13 renamed the edge-data forms: the same split as
@@ -766,7 +833,7 @@ bool fuse_gdn_qkv_z_on() {
 #endif
 }
 
-// 143-amdk: STRATA_FUSE_HITS - moe_hit_add folded into the combine (gfx12 default; =0 / 1 forces off / on)
+// 143-amdk: STRATA_FUSE_HITS - moe_hit_add folded into the combine (HIP gfx12 and CUDA sm_89/sm_120 default; =0 / 1 forces off / on)
 bool fuse_hits_on() {
 #if defined(STRATA_USE_HIP)
     static const int env = [] { const char* v = std::getenv("STRATA_FUSE_HITS"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
@@ -779,6 +846,13 @@ bool fuse_hits_on() {
         per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
     }
     return per_dev[dev] == 2;
+#elif !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_FUSE_HITS");
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    return device_is_sm89_or_sm120();
 #else
     return false;
 #endif
@@ -1763,6 +1837,47 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    // Queue 13 L2 cache residency control (sm_80+): pin contiguous GDN state in persisting L2 and mark non-pinned
+    // traffic (cold MoE/dense weights) as streaming/evict-first in L2 without disabling L1 cache reuse.
+    // Best-effort hint: never fail init on unsupported driver/device configs; STRATA_L2_PIN=0 disables.
+    if (l2_pin_on() && ext_stream_ == nullptr && ss.gdn_state != nullptr && ss.gdn_alloc > 0) {
+        cudaDeviceProp l2p{};
+        if (cudaGetDeviceProperties(&l2p, device_) == cudaSuccess &&
+            l2p.major >= 8 && l2p.persistingL2CacheMaxSize > 0 && l2p.l2CacheSize > 0 &&
+            l2p.accessPolicyMaxWindowSize > 0) {
+            const size_t state_bytes = (size_t) ss.gdn_alloc * (size_t) ss.gdn_layer_stride_bytes(g);
+            size_t pin_bytes = std::min(state_bytes, (size_t) l2p.persistingL2CacheMaxSize);
+            pin_bytes = std::min(pin_bytes, (size_t) l2p.l2CacheSize / 2);
+            pin_bytes = std::min(pin_bytes, (size_t) l2p.accessPolicyMaxWindowSize);
+            pin_bytes &= ~size_t(4095);
+            if (pin_bytes >= 4096) {
+                if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, pin_bytes) == cudaSuccess) {
+                    cudaStreamAttrValue l2attr{};
+                    l2attr.accessPolicyWindow.base_ptr = static_cast<void*>(ss.gdn_state);
+                    l2attr.accessPolicyWindow.num_bytes = pin_bytes;
+                    l2attr.accessPolicyWindow.hitRatio = 1.0f;
+                    l2attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+                    l2attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+                    if (cudaStreamSetAttribute(cs_, cudaStreamAttributeAccessPolicyWindow, &l2attr) == cudaSuccess) {
+                        std::fprintf(stderr,
+                                     "strata verify: L2 cache pinning %.1f MiB of %.1f MiB GDN state "
+                                     "(L2=%.1f MiB, max_persist=%.1f MiB; STRATA_L2_PIN=0 disables)\n",
+                                     (double) pin_bytes / 1048576.0, (double) state_bytes / 1048576.0,
+                                     (double) l2p.l2CacheSize / 1048576.0,
+                                     (double) l2p.persistingL2CacheMaxSize / 1048576.0);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -1938,15 +2053,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
     if (!batch_rec_) groups_[T] = G;
-    // Programmatic dependent launch (pdl.hpp; sm_90+, opt-in: STRATA_DF_PDL=1): the window's quantizations and dense
-    // projections may start while the kernel before them finishes, loading their weights before they wait for its
-    // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
-    // the same as without them.
+    // Programmatic dependent launch (pdl.hpp; sm_90+, STRATA_PDL default ON on sm_120, STRATA_PDL=0 disables):
+    // the window's dense/MoE/combine kernels overlap tail retirement and launch latency with weight/LUT setup before
+    // pdl_wait().  Only launches whose graph predecessors are all kernels receive programmatic edges; 0-ULP identical.
+    const bool pdl_win_on = G == 1 && pdl_enabled() &&
+                            (pdl_env_mode() == 1 || std::getenv("STRATA_DF_PDL") != nullptr || !batch_rec_);
     struct PdlScope {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
         ~PdlScope() { pdl_scope() = prev; }
-    } pdl_window(G == 1 && pdl_supported() && (std::getenv("STRATA_DF_PDL") != nullptr || (ar_on() && !batch_rec_)));
+    } pdl_window(pdl_win_on);
     // BW-MEASURE (dispatch counters, include/strata/core/dispatch_stats.hpp): the window's counts go to the bin of this T and graph kind
     // (0 = zero-doorbell all-resident, 1 = doorbell graph with CPU / PCIe experts, 2 = batch)
     strata::dispatch::Scope dsp_scope(T, batch_rec_ ? 2 : (ar_on() ? 0 : 1));
@@ -1987,7 +2103,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             (long) pcie_overlap, (long) gpu_hit_plan, (long) lookahead_on);
     strata::dispatch::notef("win q9 zero_doorbell=%ld narrow_blocks=%ld",
                             (long) zero_doorbell, (long) narrow_blocks);
-    strata::dispatch::notef("win pdl=%ld side_mixer=%ld side_proj=%ld", (long) (G == 1 && pdl_supported() && (std::getenv("STRATA_DF_PDL") != nullptr || (ar_on() && !batch_rec_))), (long) side_mixer_mode, (long) side_proj);
+    strata::dispatch::notef("win pdl=%ld side_mixer=%ld side_proj=%ld", (long) pdl_win_on, (long) side_mixer_mode, (long) side_proj);
     strata::dispatch::notef("win df_branch=%ld sh_stream=%ld prof=%ld", (long) (df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer), (long) sh_stream_on(), (long) prof_on_);
     strata::dispatch::notef("win ple_p2p=%ld", (long) ple_p2p_on_);
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input runs on a side stream inside the graph.  fork(i)
@@ -3267,10 +3383,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
             try {
+                const bool lfuse_pair_ok = g_lfuse() && g_lfuse_pair() && dec_batch && n > 1 && n <= 8 &&
+                                           shared_expert_native_bf16_enabled();
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
+                                    (sg_ready ? 1 : 0) | (lfuse_pair_ok ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
@@ -3300,12 +3418,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     };
 
     // ---------------------------------------------------------------- post(l, group): experts, combine
-    static const bool fuse_head_gr_env = [] {
-        const char* e = std::getenv("STRATA_FUSE_HEAD_GR");
-        return e && e[0] == '1';
-    }();
-    const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
-                              !cvec().covers(g.n_layers - 1);
+    const WeightRef *head_hn = wt.find("output_hc_norm.weight"), *head_hd = wt.find("output_hc_down.weight"),
+                    *head_hu = wt.find("output_hc_up.weight");
+    const bool head_hc_ok = head_hn != nullptr && head_hd != nullptr && head_hu != nullptr &&
+                            ((head_hd->hc_q8 != nullptr && head_hu->hc_q8 != nullptr) ||
+                             (head_hn->kind == WeightKind::F32 && head_hd->kind == WeightKind::Bf16InF32 &&
+                              head_hu->kind == WeightKind::Bf16InF32));
+    const bool fuse_head_gr = fuse_head_gr_on() && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
+                              head_hc_ok && !cvec().covers(g.n_layers - 1);
     auto post = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
@@ -3431,8 +3551,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
             copy_rows_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
                                           p_dst, p_counts + 1, skip_ + grp, ring, cs);
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n >= 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
+                              (((uintptr_t) hit_out & 15u) == 0) &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
 #endif
@@ -3526,8 +3647,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n >= 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
+                              (((uintptr_t) hit_out & 15u) == 0) &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
@@ -3641,7 +3763,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             FusedGrArgs fa[kFusedGrWideT];
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
+                a.R = Rt(t); a.R_out = Rt(t); a.apply = fuse_head_gr;
+                if (fuse_head_gr) {
+                    a.bo_prev = bo_ + t * N; a.inj_prev = inj2_ + t * HC; a.inject_out = head_inj_;
+                }
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;

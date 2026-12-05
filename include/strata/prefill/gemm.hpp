@@ -53,6 +53,22 @@ public:
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
 
+    /// Y = X . W^T with BF16 activations and GGML Q8_0 weights directly on INT8 Tensor Cores (CUDA sm_80+, q8tc).
+    /// Returns true if dispatched; false if ineligible (HIP, K % 256 != 0, alignment, scratch too small) so the caller
+    /// falls back cleanly to BF16 dequant + cuBLAS.
+    bool bf16_q8_0(const uint16_t* X_bf16, const void* W_q8_0, float* Y, int64_t T, int64_t N, int64_t K,
+                   int64_t ldy = 0, int64_t ldx = 0);
+
+    /// Shared-input quantized activation cache for consecutive `native()` q8tc / kq_tc calls using the same X buffer
+    /// (e.g. QSA q/k/v, GDN qkv/gate, shared-expert gate/up). Default OFF on a new Gemm instance so callers that mutate
+    /// X in place without calling `invalidate_act_cache()` can never hit stale quantized activations; Prefill enables it
+    /// and invalidates on every activation write. `STRATA_PF_ACT_CACHE=0` disables globally.
+    void set_act_cache_enabled(bool on) {
+        act_cache_enabled_ = on;
+        if (!on) invalidate_act_cache();
+    }
+    void invalidate_act_cache() { act_cache_valid_ = false; }
+
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
     /// X's padded row stride, taken only by STRATA_PF_PAD's path (0 = K).
     /// On an MMQ build a beta = 0 product whose type is covered, whose K is a multiple of 256 values and whose matrix fits
@@ -152,6 +168,14 @@ private:
     bool mmq_failed_ = false;
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
+    // Shared-input quantized activation cache (stored in scratch_ when need_all <= scratch_bytes).
+    bool act_cache_enabled_ = false;
+    bool act_cache_valid_ = false;
+    bool act_cache_has_sum_ = false;
+    const uint16_t* act_cache_x_ = nullptr;
+    int64_t act_cache_t_ = 0;
+    int64_t act_cache_k_ = 0;
+    void* act_cache_stream_ = nullptr;
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's

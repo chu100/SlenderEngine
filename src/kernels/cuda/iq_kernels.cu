@@ -12,6 +12,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "s26_tsum.cuh"
 
@@ -2784,20 +2785,31 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
     else row_dot_40_sub8<TD, NC, EXACT_N, STAGE_GRID>(row, x, off, n, t, s, s_grid);
 }
 
-// native_down_kernel with the entries taken GRP_NC at a time
+// native_down_kernel with the entries taken GRP_NC at a time.
+// L2 residency note (Queue 13): cold MoE expert weight loads intentionally keep normal L1 caching (no __ldcs) because
+// neighboring sub-warp lanes share 128-byte cache lines and T > 1 verify windows reuse expert weights across chunks;
+// L2 evict-first is instead applied at the stream level via cudaAccessPolicyWindow (missProp=cudaAccessPropertyStreaming)
+// in verify.cpp so cold expert weights do not evict pinned GDN recurrent state without hurting L1 reuse.
 template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false>
-__global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                                const int32_t* __restrict__ grp_start,
-                                                                const int32_t* __restrict__ n_groups,
-                                                                const int32_t* __restrict__ ent_dst,
-                                                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                                float* __restrict__ out) {
-    const int ng = *n_groups;
-    if (blockIdx.y >= ng) return;
+__global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* grp_ptr_,
+                                                                const int32_t* grp_start_,
+                                                                const int32_t* n_groups_,
+                                                                const int32_t* ent_dst_,
+                                                                const block_q8_1* hq_, NativeExpertLayout L,
+                                                                float* out_) {
+    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
+    const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
+    const int32_t* STRATA_PDL_RESTRICT ent_dst = ent_dst_;
+    const block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
+    float* STRATA_PDL_RESTRICT out = out_;
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);   // the trellis codebook on a cc 6.0 card, else 4 unused words
     const uint32_t* s_grid = stage_iq_grid<TD, STAGE_TQ>(s_grid_buf, threadIdx.x, 256);
     __shared__ uint32_t s_hq_buf[GRP_NC * 24 * 9];
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
+    pdl_wait();
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
     if constexpr (SUB_DOWN && kTqType<TD> && STAGE_TQ) {
         // cc 6.0 trellis down rows (K = 40 dots at n_ff 640, the IQ4_NL row shape): 8 lanes a row, 32 rows a chunk, and a
         // block takes the chunks blockIdx.x, + gridDim.x, ... of one staged codebook and one staged set of activations
@@ -2844,6 +2856,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     }
                 }
             }
+            pdl_trigger();
             return;
         }
     } else
@@ -2890,6 +2903,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     }
                 }
             }
+            pdl_trigger();
             return;
         }
     } else if constexpr (SUB_DOWN && TD == 42) {
@@ -2935,6 +2949,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     }
                 }
             }
+            pdl_trigger();
             return;
         }
     }
@@ -2984,6 +2999,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     }
                 }
             }
+            pdl_trigger();
             return;
         }
     }
@@ -3041,6 +3057,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
             }
         }
     }
+    pdl_trigger();
 }
 
 // ---------------------------------------------------------------- EXPDEC (STRATA_EXPDEC=1): the group's activations
@@ -3447,14 +3464,20 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
 // kernels': the SwiGLU product is rounded on its own - it must not contract into the first add of q8_1_store's block
 // sum, as it could not when it went through memory (CUDA: __fmul_rn; HIP's __fmul_rn is a plain product, so there
 // the product is written here under contract(off)) - then q8_1_store unchanged: the same blocks, bit for bit.
-__global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* __restrict__ gate,
-                                                                  const float* __restrict__ up,
-                                                                  const int32_t* __restrict__ grp_start,
-                                                                  const int32_t* __restrict__ n_groups, int n_ff,
-                                                                  block_q8_1* __restrict__ hq) {
+__global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* gate_,
+                                                                  const float* up_,
+                                                                  const int32_t* grp_start_,
+                                                                  const int32_t* n_groups_, int n_ff,
+                                                                  block_q8_1* hq_) {
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
+    const float* STRATA_PDL_RESTRICT gate = gate_;
+    const float* STRATA_PDL_RESTRICT up = up_;
+    const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
+    block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
+    pdl_wait();
     const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
     for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
          i += (long long) gridDim.x * blockDim.x) {
@@ -3466,6 +3489,7 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
 #endif
         q8_1_store(h, hq, i);
     }
+    pdl_trigger();
 }
 
 // MM2b (L.act == 1, Gemma 4): GeGLU in place of SwiGLU, ggml's CUDA GELU (the tanh form), the same two shapes as the
@@ -3573,6 +3597,7 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
             __syncthreads();
         }
     }
+    pdl_trigger();
 }
 
 // Fused gate/up + SwiGLU + q8_1 for n_embd == 2048 (all kGuSub16_2048 formats: IQ*/Q2_0/NVFP4 K=64,
@@ -3656,6 +3681,7 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_2048_kernel(const unsign
             __syncthreads();
         }
     }
+    pdl_trigger();
 }
 
 // ---------------------------------------------------------------- dequant (dequantize.cuh)
@@ -5102,22 +5128,22 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     else if (g_old_kernels || split_off<TD>()) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if constexpr (kTqType<TD>) {   // the trellis down types: the codebook staged where tq_stage_on() or tq_sub8_on()
         if (tq_stage_on() || tq_sub8_on()) {
-            if (g_no_sub16_gu) native_down_multi_kernel<TD, false, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else native_down_multi_kernel<TD, true, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            if (g_no_sub16_gu) launch_pdl(native_down_multi_kernel<TD, false, true>, grid, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else launch_pdl(native_down_multi_kernel<TD, true, true>, grid, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         }
-        else native_down_multi_kernel<TD, true, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else launch_pdl(native_down_multi_kernel<TD, true, false>, grid, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else if constexpr (kStageIqGrid<TD>) {   // IQ1-IQ3 down: stage codebook LUTs in shared memory (same policy as launch_gu)
         const bool stage = g_stage_grid && !((TD == 18 || TD == 21) && !stage_tables_on());
         if (stage) {
-            if (g_no_sub16_gu) native_down_multi_kernel<TD, false, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else native_down_multi_kernel<TD, true, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            if (g_no_sub16_gu) launch_pdl(native_down_multi_kernel<TD, false, true>, grid, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else launch_pdl(native_down_multi_kernel<TD, true, true>, grid, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         } else {
-            if (g_no_sub16_gu) native_down_multi_kernel<TD, false, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else native_down_multi_kernel<TD, true, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            if (g_no_sub16_gu) launch_pdl(native_down_multi_kernel<TD, false, false>, grid, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else launch_pdl(native_down_multi_kernel<TD, true, false>, grid, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         }
     }
-    else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else if (g_no_sub16_gu) launch_pdl(native_down_multi_kernel<TD, false, false>, grid, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else launch_pdl(native_down_multi_kernel<TD, true, false>, grid, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 // ---------------------------------------------------------------- STRATA_DOWN_WS: the decode down projection, staged
 // (opt-in, default off; cc 6.0 only).  native_down_multi_kernel's IQ4_NL (K 40, n_ff 640) and Q2_0 (K 20) rows read each
@@ -7287,8 +7313,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         geglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
                                                                                (int) L.n_ff, hq);
     } else {
-        swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
-                                                                                (int) L.n_ff, hq);
+        launch_pdl(swiglu_q8_1_entries_kernel, dim3((unsigned) ((nh + 255) / 256)), dim3(256), 0, s,
+                   gate, up, grp_start, n_groups, (int) L.n_ff, hq);
     }
     check("native_expert_grouped/swiglu");
     }
