@@ -735,10 +735,71 @@ function ctxTokens(c) {
   if (c.ctx && c.ctx.tokens) return c.ctx.tokens;
   return estTokens(systemText(c)) + c.messages.reduce((n, m) => n + estTokens(m.role === "user" ? userText(m) : m.text), 0);
 }
+let liveDecodeTokS = null;
+let liveGenTokens = 0;
+let liveStatusTimer = 0;
+let lastDecodeTokS = null;
+function fmtDockSpeed(v) {
+  if (v == null || !Number.isFinite(v) || v <= 0) return "– tok/s";
+  return `${v >= 100 ? Math.round(v) : fmt(v, 1)} tok/s`;
+}
+function renderDockStats() {
+  const speedEl = $("dock-speed"), speedVal = $("dock-speed-val");
+  const ctxEl = $("dock-ctx"), ctxVal = $("dock-ctx-val"), ctxFill = $("dock-ctx-fill");
+  if (!speedEl || !ctxEl) return;
+  const isBusyHere = !!(busy && chat && busy.chatId === chat.id);
+  const tokS = isBusyHere ? (liveDecodeTokS ?? chat.lastTokS ?? lastDecodeTokS) : (chat && chat.lastTokS != null ? chat.lastTokS : lastDecodeTokS);
+  speedVal.textContent = fmtDockSpeed(tokS);
+  speedEl.classList.toggle("is-live", isBusyHere && tokS != null && tokS > 0);
+  speedEl.title = isBusyHere && tokS ? `Live decode: ${fmt(tokS, 1)} tok/s (click to open Analytics)` :
+    tokS ? `Last decode: ${fmt(tokS, 1)} tok/s (click to open Analytics)` : "Decode speed (click to open Analytics)";
+
+  const max = health.max_context;
+  const baseUsed = ctxTokens(chat);
+  const used = baseUsed + (isBusyHere ? liveGenTokens : 0);
+  const pct = max && used ? Math.min(100, (used / max) * 100) : 0;
+  const pctText = pct > 0 && pct < 1 ? "<1%" : `${Math.round(pct)}%`;
+  ctxVal.textContent = pctText;
+  ctxFill.style.strokeDashoffset = String(37.7 * (1 - pct / 100));
+  ctxEl.classList.toggle("is-warn", pct >= settings.compactAt - 10 && pct < settings.compactAt);
+  ctxEl.classList.toggle("is-full", pct >= settings.compactAt);
+  ctxEl.title = max ? `Context: about ${fmt(used)} of ${fmt(max)} tokens (${fmt(pct, pct < 10 ? 1 : 0)}%)` : "Context used";
+}
+function startDockPoll() {
+  stopDockPoll();
+  const poll = async () => {
+    if (!busy) return;
+    try {
+      const r = await fetch("status", {headers: headers(), cache: "no-store"});
+      if (r.ok) {
+        const s = await r.json();
+        if (s && s.busy) {
+          if (typeof s.tokens_per_s === "number" && s.tokens_per_s > 0) liveDecodeTokS = s.tokens_per_s;
+          else if (typeof s.tokens_per_s_mean === "number" && s.tokens_per_s_mean > 0) liveDecodeTokS = s.tokens_per_s_mean;
+          if (typeof s.generated === "number" && s.generated >= 0) liveGenTokens = s.generated;
+          renderDockStats();
+        }
+      }
+    } catch (e) { /* ignore transient poll errors */ }
+  };
+  liveStatusTimer = setInterval(poll, 500);
+}
+function stopDockPoll() {
+  if (liveStatusTimer) { clearInterval(liveStatusTimer); liveStatusTimer = 0; }
+}
+function openCtxMenu(anchor) {
+  const used = ctxTokens(chat), max = health.max_context;
+  openMenu(anchor, [
+    {label: max ? `About ${fmt(used)} of ${fmt(max)} tokens` : "Context"},
+    {text: "Compact now", icon: "compress", disabled: !!busy || !chat || chat.messages.length < 2, run: () => compact(chat, "by hand")},
+    {text: settings.autoCompact ? `Compacts by itself at ${settings.compactAt}%` : "Automatic compaction is off", icon: "settings",
+     run: () => { fillSettings(); showPane("context"); $("settings").showModal(); }},
+  ]);
+}
 function renderCtx() {
   const btn = $("ctx-btn");
   const max = health.max_context;
-  if (!max || !chat || !chat.messages.length) { btn.hidden = true; return; }
+  if (!max || !chat || !chat.messages.length) { btn.hidden = true; renderDockStats(); return; }
   const used = ctxTokens(chat), pct = Math.min(100, (used / max) * 100);
   btn.hidden = false;
   $("ctx-fill").style.strokeDashoffset = String(94.25 * (1 - pct / 100));
@@ -746,17 +807,11 @@ function renderCtx() {
   btn.classList.toggle("is-warn", pct >= settings.compactAt - 10 && pct < settings.compactAt);
   btn.classList.toggle("is-full", pct >= settings.compactAt);
   btn.title = `Context: about ${fmt(used)} of ${fmt(max)} tokens (${fmt(pct)}%)`;
+  renderDockStats();
 }
-$("ctx-btn").onclick = (e) => {
-  e.stopPropagation();
-  const used = ctxTokens(chat), max = health.max_context;
-  openMenu(e.currentTarget, [
-    {label: `About ${fmt(used)} of ${fmt(max)} tokens`},
-    {text: "Compact now", icon: "compress", disabled: !!busy || chat.messages.length < 2, run: () => compact(chat, "by hand")},
-    {text: settings.autoCompact ? `Compacts by itself at ${settings.compactAt}%` : "Automatic compaction is off", icon: "settings",
-     run: () => { fillSettings(); showPane("context"); $("settings").showModal(); }},
-  ]);
-};
+$("ctx-btn").onclick = (e) => { e.stopPropagation(); openCtxMenu(e.currentTarget); };
+$("dock-ctx").onclick = (e) => { e.stopPropagation(); openCtxMenu(e.currentTarget); };
+$("dock-speed").onclick = () => { showTab("analytics"); };
 const SUMMARY_PROMPT = "You compress a conversation so it can go on in a smaller context. Write a dense summary of everything " +
   "the assistant needs to continue it well: the user's goals, preferences and constraints; facts, numbers, names and decisions; " +
   "code, commands and file names (keep exact identifiers and short essential snippets); documents that were attached (with their ids); " +
@@ -907,6 +962,10 @@ async function generateReply(c, retried = false) {
     if (t1 - lastSave > 5000) { lastSave = t1; persist(c); }
   };
   const schedule = () => { if (!frame && !fallback && !timer) arm(); };
+  liveDecodeTokS = null;
+  liveGenTokens = 0;
+  startDockPoll();
+  renderDockStats();
   try {
     const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body), signal: controller.signal});
     if (!r.ok) {
@@ -958,13 +1017,23 @@ async function generateReply(c, retried = false) {
   if (frame) cancelAnimationFrame(frame);
   if (fallback) clearTimeout(fallback);
   if (timer) clearTimeout(timer);
+  stopDockPoll();
   if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const parts = [];
   const n = usage ? usage.completion_tokens : timings ? timings.predicted_n : null;
   if (n) parts.push(`${fmt(n)} tokens`);
-  if (timings && timings.predicted_ms > 0 && timings.predicted_n > 1) parts.push(`${fmt(timings.predicted_n / (timings.predicted_ms / 1000), 1)} tok/s`);
-  else if (n && firstAt) { const s = (performance.now() - firstAt) / 1000; if (s > 0.25) parts.push(`${fmt(n / s, 1)} tok/s`); }
+  let finalTokS = null;
+  if (timings && timings.predicted_ms > 0 && timings.predicted_n > 1) {
+    finalTokS = timings.predicted_n / (timings.predicted_ms / 1000);
+    parts.push(`${fmt(finalTokS, 1)} tok/s`);
+  } else if (n && firstAt) {
+    const s = (performance.now() - firstAt) / 1000;
+    if (s > 0.25) { finalTokS = n / s; parts.push(`${fmt(finalTokS, 1)} tok/s`); }
+  }
+  if (finalTokS != null) { c.lastTokS = finalTokS; lastDecodeTokS = finalTokS; }
+  liveDecodeTokS = null;
+  liveGenTokens = 0;
   if (timings && timings.prompt_n > 0 && timings.prompt_ms > 0) parts.push(`read ${fmt(timings.prompt_n)} in ${fmt(timings.prompt_ms / 1000, 1)} s`);
   const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
   if (ran) parts.push(`${ran} tool call${ran > 1 ? "s" : ""}`);

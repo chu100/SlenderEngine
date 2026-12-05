@@ -91,7 +91,24 @@
             </div>
           </div>
         </form>
-        <p class="dock__note" id="dock-note">Runs on this machine. Nothing leaves it.</p>
+        <div class="dock__note dock__stats" id="dock-note" aria-live="off">
+          <button class="dock__stat" id="dock-speed" type="button" title="Decode speed (open Analytics)">
+            <svg class="dock__ico dock__ico--speed" viewBox="0 0 16 16" aria-hidden="true">
+              <path class="dock__speed-arc" d="M2.5 12.2A6 6 0 1 1 13.5 12.2"/>
+              <line class="dock__speed-needle" x1="8" y1="9.2" x2="11.4" y2="5.8"/>
+              <circle class="dock__speed-hub" cx="8" cy="9.2" r="1.2"/>
+            </svg>
+            <span class="dock__stat-val" id="dock-speed-val">– tok/s</span>
+          </button>
+          <span class="dock__sep" aria-hidden="true"></span>
+          <button class="dock__stat" id="dock-ctx" type="button" aria-haspopup="menu" title="Context used">
+            <svg class="dock__ico dock__ico--ring" viewBox="0 0 16 16" aria-hidden="true">
+              <circle class="dock__ring-track" cx="8" cy="8" r="6"/>
+              <circle class="dock__ring-fill" id="dock-ctx-fill" cx="8" cy="8" r="6"/>
+            </svg>
+            <span class="dock__stat-val" id="dock-ctx-val">0%</span>
+          </button>
+        </div>
       </div>
       <button class="jump" id="jump" type="button" aria-label="Scroll to the newest message" data-icon="arrow-down" hidden></button>
     </section>

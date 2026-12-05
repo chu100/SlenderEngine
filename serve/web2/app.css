@@ -269,6 +269,21 @@ code.inline{font-family:var(--mono);font-size:.88em;background:var(--panel-2);bo
 .send-btn--stop{background:var(--ink)}
 .send-btn--stop .ico{fill:var(--accent-ink);stroke:none}
 .dock__note{margin:8px 0 0;font-size:12.5px;color:var(--ink-3)}
+.dock__stats{display:flex;align-items:center;justify-content:center;gap:12px;font-variant-numeric:tabular-nums}
+.dock__stat{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:var(--r-pill);color:var(--ink-3);font-size:12.5px;transition:background .15s,color .15s}
+.dock__stat:hover{background:var(--panel-2);color:var(--ink)}
+.dock__stat.is-live{color:var(--ink-2)}
+.dock__stat.is-live .dock__ico--speed{color:var(--chart)}
+.dock__stat.is-warn .dock__ring-fill{stroke:var(--warn)}
+.dock__stat.is-full .dock__ring-fill{stroke:var(--danger)}
+.dock__stat-val{font-weight:500}
+.dock__sep{width:3px;height:3px;border-radius:50%;background:var(--line-2)}
+.dock__ico{width:14px;height:14px;flex:0 0 auto}
+.dock__ico--speed{fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.dock__speed-hub{fill:currentColor;stroke:none}
+.dock__ico--ring{transform:rotate(-90deg)}
+.dock__ring-track{fill:none;stroke:var(--line-2);stroke-width:2}
+.dock__ring-fill{fill:none;stroke:var(--accent);stroke-width:2;stroke-linecap:round;stroke-dasharray:37.7;stroke-dashoffset:37.7;transition:stroke-dashoffset .35s var(--ease),stroke .3s}
 .view--chat.is-empty .dock__note{display:none}
 .attachments{display:flex;flex-wrap:wrap;gap:8px;padding:2px 0 8px}
 .att{position:relative;display:flex;align-items:center;gap:8px;background:var(--panel-2);border:1px solid var(--line);border-radius:var(--r-md);padding:6px 30px 6px 8px;font-size:13px;max-width:240px}
