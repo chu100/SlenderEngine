@@ -17,6 +17,12 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "strata/runtime/cli.hpp"
 
 namespace {
@@ -47,7 +53,12 @@ std::string write_temp(const std::string& name, const std::string& text) {
     std::error_code ec;
     std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
     if (ec) dir = std::filesystem::current_path(ec);
-    const std::string path = (dir / name).string();
+#if defined(_WIN32)
+    const long long pid = (long long) _getpid();
+#else
+    const long long pid = (long long) getpid();
+#endif
+    const std::string path = (dir / (std::to_string(pid) + "_" + name)).string();
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     f.write(text.data(), (std::streamsize) text.size());
     return path;

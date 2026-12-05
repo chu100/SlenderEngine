@@ -292,8 +292,8 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     }
     f.act_bytes = ggml_row_size(vdt_g, n_embd);
     f.h_bytes = ggml_row_size(vdt_d, n_ff);
-    if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
-        err = "native experts: activation larger than the pool's buffers";
+    if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes || n_ff > kNativeFFMax) {
+        err = "native experts: activation or intermediate width larger than the pool's buffers";
         return false;
     }
     return true;
@@ -450,15 +450,59 @@ int native_gu_mt_min(int gu_type) {
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
-    if (f.act == 1) {   // MM2b GeGLU (Gemma 4): ggml-cpu's per-token dot, gelu(g) * u
+    if (f.act == 1) {   // MM2b GeGLU (Gemma 4): fast AVX-512 / AVX2+VNNI K-quant & legacy kernels + IQ + ggml fallback
+        if (cpu_avx512_ok() && !no_kq512() && kq512_supported(f.gu_type) && nt >= 1) {
+            kq512_gu_rows_geglu(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
+        static const bool kq_geglu = [] {
+            const char* v = std::getenv("STRATA_KQ256");
+            return cpu_avx2_ok() && (v == nullptr || std::atoi(v) != 0);
+        }();
+        if (kq_geglu && kq256_supported(f.gu_type) && nt >= 1) {
+            kq256_gu_rows_geglu(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
+        static const bool avx512_g = cpu_avx512_ok() && std::getenv("STRATA_NO_IQ512") == nullptr;
+        static const bool avx2_g = cpu_avx2_ok() && std::getenv("STRATA_NO_IQ256") == nullptr;
+        if ((avx512_g && iq512_supported(f.gu_type)) || (avx2_g && iq256_supported(f.gu_type))) {
+            const int n = (int) f.n_embd;
+            float gbuf[MAXT][64], ubuf[MAXT][64];
+            float* gp[MAXT];
+            float* up[MAXT];
+            for (int t = 0; t < nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
+            for (int c0 = r0; c0 < r1; c0 += 64) {
+                const int cnt = (std::min)(r1 - c0, 64);
+                if (avx512_g && iq512_supported(f.gu_type)) {
+                    iq512_rows(f.gu_type, blob + (size_t) c0 * f.gu_row, f.gu_row, n, act, nt, gp, 0, cnt);
+                    iq512_rows(f.gu_type, blob + f.up_off + (size_t) c0 * f.gu_row, f.gu_row, n, act, nt, up, 0, cnt);
+                } else {
+                    iq256_rows(f.gu_type, blob + (size_t) c0 * f.gu_row, f.gu_row, n, act, nt, gp, 0, cnt);
+                    iq256_rows(f.gu_type, blob + f.up_off + (size_t) c0 * f.gu_row, f.gu_row, n, act, nt, up, 0, cnt);
+                }
+                for (int t = 0; t < nt; ++t) {
+                    for (int i = 0; i < cnt; ++i) {
+                        const float g = gbuf[t][i];
+                        ff[t][c0 + i] =
+                            0.5f * g * (1.0f + std::tanh(0.7978845608028654f * g * (1.0f + 0.044715f * g * g))) *
+                            ubuf[t][i];
+                    }
+                }
+            }
+            return;
+        }
         const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
         const int n = (int) f.n_embd;
+        const int pf = kq_prefetch_rows();
         for (int r = r0; r < r1; ++r) {
             const uint8_t* gr = blob + (size_t) r * f.gu_row;
             const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
+            const bool do_pf = pf > 0 && r + pf < r1;
             for (int t = 0; t < nt; ++t) {
                 float g = 0.f, u = 0.f;
+                if (t == 0 && do_pf) prefetch_row(gr + (size_t) pf * f.gu_row, f.gu_row, 6);
                 dot(n, &g, 0, gr, 0, act[t], 0, 1);
+                if (t == 0 && do_pf) prefetch_row(ur + (size_t) pf * f.gu_row, f.gu_row, 6);
                 dot(n, &u, 0, ur, 0, act[t], 0, 1);
                 ff[t][r] = 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * g * (1.0f + 0.044715f * g * g))) * u;
             }
@@ -689,7 +733,7 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         return;
     }
     const bool d_kq = (kq && f.d_type != 8 && kq256_supported(f.d_type)) || (kq_q8 && f.d_type == 8);
-    const int d_kq_min = (kq256_t1_enabled() && kq256_t1_type(f.d_type)) ? 1 : 2;
+    const int d_kq_min = (f.act == 1 || (kq256_t1_enabled() && kq256_t1_type(f.d_type))) ? 1 : 2;
     if (cpu_avx2_ok() && nt >= d_kq_min && d_kq &&
         (Arithmetic == NativeArithmetic::Default || d_kq_min == 1 || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // K-quant & legacy down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);

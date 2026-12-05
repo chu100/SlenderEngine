@@ -658,7 +658,8 @@ __global__ __launch_bounds__(256, 4) void k_flash_combine_dev(const float* __res
 template <KvType T>
 __global__ __launch_bounds__(256, 4) void k_flash_swa_batch(const G4KvLayer kv, const float* __restrict__ q,
                                                             float* __restrict__ part, int n_head, int window,
-                                                            int n_splits, int pos0) {
+                                                            int n_splits, const G4StepArgs* __restrict__ d_args,
+                                                            int pos0) {
     constexpr int D = 256;
     constexpr size_t kPartStride = (size_t) (D + 2);
 
@@ -679,7 +680,7 @@ __global__ __launch_bounds__(256, 4) void k_flash_swa_batch(const G4KvLayer kv, 
     const float* qt = q + (size_t) tok * (size_t) n_head * (size_t) D;
     float* part_t = part + (size_t) tok * (size_t) n_head * (size_t) n_splits * kPartStride;
 
-    const int pos = pos0 + tok;
+    const int pos = (d_args ? d_args->pos : pos0) + tok;
     const int p0 = pos - window + 1 > 0 ? (pos - window + 1) : 0;
     const int n = pos - p0 + 1;
     const int j_beg = (int) (((int64_t) n * split) / n_splits);
@@ -839,7 +840,7 @@ template <KvType T>
 __global__ __launch_bounds__(256, 3) void k_flash_global_keqv_batch(
     const G4KvLayer kv, const float* __restrict__ q, const float* __restrict__ k_norm,
     const float2* __restrict__ rope_lo, const float2* __restrict__ rope_hi, int n_pairs,
-    float* __restrict__ part, int n_head, int n_splits, int pos0) {
+    float* __restrict__ part, int n_head, int n_splits, const G4StepArgs* __restrict__ d_args, int pos0) {
     constexpr int D = 512;
     constexpr size_t kPartStride = (size_t) (D + 2);
 
@@ -860,7 +861,7 @@ __global__ __launch_bounds__(256, 3) void k_flash_global_keqv_batch(
     const float* qt = q + (size_t) tok * (size_t) n_head * (size_t) D;
     float* part_t = part + (size_t) tok * (size_t) n_head * (size_t) n_splits * kPartStride;
 
-    const int pos = pos0 + tok;
+    const int pos = (d_args ? d_args->pos : pos0) + tok;
     const int n = pos + 1;
     const int j_beg = (int) (((int64_t) n * split) / n_splits);
     const int j_end = (int) (((int64_t) n * (split + 1)) / n_splits);
@@ -1305,10 +1306,10 @@ void attn_flash_global_keqv_dev(const G4KvLayer& kv, const float* q, const float
 }
 
 void attn_flash_swa_batch(const G4KvLayer& kv, const float* q, float* out, float* part, int n_head, int D, int window,
-                          int pos0, int T, void* stream) {
+                          int pos0, int T, void* stream, const G4StepArgs* d_args) {
     if (T <= 0) return;
     if (T == 1) {
-        attn_flash_swa_dev(kv, q, out, part, n_head, D, window, nullptr, pos0, stream);
+        attn_flash_swa_dev(kv, q, out, part, n_head, D, window, d_args, pos0, stream);
         return;
     }
     if (D != 256) {
@@ -1321,16 +1322,16 @@ void attn_flash_swa_batch(const G4KvLayer& kv, const float* q, float* out, float
     const cudaStream_t s = (cudaStream_t) stream;
     switch (kv.type) {
     case KvType::F32:
-        k_flash_swa_batch<KvType::F32><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, pos0);
+        k_flash_swa_batch<KvType::F32><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, d_args, pos0);
         break;
     case KvType::F16:
-        k_flash_swa_batch<KvType::F16><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, pos0);
+        k_flash_swa_batch<KvType::F16><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, d_args, pos0);
         break;
     case KvType::Fp8:
-        k_flash_swa_batch<KvType::Fp8><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, pos0);
+        k_flash_swa_batch<KvType::Fp8><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, d_args, pos0);
         break;
     case KvType::Q8_0:
-        k_flash_swa_batch<KvType::Q8_0><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, pos0);
+        k_flash_swa_batch<KvType::Q8_0><<<grid, 256, 0, s>>>(kv, q, part, n_head, window, kSwaSplits, d_args, pos0);
         break;
     }
     k_flash_combine_batch<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(part, out, n_head, kSwaSplits, D);
@@ -1338,17 +1339,19 @@ void attn_flash_swa_batch(const G4KvLayer& kv, const float* q, float* out, float
 }
 
 void attn_flash_global_keqv_batch(const G4KvLayer& kv, const float* q, const float* k_norm, const G4RopeTab& rtab,
-                                  float* out, float* part, int n_head, int D, int pos0, int T, void* stream) {
+                                  float* out, float* part, int n_head, int D, int pos0, int T, void* stream,
+                                  const G4StepArgs* d_args, int n_bucket) {
     if (T <= 0) return;
     if (T == 1) {
-        attn_flash_global_keqv_dev(kv, q, k_norm, rtab, out, part, n_head, D, nullptr, pos0, pos0 + 1, stream);
+        attn_flash_global_keqv_dev(kv, q, k_norm, rtab, out, part, n_head, D, d_args, pos0,
+                                   n_bucket > 0 ? n_bucket : (pos0 + 1), stream);
         return;
     }
     if (D != 512) {
         std::fprintf(stderr, "g4_flash: attn_flash_global_keqv_batch requires D=512 (got %d)\n", D);
         std::exit(1);
     }
-    const int n_splits = choose_global_splits(pos0 + T);
+    const int n_splits = choose_global_splits(n_bucket > 0 ? n_bucket : (pos0 + T));
     const int gqa = n_head / kv.n_kv;
     const int groups_per_kv = (gqa + 1) >> 1;
     const dim3 grid((unsigned) (kv.n_kv * groups_per_kv), (unsigned) n_splits, (unsigned) T);
@@ -1356,19 +1359,19 @@ void attn_flash_global_keqv_batch(const G4KvLayer& kv, const float* q, const flo
     switch (kv.type) {
     case KvType::F32:
         k_flash_global_keqv_batch<KvType::F32><<<grid, 256, 0, s>>>(
-            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, pos0);
+            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, d_args, pos0);
         break;
     case KvType::F16:
         k_flash_global_keqv_batch<KvType::F16><<<grid, 256, 0, s>>>(
-            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, pos0);
+            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, d_args, pos0);
         break;
     case KvType::Fp8:
         k_flash_global_keqv_batch<KvType::Fp8><<<grid, 256, 0, s>>>(
-            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, pos0);
+            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, d_args, pos0);
         break;
     case KvType::Q8_0:
         k_flash_global_keqv_batch<KvType::Q8_0><<<grid, 256, 0, s>>>(
-            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, pos0);
+            kv, q, k_norm, rtab.lo, rtab.hi, rtab.n_pairs, part, n_head, n_splits, d_args, pos0);
         break;
     }
     k_flash_combine_batch<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(part, out, n_head, n_splits, D);

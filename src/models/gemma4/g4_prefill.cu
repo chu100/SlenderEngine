@@ -2,7 +2,6 @@
 // Standalone Chunked Batched Prefill Engine for Gemma 4 26B-A4B.
 #include "g4_prefill.hpp"
 
-#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -59,10 +58,51 @@ inline bool ck_cuda(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
-inline bool ck_cublas(cublasStatus_t s, const char* what, std::string& err) {
-    if (s == CUBLAS_STATUS_SUCCESS) return true;
-    err = std::string("g4_prefill: ") + what + ": cuBLAS status " + std::to_string((int) s);
-    return false;
+/// Exact FP32 GEMM `Y[T, N_out] = X[T, K_in] * W[N_out, K_in]^T` (used only for the small F32 router `gate_inp`
+/// `[2816 -> 128]`), eliminating the redundant second `cublasHandle_t` (~16-32 MiB VRAM saved).
+__global__ void __launch_bounds__(256) k_prefill_f32_gemm_nt(const float* __restrict__ X, const float* __restrict__ W,
+                                                             float* __restrict__ Y, int T, int N_out, int K_in) {
+    constexpr int BM = 32, BN = 32, BK = 16;
+    __shared__ float As[BK][BM + 1];
+    __shared__ float Bs[BK][BN + 1];
+    const int tx = (int) threadIdx.x;   // 0..15
+    const int ty = (int) threadIdx.y;   // 0..15
+    const int tid = ty * 16 + tx;       // 0..255
+    const int m0 = (int) blockIdx.y * BM;
+    const int n0 = (int) blockIdx.x * BN;
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+    const int lr = tid >> 4;            // 0..15 -> k offset in tile
+    const int lc = tid & 15;            // 0..15 -> m/n half-tile index
+    for (int k0 = 0; k0 < K_in; k0 += BK) {
+        const int gk = k0 + lr;
+        const int gm0 = m0 + lc;
+        const int gm1 = m0 + lc + 16;
+        const int gn0 = n0 + lc;
+        const int gn1 = n0 + lc + 16;
+        As[lr][lc]      = (gk < K_in && gm0 < T)     ? X[(size_t) gm0 * (size_t) K_in + (size_t) gk] : 0.0f;
+        As[lr][lc + 16] = (gk < K_in && gm1 < T)     ? X[(size_t) gm1 * (size_t) K_in + (size_t) gk] : 0.0f;
+        Bs[lr][lc]      = (gk < K_in && gn0 < N_out) ? W[(size_t) gn0 * (size_t) K_in + (size_t) gk] : 0.0f;
+        Bs[lr][lc + 16] = (gk < K_in && gn1 < N_out) ? W[(size_t) gn1 * (size_t) K_in + (size_t) gk] : 0.0f;
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            const float a0 = As[k][ty];
+            const float a1 = As[k][ty + 16];
+            const float b0 = Bs[k][tx];
+            const float b1 = Bs[k][tx + 16];
+            acc00 = fmaf(a0, b0, acc00);
+            acc01 = fmaf(a0, b1, acc01);
+            acc10 = fmaf(a1, b0, acc10);
+            acc11 = fmaf(a1, b1, acc11);
+        }
+        __syncthreads();
+    }
+    const int r0 = m0 + ty, r1 = m0 + ty + 16;
+    const int c0 = n0 + tx, c1 = n0 + tx + 16;
+    if (r0 < T && c0 < N_out) Y[(size_t) r0 * (size_t) N_out + (size_t) c0] = acc00;
+    if (r0 < T && c1 < N_out) Y[(size_t) r0 * (size_t) N_out + (size_t) c1] = acc01;
+    if (r1 < T && c0 < N_out) Y[(size_t) r1 * (size_t) N_out + (size_t) c0] = acc10;
+    if (r1 < T && c1 < N_out) Y[(size_t) r1 * (size_t) N_out + (size_t) c1] = acc11;
 }
 
 // ---------------------------------------------------------------------------------------------------- device helpers
@@ -103,6 +143,30 @@ __device__ __forceinline__ uint16_t f32_to_bf16_rn(float f) {
 }
 
 // ---------------------------------------------------------------------------------------------------- batch kernels
+
+__global__ void k_batch_embed_rows_bp422(const uint8_t* __restrict__ w, int N, int n_out,
+                                         const int32_t* __restrict__ toks, int n_tok,
+                                         float scale, float* __restrict__ out) {
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int t = (int) blockIdx.y;
+    if (t >= n_tok || i >= N) return;
+    const int nb = N >> 5;
+    const int blk = i >> 5;
+    const int l = i & 31;
+    const int sub = l >> 2;
+    const int j = l & 3;
+    const size_t total_blk = (size_t) n_out * (size_t) nb;
+    const size_t rb = (size_t) toks[t] * (size_t) nb + (size_t) blk;
+    const uint8_t* p0 = w + rb * 26u;
+    const uint16_t d_u16 = *reinterpret_cast<const uint16_t*>(p0);
+    const uint16_t hi = *reinterpret_cast<const uint16_t*>(p0 + 2 + sub * 2);
+    const uint8_t mid = p0[18 + sub];
+    const uint8_t lo = (w + total_blk * 26u)[rb * 8u + (size_t) sub];
+    const uint8_t q_u8 = (uint8_t) ((((hi >> (4 * j)) & 0xFu) << 4) | (((mid >> (2 * j)) & 0x3u) << 2) |
+                                    ((lo >> (2 * j)) & 0x3u));
+    out[(size_t) t * (size_t) N + (size_t) i] =
+        __half2float(__ushort_as_half(d_u16)) * (float) (int8_t) q_u8 * scale;
+}
 
 /// Gather `n_tok` rows of `embd` (scaled by `sqrt(N)`) into `out[n_tok, N]`.
 template <int T>
@@ -766,10 +830,6 @@ G4PrefillWorkspace::~G4PrefillWorkspace() {
     release();
     delete gemm_;
     gemm_ = nullptr;
-    if (cublas_f32_) {
-        cublasDestroy((cublasHandle_t) cublas_f32_);
-        cublas_f32_ = nullptr;
-    }
     if (own_copy_stream_) {
         cudaStreamDestroy((cudaStream_t) own_copy_stream_);
         own_copy_stream_ = nullptr;
@@ -814,9 +874,6 @@ void G4PrefillWorkspace::release() {
     if (gemm_) {
         gemm_->rebind(nullptr, 0, nullptr, 0);
     }
-    if (cublas_f32_) {
-        (void) cublasSetWorkspace((cublasHandle_t) cublas_f32_, nullptr, 0);
-    }
     if (mmq_ctx_) {
         delete mmq_ctx_;
         mmq_ctx_ = nullptr;
@@ -850,24 +907,6 @@ bool G4PrefillWorkspace::ensure_handles(void* compute_stream, void* copy_stream,
         }
     } else {
         gemm_->rebind(dequant_scratch, dequant_elems, cublas_ws, ws_bytes);
-    }
-
-    if (!cublas_f32_) {
-        cublasHandle_t h = nullptr;
-        if (!ck_cublas(cublasCreate(&h), "cublasCreate(f32)", err)) return false;
-        cublas_f32_ = h;
-    }
-    if (!ck_cublas(cublasSetStream((cublasHandle_t) cublas_f32_, (cudaStream_t) compute_stream),
-                   "cublasSetStream(f32)", err)) {
-        return false;
-    }
-    if (!ck_cublas(cublasSetWorkspace((cublasHandle_t) cublas_f32_, cublas_ws, ws_bytes),
-                   "cublasSetWorkspace(f32)", err)) {
-        return false;
-    }
-    if (!ck_cublas(cublasSetMathMode((cublasHandle_t) cublas_f32_, CUBLAS_DEFAULT_MATH),
-                   "cublasSetMathMode(f32)", err)) {
-        return false;
     }
 
     if (need_mmq && !mmq_ctx_) {
@@ -1212,11 +1251,11 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
         const int K_in = w.n_in;
         const int N_out = w.n_out;
         if (w.type == gpu::T_F32) {
-            const float alpha = 1.0f, beta = 0.0f;
-            return ck_cublas(cublasSgemm((cublasHandle_t) cublas_f32_, CUBLAS_OP_T, CUBLAS_OP_N,
-                                         N_out, T, K_in, &alpha, reinterpret_cast<const float*>(w.d), K_in,
-                                         x_f32, K_in, &beta, y_f32, N_out),
-                             "cublasSgemm(dense F32)", err);
+            const dim3 grid((unsigned) ((N_out + 31) / 32), (unsigned) ((T + 31) / 32));
+            const dim3 blk(16, 16);
+            k_prefill_f32_gemm_nt<<<grid, blk, 0, cs>>>(x_f32, reinterpret_cast<const float*>(w.d), y_f32,
+                                                        T, N_out, K_in);
+            return ck_cuda(cudaGetLastError(), "k_prefill_f32_gemm_nt", err);
         }
         if (w.type == gpu::T_F16) {
             gemm_->f16(reinterpret_cast<const uint16_t*>(x_f16), reinterpret_cast<const uint16_t*>(w.d),
@@ -1297,6 +1336,9 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                 break;
             case gpu::T_Q6_K:
                 k_batch_embed_rows<gpu::T_Q6_K><<<grid, 256, 0, cs>>>(mv.embd.d, mv.embd.row_bytes, d_toks, T, N, embd_scale, d_x);
+                break;
+            case gpu::T_Q8_0_BP422:
+                k_batch_embed_rows_bp422<<<grid, 256, 0, cs>>>(mv.embd.d, N, mv.embd.n_out, d_toks, T, embd_scale, d_x);
                 break;
             default:
                 err = "g4_prefill: unsupported token_embd ggml type " + std::to_string(mv.embd.type);

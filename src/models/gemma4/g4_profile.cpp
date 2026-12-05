@@ -24,8 +24,8 @@ constexpr size_t kAlign = 256;
 /// Pads a per-expert size the way the arena's slot does, so the budget compares like with like.
 size_t align_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
 
-/// The cold-staging slabs the plan budgets for: one an ENTRY of a decode step, and 16 is more than any model here picks
-/// at once.  The staging is a step's resource, not a layer's: a step stages its eight picks, not its layer.
+/// The cold-staging slabs the plan budgets for: 16 slabs (~66.2 MiB) ensures T=5..8 MTP verify windows never spill
+/// cold experts to slow UVA on 12 GB cards, and gives prefill two 8-slab ping-pong buffers.
 constexpr int kStageSlabs = 16;
 }  // namespace
 

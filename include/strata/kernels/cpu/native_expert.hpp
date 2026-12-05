@@ -13,10 +13,12 @@
 
 namespace strata::kernels::cpu {
 
-/// Bytes of the largest quantized activation any native layer uses (2560 values as Q8_K: 10 x 292).
+/// Bytes of the largest quantized activation any native layer uses (2816 values as Q8_K: 11 x 292 = 3212 <= 4096).
 inline constexpr size_t kNativeActBytes = 4096;
-/// Bytes of the largest quantized down activation (640 values as Q8_0: 20 x 34, or Q8_K 3 x 292).
+/// Bytes of the largest quantized down activation (704 values as Q8_1: 22 x 36 = 792 <= 1024; 640 as Q8_K: 876).
 inline constexpr size_t kNativeHBytes = 1024;
+/// Largest expert intermediate width supported by `ExpertPool::run_split_multi_native` (Qwen4: 640, Gemma 4: 704).
+inline constexpr int kNativeFFMax = 1024;
 
 /// Arithmetic fixed for one pool batch. WindowInvariant preserves the legacy singleton result at every width.
 enum class NativeArithmetic { Default, WindowInvariant };

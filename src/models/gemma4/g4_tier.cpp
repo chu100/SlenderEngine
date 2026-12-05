@@ -18,6 +18,7 @@
 #include <unistd.h>
 #endif
 
+#include "strata/platform/memory.hpp"
 #include "g4_tier.hpp"
 
 namespace strata::models::gemma4 {
@@ -80,6 +81,44 @@ std::string g4_find_default_profile() {
         if (file_readable(p)) return p;
     }
     return {};
+}
+
+size_t g4_effective_vram_free(size_t* out_tot, bool* out_dxgi_clamped) {
+    size_t fr = 0, tot = 0;
+    TCK(cudaMemGetInfo(&fr, &tot));
+    if (out_tot) *out_tot = tot;
+    if (out_dxgi_clamped) *out_dxgi_clamped = false;
+#if defined(_WIN32)
+    static const bool wddm_budget_on = [] {
+        const char* v = std::getenv("STRATA_WDDM_BUDGET");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (wddm_budget_on) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            uint64_t budget = 0, usage = 0;
+            std::string why;
+            if (strata::platform::gpu_local_memory_budget(prop.luid, budget, usage, why)) {
+                const size_t dxgi_headroom = budget > usage ? (size_t) (budget - usage) : 0;
+                static bool said_dxgi = false;
+                if (!said_dxgi) {
+                    said_dxgi = true;
+                    std::fprintf(stderr,
+                                 "g4: Windows WDDM local VRAM budget: %lld MiB budget, %lld MiB used (%lld MiB headroom; "
+                                 "STRATA_WDDM_BUDGET=0 opts out)\n",
+                                 (long long) (budget >> 20), (long long) (usage >> 20),
+                                 (long long) (dxgi_headroom >> 20));
+                }
+                fr = (std::min)(fr, dxgi_headroom);
+                if (out_dxgi_clamped) *out_dxgi_clamped = true;
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
+    return fr;
 }
 
 G4Tier::~G4Tier() { free_all(); }
@@ -248,11 +287,12 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
         total_cold_ += c;
     }
 
-    // ---- dedicated VRAM staging buffer for on-the-fly cold DMA (16 slabs of stage_stride_)
-    stage_bytes_ = std::max(plan_.stage_bytes, align_up(stage_stride_ * (size_t) 16, 4096));
+    // ---- dedicated VRAM staging buffer for on-the-fly cold DMA (16 slabs of stage_stride_ so T=5..8 verify never spills to slow UVA)
+    constexpr size_t kNumStageSlabs = 16;
+    stage_bytes_ = (std::max)(plan_.stage_bytes, align_up(stage_stride_ * kNumStageSlabs, 4096));
     TCK(cudaMalloc((void**) &stage_, stage_bytes_));
     TCK(cudaMemset(stage_, 0, stage_bytes_));
-    cold_slab_host_.assign((size_t) 16, 0);
+    cold_slab_host_.assign(kNumStageSlabs, 0);
     for (size_t i = 0; i < cold_slab_host_.size(); ++i) cold_slab_host_[i] = (uint64_t) (stage_ + i * stage_stride_);
 
     // ---- M2/M4: pre-uploaded device pointer table + cold mask + cold hit counters + GPU stats + pinned host mirrors
@@ -285,8 +325,8 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
 
     // ---- THE RESERVE IS CHECKED, NOT PREDICTED (measured AFTER core + SLRU + stage + device tables are allocated).
     {
-        size_t fr = 0, tot = 0;
-        TCK(cudaMemGetInfo(&fr, &tot));
+        size_t tot = 0;
+        const size_t fr = g4_effective_vram_free(&tot, nullptr);
         if (fr < reserve_bytes) {
             shortfall_mib_ = (reserve_bytes - fr) >> 20;
             shrink_mib_ = shortfall_mib_ + 8 + (size_t) (shortfall_mib_ / 16);
@@ -351,7 +391,7 @@ int G4Tier::maybe_promote(void* compute_stream, void* copy_stream, int max_promo
     int promoted = 0;
     for (const Cand& c : cands) {
         if (promoted >= max_promotions) break;
-        const uint32_t min_hits = (slru_free_count_ > 0) ? 1u : 2u;
+        const uint32_t min_hits = (slru_free_count_ > 0) ? 1u : 3u;
         if (c.hits < min_hits) break;
 
         // Pick a free slot if any exist, otherwise evict the oldest (LRU) slot.

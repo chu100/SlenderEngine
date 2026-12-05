@@ -45,6 +45,10 @@ struct G4TierStats {
 /// Probes standard shipped locations for `gemma4-30x128.prof`; returns the first readable path, or "" if none found.
 std::string g4_find_default_profile();
 
+/// Free VRAM clamped against Windows DXGI local VRAM budget headroom (on Windows WDDM, unless STRATA_WDDM_BUDGET=0).
+/// Optionally writes total card VRAM to `*out_tot` and whether DXGI clamping succeeded to `*out_dxgi_clamped`.
+size_t g4_effective_vram_free(size_t* out_tot = nullptr, bool* out_dxgi_clamped = nullptr);
+
 class G4Tier {
 public:
     G4Tier() = default;
@@ -89,9 +93,9 @@ public:
     size_t stage_bytes() const { return stage_bytes_; }
     /// The slab stride: the widest layer slot, which is what the plan's staging figure assumes.
     size_t stage_stride() const { return stage_stride_; }
-    /// The staging slabs' DEVICE addresses, one per entry of a step (up to 16).  A cold pick is DMA-copied into slab `e`
-    /// and the grouped kernel reads that address, so two entries of one layer never share a slab.
+    /// The staging slabs' DEVICE addresses, one per cold entry staged concurrently.
     const uint64_t* cold_slabs_host() const { return cold_slab_host_.data(); }
+    int cold_slab_count() const { return (int) cold_slab_host_.size(); }
 
     /// Books one pick (for `rho` and the wire bytes).
     void note(int layer, int expert) {
@@ -114,6 +118,9 @@ public:
     }
     const uint8_t* d_is_cold(int layer) const {
         return d_is_cold_ ? d_is_cold_ + (size_t) layer * (size_t) n_expert_ : nullptr;
+    }
+    const uint8_t* h_is_cold_pin(int layer) const {
+        return h_is_cold_pin_ ? h_is_cold_pin_ + (size_t) layer * (size_t) n_expert_ : nullptr;
     }
     uint32_t* d_cold_hits(int layer) const {
         return d_cold_hits_ ? d_cold_hits_ + (size_t) layer * (size_t) n_expert_ : nullptr;

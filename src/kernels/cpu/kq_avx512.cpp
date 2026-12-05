@@ -806,8 +806,9 @@ void dot_row_tile(int type, const uint8_t* row, int n, const void* const* act, i
 }  // namespace
 #endif  // STRATA_KQ512_IMPL
 
-void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
-                   float* const* ff, int r0, int r1) {
+template <int Act>
+void kq512_gu_rows_act(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                       int nt, float* const* ff, int r0, int r1) {
 #if STRATA_KQ512_IMPL
     if (r0 + 1 < r1) {
         prefetch_row_lines(blob + (size_t) (r0 + 1) * gu_row, gu_row);
@@ -827,12 +828,32 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
             float g[8], u[8];
             dot_row_tile(type, blob + (size_t) r * gu_row, n, act + t0, k, g);
             dot_row_tile(type, blob + up_off + (size_t) r * gu_row, n, act + t0, k, u);
-            for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+            if constexpr (Act == 1) {
+                for (int t = 0; t < k; ++t)
+                    ff[t0 + t][r] = 0.5f * g[t] *
+                        (1.0f + std::tanh(0.7978845608028654f * g[t] * (1.0f + 0.044715f * g[t] * g[t]))) * u[t];
+            } else {
+                for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+            }
         }
     }
 #else
-    kq256_gu_rows(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+    if constexpr (Act == 1) {
+        kq256_gu_rows_geglu(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+    } else {
+        kq256_gu_rows(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+    }
 #endif
+}
+
+void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                   float* const* ff, int r0, int r1) {
+    kq512_gu_rows_act<0>(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+}
+
+void kq512_gu_rows_geglu(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                         int nt, float* const* ff, int r0, int r1) {
+    kq512_gu_rows_act<1>(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
 }
 
 void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,

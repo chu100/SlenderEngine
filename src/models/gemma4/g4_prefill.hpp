@@ -110,7 +110,6 @@ private:
     // Lightweight reusable handles (detached from transient workspace on release()).
     strata::prefill::Gemm* gemm_ = nullptr;
     void* gemm_stream_ = nullptr;
-    void* cublas_f32_ = nullptr;           // cublasHandle_t for exact FP32 gate_inp GEMM
     strata::prefill::mmq::Context* mmq_ctx_ = nullptr;
 
     // Optional owned copy stream (created lazily only if caller passes copy_stream == nullptr).

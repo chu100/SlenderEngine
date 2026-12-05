@@ -63,7 +63,51 @@ __device__ __forceinline__ uint16_t ld_u16(const uint16_t* p) {
     }
 }
 
-template <bool Pair, bool StreamLoad = false>
+template <bool Pair, bool FuseGeGLU>
+__device__ __forceinline__ void gemv_store(int lane, int row, float acc0, float acc1, float* y0, float* y1) {
+    acc0 = warp_sum(acc0);
+    if constexpr (Pair) {
+        acc1 = warp_sum(acc1);
+        if (lane == 0) {
+            if constexpr (FuseGeGLU) {
+                y0[row] = gelu_tanh(acc0) * acc1;
+            } else {
+                y0[row] = acc0;
+                y1[row] = acc1;
+            }
+        }
+    } else {
+        if (lane == 0) y0[row] = acc0;
+    }
+}
+
+template <int NT, bool Pair, bool FuseGeGLU>
+__device__ __forceinline__ void gemm_small_store(int lane, int row, int n_out, float (&acc0)[NT],
+                                                 float (&acc1)[Pair ? NT : 1], float* y0, float* y1) {
+    if constexpr (Pair && FuseGeGLU) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float g = warp_sum(acc0[t]);
+            const float u = warp_sum(acc1[t]);
+            if (lane == 0) y0[(size_t) t * (size_t) n_out + (size_t) row] = gelu_tanh(g) * u;
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            acc0[t] = warp_sum(acc0[t]);
+            if (lane == 0) y0[(size_t) t * (size_t) n_out + (size_t) row] = acc0[t];
+        }
+        if constexpr (Pair) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                acc1[t] = warp_sum(acc1[t]);
+                if (lane == 0) y1[(size_t) t * (size_t) n_out + (size_t) row] = acc1[t];
+            }
+        }
+    }
+}
+
+template <bool Pair, bool StreamLoad = false, bool FuseGeGLU = false>
 __global__ void k_fp32_gemv_q8_0(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                  const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                  int n_in, int n_out) {
@@ -103,15 +147,10 @@ __global__ void k_fp32_gemv_q8_0(const uint8_t* __restrict__ w0, const uint8_t* 
             acc1 = fmaf(d, dot4, acc1);
         }
     }
-    acc0 = warp_sum(acc0);
-    if (lane == 0) y0[row] = acc0;
-    if constexpr (Pair) {
-        acc1 = warp_sum(acc1);
-        if (lane == 0) y1[row] = acc1;
-    }
+    gemv_store<Pair, FuseGeGLU>(lane, row, acc0, acc1, y0, y1);
 }
 
-template <bool Pair>
+template <bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemv_q4_k(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                  const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                  int n_in, int n_out) {
@@ -153,15 +192,10 @@ __global__ void k_fp32_gemv_q4_k(const uint8_t* __restrict__ w0, const uint8_t* 
         accum(r0 + (size_t) sb * 144, acc0);
         if constexpr (Pair) accum(r1 + (size_t) sb * 144, acc1);
     }
-    acc0 = warp_sum(acc0);
-    if (lane == 0) y0[row] = acc0;
-    if constexpr (Pair) {
-        acc1 = warp_sum(acc1);
-        if (lane == 0) y1[row] = acc1;
-    }
+    gemv_store<Pair, FuseGeGLU>(lane, row, acc0, acc1, y0, y1);
 }
 
-template <bool Pair>
+template <bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemv_q5_1(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                  const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                  int n_in, int n_out) {
@@ -206,15 +240,10 @@ __global__ void k_fp32_gemv_q5_1(const uint8_t* __restrict__ w0, const uint8_t* 
         accum(r0 + (size_t) b * 24, acc0);
         if constexpr (Pair) accum(r1 + (size_t) b * 24, acc1);
     }
-    acc0 = warp_sum(acc0);
-    if (lane == 0) y0[row] = acc0;
-    if constexpr (Pair) {
-        acc1 = warp_sum(acc1);
-        if (lane == 0) y1[row] = acc1;
-    }
+    gemv_store<Pair, FuseGeGLU>(lane, row, acc0, acc1, y0, y1);
 }
 
-template <bool Pair>
+template <bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemv_q6_k(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                  const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                  int n_in, int n_out) {
@@ -263,15 +292,10 @@ __global__ void k_fp32_gemv_q6_k(const uint8_t* __restrict__ w0, const uint8_t* 
         accum(r0 + (size_t) sb * 210, acc0);
         if constexpr (Pair) accum(r1 + (size_t) sb * 210, acc1);
     }
-    acc0 = warp_sum(acc0);
-    if (lane == 0) y0[row] = acc0;
-    if constexpr (Pair) {
-        acc1 = warp_sum(acc1);
-        if (lane == 0) y1[row] = acc1;
-    }
+    gemv_store<Pair, FuseGeGLU>(lane, row, acc0, acc1, y0, y1);
 }
 
-template <bool Pair>
+template <bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemv_f16(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                 const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                 int n_in, int n_out) {
@@ -317,15 +341,10 @@ __global__ void k_fp32_gemv_f16(const uint8_t* __restrict__ w0, const uint8_t* _
             if constexpr (Pair) acc1 = fmaf(__half2float(__ushort_as_half(h1[i])), xv, acc1);
         }
     }
-    acc0 = warp_sum(acc0);
-    if (lane == 0) y0[row] = acc0;
-    if constexpr (Pair) {
-        acc1 = warp_sum(acc1);
-        if (lane == 0) y1[row] = acc1;
-    }
+    gemv_store<Pair, FuseGeGLU>(lane, row, acc0, acc1, y0, y1);
 }
 
-template <bool Pair>
+template <bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemv_bf16(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                  const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                  int n_in, int n_out) {
@@ -371,15 +390,10 @@ __global__ void k_fp32_gemv_bf16(const uint8_t* __restrict__ w0, const uint8_t* 
             if constexpr (Pair) acc1 = fmaf(__uint_as_float((uint32_t) h1[i] << 16), xv, acc1);
         }
     }
-    acc0 = warp_sum(acc0);
-    if (lane == 0) y0[row] = acc0;
-    if constexpr (Pair) {
-        acc1 = warp_sum(acc1);
-        if (lane == 0) y1[row] = acc1;
-    }
+    gemv_store<Pair, FuseGeGLU>(lane, row, acc0, acc1, y0, y1);
 }
 
-template <bool Pair>
+template <bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemv_f32(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                 const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                 int n_in, int n_out) {
@@ -424,15 +438,10 @@ __global__ void k_fp32_gemv_f32(const uint8_t* __restrict__ w0, const uint8_t* _
             if constexpr (Pair) acc1 = fmaf(f1[i], xv, acc1);
         }
     }
-    acc0 = warp_sum(acc0);
-    if (lane == 0) y0[row] = acc0;
-    if constexpr (Pair) {
-        acc1 = warp_sum(acc1);
-        if (lane == 0) y1[row] = acc1;
-    }
+    gemv_store<Pair, FuseGeGLU>(lane, row, acc0, acc1, y0, y1);
 }
 
-template <bool Pair>
+template <bool Pair, bool FuseGeGLU = false>
 void launch_fp32_gemv(int type, const void* w0, const void* w1, size_t row_bytes, const float* x,
                       float* y0, float* y1, int n_in, int n_out, void* stream) {
     if (n_out <= 0) return;
@@ -442,21 +451,21 @@ void launch_fp32_gemv(int type, const void* w0, const void* w1, size_t row_bytes
     const uint8_t* p0 = static_cast<const uint8_t*>(w0);
     const uint8_t* p1 = static_cast<const uint8_t*>(w1);
     switch (type) {
-    case T_F32:  k_fp32_gemv_f32<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
-    case T_F16:  k_fp32_gemv_f16<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
-    case T_Q5_1: k_fp32_gemv_q5_1<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_F32:  k_fp32_gemv_f32<Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_F16:  k_fp32_gemv_f16<Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_Q5_1: k_fp32_gemv_q5_1<Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     case T_Q8_0:
-        if constexpr (!Pair) {
+        if constexpr (!Pair && !FuseGeGLU) {
             if (n_out >= 65536) {
-                k_fp32_gemv_q8_0<false, true><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out);
+                k_fp32_gemv_q8_0<false, true, false><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out);
                 break;
             }
         }
-        k_fp32_gemv_q8_0<Pair, false><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out);
+        k_fp32_gemv_q8_0<Pair, false, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out);
         break;
-    case T_Q4_K: k_fp32_gemv_q4_k<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
-    case T_Q6_K: k_fp32_gemv_q6_k<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
-    case T_BF16: k_fp32_gemv_bf16<Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_Q4_K: k_fp32_gemv_q4_k<Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_Q6_K: k_fp32_gemv_q6_k<Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_BF16: k_fp32_gemv_bf16<Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     default:
         std::fprintf(stderr, "g4: fp32_gemv: unsupported ggml type %d\n", type);
         std::exit(1);
@@ -467,7 +476,7 @@ void launch_fp32_gemv(int type, const void* w0, const void* w1, size_t row_bytes
 }  // namespace
 
 void fp32_gemv(int type, const void* w, size_t row_bytes, const float* x, float* y, int n_in, int n_out, void* stream) {
-    launch_fp32_gemv<false>(type, w, nullptr, row_bytes, x, y, nullptr, n_in, n_out, stream);
+    launch_fp32_gemv<false, false>(type, w, nullptr, row_bytes, x, y, nullptr, n_in, n_out, stream);
 }
 
 void fp32_gemv_pair(int type, const void* w0, const void* w1, size_t row_bytes, const float* x,
@@ -476,14 +485,19 @@ void fp32_gemv_pair(int type, const void* w0, const void* w1, size_t row_bytes, 
         fp32_gemv(type, w0, row_bytes, x, y0, n_in, n_out, stream);
         return;
     }
-    launch_fp32_gemv<true>(type, w0, w1, row_bytes, x, y0, y1, n_in, n_out, stream);
+    launch_fp32_gemv<true, false>(type, w0, w1, row_bytes, x, y0, y1, n_in, n_out, stream);
+}
+
+void fp32_gemv_pair_geglu(int type, const void* w0, const void* w1, size_t row_bytes, const float* x,
+                          float* out, int n_in, int n_out, void* stream) {
+    launch_fp32_gemv<true, true>(type, w0, w1, row_bytes, x, out, nullptr, n_in, n_out, stream);
 }
 
 // ---- M6: Multi-row FP32-activation GEMM (`NT = 2..8`, reads each weight block ONCE, 0-ULP parity with `T = 1`) ----
 
 namespace {
 
-template <int NT, bool Pair, bool StreamLoad = false>
+template <int NT, bool Pair, bool StreamLoad = false, bool FuseGeGLU = false>
 __global__ void k_fp32_gemm_small_q8_0(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                        const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                        int n_in, int n_out) {
@@ -544,21 +558,10 @@ __global__ void k_fp32_gemm_small_q8_0(const uint8_t* __restrict__ w0, const uin
             }
         }
     }
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        acc0[t] = warp_sum(acc0[t]);
-        if (lane == 0) y0[(size_t) t * (size_t) n_out + (size_t) row] = acc0[t];
-    }
-    if constexpr (Pair) {
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            acc1[t] = warp_sum(acc1[t]);
-            if (lane == 0) y1[(size_t) t * (size_t) n_out + (size_t) row] = acc1[t];
-        }
-    }
+    gemm_small_store<NT, Pair, FuseGeGLU>(lane, row, n_out, acc0, acc1, y0, y1);
 }
 
-template <int NT, bool Pair>
+template <int NT, bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemm_small_q4_k(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                        const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                        int n_in, int n_out) {
@@ -626,21 +629,10 @@ __global__ void k_fp32_gemm_small_q4_k(const uint8_t* __restrict__ w0, const uin
         run_mat(r0 + (size_t) sb * 144, acc0);
         if constexpr (Pair) run_mat(r1 + (size_t) sb * 144, acc1);
     }
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        acc0[t] = warp_sum(acc0[t]);
-        if (lane == 0) y0[(size_t) t * (size_t) n_out + (size_t) row] = acc0[t];
-    }
-    if constexpr (Pair) {
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            acc1[t] = warp_sum(acc1[t]);
-            if (lane == 0) y1[(size_t) t * (size_t) n_out + (size_t) row] = acc1[t];
-        }
-    }
+    gemm_small_store<NT, Pair, FuseGeGLU>(lane, row, n_out, acc0, acc1, y0, y1);
 }
 
-template <int NT, bool Pair>
+template <int NT, bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemm_small_q5_1(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                        const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                        int n_in, int n_out) {
@@ -696,21 +688,10 @@ __global__ void k_fp32_gemm_small_q5_1(const uint8_t* __restrict__ w0, const uin
         run_mat(r0 + (size_t) b * 24, acc0);
         if constexpr (Pair) run_mat(r1 + (size_t) b * 24, acc1);
     }
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        acc0[t] = warp_sum(acc0[t]);
-        if (lane == 0) y0[(size_t) t * (size_t) n_out + (size_t) row] = acc0[t];
-    }
-    if constexpr (Pair) {
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            acc1[t] = warp_sum(acc1[t]);
-            if (lane == 0) y1[(size_t) t * (size_t) n_out + (size_t) row] = acc1[t];
-        }
-    }
+    gemm_small_store<NT, Pair, FuseGeGLU>(lane, row, n_out, acc0, acc1, y0, y1);
 }
 
-template <int NT, bool Pair>
+template <int NT, bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemm_small_q6_k(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                        const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                        int n_in, int n_out) {
@@ -768,21 +749,10 @@ __global__ void k_fp32_gemm_small_q6_k(const uint8_t* __restrict__ w0, const uin
         run_mat(r0 + (size_t) sb * 210, acc0);
         if constexpr (Pair) run_mat(r1 + (size_t) sb * 210, acc1);
     }
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        acc0[t] = warp_sum(acc0[t]);
-        if (lane == 0) y0[(size_t) t * (size_t) n_out + (size_t) row] = acc0[t];
-    }
-    if constexpr (Pair) {
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            acc1[t] = warp_sum(acc1[t]);
-            if (lane == 0) y1[(size_t) t * (size_t) n_out + (size_t) row] = acc1[t];
-        }
-    }
+    gemm_small_store<NT, Pair, FuseGeGLU>(lane, row, n_out, acc0, acc1, y0, y1);
 }
 
-template <int NT, bool Pair>
+template <int NT, bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemm_small_f16(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                       const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                       int n_in, int n_out) {
@@ -859,21 +829,10 @@ __global__ void k_fp32_gemm_small_f16(const uint8_t* __restrict__ w0, const uint
             }
         }
     }
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        acc0[t] = warp_sum(acc0[t]);
-        if (lane == 0) y0[(size_t) t * (size_t) n_out + (size_t) row] = acc0[t];
-    }
-    if constexpr (Pair) {
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            acc1[t] = warp_sum(acc1[t]);
-            if (lane == 0) y1[(size_t) t * (size_t) n_out + (size_t) row] = acc1[t];
-        }
-    }
+    gemm_small_store<NT, Pair, FuseGeGLU>(lane, row, n_out, acc0, acc1, y0, y1);
 }
 
-template <int NT, bool Pair>
+template <int NT, bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemm_small_bf16(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                        const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                        int n_in, int n_out) {
@@ -950,21 +909,10 @@ __global__ void k_fp32_gemm_small_bf16(const uint8_t* __restrict__ w0, const uin
             }
         }
     }
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        acc0[t] = warp_sum(acc0[t]);
-        if (lane == 0) y0[(size_t) t * (size_t) n_out + (size_t) row] = acc0[t];
-    }
-    if constexpr (Pair) {
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            acc1[t] = warp_sum(acc1[t]);
-            if (lane == 0) y1[(size_t) t * (size_t) n_out + (size_t) row] = acc1[t];
-        }
-    }
+    gemm_small_store<NT, Pair, FuseGeGLU>(lane, row, n_out, acc0, acc1, y0, y1);
 }
 
-template <int NT, bool Pair>
+template <int NT, bool Pair, bool FuseGeGLU = false>
 __global__ void k_fp32_gemm_small_f32(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, size_t row_bytes,
                                       const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,
                                       int n_in, int n_out) {
@@ -1033,41 +981,30 @@ __global__ void k_fp32_gemm_small_f32(const uint8_t* __restrict__ w0, const uint
             }
         }
     }
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        acc0[t] = warp_sum(acc0[t]);
-        if (lane == 0) y0[(size_t) t * (size_t) n_out + (size_t) row] = acc0[t];
-    }
-    if constexpr (Pair) {
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            acc1[t] = warp_sum(acc1[t]);
-            if (lane == 0) y1[(size_t) t * (size_t) n_out + (size_t) row] = acc1[t];
-        }
-    }
+    gemm_small_store<NT, Pair, FuseGeGLU>(lane, row, n_out, acc0, acc1, y0, y1);
 }
 
-template <int NT, bool Pair>
+template <int NT, bool Pair, bool FuseGeGLU = false>
 void launch_fp32_gemm_small_nt(int type, const uint8_t* p0, const uint8_t* p1, size_t row_bytes, const float* x,
                                float* y0, float* y1, int n_in, int n_out, cudaStream_t s) {
     const dim3 block(32, 4);
     const dim3 grid((unsigned) ((n_out + 3) / 4));
     switch (type) {
-    case T_F32:  k_fp32_gemm_small_f32<NT, Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
-    case T_F16:  k_fp32_gemm_small_f16<NT, Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
-    case T_Q5_1: k_fp32_gemm_small_q5_1<NT, Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_F32:  k_fp32_gemm_small_f32<NT, Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_F16:  k_fp32_gemm_small_f16<NT, Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_Q5_1: k_fp32_gemm_small_q5_1<NT, Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     case T_Q8_0:
-        if constexpr (!Pair) {
+        if constexpr (!Pair && !FuseGeGLU) {
             if (n_out >= 65536) {
-                k_fp32_gemm_small_q8_0<NT, false, true><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out);
+                k_fp32_gemm_small_q8_0<NT, false, true, false><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out);
                 break;
             }
         }
-        k_fp32_gemm_small_q8_0<NT, Pair, false><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out);
+        k_fp32_gemm_small_q8_0<NT, Pair, false, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out);
         break;
-    case T_Q4_K: k_fp32_gemm_small_q4_k<NT, Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
-    case T_Q6_K: k_fp32_gemm_small_q6_k<NT, Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
-    case T_BF16: k_fp32_gemm_small_bf16<NT, Pair><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_Q4_K: k_fp32_gemm_small_q4_k<NT, Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_Q6_K: k_fp32_gemm_small_q6_k<NT, Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case T_BF16: k_fp32_gemm_small_bf16<NT, Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     default:
         std::fprintf(stderr, "g4: fp32_gemm_small: unsupported ggml type %d\n", type);
         std::exit(1);
@@ -1075,25 +1012,25 @@ void launch_fp32_gemm_small_nt(int type, const uint8_t* p0, const uint8_t* p1, s
     FCK(cudaGetLastError());
 }
 
-template <bool Pair>
+template <bool Pair, bool FuseGeGLU = false>
 void launch_fp32_gemm_small(int type, const void* w0, const void* w1, size_t row_bytes, const float* x,
                             float* y0, float* y1, int n_in, int n_out, int T, void* stream) {
     if (n_out <= 0 || T <= 0) return;
     if (T == 1) {
-        launch_fp32_gemv<Pair>(type, w0, w1, row_bytes, x, y0, y1, n_in, n_out, stream);
+        launch_fp32_gemv<Pair, FuseGeGLU>(type, w0, w1, row_bytes, x, y0, y1, n_in, n_out, stream);
         return;
     }
     const cudaStream_t s = (cudaStream_t) stream;
     const uint8_t* p0 = static_cast<const uint8_t*>(w0);
     const uint8_t* p1 = static_cast<const uint8_t*>(w1);
     switch (T) {
-    case 2: launch_fp32_gemm_small_nt<2, Pair>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
-    case 3: launch_fp32_gemm_small_nt<3, Pair>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
-    case 4: launch_fp32_gemm_small_nt<4, Pair>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
-    case 5: launch_fp32_gemm_small_nt<5, Pair>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
-    case 6: launch_fp32_gemm_small_nt<6, Pair>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
-    case 7: launch_fp32_gemm_small_nt<7, Pair>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
-    case 8: launch_fp32_gemm_small_nt<8, Pair>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
+    case 2: launch_fp32_gemm_small_nt<2, Pair, FuseGeGLU>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
+    case 3: launch_fp32_gemm_small_nt<3, Pair, FuseGeGLU>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
+    case 4: launch_fp32_gemm_small_nt<4, Pair, FuseGeGLU>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
+    case 5: launch_fp32_gemm_small_nt<5, Pair, FuseGeGLU>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
+    case 6: launch_fp32_gemm_small_nt<6, Pair, FuseGeGLU>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
+    case 7: launch_fp32_gemm_small_nt<7, Pair, FuseGeGLU>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
+    case 8: launch_fp32_gemm_small_nt<8, Pair, FuseGeGLU>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
     default:
         std::fprintf(stderr, "g4: fp32_gemm_small: unsupported T=%d (max %d)\n", T, kMaxVerify);
         std::exit(1);
@@ -1104,7 +1041,7 @@ void launch_fp32_gemm_small(int type, const void* w0, const void* w1, size_t row
 
 void fp32_gemm_small(int type, const void* w, size_t row_bytes, const float* x, float* y, int n_in, int n_out,
                      int T, void* stream) {
-    launch_fp32_gemm_small<false>(type, w, nullptr, row_bytes, x, y, nullptr, n_in, n_out, T, stream);
+    launch_fp32_gemm_small<false, false>(type, w, nullptr, row_bytes, x, y, nullptr, n_in, n_out, T, stream);
 }
 
 void fp32_gemm_small_pair(int type, const void* w0, const void* w1, size_t row_bytes, const float* x,
@@ -1113,7 +1050,12 @@ void fp32_gemm_small_pair(int type, const void* w0, const void* w1, size_t row_b
         fp32_gemm_small(type, w0, row_bytes, x, y0, n_in, n_out, T, stream);
         return;
     }
-    launch_fp32_gemm_small<true>(type, w0, w1, row_bytes, x, y0, y1, n_in, n_out, T, stream);
+    launch_fp32_gemm_small<true, false>(type, w0, w1, row_bytes, x, y0, y1, n_in, n_out, T, stream);
+}
+
+void fp32_gemm_small_pair_geglu(int type, const void* w0, const void* w1, size_t row_bytes, const float* x,
+                                float* out, int n_in, int n_out, int T, void* stream) {
+    launch_fp32_gemm_small<true, true>(type, w0, w1, row_bytes, x, out, nullptr, n_in, n_out, T, stream);
 }
 
 size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
@@ -1398,6 +1340,27 @@ __global__ void k_route_and_plan(const float* __restrict__ logits, const float* 
             d_stats[2] += n_cold * (unsigned long long) blob_bytes;
         }
     }
+}
+
+__global__ void k_embed_row_dev_bp422(const uint8_t* __restrict__ w, int n_in, int n_out,
+                                      const G4StepArgs* __restrict__ d_args, float scale, float* __restrict__ out) {
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i >= n_in) return;
+    const int nb = n_in >> 5;
+    const int blk = i >> 5;
+    const int l = i & 31;
+    const int sub = l >> 2;
+    const int j = l & 3;
+    const size_t total_blk = (size_t) n_out * (size_t) nb;
+    const size_t rb = (size_t) d_args->tok * (size_t) nb + (size_t) blk;
+    const uint8_t* p0 = w + rb * 26u;
+    const uint16_t d_u16 = *reinterpret_cast<const uint16_t*>(p0);
+    const uint16_t hi = *reinterpret_cast<const uint16_t*>(p0 + 2 + sub * 2);
+    const uint8_t mid = p0[18 + sub];
+    const uint8_t lo = (w + total_blk * 26u)[rb * 8u + (size_t) sub];
+    const uint8_t q_u8 = (uint8_t) ((((hi >> (4 * j)) & 0xFu) << 4) | (((mid >> (2 * j)) & 0x3u) << 2) |
+                                    ((lo >> (2 * j)) & 0x3u));
+    out[i] = __half2float(__ushort_as_half(d_u16)) * (float) (int8_t) q_u8 * scale;
 }
 
 template <int T>
@@ -1935,6 +1898,7 @@ void embed_row_dev(const W& w, const G4StepArgs* d_args, float scale, float* out
     case T_Q4_K: k_embed_row_dev<T_Q4_K><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_args, w.n_in, scale, out); break;
     case T_Q6_K: k_embed_row_dev<T_Q6_K><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_args, w.n_in, scale, out); break;
     case T_BF16: k_embed_row_dev<T_BF16><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_args, w.n_in, scale, out); break;
+    case T_Q8_0_BP422: k_embed_row_dev_bp422<<<grid, 256, 0, s>>>(w.d, w.n_in, w.n_out, d_args, scale, out); break;
     default:
         std::fprintf(stderr, "g4: embed_row_dev: unsupported ggml type %d\n", w.type);
         std::exit(1);
@@ -2027,6 +1991,29 @@ void softcap_and_argmax_fast(float* logits, float cap, int n_vocab, float* d_blo
 
 namespace {
 
+__global__ void k_embed_rows_small_bp422(const uint8_t* __restrict__ w, int n_in, int n_out,
+                                         const int32_t* __restrict__ d_toks, float scale, float* __restrict__ out) {
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i >= n_in) return;
+    const int tok_idx = (int) blockIdx.y;
+    const int nb = n_in >> 5;
+    const int blk = i >> 5;
+    const int l = i & 31;
+    const int sub = l >> 2;
+    const int j = l & 3;
+    const size_t total_blk = (size_t) n_out * (size_t) nb;
+    const size_t rb = (size_t) d_toks[tok_idx] * (size_t) nb + (size_t) blk;
+    const uint8_t* p0 = w + rb * 26u;
+    const uint16_t d_u16 = *reinterpret_cast<const uint16_t*>(p0);
+    const uint16_t hi = *reinterpret_cast<const uint16_t*>(p0 + 2 + sub * 2);
+    const uint8_t mid = p0[18 + sub];
+    const uint8_t lo = (w + total_blk * 26u)[rb * 8u + (size_t) sub];
+    const uint8_t q_u8 = (uint8_t) ((((hi >> (4 * j)) & 0xFu) << 4) | (((mid >> (2 * j)) & 0x3u) << 2) |
+                                    ((lo >> (2 * j)) & 0x3u));
+    out[(size_t) tok_idx * (size_t) n_in + (size_t) i] =
+        __half2float(__ushort_as_half(d_u16)) * (float) (int8_t) q_u8 * scale;
+}
+
 template <int T>
 __global__ void k_embed_rows_small(const uint8_t* __restrict__ w, size_t row_bytes, const int32_t* __restrict__ d_toks,
                                    int n, float scale, float* __restrict__ out) {
@@ -2096,7 +2083,7 @@ __global__ void k_embed_rows_small(const uint8_t* __restrict__ w, size_t row_byt
 __global__ void k_q_norm_rope_batch(float* __restrict__ q, const float* __restrict__ q_norm, int H, int D, int n_rot,
                                     float base, const float* __restrict__ ff, int n_factor,
                                     const float2* __restrict__ rope_lo, const float2* __restrict__ rope_hi, int n_pairs,
-                                    int pos0, float eps) {
+                                    const G4StepArgs* __restrict__ d_args, int pos0, float eps) {
     __shared__ float sq[kMaxHead];
     __shared__ float sh[4];
     const int tid = (int) threadIdx.x;
@@ -2117,7 +2104,7 @@ __global__ void k_q_norm_rope_batch(float* __restrict__ q, const float* __restri
     const float r = rsqrtf(((sh[0] + sh[1]) + (sh[2] + sh[3])) / (float) D + eps);
     for (int i = tid; i < D; i += 128) sq[i] = sq[i] * r * q_norm[i];
     __syncthreads();
-    const int pos = pos0 + tok;
+    const int pos = (d_args ? d_args->pos : pos0) + tok;
     const int half = n_rot >> 1;
     if (rope_lo != nullptr) {
         for (int i = tid; i < half; i += 128) {
@@ -2155,7 +2142,8 @@ __global__ void k_q_norm_rope_batch(float* __restrict__ q, const float* __restri
 }
 
 template <KvType T>
-__global__ void k_kv_norm_store_keqv_batch(const float* __restrict__ k, const G4KvLayer c, int pos0, float eps) {
+__global__ void k_kv_norm_store_keqv_batch(const float* __restrict__ k, const G4KvLayer c,
+                                           const G4StepArgs* __restrict__ d_args, int pos0, float eps) {
     __shared__ float sv[kMaxHead];
     __shared__ float sh[4];
     const int h = (int) blockIdx.x;
@@ -2175,7 +2163,7 @@ __global__ void k_kv_norm_store_keqv_batch(const float* __restrict__ k, const G4
     if (lane == 0) sh[warp] = s;
     __syncthreads();
     const float r = rsqrtf(((sh[0] + sh[1]) + (sh[2] + sh[3])) / (float) D + eps);
-    const int pos = pos0 + tok;
+    const int pos = (d_args ? d_args->pos : pos0) + tok;
     const int slot = c.ring ? (pos % c.cap) : pos;
     const size_t row = (size_t) h * (size_t) c.cap + (size_t) slot;
     if constexpr (T == KvType::Q8_0) {
@@ -2202,7 +2190,8 @@ __global__ void k_kv_norm_rope_store_swa_batch(const float* __restrict__ k, cons
                                                const float* __restrict__ k_norm, const G4KvLayer c, int n_rot,
                                                float base, const float* __restrict__ ff, int n_factor,
                                                const float2* __restrict__ rope_lo, const float2* __restrict__ rope_hi,
-                                               int n_pairs, int pos0, float eps) {
+                                               int n_pairs, const G4StepArgs* __restrict__ d_args, int pos0,
+                                               float eps) {
     __shared__ float sk[kMaxHead];
     __shared__ float sv[kMaxHead];
     __shared__ float sh_k[4];
@@ -2238,7 +2227,7 @@ __global__ void k_kv_norm_rope_store_swa_batch(const float* __restrict__ k, cons
         sv[i] = sv[i] * rv;
     }
     __syncthreads();
-    const int pos = pos0 + tok;
+    const int pos = (d_args ? d_args->pos : pos0) + tok;
     const int half = n_rot >> 1;
     if (rope_lo != nullptr) {
         for (int i = tid; i < n_pairs; i += 128) {
@@ -2674,6 +2663,7 @@ void embed_rows_small(const W& w, const int32_t* d_toks, int T, float scale, flo
     case T_Q4_K: k_embed_rows_small<T_Q4_K><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_toks, w.n_in, scale, out); break;
     case T_Q6_K: k_embed_rows_small<T_Q6_K><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_toks, w.n_in, scale, out); break;
     case T_BF16: k_embed_rows_small<T_BF16><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_toks, w.n_in, scale, out); break;
+    case T_Q8_0_BP422: k_embed_rows_small_bp422<<<grid, 256, 0, s>>>(w.d, w.n_in, w.n_out, d_toks, scale, out); break;
     default:
         std::fprintf(stderr, "g4: embed_rows_small: unsupported ggml type %d\n", w.type);
         std::exit(1);
@@ -2682,29 +2672,29 @@ void embed_rows_small(const W& w, const int32_t* d_toks, int T, float scale, flo
 }
 
 void q_norm_rope_batch(float* q, const float* q_norm, int T, int H, int D, const G4Rope& rope,
-                       int pos0, float eps, void* stream, const G4RopeTab* rtab) {
+                       int pos0, float eps, void* stream, const G4RopeTab* rtab, const G4StepArgs* d_args) {
     if (T <= 0) return;
     const float2* rlo = (rtab && rtab->lo) ? rtab->lo : nullptr;
     const float2* rhi = (rtab && rtab->hi) ? rtab->hi : nullptr;
     const int np = rlo ? rtab->n_pairs : 0;
     const dim3 grid((unsigned) H, (unsigned) T);
     k_q_norm_rope_batch<<<grid, 128, 0, (cudaStream_t) stream>>>(q, q_norm, H, D, rope.n_rot, rope.base, rope.factor,
-                                                                 rope.n_factor, rlo, rhi, np, pos0, eps);
+                                                                 rope.n_factor, rlo, rhi, np, d_args, pos0, eps);
     FCK(cudaGetLastError());
 }
 
 void kv_norm_rope_store_batch(const float* k, const float* v, const float* k_norm, const G4KvLayer& c,
                               const G4Rope& rope, int pos0, int T, bool k_eq_v, float eps, void* stream,
-                              const G4RopeTab* rtab) {
+                              const G4RopeTab* rtab, const G4StepArgs* d_args) {
     if (T <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
     const dim3 grid((unsigned) c.n_kv, (unsigned) T);
     if (k_eq_v) {
         switch (c.type) {
-        case KvType::F32:  k_kv_norm_store_keqv_batch<KvType::F32><<<grid, 128, 0, s>>>(k, c, pos0, eps); break;
-        case KvType::F16:  k_kv_norm_store_keqv_batch<KvType::F16><<<grid, 128, 0, s>>>(k, c, pos0, eps); break;
-        case KvType::Fp8:  k_kv_norm_store_keqv_batch<KvType::Fp8><<<grid, 128, 0, s>>>(k, c, pos0, eps); break;
-        case KvType::Q8_0: k_kv_norm_store_keqv_batch<KvType::Q8_0><<<grid, 128, 0, s>>>(k, c, pos0, eps); break;
+        case KvType::F32:  k_kv_norm_store_keqv_batch<KvType::F32><<<grid, 128, 0, s>>>(k, c, d_args, pos0, eps); break;
+        case KvType::F16:  k_kv_norm_store_keqv_batch<KvType::F16><<<grid, 128, 0, s>>>(k, c, d_args, pos0, eps); break;
+        case KvType::Fp8:  k_kv_norm_store_keqv_batch<KvType::Fp8><<<grid, 128, 0, s>>>(k, c, d_args, pos0, eps); break;
+        case KvType::Q8_0: k_kv_norm_store_keqv_batch<KvType::Q8_0><<<grid, 128, 0, s>>>(k, c, d_args, pos0, eps); break;
         }
     } else {
         const float2* rlo = (rtab && rtab->lo) ? rtab->lo : nullptr;
@@ -2713,19 +2703,19 @@ void kv_norm_rope_store_batch(const float* k, const float* v, const float* k_nor
         switch (c.type) {
         case KvType::F32:
             k_kv_norm_rope_store_swa_batch<KvType::F32><<<grid, 128, 0, s>>>(
-                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, pos0, eps);
+                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, d_args, pos0, eps);
             break;
         case KvType::F16:
             k_kv_norm_rope_store_swa_batch<KvType::F16><<<grid, 128, 0, s>>>(
-                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, pos0, eps);
+                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, d_args, pos0, eps);
             break;
         case KvType::Fp8:
             k_kv_norm_rope_store_swa_batch<KvType::Fp8><<<grid, 128, 0, s>>>(
-                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, pos0, eps);
+                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, d_args, pos0, eps);
             break;
         case KvType::Q8_0:
             k_kv_norm_rope_store_swa_batch<KvType::Q8_0><<<grid, 128, 0, s>>>(
-                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, pos0, eps);
+                k, v, k_norm, c, rope.n_rot, rope.base, rope.factor, rope.n_factor, rlo, rhi, np, d_args, pos0, eps);
             break;
         }
     }
@@ -2781,6 +2771,397 @@ void softcap_and_argmax_batch(float* logits, float cap, int n_vocab, int T, floa
     const cudaStream_t s = (cudaStream_t) stream;
     k_softcap_argmax_stage1_batch<<<dim3(256u, (unsigned) T), 256, 0, s>>>(logits, cap, n_vocab, d_block_val, d_block_idx);
     k_softcap_argmax_stage2_batch<<<(unsigned) T, 256, 0, s>>>(d_block_val, d_block_idx, d_argmax_batch);
+    FCK(cudaGetLastError());
+}
+
+namespace {
+
+__device__ __forceinline__ uint64_t g4_tk_key(float v, int i) {
+    if (!(v == v)) v = -INFINITY;   // NaN sorts last
+    if (v == 0.0f) v = 0.0f;        // -0 ties +0 on the host
+    uint32_t u = __float_as_uint(v);
+    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);   // ascending with v
+    return ((uint64_t) (~u) << 32) | (uint32_t) i;
+}
+
+__global__ void __launch_bounds__(1024) k_g4_topk_chunk(const float* __restrict__ x,
+                                                        const uint64_t* __restrict__ kin,
+                                                        int n, int K, uint64_t* __restrict__ kout) {
+    __shared__ uint64_t s[kTopKChunk];
+    const int base = (int) blockIdx.x * kTopKChunk;
+    for (int i = (int) threadIdx.x; i < kTopKChunk; i += (int) blockDim.x) {
+        const int gi = base + i;
+        s[i] = gi < n ? (x ? g4_tk_key(x[gi], gi) : kin[gi]) : ~0ull;
+    }
+    __syncthreads();
+    for (int k = 2; k <= kTopKChunk; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = (int) threadIdx.x; i < kTopKChunk; i += (int) blockDim.x) {
+                const int l = i ^ j;
+                if (l > i) {
+                    const uint64_t a = s[i], b = s[l];
+                    if ((a > b) == ((i & k) == 0)) {
+                        s[i] = b;
+                        s[l] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int i = (int) threadIdx.x; i < K; i += (int) blockDim.x) {
+        kout[(size_t) blockIdx.x * (size_t) K + (size_t) i] = s[i];
+    }
+}
+
+__global__ void k_g4_gather_f32(const float* __restrict__ x, const int32_t* __restrict__ ids, int n,
+                                float* __restrict__ out) {
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i < n) out[i] = x[ids[i]];
+}
+
+}  // namespace
+
+const uint64_t* topk_row(const float* logits, int n_vocab, int k, uint64_t* d_buf_a, uint64_t* d_buf_b,
+                         const int32_t* d_ids, int n_ids, float* d_vals, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (n_ids > 0 && d_ids && d_vals) {
+        const unsigned g = (unsigned) ((n_ids + 255) / 256);
+        k_g4_gather_f32<<<g, 256, 0, s>>>(logits, d_ids, n_ids, d_vals);
+        FCK(cudaGetLastError());
+    }
+    int cnt = n_vocab;
+    const float* x = logits;
+    const uint64_t* kin = nullptr;
+    uint64_t* out = d_buf_a;
+    for (;;) {
+        const int nb = (cnt + kTopKChunk - 1) / kTopKChunk;
+        k_g4_topk_chunk<<<(unsigned) nb, 1024, 0, s>>>(x, kin, cnt, k, out);
+        FCK(cudaGetLastError());
+        x = nullptr;
+        kin = out;
+        cnt = nb * k;
+        out = (out == d_buf_a) ? d_buf_b : d_buf_a;
+        if (nb == 1) break;
+    }
+    return kin;
+}
+
+// ---- Tier 2: Hybrid GPU-hit + CPU-doorbell cold MoE kernels (100% CUDA-Graph capturable for T = 1..8) -------------
+
+namespace {
+
+__global__ void __launch_bounds__(256) k_route_plan_and_ring(
+    const float* __restrict__ logits, const float* __restrict__ down_scale, const float* __restrict__ he,
+    const uint64_t* __restrict__ d_slot_ptrs_l, const uint8_t* __restrict__ d_is_cold_l,
+    uint32_t* __restrict__ d_cold_hits_l, uint64_t blob_bytes, unsigned long long* __restrict__ d_stats,
+    int layer, int n_expert, int top_k, int T, int N,
+    int32_t* __restrict__ ids, float* __restrict__ wts,
+    int32_t* __restrict__ grp_start, int32_t* __restrict__ n_groups,
+    int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok, uint64_t* __restrict__ eptr,
+    float* __restrict__ x_dev, int32_t* __restrict__ ids_dev,
+    G4MoeBell* __restrict__ bell, uint32_t* __restrict__ d_seq, uint32_t* __restrict__ d_layer_rang) {
+    constexpr int kMaxBatchSel = kMaxVerify * kMaxTopK;
+    const int tid = (int) threadIdx.x;
+    const int tok = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float sh_p[kMaxVerify][kMaxTopK];
+    __shared__ int32_t sh_id[kMaxVerify][kMaxTopK];
+    __shared__ int32_t sh_eid[kMaxBatchSel];
+    __shared__ int32_t sh_dst[kMaxBatchSel];
+    __shared__ int32_t sh_tok[kMaxBatchSel];
+    __shared__ uint32_t sh_off_mask;
+    __shared__ uint32_t sh_ticket;
+    __shared__ uint32_t sh_aborted;
+
+    if (tok < T) {
+        const float* lg = logits + (size_t) tok * (size_t) n_expert;
+        const int i0 = lane;
+        const int i1 = lane + 32;
+        const int i2 = lane + 64;
+        const int i3 = lane + 96;
+        float v0 = i0 < n_expert ? lg[i0] : -INFINITY;
+        float v1 = i1 < n_expert ? lg[i1] : -INFINITY;
+        float v2 = i2 < n_expert ? lg[i2] : -INFINITY;
+        float v3 = i3 < n_expert ? lg[i3] : -INFINITY;
+
+        float mx = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+
+        v0 = i0 < n_expert ? (float) exp((double) (v0 - mx)) : 0.f;
+        v1 = i1 < n_expert ? (float) exp((double) (v1 - mx)) : 0.f;
+        v2 = i2 < n_expert ? (float) exp((double) (v2 - mx)) : 0.f;
+        v3 = i3 < n_expert ? (float) exp((double) (v3 - mx)) : 0.f;
+
+        double sd = ((double) v0 + (double) v1) + ((double) v2 + (double) v3);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sd += __shfl_xor_sync(0xffffffffu, sd, o);
+
+        v0 = i0 < n_expert ? (float) ((double) v0 / sd) : -INFINITY;
+        v1 = i1 < n_expert ? (float) ((double) v1 / sd) : -INFINITY;
+        v2 = i2 < n_expert ? (float) ((double) v2 / sd) : -INFINITY;
+        v3 = i3 < n_expert ? (float) ((double) v3 / sd) : -INFINITY;
+
+        for (int r = 0; r < top_k; ++r) {
+            float bv = v0;
+            int bi = i0;
+            if (v1 > bv || (v1 == bv && i1 < bi)) { bv = v1; bi = i1; }
+            if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
+            if (v3 > bv || (v3 == bv && i3 < bi)) { bv = v3; bi = i3; }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (bi == i0) v0 = -INFINITY;
+            else if (bi == i1) v1 = -INFINITY;
+            else if (bi == i2) v2 = -INFINITY;
+            else if (bi == i3) v3 = -INFINITY;
+            if (lane == 0) {
+                sh_p[tok][r] = bv;
+                sh_id[tok][r] = bi;
+            }
+        }
+        __syncwarp();
+        if (lane == 0) {
+            float ws = 0.f;
+            for (int r = 0; r < top_k; ++r) ws += sh_p[tok][r];
+            const float inv_ws = 1.0f / ws;
+            const int base = tok * top_k;
+            for (int r = 0; r < top_k; ++r) {
+                const int32_t id = sh_id[tok][r];
+                ids[base + r] = id;
+                wts[base + r] = (sh_p[tok][r] * inv_ws) * down_scale[id];
+                sh_eid[base + r] = id;
+                sh_dst[base + r] = base + r;
+                sh_tok[base + r] = tok;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_sel = T * top_k;
+    if (tid == 0) {
+        // Stable insertion sort ascending by expert_id
+        for (int i = 1; i < n_sel; ++i) {
+            const int32_t ke = sh_eid[i];
+            const int32_t kd = sh_dst[i];
+            const int32_t kt = sh_tok[i];
+            int j = i - 1;
+            while (j >= 0 && sh_eid[j] > ke) {
+                sh_eid[j + 1] = sh_eid[j];
+                sh_dst[j + 1] = sh_dst[j];
+                sh_tok[j + 1] = sh_tok[j];
+                --j;
+            }
+            sh_eid[j + 1] = ke;
+            sh_dst[j + 1] = kd;
+            sh_tok[j + 1] = kt;
+        }
+        int g = 0;
+        int ent = 0;
+        uint32_t off_mask = 0u;
+        unsigned long long n_cold = 0;
+        unsigned long long n_cold_groups = 0;
+        for (int i = 0; i < n_sel;) {
+            const int32_t id = sh_eid[i];
+            const uint8_t cold = d_is_cold_l[id];
+            if (!cold) {
+                grp_start[g] = ent;
+                eptr[g] = d_slot_ptrs_l[id];
+                ++g;
+                while (i < n_sel && sh_eid[i] == id) {
+                    ent_dst[ent] = sh_dst[i];
+                    ent_tok[ent] = sh_tok[i];
+                    ++ent;
+                    ++i;
+                }
+            } else {
+                ++n_cold_groups;
+                while (i < n_sel && sh_eid[i] == id) {
+                    off_mask |= (1u << sh_tok[i]);
+                    ++n_cold;
+                    if (d_cold_hits_l) atomicAdd(&d_cold_hits_l[id], 1u);
+                    ++i;
+                }
+            }
+        }
+        grp_start[g] = ent;
+        *n_groups = g;
+        if (d_stats) {
+            d_stats[0] += (unsigned long long) n_sel;
+            d_stats[1] += n_cold;
+            d_stats[2] += n_cold_groups * (unsigned long long) blob_bytes;
+        }
+        sh_off_mask = off_mask;
+        sh_aborted = 0u;
+        sh_ticket = 0u;
+        if (off_mask == 0u) {
+            *d_layer_rang = 0u;
+        } else {
+            const uint32_t ab = *(const volatile uint32_t*) &bell->abort;
+            if (ab != 0u) {
+                sh_aborted = 1u;
+                *d_layer_rang = 0u;
+            } else {
+                uint32_t tk = *d_seq + 1u;
+                if (tk == 0u) tk = 1u;
+                *d_seq = tk;
+                *d_layer_rang = tk;
+                sh_ticket = tk;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (sh_off_mask == 0u || sh_aborted != 0u) return;
+
+    // Copy picks & normalized `he` ONLY for tokens that had at least one cold miss into mapped host memory
+    for (int i = tid; i < n_sel; i += 256) ids_dev[i] = ids[i];
+    for (int t = 0; t < T; ++t) {
+        if ((sh_off_mask >> t) & 1u) {
+            const float* src = he + (size_t) t * (size_t) N;
+            float* dst = x_dev + (size_t) t * (size_t) N;
+            for (int c = tid; c < N; c += 256) dst[c] = src[c];
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        *(volatile uint32_t*) &bell->ticket = sh_ticket;
+        __threadfence_system();
+        *(volatile uint32_t*) &bell->ring = 1u | ((uint32_t) layer << 8) | ((uint32_t) T << 16);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_post_moe_combine_hybrid(
+    const float* __restrict__ x1, const float* __restrict__ dy, const float* __restrict__ ey,
+    const float* __restrict__ ey_cpu_dev, const int32_t* __restrict__ ids, const uint8_t* __restrict__ d_is_cold_l,
+    const float* __restrict__ wts, const float* __restrict__ post_ffw_norm_2,
+    const float* __restrict__ post_ffw_norm, const float* __restrict__ out_scale,
+    G4MoeBell* __restrict__ bell, const uint32_t* __restrict__ d_layer_rang,
+    float* __restrict__ x, int N, int K, float eps) {
+    extern __shared__ float sm[];
+    __shared__ float sh[8];
+    __shared__ float s_inv;
+    __shared__ float sw[kMaxTopK];
+    __shared__ uint8_t s_cold[kMaxTopK];
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int tok = (int) blockIdx.x;
+    const size_t off = (size_t) tok * (size_t) N;
+    const float* x1t = x1 + off;
+    const float* dyt = dy + off;
+    const float* eyt = ey + (size_t) tok * (size_t) K * (size_t) N;
+    const float* ey_cput = ey_cpu_dev + (size_t) tok * (size_t) K * (size_t) N;
+    const int32_t* idst = ids + (size_t) tok * (size_t) K;
+    const float* wtst = wts + (size_t) tok * (size_t) K;
+    float* xt = x + off;
+
+    if (tid < K) {
+        sw[tid] = wtst[tid];
+        s_cold[tid] = d_is_cold_l[idst[tid]];
+    }
+    if (tid == 0) {
+        const uint32_t want = *d_layer_rang;
+        if (want != 0u) {
+            int until_abort = 8;
+            for (;;) {
+                if (--until_abort == 0) {
+                    if (*(const volatile uint32_t*) &bell->abort != 0u) break;
+                    until_abort = 8;
+                }
+                if (*(const volatile uint32_t*) &bell->done == want) {
+                    __threadfence_system();
+                    break;
+                }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+                __nanosleep(64);
+#endif
+            }
+        }
+    }
+    __syncthreads();
+
+    float s_my = 0.f;
+    for (int i = tid; i < N; i += 256) {
+        float acc = 0.f;
+        for (int s = 0; s < K; ++s) {
+            const size_t idx = (size_t) s * (size_t) N + (size_t) i;
+            const float ev = s_cold[s] ? __ldcv(ey_cput + idx) : eyt[idx];
+            acc = fmaf(sw[s], ev, acc);
+        }
+        sm[i] = acc;
+        s_my = fmaf(acc, acc, s_my);
+    }
+    s_my = warp_sum(s_my);
+    if (lane == 0) sh[warp] = s_my;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = lane < 8 ? sh[lane] : 0.f;
+        tot = warp_sum(tot);
+        if (lane == 0) s_inv = rsqrtf(tot / (float) N + eps);
+    }
+    __syncthreads();
+    const float r_my = s_inv;
+
+    float s_y = 0.f;
+    for (int i = tid; i < N; i += 256) {
+        const float v = dyt[i] + sm[i] * r_my * post_ffw_norm_2[i];
+        sm[i] = v;
+        s_y = fmaf(v, v, s_y);
+    }
+    s_y = warp_sum(s_y);
+    if (lane == 0) sh[warp] = s_y;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = lane < 8 ? sh[lane] : 0.f;
+        tot = warp_sum(tot);
+        if (lane == 0) s_inv = rsqrtf(tot / (float) N + eps);
+    }
+    __syncthreads();
+    const float r_y = s_inv;
+    const float osc = out_scale[0];
+    for (int i = tid; i < N; i += 256) {
+        xt[i] = (x1t[i] + sm[i] * r_y * post_ffw_norm[i]) * osc;
+    }
+}
+
+}  // namespace
+
+void route_plan_and_ring(const float* logits, const float* down_scale, const float* he,
+                         const uint64_t* d_slot_ptrs_l, const uint8_t* d_is_cold_l, uint32_t* d_cold_hits_l,
+                         uint64_t blob_bytes, unsigned long long* d_stats, int layer, int n_expert, int top_k,
+                         int T, int N, int32_t* ids, float* wts, int32_t* grp_start, int32_t* n_groups,
+                         int32_t* ent_dst, int32_t* ent_tok, uint64_t* eptr, float* x_dev, int32_t* ids_dev,
+                         G4MoeBell* bell_dev, uint32_t* d_seq, uint32_t* d_layer_rang, void* stream) {
+    if (T <= 0 || T > kMaxVerify) {
+        std::fprintf(stderr, "g4: route_plan_and_ring: invalid T=%d\n", T);
+        std::exit(1);
+    }
+    k_route_plan_and_ring<<<1, 256, 0, (cudaStream_t) stream>>>(
+        logits, down_scale, he, d_slot_ptrs_l, d_is_cold_l, d_cold_hits_l, blob_bytes, d_stats,
+        layer, n_expert, top_k, T, N, ids, wts, grp_start, n_groups, ent_dst, ent_tok, eptr,
+        x_dev, ids_dev, bell_dev, d_seq, d_layer_rang);
+    FCK(cudaGetLastError());
+}
+
+void post_moe_combine_hybrid(const float* x1, const float* dy, const float* ey, const float* ey_cpu_dev,
+                             const int32_t* ids, const uint8_t* d_is_cold_l, const float* wts,
+                             const float* post_ffw_norm_2, const float* post_ffw_norm, const float* out_scale,
+                             G4MoeBell* bell_dev, const uint32_t* d_layer_rang, float* x, int T, int N, int K,
+                             float eps, void* stream) {
+    if (T <= 0) return;
+    k_post_moe_combine_hybrid<<<(unsigned) T, 256, (size_t) N * sizeof(float), (cudaStream_t) stream>>>(
+        x1, dy, ey, ey_cpu_dev, ids, d_is_cold_l, wts, post_ffw_norm_2, post_ffw_norm, out_scale,
+        bell_dev, d_layer_rang, x, N, K, eps);
     FCK(cudaGetLastError());
 }
 

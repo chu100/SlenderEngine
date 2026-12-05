@@ -47,6 +47,7 @@ struct Cli {
     int gpu_exp_layers = -1;
     double host_cap = 0.0;     // <= 0: auto (avail-aware up to 12 GiB on <=36 GiB RAM; min(0.45*avail, 24) GiB on >36 GiB)
     int reserve_mib = 1024;
+    bool reserve_explicit = false;
     bool kv_derive = true;
     bool tier = true;          // G1b-2: per-expert hot/cold placement instead of whole layers
     bool slru = true;          // M4: dynamic SLRU recency tail cache (~10% of arena)
@@ -82,7 +83,10 @@ Cli parse(int argc, char** argv) {
     const std::string hc = arg(argc, argv, "--host-cap");
     if (!hc.empty()) c.host_cap = std::atof(hc.c_str());
     const std::string rm = arg(argc, argv, "--reserve-mib");
-    if (!rm.empty()) c.reserve_mib = std::atoi(rm.c_str());
+    if (!rm.empty()) {
+        c.reserve_mib = std::atoi(rm.c_str());
+        c.reserve_explicit = true;
+    }
     c.kv_derive = arg(argc, argv, "--kv-keys").empty();
     // ---- G1b-2: the tier, the profile and the two fast lanes.  Same names g4_run and g4_test_parity take, so a run
     // that was measured on the tool is reproduced through `strata` without a translation table.  These are switches
@@ -185,6 +189,10 @@ public:
         return row == 0 ? strata::models::gemma4::g4_copy_logits(e_, dst, n)
                         : strata::models::gemma4::g4_copy_logits_row(e_, row, dst, n);
     }
+    bool topk(int row, int k, std::vector<std::pair<int, float>>& cands, const int32_t* ids, int n_ids,
+              std::vector<float>& vals) const override {
+        return strata::models::gemma4::g4_topk(e_, row, k, cands, ids, n_ids, vals);
+    }
     void reset() override {
         strata::models::gemma4::g4_reset(e_);
         held_.clear();
@@ -209,7 +217,7 @@ public:
     int speculate(int, int32_t x, const std::vector<int32_t>&, std::vector<int32_t>& drafts,
                   int32_t* picks, const std::atomic<bool>* cancel,
                   const std::function<int(int)>* sample_row) override {
-        if ((cancel && cancel->load()) || sample_row != nullptr) {
+        if (cancel && cancel->load()) {
             strata::models::gemma4::g4_step(e_, (int) x);
             picks[0] = sample_row ? (int32_t) (*sample_row)(0) : (int32_t) strata::models::gemma4::g4_argmax(e_);
             drafts.clear();
@@ -217,7 +225,12 @@ public:
             return 0;
         }
         int32_t out_toks[16];
-        const int n_emit = strata::models::gemma4::g4_spec_step(e_, (int) x, out_toks, draft_n_ + 1);
+        int n_drafted = 0;
+        auto on_drafts = [&](const int32_t* dt, int nd) {
+            drafts.assign(dt, dt + nd);
+        };
+        const int n_emit = strata::models::gemma4::g4_spec_step_sampled(
+            e_, (int) x, out_toks, draft_n_ + 1, &n_drafted, on_drafts, sample_row, cancel);
         const int n_acc = std::max(0, n_emit - 1);
         drafts.resize((size_t) n_acc);
         for (int i = 0; i < n_acc; ++i) {
@@ -225,7 +238,7 @@ public:
             picks[i] = out_toks[i];
         }
         picks[n_acc] = out_toks[n_acc];
-        skipped_ = 0;
+        skipped_ = draft_n_ - n_drafted;
         return n_acc;
     }
 
@@ -260,7 +273,11 @@ public:
         : e_(e), ctx_(ctx), eos_ids_(std::move(eos_ids)), s_(e), proposals_(e, draft_n, draft_pmin) {
         s_.set_ctx(ctx);
     }
-    ~G4Backend() override { strata::models::gemma4::g4_close(e_); }
+    ~G4Backend() override {
+        const char* st = std::getenv("STRATA_G4_STATS");
+        if (st && st[0] != '\0' && std::atoi(st) != 0) report(stderr);
+        strata::models::gemma4::g4_close(e_);
+    }
 
     const strata::runtime::BackendInfo& info() const override {
         static const strata::runtime::BackendInfo i{"gemma4", "Gemma 4 26B-A4B"};
@@ -288,6 +305,18 @@ public:
         if (strata::models::gemma4::g4_tier_stats(e_, &rho, &picks, &cold, &wire_gib)) {
             std::fprintf(f, "gemma4: tier stats: rho=%.4f (%lld picks, %lld cold, wire=%.2f GiB)\n",
                          rho, picks, cold, wire_gib);
+        }
+        long long c_rings = 0, c_uniq = 0, c_picks = 0;
+        double c_ms = 0.0;
+        int c_workers = 0;
+        if (strata::models::gemma4::g4_cpu_stats(e_, &c_rings, &c_uniq, &c_picks, &c_ms, &c_workers)) {
+            std::fprintf(f, "gemma4: cpu moe stats: workers=%d, rings=%lld, unique_exp=%lld, picks=%lld, cpu_ms=%.1f\n",
+                         c_workers, c_rings, c_uniq, c_picks, c_ms);
+        }
+        unsigned long long bp_scored = 0, bp_surv = 0;
+        if (strata::models::gemma4::g4_bp_head_stats(e_, &bp_scored, &bp_surv) && bp_scored > 0) {
+            std::fprintf(f, "gemma4: bp62 head stats: scored=%llu, survivors=%llu (%.3f%%)\n",
+                         bp_scored, bp_surv, 100.0 * (double) bp_surv / (double) bp_scored);
         }
         long long s_rounds = 0, s_drafted = 0, s_accepted = 0;
         double s_accept_rate = 0.0, s_avg_len = 0.0;
@@ -321,6 +350,7 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.gpu_exp_layers = c.gpu_exp_layers;
     o.host_cap_gib = c.host_cap;
     o.reserve_bytes = (size_t) c.reserve_mib << 20;
+    o.reserve_explicit = c.reserve_explicit;
     o.tier = c.tier;
     o.slru = c.slru;
     o.tier_h = c.tier_h;

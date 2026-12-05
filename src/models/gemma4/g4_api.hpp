@@ -3,8 +3,12 @@
 // forward without the serve loop, and so the arithmetic stays in one place.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "g4_common.hpp"
 #include "g4_kv.hpp"
@@ -20,7 +24,8 @@ struct G4Opts {
     bool kv_derive = true;            // the k_eq_v layers: K derived per read from the one stored cell (no key cache)
     double host_cap_gib = 0.0;        // <= 0: auto (avail-aware up to 12 GiB on <=36 GiB RAM; min(0.45*avail, 24) GiB on >36 GiB)
     int gpu_exp_layers = -1;          // < 0: place by free VRAM; >= 0: the first N layers' experts on the card
-    size_t reserve_bytes = (size_t) 1024 << 20;   // VRAM that must stay free (1 GiB: below it WDDM spilled, 0.30 tok/s)
+    size_t reserve_bytes = (size_t) 1024 << 20;   // VRAM that must stay free (auto-tuned after DXGI clamp unless explicit)
+    bool reserve_explicit = false;                // true when caller explicitly passed --reserve-mib
     // ---- G1b-2: the fast lane, the per-expert tier and the router
     bool tier = true;                 // per-expert hot/cold placement (h from both budgets) instead of whole layers
     bool slru = true;                 // M4: dynamic SLRU recency tail cache (~10% of arena)
@@ -74,6 +79,18 @@ bool g4_has_mtp(const G4Engine* e);
 /// advances `pos` by `n_emit`, and returns `n_emit`.  Falls back transparently to single-token `g4_step`
 /// when no MTP drafter is loaded or speculative decode is not eligible.
 int g4_spec_step(G4Engine* e, int cur_tok, int32_t* out_toks, int max_out);
+/// M6: Sampled (or greedy when `sample_row == nullptr`) speculative decode step.
+/// Calls `on_drafts(draft_toks, n_draft)` BEFORE invoking `sample_row(row)` so callers with history penalties can
+/// include accepted prefix drafts for row `r`.  Writes `out_toks[0..n_emit-1]` (`n_emit = n_acc + 1`), sets
+/// `*out_n_drafted = K_use` when non-null, commits `n_emit` positions, and returns `n_emit`.
+int g4_spec_step_sampled(G4Engine* e, int cur_tok, int32_t* out_toks, int max_out, int* out_n_drafted,
+                         const std::function<void(const int32_t*, int)>& on_drafts,
+                         const std::function<int(int)>* sample_row,
+                         const std::atomic<bool>* cancel);
+/// Fast GPU top-K logits extraction for `Session::topk`: returns `k` highest `(token_id, logit)` pairs (highest
+/// logit first, lowest id on ties) for `row`, plus raw logits of `ids[0..n_ids-1]` into `vals`.
+bool g4_topk(const G4Engine* e, int row, int k, std::vector<std::pair<int, float>>& cands,
+             const int32_t* ids, int n_ids, std::vector<float>& vals);
 /// M6: Speculative decode counters (false when no MTP drafter is loaded or 0 rounds have run).
 bool g4_spec_stats(const G4Engine* e, long long* rounds, long long* drafted, long long* accepted,
                    double* accept_rate, double* avg_len);
@@ -91,6 +108,11 @@ void g4_memory(const G4Engine* e, size_t* free_bytes, size_t* total_bytes, doubl
 /// The tier's measured numbers: the share of the step's expert picks that hit a VRAM slot (`rho`), the pick and cold
 /// counts, and the bytes the cold lane DMAd.  false when no tier is open.
 bool g4_tier_stats(const G4Engine* e, double* rho, long long* picks, long long* cold, double* wire_gib);
+/// Tier 2: CPU cold-expert doorbell stats (false when CPU MoE pool is not active).
+bool g4_cpu_stats(const G4Engine* e, long long* rings, long long* unique_exp, long long* picks,
+                  double* cpu_ms, int* workers);
+/// Tier 2: 4+2+2 FP32 bit-plane LM head Stage-2 survival diagnostics (false when BP head is not active).
+bool g4_bp_head_stats(const G4Engine* e, unsigned long long* scored, unsigned long long* survivors);
 /// The open's tier line (`h`, resident/cold, both footprints); "" without a tier.
 const char* g4_tier_line(const G4Engine* e);
 

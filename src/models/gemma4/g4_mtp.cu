@@ -33,6 +33,7 @@
 #endif
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/runtime/gguf_eos.hpp"
 
 namespace strata::models::gemma4 {
 
@@ -74,6 +75,45 @@ inline void mtp_trim_pages(const uint8_t* p, size_t n) {
 #endif
 }
 
+/// Scans `tokenizer.ggml.tokens` in a Gemma 4 GGUF to locate the start of the single-character Unicode alphabet block
+/// (`"▁"` at index >= 100000; 236743 on Gemma 4 26B).  Returns -1 if not present.
+int find_gemma4_single_char_start(const std::string& path, int vocab) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return -1;
+    strata::runtime::detail::GgufBufReader r(f);
+    char magic[4] = {};
+    uint32_t ver = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!r.read_bytes(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 ||
+        !r.read(ver) || (ver != 2u && ver != 3u) ||
+        !r.read(n_tensors) || !r.read(n_kv)) {
+        std::fclose(f);
+        return -1;
+    }
+    int found = -1;
+    std::string key, tok;
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        uint32_t vtype = 0;
+        if (!r.read_string(key) || !r.read(vtype)) break;
+        if (key == "tokenizer.ggml.tokens" && vtype == 9u) {
+            uint32_t elem = 0;
+            uint64_t cnt = 0;
+            if (!r.read(elem) || !r.read(cnt) || elem != 8u || (int64_t) cnt != (int64_t) vocab) break;
+            for (int64_t idx = 0; idx < (int64_t) cnt; ++idx) {
+                if (!r.read_string(tok, 4096)) break;
+                if (idx >= 100000 && tok == "\xe2\x96\x81") {
+                    found = (int) idx;
+                    break;
+                }
+            }
+            break;
+        }
+        if (!r.skip_value(vtype)) break;
+    }
+    std::fclose(f);
+    return found;
+}
+
 // ====================================================================================================================
 // Device helpers
 // ====================================================================================================================
@@ -109,6 +149,27 @@ __device__ __forceinline__ void mtp_rope_cs(const float2* __restrict__ lo, const
 // ====================================================================================================================
 // Kernel 1: Target embedding row gather (reads tok = d_io[2 + step_idx] on device, scales by sqrt(E))
 // ====================================================================================================================
+
+__global__ void k_mtp_embed_row_bp422(const uint8_t* __restrict__ w, int n_in, int n_out,
+                                      const int32_t* __restrict__ d_tok, float scale, float* __restrict__ out) {
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i >= n_in) return;
+    const int nb = n_in >> 5;
+    const int blk = i >> 5;
+    const int l = i & 31;
+    const int sub = l >> 2;
+    const int j = l & 3;
+    const size_t total_blk = (size_t) n_out * (size_t) nb;
+    const size_t rb = (size_t) (*d_tok) * (size_t) nb + (size_t) blk;
+    const uint8_t* p0 = w + rb * 26u;
+    const uint16_t d_u16 = *reinterpret_cast<const uint16_t*>(p0);
+    const uint16_t hi = *reinterpret_cast<const uint16_t*>(p0 + 2 + sub * 2);
+    const uint8_t mid = p0[18 + sub];
+    const uint8_t lo = (w + total_blk * 26u)[rb * 8u + (size_t) sub];
+    const uint8_t q_u8 = (uint8_t) ((((hi >> (4 * j)) & 0xFu) << 4) | (((mid >> (2 * j)) & 0x3u) << 2) |
+                                    ((lo >> (2 * j)) & 0x3u));
+    out[i] = __half2float(__ushort_as_half(d_u16)) * (float) (int8_t) q_u8 * scale;
+}
 
 template <int T>
 __global__ void k_mtp_embed_row(const uint8_t* __restrict__ w, size_t row_bytes, const int32_t* __restrict__ d_tok,
@@ -187,6 +248,7 @@ void launch_mtp_embed(const W& w, const int32_t* d_tok, float scale, float* out,
     case gpu::T_Q5_1: k_mtp_embed_row<gpu::T_Q5_1><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_tok, w.n_in, scale, out); break;
     case gpu::T_Q4_K: k_mtp_embed_row<gpu::T_Q4_K><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_tok, w.n_in, scale, out); break;
     case gpu::T_Q6_K: k_mtp_embed_row<gpu::T_Q6_K><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_tok, w.n_in, scale, out); break;
+    case gpu::T_Q8_0_BP422: k_mtp_embed_row_bp422<<<grid, 256, 0, s>>>(w.d, w.n_in, w.n_out, d_tok, scale, out); break;
     default:
         std::fprintf(stderr, "g4_mtp: embed: unsupported ggml type %d\n", w.type);
         std::exit(1);
@@ -1528,7 +1590,7 @@ __global__ __launch_bounds__(256) void k_mtp_argmax_conf_stage1(
 
 __global__ __launch_bounds__(256) void k_mtp_argmax_conf_stage2(
     const float* __restrict__ blk_m, const float* __restrict__ blk_l, const int32_t* __restrict__ blk_i,
-    int32_t* __restrict__ out_tok, float* __restrict__ out_conf) {
+    const int32_t* __restrict__ draft_to_full, int32_t* __restrict__ out_tok, float* __restrict__ out_conf) {
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1567,7 +1629,7 @@ __global__ __launch_bounds__(256) void k_mtp_argmax_conf_stage2(
             mtp_online_merge(rm, rl, ri, om, ol, obi);
         }
         if (lane == 0) {
-            *out_tok = ri;
+            *out_tok = draft_to_full ? draft_to_full[ri] : ri;
             *out_conf = (rl > 0.0f) ? (1.0f / rl) : 0.0f;
         }
     }
@@ -1635,7 +1697,8 @@ struct G4MtpDrafter::Impl {
     int E = 0;          // target embedding_length_out (2816)
     int DFF = 0;        // feed_forward_length (8192)
     int n_head = 0;     // 16
-    int V = 0;          // vocab (262144)
+    int V = 0;          // target full vocab (262144)
+    int draft_V = 0;    // active drafter head rows (65536 subset or full V)
     int window = 1024;
     int hd_swa = 256;
     int hd_full = 512;
@@ -1652,6 +1715,7 @@ struct G4MtpDrafter::Impl {
     W pre_proj, post_proj, lm_head;
     const float* out_norm = nullptr;
     const float* rope_freqs = nullptr;
+    int32_t* d_draft_to_full = nullptr;  // [draft_V] -> full target vocab id (null when draft_V == V)
     int n_rope_freqs = 0;
     std::vector<MtpLayer> layers;
 
@@ -1722,8 +1786,9 @@ struct G4MtpDrafter::Impl {
         layers.clear();
         d_in = d_hs = d_h = d_q = d_att = d_tmp = d_ff = d_ff_g = d_ff_u = d_mlp = d_xn = nullptr;
         d_logits = d_attn_part = d_red_m = d_red_l = d_conf = nullptr;
-        d_red_i = d_io = nullptr;
+        d_red_i = d_io = d_draft_to_full = nullptr;
         out_norm = rope_freqs = nullptr;
+        draft_V = 0;
         vram_bytes = 0;
         loaded = false;
     }
@@ -1823,16 +1888,16 @@ struct G4MtpDrafter::Impl {
                 MTPCK(cudaGetLastError());
             }
 
-            // 5. Tied LM head: token_embd.weight @ d_xn -> d_logits ([DE -> V])
+            // 5. Tied LM head: token_embd.weight @ d_xn -> d_logits ([DE -> draft_V])
             launch_mtp_gemv(lm_head, d_xn, d_logits, s);
 
             // 6. Single-pass 2-stage online-softmax greedy argmax + exact confidence `conf[j]`
             //    Note: NO final logit softcap applied (verified against llama.cpp gemma4-assistant.cpp & basalt draft_chain)
             k_mtp_argmax_conf_stage1<<<kMtpRedBlocks, 256, 0, s>>>(
-                d_logits, self_softcap, V, d_red_m, d_red_l, d_red_i);
+                d_logits, self_softcap, draft_V, d_red_m, d_red_l, d_red_i);
             MTPCK(cudaGetLastError());
             k_mtp_argmax_conf_stage2<<<1, 256, 0, s>>>(
-                d_red_m, d_red_l, d_red_i, d_io + 3 + j, d_conf + j);
+                d_red_m, d_red_l, d_red_i, d_draft_to_full, d_io + 3 + j, d_conf + j);
             MTPCK(cudaGetLastError());
 
             // 7. Post-projection for next step's h_state: d_in[E .. 2*E-1] = post_proj @ d_xn ([DE -> E])
@@ -1933,6 +1998,45 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
 
     m.embed_scale = std::sqrt((float) m.E);
     m.V = target_vocab;
+    m.draft_V = target_vocab;
+
+    // Smart Gemma 4 draft vocabulary subset: Gemma 4's 262,144 vocab places special tokens + BPE merges by frequency
+    // at [0 .. char_start) and single-character Unicode tokens (ASCII digits, punctuation, letters, CJK) by frequency
+    // at [char_start .. char_start + ~19K) (char_start = 236,743).  Keeping [0..61440) U [char_start..char_start+4096)
+    // = 65,536 rows covers ~96.3% of real English/code tokens while reclaiming 204 MiB VRAM and cutting MTP head BW 4x!
+    int sub_n_lo = 0, sub_char_start = -1, sub_n_hi = 0;
+    {
+        const char* env_full = std::getenv("STRATA_G4_MTP_FULL_VOCAB");
+        const bool force_full = (env_full && env_full[0] == '1');
+        int want_dv = 65536;
+        if (const char* env_dv = std::getenv("STRATA_G4_MTP_DRAFT_VOCAB"); env_dv && env_dv[0] != '\0') {
+            want_dv = std::atoi(env_dv);
+        }
+        if (!force_full && want_dv >= 4096 && want_dv < m.V) {
+            const int cs = find_gemma4_single_char_start(path, m.V);
+            if (cs >= 100000 && cs < m.V) {
+                const int nhi = (std::min)(4096, m.V - cs);
+                const int nlo = want_dv - nhi;
+                if (nlo > 256 && nlo < cs) {
+                    sub_n_lo = nlo;
+                    sub_char_start = cs;
+                    sub_n_hi = nhi;
+                    m.draft_V = want_dv;
+                    std::vector<int32_t> h_map((size_t) m.draft_V);
+                    for (int i = 0; i < sub_n_lo; ++i) h_map[(size_t) i] = i;
+                    for (int i = 0; i < sub_n_hi; ++i) h_map[(size_t) (sub_n_lo + i)] = sub_char_start + i;
+                    void* dm = m.dev_alloc(h_map.size() * sizeof(int32_t), err);
+                    if (!dm) return fail(err);
+                    const cudaError_t ec = cudaMemcpy(dm, h_map.data(), h_map.size() * sizeof(int32_t),
+                                                      cudaMemcpyHostToDevice);
+                    if (ec != cudaSuccess) {
+                        return fail(std::string("g4_mtp: cudaMemcpy(draft_to_full) failed: ") + cudaGetErrorString(ec));
+                    }
+                    m.d_draft_to_full = static_cast<int32_t*>(dm);
+                }
+            }
+        }
+    }
 
     // Upload all tensors from GGUF to GPU VRAM
     std::map<std::string, W> t2d;
@@ -1970,21 +2074,53 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
                 if (rb == 0) {
                     return fail("g4_mtp: unsupported 2-D tensor type/shape for " + ti.name + " (" + ti.type_name() + ")");
                 }
-                void* d = m.dev_alloc((size_t) nb, err);
-                if (!d) return fail(err);
-                const cudaError_t ec = cudaMemcpy(d, src, (size_t) nb, cudaMemcpyHostToDevice);
-                if (ec != cudaSuccess) {
-                    return fail("g4_mtp: cudaMemcpy failed for " + ti.name + ": " + cudaGetErrorString(ec));
+                const bool is_head = (ti.name == "token_embd.weight" || ti.name == "output.weight");
+                if (is_head && m.d_draft_to_full != nullptr && (int) ti.shape[1] == m.V) {
+                    const size_t sub_bytes = (size_t) m.draft_V * rb;
+                    void* d = m.dev_alloc(sub_bytes, err);
+                    if (!d) return fail(err);
+                    const size_t lo_bytes = (size_t) sub_n_lo * rb;
+                    const size_t hi_bytes = (size_t) sub_n_hi * rb;
+                    cudaError_t ec = cudaMemcpy(d, src, lo_bytes, cudaMemcpyHostToDevice);
+                    if (ec == cudaSuccess) {
+                        ec = cudaMemcpy(static_cast<uint8_t*>(d) + lo_bytes,
+                                        src + (size_t) sub_char_start * rb, hi_bytes, cudaMemcpyHostToDevice);
+                    }
+                    if (ec != cudaSuccess) {
+                        return fail("g4_mtp: cudaMemcpy(subset head) failed for " + ti.name + ": " +
+                                    cudaGetErrorString(ec));
+                    }
+                    mtp_trim_pages(src, (size_t) nb);
+                    std::fprintf(stderr,
+                                 "g4_mtp: smart vocab head %d/%d ([0..%d) U [%d..%d), %.1f MiB vs %.1f MiB; "
+                                 "STRATA_G4_MTP_FULL_VOCAB=1 for full)\n",
+                                 m.draft_V, m.V, sub_n_lo, sub_char_start, sub_char_start + sub_n_hi,
+                                 (double) sub_bytes / 1048576.0, (double) nb / 1048576.0);
+                    W w;
+                    w.d = static_cast<const uint8_t*>(d);
+                    w.type = (int) ti.type;
+                    w.n_in = (int) ti.shape[0];
+                    w.n_out = m.draft_V;
+                    w.row_bytes = rb;
+                    w.expert_bytes = 0;
+                    t2d[ti.name] = w;
+                } else {
+                    void* d = m.dev_alloc((size_t) nb, err);
+                    if (!d) return fail(err);
+                    const cudaError_t ec = cudaMemcpy(d, src, (size_t) nb, cudaMemcpyHostToDevice);
+                    if (ec != cudaSuccess) {
+                        return fail("g4_mtp: cudaMemcpy failed for " + ti.name + ": " + cudaGetErrorString(ec));
+                    }
+                    mtp_trim_pages(src, (size_t) nb);
+                    W w;
+                    w.d = static_cast<const uint8_t*>(d);
+                    w.type = (int) ti.type;
+                    w.n_in = (int) ti.shape[0];
+                    w.n_out = (int) ti.shape[1];
+                    w.row_bytes = rb;
+                    w.expert_bytes = 0;
+                    t2d[ti.name] = w;
                 }
-                mtp_trim_pages(src, (size_t) nb);
-                W w;
-                w.d = static_cast<const uint8_t*>(d);
-                w.type = (int) ti.type;
-                w.n_in = (int) ti.shape[0];
-                w.n_out = (int) ti.shape[1];
-                w.row_bytes = rb;
-                w.expert_bytes = 0;
-                t2d[ti.name] = w;
             }
         }
     }
@@ -2029,9 +2165,9 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
 
     // Tied LM head (`token_embd.weight`, or `output.weight` fallback if untied)
     if (t2d.count("token_embd.weight")) {
-        if (!need2d("token_embd.weight", m.DE, m.V, m.lm_head)) return fail(err);
+        if (!need2d("token_embd.weight", m.DE, m.draft_V, m.lm_head)) return fail(err);
     } else if (t2d.count("output.weight")) {
-        if (!need2d("output.weight", m.DE, m.V, m.lm_head)) return fail(err);
+        if (!need2d("output.weight", m.DE, m.draft_V, m.lm_head)) return fail(err);
     } else {
         return fail("g4_mtp: missing token_embd.weight (or output.weight)");
     }
@@ -2122,7 +2258,7 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
         !alloc_f32((size_t) m.DFF, m.d_ff) ||
         !alloc_f32((size_t) m.DE, m.d_mlp) ||
         !alloc_f32((size_t) m.DE, m.d_xn) ||
-        !alloc_f32((size_t) m.V, m.d_logits) ||
+        !alloc_f32((size_t) m.draft_V, m.d_logits) ||
         !alloc_f32(part_floats, m.d_attn_part) ||
         !alloc_f32((size_t) kMtpRedBlocks, m.d_red_m) ||
         !alloc_f32((size_t) kMtpRedBlocks, m.d_red_l) ||

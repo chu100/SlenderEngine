@@ -731,7 +731,7 @@ private:
         }
         // TD0 (STRATA_Q36_HOST_TIMING=1): the host part of a token, timed
         static const bool host_timing = std::getenv("STRATA_Q36_HOST_TIMING") != nullptr;
-        static const bool gpu_topk = [] { const char* v = std::getenv("STRATA_Q36_GPU_TOPK"); return v && v[0] == '1'; }();
+        static const bool gpu_topk = [] { const char* v = std::getenv("STRATA_Q36_GPU_TOPK"); return !(v && v[0] == '0'); }();
         double tm_wait = 0, tm_copy = 0, tm_samp = 0, tm_emit = 0, tm_proc = 0;
         double w0_copy = 0, w0_samp = 0;   // (W0: the speculative path's draws)
         long long tm_n = 0, tm_gpu = 0;
@@ -805,7 +805,7 @@ private:
                         for (int i = 0; i < r; ++i) h2.push_back(drafts[(size_t) i]);
                         const auto w0t0 = Clock::now();
                         int pk = -1;   // WS1 (STRATA_Q36_SPEC_TOPK=1): the row's draw from the device's candidates
-                        static const bool spec_topk = [] { const char* v = std::getenv("STRATA_Q36_SPEC_TOPK"); return v && v[0] == '1'; }();
+                        static const bool spec_topk = [] { const char* v = std::getenv("STRATA_Q36_SPEC_TOPK"); return !(v && v[0] == '0'); }();
                         if (spec_topk && sample_gpu(ss, smp, h2, rng, pk, r)) {
                             w0_copy += ms_since(w0t0);
                             return pk;

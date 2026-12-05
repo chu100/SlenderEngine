@@ -3,6 +3,7 @@
 // "prompt N tokens in ..." summary, so a run's output is comparable across the move.
 #include "strata/runtime/driver.hpp"
 #include "strata/runtime/gguf_eos.hpp"
+#include "strata/runtime/serve.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -58,21 +59,45 @@ int run_bench(ModelBackend& be, int bench_pp, int bench_tg) {
     NoopSink sink;
     Session* s = be.session(0);
     if (!s) { std::fprintf(stderr, "strata-q36: the backend has no session\n"); return 1; }
+    ProposalHooks* prop = be.proposals();
+    const bool use_spec = prop != nullptr && prop->drafts() > 0;
+    const int spec_drafts = use_spec ? prop->drafts() : 0;
     std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
     std::mt19937 rng(1234);
     for (auto& t : toks) t = (int32_t) (rng() % 200000u);
+    std::vector<int32_t> fix, drafts;
+    std::vector<int32_t> picks((size_t) std::max(16, spec_drafts + 2), 0);
     for (int rep = 0; rep < 3; ++rep) {
         be.reset_all();
+        fix.clear();
+        drafts.clear();
         const auto t0 = std::chrono::steady_clock::now();
         s->prefill(toks.data(), (int64_t) toks.size(), sink);
         be.sync();
         const double pp_ms = ms_since(t0);
         const auto t1 = std::chrono::steady_clock::now();
-        int nx = s->pick(0);
-        for (int i = 0; i < bench_tg; ++i) {
-            const Row r{0, {nx, 0}, 1};
-            s->step(&r, 1);
-            nx = s->pick(0);
+        int32_t nx = s->pick(0);
+        const int64_t cap = s->capacity();
+        int i = 0;
+        while (i < bench_tg) {
+            if (use_spec && (bench_tg - i) >= spec_drafts + 1 &&
+                (cap <= 0 || s->position() + spec_drafts + 1 <= cap)) {
+                const int a = prop->speculate(0, nx, fix, drafts, picks.data(), nullptr, nullptr);
+                const int adv = std::max(0, a) + 1;
+                i += adv;
+                if (a > 0 && (size_t) a <= drafts.size()) {
+                    fix.assign(drafts.begin(), drafts.begin() + a);
+                } else {
+                    fix.clear();
+                }
+                nx = picks[(size_t) std::max(0, a)];
+            } else {
+                const Row r{0, {nx, 0}, 1};
+                s->step(&r, 1);
+                nx = s->pick(0);
+                fix.clear();
+                ++i;
+            }
         }
         be.sync();
         const double tg_ms = ms_since(t1);
@@ -112,21 +137,63 @@ int run_tokens(ModelBackend& be, std::string tokens, std::string force, std::str
     }
     const double pp_ms = ms_since(t0);
     const auto t1 = std::chrono::steady_clock::now();
-    for (int i = 0; i < n_gen; ++i) {
-        const int a = (int) s->pick(0);
-        gen.push_back(a);
-        if (ff) {
-            s->logits(0, lg.data(), (int64_t) lg.size());
-            std::fwrite(lg.data(), 4, lg.size(), ff);
+    ProposalHooks* prop = be.proposals();
+    const bool use_spec = prop != nullptr && prop->drafts() > 0 && forced.empty() && ff == nullptr;
+    if (use_spec) {
+        const int spec_drafts = prop->drafts();
+        const int64_t cap = s->capacity();
+        std::vector<int32_t> fix, drafts;
+        std::vector<int32_t> picks((size_t) std::max(16, spec_drafts + 2), 0);
+        int32_t nx = s->pick(0);
+        while ((int) gen.size() < n_gen) {
+            gen.push_back(nx);
+            if (is_eos(nx) || (int) gen.size() >= n_gen) break;
+            const int rem = n_gen - (int) gen.size();
+            if (rem >= 2 && (cap <= 0 || s->position() + spec_drafts + 1 <= cap)) {
+                const int a = prop->speculate(0, nx, fix, drafts, picks.data(), nullptr, nullptr);
+                bool done = false;
+                for (int k = 0; k < a && k < (int) drafts.size(); ++k) {
+                    gen.push_back(drafts[(size_t) k]);
+                    if (is_eos(drafts[(size_t) k]) || (int) gen.size() >= n_gen) {
+                        done = true;
+                        break;
+                    }
+                }
+                if (done) break;
+                if (a > 0 && (size_t) a <= drafts.size()) {
+                    fix.assign(drafts.begin(), drafts.begin() + a);
+                } else {
+                    fix.clear();
+                }
+                nx = picks[(size_t) std::max(0, a)];
+            } else {
+                const Row r{0, {nx, 0}, 1};
+                if (!s->step(&r, 1)) {
+                    std::fprintf(stderr, "strata-q36: the decode step failed\n");
+                    if (ff) std::fclose(ff);
+                    return 1;
+                }
+                fix.clear();
+                nx = s->pick(0);
+            }
         }
-        if (is_eos((int32_t) a)) break;
-        if (i + 1 == n_gen) break;
-        const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : (int32_t) a;
-        const Row r{0, {nx, 0}, 1};
-        if (!s->step(&r, 1)) {
-            std::fprintf(stderr, "strata-q36: the decode step failed\n");
-            if (ff) std::fclose(ff);
-            return 1;
+    } else {
+        for (int i = 0; i < n_gen; ++i) {
+            const int a = (int) s->pick(0);
+            gen.push_back(a);
+            if (ff) {
+                s->logits(0, lg.data(), (int64_t) lg.size());
+                std::fwrite(lg.data(), 4, lg.size(), ff);
+            }
+            if (is_eos((int32_t) a)) break;
+            if (i + 1 == n_gen) break;
+            const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : (int32_t) a;
+            const Row r{0, {nx, 0}, 1};
+            if (!s->step(&r, 1)) {
+                std::fprintf(stderr, "strata-q36: the decode step failed\n");
+                if (ff) std::fclose(ff);
+                return 1;
+            }
         }
     }
     if (ff) std::fclose(ff);

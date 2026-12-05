@@ -222,6 +222,27 @@ __global__ void k_act_q8(const float* x, size_t stride, int n, float* out) {
     out[(size_t) sel * n + blk * 32 + l] = q * d;
 }
 
+__global__ void k_row_bp422(const uint8_t* __restrict__ w, int n_in, int n_out, int tok, float scale,
+                            float* __restrict__ out) {
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i >= n_in) return;
+    const int nb = n_in >> 5;
+    const int blk = i >> 5;
+    const int l = i & 31;
+    const int sub = l >> 2;
+    const int j = l & 3;
+    const size_t total_blk = (size_t) n_out * (size_t) nb;
+    const size_t rb = (size_t) tok * (size_t) nb + (size_t) blk;
+    const uint8_t* p0 = w + rb * 26u;
+    const uint16_t d_u16 = *reinterpret_cast<const uint16_t*>(p0);
+    const uint16_t hi = *reinterpret_cast<const uint16_t*>(p0 + 2 + sub * 2);
+    const uint8_t mid = p0[18 + sub];
+    const uint8_t lo = (w + total_blk * 26u)[rb * 8u + (size_t) sub];
+    const uint8_t q_u8 = (uint8_t) ((((hi >> (4 * j)) & 0xFu) << 4) | (((mid >> (2 * j)) & 0x3u) << 2) |
+                                    ((lo >> (2 * j)) & 0x3u));
+    out[i] = __half2float(__ushort_as_half(d_u16)) * (float) (int8_t) q_u8 * scale;
+}
+
 }  // namespace
 
 void rms(const float* x, const float* w, float* y, int n, int groups, float eps) {
@@ -236,6 +257,7 @@ void embed_row(const W& w, int tok, float scale, float* out) {
     case 12: k_row<12><<<4, 128>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
     case 30: k_row<30><<<4, 128>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
     case 1: k_row<1><<<4, 128>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
+    case T_Q8_0_BP422: k_row_bp422<<<(unsigned) ((w.n_in + 255) / 256), 256>>>(w.d, w.n_in, w.n_out, tok, scale, out); break;
     default: std::fprintf(stderr, "g4: token_embd type %d has no row reader\n", w.type); std::exit(1);
     }
     G4CK(cudaGetLastError());
@@ -304,6 +326,27 @@ void resid_scale(const float* x1, const float* r, const float* scale, float* x, 
 void softcap(float* x, float cap, int n) {
     k_softcap<<<(n + 255) / 256, 256>>>(x, cap, n);
     G4CK(cudaGetLastError());
+}
+
+__global__ void k_row_bp422(const uint8_t* __restrict__ w, int n_in, int n_out, int tok, float scale,
+                            float* __restrict__ out) {
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i >= n_in) return;
+    const int nb = n_in >> 5;
+    const int blk = i >> 5;
+    const int l = i & 31;
+    const int sub = l >> 2;
+    const int j = l & 3;
+    const size_t total_blk = (size_t) n_out * (size_t) nb;
+    const size_t rb = (size_t) tok * (size_t) nb + (size_t) blk;
+    const uint8_t* p0 = w + rb * 26u;
+    const uint16_t d_u16 = *reinterpret_cast<const uint16_t*>(p0);
+    const uint16_t hi = *reinterpret_cast<const uint16_t*>(p0 + 2 + sub * 2);
+    const uint8_t mid = p0[18 + sub];
+    const uint8_t lo = (w + total_blk * 26u)[rb * 8u + (size_t) sub];
+    const uint8_t q_u8 = (uint8_t) ((((hi >> (4 * j)) & 0xFu) << 4) | (((mid >> (2 * j)) & 0x3u) << 2) |
+                                    ((lo >> (2 * j)) & 0x3u));
+    out[i] = __half2float(__ushort_as_half(d_u16)) * (float) (int8_t) q_u8 * scale;
 }
 
 }  // namespace strata::models::gemma4::gpu

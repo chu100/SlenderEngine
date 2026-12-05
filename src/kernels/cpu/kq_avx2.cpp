@@ -692,7 +692,7 @@ inline int tile_size_for(int type) {
                                                                                                                          \
     /* Dedicated NT == 1 row loops: hoist the format switch outside the row loop so per-row constants stay in            \
        registers and prefetch only r + 2 (capped cleanly at 6 lines/stream for gate/up, 8 lines for down). */            \
-    template <typename Block, int QK, void (*Dot1)(const Block*, int, const void* const*, float*)>                       \
+    template <typename Block, int QK, void (*Dot1)(const Block*, int, const void* const*, float*), int Act = 0>          \
     FN_ATTR void gu_rows_one_t(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,         \
                                float* ff0, int r0, int r1) {                                                             \
         const int nb = n / QK;                                                                                           \
@@ -706,7 +706,11 @@ inline int tile_size_for(int type) {
             Dot1((const Block*) (blob + (size_t) r * gu_row), nb, act, &g);                                              \
             if (r + 2 < r1) prefetch_row_lines(blob + up_off + (size_t) (r + 2) * gu_row, gu_row, 6);                    \
             Dot1((const Block*) (blob + up_off + (size_t) r * gu_row), nb, act, &u);                                     \
-            ff0[r] = (g / (1.f + std::exp(-g))) * u;                                                                     \
+            if constexpr (Act == 1) {                                                                                    \
+                ff0[r] = 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * g * (1.0f + 0.044715f * g * g))) * u;        \
+            } else {                                                                                                     \
+                ff0[r] = (g / (1.f + std::exp(-g))) * u;                                                                 \
+            }                                                                                                            \
         }                                                                                                                \
     }                                                                                                                    \
                                                                                                                          \
@@ -723,20 +727,21 @@ inline int tile_size_for(int type) {
         }                                                                                                                \
     }                                                                                                                    \
                                                                                                                          \
-    STRATA_KQ_NOINLINE FN_ATTR void gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,          \
-                                            const void* const* act, int nt, float* const* ff, int r0, int r1) {          \
+    template <int Act>                                                                                                   \
+    STRATA_KQ_NOINLINE FN_ATTR void gu_rows_act(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,      \
+                                                const void* const* act, int nt, float* const* ff, int r0, int r1) {      \
         if (nt == 1) {                                                                                                   \
             switch (type) {                                                                                              \
-                case 12: gu_rows_one_t<block_q4_K, QK_K, q4k_dot<1>>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 13: gu_rows_one_t<block_q5_K, QK_K, q5k_dot<1>>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 14: gu_rows_one_t<block_q6_K, QK_K, q6k_dot<1>>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 10: gu_rows_one_t<block_q2_K, QK_K, q2k_dot<1>>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 11: gu_rows_one_t<block_q3_K, QK_K, q3k_dot<1>>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 2: gu_rows_one_t<block_q4_0, QK4_0, q4_0_dot<1>>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 3: gu_rows_one_t<block_q4_1, QK4_1, q4_1_dot<1>>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 6: gu_rows_one_t<block_q5_0, QK5_0, q5_0_dot<1>>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 7: gu_rows_one_t<block_q5_1, QK5_1, q5_1_dot<1>>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 8: gu_rows_one_t<block_q8_0, QK8_0, q8_0_dot<1>>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
+                case 12: gu_rows_one_t<block_q4_K, QK_K, q4k_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
+                case 13: gu_rows_one_t<block_q5_K, QK_K, q5k_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
+                case 14: gu_rows_one_t<block_q6_K, QK_K, q6k_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
+                case 10: gu_rows_one_t<block_q2_K, QK_K, q2k_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
+                case 11: gu_rows_one_t<block_q3_K, QK_K, q3k_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
+                case 2: gu_rows_one_t<block_q4_0, QK4_0, q4_0_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
+                case 3: gu_rows_one_t<block_q4_1, QK4_1, q4_1_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
+                case 6: gu_rows_one_t<block_q5_0, QK5_0, q5_0_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
+                case 7: gu_rows_one_t<block_q5_1, QK5_1, q5_1_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
+                case 8: gu_rows_one_t<block_q8_0, QK8_0, q8_0_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
                 default: return;                                                                                         \
             }                                                                                                            \
         }                                                                                                                \
@@ -754,10 +759,26 @@ inline int tile_size_for(int type) {
                 dot_row_tile(type, blob + (size_t) r * gu_row, n, act + t0, k, g);                                       \
                 if (t0 == 0 && r + 2 < r1) prefetch_row_lines(blob + up_off + (size_t) (r + 2) * gu_row, gu_row, 6);     \
                 dot_row_tile(type, blob + up_off + (size_t) r * gu_row, n, act + t0, k, u);                              \
-                /* native_gu_rows' own SwiGLU expression: the same bits as the per-token ggml path */                    \
-                for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];                     \
+                if constexpr (Act == 1) {                                                                                \
+                    for (int t = 0; t < k; ++t)                                                                          \
+                        ff[t0 + t][r] = 0.5f * g[t] *                                                                    \
+                            (1.0f + std::tanh(0.7978845608028654f * g[t] * (1.0f + 0.044715f * g[t] * g[t]))) * u[t];    \
+                } else {                                                                                                 \
+                    /* native_gu_rows' own SwiGLU expression: the same bits as the per-token ggml path */                \
+                    for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];                 \
+                }                                                                                                        \
             }                                                                                                            \
         }                                                                                                                \
+    }                                                                                                                    \
+                                                                                                                         \
+    STRATA_KQ_NOINLINE FN_ATTR void gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,          \
+                                            const void* const* act, int nt, float* const* ff, int r0, int r1) {          \
+        gu_rows_act<0>(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);                                              \
+    }                                                                                                                    \
+                                                                                                                         \
+    STRATA_KQ_NOINLINE FN_ATTR void gu_rows_geglu(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,    \
+                                                  const void* const* act, int nt, float* const* ff, int r0, int r1) {    \
+        gu_rows_act<1>(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);                                              \
     }                                                                                                                    \
                                                                                                                          \
     STRATA_KQ_NOINLINE FN_ATTR void rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,    \
@@ -877,6 +898,17 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
     }
 #endif
     plain::gu_rows(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+}
+
+void kq256_gu_rows_geglu(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                         int nt, float* const* ff, int r0, int r1) {
+#if STRATA_AVXVNNI
+    if (vnni_on()) {
+        vnni::gu_rows_geglu(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+        return;
+    }
+#endif
+    plain::gu_rows_geglu(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
 }
 
 void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
