@@ -770,18 +770,23 @@ function startDockPoll() {
   const poll = async () => {
     if (!busy) return;
     try {
-      const r = await fetch("status", {headers: headers(), cache: "no-store"});
+      const r = await fetch("metrics", {headers: headers(), cache: "no-store"});
       if (r.ok) {
-        const s = await r.json();
-        if (s && s.busy) {
-          if (typeof s.tokens_per_s === "number" && s.tokens_per_s > 0) liveDecodeTokS = s.tokens_per_s;
-          else if (typeof s.tokens_per_s_mean === "number" && s.tokens_per_s_mean > 0) liveDecodeTokS = s.tokens_per_s_mean;
-          if (typeof s.generated === "number" && s.generated >= 0) liveGenTokens = s.generated;
+        const m = await r.json();
+        const lv = m && m.live;
+        if (lv && lv.state && lv.state !== "idle") {
+          if (typeof lv.tok_s === "number" && lv.tok_s > 0) liveDecodeTokS = lv.tok_s;
+          else if (typeof lv.tok_s_mean === "number" && lv.tok_s_mean > 0) liveDecodeTokS = lv.tok_s_mean;
+          if (typeof lv.generated === "number" && lv.generated >= 0) liveGenTokens = lv.generated;
+          if (typeof lv.prompt_tokens === "number" && lv.prompt_tokens > 0 && chat) {
+            chat.ctx = {tokens: lv.prompt_tokens};
+          }
           renderDockStats();
         }
       }
     } catch (e) { /* ignore transient poll errors */ }
   };
+  poll();
   liveStatusTimer = setInterval(poll, 500);
 }
 function stopDockPoll() {

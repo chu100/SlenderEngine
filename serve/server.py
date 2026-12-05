@@ -8393,10 +8393,16 @@ def make_handler(svc: Service):
                 if not self._authorized():                  # #212: it shows the end of the last answer
                     return
                 with svc.status_lock:
-                    s = dict(svc.status)
+                    if svc.live_reqs:
+                        s = dict(next(reversed(svc.live_reqs.values()))[0])
+                        s["busy"] = True
+                        s["queued"] = svc.status.get("queued", 0)
+                    else:
+                        s = dict(svc.status)
                 now = time.time()
                 if s.get("busy"):
-                    s["elapsed_s"] = round(now - s["started"], 1)
+                    if s.get("started"):
+                        s["elapsed_s"] = round(now - s["started"], 1)
                     if s.get("first_token"):
                         s["tokens_per_s"] = round(svc._tok_s(), 1)
                         s["tokens_per_s_mean"] = round(svc._tok_s_mean(), 1)
