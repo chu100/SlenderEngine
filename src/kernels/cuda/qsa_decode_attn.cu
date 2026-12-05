@@ -1226,8 +1226,9 @@ int attn_merge_v2() {
 }
 
 // Queue 6.15 + 8.6: 8-warp split-KV heuristic (CHUNK=32 / 256 threads when base_programs = n_q * n_head_kv <= 24).
-// Default ON on sm_120 OR any cc >= 80 CUDA card with >= 80 SMs (RTX 3090 82 SMs, A6000 84, A100 108, RTX 4090 128,
-// H100, RTX 5080/5090); STRATA_QSA_SM120_8W=0 opts out, =1 enables on any CUDA card; off on HIP.
+// Default ON on sm_120, any cc >= 89 CUDA card with >= 48 SMs (RTX 4070 Super 56, RTX 4070 Ti 60, RTX 4080 76,
+// RTX 4090 128, H100, GB10 48), or any cc >= 80 CUDA card with >= 80 SMs (RTX 3090 82, A6000 84, A100 108);
+// STRATA_QSA_SM120_8W=0 opts out, =1 enables on any CUDA card; off on HIP.
 bool sm120_8w_on() {
 #if defined(__HIPCC__)
     return false;
@@ -1248,7 +1249,7 @@ bool sm120_8w_on() {
                         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
         const int cc = ok ? 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr) : 0;
-        per_dev[dev] = (ok && (strata::is_sm120(maj, mnr) || (cc >= 80 && sms >= 80))) ? 2 : 1;
+        per_dev[dev] = (ok && (strata::is_sm120(maj, mnr) || (cc >= 80 && sms >= 80) || (cc >= 89 && sms >= 48))) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #endif

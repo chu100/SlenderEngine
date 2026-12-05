@@ -1787,7 +1787,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const bool gprio = false;   // (HIP: the default priority, as make_stream's below)
 #endif
     const int gp_mid = gprio ? (gp_lo + gp_hi) / 2 : 0;
-    if (gprio) std::fprintf(stderr, "strata verify: STRATA_GRAPH_PRIO: stream priorities side %d, cs / side2 %d, shared expert %d\n",
+    if (gprio) std::fprintf(stderr, "strata verify: STRATA_GRAPH_PRIO: stream priorities side / pcie %d, cs / side2 %d, shared expert %d\n",
                             gp_hi, gp_mid, gp_lo);
     // STRATA_PIPED_CONCURRENT=1 (opt-in): a prompt can run on the same GPU while the batch windows run, so the windows'
     // streams get the device's highest priority (HIP: the default priority, as the drafter's)
@@ -1838,8 +1838,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11000
-    // Queue 13 L2 cache residency control (sm_80+): pin contiguous GDN state in persisting L2 and mark non-pinned
-    // traffic (cold MoE/dense weights) as streaming/evict-first in L2 without disabling L1 cache reuse.
+    // Queue 13 L2 cache residency control (sm_80+): pin contiguous GDN state in persisting L2 while keeping normal
+    // L2 caching for non-pinned traffic (staging_ PCIe blobs, activations, KV, and multi-token weights).
     // Best-effort hint: never fail init on unsupported driver/device configs; STRATA_L2_PIN=0 disables.
     if (l2_pin_on() && ext_stream_ == nullptr && ss.gdn_state != nullptr && ss.gdn_alloc > 0) {
         cudaDeviceProp l2p{};
@@ -1858,7 +1858,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                     l2attr.accessPolicyWindow.num_bytes = pin_bytes;
                     l2attr.accessPolicyWindow.hitRatio = 1.0f;
                     l2attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-                    l2attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+                    l2attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
                     if (cudaStreamSetAttribute(cs_, cudaStreamAttributeAccessPolicyWindow, &l2attr) == cudaSuccess) {
                         std::fprintf(stderr,
                                      "strata verify: L2 cache pinning %.1f MiB of %.1f MiB GDN state "
@@ -1889,7 +1889,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         (void) cudaGetLastError();
         sm_count_ = 32;
     }
-    if (cudaStreamCreateWithFlags(&pcie_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+    if ((gprio ? make_stream(&pcie_cs_, gp_hi) : cudaStreamCreateWithFlags(&pcie_cs_, cudaStreamNonBlocking)) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_pcie_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_pcie_join_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_la_done_[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -2026,7 +2026,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
+    // gdn_step_norm_multi_kernel<..., false, true> supports simultaneous state commit (n_keep) and xq write (STRATA_QFUSE=1).
+    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && one_token_self_commit();   // see Verifier::commit_enqueue
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
     const int side_mixer_mode = g_side_mixer();
@@ -2053,11 +2054,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
     if (!batch_rec_) groups_[T] = G;
-    // Programmatic dependent launch (pdl.hpp; sm_90+, STRATA_PDL default ON on sm_120, STRATA_PDL=0 disables):
+    // Programmatic dependent launch (pdl.hpp; sm_90+, STRATA_PDL auto ON for all-resident sm_120 graphs, STRATA_PDL=0/1 overrides):
     // the window's dense/MoE/combine kernels overlap tail retirement and launch latency with weight/LUT setup before
     // pdl_wait().  Only launches whose graph predecessors are all kernels receive programmatic edges; 0-ULP identical.
+    // Auto mode restricts PDL to all-resident graphs (ar_on()) so partial-VRAM doorbell graphs avoid the doorbell regression.
     const bool pdl_win_on = G == 1 && pdl_enabled() &&
-                            (pdl_env_mode() == 1 || std::getenv("STRATA_DF_PDL") != nullptr || !batch_rec_);
+                            (pdl_env_mode() == 1 || std::getenv("STRATA_DF_PDL") != nullptr || (!batch_rec_ && ar_on()));
     struct PdlScope {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
@@ -3339,21 +3341,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
                               (uint32_t) ((l - lb_) * G + grp + 1), cs);
+            const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
 #if defined(STRATA_USE_HIP)
             if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
                 doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, ring, cs);
             else
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
             // whatever the device's residency table says (pipelined windows)
-            if (remote_opt_ || always_publish_)
+            if (remote_opt_ || always_publish_) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
+                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, ring, cs);
+#else
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
-            else {
+#endif
+            } else {
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                doorbell_publish_res_value(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                                           m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring, cs);
+#else
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
+#endif
             }
             if (sh_fork_late) {
                 note_prio_fork(cs);
@@ -3375,11 +3388,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
             nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
-            // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
-            // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
-            // native_quantize_q8_1 write the same bytes)
-            qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
+            const bool native_exp = strata::kernels::cpu::expert_layout().native;
+            const bool layer_had_gu = native_exp && strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu;
+            // STRATA_VERIFY_QDEDUP=1 (without sh_fork, quantizes on cs) OR STRATA_QFUSE/QFUSE_HC (q8_ffn):
+            // gr_read_group(1) writes nat_xq_ strictly BEFORE ev_fork_ is recorded, and cs never mutates nat_xq_ while
+            // sh_cs_ reads it unless layer_had_gu (Hadamard-folded gate/up rewrites nat_xq_ below), so shared_expert_multi
+            // can reuse nat_xq_ even with sh_fork active when q8_ffn && !layer_had_gu.
+            qdedup = g_qdedup() && !sh_fork && native_exp;
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+            const bool sh_use_nat_xq = qdedup || (q8_ffn && native_exp && (!sh_fork || !layer_had_gu));
             if (!shared_expert_native_bf16_enabled()) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
@@ -3389,7 +3406,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            shared_expert_native_bf16_enabled();
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
-                                    qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+                                    sh_use_nat_xq ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
                                     (sg_ready ? 1 : 0) | (lfuse_pair_ok ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
@@ -3478,6 +3495,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
             uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
             const int64_t bb = (int64_t) lay.blob_bytes(l);
+            note_prio_fork(cs);
             cudaEventRecord(ev_pcie_fork_, cs);
             cudaStreamWaitEvent(pcie_cs_, ev_pcie_fork_, 0);
             if (la_pending) {
@@ -3491,6 +3509,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 fetch_blobs_narrow(p_ptr2, p_counts + 2, stage, bb, (int) per, narrow_blocks, pcie_cs_);
                 rebase_ptrs(const_cast<unsigned long long*>(p_ptr2), p_counts + 2, stage, bb, pcie_cs_);
             }
+            note_prio_tail(pcie_cs_, +1);
             cudaEventRecord(ev_pcie_join_, pcie_cs_);
             // Queue 9.2: launch layer l+1 lookahead pre-copy on pcie_cs_ right after ev_pcie_join_,
             // overlapping the PCIe fetch with layer l's grouped(p_ptr2)+combine and layer l+1's mixer!
@@ -3512,6 +3531,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                    la_src_[nb], la_n_[nb], pcie_cs_);
                     cudaEventRecord(ev_la_plan_done_, pcie_cs_);
                     fetch_blobs_narrow(la_src_[nb], la_n_[nb], la_stage_[nb], bb_next, kLookaheadCap, narrow_blocks, pcie_cs_);
+                    note_prio_tail(pcie_cs_, +1);
                     cudaEventRecord(ev_la_done_[nb], pcie_cs_);
                     la_pending = true;
                     la_buf = nb;
@@ -3596,12 +3616,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (pcie_overlap) {
                 // Queue 9.1 (+ 9.2): in pcie_mode == 2, P.ptr2 / P.counts[2] are published before m_flagA_,
                 // so fork pcie_cs_ immediately after pl is copied to overlap PCIe staging with VRAM hits.
+                // m_flagB_ is never needed here (fetch_blobs_narrow reads mapped host memory directly); pcie_balance_window
+                // accepts tb == 0 and still uses the exact (tw - ta) span.
                 launch_pcie_overlap();
                 stamp(l, 19, grp);
                 if (!gpu_hit_plan) grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
                 stamp(l, 20, grp);
-                if (m_bal_ != nullptr)
-                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
                 cudaStreamWaitEvent(cs, ev_pcie_join_, 0);
             } else
 #endif
@@ -5058,7 +5078,8 @@ void Verifier::pcie_balance_window(int64_t steps, int G) {
         const size_t i = (size_t) ((k / G) * 2 + k % G);
         if (!bal_ok_[i]) continue;
         const unsigned long long ta = st[4 * i], tb = st[4 * i + 1], tw = st[4 * i + 2];
-        if (ta == 0 || tb < ta || tw < tb || tw - ta > 1000000000ull) continue;   // not stamped in this window
+        if (ta == 0 || tw < ta || tw - ta > 1000000000ull) continue;   // not stamped in this window
+        if (tb != 0 && (tb < ta || tw < tb)) continue;
         M.sample(bal_nc_[i], bal_np_[i], bal_p_[i], (double) (tw - ta) * 1e-6);
     }
     M.solve();
@@ -5230,9 +5251,8 @@ bool Verifier::commit_enqueue(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse()) {
-        // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
-        // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
+    if (last_t_ == 1 && !always_publish_ && one_token_self_commit()) {
+        // a one-token window has advanced the state itself (record_window, including with STRATA_QFUSE=1): no commit graph.
     } else {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // STRATA_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the

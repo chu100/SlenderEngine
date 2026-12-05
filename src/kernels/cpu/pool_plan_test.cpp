@@ -83,21 +83,53 @@ int main() {
     expect(cpu::plan_pool_workers(unk).workers < 255, "unknown 256 -> never 255");
     expect(cpu::plan_pool_workers(cpu_of(8, {})).workers == 7, "unknown, 8 logical -> 7 workers");
 
-    // hybrid CPUs: with more E-cores than P-cores, the P-cores but the host's plus half of the E-cores
+    // hybrid CPUs: with --pool-affinity all (p_cores_only=false), P-cores minus host plus half of E-cores when E > P;
+    // with desktop hybrid P-cores-only default (p_cores_only=true, p_cores >= 6 && e_cores > 0), P-cores minus host only
     {
         auto h = cpu_of(20, {20});
         h.p_cores = 8;
         h.e_cores = 12;
-        line("hybrid 8P+12E (Core Ultra 7 265)", h);
-        expect(cpu::plan_pool_workers(h).workers == 13, "8P+12E -> 13 workers (measured: 12-16 beat the 19 of one per core)");
+        line("hybrid 8P+12E (all override)", h);
+        expect(cpu::plan_pool_workers(h).workers == 13, "8P+12E (all) -> 13 workers (measured: 12-16 beat the 19 of one per core)");
+        expect(cpu::hybrid_prefer_p_cores(8, 12), "8P+12E (i7-14700KF) prefers P-cores only");
+        auto hp = h;
+        hp.p_cores_only = true;
+        line("hybrid 8P+12E (P-cores only)", hp);
+        expect(cpu::plan_pool_workers(hp).workers == 7, "8P+12E (P-cores only) -> 7 workers + host");
+
         auto h2 = cpu_of(32, {24});
         h2.p_cores = 8;
         h2.e_cores = 16;
-        expect(cpu::plan_pool_workers(h2).workers == 15, "8P+16E -> 15 workers (#642)");
+        expect(cpu::plan_pool_workers(h2).workers == 15, "8P+16E (all) -> 15 workers (#642)");
+        expect(cpu::hybrid_prefer_p_cores(8, 16), "8P+16E (i9-14900KF) prefers P-cores only");
+        h2.p_cores_only = true;
+        expect(cpu::plan_pool_workers(h2).workers == 7, "8P+16E (P-cores only) -> 7 workers + host");
+
         auto h3 = cpu_of(24, {16});
         h3.p_cores = 8;
         h3.e_cores = 8;
-        expect(cpu::plan_pool_workers(h3).workers == 15, "8P+8E: not more E-cores than P-cores, every core but the host's");
+        expect(cpu::plan_pool_workers(h3).workers == 15, "8P+8E (all): not more E-cores than P-cores, every core but the host's");
+        expect(cpu::hybrid_prefer_p_cores(8, 8), "8P+8E (i7-13700K) prefers P-cores only");
+        h3.p_cores_only = true;
+        expect(cpu::plan_pool_workers(h3).workers == 7, "8P+8E (P-cores only) -> 7 workers + host");
+
+        auto h4 = cpu_of(20, {14});
+        h4.p_cores = 6;
+        h4.e_cores = 8;
+        expect(cpu::hybrid_prefer_p_cores(6, 8), "6P+8E (i5-13600K) prefers P-cores only");
+        h4.p_cores_only = true;
+        expect(cpu::plan_pool_workers(h4).workers == 5, "6P+8E (P-cores only) -> 5 workers + host");
+
+        // container quota still caps P-cores-only plan when tighter
+        auto hq = hp;
+        hq.cpu_quota = 4.0;
+        expect(cpu::plan_pool_workers(hq).workers == 3, "8P+12E P-cores only under 4-CPU quota -> 3 workers");
+
+        // smaller hybrid (< 6 P-cores) or non-hybrid CPUs do not trigger P-cores-only default
+        expect(!cpu::hybrid_prefer_p_cores(4, 8), "4P+8E does not force P-cores only");
+        expect(!cpu::hybrid_prefer_p_cores(2, 8), "2P+8E does not force P-cores only");
+        expect(!cpu::hybrid_prefer_p_cores(8, 0), "8P+0E (non-hybrid) does not trigger hybrid P-cores only");
+        expect(!cpu::hybrid_prefer_p_cores(0, 0), "0P+0E does not trigger hybrid P-cores only");
     }
 
     // #3262: Core Ultra 7 255H (6P + 8E + 2 LP-E, no SMT).  The LP-E cores (CPUs 14-15) are in cpu_lowpower/cpus, in

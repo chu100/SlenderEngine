@@ -38,27 +38,30 @@ namespace {
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
 // WP1, STRATA_KQ_PREFETCH=<rows ahead> (default 1, opt-out 0 = off): the ggml vec_dot row loops below (gate/up and down)
-// prefetch every 64-byte line of the row K ahead, inside the caller's row range [r0, r1).  Only prefetch hints are
-// added: the same vec_dot calls in the same order, so the output bits do not change.  Rows are ~0.35-1.2 KB and not
-// line-aligned, so the hardware prefetchers restart at each 4 KB page.
+// prefetch up to `max_lines` 64-byte lines of the row K ahead, inside the caller's row range [r0, r1).  Only prefetch
+// hints are added: the same vec_dot calls in the same order, so the output bits do not change.  Capped to avoid
+// overflowing L1 fill buffers (10-12 LFBs on Zen 3, 16 on Raptor Cove) instead of bursting 36+ prefetches per row.
 int kq_prefetch_rows() {
     static const int k = [] {
         const char* v = std::getenv("STRATA_KQ_PREFETCH");
-        const int x = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 2;
+        const int x = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
         return x > 0 ? x : 0;
     }();
     return k;
 }
 
-inline void prefetch_row(const uint8_t* p, size_t bytes) {
+inline void prefetch_row(const uint8_t* p, size_t bytes, size_t max_lines = 8) {
 #if defined(__x86_64__) || defined(_M_X64)
-    if (bytes == 0) return;
+    if (bytes == 0 || max_lines == 0) return;
     const uintptr_t first = (uintptr_t) p & ~(uintptr_t) 63;
     const uintptr_t last = ((uintptr_t) p + bytes - 1) & ~(uintptr_t) 63;
-    for (uintptr_t a = first; a <= last; a += 64) _mm_prefetch((const char*) a, _MM_HINT_T0);
+    size_t lines = 0;
+    for (uintptr_t a = first; a <= last && lines < max_lines; a += 64, ++lines)
+        _mm_prefetch((const char*) a, _MM_HINT_T0);
 #else
     (void) p;
     (void) bytes;
+    (void) max_lines;
 #endif
 }
 
@@ -189,6 +192,32 @@ bool no_kq512() {
         return v != nullptr && std::atoi(v) != 0;
     }();
     return off;
+}
+
+// STRATA_KQ256_T1 (default 1 = ON, 0 = revert nt == 1 Q4_K/Q5_K/Q6_K to ggml-cpu for A/B testing):
+// routes single-token Q4_K (12), Q5_K (13), Q6_K (14) through kq256's <1> path (intra-row prefetch +
+// runtime AVX-VNNI vpdpwssd), 0-ULP bit-exact against ggml-cpu's AVX2 vec_dot.
+bool kq256_t1_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_KQ256_T1");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+inline bool kq256_t1_type(int type) noexcept {
+    return type == 12 || type == 13 || type == 14;
+}
+
+// STRATA_IQ4XS_T1 (default 1 = ON, 0 = revert nt == 1 IQ4_XS on AVX2 to ggml-cpu for A/B testing):
+// routes single-token IQ4_XS (23) on non-AVX-512 AVX2 CPUs through iq256's 2-subblock 32B decode +
+// vectorized 8-scale + AVX-VNNI vpdpwssd kernel, 0-ULP bit-exact against ggml-cpu's AVX2 vec_dot.
+bool iq4xs_t1_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_IQ4XS_T1");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
 }
 
 }  // namespace
@@ -411,7 +440,11 @@ int native_gu_mt_min(int gu_type) {
     // Opt-in (STRATA_IQ3S_MT1=1): it changes a lone token's IQ3_S rounding on those CPUs, so the default stays 0.1.39's.
     static const bool iq3s_one = env == nullptr && std::getenv("STRATA_IQ3S_MT1") != nullptr && cpu_avx2_ok() && std::getenv("STRATA_NO_IQ256") == nullptr &&
                                  !cpu_avx512_ok() && iq256_gather_setting() != 0 && cpu_gather_fast();
-    return iq3s_one && gu_type == 21 ? 1 : mt_min;
+    static const bool iq4xs_one = env == nullptr && cpu_avx2_ok() && std::getenv("STRATA_NO_IQ256") == nullptr &&
+                                  !(cpu_avx512_ok() && std::getenv("STRATA_NO_IQ512") == nullptr) && iq4xs_t1_enabled();
+    if (iq3s_one && gu_type == 21) return 1;
+    if (iq4xs_one && gu_type == 23) return 1;
+    return mt_min;
 }
 
 template <NativeArithmetic Arithmetic>
@@ -513,10 +546,11 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         const char* v = std::getenv("STRATA_NO_KQ256_Q8");
         return cpu_avx2_ok() && (v == nullptr || std::atoi(v) == 0);
     }();
-    // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
+    // KQ matches the ggml AVX2/FMA dot; Q4_K/Q5_K/Q6_K also take kq256 at nt == 1 (STRATA_KQ256_T1=0 opts out).
     const bool gu_kq = (kq && f.gu_type != 8 && kq256_supported(f.gu_type)) || (kq_q8 && f.gu_type == 8);
-    if (gu_kq && nt >= 2 &&
-        (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // one token: ggml's own dot below (the same bits, less overhead)
+    const int gu_kq_min = (kq256_t1_enabled() && kq256_t1_type(f.gu_type)) ? 1 : 2;
+    if (gu_kq && nt >= gu_kq_min &&
+        (Arithmetic == NativeArithmetic::Default || gu_kq_min == 1 || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
@@ -549,6 +583,12 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             iq256_gu_rows(20, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }
+    }
+    // IQ4_XS (type 23) on non-AVX-512 AVX2 CPUs: 2-subblock 32B decode + vectorized 8-scale + AVX-VNNI (vpdpwssd),
+    // 0-ULP bit-exact against ggml-cpu's AVX2 vec_dot for any nt >= 1 (STRATA_IQ4XS_T1=0 reverts nt == 1 to ggml-cpu).
+    if (f.gu_type == 23 && !avx512 && avx2 && iq4xs_t1_enabled() && nt >= 1) {
+        iq256_gu_rows(23, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
     }
     // Each kernel runs only for the formats it implements: AVX-512 first when supported, falling back to AVX-2
     // whenever iq512_supported(f.gu_type) is false or AVX-512 is unavailable/disabled.
@@ -603,17 +643,16 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
     const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
-    const int pf = kq_prefetch_rows();   // WP1, 0 = off
+    const int pf = kq_prefetch_rows();   // WP1, 0 = off (default 1 row ahead, capped lines)
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t) r * f.gu_row;
         const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
-        if (pf > 0 && r + pf < r1) {   // gate and up are separate streams: prefetch both rows K ahead
-            prefetch_row(gr + (size_t) pf * f.gu_row, f.gu_row);
-            prefetch_row(ur + (size_t) pf * f.gu_row, f.gu_row);
-        }
+        const bool do_pf = pf > 0 && r + pf < r1;
         for (int t = 0; t < nt; ++t) {
             float g = 0.f, u = 0.f;
+            if (t == 0 && do_pf) prefetch_row(gr + (size_t) pf * f.gu_row, f.gu_row, 6);
             dot(n, &g, 0, gr, 0, act[t], 0, 1);
+            if (t == 0 && do_pf) prefetch_row(ur + (size_t) pf * f.gu_row, f.gu_row, 6);
             dot(n, &u, 0, ur, 0, act[t], 0, 1);
             g *= sg;
             u *= su;
@@ -650,8 +689,9 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         return;
     }
     const bool d_kq = (kq && f.d_type != 8 && kq256_supported(f.d_type)) || (kq_q8 && f.d_type == 8);
-    if (cpu_avx2_ok() && nt >= 2 && d_kq &&
-        (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // K-quant & legacy down: bit-exact, any group size
+    const int d_kq_min = (kq256_t1_enabled() && kq256_t1_type(f.d_type)) ? 1 : 2;
+    if (cpu_avx2_ok() && nt >= d_kq_min && d_kq &&
+        (Arithmetic == NativeArithmetic::Default || d_kq_min == 1 || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {   // K-quant & legacy down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
@@ -668,6 +708,11 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
             iq256x_rows(29, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;
         }
+    }
+    // IQ4_XS (type 23) down rows on non-AVX-512 AVX2 CPUs: 0-ULP bit-exact against ggml-cpu's AVX2 vec_dot for any nt >= 1.
+    if (f.d_type == 23 && !avx512 && avx2 && iq4xs_t1_enabled() && nt >= 1) {
+        iq256_rows(23, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
     }
     // Supported IQ down rows (IQ2_XXS=16, IQ2_XS=17, IQ3_XXS=18, IQ3_S=21, IQ2_S=22, IQ4_XS=23):
     // AVX-512 first, then AVX-2 (matches gate/up dispatch; #152 mt_min rule).
@@ -721,10 +766,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         return;
     }
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
-    const int pf = kq_prefetch_rows();   // WP1, 0 = off
+    const int pf = kq_prefetch_rows();   // WP1, 0 = off (default 1 row ahead, capped at 8 cache lines)
     for (int r = r0; r < r1; ++r) {
         const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
-        if (pf > 0 && r + pf < r1) prefetch_row(dr + (size_t) pf * f.d_row, f.d_row);
+        if (pf > 0 && r + pf < r1) prefetch_row(dr + (size_t) pf * f.d_row, f.d_row, 8);
         for (int t = 0; t < nt; ++t) {
             float s = 0.f;
             dot(n, &s, 0, dr, 0, hq[t], 0, 1);

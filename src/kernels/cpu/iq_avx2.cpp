@@ -39,10 +39,18 @@
 #if !defined(STRATA_AVXVNNI)
 #define STRATA_AVXVNNI 0
 #endif
+#define STRATA_IQ_PLAIN_FN
 #if STRATA_AVXVNNI && (defined(__GNUC__) || defined(__clang__))
 #define STRATA_AVXVNNI_FN __attribute__((target("avxvnni")))
 #else
 #define STRATA_AVXVNNI_FN
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_IQ_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define STRATA_IQ_NOINLINE __declspec(noinline)
+#else
+#define STRATA_IQ_NOINLINE
 #endif
 
 namespace strata::kernels::cpu {
@@ -376,11 +384,177 @@ template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 
             _mm256_castsi128_si256(_mm_shuffle_epi8(values, _mm_and_si128(bits, m4))),
             _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4)), 1);
         g   = _mm256_sign_epi8(q4, q4);                       // |w|, the unsigned operand of maddubs
-        sgn = _mm256_sign_epi8(_mm256_set1_epi8(1), q4);      // w's sign, applied to the activation
+        sgn = q4;                                             // vpsignb(y, q4) matches vpsignb(y, sign(1, q4))
         const int ls = ((b[4 + (H >> 1)] >> (4 * (H & 1))) & 0xf) | (((u16(b + 2) >> (2 * H)) & 3) << 4);
         sc = _mm256_set1_epi16((short) (ls - 32));
     }
 };
+
+// ---- Fast IQ4_XS (type 23): 2-subblock 32-byte load + vectorized 8-scale unpack + dual int32 accumulators +
+// optional AVX-VNNI (vpdpwssd).  Matches ggml-cpu's AVX2 ggml_vec_dot_iq4_xs_q8_K 0-ULP bit-for-bit across all nt.
+inline __m128i iq4_xs_scales(const uint8_t* xb) {
+    const __m256i lo = _mm256_and_si256(
+        _mm256_srlv_epi32(_mm256_set1_epi32((int) u32(xb + 4)), _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28)),
+        _mm256_set1_epi32(15));
+    const __m256i hi = _mm256_slli_epi32(
+        _mm256_and_si256(
+            _mm256_srlv_epi32(_mm256_set1_epi32((int) u16(xb + 2)), _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14)),
+            _mm256_set1_epi32(3)),
+        4);
+    const __m256i v = _mm256_sub_epi32(_mm256_or_si256(lo, hi), _mm256_set1_epi32(32));
+    return _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+}
+
+inline float iq4xs_hsum8(__m256 x) {
+    __m128 s = _mm_add_ps(_mm256_extractf128_ps(x, 1), _mm256_castps256_ps128(x));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_movehdup_ps(s));
+    return _mm_cvtss_f32(s);
+}
+
+#define STRATA_IQ4XS_DEFINE_KERNELS(FN_ATTR)                                                                             \
+    template <int NT>                                                                                                    \
+    FN_ATTR inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {               \
+        const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));              \
+        const __m256i lowmask = _mm256_set1_epi8(0x0f);                                                                  \
+        const int pf = clamped_prefetch((size_t) nblocks * 136);                                                         \
+        __m256 accf[NT];                                                                                                 \
+        for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();                                                      \
+        for (int i = 0; i < nblocks; ++i) {                                                                              \
+            const uint8_t* blk = row + (size_t) i * 136;                                                                 \
+            rows_ahead(blk, pf);                                                                                         \
+            alignas(16) int16_t ls[8];                                                                                   \
+            _mm_store_si128((__m128i*) ls, iq4_xs_scales(blk));                                                          \
+            constexpr int A = (NT <= 2) ? 2 : 1;                                                                         \
+            __m256i sumi[NT][A];                                                                                         \
+            for (int t = 0; t < NT; ++t)                                                                                 \
+                for (int a = 0; a < A; ++a) sumi[t][a] = _mm256_setzero_si256();                                         \
+            for (int k = 0; k < 4; ++k) {                                                                                \
+                const __m256i raw = _mm256_loadu_si256((const __m256i*) (blk + 8 + 32 * k));                             \
+                const __m256i lo = _mm256_shuffle_epi8(table, _mm256_and_si256(raw, lowmask));                           \
+                const __m256i hi =                                                                                       \
+                    _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(raw, 4), lowmask));                    \
+                const __m256i kv0 = _mm256_permute2x128_si256(lo, hi, 0x20);                                             \
+                const __m256i kv1 = _mm256_permute2x128_si256(lo, hi, 0x31);                                             \
+                const __m256i ax0 = _mm256_sign_epi8(kv0, kv0);                                                          \
+                const __m256i sc0 = _mm256_set1_epi16(ls[2 * k]);                                                        \
+                const int off0 = 64 * k;                                                                                 \
+                for (int t = 0; t < NT; ++t) {                                                                           \
+                    const __m256i yv0 = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off0));                        \
+                    sumi[t][0] = madd_add(sumi[t][0], _mm256_maddubs_epi16(ax0, _mm256_sign_epi8(yv0, kv0)), sc0);       \
+                }                                                                                                        \
+                const __m256i ax1 = _mm256_sign_epi8(kv1, kv1);                                                          \
+                const __m256i sc1 = _mm256_set1_epi16(ls[2 * k + 1]);                                                    \
+                const int off1 = 64 * k + 32;                                                                            \
+                for (int t = 0; t < NT; ++t) {                                                                           \
+                    const __m256i yv1 = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off1));                        \
+                    sumi[t][A - 1] =                                                                                     \
+                        madd_add(sumi[t][A - 1], _mm256_maddubs_epi16(ax1, _mm256_sign_epi8(yv1, kv1)), sc1);            \
+                }                                                                                                        \
+            }                                                                                                            \
+            const float dx = h2f(u16(blk));                                                                              \
+            for (int t = 0; t < NT; ++t) {                                                                               \
+                const __m256i st = (A == 2) ? _mm256_add_epi32(sumi[t][0], sumi[t][A - 1]) : sumi[t][0];                 \
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(st), accf[t]);              \
+            }                                                                                                            \
+        }                                                                                                                \
+        for (int t = 0; t < NT; ++t) res[t] = iq4xs_hsum8(accf[t]);                                                      \
+    }                                                                                                                    \
+                                                                                                                         \
+    template <int NT>                                                                                                    \
+    FN_ATTR void gu_rows_k(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const void* const* act,            \
+                           float* const* ff, int r0, int r1) {                                                           \
+        const block_q8_K* y[NT];                                                                                         \
+        for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];                                                  \
+        float g[NT], u[NT];                                                                                              \
+        for (int r = r0; r < r1; ++r) {                                                                                  \
+            row_dot<NT>(blob + (size_t) r * gu_row, nb, y, g);                                                           \
+            row_dot<NT>(blob + up_off + (size_t) r * gu_row, nb, y, u);                                                  \
+            for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];                             \
+        }                                                                                                                \
+    }                                                                                                                    \
+                                                                                                                         \
+    template <int NT>                                                                                                    \
+    FN_ATTR void dot_rows_k(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out,       \
+                            int r0, int r1) {                                                                            \
+        const block_q8_K* y[NT];                                                                                         \
+        for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];                                                  \
+        float s[NT];                                                                                                     \
+        for (int r = r0; r < r1; ++r) {                                                                                  \
+            row_dot<NT>(w + (size_t) r * row_bytes, nb, y, s);                                                           \
+            for (int t = 0; t < NT; ++t) out[t][r] = s[t];                                                               \
+        }                                                                                                                \
+    }                                                                                                                    \
+                                                                                                                         \
+    FN_ATTR inline void row_dot_tile(const uint8_t* row, int nb, const block_q8_K* const* y, int k, float* res) {        \
+        switch (k) {                                                                                                     \
+            case 1: row_dot<1>(row, nb, y, res); break;                                                                  \
+            case 2: row_dot<2>(row, nb, y, res); break;                                                                  \
+            case 3: row_dot<3>(row, nb, y, res); break;                                                                  \
+            default: row_dot<4>(row, nb, y, res); break;                                                                 \
+        }                                                                                                                \
+    }                                                                                                                    \
+                                                                                                                         \
+    STRATA_IQ_NOINLINE FN_ATTR void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n,         \
+                                               const void* const* act, float* const* ff, int r0, int r1) {               \
+        const int nb = n / QK_K;                                                                                         \
+        switch (nt) {                                                                                                    \
+            case 1: gu_rows_k<1>(blob, gu_row, up_off, nb, act, ff, r0, r1); return;                                     \
+            case 2: gu_rows_k<2>(blob, gu_row, up_off, nb, act, ff, r0, r1); return;                                     \
+            case 3: gu_rows_k<3>(blob, gu_row, up_off, nb, act, ff, r0, r1); return;                                     \
+            case 4: gu_rows_k<4>(blob, gu_row, up_off, nb, act, ff, r0, r1); return;                                     \
+            default: break;                                                                                              \
+        }                                                                                                                \
+        for (int r = r0; r < r1; ++r) {                                                                                  \
+            for (int t0 = 0; t0 < nt; t0 += 4) {                                                                         \
+                const int k = nt - t0 < 4 ? nt - t0 : 4;                                                                 \
+                const block_q8_K* y[4];                                                                                  \
+                for (int t = 0; t < k; ++t) y[t] = (const block_q8_K*) act[t0 + t];                                      \
+                float g[4], u[4];                                                                                        \
+                row_dot_tile(blob + (size_t) r * gu_row, nb, y, k, g);                                                   \
+                row_dot_tile(blob + up_off + (size_t) r * gu_row, nb, y, k, u);                                          \
+                for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];                     \
+            }                                                                                                            \
+        }                                                                                                                \
+    }                                                                                                                    \
+                                                                                                                         \
+    STRATA_IQ_NOINLINE FN_ATTR void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n,                       \
+                                                const void* const* act, float* const* out, int r0, int r1) {             \
+        const int nb = n / QK_K;                                                                                         \
+        switch (nt) {                                                                                                    \
+            case 1: dot_rows_k<1>(w, row_bytes, nb, act, out, r0, r1); return;                                           \
+            case 2: dot_rows_k<2>(w, row_bytes, nb, act, out, r0, r1); return;                                           \
+            case 3: dot_rows_k<3>(w, row_bytes, nb, act, out, r0, r1); return;                                           \
+            case 4: dot_rows_k<4>(w, row_bytes, nb, act, out, r0, r1); return;                                           \
+            default: break;                                                                                              \
+        }                                                                                                                \
+        for (int r = r0; r < r1; ++r) {                                                                                  \
+            for (int t0 = 0; t0 < nt; t0 += 4) {                                                                         \
+                const int k = nt - t0 < 4 ? nt - t0 : 4;                                                                 \
+                const block_q8_K* y[4];                                                                                  \
+                for (int t = 0; t < k; ++t) y[t] = (const block_q8_K*) act[t0 + t];                                      \
+                float s[4];                                                                                              \
+                row_dot_tile(w + (size_t) r * row_bytes, nb, y, k, s);                                                   \
+                for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];                                                       \
+            }                                                                                                            \
+        }                                                                                                                \
+    }
+
+namespace iq4xs_plain {
+inline __m256i madd_add(__m256i acc, __m256i p16, __m256i sc) {
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(p16, sc));
+}
+STRATA_IQ4XS_DEFINE_KERNELS(STRATA_IQ_PLAIN_FN)
+}  // namespace iq4xs_plain
+#if STRATA_AVXVNNI
+namespace iq4xs_vnni {
+STRATA_AVXVNNI_FN inline __m256i madd_add(__m256i acc, __m256i p16, __m256i sc) {
+    return _mm256_dpwssd_avx_epi32(acc, p16, sc);
+}
+STRATA_IQ4XS_DEFINE_KERNELS(STRATA_AVXVNNI_FN)
+}  // namespace iq4xs_vnni
+#endif
+#undef STRATA_IQ4XS_DEFINE_KERNELS
 
 // ---- the row kernels, twice: the AVX2 forms and the AVX-VNNI ones (iq_avx2_rows.inl)
 namespace plain {
@@ -514,6 +688,16 @@ int iq256_variants() noexcept { return kIq256Gather | (vnni_on() ? kIq256Vnni : 
 
 void iq256_gu_rows_v(int variant, int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                      const void* const* act, int nt, float* const* ff, int r0, int r1) {
+    if (type == 23) {
+#if STRATA_AVXVNNI
+        if (variant & kIq256Vnni) {
+            iq4xs_vnni::gu_rows_nt(nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+            return;
+        }
+#endif
+        iq4xs_plain::gu_rows_nt(nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+        return;
+    }
     const bool g = (variant & kIq256Gather) != 0;
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
@@ -528,6 +712,16 @@ void iq256_gu_rows_v(int variant, int type, const uint8_t* blob, size_t gu_row, 
 
 void iq256_rows_v(int variant, int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                   float* const* out, int r0, int r1) {
+    if (type == 23) {
+#if STRATA_AVXVNNI
+        if (variant & kIq256Vnni) {
+            iq4xs_vnni::dot_rows_nt(nt, w, row_bytes, n, act, out, r0, r1);
+            return;
+        }
+#endif
+        iq4xs_plain::dot_rows_nt(nt, w, row_bytes, n, act, out, r0, r1);
+        return;
+    }
     const bool g = (variant & kIq256Gather) != 0;
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {

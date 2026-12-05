@@ -28,17 +28,24 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (off("STRATA_SM120_PERF") || defaults026) return t;
         t = {
             // 0-ULP & fork-verified Blackwell (sm_120) defaults (all verified safe for N=2048/2560, HC=4, LR=256/320, HV=32/48, C=8192/10240)
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_ATTN_DAILY", "1"},
+            {"STRATA_GR_UP75", "1"},
+            {"STRATA_GU_SWIGLU", "1"},
             {"STRATA_QSA_ROWS", "1"},
             {"STRATA_B6_MMVQ_ROWS", "1"},
             {"STRATA_SPEC_COST", "1"},
             {"STRATA_GDN_SPLIT", "1"},
             {"STRATA_FUSE_CONVAB", "1"},
-            {"STRATA_FUSE_WAIT", "1"},
+            {"STRATA_FUSE_WAIT", "2"},
             {"STRATA_DF_PLE", "1"},
             {"STRATA_QFUSE", "1"},
             {"STRATA_HC_UPMIX", "1"},
             {"STRATA_GDN_TC", "1"},
             {"STRATA_GDN_CONVL2", "1"},
+            {"STRATA_EXP_MODE", "8"},
+            {"STRATA_DEQUANT_SIDE", "1"},
+            {"STRATA_PLE_COPY_STREAM", "1"},
         };
     } else if (mj == 12 && mn == 1) {
         // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory): only what was measured on that part goes in.  New in 0.2.7.1, so
@@ -92,12 +99,16 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_SPEC_COST", "1"},
             {"STRATA_GDN_SPLIT", "1"},
             {"STRATA_FUSE_CONVAB", "1"},
-            {"STRATA_FUSE_WAIT", "1"},
+            {"STRATA_FUSE_WAIT", "2"},
             {"STRATA_DF_PLE", "1"},
             {"STRATA_QFUSE", "1"},
             {"STRATA_HC_UPMIX", "1"},
             {"STRATA_GDN_TC", "1"},
             {"STRATA_GDN_CONVL2", "1"},
+            {"STRATA_EXP_MODE", "8"},
+            {"STRATA_DEQUANT_SIDE", "1"},
+            {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_LFUSE", "1"},
         };
     } else if ((mj == 7 && (mn == 0 || mn == 5)) || (mj == 6 && mn == 1)) {
         // Pre-sm_80 (Volta sm_70 V100, Turing sm_75 RTX 20/T4, Pascal sm_61 P40/1080 Ti):
@@ -110,7 +121,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_SPEC_COST", "1"},
             {"STRATA_GDN_SPLIT", "1"},
             {"STRATA_FUSE_CONVAB", "1"},
-            {"STRATA_FUSE_WAIT", "1"},
+            {"STRATA_FUSE_WAIT", "2"},
             {"STRATA_DF_PLE", "1"},
             {"STRATA_QFUSE", "1"},
             {"STRATA_GDN_CONVL2", "1"},

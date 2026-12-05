@@ -43,11 +43,22 @@ struct PoolPlanInput {
     /// +12.6% over the 19 of one-per-core, 24 workers -44%: notes-152-users.md).
     int p_cores = 0;
     int e_cores = 0;
+    /// True when hybrid P-cores-only mode is active (default on desktop hybrid CPUs with >= 6 P-cores, or
+    /// `--pool-affinity p-cores`): plan uses `p_cores - 1` workers (plus host) with no E-cores.
+    bool p_cores_only = false;
     /// STRATA_NUMA_SPLIT (opt-in): the split needs workers on both NUMA nodes, so the default may use the cores of
     /// every package instead of the host's only, and a configured count above the host's socket is not warned about.
     /// The other bounds (reserve, hybrid, quota, cap) stay.  False: the plan above, unchanged.
     bool span_packages = false;
 };
+
+/// Desktop hybrid CPUs with at least 6 P-cores and E-cores (e.g. Intel 13th/14th-gen 8P+12E i7-14700KF, 8P+8E
+/// i7-13700K, 8P+16E i9-14900KF, 6P+8E i5-13600K) stall every ExpertPool barrier on slow E-cores when E-cores
+/// participate alongside P-cores.  Defaulting to P-cores only avoids those stalls unless overridden.
+inline constexpr int kHybridPCoresOnlyMin = 6;
+inline bool hybrid_prefer_p_cores(int p_cores, int e_cores) {
+    return p_cores >= kHybridPCoresOnlyMin && e_cores > 0;
+}
 
 /// #3262: is a CPU an efficiency-class core?  `pmu_core` / `pmu_atom` / `pmu_lowpower` are Intel's hybrid PMU lists
 /// (/sys/devices/cpu_core/cpus, cpu_atom/cpus, cpu_lowpower/cpus; the last exists on Meteor Lake and Arrow Lake-H, where
@@ -100,8 +111,14 @@ inline PoolPlan plan_pool_workers(const PoolPlanInput& in) {
         n -= kPoolReserve;
         if (p.topology_known && p.packages == 1) p.limit = "physical cores, one kept free";
     }
-    if (in.p_cores > 0 && in.e_cores > in.p_cores) {      // a hybrid CPU with more E-cores than P-cores
-        const int h = std::max(1, in.p_cores - 1 + in.e_cores / 2);
+    if (in.p_cores_only && in.p_cores > 0) {
+        const int h = (std::max)(1, in.p_cores - 1);
+        if (h < n) {
+            n = h;
+            p.limit = "the performance cores only";
+        }
+    } else if (in.p_cores > 0 && in.e_cores > in.p_cores) {      // a hybrid CPU with more E-cores than P-cores
+        const int h = (std::max)(1, in.p_cores - 1 + in.e_cores / 2);
         if (h < n) {
             n = h;
             p.limit = "the performance cores and half of the efficiency cores";

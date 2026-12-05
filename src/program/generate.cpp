@@ -840,9 +840,11 @@ struct Options {
     bool graph_only = false;
     bool gpu_only_full = false;   ///< R0.3: pre + post + head, the true per-token GPU floor
     int pool_workers = 0;         ///< R2.2: 0 = "all physical cores minus the host's"; >0 overrides
+    bool pool_workers_explicit = false;
     int pool_tasks = 0;           ///< Batched CPU expert tasks per phase; 0 keeps the existing policy
-    /// #272: the pool's core layout; `all` (the default) is the layout it always had, auto / p-cores are opt-in
+    /// #272: the pool's core layout; desktop hybrid CPUs (>= 6 P-cores) default to p-cores unless overridden
     strata::kernels::cpu::PoolAffinity pool_affinity = strata::kernels::cpu::PoolAffinity::All;
+    bool pool_affinity_explicit = false;
     /// --pool-affinity measure (opt-in, hybrid CPUs, native packs): `all` and `p-cores` are timed on this pack's
     /// own experts at start and the faster layout is taken (measure_pool_affinity)
     bool pool_measure = false;
@@ -3824,7 +3826,7 @@ int main(int argc, char** argv) {
         else if (a == "--stage-timing") o.stage_timing = true;
         else if (a == "--graph-only") o.graph_only = true;
         else if (a == "--gpu-only-full") o.gpu_only_full = true;
-        else if (a == "--pool-workers") o.pool_workers = std::atoi(next("--pool-workers"));
+        else if (a == "--pool-workers") { o.pool_workers = std::atoi(next("--pool-workers")); o.pool_workers_explicit = true; }
         else if (a == "--pool-tasks") {
             const char* v = next("--pool-tasks");
             char* end = nullptr;
@@ -3855,6 +3857,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--pool-affinity") {
             const std::string v = next("--pool-affinity");
+            o.pool_affinity_explicit = true;
             if (v == "auto") o.pool_affinity = strata::kernels::cpu::PoolAffinity::Auto;
             else if (v == "p-cores" || v == "pcores") o.pool_affinity = strata::kernels::cpu::PoolAffinity::PCores;
             else if (v == "all") o.pool_affinity = strata::kernels::cpu::PoolAffinity::All;
@@ -4357,7 +4360,17 @@ int main(int argc, char** argv) {
         if (hc.empty())
             if (const char* e = std::getenv("STRATA_HOST_CORE")) hc = e;
         if (hc == "last") strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Last);
-        if (hc == "sibling") strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Sibling);
+        else if (hc == "sibling") strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Sibling);
+#if defined(_WIN32)
+        else if (hc.empty()) {
+            // On Windows desktop hybrid CPUs (>= 6 P-cores), place the spinning doorbell host thread on the last P-core
+            // instead of CPU 0 so WDDM GPU MSI-X interrupts & DPCs on CPU 0 do not preempt it.
+            const strata::kernels::cpu::CpuTopology htopo =
+                strata::kernels::cpu::detect_cpu_topology(false, strata::kernels::cpu::PoolAffinity::All);
+            if (htopo.is_hybrid && strata::kernels::cpu::hybrid_prefer_p_cores(htopo.p_cores, htopo.e_cores))
+                strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Last);
+        }
+#endif
     }
     {   // --pool-cores / STRATA_POOL_CORES (experimental, off by default), before the pool is built.  A list that cannot be read is
         // said and left out: the pool keeps its default placement (recommend, never force).
@@ -8863,6 +8876,19 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    if (!o.pool_affinity_explicit && !o.pool_workers_explicit && o.pool_workers == 0 &&
+        strata::kernels::cpu::pool_cores_setting().empty()) {
+        const strata::kernels::cpu::CpuTopology htopo =
+            strata::kernels::cpu::detect_cpu_topology(false, strata::kernels::cpu::PoolAffinity::All);
+        if (htopo.is_hybrid && strata::kernels::cpu::hybrid_prefer_p_cores(htopo.p_cores, htopo.e_cores)) {
+            o.pool_affinity = strata::kernels::cpu::PoolAffinity::PCores;
+            const int p_workers = (std::max)(1, htopo.p_cores - 1);
+            std::fprintf(stderr,
+                         "strata generate: hybrid CPU (%dP+%dE): using P-cores only (%d workers + host) to avoid "
+                         "E-core barrier stalls (--pool-affinity all overrides)\n",
+                         htopo.p_cores, htopo.e_cores, p_workers);
+        }
+    }
     if (o.pool_measure)
         o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks);
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,

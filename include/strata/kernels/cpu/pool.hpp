@@ -104,11 +104,11 @@ double container_cpu_quota();
 /// (--host-core first|last|sibling, STRATA_HOST_CORE).  `First` is the layout the pool has always used.  `Last`
 /// (eddoursul's fork, F12) puts the host on the last physical core and lets the workers have the first: Windows sends
 /// a GPU's interrupts to one logical processor, usually the first, and every copy that lands raises one (~13 us in the
-/// ISR and a DPC), which delays a spinning host there.  The placement changes no result, only where threads run.  A
-/// hybrid CPU keeps `First` under `Last` (its first core is the best P-core).  `Sibling` keeps the host on that first
-/// core but on its other hardware thread: the interrupts stay on the first logical processor, no worker shares the
-/// core (the workers take one logical processor per core), and it applies to hybrid CPUs too.  Without an SMT sibling
-/// it is `First`.
+/// ISR and a DPC), which delays a spinning host there.  The placement changes no result, only where threads run.  On a
+/// hybrid CPU, `Last` places the host on the last physical P-core (never an E-core or SMT sibling), keeping it off CPU 0.
+/// `Sibling` keeps the host on that first core but on its other hardware thread: the interrupts stay on the first logical
+/// processor, no worker shares the core (the workers take one logical processor per core), and it applies to hybrid CPUs
+/// too.  Without an SMT sibling it is `First`.
 enum class HostCore { First, Last, Sibling };
 void set_host_core(HostCore where);
 HostCore host_core_setting();
@@ -290,8 +290,10 @@ public:
     static constexpr std::chrono::seconds kStall{60};
 
 private:
-    int phase_tasks(int64_t rows) const;
+    int phase_tasks(int64_t rows, int64_t row_bytes = 0) const;
     int tasks_ = 0;
+    int task_mult_ = 3;                             // STRATA_POOL_TASK_MULT (default 3)
+    int64_t min_task_bytes_ = 128 * 1024;           // STRATA_POOL_MIN_TASK_KB (default 128 KiB)
     void worker(int id);
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
     void run_phase(int mode, int n_tasks);
@@ -340,8 +342,11 @@ private:
     // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
-    std::atomic<int32_t> hstate_{kIdle};
+    struct alignas(64) PaddedState {
+        std::atomic<int32_t> v{kParked};
+    };
+    std::unique_ptr<PaddedState[]> wstate_;
+    alignas(64) std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
     alignas(64) std::atomic<uint32_t> done_{0};
@@ -384,8 +389,11 @@ private:
     bool fused_on_ = false;
     int64_t r5_ = 0, r6_ = 0;
     int t5_ = 1, t6_ = 1;
-    std::atomic<int32_t> gu_left_[kMaxSplitMulti] = {};
-    std::atomic<uint32_t> h_ready_[kMaxSplitMulti] = {};
+    struct alignas(64) DepExpert {
+        std::atomic<int32_t> gu_left{0};
+        std::atomic<uint32_t> h_ready{0};
+    };
+    alignas(64) DepExpert dep_[kMaxSplitMulti];
     void quant_expert_h(int e);
     void wait_h_ready(int e, uint32_t epoch);
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
@@ -427,7 +435,7 @@ private:
     std::atomic<uint32_t>& parked_of(int id) { return numa_n_ > 0 ? nsync_[(size_t) wslice_[(size_t) id]].parked : parked_; }
     uint32_t parked_count() const;
     /// Fill the slices' descriptions for a mode-5/6 phase of `nb` experts of `per` rows; returns the total tasks.
-    int numa_plan_phase(int per, int nb);
+    int numa_plan_phase(int per, int nb, int64_t row_bytes = 0);
     /// Per-slice counters for the stall messages and `diag` ("" when off).
     std::string numa_counters() const;
     PoolAffinity affinity_ = PoolAffinity::All;

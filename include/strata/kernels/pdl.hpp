@@ -97,11 +97,11 @@ inline PdlLaunchConfig pdl_launch_config(dim3 grid, dim3 block, size_t smem, cud
 // every architecture (MSVC rejects the template stubs otherwise, and so does g++ when the stub is generated from a
 // device pass).  A kernel takes plain pointers and declares `const T* STRATA_PDL_RESTRICT p = p_;` locals in its body.
 // On CUDA the activation pointers lose __restrict__ so the compiler cannot load them before pdl_wait() - but only
-// where PDL can run (sm_70 and newer here).  On Pascal and older (__CUDA_ARCH__ < 700, no PDL) `__restrict__` is what
-// lets the compiler use the read-only data path (LDG.CI): without it decode on sm_61 halves (#1469).
+// where griddepcontrol exists (sm_90+).  Below sm_90 (__CUDA_ARCH__ < 900, no PDL hardware) `__restrict__` lets the
+// compiler use the read-only data path (LDG.CI) without paying extra prefetch registers (#1469).
 #if defined(__HIPCC__)
 #define STRATA_PDL_RESTRICT __restrict__
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 900)
 #define STRATA_PDL_RESTRICT __restrict__
 #else
 #define STRATA_PDL_RESTRICT
@@ -110,10 +110,10 @@ inline PdlLaunchConfig pdl_launch_config(dim3 grid, dim3 block, size_t smem, cud
 #if defined(__HIPCC__)
 inline constexpr bool kPdlPrefetch = false;   // HIP: no PDL, the kernels keep their plain loops
 #else
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-inline constexpr bool kPdlPrefetch = false;   // Pascal and older: no PDL, the prefetch only costs registers (#1469)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+inline constexpr bool kPdlPrefetch = true;    // sm_90+ CUDA: weights loaded before pdl_wait()
 #else
-inline constexpr bool kPdlPrefetch = true;    // CUDA: the weights a kernel can load before pdl_wait() are loaded there
+inline constexpr bool kPdlPrefetch = false;   // < sm_90 / host pass: no griddepcontrol, prefetch only costs registers (#1469)
 #endif
 /// `kernel` may be launched with the PDL attribute into `stream` now (see the header comment).
 bool pdl_launch_ok(const void* kernel, cudaStream_t stream);
