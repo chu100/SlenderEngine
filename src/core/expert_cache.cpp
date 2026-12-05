@@ -336,7 +336,7 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 }
 
 double resolve_cache_recency_frac(int64_t usable_slots, bool per_layer_admission, bool sealed, bool batch) {
-    (void) per_layer_admission; (void) batch;
+    (void) per_layer_admission;
     if (sealed || usable_slots < 2) return 0.0;
     const char* v = std::getenv("STRATA_CACHE_RECENCY_FRAC");
     if (v != nullptr && v[0] != '\0') {
@@ -345,8 +345,8 @@ double resolve_cache_recency_frac(int64_t usable_slots, bool per_layer_admission
         if (end == v || !std::isfinite(parsed) || parsed <= 0.0) return 0.0;
         return std::clamp(parsed, 0.0, 0.30);
     }
-    // Opt-in (0.0 default): eager LRU tail swaps can contend with --adapt-async LFU convergence on PCIe x8.
-    // Set STRATA_CACHE_RECENCY_FRAC=0.10 on fast PCIe x16 / high-locality workloads to enable Segmented SLRU.
+    // Opt-in (0.0 default). Set STRATA_CACHE_RECENCY_FRAC=0.10 to enable Segmented SLRU.
+    (void) batch;
     return 0.0;
 }
 

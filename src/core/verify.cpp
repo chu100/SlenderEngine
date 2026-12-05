@@ -55,6 +55,11 @@
 #include "strata/kernels/ple_p2p.hpp"
 #include "strata/kernels/q80_bitplane_head.hpp"
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+namespace strata::kernels {
+void q80_bp_set_thread_nonfinite(uint32_t* out_nonfinite, int nonfinite_stride) noexcept;
+}  // namespace strata::kernels
+#endif
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
@@ -3303,11 +3308,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
             false;
 #endif
-        // W5-D1: fuse top-K router + conditional float4 doorbell publish + 1-warp resident_hits_plan into 1 CTA
-        // under partial-VRAM gpu_hit_overlap / gpu_hit_plan (0-ULP exact).
+        // W5-D1 / W6-D: fuse top-K router + conditional float4 doorbell publish + resident_hits_plan into 1 CTA
+        // under partial-VRAM gpu_hit_overlap / gpu_hit_plan for n <= 8 (n_tok * K <= 64, 0-ULP exact).
         const bool fuse_router_db =
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            fuse_router_db_on() && (gpu_hit_overlap || gpu_hit_plan) && dec_batch && n >= 1 && n <= 4 &&
+            fuse_router_db_on() && (gpu_hit_overlap || gpu_hit_plan) && dec_batch && n >= 1 && n <= 8 &&
             w_router != nullptr && native_router_enabled() && !has_route_override &&
             hits_.d_res != nullptr && hits_.cache_base != nullptr && hit_pl_ != nullptr &&
             native_router_topk_doorbell_hitplan_supported((int) NE, (int) K, n);
@@ -4036,6 +4041,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);   // (else the fused read wrote this chunk's image at xq_)
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 if (use_bp_head) {
+                    struct BpNfGuard {
+                        bool active;
+                        ~BpNfGuard() {
+                            if (active) strata::kernels::q80_bp_set_thread_nonfinite(nullptr, 0);
+                        }
+                    } nf_guard{nan_guard_on() && m_nf_ != nullptr};
+                    if (nf_guard.active) {
+                        strata::kernels::q80_bp_set_thread_nonfinite(
+                            m_nf_ + (size_t) h0 * (size_t) strata::kernels::kNonfiniteBlocks,
+                            strata::kernels::kNonfiniteBlocks);
+                    }
                     if (!head_->run_argmax_bitplane_q8_1(xq_, HT, m_out_ + h0, nullptr, cs, err)) return false;
                 } else if (head_->bitplane_inplace()) {
                     float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
@@ -4078,9 +4094,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
             if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         } else {
-            // Item D2-wire: bit-plane argmax already wrote m_out_[0..T) and guards NaN rows; validate L2-hot
-            // head_mixed_[0..T, N) so m_nf_ is freshly populated without reading uninitialized head_logits_.
-            if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_mixed_, T, (int) N, m_nf_, cs);
+            // W6-D: nonfinite check folded directly into q80_bp_argmax_* above (populates m_nf_ per row with
+            // stride kNonfiniteBlocks), eliminating the standalone logits_nonfinite_rows launch.
         }
     }
     stamp(g.n_layers, 1, 0);
@@ -4353,6 +4368,7 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    (ar_off_ ? graph_last_used_nr_ : graph_last_used_)[sel_long_][T] = ++graph_use_tick_;
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,
@@ -4718,6 +4734,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    (ar_off_ ? graph_last_used_nr_ : graph_last_used_)[sel_long_][T] = ++graph_use_tick_;
     (void) cudaStreamQuery(cs_);
     prelaunched_ = T;
     return true;
@@ -4826,6 +4843,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const int probe_idx = probe_on && !pre ? probe_count.fetch_add(1) : -1;
     const bool probe_this = probe_idx >= 0 && probe_idx < 12;
     Clock::time_point probe_t0 = Clock::now();
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    bool early_sampled = false;
+    (ar_off_ ? graph_last_used_nr_ : graph_last_used_)[sel_long_][T] = ++graph_use_tick_;
     if (!pre) {
         if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -4886,6 +4906,33 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+        // W6-D: Queue GPU head sampling (and lazy bit-plane full-logits materialization if needed) onto cs_
+        // immediately after cudaGraphLaunch and before cudaStreamQuery(cs_) to eliminate the 2nd full WDDM
+        // cudaStreamSynchronize(cs_) per round. Requires sampler_warmed_ on temp>0 so split_scratch never calls
+        // cudaMalloc while a doorbell graph is in flight, and excludes threaded launch / spec_q / measure paths.
+#if defined(STRATA_VERIFY_HGL)
+        const bool can_queue_head = !threaded_launch;
+#else
+        const bool can_queue_head = true;
+#endif
+        const bool early_sample_ok =
+            can_queue_head && le_ >= g.n_layers && head_sampling_ && !measure &&
+            (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr) &&
+            !(sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT) &&
+            (!sampled || sampler_warmed_);
+        if (early_sample_ok) {
+            head_logits_materialized_ = !bp_head_used_[T];
+            if (!head_logits_materialized_ && !materialize_head_logits(T, false, err)) {
+                (void) release_gpu_waits(5000);
+                return false;
+            }
+            SamplerParams sp = sampling_;
+            sp.counter = (uint64_t) pos0;
+            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+            spec_q_ = nullptr;
+            spec_nq_ = 0;
+            early_sampled = true;
+        }
 #if defined(STRATA_VERIFY_HGL)
         (void) launch_o->query();
 #else
@@ -4940,7 +4987,22 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         } else {
             *flag = 1;
         }
-    } else
+    } else {
+        bool ple_done = false;
+        // W6-D: Hide host PLE gather behind Layer 0 GPU execution (embed + HC + mixer + router) instead of
+        // spinning idle in `while (*seq < 1)` and stalling Layer 0's `waitCPU` before raising `*flag = 1`.
+        // Layer 0 never touches h_ple_/m_ple_ (only Layer 1 pre(1, 0) reads m_ple_ after Layer 0 completes).
+        if (do_ple && !ple_p2p_on_ && lb_ == 0) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                (void) release_gpu_waits(5000);
+                return false;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata_store_fence();
+            ms_host += ms_since(tp);
+            ple_done = true;
+        }
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k / G;
         const int grp = (int) (k % G);
@@ -4990,7 +5052,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const Clock::time_point b = Clock::now();
         if (h_gpu_handled_ != nullptr && ((const volatile uint32_t*) h_gpu_handled_)[k] != 0u) {
             // Queue 9.5 (STRATA_ZERO_DOORBELL): GPU planned and paged all experts for this layer; skip CPU pool.
-            if (k == 0 && do_ple) {
+            if (k == 0 && do_ple && !ple_done) {
                 const Clock::time_point tp = Clock::now();
                 if (ple_p2p_on_) {
                     if (!wait_ple_p2p(err)) { (void) release_gpu_waits(5000); return false; }
@@ -5001,6 +5063,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 strata_store_fence();
                 ms_host += ms_since(tp);
+                ple_done = true;
             }
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
@@ -5048,11 +5111,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
         }
-        // Layer 1's pre(1, 0) copies h_ple_ -> ple_ after Layer 0's wait_flag_ge(m_flag_, 1).
-        // By collecting PLE here at k == 0 (after publishing flagA/flagB for Layer 0 so the GPU can run
-        // Layer 0's VRAM experts, and before raising *flag = 1), the NVMe PLE reads overlap with both
-        // MtpDrafter::draft and Layer 0's attention + router + expert execution!
-        if (k == 0 && do_ple) {
+        // Fallback PLE completion for ple_p2p_on_ (async P2P copy running in parallel with Layer 0) or lb_ > 0.
+        if (k == 0 && do_ple && !ple_done) {
             const Clock::time_point tp = Clock::now();
             if (ple_p2p_on_) {
                 if (!wait_ple_p2p(err)) { (void) release_gpu_waits(5000); return false; }
@@ -5063,11 +5123,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
+            ple_done = true;
         }
         if (!(test_stall && k + 1 == steps)) *flag = want;
         if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
+    }
     }
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
     if (chain) {
@@ -5140,9 +5202,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ++windows;
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
-    head_logits_materialized_ = !bp_head_used_[T];
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || measure)) {
+    if (!early_sampled) head_logits_materialized_ = !bp_head_used_[T];
+    if (!early_sampled && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || measure)) {
         if (!head_logits_materialized_ && !materialize_head_logits(T, false, err)) return false;
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
@@ -5156,7 +5217,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 d_spec_ = nullptr;
             }
             if (d_spec_ != nullptr) {
-                const int nq = measure ? spec_nq_ : std::min(spec_nq_, T - 1);
+                const int nq = measure ? spec_nq_ : (std::min)(spec_nq_, T - 1);
                 int32_t* d_q = d_spec_ + kVerifyMaxT;
                 if ((T == 1 || cudaMemcpyAsync(d_spec_, tokens + 1, (size_t) (T - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) ==
                         cudaSuccess) &&
@@ -5182,6 +5243,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             err = "verify: the head sampling failed";
             return false;
         }
+        if (sampled) sampler_warmed_ = true;
     }
     if (measure) {
         for (int t = 0; t < T; ++t)
@@ -5305,6 +5367,7 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     Verifier* v = (Verifier*) ctx;
     const uint32_t want = v->cur_layer_ + 1;
     if (n <= 0) { raise_flag(v->h_flagB_, want); return; }
+    if (n > (int) v->sink_.staging_cap) n = (int) v->sink_.staging_cap;
     v->copy_used_ = true;
     uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
     // STRATA_DMA_BATCH (midhatn's #807, F12): the group's independent uploads as one cudaMemcpyBatchAsync.  Mode 0 is
@@ -6062,10 +6125,11 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
 bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 1) return true;
-    bool have[strata::kernels::kWindowMaxT + 1] = {};
-    const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+    bool have[strata::kernels::kVerifyLongT + 1] = {};
+    const int top = (std::min)(max_t_, (int) strata::kernels::kVerifyLongT);
     for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
-    const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
+    uint64_t* last_used = (ar_off_ ? graph_last_used_nr_ : graph_last_used_)[sel_long_];
+    const int victim = strata::core::pick_window_victim_lru(have, last_used, top, keep_t, prelaunched_);
     if (victim == 0) return true;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before window graph eviction failed";
@@ -6075,6 +6139,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     cudaGraphExecDestroy(e);
     e = nullptr;
     (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+    last_used[victim] = 0;
     evicted = true;
     return true;
 }
@@ -6198,10 +6263,17 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
             cudaDeviceProp prop{};
             const bool small_vram = cudaGetDeviceProperties(&prop, device_) == cudaSuccess &&
                                     prop.totalGlobalMem > 0 && prop.totalGlobalMem <= (13ull << 30);
-            cap = small_vram ? 4 : 0;
+            if (small_vram) {
+                // W6-D: Keep T=1..5 resident simultaneously when headroom is comfortable (>= 320 MiB);
+                // otherwise cap at 4 with LRU eviction so rare T=6..8 captures never thrash hot T=4.
+                constexpr size_t kComfortableGraphHeadroom = 320ull << 20;
+                cap = strata::core::device_free_bytes() >= kComfortableGraphHeadroom ? 5 : 4;
+            } else {
+                cap = 0;
+            }
         }
         if (cap > 0) {
-            const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+            const int top = (std::min)(max_t_, (int) strata::kernels::kVerifyLongT);
             auto live_graphs = [&]() {
                 int n = 0;
                 for (int t = 1; t <= top; ++t)
@@ -7206,6 +7278,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    graph_last_used_[sl][T] = ++graph_use_tick_;
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
     if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now

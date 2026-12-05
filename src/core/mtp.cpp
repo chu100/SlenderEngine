@@ -101,7 +101,7 @@ bool mtp_catchup_all() {
     return on;
 }
 // STRATA_MTP_CHAIN_GRAPH (default 1): fuse catch-up + steps 0..max_steps-1 into a single CUDA graph launch for
-// greedy unforced MTP chains of 2..4 drafts, eliminating per-step WDDM launch + host-sync roundtrips.
+// greedy unforced MTP chains of 2..6 drafts, eliminating per-step WDDM launch + host-sync roundtrips.
 // Set =0 to revert to per-step launches (round_exec_ + step_exec_[j]) for clean A/B comparison.
 bool mtp_chain_graph_on() {
     static const bool on = [] {
@@ -109,6 +109,64 @@ bool mtp_chain_graph_on() {
         return v == nullptr || v[0] != '0';
     }();
     return on;
+}
+// STRATA_MTP_ZERO_SYNC (default 1): skip the critical-path cudaStreamSynchronize(cs_) at the end of draft() once
+// wait_step(n-1) observes the final draft token via PCIe posted write, syncing cs_ lazily before the next launch
+// or idle()/kv_state()/experts_lend(). Set =0 for immediate sync A/B comparison.
+bool mtp_zero_sync_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_ZERO_SYNC");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+// STRATA_MTP_HC_Q8 (default 1 on CUDA/HIP): keep MTP's 3 hyper-connection down/up projections in Q8_0 so
+// fused_gr_read_multi runs gr_down_q8_v2 / gr_up_q8_v2 (~47% less HC weight traffic per draft step).
+// attn_hyper_connection retains its BF16 copy for Prefill::draft_kv; mlp_hyper_connection and hyper_connection_mixer
+// live as Q8_0 only. Set =0 to keep BF16 HC weights.
+bool mtp_hc_q8_on() {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_HC_Q8");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+// STRATA_MTP_SCREEN_HEAD (default 1 on CUDA sm_80+): use the 2-bit mapped Q8_0 proxy screener for MTP's pruned
+// draft head (2.5 bits/weight proxy + exact Q8_0 Stage-2 rescore directly from the main head, including 4+2+2
+// in-place bit-plane layout), cutting head traffic and VRAM while keeping Dynamic OOV vocab active even under
+// --mtp-q4 all. Set =0 to fall back to a gathered Q4_0/Q8_0 dhead_ copy.
+bool mtp_screen_head_on(int dev) {
+#if defined(STRATA_GPU_METAL)
+    (void) dev;
+    return false;
+#else
+    const char* env = std::getenv("STRATA_MTP_SCREEN_HEAD");
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    (void) dev;
+    return false;
+#else
+    int cc_major = 0;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return cc_major >= 8;
+#endif
+#endif
+}
+int mtp_screen_k() {
+    static const int k = [] {
+        const char* v = std::getenv("STRATA_MTP_SCREEN_K");
+        if (v != nullptr && v[0] != '\0') return (std::max)(32, (std::min)(512, std::atoi(v)));
+        return 256;
+    }();
+    return k;
 }
 // STRATA_MTP_COND_GRAPH (default 1 on CUDA >= 12.4): wrap steps 1..steps-1 in nested cudaGraphNodeTypeConditional
 // (If) nodes inside chain_exec_ so early-stopped rounds skip unexecuted draft steps on the GPU. Set =0 for fallback.
@@ -481,6 +539,112 @@ bool is_draft_kv_q8_tensor(const std::string& name) {
            name == "self_attn.v_proj.weight";
 }
 
+bool is_attn_hc_weight_tensor(const std::string& name) {
+    return name == "attn_hyper_connection.input_mix_weight_down.weight" ||
+           name == "attn_hyper_connection.input_mix_weight_up.weight";
+}
+
+bool is_hc_weight_tensor(const std::string& name) {
+    return is_attn_hc_weight_tensor(name) ||
+           name == "mlp_hyper_connection.input_mix_weight_down.weight" ||
+           name == "mlp_hyper_connection.input_mix_weight_up.weight" ||
+           name == "hyper_connection_mixer.input_mix_weight_down.weight" ||
+           name == "hyper_connection_mixer.input_mix_weight_up.weight";
+}
+
+// Compute conservative per-step and cumulative-product probability lower bounds for GPU conditional chain graphs
+// (STRATA_MTP_COND_GRAPH=1) when `chain_rule_` (STRATA_SPEC_COST=1 / DraftPolicy::keep_draft) is installed.
+// Calling `rule(0, ...)` resets ChainState without mutating DraftPolicy; the real `rule(0, p0)` after wait_step(0)
+// overwrites ChainState and chain_rows with the true step-0 outcome.
+void compute_chain_rule_thresholds(const std::function<bool(int, float)>& rule, int max_steps,
+                                   float* step_thr, float* cum_thr) {
+    static constexpr float kGrid[] = {0.0f, 0.25f, 0.499f, 0.699f, 0.799f, 0.899f, 0.949f, 0.979f, 0.994f, 1.0f};
+    constexpr int kGridN = (int) (sizeof(kGrid) / sizeof(kGrid[0]));
+    const int n_dec = (std::min)(max_steps - 1, 6);
+    for (int j = 0; j < 6; ++j) {
+        step_thr[j] = 0.0f;
+        cum_thr[j] = 0.0f;
+    }
+    if (n_dec <= 0) return;
+
+    auto find_step0 = [&]() -> float {
+        if (rule(0, 0.0f)) return 0.0f;
+        int first_pass = -1;
+        for (int k = 1; k < kGridN; ++k) {
+            if (rule(0, kGrid[k])) { first_pass = k; break; }
+        }
+        if (first_pass < 0) return 2.0f;
+        float lo = kGrid[first_pass - 1], hi = kGrid[first_pass];
+        for (int it = 0; it < 6; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            if (rule(0, mid)) hi = mid;
+            else lo = mid;
+        }
+        return (std::max)(0.0f, lo - 1e-3f);
+    };
+    step_thr[0] = find_step0();
+    cum_thr[0] = step_thr[0];
+    if (step_thr[0] > 1.0f) {
+        for (int j = 1; j < n_dec; ++j) { step_thr[j] = 2.0f; cum_thr[j] = 2.0f; }
+        return;
+    }
+
+    for (int j = 1; j < n_dec; ++j) {
+        float min_p = 2.0f;
+        float min_c = 2.0f;
+        for (int pat = 0; pat < 7; ++pat) {
+            float pref[6] = {};
+            float prod = 1.0f;
+            bool pref_ok = true;
+            for (int i = 0; i < j; ++i) {
+                const float lo_i = (std::min)(1.0f, step_thr[i] + 0.002f);
+                float pi = lo_i;
+                if (pat == 0) pi = lo_i;
+                else if (pat == 1) pi = 0.75f * lo_i + 0.25f * 1.0f;
+                else if (pat == 2) pi = 0.50f * lo_i + 0.50f * 1.0f;
+                else if (pat == 3) pi = 0.25f * lo_i + 0.75f * 1.0f;
+                else if (pat == 4) pi = 1.0f;
+                else if (pat == 5) pi = (i == 0) ? lo_i : 1.0f;
+                else pi = (i + 1 == j) ? lo_i : 1.0f;
+                pref[i] = pi;
+                prod *= pi;
+                if (!rule(i, pi)) { pref_ok = false; break; }
+            }
+            if (!pref_ok) continue;
+            auto replay_and_test = [&](float pj) -> bool {
+                for (int i = 0; i < j; ++i) (void) rule(i, pref[i]);
+                return rule(j, pj);
+            };
+            if (rule(j, 0.0f)) {
+                min_p = 0.0f;
+                min_c = 0.0f;
+                break;
+            }
+            int first_pass = -1;
+            for (int k = 1; k < kGridN; ++k) {
+                if (replay_and_test(kGrid[k])) { first_pass = k; break; }
+            }
+            if (first_pass < 0) continue;
+            float lo = kGrid[first_pass - 1], hi = kGrid[first_pass];
+            for (int it = 0; it < 4; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                if (replay_and_test(mid)) hi = mid;
+                else lo = mid;
+            }
+            if (lo < min_p) min_p = lo;
+            if (prod * lo < min_c) min_c = prod * lo;
+        }
+        if (min_p > 1.0f) {
+            step_thr[j] = 2.0f;
+            cum_thr[j] = 2.0f;
+            for (int k = j + 1; k < n_dec; ++k) { step_thr[k] = 2.0f; cum_thr[k] = 2.0f; }
+            break;
+        }
+        step_thr[j] = (std::max)(0.0f, min_p - 0.01f);
+        cum_thr[j] = (std::max)(0.0f, min_c - 0.01f);
+    }
+}
+
 constexpr const char* kRequiredQ8[] = {
     "fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
     "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
@@ -579,6 +743,7 @@ RrPadBuf rr_pad_get(const MtpDrafter* self) {
 
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
+    cs_busy_ = false;
     free_batch_arena();
     rr_pad_free(this);
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
@@ -621,12 +786,56 @@ MtpDrafter::~MtpDrafter() {
         strata::kernels::native_q8_0_sm60_release(dhead_);
         cudaFree(dhead_);
     }
+    if (owns_draft_head_ && dscreen_) cudaFree(dscreen_);
+    if (owns_dscreen_scr_ && dscreen_scr_) cudaFree(dscreen_scr_);
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
     if (owns_draft_head_ && dyn_ids_dev_) cudaFree(dyn_ids_dev_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_kpos_, h_row_, h_out_, h_prob_, h_min_p_, h_force_, h_floor_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
+}
+
+bool MtpDrafter::sync_if_busy(std::string& err) {
+    if (!cs_busy_) return true;
+    if (cs_) {
+        const cudaError_t q = cudaStreamQuery(cs_);
+        if (q == cudaSuccess) {
+            cs_busy_ = false;
+            return true;
+        }
+        if (q != cudaErrorNotReady) {
+            cs_busy_ = false;
+            err = std::string("mtp: ") + cudaGetErrorString(q);
+            return false;
+        }
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            cs_busy_ = false;
+            err = std::string("mtp: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    cs_busy_ = false;
+    return true;
+}
+
+void MtpDrafter::drop_decode_graphs() {
+    if (cs_busy_ && cs_) {
+        (void) cudaStreamSynchronize(cs_);
+        cs_busy_ = false;
+    }
+    for (cudaGraphExec_t& e : round_exec_) if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (cudaGraphExec_t& e : round_exec_c_) if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (cudaGraphExec_t& e : step_exec_) if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (cudaGraphExec_t& e : step_exec_c_) if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (int t = 0; t < 9; ++t) {
+        for (int s = 0; s <= kMaxChainGraphSteps; ++s) {
+            if (chain_exec_[t][s]) { cudaGraphExecDestroy(chain_exec_[t][s]); chain_exec_[t][s] = nullptr; }
+            if (chain_exec_noprob_[t][s]) { cudaGraphExecDestroy(chain_exec_noprob_[t][s]); chain_exec_noprob_[t][s] = nullptr; }
+            chain_exec_cond_[t][s] = false;
+        }
+    }
+    head_graphs_valid_ = false;
 }
 
 const float* MtpDrafter::f32(const char* name) const {
@@ -655,7 +864,7 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
     uint64_t total = 0;
     std::vector<std::pair<const Tensor*, uint64_t>> plan;
     for (const auto& t : tensors_) {
-        if (t.kind != "q8_0" || t.cols % 32 != 0 || is_unused_dense_tensor(t.name)) continue;
+        if (t.kind != "q8_0" || t.cols % 32 != 0 || is_unused_dense_tensor(t.name) || is_hc_weight_tensor(t.name)) continue;
         plan.push_back({&t, total});
         total += ((uint64_t) t.rows * (uint64_t) (t.cols / 32) * 18 + 255) & ~255ull;
     }
@@ -700,17 +909,40 @@ bool MtpDrafter::upload_dense(const std::vector<uint8_t>& blob, std::string& err
     }
     if (q4_ && !make_q4_dense(blob, err)) return false;
 
+    const bool want_hc_q8 = g_ != nullptr && mtp_hc_q8_on() &&
+                            strata::kernels::fused_gr_supported(g_->n_embd, g_->hc, g_->hc_lr) &&
+                            (g_->hc * g_->n_embd) % 32 == 0 && g_->hc_lr % 32 == 0;
+    auto has_tensor_kind = [&](const std::string& name, const char* kind) -> bool {
+        for (const auto& t : tensors_)
+            if (t.name == name && t.kind == kind) return true;
+        return false;
+    };
+    bool need_hc_quant = false;
+    if (want_hc_q8) {
+        for (const auto& t : tensors_) {
+            if (t.kind == "bf16" && is_hc_weight_tensor(t.name) && t.cols % 32 == 0 && !has_tensor_kind(t.name, "q8_0")) {
+                need_hc_quant = true;
+                break;
+            }
+        }
+    }
+
     auto keep_in_dense = [&](const Tensor& t) -> bool {
         if (is_unused_dense_tensor(t.name)) return false;
-        if (dense4_ != nullptr && t.kind == "q8_0" && !is_draft_kv_q8_tensor(t.name)) {
+        if (dense4_ != nullptr && t.kind == "q8_0" && !is_draft_kv_q8_tensor(t.name) && !is_hc_weight_tensor(t.name)) {
             // Served from dense4_ via wq(); Prefill::draft_kv only reads the four front projections in Q8_0.
             for (const auto& e : q4_off_)
                 if (e.first == t.name) return false;
         }
+        if (want_hc_q8 && t.kind == "bf16" && is_hc_weight_tensor(t.name) && !is_attn_hc_weight_tensor(t.name) &&
+            (need_hc_quant || has_tensor_kind(t.name, "q8_0"))) {
+            // mlp_hyper_connection and hyper_connection_mixer live as Q8_0 only (Prefill::draft_kv only reads attn HC).
+            return false;
+        }
         return true;
     };
 
-    bool any_dropped = false;
+    bool any_dropped = need_hc_quant;
     for (const auto& t : tensors_)
         if (!keep_in_dense(t)) { any_dropped = true; break; }
 
@@ -719,8 +951,29 @@ bool MtpDrafter::upload_dense(const std::vector<uint8_t>& blob, std::string& err
     std::vector<uint8_t> compact;
     std::vector<Tensor> kept;
     if (any_dropped) {
-        kept.reserve(tensors_.size());
+        kept.reserve(tensors_.size() + 6);
         for (const auto& t : tensors_) {
+            if (want_hc_q8 && t.kind == "bf16" && is_hc_weight_tensor(t.name) && t.cols % 32 == 0 &&
+                !has_tensor_kind(t.name, "q8_0")) {
+                const int64_t n_elems = t.rows * t.cols;
+                std::vector<float> f((size_t) n_elems);
+                const uint8_t* raw = blob.data() + t.off;
+                for (int64_t i = 0; i < n_elems; ++i) {
+                    uint16_t b = 0;
+                    std::memcpy(&b, raw + (size_t) i * 2, 2);
+                    f[(size_t) i] = bf16_to_f32(b);
+                }
+                std::vector<uint8_t> q;
+                quantize_q8_0_rows(f.data(), t.rows, t.cols, q);
+                const uint64_t pad = (256ull - (compact.size() & 255ull)) & 255ull;
+                if (pad) compact.insert(compact.end(), (size_t) pad, 0);
+                Tensor qt = t;
+                qt.kind = "q8_0";
+                qt.off = (uint64_t) compact.size();
+                qt.bytes = (uint64_t) q.size();
+                compact.insert(compact.end(), q.begin(), q.end());
+                kept.push_back(std::move(qt));
+            }
             if (!keep_in_dense(t)) continue;
             const uint64_t pad = (256ull - (compact.size() & 255ull)) & 255ull;
             if (pad) compact.insert(compact.end(), (size_t) pad, 0);
@@ -747,8 +1000,18 @@ bool MtpDrafter::upload_dense(const std::vector<uint8_t>& blob, std::string& err
         tensors_ = std::move(kept);
         std::fprintf(stderr, "strata mtp: dense weights compacted %.1f -> %.1f MiB (dropped %.1f MiB unused%s)\n",
                      (double) blob.size() / 1048576.0, (double) upload_bytes / 1048576.0,
-                     (double) (blob.size() - upload_bytes) / 1048576.0,
-                     dense4_ != nullptr ? " Q8_0 decode projections/indexer" : " indexer");
+                     (double) ((int64_t) blob.size() - (int64_t) upload_bytes) / 1048576.0,
+                     dense4_ != nullptr ? " Q8_0 decode projections/indexer" : " indexer/BF16 HC");
+    }
+    if (want_hc_q8) {
+        int hc_q8_cnt = 0;
+        uint64_t hc_q8_bytes = 0;
+        for (const auto& t : tensors_)
+            if (t.kind == "q8_0" && is_hc_weight_tensor(t.name)) { ++hc_q8_cnt; hc_q8_bytes += t.bytes; }
+        if (hc_q8_cnt == 6) {
+            std::fprintf(stderr, "strata mtp: 3 hyper-connections in Q8_0 (%.1f MiB; gr_down_q8_v2/gr_up_q8_v2)\n",
+                         (double) hc_q8_bytes / 1048576.0);
+        }
     }
     dense_bytes_ = upload_bytes;
     vram_ += upload_bytes;
@@ -961,15 +1224,20 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     append_dense("fc_hidden.weight", "q8_0", N, N, fh.data(), fh.size());
                 }
             }
+            const bool hc_q8_gguf = mtp_hc_q8_on() && strata::kernels::fused_gr_supported(N, HC, LR) &&
+                                    (HC * N) % 32 == 0 && LR % 32 == 0;
             for (const auto& hc_pair : {std::pair<const char*, const char*>{"hc_attn", "attn_hyper_connection"},
                                         std::pair<const char*, const char*>{"hc_ffn", "mlp_hyper_connection"}}) {
                 const std::string hs = hc_pair.first, hd = hc_pair.second;
-                if (!emit_f32(hs + "_norm.weight", hd + ".hc_norm.weight", HC * N) ||
-                    !emit_bf16(hs + "_up.weight", hd + ".input_mix_weight_up.weight", HC * N, LR)) return false;
+                const bool keep_bf16 = !hc_q8_gguf || (hs == "hc_attn");   // Prefill::draft_kv reads attn HC in BF16
+                if (!emit_f32(hs + "_norm.weight", hd + ".hc_norm.weight", HC * N)) return false;
+                if (hc_q8_gguf && !emit_q8(hs + "_up.weight", hd + ".input_mix_weight_up.weight", HC * N, LR)) return false;
+                if (keep_bf16 && !emit_bf16(hs + "_up.weight", hd + ".input_mix_weight_up.weight", HC * N, LR)) return false;
                 size_t di_shard = 0;
                 if (find_t(hs + "_down.weight") != nullptr) {
-                    if (!emit_bf16(hs + "_down.weight", hd + ".input_mix_weight_down.weight", LR, HC * N) ||
-                        !emit_bf16(hs + "_inject.weight", hd + ".block_inject_weight.weight", HC, HC * N)) return false;
+                    if (hc_q8_gguf && !emit_q8(hs + "_down.weight", hd + ".input_mix_weight_down.weight", LR, HC * N)) return false;
+                    if (keep_bf16 && !emit_bf16(hs + "_down.weight", hd + ".input_mix_weight_down.weight", LR, HC * N)) return false;
+                    if (!emit_bf16(hs + "_inject.weight", hd + ".block_inject_weight.weight", HC, HC * N)) return false;
                 } else if (const strata::TensorInfo* di = find_t(hs + "_down_inject.weight", &di_shard)) {
                     if (di->shape.size() != 2 || (int64_t) di->shape[0] != HC * N || (int64_t) di->shape[1] != LR + HC) {
                         err = "mtp gguf: unexpected " + di->name + " shape (expected [" + std::to_string(HC * N) + ", " +
@@ -980,27 +1248,73 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     if (!raw) return false;
                     const size_t dn_bytes = (size_t) (LR * HC * N) * 2;
                     const size_t inj_bytes = (size_t) (HC * HC * N) * 2;
-                    if (di->type == 30) {
+                    if (hc_q8_gguf && di->type == GGML_Q8_0) {
+                        const size_t q8_row = (size_t) ((HC * N) / 32) * 34;
+                        const size_t dn_q8_bytes = (size_t) LR * q8_row;
+                        append_dense(hd + ".input_mix_weight_down.weight", "q8_0", LR, HC * N, raw, dn_q8_bytes);
+                        if (keep_bf16) {
+                            std::vector<float> f;
+                            if (!dequant_gguf_to_f32(*di, raw, (LR + HC) * HC * N, f, err)) return false;
+                            std::vector<uint16_t> bf(f.size());
+                            for (size_t i = 0; i < f.size(); ++i) bf[i] = f32_to_bf16_bits(f[i]);
+                            append_dense(hd + ".input_mix_weight_down.weight", "bf16", LR, HC * N,
+                                         (const uint8_t*) bf.data(), dn_bytes);
+                            append_dense(hd + ".block_inject_weight.weight", "bf16", HC, HC * N,
+                                         (const uint8_t*) bf.data() + dn_bytes, inj_bytes);
+                        } else {
+                            // Dequantize only the HC inject rows (4 * HC * N floats) to BF16.
+                            const uint8_t* inj_raw = raw + dn_q8_bytes;
+                            const int64_t inj_nb = (HC * HC * N) / 32;
+                            std::vector<uint16_t> bf_inj((size_t) (HC * HC * N));
+                            for (int64_t b = 0; b < inj_nb; ++b) {
+                                const uint8_t* blk = inj_raw + (size_t) b * 34;
+                                uint16_t dh = 0;
+                                std::memcpy(&dh, blk, 2);
+                                const float d = f16_to_f32(dh);
+                                for (int i = 0; i < 32; ++i)
+                                    bf_inj[(size_t) (b * 32 + i)] = f32_to_bf16_bits((float) (int8_t) blk[2 + i] * d);
+                            }
+                            append_dense(hd + ".block_inject_weight.weight", "bf16", HC, HC * N,
+                                         (const uint8_t*) bf_inj.data(), inj_bytes);
+                        }
+                    } else if (!hc_q8_gguf && di->type == 30) {
                         append_dense(hd + ".input_mix_weight_down.weight", "bf16", LR, HC * N, raw, dn_bytes);
                         append_dense(hd + ".block_inject_weight.weight", "bf16", HC, HC * N, raw + dn_bytes, inj_bytes);
                     } else {
                         std::vector<float> f;
                         if (!dequant_gguf_to_f32(*di, raw, (LR + HC) * HC * N, f, err)) return false;
-                        std::vector<uint16_t> bf(f.size());
-                        for (size_t i = 0; i < f.size(); ++i) bf[i] = f32_to_bf16_bits(f[i]);
-                        append_dense(hd + ".input_mix_weight_down.weight", "bf16", LR, HC * N, (const uint8_t*) bf.data(), dn_bytes);
+                        if (hc_q8_gguf) {
+                            std::vector<uint8_t> q;
+                            quantize_q8_0_rows(f.data(), LR, HC * N, q);
+                            append_dense(hd + ".input_mix_weight_down.weight", "q8_0", LR, HC * N, q.data(), q.size());
+                        }
+                        if (keep_bf16) {
+                            std::vector<uint16_t> bf_dn((size_t) (LR * HC * N));
+                            for (size_t i = 0; i < bf_dn.size(); ++i) bf_dn[i] = f32_to_bf16_bits(f[i]);
+                            append_dense(hd + ".input_mix_weight_down.weight", "bf16", LR, HC * N,
+                                         (const uint8_t*) bf_dn.data(), dn_bytes);
+                        }
+                        std::vector<uint16_t> bf_inj((size_t) (HC * HC * N));
+                        const size_t inj_off = (size_t) (LR * HC * N);
+                        for (size_t i = 0; i < bf_inj.size(); ++i) bf_inj[i] = f32_to_bf16_bits(f[inj_off + i]);
                         append_dense(hd + ".block_inject_weight.weight", "bf16", HC, HC * N,
-                                     (const uint8_t*) bf.data() + dn_bytes, inj_bytes);
+                                     (const uint8_t*) bf_inj.data(), inj_bytes);
                     }
                 } else {
                     err = "mtp gguf: missing tensor " + p + hs + "_down.weight / " + p + hs + "_down_inject.weight";
                     return false;
                 }
             }
-            if (!emit_f32("nextn.hc_head_norm.weight", "hyper_connection_mixer.hc_norm.weight", HC * N) ||
-                !emit_bf16("nextn.hc_head_down.weight", "hyper_connection_mixer.input_mix_weight_down.weight", LR, HC * N) ||
-                !emit_bf16("nextn.hc_head_up.weight", "hyper_connection_mixer.input_mix_weight_up.weight", HC * N, LR))
-                return false;
+            if (!emit_f32("nextn.hc_head_norm.weight", "hyper_connection_mixer.hc_norm.weight", HC * N)) return false;
+            if (hc_q8_gguf) {
+                if (!emit_q8("nextn.hc_head_down.weight", "hyper_connection_mixer.input_mix_weight_down.weight", LR, HC * N) ||
+                    !emit_q8("nextn.hc_head_up.weight", "hyper_connection_mixer.input_mix_weight_up.weight", HC * N, LR))
+                    return false;
+            } else {
+                if (!emit_bf16("nextn.hc_head_down.weight", "hyper_connection_mixer.input_mix_weight_down.weight", LR, HC * N) ||
+                    !emit_bf16("nextn.hc_head_up.weight", "hyper_connection_mixer.input_mix_weight_up.weight", HC * N, LR))
+                    return false;
+            }
             if (find_t("attn_q.weight") != nullptr) {
                 if (!emit_q8("attn_q.weight", "self_attn.q_proj.weight", NH * 2 * HD, N) ||
                     !emit_q8("attn_k.weight", "self_attn.k_proj.weight", NKV * HD, N) ||
@@ -1344,7 +1658,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
               mapped(64, (void**) &h_row_, (void**) &m_row_) &&
               mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
               mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
-              mapped(64, (void**) &h_min_p_, (void**) &m_min_p_) &&
+              mapped(128, (void**) &h_min_p_, (void**) &m_min_p_) &&
               (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_));
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
@@ -1730,7 +2044,7 @@ bool MtpDrafter::experts_reclaim(std::string& err) {
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
     int64_t sub_n = 0;
     uint64_t sub_raw_bytes = 0;
-    if (dhead_ != nullptr) {
+    if (dhead_ != nullptr || dscreen_ != nullptr) {
         sub_n = dvocab_ != nullptr ? n_dvocab_ : 0;
     } else {
         const std::string vf = vocab_file();
@@ -1746,15 +2060,34 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             }
         }
     }
-    const int64_t dyn_extra = (dhead_ == nullptr && sub_n > 0 && !q4_head_ && mtp_dynamic_vocab_on())
-                                  ? (int64_t) kMaxDynamicVocab
-                                  : 0;
+    const bool will_screen =
+#if !defined(STRATA_GPU_METAL)
+        dhead_ == nullptr && dscreen_ == nullptr && owns_draft_head_ && sub_n >= 4096 &&
+        g_ != nullptr && g_->n_embd > 0 && head_row_bytes == (uint64_t) (g_->n_embd / 32) * 34ull &&
+        mtp_screen_head_on(device_) && strata::kernels::mtp_screen_supported((int) g_->n_embd) &&
+        !coupled_draft_env() && !top2_env() && !mtp_q8_sm60();
+#else
+        false;
+#endif
+    const int64_t dyn_extra =
+        (dhead_ == nullptr && dscreen_ == nullptr && sub_n > 0 && (will_screen || !q4_head_) && mtp_dynamic_vocab_on())
+            ? (int64_t) kMaxDynamicVocab
+            : 0;
     const int64_t logits_nv = sub_n > 0 ? (sub_n + dyn_extra) : n_vocab;
     // Slot drafters borrowing the solo drafter's transient arena also borrow head_logits_ (0 bytes).
-    // Drafters with private logits only run record_rest() with T = 1 row over logits_nv tokens.
-    uint64_t bytes = (head_logits_ != nullptr || !owns_arena_) ? 0 : (uint64_t) logits_nv * sizeof(float);
-    if (dhead_ == nullptr && owns_draft_head_) {
-        if (sub_n > 0) {
+    // 2-bit mapped screen head skips head_logits_ completely (0 bytes).
+    uint64_t bytes = (head_logits_ != nullptr || !owns_arena_ || will_screen || dscreen_ != nullptr)
+                         ? 0
+                         : (uint64_t) logits_nv * sizeof(float);
+    if (dhead_ == nullptr && dscreen_ == nullptr && owns_draft_head_) {
+        if (will_screen) {
+#if !defined(STRATA_GPU_METAL)
+            const int64_t n_tot = sub_n + dyn_extra;
+            bytes += (uint64_t) strata::kernels::mtp_screen_bytes((int) g_->n_embd, n_tot) +
+                     (uint64_t) strata::kernels::mtp_screen_scratch_bytes(n_tot) +
+                     sub_raw_bytes + (uint64_t) dyn_extra * 8ull;
+#endif
+        } else if (sub_n > 0) {
             uint64_t eff_row_bytes = head_row_bytes;
 #ifdef STRATA_NATIVE_EXPERTS
             if (q4_head_ && g_ != nullptr && g_->n_embd > 0 && g_->n_embd % 32 == 0)
@@ -1860,12 +2193,14 @@ bool MtpDrafter::setup_coupled(std::string& err, const MtpDrafter* shared) {
 void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
     coupled_active_ = coupled_ok_ && !sp.greedy && sp.temperature > 0.0f && sp.temperature >= spec_min_temp();
     if (!coupled_active_) return;
+    if (cs_busy_ && cs_) { (void) cudaStreamSynchronize(cs_); cs_busy_ = false; }
     *h_cparams_ = sp;   // read by the next round graph (after the previous one has synced)
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
 }
 
 void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next) {
     if (!coupled_active_) return;
+    if (cs_busy_ && cs_) { (void) cudaStreamSynchronize(cs_); cs_busy_ = false; }
     const int h = coupled_hist_len(h_cparams_->penalty_last_n, kCoupledHistCap);
     coupled_hist_base(tail, n_tail, next, h, h_chist_ + (kCoupledHistCap - h));
 }
@@ -2060,6 +2395,25 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         }
         dhead_ = shared->dhead_;
         dhead_type_ = shared->dhead_type_;   // the subset's type (the main head's, or Q4_0): -1 failed every --batch-mtp step
+        dscreen_ = shared->dscreen_;
+        dscreen_bytes_ = shared->dscreen_bytes_;
+        dscreen_k_ = shared->dscreen_k_;
+#if !defined(STRATA_GPU_METAL)
+        if (dscreen_ != nullptr) {
+            if (!owns_stream_ && shared->dscreen_scr_ != nullptr) {
+                dscreen_scr_ = shared->dscreen_scr_;
+                owns_dscreen_scr_ = false;
+            } else {
+                const size_t sb = strata::kernels::mtp_screen_scratch_bytes(shared->n_dvocab_);
+                if (cudaMalloc(&dscreen_scr_, sb) != cudaSuccess) {
+                    err = "mtp: shared draft screen scratch does not fit";
+                    return false;
+                }
+                owns_dscreen_scr_ = true;
+                vram_ += sb;
+            }
+        }
+#endif
         dvocab_ = shared->dvocab_;
         n_dvocab_ = shared->n_dvocab_;
         n_dvocab_base_ = shared->n_dvocab_base_;
@@ -2069,8 +2423,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         owns_draft_head_ = false;
     }
     // the draft head's token subset (resolved from --mtp-draft-vocab, rt_dir, or GGUF auto-discovery),
-    // and --mtp-q4 head (which works for both pruned subsets and the full main head)
-    if (dhead_ == nullptr && shared == nullptr) {
+    // the 2-bit mapped Q8_0 screen head (STRATA_MTP_SCREEN_HEAD=1), and --mtp-q4 head fallback
+    if (dhead_ == nullptr && dscreen_ == nullptr && shared == nullptr) {
         bool have_subset = false;
         std::vector<uint8_t> raw;
         const std::string vf = resolve_vocab_file(true);
@@ -2108,7 +2462,82 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 }
             }
         }
-        if (q4_head_) {
+        bool built_screen = false;
+#if !defined(STRATA_GPU_METAL)
+        const bool can_screen =
+            have_subset &&
+            mtp_screen_head_on(device_) &&
+            head->type() == GGML_Q8_0 &&
+            head->weights() != nullptr &&
+            !head->on_host() &&
+            (head->device() < 0 || head->device() == device_) &&
+            strata::kernels::mtp_screen_supported((int) g_->n_embd) &&
+            !coupled_draft_env() &&
+            !top2_env() &&
+            !mtp_q8_sm60() &&
+            (int64_t) (raw.size() / 4) >= 4096;
+        if (can_screen) {
+            const int64_t n_base = (int64_t) (raw.size() / 4);
+            const int64_t n_cap = mtp_dynamic_vocab_on() ? (int64_t) kMaxDynamicVocab : 0;
+            const int64_t n_tot = n_base + n_cap;
+            const size_t dvocab_bytes = (size_t) n_tot * sizeof(int32_t);
+            const size_t s_bytes = strata::kernels::mtp_screen_bytes((int) g_->n_embd, n_tot);
+            const size_t scr_bytes = strata::kernels::mtp_screen_scratch_bytes(n_tot);
+            if (s_bytes > 0 && scr_bytes > 0 &&
+                cudaMalloc((void**) &dvocab_, dvocab_bytes) == cudaSuccess &&
+                cudaMalloc(&dscreen_, s_bytes) == cudaSuccess &&
+                cudaMalloc(&dscreen_scr_, scr_bytes) == cudaSuccess &&
+                (n_cap == 0 || cudaMalloc((void**) &dyn_ids_dev_, (size_t) n_cap * sizeof(int32_t)) == cudaSuccess)) {
+                dvocab_host_.resize((size_t) n_tot);
+                std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
+                // Unused dynamic OOV tail slots carry id -1: masked to -inf in Stage 1 and zeroed in dscreen_.
+                for (int64_t i = n_base; i < n_tot; ++i) dvocab_host_[(size_t) i] = -1;
+                cudaMemcpy(dvocab_, dvocab_host_.data(), dvocab_bytes, cudaMemcpyHostToDevice);
+                strata::kernels::mtp_screen_pack_mapped(head->weights(), dvocab_, 0, n_tot, n_tot, (int) g_->n_embd,
+                                                        n_vocab_, head->bitplane_inplace(), dscreen_, nullptr);
+                if (cudaDeviceSynchronize() == cudaSuccess) {
+                    n_dvocab_base_ = n_base;
+                    n_dvocab_cap_ = n_cap;
+                    n_dvocab_ = n_tot;
+                    dhead_type_ = GGML_Q8_0;
+                    dhead_plain_ = false;
+                    dhead_bytes_ = 0;
+                    dscreen_bytes_ = (uint64_t) (s_bytes + scr_bytes);
+                    dscreen_k_ = mtp_screen_k();
+                    owns_dscreen_scr_ = true;
+                    vram_ += dscreen_bytes_ + dvocab_bytes + (uint64_t) n_cap * sizeof(int32_t);
+                    in_base_vocab_.assign((size_t) n_vocab_, 0u);
+                    for (int64_t i = 0; i < n_base; ++i) {
+                        const int32_t id = dvocab_host_[(size_t) i];
+                        if (id >= 0 && (int64_t) id < n_vocab_) in_base_vocab_[(size_t) id] = 1u;
+                    }
+                    in_dyn_vocab_.assign((size_t) n_vocab_, 0u);
+                    dyn_oov_tokens_.clear();
+                    dyn_pending_.clear();
+                    dyn_flushed_ = 0;
+                    built_screen = true;
+                    std::fprintf(stderr,
+                                 "strata mtp: 2-bit mapped Q8_0 draft head over %lld base + %lld dynamic OOV tokens "
+                                 "(%.1f MiB proxy, K=%d, zero head copy%s)\n",
+                                 (long long) n_base, (long long) n_cap, (double) dscreen_bytes_ / 1048576.0,
+                                 dscreen_k_, q4_head_ ? ", replaces --mtp-q4 head" : "");
+                }
+            }
+            if (!built_screen) {
+                (void) cudaGetLastError();
+                if (dscreen_) { cudaFree(dscreen_); dscreen_ = nullptr; }
+                if (dscreen_scr_) { cudaFree(dscreen_scr_); dscreen_scr_ = nullptr; }
+                if (dvocab_) { cudaFree(dvocab_); dvocab_ = nullptr; }
+                if (dyn_ids_dev_) { cudaFree(dyn_ids_dev_); dyn_ids_dev_ = nullptr; }
+                dvocab_host_.clear();
+                owns_dscreen_scr_ = false;
+                std::fprintf(stderr, "strata mtp: 2-bit mapped draft head unavailable; falling back to gathered draft head\n");
+            }
+        }
+#endif
+        if (built_screen) {
+            // 2-bit mapped Q8_0 draft head active
+        } else if (q4_head_) {
             if (!build_q4_head(head, have_subset ? raw : std::vector<uint8_t>{}, err)) return false;
         } else if (have_subset) {
                 const int64_t n_base = (int64_t) (raw.size() / 4);
@@ -2220,9 +2649,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 }
         }
     }
-    // Allocate or share head_logits_ after dhead_ is resolved: record_rest() always runs T = 1 row over nv tokens.
-    const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
-    if (head_logits_ == nullptr) {
+    // Allocate or share head_logits_ after dhead_/dscreen_ is resolved: record_rest() skips head_logits_ when dscreen_ is active.
+    const int64_t nv = (dhead_ != nullptr || dscreen_ != nullptr) ? n_dvocab_ : n_vocab_;
+    if (head_logits_ == nullptr && dscreen_ == nullptr) {
         if (shared != nullptr && !owns_arena_ && shared->head_logits_ != nullptr && shared->head_logits_nv_ >= nv) {
             head_logits_ = shared->head_logits_;
             head_logits_nv_ = shared->head_logits_nv_;
@@ -2472,12 +2901,20 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         const bool fused_gr_ok = fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
         bool q8_attn = false;
         if (fused_gr_ok) {
+            const uint8_t* const q8_dn = (const uint8_t*) q8("attn_hyper_connection.input_mix_weight_down.weight");
+            const uint8_t* const q8_up = (const uint8_t*) q8("attn_hyper_connection.input_mix_weight_up.weight");
+            const bool use_q8 = q8_dn != nullptr && q8_up != nullptr;
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
                 fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
-                fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                if (use_q8) {
+                    fa[t].q8_down = q8_dn;
+                    fa[t].q8_up = q8_up;
+                } else {
+                    fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
+                    fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                }
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
@@ -2621,13 +3058,21 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         const bool fused_gr_ok = fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
         bool q8_mlp = false;
         if (fused_gr_ok) {
+            const uint8_t* const q8_dn = (const uint8_t*) q8("mlp_hyper_connection.input_mix_weight_down.weight");
+            const uint8_t* const q8_up = (const uint8_t*) q8("mlp_hyper_connection.input_mix_weight_up.weight");
+            const bool use_q8 = q8_dn != nullptr && q8_up != nullptr;
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
                 fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
-                fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
+                if (use_q8) {
+                    fa[t].q8_down = q8_dn;
+                    fa[t].q8_up = q8_up;
+                } else {
+                    fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
+                    fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
+                }
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
@@ -2842,14 +3287,22 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         g_mp.stamp(12, cs);
         // ---- the final mixer and the main model's head
         bool q8_head = false;
+        const uint8_t* const mix_q8_dn = (const uint8_t*) q8("hyper_connection_mixer.input_mix_weight_down.weight");
+        const uint8_t* const mix_q8_up = (const uint8_t*) q8("hyper_connection_mixer.input_mix_weight_up.weight");
+        const bool mix_use_q8 = mix_q8_dn != nullptr && mix_q8_up != nullptr;
         if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = y_ + t * N; fa[t].inj_prev = inj2_ + t * HC;
                 fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
-                fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                if (mix_use_q8) {
+                    fa[t].q8_down = mix_q8_dn;
+                    fa[t].q8_up = mix_q8_up;
+                } else {
+                    fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
+                    fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                }
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N;
@@ -2857,14 +3310,19 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
-        } else if (head_mix_multi_on) {
-            // the window's rows in one read (STRATA_HEAD_MIX_MULTI=0 keeps gr_read per row): bitwise the same sums
+        } else if (head_mix_multi_on || (fused_gr_ok && mix_use_q8)) {
+            // the window's rows in one read (STRATA_HEAD_MIX_MULTI=0 keeps gr_read per row when BF16): bitwise the same sums
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
                 fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
-                fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                if (mix_use_q8) {
+                    fa[t].q8_down = mix_q8_dn;
+                    fa[t].q8_up = mix_q8_up;
+                } else {
+                    fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
+                    fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                }
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
                 fa[t].n_embd = (int) g.n_embd; fa[t].hc_lr = (int) g.hc_lr;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
@@ -2879,6 +3337,16 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         g_mp.stamp(13, cs);
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+#if !defined(STRATA_GPU_METAL)
+        if (dscreen_ != nullptr && !coupled_rec_) {
+            mtp_screen_top1_mapped(dscreen_, head_->weights(), xq_, (int) N, n_dvocab_, n_vocab_, dscreen_k_, dvocab_,
+                                   head_->bitplane_inplace(), !map_in_select_rec_, dscreen_scr_, out_ids_,
+                                   skip_prob_rec_ ? nullptr : probs_, cs);
+            g_mp.stamp(14, cs);
+            g_mp.stamp(15, cs);
+            return true;
+        }
+#endif
         const bool has_dhead = dhead_ != nullptr;
         const bool has_dvocab = dvocab_ != nullptr;
         const int64_t nv = has_dhead ? n_dvocab_ : n_vocab_;
@@ -2975,6 +3443,7 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (prefill_exec_[T]) return true;
+    if (!sync_if_busy(err)) return false;
     using namespace strata::kernels;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const MappedCopy in[4] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) T * 4},
@@ -2982,19 +3451,25 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
                               {kpos_, m_kpos_, (int64_t) T * g_->n_head_kv}};
     copy_from_mapped_multi(in, 4, cs_);
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
-    return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
+    const bool done = finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
+    cs_busy_ = false;
+    return done;
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (prefill_dev_exec_[T]) return true;
+    if (!sync_if_busy(err)) return false;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
-    return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
+    const bool done = finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
+    cs_busy_ = false;
+    return done;
 }
 
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
+    if (!sync_if_busy(err)) return false;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     g_mp.init();   // (its allocation before the capture)
@@ -3044,7 +3519,13 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
-    return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+    const bool done = finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+    cs_busy_ = false;
+    if (done && head_ != nullptr) {
+        head_bp_captured_ = head_->bitplane_inplace();
+        head_graphs_valid_ = true;
+    }
+    return done;
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
@@ -3052,6 +3533,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
 bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
     if (exec) return true;
+    if (!sync_if_busy(err)) return false;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     const int row = max_t_ + j - 1;
@@ -3085,7 +3567,13 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
-    return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+    const bool done = finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+    cs_busy_ = false;
+    if (done && head_ != nullptr) {
+        head_bp_captured_ = head_->bitplane_inplace();
+        head_graphs_valid_ = true;
+    }
+    return done;
 }
 
 // Single-launch chained graph (STRATA_MTP_CHAIN_GRAPH=1): catch-up over T rows + `steps` greedy draft steps
@@ -3093,7 +3581,8 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
 // draft 0, and max_t_+j-1 steps 1..steps-1) are disjoint and staged in a single 6-entry copy_from_mapped_multi.
 // When `need_prob == false` (!has_gate && probs == nullptr), omits row_top_prob_split completely; when `need_prob == true`
 // on CUDA >= 12.4 (STRATA_MTP_COND_GRAPH=1), wraps steps 1..steps-1 in nested cudaGraphNodeTypeConditional (If) nodes
-// keyed on `*m_min_p_` so early-stopped rounds skip unused draft steps on the GPU.
+// keyed on `m_min_p_` (either scalar min_p or per-step/cumulative chain_rule_ thresholds) so early-stopped rounds skip
+// unused draft steps on the GPU.
 bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& err) {
     if (T < 1 || T > max_t_ || steps < 2 || steps > kMaxChainGraphSteps) {
         err = "mtp: chain graph arguments out of range";
@@ -3101,6 +3590,7 @@ bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& er
     }
     cudaGraphExec_t& exec = need_prob ? chain_exec_[T][steps] : chain_exec_noprob_[T][steps];
     if (exec) return true;
+    if (!sync_if_busy(err)) return false;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     const int64_t N = g_->n_embd, NH = g_->n_head, NKV = g_->n_head_kv;
@@ -3213,6 +3703,11 @@ bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& er
                     cudaGraphDestroy(root_graph);
                     if (cudaGraphUpload(exec, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
                         (void) cudaGetLastError();
+                    cs_busy_ = false;
+                    if (head_ != nullptr) {
+                        head_bp_captured_ = head_->bitplane_inplace();
+                        head_graphs_valid_ = true;
+                    }
                     return true;
                 }
             }
@@ -3287,7 +3782,13 @@ bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& er
     g_mp.base = -1;
     char what[56];
     std::snprintf(what, sizeof(what), "chain%s (T=%d, steps=%d)", need_prob ? "" : "-noprob", T, steps);
-    return finish_capture(cs_, ok, exec, what, err);
+    const bool done = finish_capture(cs_, ok, exec, what, err);
+    cs_busy_ = false;
+    if (done && head_ != nullptr) {
+        head_bp_captured_ = head_->bitplane_inplace();
+        head_graphs_valid_ = true;
+    }
+    return done;
 }
 
 void MtpDrafter::kv_restore(int64_t upto) {
@@ -3295,13 +3796,15 @@ void MtpDrafter::kv_restore(int64_t upto) {
     if (st_.kv_mode != 2 || upto <= 0) return;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
-    const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
+    const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = (std::max)(int64_t{0}, b1 - st_.n_slots);
     strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
     cudaStreamSynchronize(cs_);
+    cs_busy_ = false;
 }
 
 bool MtpDrafter::prepare_prefill(std::string& err) {
     const OnDevice on_device(device_);
+    if (!sync_if_busy(err)) return false;
     const int64_t per_row = 1 + 4 + g_->n_head + g_->n_head_kv;
     if (pf_cap_ < (int64_t) max_t_ * per_row) {
         if (pf_dev_) cudaFree(pf_dev_);
@@ -3333,6 +3836,7 @@ static bool prefill_per_group_sync() {
 
 bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     const OnDevice on_device(device_);
+    if (!sync_if_busy(err)) return false;
     if (prefill_per_group_sync()) {
         for (int T = 1; T <= max_t_; ++T)
             if (!capture_prefill(T, err)) return false;
@@ -3365,6 +3869,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
+    if (!sync_if_busy(err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
@@ -3432,18 +3937,21 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         }
         if (!sync) {   // the caller orders on stream(); the records are staged (a pageable copy returns once taken)
             (void) cudaStreamQuery(cs_);
+            cs_busy_ = true;
             ms_prefill += ms_since(t0);
             return true;
         }
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            cs_busy_ = false;
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        cs_busy_ = false;
         ms_prefill += ms_since(t0);
         return true;
     }
     for (int64_t c = 0; c < n; c += max_t_) {
-        const int T = (int) std::min<int64_t>(max_t_, n - c);
+        const int T = (int) (std::min)((int64_t) max_t_, n - c);
         if (cell0 + c + T <= first_needed) continue;
         if (!capture_prefill(T, err)) return false;
         const int64_t idx_blk = g_->idx_block > 0 ? g_->idx_block : 4;
@@ -3460,9 +3968,11 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         if (copy_peer_or_d2d_async(Rin_, device_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cs_) != cudaSuccess ||
             cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess ||
             cudaStreamSynchronize(cs_) != cudaSuccess) {
+            cs_busy_ = false;
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        cs_busy_ = false;
     }
     ms_prefill += ms_since(t0);
     return true;
@@ -3534,6 +4044,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     const bool need_prob = has_gate || (probs != nullptr);
     const bool use_chain_graph = mtp_chain_graph_on() && !cp && !force_on_ && !top2_env() &&
                                  max_steps >= 2 && max_steps <= kMaxChainGraphSteps;
+    if (head_ != nullptr && head_graphs_valid_ && head_bp_captured_ != head_->bitplane_inplace()) {
+        drop_decode_graphs();
+    }
     if (use_chain_graph) {
         if (!capture_chain(T, max_steps, need_prob, err)) return false;
     } else {
@@ -3542,6 +4055,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (!capture_step(j, cp, err)) return false;
     }
     const Clock::time_point t0 = Clock::now();
+    // Lazy sync from the prior round's zero-sync exit (typically already idle while the verifier ran -> ~0.3 us query).
+    if (!sync_if_busy(err)) return false;
     const int64_t NH = g_->n_head, NKV = g_->n_head_kv;
     const int64_t idx_blk = g_->idx_block > 0 ? g_->idx_block : 4;
     auto put = [&](int row, int64_t cell) {
@@ -3562,9 +4077,25 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
     h_row_[0] = a;
     h_row_[1] = 0;
-    // Conservative GPU early-exit floor: exact min_p when min_p decides, 0.0f when chain_rule_ decides
-    // (so GPU conditional never stops earlier than host chain_rule_ would).
-    if (h_min_p_ != nullptr) *(volatile float*) h_min_p_ = (!chain_rule_ && min_p > 0.0f) ? min_p : 0.0f;
+    // GPU conditional early-exit rule for chain_exec_cond_:
+    //   - When STRATA_SPEC_COST=1 installs chain_rule_, probe its exact per-step and cumulative lower bounds into
+    //     h_min_p_[1..6] / h_min_p_[8..13] with sentinel h_min_p_[0] = -1.0f so GPU conditional nodes skip unused
+    //     trailing steps instead of staying permanently open (h_min_p_[0] = 0.0f).
+    //   - Otherwise use the scalar min_p floor in h_min_p_[0].
+    if (h_min_p_ != nullptr) {
+        volatile float* mp = (volatile float*) h_min_p_;
+        if (use_chain_graph && need_prob && chain_exec_cond_[T][max_steps] && chain_rule_) {
+            float step_thr[6] = {}, cum_thr[6] = {};
+            compute_chain_rule_thresholds(chain_rule_, max_steps, step_thr, cum_thr);
+            mp[0] = -1.0f;
+            for (int j = 0; j < 6; ++j) {
+                mp[1 + j] = step_thr[j];
+                mp[8 + j] = cum_thr[j];
+            }
+        } else {
+            mp[0] = (!chain_rule_ && min_p > 0.0f) ? min_p : 0.0f;
+        }
+    }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (n_dvocab_cap_ > 0) {
@@ -3591,6 +4122,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         pss->ple.table->prefetch_rows(rows16);
     };
 
+    const bool can_zero_sync = mtp_zero_sync_on() && owns_stream_ && batch_slots_.empty() && !cp;
     int n = 0;
     auto wait_step = [&](int j) {
         uint32_t spins = 0;
@@ -3603,10 +4135,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         strata_load_fence();   // the token was seen: its probability is read after it (a no-op on x86)
     };
     if (use_chain_graph) {
-        // Single-launch chained graph: 1 cudaGraphLaunch + 1 WDDM flush (cudaStreamQuery) + 1 sync for up to
-        // `max_steps` drafts.  When need_prob == false, uses chain_exec_noprob_ (omits row_top_prob_split).
-        // When need_prob == true on CUDA >= 12.4 (STRATA_MTP_COND_GRAPH=1), conditional graph nodes skip unused
-        // steps on the GPU whenever prob < min_p, while host still applies exact chain_rule_ / min_p truncation.
+        // Single-launch chained graph: 1 cudaGraphLaunch + 1 WDDM flush (cudaStreamQuery) + zero-sync exit once
+        // the final draft token lands via PCIe posted write.  When need_prob == false, uses chain_exec_noprob_
+        // (omits row_top_prob_split); when need_prob == true on CUDA >= 12.4 (STRATA_MTP_COND_GRAPH=1), conditional
+        // graph nodes skip unused steps on the GPU under both min_p and STRATA_SPEC_COST=1 chain_rule_.
         g_dt.init();
         const bool dt = has_gate && g_dt.on;
         if (dt) g_dt.pre_ms += hms(t0);
@@ -3623,20 +4155,30 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         prefetch_ple(tokens[a]);
         progress_at("mtp draft: waiting for the GPU");   // #2065
         if (!has_gate) {
-            for (int j = 0; j + 1 < max_steps; ++j) {
+            bool arrived = true;
+            for (int j = 0; j < max_steps; ++j) {
                 wait_step(j);
                 drafts[j] = ((volatile int32_t*) h_out_)[j];
+                if (drafts[j] < 0) arrived = false;
                 if (probs) probs[j] = ((volatile float*) h_prob_)[j];
                 prefetch_ple(drafts[j]);
             }
-            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+            if (can_zero_sync && arrived && !g_mp.on) {
+                cs_busy_ = true;
+            } else {
+                if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                    cs_busy_ = false;
+                    err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                cs_busy_ = false;
+                if (!arrived) {
+                    for (int j = 0; j < max_steps; ++j) {
+                        drafts[j] = ((volatile int32_t*) h_out_)[j];
+                        if (probs) probs[j] = ((volatile float*) h_prob_)[j];
+                    }
+                }
             }
-            const int last = max_steps - 1;
-            drafts[last] = ((volatile int32_t*) h_out_)[last];
-            if (probs) probs[last] = ((volatile float*) h_prob_)[last];
-            prefetch_ple(drafts[last]);
             n = max_steps;
         } else {
             tl = Clock::now();
@@ -3646,6 +4188,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             float pj = ((volatile float*) h_prob_)[0];
             if (probs) probs[0] = pj;
             n = 1;
+            bool arrived = (drafts[0] >= 0);
             if (drafts[0] >= 0) {
                 for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
                     prefetch_ple(drafts[j - 1]);
@@ -3653,7 +4196,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                     wait_step(j);
                     if (dt) g_dt.waitj_ms += hms(tl);
                     drafts[j] = ((volatile int32_t*) h_out_)[j];
-                    if (drafts[j] < 0) break;
+                    if (drafts[j] < 0) { arrived = false; break; }
                     pj = ((volatile float*) h_prob_)[j];
                     if (probs) probs[j] = pj;
                     ++n;
@@ -3661,25 +4204,31 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
                 prefetch_ple(drafts[n - 1]);
             }
-            const Clock::time_point t_pre_sync = Clock::now();
-            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-            if (dt) {
-                float ms = 0;
-                double r = 0;
-                if (cudaEventElapsedTime(&ms, g_dt.eb[0], g_dt.ea[0]) == cudaSuccess) r = ms;
-                g_dt.round_ms += r;
-                g_dt.steps += n - 1;
-                ++g_dt.rounds;
-                g_dt.wall_ms += ms_since(t0);
-                g_dt.tail_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_pre_sync).count();
-                if (g_dt.rounds % 300 == 0) g_dt.report();
-            }
-            if (g_mp.on) {
-                g_mp.collect(chain_exec_cond_[T][max_steps] ? n : max_steps);
-                if (g_mp.n[0] % 300 == 0) g_mp.report();
+            if (can_zero_sync && arrived && !dt && !g_mp.on) {
+                cs_busy_ = true;
+            } else {
+                const Clock::time_point t_pre_sync = Clock::now();
+                if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                    cs_busy_ = false;
+                    err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                cs_busy_ = false;
+                if (dt) {
+                    float ms = 0;
+                    double r = 0;
+                    if (cudaEventElapsedTime(&ms, g_dt.eb[0], g_dt.ea[0]) == cudaSuccess) r = ms;
+                    g_dt.round_ms += r;
+                    g_dt.steps += n - 1;
+                    ++g_dt.rounds;
+                    g_dt.wall_ms += ms_since(t0);
+                    g_dt.tail_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_pre_sync).count();
+                    if (g_dt.rounds % 300 == 0) g_dt.report();
+                }
+                if (g_mp.on) {
+                    g_mp.collect(chain_exec_cond_[T][max_steps] ? n : max_steps);
+                    if (g_mp.n[0] % 300 == 0) g_mp.report();
+                }
             }
         }
     } else if (min_p <= 0.0f && !chain_rule_ && max_steps > 0) {
@@ -3696,20 +4245,30 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         (void) cudaStreamQuery(cs_);
         prefetch_ple(tokens[a]);
         progress_at("mtp draft: waiting for the GPU");   // #2065
-        for (int j = 0; j + 1 < max_steps; ++j) {
+        bool arrived = true;
+        for (int j = 0; j < max_steps; ++j) {
             wait_step(j);
             drafts[j] = ((volatile int32_t*) h_out_)[j];
+            if (drafts[j] < 0) arrived = false;
             if (probs) probs[j] = ((volatile float*) h_prob_)[j];
             prefetch_ple(drafts[j]);
         }
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
+        if (can_zero_sync && arrived && !g_mp.on && !top2_env()) {
+            cs_busy_ = true;
+        } else {
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                cs_busy_ = false;
+                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            cs_busy_ = false;
+            if (!arrived) {
+                for (int j = 0; j < max_steps; ++j) {
+                    drafts[j] = ((volatile int32_t*) h_out_)[j];
+                    if (probs) probs[j] = ((volatile float*) h_prob_)[j];
+                }
+            }
         }
-        const int last = max_steps - 1;
-        drafts[last] = ((volatile int32_t*) h_out_)[last];
-        if (probs) probs[last] = ((volatile float*) h_prob_)[last];
-        prefetch_ple(drafts[last]);
         n = max_steps;
     } else if (max_steps > 0) {
         g_dt.init();
@@ -3734,6 +4293,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         float pj = ((volatile float*) h_prob_)[0];
         if (probs) probs[0] = pj;
         n = 1;
+        bool arrived = (drafts[0] >= 0);
         for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
             tl = Clock::now();
@@ -3750,34 +4310,41 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (dt) g_dt.waitj_ms += hms(tl);
             if (top2_env()) record_top2(j);
             drafts[j] = ((volatile int32_t*) h_out_)[j];
+            if (drafts[j] < 0) arrived = false;
             pj = ((volatile float*) h_prob_)[j];
             if (probs) probs[j] = pj;
             ++n;
         }
         if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
         prefetch_ple(drafts[n - 1]);
-        const Clock::time_point t_pre_sync = Clock::now();
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-        if (dt) {
-            float ms = 0;
-            double r = 0, s = 0, gp = 0;
-            if (cudaEventElapsedTime(&ms, g_dt.eb[0], g_dt.ea[0]) == cudaSuccess) r = ms;
-            for (int j = 1; j < n; ++j) {
-                if (cudaEventElapsedTime(&ms, g_dt.eb[j], g_dt.ea[j]) == cudaSuccess) s += ms;
-                if (cudaEventElapsedTime(&ms, g_dt.ea[j - 1], g_dt.eb[j]) == cudaSuccess) gp += ms;
+        if (can_zero_sync && arrived && !dt && !g_mp.on && !top2_env()) {
+            cs_busy_ = true;
+        } else {
+            const Clock::time_point t_pre_sync = Clock::now();
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                cs_busy_ = false;
+                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
             }
-            g_dt.round_ms += r; g_dt.step_ms += s; g_dt.gap_ms += gp;
-            g_dt.steps += n - 1; ++g_dt.rounds;
-            g_dt.wall_ms += ms_since(t0);
-            g_dt.tail_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_pre_sync).count();
-            if (g_dt.rounds % 300 == 0) g_dt.report();
-        }
-        if (g_mp.on) {
-            g_mp.collect(n);
-            if (g_mp.n[0] % 300 == 0) g_mp.report();
+            cs_busy_ = false;
+            if (dt) {
+                float ms = 0;
+                double r = 0, s = 0, gp = 0;
+                if (cudaEventElapsedTime(&ms, g_dt.eb[0], g_dt.ea[0]) == cudaSuccess) r = ms;
+                for (int j = 1; j < n; ++j) {
+                    if (cudaEventElapsedTime(&ms, g_dt.eb[j], g_dt.ea[j]) == cudaSuccess) s += ms;
+                    if (cudaEventElapsedTime(&ms, g_dt.ea[j - 1], g_dt.eb[j]) == cudaSuccess) gp += ms;
+                }
+                g_dt.round_ms += r; g_dt.step_ms += s; g_dt.gap_ms += gp;
+                g_dt.steps += n - 1; ++g_dt.rounds;
+                g_dt.wall_ms += ms_since(t0);
+                g_dt.tail_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_pre_sync).count();
+                if (g_dt.rounds % 300 == 0) g_dt.report();
+            }
+            if (g_mp.on) {
+                g_mp.collect(n);
+                if (g_mp.n[0] % 300 == 0) g_mp.report();
+            }
         }
     }
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
@@ -3852,9 +4419,14 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         err = "mtp: chain arguments out of range";
         return false;
     }
+    if (head_ != nullptr && head_graphs_valid_ && head_bp_captured_ != head_->bitplane_inplace()) {
+        drop_decode_graphs();
+        if (!prepare_chain(err)) return false;
+    }
     if (round_exec_[T] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
     for (int j = 1; j < n_out; ++j)
         if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    if (!sync_if_busy(err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head, NKV = g_->n_head_kv;
     const int64_t idx_blk = g_->idx_block > 0 ? g_->idx_block : 4;
@@ -3889,6 +4461,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         return false;
     }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
+    cs_busy_ = true;
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
@@ -3917,6 +4490,7 @@ int MtpDrafter::chain_poll(std::string& err) {
     const cudaError_t q = cudaEventQuery(ev_chain_);
     if (q == cudaErrorNotReady) return 0;
     chain_live_ = false;
+    cs_busy_ = false;
     if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
     for (int j = 0; j < chain_n_; ++j) {
         chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
@@ -3953,9 +4527,11 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
                 return false;
             }
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            cs_busy_ = false;
             err = "mtp: staging the first residual failed";
             return false;
         }
+        cs_busy_ = false;
     }
     std::vector<int32_t> toks((size_t) T, token);
     return draft(T, toks.data(), cell, 0, drafts, err, probs, min_p, n_drafts, result);
@@ -4034,10 +4610,12 @@ void MtpDrafter::reset_context_tokens() {
     dyn_pending_.clear();
 #if !defined(STRATA_GPU_METAL)
     if (owns_draft_head_ && n_dvocab_cap_ > 0 && dyn_flushed_ > 0 &&
-        dhead_ != nullptr && dvocab_ != nullptr && head_ != nullptr) {
+        (dhead_ != nullptr || dscreen_ != nullptr) && dvocab_ != nullptr && head_ != nullptr) {
         const OnDevice on_device(device_);
-        const int64_t row_bytes = (int64_t) head_->row_bytes();
-        const int32_t fill_tok = (!dvocab_host_.empty()) ? dvocab_host_[0] : 0;
+        if (cs_busy_ && cs_) {
+            (void) cudaStreamSynchronize(cs_);
+            cs_busy_ = false;
+        }
         if (coupled_ok_ && owns_dinv_ && dinv_ != nullptr) {
             const int32_t neg1 = -1;
             for (int64_t i = 0; i < dyn_flushed_; ++i) {
@@ -4047,10 +4625,24 @@ void MtpDrafter::reset_context_tokens() {
                 }
             }
         }
-        for (int64_t i = 0; i < dyn_flushed_; ++i) dvocab_host_[(size_t) (n_dvocab_base_ + i)] = fill_tok;
-        cudaMemsetAsync(dhead_ + (size_t) (n_dvocab_base_ * row_bytes), 0, (size_t) (dyn_flushed_ * row_bytes), cs_);
-        cudaMemcpyAsync(dvocab_ + n_dvocab_base_, dvocab_host_.data() + n_dvocab_base_,
-                        (size_t) dyn_flushed_ * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+        if (dscreen_ != nullptr) {
+            // Unused dynamic OOV tail slots carry id -1: masked to -inf in Stage 1 and zeroed in dscreen_.
+            for (int64_t i = 0; i < dyn_flushed_; ++i) dvocab_host_[(size_t) (n_dvocab_base_ + i)] = -1;
+            cudaMemcpyAsync(dvocab_ + n_dvocab_base_, dvocab_host_.data() + n_dvocab_base_,
+                            (size_t) dyn_flushed_ * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+            strata::kernels::mtp_screen_pack_mapped(head_->weights(), dvocab_, n_dvocab_base_, dyn_flushed_,
+                                                    n_dvocab_, (int) g_->n_embd, n_vocab_, head_->bitplane_inplace(),
+                                                    dscreen_, cs_);
+            cs_busy_ = true;
+        } else {
+            const int64_t row_bytes = (int64_t) head_->row_bytes();
+            const int32_t fill_tok = (!dvocab_host_.empty()) ? dvocab_host_[0] : 0;
+            for (int64_t i = 0; i < dyn_flushed_; ++i) dvocab_host_[(size_t) (n_dvocab_base_ + i)] = fill_tok;
+            cudaMemsetAsync(dhead_ + (size_t) (n_dvocab_base_ * row_bytes), 0, (size_t) (dyn_flushed_ * row_bytes), cs_);
+            cudaMemcpyAsync(dvocab_ + n_dvocab_base_, dvocab_host_.data() + n_dvocab_base_,
+                            (size_t) dyn_flushed_ * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+            cs_busy_ = true;
+        }
         dyn_flushed_ = 0;
     }
 #endif
@@ -4062,22 +4654,27 @@ void MtpDrafter::flush_dynamic_vocab(cudaStream_t cs) {
     return;
 #else
     if (dyn_pending_.empty() || !owns_draft_head_ || n_dvocab_cap_ <= 0 ||
-        dhead_ == nullptr || dvocab_ == nullptr || dyn_ids_dev_ == nullptr ||
-        head_ == nullptr || head_->bitplane_inplace()) {
+        (dhead_ == nullptr && dscreen_ == nullptr) || dvocab_ == nullptr || dyn_ids_dev_ == nullptr ||
+        head_ == nullptr || (dscreen_ == nullptr && head_->bitplane_inplace())) {
         return;
     }
     const int64_t rem = n_dvocab_cap_ - dyn_flushed_;
-    const int64_t m = std::min<int64_t>((int64_t) dyn_pending_.size(), rem);
+    const int64_t m = (std::min)((int64_t) dyn_pending_.size(), rem);
     if (m <= 0) {
         dyn_pending_.clear();
         return;
     }
     const int64_t at = n_dvocab_base_ + dyn_flushed_;
-    const int64_t row_bytes = (int64_t) head_->row_bytes();
     cudaMemcpyAsync(dyn_ids_dev_, dyn_pending_.data(), (size_t) m * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
-    strata::kernels::gather_rows((const uint8_t*) head_->weights(), row_bytes, dyn_ids_dev_, m,
-                                 dhead_ + (size_t) (at * row_bytes), cs);
     cudaMemcpyAsync(dvocab_ + at, dyn_ids_dev_, (size_t) m * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs);
+    if (dscreen_ != nullptr) {
+        strata::kernels::mtp_screen_pack_mapped(head_->weights(), dvocab_, at, m, n_dvocab_, (int) g_->n_embd,
+                                                n_vocab_, head_->bitplane_inplace(), dscreen_, cs);
+    } else {
+        const int64_t row_bytes = (int64_t) head_->row_bytes();
+        strata::kernels::gather_rows((const uint8_t*) head_->weights(), row_bytes, dyn_ids_dev_, m,
+                                     dhead_ + (size_t) (at * row_bytes), cs);
+    }
     for (int64_t i = 0; i < m; ++i) {
         const int32_t tok = dyn_pending_[(size_t) i];
         dvocab_host_[(size_t) (at + i)] = tok;
@@ -4094,6 +4691,10 @@ void MtpDrafter::flush_dynamic_vocab(cudaStream_t cs) {
 // ================================ Item D4: Batched draft_batch(c) ================================
 
 void MtpDrafter::set_batch_slots(MtpDrafter* const* slots, int n_slots) {
+    if (cs_busy_ && cs_) {
+        (void) cudaStreamSynchronize(cs_);
+        cs_busy_ = false;
+    }
     batch_slots_.clear();
     if (slots != nullptr && n_slots > 0) {
         batch_slots_.assign(slots, slots + n_slots);
@@ -4123,7 +4724,7 @@ bool MtpDrafter::ensure_batch_arena(std::string& err) {
         err = "mtp draft_batch: drafter must be loaded and bound first";
         return false;
     }
-    const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
+    const int64_t nv = (dhead_ != nullptr || dscreen_ != nullptr) ? n_dvocab_ : n_vocab_;
     if (ba_.mem != nullptr && ba_.head_nv >= nv) return true;
     free_batch_arena();
 
@@ -4193,7 +4794,7 @@ bool MtpDrafter::ensure_batch_arena(std::string& err) {
             ba_.hit_xs = b.take<float>(B * (N / 32));
             ba_.hit_scratch = b.take<uint8_t>(strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (B * K), g.n_embd, g.n_ff));
         }
-        ba_.head_logits = b.take<float>(B * (uint64_t) nv);
+        ba_.head_logits = dscreen_ != nullptr ? nullptr : b.take<float>(B * (uint64_t) nv);
         ba_.arg_scratch = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) B));
         ba_.top_scratch = b.take<uint8_t>(strata::kernels::row_top_prob_scratch_bytes((int) B));
         ba_.dummy_inj = b.take<float>(B * HC);
@@ -4338,14 +4939,22 @@ bool MtpDrafter::batch_front_kv(int B, MtpDrafter* const* slot_ptrs, const float
         // ---- attention hyper-connection (batched across all B slots)
         const bool qfuse_hc = mtp_qfuse_hc_on();
         const bool fused_gr_ok = fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
+        const uint8_t* const attn_q8_down = (const uint8_t*) q8("attn_hyper_connection.input_mix_weight_down.weight");
+        const uint8_t* const attn_q8_up = (const uint8_t*) q8("attn_hyper_connection.input_mix_weight_up.weight");
+        const bool attn_use_q8 = attn_q8_down != nullptr && attn_q8_up != nullptr;
         bool q8_attn = false;
         if (fused_gr_ok) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < B; ++t) {
                 fa[t].R = ba_.R + (size_t) t * HCN; fa[t].R_out = ba_.R + (size_t) t * HCN; fa[t].apply = false;
                 fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
-                fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                if (attn_use_q8) {
+                    fa[t].q8_down = attn_q8_down;
+                    fa[t].q8_up = attn_q8_up;
+                } else {
+                    fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
+                    fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                }
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = ba_.lo + t * g.hc_lr; fa[t].rs = ba_.rs + t * HC;
                 fa[t].inject_out = ba_.inj + t * HC; fa[t].mixed = ba_.mixed + t * N;
@@ -4478,6 +5087,7 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
 #else
     const OnDevice on_device(device_);
     if (chain_live_) { err = "mtp draft_batch: a pipelined chain is still in flight"; return false; }
+    if (!sync_if_busy(err)) return false;
 
     std::vector<MtpDrafter*> slot_ptrs((size_t) n_slots, nullptr);
     for (int i = 0; i < n_slots; ++i) {
@@ -4614,6 +5224,9 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
             }
 
             // ---- MLP hyper-connection (batched over all B slots)
+            const uint8_t* const mlp_q8_down = (const uint8_t*) q8("mlp_hyper_connection.input_mix_weight_down.weight");
+            const uint8_t* const mlp_q8_up = (const uint8_t*) q8("mlp_hyper_connection.input_mix_weight_up.weight");
+            const bool mlp_use_q8 = mlp_q8_down != nullptr && mlp_q8_up != nullptr;
             bool q8_mlp_b = false;
             if (fused_gr_ok) {
                 FusedGrArgs fa[kFusedGrMaxT];
@@ -4621,8 +5234,13 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
                     fa[t].R = ba_.R + (size_t) t * HCN; fa[t].R_out = ba_.R + (size_t) t * HCN; fa[t].apply = true;
                     fa[t].bo_prev = ba_.bo + t * N; fa[t].inj_prev = ba_.inj + t * HC;
                     fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
-                    fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
-                    fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
+                    if (mlp_use_q8) {
+                        fa[t].q8_down = mlp_q8_down;
+                        fa[t].q8_up = mlp_q8_up;
+                    } else {
+                        fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
+                        fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
+                    }
                     fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                     fa[t].eps = EPS; fa[t].lo = ba_.lo + t * g.hc_lr; fa[t].rs = ba_.rs + t * HC;
                     fa[t].inject_out = ba_.inj2 + t * HC; fa[t].mixed = ba_.mixed + t * N;
@@ -4750,6 +5368,9 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
             if (!fuse_head_gr_b) gr_write_multi(ba_.R, ba_.y, ba_.inj2, gs, ba_.R, B, cs_);
 
             // ---- Final mixer (batched over all B slots)
+            const uint8_t* const mix_q8_down = (const uint8_t*) q8("hyper_connection_mixer.input_mix_weight_down.weight");
+            const uint8_t* const mix_q8_up = (const uint8_t*) q8("hyper_connection_mixer.input_mix_weight_up.weight");
+            const bool mix_use_q8 = mix_q8_down != nullptr && mix_q8_up != nullptr;
             bool q8_head = false;
             if (fuse_head_gr_b) {
                 FusedGrArgs fa[kFusedGrMaxT];
@@ -4757,8 +5378,13 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
                     fa[t].R = ba_.R + (size_t) t * HCN; fa[t].R_out = ba_.R + (size_t) t * HCN; fa[t].apply = true;
                     fa[t].bo_prev = ba_.y + t * N; fa[t].inj_prev = ba_.inj2 + t * HC;
                     fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
-                    fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-                    fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                    if (mix_use_q8) {
+                        fa[t].q8_down = mix_q8_down;
+                        fa[t].q8_up = mix_q8_up;
+                    } else {
+                        fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
+                        fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                    }
                     fa[t].w_inject = nullptr;
                     fa[t].eps = EPS; fa[t].lo = ba_.lo + t * g.hc_lr; fa[t].rs = ba_.rs + t * HC;
                     fa[t].inject_out = ba_.dummy_inj + t * HC; fa[t].mixed = ba_.sample + t * N;
@@ -4766,13 +5392,18 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
                     if (qfuse_hc) fa[t].q8_mixed = ba_.xq + (size_t) t * (N / 32) * 36;
                 }
                 q8_head = fused_gr_read_multi(fa, B, ba_.xn, cs_);
-            } else if (head_mix_multi_on) {
+            } else if (head_mix_multi_on || (fused_gr_ok && mix_use_q8)) {
                 FusedGrArgs fa[kFusedGrMaxT];
                 for (int t = 0; t < B; ++t) {
                     fa[t].R = ba_.R + (size_t) t * HCN; fa[t].R_out = ba_.R + (size_t) t * HCN; fa[t].apply = false;
                     fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
-                    fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-                    fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                    if (mix_use_q8) {
+                        fa[t].q8_down = mix_q8_down;
+                        fa[t].q8_up = mix_q8_up;
+                    } else {
+                        fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
+                        fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                    }
                     fa[t].eps = EPS; fa[t].lo = ba_.lo + t * g.hc_lr; fa[t].rs = ba_.rs + t * HC;
                     fa[t].mixed = ba_.sample + t * N;
                     fa[t].n_embd = (int) g.n_embd; fa[t].hc_lr = (int) g.hc_lr;
@@ -4789,9 +5420,19 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
 
             // ---- LM head + greedy argmax (batched over all B slots in ONE launch)
             if (!q8_head) native_quantize_q8_1(ba_.sample, ba_.xq, (int) N, B, cs_);
+            const bool has_dscreen = dscreen_ != nullptr;
             const bool has_dhead = dhead_ != nullptr;
             const bool has_dvocab = dvocab_ != nullptr;
-            if (!has_dhead && head_->bitplane_ready() && out_probs == nullptr) {
+            if (has_dscreen) {
+                const bool bp = head_->bitplane_inplace();
+                const size_t xq_row_bytes = (size_t) (N / 32) * 36;
+                for (int t = 0; t < B; ++t) {
+                    mtp_screen_top1_mapped(dscreen_, head_->weights(), ba_.xq + (size_t) t * xq_row_bytes,
+                                           (int) N, n_dvocab_, n_vocab_, dscreen_k_, dvocab_, bp,
+                                           /*map_out=*/true, dscreen_scr_, ba_.out_ids + t,
+                                           out_probs != nullptr ? (ba_.probs + t) : nullptr, cs_);
+                }
+            } else if (!has_dhead && head_->bitplane_ready() && out_probs == nullptr) {
                 // Item D2 + D4 synergy: 2-stage 0-ULP exact bit-plane Q8_0 LM head for full vocab
                 if (!head_->run_argmax_bitplane_q8_1(ba_.xq, B, ba_.out_ids, nullptr, cs_, err)) return false;
             } else {
@@ -4825,9 +5466,11 @@ bool MtpDrafter::draft_batch(int n_slots, const int* slot_ids, const int32_t* la
                 (out_probs != nullptr &&
                  cudaMemcpyAsync(ba_.h_prob, ba_.probs, (size_t) B * sizeof(float), cudaMemcpyDeviceToHost, cs_) != cudaSuccess) ||
                 cudaStreamSynchronize(cs_) != cudaSuccess) {
+                cs_busy_ = false;
                 err = std::string("mtp draft_batch sync: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            cs_busy_ = false;
             ba_.ev_h2d_armed = false;
             for (int t = 0; t < B; ++t) {
                 out_drafts[off + t] = ba_.h_out[t];
@@ -4860,6 +5503,7 @@ bool MtpDrafter::draft_batch_windows(const BatchDraftSlot* slots, int n_slots, i
     return false;
 #else
     const OnDevice on_device(device_);
+    if (!sync_if_busy(err)) return false;
     if (!ensure_batch_arena(err)) return false;
 
     const int64_t HCN = g_->hc * g_->n_embd;

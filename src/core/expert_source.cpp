@@ -5525,17 +5525,21 @@ uint8_t* FileExpertSource::exchange_buffer(int64_t q, int64_t layer) const {
     return xstage_ + (size_t) q * (size_t) xstage_blob_;
 }
 
-bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
-    if (out < 0 || out >= n_expert_ || !has_resident(layer, in) || has_resident(layer, out) ||
-        exchange_buffer(q, layer) == nullptr) return false;
+bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q, int64_t out_layer) {
+    if (out_layer < 0) out_layer = layer;
+    if (layer < 0 || layer >= n_layers_ || out_layer < 0 || out_layer >= n_layers_ ||
+        in < 0 || in >= n_expert_ || out < 0 || out >= n_expert_ ||
+        layer_blob_bytes_[(size_t) layer] != layer_blob_bytes_[(size_t) out_layer] ||
+        !has_resident(layer, in) || has_resident(out_layer, out) ||
+        exchange_buffer(q, out_layer) == nullptr) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
-    const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    const size_t i_out = (size_t) out_layer * (size_t) n_expert_ + (size_t) out;
     if (override_.empty()) override_.assign((size_t) blobs_, nullptr);
     if (override_[i_out] != nullptr) return false;
     for (const Exchange& x : staged_)
-        if (x.in == i_in || x.q == q) return false;
-    override_[i_out] = exchange_buffer(q, layer);
-    staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) layer]});
+        if (x.in == i_in || x.out == i_out || x.q == q) return false;
+    override_[i_out] = exchange_buffer(q, out_layer);
+    staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) out_layer]});
     return true;
 }
 
@@ -6504,7 +6508,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     int32_t alt_e[kTailAltMax];
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries];
-        int16_t next_of[kMaxWindowEntries], tail_of[kMaxWindowEntries], q_of[kMaxWindowEntries];
+        int16_t next_of[kMaxWindowEntries], tail_of[kMaxWindowEntries], q_of[kMaxWindowEntries], nt_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
         // the peer tier's, such an expert is no miss of this plan and never part of the PCIe share, which would read it
@@ -6540,6 +6544,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 q = nd++;
                 distinct[q] = i;
                 tail_of[q] = (int16_t) i;
+                nt_of[q] = 1;
                 if (e >= 0 && e < d.n_expert) {
                     seen[(size_t) e] = (int16_t) q;
                     if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
@@ -6548,6 +6553,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             } else {
                 next_of[tail_of[q]] = (int16_t) i;
                 tail_of[q] = (int16_t) i;
+                ++nt_of[q];
             }
             q_of[i] = (int16_t) q;
         }
@@ -6748,12 +6754,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++groups;
         }
         // Smart pinned-miss selection: under STRATA_ADAPT_FETCH, prioritize the layer's most-routed pinned misses
-        // (`usage` descending) so hot misses cross PCIe and can admit straight into evicted VRAM slots; otherwise scan
-        // real misses back-to-front so tail misses run over PCIe while head misses run on CPU.
+        // (`usage` descending, tie-broken by current-window token count `nt` descending) so hot misses cross PCIe
+        // and admit into evicted VRAM slots. Otherwise (Wave 6 W6-B), prioritize highest-`nt` (`nt=4,3,2`) pinned
+        // misses FIRST: PCIe blob transfer cost is independent of `nt` while CPU compute scales with `nt`.
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         if (m > 0 && pcie_ok && n_real_miss > 0) {
-            const int max_fetch = std::min(m, (int) std::min<int64_t>(P.staging_cap, 64));
+            const int max_fetch = (std::min)(m, (int) (std::min)((int64_t) P.staging_cap, int64_t{64}));
             if (fetch_on) {
                 int cand_q[kMaxWindowEntries];
                 int n_cand = 0;
@@ -6763,13 +6770,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     const int32_t e = ids[i0];
                     if (!d.src->pinned(d.layers, e)) continue;
                     if (P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr) continue;
-                    if (d.src->blob(d.layers, e) == nullptr) continue;
                     cand_q[n_cand++] = q;
                 }
                 std::stable_sort(cand_q, cand_q + n_cand, [&](int a, int b) {
-                    return use[ids[distinct[a]]] > use[ids[distinct[b]]];
+                    const float ua = use[ids[distinct[a]]], ub = use[ids[distinct[b]]];
+                    if (ua != ub) return ua > ub;
+                    return nt_of[a] > nt_of[b];
                 });
-                for (int j = 0; j < max_fetch && j < n_cand; ++j) {
+                for (int j = 0; j < n_cand && fetches < max_fetch; ++j) {
                     const int64_t i0 = distinct[cand_q[j]];
                     const int32_t e = ids[i0];
                     const uint8_t* src = d.src->blob(d.layers, e);
@@ -6780,21 +6788,30 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++fetches;
                 }
             } else {
-                for (int mi = n_real_miss - 1; mi >= 0 && fetches < max_fetch; --mi) {
-                    const int64_t i0 = distinct[miss_q[mi]];
+                struct PcieCand { int q; int16_t nt; int mi; };
+                PcieCand cand[kMaxWindowEntries];
+                int n_cand = 0;
+                for (int mi = 0; mi < n_real_miss; ++mi) {
+                    const int q = miss_q[mi];
+                    const int64_t i0 = distinct[q];
                     const int32_t e = ids[i0];
                     if (!d.src->pinned(d.layers, e)) continue;
                     if (P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr) continue;
+                    cand[n_cand++] = {q, nt_of[q], mi};
+                }
+                std::stable_sort(cand, cand + n_cand, [](const PcieCand& a, const PcieCand& b) {
+                    if (a.nt != b.nt) return a.nt > b.nt;
+                    return a.mi > b.mi;
+                });
+                for (int j = 0; j < n_cand && fetches < max_fetch; ++j) {
+                    const int64_t i0 = distinct[cand[j].q];
+                    const int32_t e = ids[i0];
                     const uint8_t* src = d.src->blob(d.layers, e);
                     if (src == nullptr) continue;
                     for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = 1;
                     dma_src[fetches] = src;
                     pcie_i0[fetches] = i0;
                     ++fetches;
-                }
-                for (int a = 0, b = fetches - 1; a < b; ++a, --b) {
-                    std::swap(dma_src[a], dma_src[b]);
-                    std::swap(pcie_i0[a], pcie_i0[b]);
                 }
             }
         }
@@ -8441,7 +8458,7 @@ void slru_score_pool(const SlruPoolInput& pool, const SlruPlanConfig& cfg,
                 if (eff_u >= cfg.min_gain_tail || (wt && eff_u > 0.0f)) {
                     tail_cand.push_back({eff_u, tk, 0, wt, rk, l, e});
                 }
-            } else if (!pool.allow_cross || pool.cache->slot_room(s) >= pool.min_room) {
+            } else if (pool.min_room == 0 || pool.cache->slot_room(s) >= pool.min_room) {
                 if (is_tail_slot(s)) {
                     const uint16_t th = cfg.tail_hits != nullptr ? cfg.tail_hits[idx] : 0u;
                     tail_vict.push_back({raw_u, tk, th, false, rk, l, e});

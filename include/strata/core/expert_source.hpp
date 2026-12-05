@@ -434,10 +434,14 @@ struct GpuPlanSink {
 struct PcieModel {
     bool on = false;
     double a = 0, c = 0, d = 0, p0 = 0, g0 = 0, g = 0;   ///< the fits (read by `pick`)
+    double g1 = 0;                                       ///< intercept of the n_p >= 1 GPU fit (overlap-aware)
+    bool gpu_fit_pos = false;                            ///< true when (g1, g) was fitted strictly over n_p >= 1
     int np0 = 0;
-    double A[3][3] = {}, B[3] = {};   ///< the CPU fit's normal equations, [1, n_c, n_p]
-    double C[2][2] = {}, D[2] = {};   ///< the GPU fit's, [1, n_p]
-    int ncpu = 0, ngpu = 0, ngpu_p = 0;   ///< samples in each (ngpu_p: with a PCIe expert)
+    double A[3][3] = {}, B[3] = {};                      ///< the CPU fit's normal equations, [1, n_c, n_p]
+    double C[2][2] = {}, D[2] = {};                      ///< the GPU fit's normal equations, [1, n_p] (all n_p >= 0)
+    double C1[2][2] = {}, D1[2] = {};                    ///< the GPU fit's normal equations strictly for n_p >= 1
+    double g0_sum = 0, g0_w = 0;                         ///< forgetting-weighted mean of GPU time at n_p == 0
+    int ncpu = 0, ngpu = 0, ngpu_p = 0, ngpu0 = 0;       ///< samples in each (ngpu_p: n_p > 0, ngpu0: n_p == 0)
     uint32_t explore = 0;
     static void mean(double& v, int& n, double x) {   // the first 16 evenly, then 1/20 each
         if (n < 16) v += (x - v) / ++n;
@@ -461,7 +465,17 @@ struct PcieModel {
             for (int j = 0; j < 2; ++j) C[i][j] = lam * C[i][j] + y[i] * y[j];
         }
         ++ngpu;
-        ngpu_p += n_p > 0;
+        if (n_p == 0) {
+            g0_sum = lam * g0_sum + gpu;
+            g0_w = lam * g0_w + 1.0;
+            ++ngpu0;
+        } else {
+            for (int i = 0; i < 2; ++i) {
+                D1[i] = lam * D1[i] + y[i] * gpu;
+                for (int j = 0; j < 2; ++j) C1[i][j] = lam * C1[i][j] + y[i] * y[j];
+            }
+            ++ngpu_p;
+        }
     }
     /// Solve both fits (after a window). A ridge keeps a fit whose counts barely vary near its mean ratio.
     void solve() {
@@ -484,16 +498,34 @@ struct PcieModel {
                 }
             }
             if (ok) {
-                a = std::max(M[0][3] / M[0][0], 0.0);
-                c = std::max(M[1][3] / M[1][1], 0.0);
+                a = (std::max)(M[0][3] / M[0][0], 0.0);
+                c = (std::max)(M[1][3] / M[1][1], 0.0);
                 d = std::clamp(M[2][3] / M[2][2], 0.0, c);   // a PCIe expert slows the pool at most as one of its own
             }
         }
+        gpu_fit_pos = false;
         if (ngpu >= 8 && ngpu_p >= 4) {
             const double det = C[0][0] * C[1][1] - C[0][1] * C[1][0];
             if (std::abs(det) > 1e-12) {
-                g0 = std::max((D[0] * C[1][1] - C[0][1] * D[1]) / det, 0.0);
-                g = std::max((C[0][0] * D[1] - C[1][0] * D[0]) / det, 0.0);
+                g0 = (std::max)((D[0] * C[1][1] - C[0][1] * D[1]) / det, 0.0);
+                g = (std::max)((C[0][0] * D[1] - C[1][0] * D[0]) / det, 0.0);
+            }
+            // Wave 6 W6-B: under STRATA_GPU_HIT_OVERLAP=1, n_p=1 hides behind VRAM hits so a single linear fit
+            // across n_p=0 and n_p=1 flattens the slope g and causes +/-1 oscillation. Fit the marginal PCIe
+            // slope strictly over n_p >= 1 samples and floor predictions at the observed n_p == 0 baseline g0.
+            if (ngpu0 >= 2 && g0_w > 1e-9 && ngpu_p >= 6 && C1[0][0] > 1e-9) {
+                const double det1 = C1[0][0] * C1[1][1] - C1[0][1] * C1[1][0];
+                if (det1 > 0.05 * C1[0][0] * C1[0][0]) {
+                    const double g0_obs = (std::max)(g0_sum / g0_w, 0.0);
+                    const double s1 = (std::max)((C1[0][0] * D1[1] - C1[1][0] * D1[0]) / det1, 0.0);
+                    const double b1 = (D1[0] * C1[1][1] - C1[0][1] * D1[1]) / det1;
+                    if (std::isfinite(g0_obs) && std::isfinite(s1) && std::isfinite(b1)) {
+                        g0 = g0_obs;
+                        g = s1;
+                        g1 = (std::max)(b1, -s1);
+                        gpu_fit_pos = true;
+                    }
+                }
             }
         }
     }
@@ -506,11 +538,16 @@ struct PcieModel {
             double best = 1e300;
             for (int k = 0; k <= nmiss; ++k) {
                 const double cpu = nmiss - k > 0 ? a + c * (nmiss - k) + d * k : p0;
-                const double t = std::max(g0 + g * k, cpu);
+                const double gpu = k == 0 ? g0 : (gpu_fit_pos ? (std::max)(g0, g1 + g * k) : g0 + g * k);
+                const double t = (std::max)(gpu, cpu);
                 if (t < best - 1e-6) { best = t; m = k; }
             }
         }
-        if (on && nmiss >= 1 && (++explore & 63u) == 0) m = m == 0 ? 1 : m == nmiss ? nmiss - 1 : m;
+        if (on && nmiss >= 1 && (++explore & 63u) == 0) {
+            if (m == 0) m = 1;
+            else if (m == nmiss) m = nmiss - 1;
+            else if (!gpu_fit_pos && m == 1 && nmiss >= 2) m = 2;
+        }
         return m;
     }
 };
@@ -1020,8 +1057,9 @@ public:
     /// Buffer `q`.  `layer` >= 0: the buffer an exchange of that layer's experts stages into (STRATA_EXCHANGE_ROTATE with
     /// several block sizes keeps one per size); without it, one that holds any layer's block.
     uint8_t* exchange_buffer(int64_t q, int64_t layer = -1) const;
-    /// Requires `has_resident(layer, in)`, `!has_resident(layer, out)` and `exchange_buffer(q)` holding out's blob.
-    bool stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q);
+    /// Requires `has_resident(layer, in)`, `!has_resident(out_layer, out)` (default `out_layer = layer`), equal
+    /// layer blob sizes when `out_layer != layer`, and `exchange_buffer(q, out_layer)` holding out's blob.
+    bool stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q, int64_t out_layer = -1);
     /// --pipeline-windows: size the exchange table now, so a `stage_exchange` on the adaptive tier's thread never
     /// reallocates it under a concurrent `blob` (the pool reads it while windows are in flight).
     void prepare_overrides() { if (override_.empty()) override_.assign((size_t) blobs_, nullptr); }

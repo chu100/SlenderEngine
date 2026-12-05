@@ -183,11 +183,24 @@ inline void unpack_q45k_scales_mins(const uint8_t* raw_scales, __m128i& mins, __
     scales = _mm256_insertf128_si256(_mm256_castsi128_si256(sc128), sc128, 1);
 }
 
-inline __m256i q5k_hi_plane(const __m256i hbits, int bit) {
-    const __m256i masked = _mm256_and_si256(hbits, _mm256_set1_epi8((char) (1u << bit)));
-    if (bit < 4) return _mm256_slli_epi16(masked, 4 - bit);
-    if (bit > 4) return _mm256_srli_epi16(masked, bit - 4);
-    return masked;
+inline __m128i q45k_min_prod(const __m128i mins, const int16_t* bsums) {
+    const __m256i q8sums = _mm256_loadu_si256((const __m256i*) bsums);
+    const __m128i q8s = _mm_hadd_epi16(_mm256_castsi256_si128(q8sums), _mm256_extracti128_si256(q8sums, 1));
+    return _mm_madd_epi16(mins, q8s);
+}
+
+inline float hsum_float_4(const __m128 x) {
+    __m128 m = _mm_add_ps(x, _mm_movehl_ps(x, x));
+    m = _mm_add_ss(m, _mm_movehdup_ps(m));
+    return _mm_cvtss_f32(m);
+}
+
+template <int Bit>
+inline __m256i q5k_hi_plane_c(const __m256i hbits) {
+    const __m256i masked = _mm256_and_si256(hbits, _mm256_set1_epi8((char) (1u << Bit)));
+    if constexpr (Bit < 4) return _mm256_slli_epi16(masked, 4 - Bit);
+    else if constexpr (Bit > 4) return _mm256_srli_epi16(masked, Bit - 4);
+    else return masked;
 }
 
 inline int tile_size_for(int type) {
@@ -331,16 +344,19 @@ inline int tile_size_for(int type) {
         for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);                                                      \
     }                                                                                                                    \
                                                                                                                          \
-    /* ---- Q4_K (12) x Q8_K (ggml_vec_dot_q4_K_q8_K, __AVX2__), register-resident NT <= 4 (zero spills) */              \
+    /* ---- Q4_K (12) x Q8_K (ggml_vec_dot_q4_K_q8_K, __AVX2__), register-resident NT <= 4 (<=15 YMMs, zero spills) */    \
     template <int NT> FN_ATTR inline void q4k_dot(const block_q4_K* x, int nb, const void* const* act, float* res) {     \
+        static_assert(NT >= 1 && NT <= 4, "q4k_dot NT must be in 1..4");                                                 \
         const __m256i m4 = _mm256_set1_epi8(0xF);                                                                        \
         const block_q8_K* ybase[NT];                                                                                     \
         __m256 acc[NT];                                                                                                  \
-        __m128 acc_m[NT];                                                                                                \
+        /* Pack pairs of 4-lane acc_m into __m256 (2 YMMs for NT=4 instead of 4 XMMs); lane-wise bit-identical. */       \
+        [[maybe_unused]] __m256 acc_m01 = _mm256_setzero_ps();                                                           \
+        [[maybe_unused]] __m256 acc_m23 = _mm256_setzero_ps();                                                           \
+        [[maybe_unused]] __m128 acc_m_lo = _mm_setzero_ps();                                                             \
         for (int t = 0; t < NT; ++t) {                                                                                   \
             ybase[t] = (const block_q8_K*) act[t];                                                                       \
             acc[t] = _mm256_setzero_ps();                                                                                \
-            acc_m[t] = _mm_setzero_ps();                                                                                 \
         }                                                                                                                \
         for (int i = 0; i < nb; ++i) {                                                                                   \
             if (i + 2 < nb) {                                                                                            \
@@ -349,64 +365,119 @@ inline int tile_size_for(int type) {
                 prefetch_t0(pf + 64);                                                                                    \
                 prefetch_t0(pf + 128);                                                                                   \
             }                                                                                                            \
-            const float xd = half_at(&x[i], 0), xdmin = half_at(&x[i], 1);                                               \
+            const float xdmin = half_at(&x[i], 1);                                                                       \
             __m128i mins;                                                                                                \
             __m256i scales;                                                                                              \
             unpack_q45k_scales_mins(x[i].scales, mins, scales);                                                          \
+            /* Accumulate acc_m BEFORE the j loop so `mins` and `xdmin` are dead during the inner loop. */               \
+            if constexpr (NT == 1) {                                                                                     \
+                const __m128i prod = q45k_min_prod(mins, ybase[0][i].bsums);                                             \
+                acc_m_lo = _mm_fmadd_ps(_mm_set1_ps(-ybase[0][i].d * xdmin), _mm_cvtepi32_ps(prod), acc_m_lo);           \
+            } else {                                                                                                     \
+                const __m128i p0 = q45k_min_prod(mins, ybase[0][i].bsums);                                               \
+                const __m128i p1 = q45k_min_prod(mins, ybase[1][i].bsums);                                               \
+                const __m256i p01 = _mm256_inserti128_si256(_mm256_castsi128_si256(p0), p1, 1);                          \
+                const __m256 dm01 = _mm256_insertf128_ps(                                                                \
+                    _mm256_castps128_ps256(_mm_set1_ps(-ybase[0][i].d * xdmin)),                                         \
+                    _mm_set1_ps(-ybase[1][i].d * xdmin), 1);                                                             \
+                acc_m01 = _mm256_fmadd_ps(dm01, _mm256_cvtepi32_ps(p01), acc_m01);                                       \
+                if constexpr (NT == 3) {                                                                                 \
+                    const __m128i p2 = q45k_min_prod(mins, ybase[2][i].bsums);                                           \
+                    acc_m_lo = _mm_fmadd_ps(_mm_set1_ps(-ybase[2][i].d * xdmin), _mm_cvtepi32_ps(p2), acc_m_lo);         \
+                } else if constexpr (NT == 4) {                                                                          \
+                    const __m128i p2 = q45k_min_prod(mins, ybase[2][i].bsums);                                           \
+                    const __m128i p3 = q45k_min_prod(mins, ybase[3][i].bsums);                                           \
+                    const __m256i p23 = _mm256_inserti128_si256(_mm256_castsi128_si256(p2), p3, 1);                      \
+                    const __m256 dm23 = _mm256_insertf128_ps(                                                            \
+                        _mm256_castps128_ps256(_mm_set1_ps(-ybase[2][i].d * xdmin)),                                     \
+                        _mm_set1_ps(-ybase[3][i].d * xdmin), 1);                                                         \
+                    acc_m23 = _mm256_fmadd_ps(dm23, _mm256_cvtepi32_ps(p23), acc_m23);                                   \
+                }                                                                                                        \
+            }                                                                                                            \
             constexpr int A = (NT == 1) ? 2 : 1;                                                                         \
             __m256i sumi[NT][A];                                                                                         \
             for (int t = 0; t < NT; ++t)                                                                                 \
                 for (int a = 0; a < A; ++a) sumi[t][a] = _mm256_setzero_si256();                                         \
             const uint8_t* q4 = x[i].qs;                                                                                 \
+            /* Inner j loop at NT=4: acc(4) + acc_m(2) + sumi(4) + scales(1) + m4(1) + q4h/l(1) + sc(1) + p16(1) = 15. */\
             for (int j = 0; j < QK_K / 64; ++j) {                                                                        \
-                const __m256i q4bits = _mm256_loadu_si256((const __m256i*) (q4 + 32 * j));                               \
-                const __m256i q4l = _mm256_and_si256(q4bits, m4);                                                        \
-                const __m256i scl = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 0));                        \
-                const int off_l = 64 * j;                                                                                \
-                for (int t = 0; t < NT; ++t) {                                                                           \
-                    const __m256i q8l = _mm256_loadu_si256((const __m256i*) (ybase[t][i].qs + off_l));                   \
-                    sumi[t][0] = madd_add(sumi[t][0], scl, _mm256_maddubs_epi16(q4l, q8l));                              \
+                {                                                                                                        \
+                    const __m256i q4l = _mm256_and_si256(_mm256_loadu_si256((const __m256i*) (q4 + 32 * j)), m4);        \
+                    const __m256i scl = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 0));                    \
+                    const int off_l = 64 * j;                                                                            \
+                    for (int t = 0; t < NT; ++t) {                                                                       \
+                        const __m256i q8l = _mm256_loadu_si256((const __m256i*) (ybase[t][i].qs + off_l));               \
+                        sumi[t][0] = madd_add(sumi[t][0], scl, _mm256_maddubs_epi16(q4l, q8l));                          \
+                    }                                                                                                    \
                 }                                                                                                        \
-                const __m256i q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);                                  \
-                const __m256i sch = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));                        \
-                const int off_h = 64 * j + 32;                                                                           \
-                for (int t = 0; t < NT; ++t) {                                                                           \
-                    const __m256i q8h = _mm256_loadu_si256((const __m256i*) (ybase[t][i].qs + off_h));                   \
-                    sumi[t][A - 1] = madd_add(sumi[t][A - 1], sch, _mm256_maddubs_epi16(q4h, q8h));                      \
+                {                                                                                                        \
+                    const __m256i q4h = _mm256_and_si256(                                                                \
+                        _mm256_srli_epi16(_mm256_loadu_si256((const __m256i*) (q4 + 32 * j)), 4), m4);                   \
+                    const __m256i sch = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));                    \
+                    const int off_h = 64 * j + 32;                                                                       \
+                    for (int t = 0; t < NT; ++t) {                                                                       \
+                        const __m256i q8h = _mm256_loadu_si256((const __m256i*) (ybase[t][i].qs + off_h));               \
+                        sumi[t][A - 1] = madd_add(sumi[t][A - 1], sch, _mm256_maddubs_epi16(q4h, q8h));                  \
+                    }                                                                                                    \
                 }                                                                                                        \
             }                                                                                                            \
+            const float xd = half_at(&x[i], 0);                                                                          \
             for (int t = 0; t < NT; ++t) {                                                                               \
                 const __m256i st = (A == 2) ? _mm256_add_epi32(sumi[t][0], sumi[t][A - 1]) : sumi[t][0];                 \
-                const block_q8_K* y = &ybase[t][i];                                                                      \
-                const float d = y->d * xd;                                                                               \
-                const float dmin = -y->d * xdmin;                                                                        \
-                const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);                                    \
-                const __m128i q8s =                                                                                      \
-                    _mm_hadd_epi16(_mm256_castsi256_si128(q8sums), _mm256_extracti128_si256(q8sums, 1));                 \
-                const __m128i prod = _mm_madd_epi16(mins, q8s);                                                          \
-                acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m[t]);                             \
+                const float d = ybase[t][i].d * xd;                                                                      \
                 acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(st), acc[t]);                             \
             }                                                                                                            \
         }                                                                                                                \
-        for (int t = 0; t < NT; ++t) {                                                                                   \
-            __m128 m = acc_m[t];                                                                                         \
-            m = _mm_add_ps(m, _mm_movehl_ps(m, m));                                                                      \
-            m = _mm_add_ss(m, _mm_movehdup_ps(m));                                                                       \
-            res[t] = hsum_float_8(acc[t]) + _mm_cvtss_f32(m);                                                            \
+        if constexpr (NT == 1) {                                                                                         \
+            res[0] = hsum_float_8(acc[0]) + hsum_float_4(acc_m_lo);                                                      \
+        } else {                                                                                                         \
+            res[0] = hsum_float_8(acc[0]) + hsum_float_4(_mm256_castps256_ps128(acc_m01));                               \
+            res[1] = hsum_float_8(acc[1]) + hsum_float_4(_mm256_extractf128_ps(acc_m01, 1));                             \
+            if constexpr (NT == 3) {                                                                                     \
+                res[2] = hsum_float_8(acc[2]) + hsum_float_4(acc_m_lo);                                                  \
+            } else if constexpr (NT == 4) {                                                                              \
+                res[2] = hsum_float_8(acc[2]) + hsum_float_4(_mm256_castps256_ps128(acc_m23));                           \
+                res[3] = hsum_float_8(acc[3]) + hsum_float_4(_mm256_extractf128_ps(acc_m23, 1));                         \
+            }                                                                                                            \
         }                                                                                                                \
     }                                                                                                                    \
                                                                                                                          \
-    /* ---- Q5_K (13) x Q8_K (ggml_vec_dot_q5_K_q8_K, __AVX2__), register-resident NT <= 4 (zero spills) */              \
+    /* ---- Q5_K (13) x Q8_K (ggml_vec_dot_q5_K_q8_K, __AVX2__), register-resident NT <= 4 (<=15 YMMs, zero spills) */   \
+    template <int NT, int A, int J>                                                                                      \
+    FN_ATTR inline void q5k_accum_pair(const uint8_t* q5, const __m256i hbits, const __m256i scales, const __m256i m4,   \
+                                       int i, const block_q8_K* const* ybase, __m256i sumi[NT][A]) {                     \
+        {                                                                                                                \
+            const __m256i q5l = _mm256_add_epi8(                                                                         \
+                _mm256_and_si256(_mm256_loadu_si256((const __m256i*) (q5 + 32 * J)), m4),                                \
+                q5k_hi_plane_c<2 * J + 0>(hbits));                                                                       \
+            const __m256i scl = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * J + 0));                            \
+            for (int t = 0; t < NT; ++t) {                                                                               \
+                const __m256i q8l = _mm256_loadu_si256((const __m256i*) (ybase[t][i].qs + 64 * J));                       \
+                sumi[t][0] = madd_add(sumi[t][0], scl, _mm256_maddubs_epi16(q5l, q8l));                                  \
+            }                                                                                                            \
+        }                                                                                                                \
+        {                                                                                                                \
+            const __m256i q5h = _mm256_add_epi8(                                                                         \
+                _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256((const __m256i*) (q5 + 32 * J)), 4), m4),          \
+                q5k_hi_plane_c<2 * J + 1>(hbits));                                                                       \
+            const __m256i sch = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * J + 1));                            \
+            for (int t = 0; t < NT; ++t) {                                                                               \
+                const __m256i q8h = _mm256_loadu_si256((const __m256i*) (ybase[t][i].qs + 64 * J + 32));                  \
+                sumi[t][A - 1] = madd_add(sumi[t][A - 1], sch, _mm256_maddubs_epi16(q5h, q8h));                          \
+            }                                                                                                            \
+        }                                                                                                                \
+    }                                                                                                                    \
     template <int NT> FN_ATTR inline void q5k_dot(const block_q5_K* x, int nb, const void* const* act, float* res) {     \
+        static_assert(NT >= 1 && NT <= 4, "q5k_dot NT must be in 1..4");                                                 \
+        static_assert(QK_K == 256, "q5k_dot expects QK_K == 256");                                                       \
         const __m256i m4 = _mm256_set1_epi8(0xF);                                                                        \
-        const __m128i mzero = _mm_setzero_si128();                                                                       \
         const block_q8_K* ybase[NT];                                                                                     \
         __m256 acc[NT];                                                                                                  \
-        float summs[NT];                                                                                                 \
+        /* All NT scalar summs packed into 1 XMM register (saves 3 regs at NT=4; exact int32 hsum, no phaddd/pextrd). */ \
+        __m128 summs_v = _mm_setzero_ps();                                                                               \
         for (int t = 0; t < NT; ++t) {                                                                                   \
             ybase[t] = (const block_q8_K*) act[t];                                                                       \
             acc[t] = _mm256_setzero_ps();                                                                                \
-            summs[t] = 0.0f;                                                                                             \
         }                                                                                                                \
         for (int i = 0; i < nb; ++i) {                                                                                   \
             if (i + 2 < nb) {                                                                                            \
@@ -415,52 +486,63 @@ inline int tile_size_for(int type) {
                 prefetch_t0(pf + 64);                                                                                    \
                 prefetch_t0(pf + 128);                                                                                   \
             }                                                                                                            \
-            const float xd = half_at(&x[i], 0), xdmin = half_at(&x[i], 1);                                               \
+            const float xdmin = half_at(&x[i], 1);                                                                       \
             __m128i mins;                                                                                                \
             __m256i scales;                                                                                              \
             unpack_q45k_scales_mins(x[i].scales, mins, scales);                                                          \
+            /* Accumulate summs_v BEFORE the j loop so `mins` and `xdmin` are dead during the inner loop. */             \
+            if constexpr (NT == 1) {                                                                                     \
+                const __m128i prod = q45k_min_prod(mins, ybase[0][i].bsums);                                             \
+                const __m128i s2 = _mm_add_epi32(prod, _mm_unpackhi_epi64(prod, prod));                                  \
+                const __m128i s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, _MM_SHUFFLE(1, 1, 1, 1)));                    \
+                summs_v = _mm_fmadd_ss(_mm_set_ss(-ybase[0][i].d * xdmin), _mm_cvtepi32_ps(s1), summs_v);                \
+            } else {                                                                                                     \
+                const __m128i p0 = q45k_min_prod(mins, ybase[0][i].bsums);                                               \
+                const __m128i p1 = q45k_min_prod(mins, ybase[1][i].bsums);                                               \
+                __m128i p2 = _mm_setzero_si128(), p3 = _mm_setzero_si128();                                              \
+                float d2 = 0.0f, d3 = 0.0f;                                                                              \
+                if constexpr (NT > 2) {                                                                                  \
+                    p2 = q45k_min_prod(mins, ybase[2][i].bsums);                                                         \
+                    d2 = -ybase[2][i].d * xdmin;                                                                         \
+                }                                                                                                        \
+                if constexpr (NT > 3) {                                                                                  \
+                    p3 = q45k_min_prod(mins, ybase[3][i].bsums);                                                         \
+                    d3 = -ybase[3][i].d * xdmin;                                                                         \
+                }                                                                                                        \
+                const __m128i s01 = _mm_add_epi32(_mm_unpacklo_epi32(p0, p1), _mm_unpackhi_epi32(p0, p1));               \
+                const __m128i s23 = _mm_add_epi32(_mm_unpacklo_epi32(p2, p3), _mm_unpackhi_epi32(p2, p3));               \
+                const __m128i hsum4 = _mm_add_epi32(_mm_unpacklo_epi64(s01, s23), _mm_unpackhi_epi64(s01, s23));         \
+                const __m128 dm4 = _mm_set_ps(d3, d2, -ybase[1][i].d * xdmin, -ybase[0][i].d * xdmin);                   \
+                summs_v = _mm_fmadd_ps(dm4, _mm_cvtepi32_ps(hsum4), summs_v);                                            \
+            }                                                                                                            \
             const __m256i hbits = _mm256_loadu_si256((const __m256i*) x[i].qh);                                          \
             constexpr int A = (NT == 1) ? 2 : 1;                                                                         \
             __m256i sumi[NT][A];                                                                                         \
             for (int t = 0; t < NT; ++t)                                                                                 \
                 for (int a = 0; a < A; ++a) sumi[t][a] = _mm256_setzero_si256();                                         \
             const uint8_t* q5 = x[i].qs;                                                                                 \
-            for (int j = 0; j < QK_K / 64; ++j) {                                                                        \
-                const __m256i q5bits = _mm256_loadu_si256((const __m256i*) (q5 + 32 * j));                               \
-                const __m256i q5l = _mm256_add_epi8(_mm256_and_si256(q5bits, m4), q5k_hi_plane(hbits, 2 * j + 0));       \
-                const __m256i scl = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 0));                        \
-                const int off_l = 64 * j;                                                                                \
-                for (int t = 0; t < NT; ++t) {                                                                           \
-                    const __m256i q8l = _mm256_loadu_si256((const __m256i*) (ybase[t][i].qs + off_l));                   \
-                    sumi[t][0] = madd_add(sumi[t][0], scl, _mm256_maddubs_epi16(q5l, q8l));                              \
-                }                                                                                                        \
-                const __m256i q5h = _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4),                  \
-                                                    q5k_hi_plane(hbits, 2 * j + 1));                                     \
-                const __m256i sch = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));                        \
-                const int off_h = 64 * j + 32;                                                                           \
-                for (int t = 0; t < NT; ++t) {                                                                           \
-                    const __m256i q8h = _mm256_loadu_si256((const __m256i*) (ybase[t][i].qs + off_h));                   \
-                    sumi[t][A - 1] = madd_add(sumi[t][A - 1], sch, _mm256_maddubs_epi16(q5h, q8h));                      \
-                }                                                                                                        \
-            }                                                                                                            \
+            /* Inner unrolled pairs at NT=4: acc(4)+summs_v(1)+sumi(4)+scales(1)+m4(1)+hbits(1)+q5(1)+sc(1)+p16(1)=15. */\
+            q5k_accum_pair<NT, A, 0>(q5, hbits, scales, m4, i, ybase, sumi);                                             \
+            q5k_accum_pair<NT, A, 1>(q5, hbits, scales, m4, i, ybase, sumi);                                             \
+            q5k_accum_pair<NT, A, 2>(q5, hbits, scales, m4, i, ybase, sumi);                                             \
+            q5k_accum_pair<NT, A, 3>(q5, hbits, scales, m4, i, ybase, sumi);                                             \
+            const float xd = half_at(&x[i], 0);                                                                          \
             for (int t = 0; t < NT; ++t) {                                                                               \
                 const __m256i st = (A == 2) ? _mm256_add_epi32(sumi[t][0], sumi[t][A - 1]) : sumi[t][0];                 \
-                const block_q8_K* y = &ybase[t][i];                                                                      \
-                const float d = y->d * xd;                                                                               \
-                const float dmin = -y->d * xdmin;                                                                        \
-                const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);                                    \
-                const __m128i q8s =                                                                                      \
-                    _mm_hadd_epi16(_mm256_castsi256_si128(q8sums), _mm256_extracti128_si256(q8sums, 1));                 \
-                const __m128i prod = _mm_madd_epi16(mins, q8s);                                                          \
-                const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);                                 \
-                summs[t] += dmin * _mm_extract_epi32(hsum, 0);                                                           \
+                const float d = ybase[t][i].d * xd;                                                                      \
                 acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(st), acc[t]);                             \
             }                                                                                                            \
         }                                                                                                                \
-        for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]) + summs[t];                                           \
+        if constexpr (NT == 1) {                                                                                         \
+            res[0] = hsum_float_8(acc[0]) + _mm_cvtss_f32(summs_v);                                                      \
+        } else {                                                                                                         \
+            alignas(16) float summs_out[4];                                                                              \
+            _mm_store_ps(summs_out, summs_v);                                                                            \
+            for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]) + summs_out[t];                                   \
+        }                                                                                                                \
     }                                                                                                                    \
                                                                                                                          \
-    /* ---- Q6_K (14) x Q8_K (ggml_vec_dot_q6_K_q8_K, __AVX2__), register-resident NT <= 4 (zero spills) */              \
+    /* ---- Q6_K (14) x Q8_K (ggml_vec_dot_q6_K_q8_K, __AVX2__), register-resident NT <= 4 (<=15 YMMs, zero spills) */   \
     template <int NT, int A>                                                                                             \
     FN_ATTR inline void q6k_accum_sub(const __m256i q6, const __m128i scales, int idx, int off, int i,                   \
                                       const block_q8_K* const* ybase, __m256i sumi[NT][A]) {                             \
@@ -472,11 +554,10 @@ inline int tile_size_for(int type) {
         }                                                                                                                \
     }                                                                                                                    \
     template <int NT> FN_ATTR inline void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {     \
-        const __m256i m3 = _mm256_set1_epi8(3);                                                                          \
-        const __m256i m12 = _mm256_set1_epi8(12);                                                                        \
+        static_assert(NT >= 1 && NT <= 4, "q6k_dot NT must be in 1..4");                                                 \
+        /* Two masks (m15, m48) replace five (m3, m12, m15, m48, mc0): shift-then-mask with 0x30 is bit-identical. */    \
         const __m256i m15 = _mm256_set1_epi8(15);                                                                        \
         const __m256i m48 = _mm256_set1_epi8(48);                                                                        \
-        const __m256i mc0 = _mm256_set1_epi8((char) -64);                                                                \
         const block_q8_K* ybase[NT];                                                                                     \
         __m256 acc[NT];                                                                                                  \
         for (int t = 0; t < NT; ++t) {                                                                                   \
@@ -491,31 +572,36 @@ inline int tile_size_for(int type) {
                 prefetch_t0(pf + 128);                                                                                   \
                 prefetch_t0(pf + 192);                                                                                   \
             }                                                                                                            \
-            const float xd = h2f(x[i].d);                                                                                \
             const __m128i scales = _mm_loadu_si128((const __m128i*) x[i].scales);                                        \
-            const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);                                                      \
             constexpr int A = (NT == 1) ? 2 : 1;                                                                         \
             __m256i sumi[NT][A];                                                                                         \
             for (int t = 0; t < NT; ++t)                                                                                 \
                 for (int a = 0; a < A; ++a) sumi[t][a] = _mm256_setzero_si256();                                         \
+            /* Inner j loop at NT=4: acc(4)+sumi(4)+scales(1)+m15(1)+m48(1)+q4bitsH(1)+q6(1)+sc(1)+p16(1) = 15 YMMs. */  \
             for (int j = 0; j < QK_K / 128; ++j) {                                                                       \
                 const int k = 4 * j;                                                                                     \
-                const __m256i q4bits1 = _mm256_loadu_si256((const __m256i*) (x[i].ql + 64 * j));                         \
-                const __m256i q4bits2 = _mm256_loadu_si256((const __m256i*) (x[i].ql + 64 * j + 32));                    \
+                const uint8_t* ql = x[i].ql + 64 * j;                                                                    \
                 const __m256i q4bitsH = _mm256_loadu_si256((const __m256i*) (x[i].qh + 32 * j));                         \
                 q6k_accum_sub<NT, A>(                                                                                    \
-                    _mm256_or_si256(_mm256_and_si256(q4bits1, m15), _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4)),\
+                    _mm256_or_si256(_mm256_and_si256(_mm256_loadu_si256((const __m256i*) ql), m15),                      \
+                                    _mm256_and_si256(_mm256_slli_epi16(q4bitsH, 4), m48)),                               \
                     scales, k + 0, 128 * j + 0, i, ybase, sumi);                                                         \
                 q6k_accum_sub<NT, A>(                                                                                    \
-                    _mm256_or_si256(_mm256_and_si256(q4bits2, m15), _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m12), 2)),\
+                    _mm256_or_si256(_mm256_and_si256(_mm256_loadu_si256((const __m256i*) (ql + 32)), m15),               \
+                                    _mm256_and_si256(_mm256_slli_epi16(q4bitsH, 2), m48)),                               \
                     scales, k + 1, 128 * j + 32, i, ybase, sumi);                                                        \
-                q6k_accum_sub<NT, A>(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15),               \
-                                                     _mm256_and_si256(q4bitsH, m48)),                                    \
-                                     scales, k + 2, 128 * j + 64, i, ybase, sumi);                                       \
-                q6k_accum_sub<NT, A>(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15),               \
-                                                     _mm256_srli_epi16(_mm256_and_si256(q4bitsH, mc0), 2)),              \
-                                     scales, k + 3, 128 * j + 96, i, ybase, sumi);                                       \
+                q6k_accum_sub<NT, A>(                                                                                    \
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256((const __m256i*) ql), 4), m15),\
+                                    _mm256_and_si256(q4bitsH, m48)),                                                     \
+                    scales, k + 2, 128 * j + 64, i, ybase, sumi);                                                        \
+                q6k_accum_sub<NT, A>(                                                                                    \
+                    _mm256_or_si256(                                                                                     \
+                        _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256((const __m256i*) (ql + 32)), 4), m15),     \
+                        _mm256_and_si256(_mm256_srli_epi16(q4bitsH, 2), m48)),                                           \
+                    scales, k + 3, 128 * j + 96, i, ybase, sumi);                                                        \
             }                                                                                                            \
+            const float xd = h2f(x[i].d);                                                                                \
+            const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);                                                      \
             for (int t = 0; t < NT; ++t) {                                                                               \
                 const __m256i st = (A == 2) ? _mm256_add_epi32(sumi[t][0], sumi[t][A - 1]) : sumi[t][0];                 \
                 const block_q8_K* y = &ybase[t][i];                                                                      \
@@ -690,60 +776,104 @@ inline int tile_size_for(int type) {
         }                                                                                                                \
     }                                                                                                                    \
                                                                                                                          \
-    /* Dedicated NT == 1 row loops: hoist the format switch outside the row loop so per-row constants stay in            \
-       registers and prefetch only r + 2 (capped cleanly at 6 lines/stream for gate/up, 8 lines for down). */            \
-    template <typename Block, int QK, void (*Dot1)(const Block*, int, const void* const*, float*), int Act = 0>          \
-    FN_ATTR void gu_rows_one_t(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,         \
-                               float* ff0, int r0, int r1) {                                                             \
+    /* Dedicated hoisted row loops for NT = 1..4: switch (nt) + switch (type) ONCE per expert call instead of on         \
+       every row, keep per-row constants and output/act pointers in registers, and prefetch only r + 2. */               \
+    template <typename Block, int QK, int NT, void (*DotN)(const Block*, int, const void* const*, float*), int Act = 0>  \
+    STRATA_KQ_NOINLINE FN_ATTR void gu_rows_nt(const uint8_t* blob, size_t gu_row, size_t up_off, int n,                 \
+                                               const void* const* act, float* const* ff, int r0, int r1) {               \
         const int nb = n / QK;                                                                                           \
+        const void* act_local[NT];                                                                                       \
+        float* ff_local[NT];                                                                                             \
+        for (int t = 0; t < NT; ++t) {                                                                                   \
+            act_local[t] = act[t];                                                                                       \
+            ff_local[t] = ff[t];                                                                                         \
+        }                                                                                                                \
         if (r0 + 1 < r1) {                                                                                               \
             prefetch_row_lines(blob + (size_t) (r0 + 1) * gu_row, gu_row, 4);                                            \
             prefetch_row_lines(blob + up_off + (size_t) (r0 + 1) * gu_row, gu_row, 4);                                   \
         }                                                                                                                \
         for (int r = r0; r < r1; ++r) {                                                                                  \
             if (r + 2 < r1) prefetch_row_lines(blob + (size_t) (r + 2) * gu_row, gu_row, 6);                             \
-            float g = 0.0f, u = 0.0f;                                                                                    \
-            Dot1((const Block*) (blob + (size_t) r * gu_row), nb, act, &g);                                              \
+            float g[NT] = {}, u[NT] = {};                                                                                \
+            DotN((const Block*) (blob + (size_t) r * gu_row), nb, act_local, g);                                         \
             if (r + 2 < r1) prefetch_row_lines(blob + up_off + (size_t) (r + 2) * gu_row, gu_row, 6);                    \
-            Dot1((const Block*) (blob + up_off + (size_t) r * gu_row), nb, act, &u);                                     \
+            DotN((const Block*) (blob + up_off + (size_t) r * gu_row), nb, act_local, u);                                \
             if constexpr (Act == 1) {                                                                                    \
-                ff0[r] = 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * g * (1.0f + 0.044715f * g * g))) * u;        \
+                for (int t = 0; t < NT; ++t)                                                                             \
+                    ff_local[t][r] = 0.5f * g[t] *                                                                       \
+                        (1.0f + std::tanh(0.7978845608028654f * g[t] * (1.0f + 0.044715f * g[t] * g[t]))) * u[t];        \
             } else {                                                                                                     \
-                ff0[r] = (g / (1.f + std::exp(-g))) * u;                                                                 \
+                /* native_gu_rows' own SwiGLU expression: 0-ULP bit-exact against the per-token ggml path */             \
+                for (int t = 0; t < NT; ++t) ff_local[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];                   \
             }                                                                                                            \
         }                                                                                                                \
     }                                                                                                                    \
                                                                                                                          \
-    template <typename Block, int QK, void (*Dot1)(const Block*, int, const void* const*, float*)>                       \
-    FN_ATTR void rows_one_t(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* out0,              \
-                            int r0, int r1) {                                                                            \
+    template <typename Block, int QK, int NT, void (*DotN)(const Block*, int, const void* const*, float*)>               \
+    STRATA_KQ_NOINLINE FN_ATTR void rows_nt(const uint8_t* w, size_t row_bytes, int n, const void* const* act,           \
+                                            float* const* out, int r0, int r1) {                                         \
         const int nb = n / QK;                                                                                           \
+        const void* act_local[NT];                                                                                       \
+        float* out_local[NT];                                                                                            \
+        for (int t = 0; t < NT; ++t) {                                                                                   \
+            act_local[t] = act[t];                                                                                       \
+            out_local[t] = out[t];                                                                                       \
+        }                                                                                                                \
         if (r0 + 1 < r1) prefetch_row_lines(w + (size_t) (r0 + 1) * row_bytes, row_bytes, 8);                            \
         for (int r = r0; r < r1; ++r) {                                                                                  \
             if (r + 2 < r1) prefetch_row_lines(w + (size_t) (r + 2) * row_bytes, row_bytes, 8);                          \
-            float s = 0.0f;                                                                                              \
-            Dot1((const Block*) (w + (size_t) r * row_bytes), nb, act, &s);                                              \
-            out0[r] = s;                                                                                                 \
+            float s[NT] = {};                                                                                            \
+            DotN((const Block*) (w + (size_t) r * row_bytes), nb, act_local, s);                                         \
+            for (int t = 0; t < NT; ++t) out_local[t][r] = s[t];                                                         \
+        }                                                                                                                \
+    }                                                                                                                    \
+                                                                                                                         \
+    template <int NT, int Act = 0>                                                                                       \
+    FN_ATTR inline void dispatch_gu_rows_nt(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,          \
+                                            const void* const* act, float* const* ff, int r0, int r1) {                  \
+        switch (type) {                                                                                                  \
+            case 12: gu_rows_nt<block_q4_K, QK_K, NT, q4k_dot<NT>, Act>(blob, gu_row, up_off, n, act, ff, r0, r1); return; \
+            case 13: gu_rows_nt<block_q5_K, QK_K, NT, q5k_dot<NT>, Act>(blob, gu_row, up_off, n, act, ff, r0, r1); return; \
+            case 14: gu_rows_nt<block_q6_K, QK_K, NT, q6k_dot<NT>, Act>(blob, gu_row, up_off, n, act, ff, r0, r1); return; \
+            case 10: gu_rows_nt<block_q2_K, QK_K, NT, q2k_dot<NT>, Act>(blob, gu_row, up_off, n, act, ff, r0, r1); return; \
+            case 11: gu_rows_nt<block_q3_K, QK_K, NT, q3k_dot<NT>, Act>(blob, gu_row, up_off, n, act, ff, r0, r1); return; \
+            case 2: gu_rows_nt<block_q4_0, QK4_0, NT, q4_0_dot<NT>, Act>(blob, gu_row, up_off, n, act, ff, r0, r1); return; \
+            case 3: gu_rows_nt<block_q4_1, QK4_1, NT, q4_1_dot<NT>, Act>(blob, gu_row, up_off, n, act, ff, r0, r1); return; \
+            case 6: gu_rows_nt<block_q5_0, QK5_0, NT, q5_0_dot<NT>, Act>(blob, gu_row, up_off, n, act, ff, r0, r1); return; \
+            case 7: gu_rows_nt<block_q5_1, QK5_1, NT, q5_1_dot<NT>, Act>(blob, gu_row, up_off, n, act, ff, r0, r1); return; \
+            case 8: gu_rows_nt<block_q8_0, QK8_0, NT, q8_0_dot<NT>, Act>(blob, gu_row, up_off, n, act, ff, r0, r1); return; \
+            default: return;                                                                                             \
+        }                                                                                                                \
+    }                                                                                                                    \
+                                                                                                                         \
+    template <int NT>                                                                                                    \
+    FN_ATTR inline void dispatch_rows_nt(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,    \
+                                         float* const* out, int r0, int r1) {                                            \
+        switch (type) {                                                                                                  \
+            case 12: rows_nt<block_q4_K, QK_K, NT, q4k_dot<NT>>(w, row_bytes, n, act, out, r0, r1); return;              \
+            case 13: rows_nt<block_q5_K, QK_K, NT, q5k_dot<NT>>(w, row_bytes, n, act, out, r0, r1); return;              \
+            case 14: rows_nt<block_q6_K, QK_K, NT, q6k_dot<NT>>(w, row_bytes, n, act, out, r0, r1); return;              \
+            case 10: rows_nt<block_q2_K, QK_K, NT, q2k_dot<NT>>(w, row_bytes, n, act, out, r0, r1); return;              \
+            case 11: rows_nt<block_q3_K, QK_K, NT, q3k_dot<NT>>(w, row_bytes, n, act, out, r0, r1); return;              \
+            case 2: rows_nt<block_q4_0, QK4_0, NT, q4_0_dot<NT>>(w, row_bytes, n, act, out, r0, r1); return;             \
+            case 3: rows_nt<block_q4_1, QK4_1, NT, q4_1_dot<NT>>(w, row_bytes, n, act, out, r0, r1); return;             \
+            case 6: rows_nt<block_q5_0, QK5_0, NT, q5_0_dot<NT>>(w, row_bytes, n, act, out, r0, r1); return;             \
+            case 7: rows_nt<block_q5_1, QK5_1, NT, q5_1_dot<NT>>(w, row_bytes, n, act, out, r0, r1); return;             \
+            case 8: rows_nt<block_q8_0, QK8_0, NT, q8_0_dot<NT>>(w, row_bytes, n, act, out, r0, r1); return;             \
+            default: return;                                                                                             \
         }                                                                                                                \
     }                                                                                                                    \
                                                                                                                          \
     template <int Act>                                                                                                   \
     STRATA_KQ_NOINLINE FN_ATTR void gu_rows_act(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,      \
                                                 const void* const* act, int nt, float* const* ff, int r0, int r1) {      \
-        if (nt == 1) {                                                                                                   \
-            switch (type) {                                                                                              \
-                case 12: gu_rows_one_t<block_q4_K, QK_K, q4k_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 13: gu_rows_one_t<block_q5_K, QK_K, q5k_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 14: gu_rows_one_t<block_q6_K, QK_K, q6k_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 10: gu_rows_one_t<block_q2_K, QK_K, q2k_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 11: gu_rows_one_t<block_q3_K, QK_K, q3k_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 2: gu_rows_one_t<block_q4_0, QK4_0, q4_0_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 3: gu_rows_one_t<block_q4_1, QK4_1, q4_1_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 6: gu_rows_one_t<block_q5_0, QK5_0, q5_0_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 7: gu_rows_one_t<block_q5_1, QK5_1, q5_1_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                case 8: gu_rows_one_t<block_q8_0, QK8_0, q8_0_dot<1>, Act>(blob, gu_row, up_off, n, act, ff[0], r0, r1); return;\
-                default: return;                                                                                         \
-            }                                                                                                            \
+        if (nt <= 0 || r0 >= r1) return;                                                                                 \
+        switch (nt) {                                                                                                    \
+            case 1: dispatch_gu_rows_nt<1, Act>(type, blob, gu_row, up_off, n, act, ff, r0, r1); return;                 \
+            case 2: dispatch_gu_rows_nt<2, Act>(type, blob, gu_row, up_off, n, act, ff, r0, r1); return;                 \
+            case 3: dispatch_gu_rows_nt<3, Act>(type, blob, gu_row, up_off, n, act, ff, r0, r1); return;                 \
+            case 4: dispatch_gu_rows_nt<4, Act>(type, blob, gu_row, up_off, n, act, ff, r0, r1); return;                 \
+            default: break;                                                                                              \
         }                                                                                                                \
         const int tile = tile_size_for(type);                                                                            \
         /* Rows outer, token-chunks inner: each expert row stays hot in L1D across all token tiles. */                   \
@@ -783,20 +913,13 @@ inline int tile_size_for(int type) {
                                                                                                                          \
     STRATA_KQ_NOINLINE FN_ATTR void rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,    \
                                          int nt, float* const* out, int r0, int r1) {                                    \
-        if (nt == 1) {                                                                                                   \
-            switch (type) {                                                                                              \
-                case 12: rows_one_t<block_q4_K, QK_K, q4k_dot<1>>(w, row_bytes, n, act, out[0], r0, r1); return;         \
-                case 13: rows_one_t<block_q5_K, QK_K, q5k_dot<1>>(w, row_bytes, n, act, out[0], r0, r1); return;         \
-                case 14: rows_one_t<block_q6_K, QK_K, q6k_dot<1>>(w, row_bytes, n, act, out[0], r0, r1); return;         \
-                case 10: rows_one_t<block_q2_K, QK_K, q2k_dot<1>>(w, row_bytes, n, act, out[0], r0, r1); return;         \
-                case 11: rows_one_t<block_q3_K, QK_K, q3k_dot<1>>(w, row_bytes, n, act, out[0], r0, r1); return;         \
-                case 2: rows_one_t<block_q4_0, QK4_0, q4_0_dot<1>>(w, row_bytes, n, act, out[0], r0, r1); return;        \
-                case 3: rows_one_t<block_q4_1, QK4_1, q4_1_dot<1>>(w, row_bytes, n, act, out[0], r0, r1); return;        \
-                case 6: rows_one_t<block_q5_0, QK5_0, q5_0_dot<1>>(w, row_bytes, n, act, out[0], r0, r1); return;        \
-                case 7: rows_one_t<block_q5_1, QK5_1, q5_1_dot<1>>(w, row_bytes, n, act, out[0], r0, r1); return;        \
-                case 8: rows_one_t<block_q8_0, QK8_0, q8_0_dot<1>>(w, row_bytes, n, act, out[0], r0, r1); return;        \
-                default: return;                                                                                         \
-            }                                                                                                            \
+        if (nt <= 0 || r0 >= r1) return;                                                                                 \
+        switch (nt) {                                                                                                    \
+            case 1: dispatch_rows_nt<1>(type, w, row_bytes, n, act, out, r0, r1); return;                                \
+            case 2: dispatch_rows_nt<2>(type, w, row_bytes, n, act, out, r0, r1); return;                                \
+            case 3: dispatch_rows_nt<3>(type, w, row_bytes, n, act, out, r0, r1); return;                                \
+            case 4: dispatch_rows_nt<4>(type, w, row_bytes, n, act, out, r0, r1); return;                                \
+            default: break;                                                                                              \
         }                                                                                                                \
         const int tile = tile_size_for(type);                                                                            \
         if (r0 + 1 < r1) prefetch_row_lines(w + (size_t) (r0 + 1) * row_bytes, row_bytes, 8);                            \

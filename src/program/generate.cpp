@@ -54,6 +54,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
+namespace strata::core { void session_set_skip_single_token_scratch(bool skip); }
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/prefill/kernels.hpp"
@@ -686,31 +687,31 @@ template <class Swap, class Locate>
 bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector<int32_t>& host_res,
                           int64_t n_expert, std::vector<Swap>& swaps, Locate locate) {
     if (!src.complement_ready() || swaps.empty()) return true;
-    struct Staged { int32_t layer, in, out; int64_t q; };
+    struct Staged { int32_t layer, out_layer, in, out; int64_t q; };
     std::vector<Staged> staged;
     std::vector<SwapHome> used;
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
     for (const Swap& s : swaps) {
-        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
+        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.out_layer, s.out)) { kept.push_back(s); continue; }
         const int64_t q = (int64_t) staged.size();
         if (q >= src.exchange_capacity()) continue;
-        const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
+        const int32_t slot = host_res[(size_t) s.out_layer * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
-        const SwapHome home = locate(s.layer);
+        const SwapHome home = locate(s.out_layer);
         const strata::core::OnDevice on(home.dev);
-        nib::guard_raw(s.layer, "the adaptive tier's copy back (resident_stage_swaps)");
-        if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.layer), home.cache->device_slot(slot),
-                            (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer), cudaMemcpyDeviceToHost,
+        nib::guard_raw(s.out_layer, "the adaptive tier's copy back (resident_stage_swaps)");
+        if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.out_layer), home.cache->device_slot(slot),
+                            (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.out_layer), cudaMemcpyDeviceToHost,
                             home.stream); e != cudaSuccess) {
-            std::fprintf(stderr, "strata: copy back of layer %d slot %d (device %d) failed: %s\n", (int) s.layer,
+            std::fprintf(stderr, "strata: copy back of layer %d slot %d (device %d) failed: %s\n", (int) s.out_layer,
                          (int) slot, home.dev, cudaGetErrorString(e));
             return false;
         }
         bool seen = false;
         for (const SwapHome& u : used) seen = seen || u.stream == home.stream;
         if (!seen) used.push_back(home);
-        staged.push_back({s.layer, s.in, s.out, q});
+        staged.push_back({s.layer, s.out_layer, s.in, s.out, q});
         kept.push_back(s);
     }
     if (!staged.empty()) {
@@ -722,9 +723,9 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
             }
         }
         for (const Staged& x : staged)
-            if (!src.stage_exchange(x.layer, x.in, x.out, x.q)) {
-                std::fprintf(stderr, "strata: stage_exchange refused layer %d in %d out %d\n", (int) x.layer,
-                             (int) x.in, (int) x.out);
+            if (!src.stage_exchange(x.layer, x.in, x.out, x.q, x.out_layer)) {
+                std::fprintf(stderr, "strata: stage_exchange refused layer %d in %d out_layer %d out %d\n", (int) x.layer,
+                             (int) x.in, (int) x.out_layer, (int) x.out);
                 return false;
             }
     }
@@ -5366,8 +5367,9 @@ int main(int argc, char** argv) {
     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
     strata::core::ModelGeometry g;
     int64_t K = g.n_expert_used;
-    // Queue 6.13: resolve GDN recurrent state dtype (f32 | bf16 | auto).
-    // "auto" keeps F32 (0-ULP) for solo c=1 and uses BF16 (-50% GDN state VRAM, -360 MiB @ c=12) on sm_80+ CUDA when --batch >= 2.
+    // Queue 6.13 / Wave 6 W6-B: resolve GDN recurrent state dtype (f32 | bf16 | auto).
+    // "auto" uses BF16 (-50% GDN state VRAM, FP32 recurrence math) on sm_80+ CUDA when --batch >= 2 (-360 MiB @ c=12)
+    // or on <=13 GiB GPUs in solo decode (-30 MiB + halved GDN state HBM traffic); explicit --gdn-state / STRATA_GDN_STATE wins.
     const strata::core::GdnStateDtype gdn_dtype = [&] {
         if (o.gdn_state == "bf16") return strata::core::GdnStateDtype::BF16;
         if (o.gdn_state == "f32") return strata::core::GdnStateDtype::F32;
@@ -5380,12 +5382,20 @@ int main(int argc, char** argv) {
         if (env && std::strcmp(env, "f32") == 0) return strata::core::GdnStateDtype::F32;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         int major = 0;
-        if (o.batch >= 2 && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, primary_device) == cudaSuccess && major >= 8)
-            return strata::core::GdnStateDtype::BF16;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, primary_device) == cudaSuccess && major >= 8) {
+            if (o.batch >= 2) return strata::core::GdnStateDtype::BF16;
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, primary_device) == cudaSuccess &&
+                prop.totalGlobalMem > 0 && prop.totalGlobalMem <= (13ull << 30))
+                return strata::core::GdnStateDtype::BF16;
+            (void) cudaGetLastError();
+        }
 #endif
         return strata::core::GdnStateDtype::F32;
     }();
     strata::prefill::set_prefill_gdn_state_bf16(gdn_dtype == strata::core::GdnStateDtype::BF16);
+    // Wave 6 W6-B: native packs run verify windows only (never single-token session_capture/session_token).
+    strata::core::session_set_skip_single_token_scratch(native_pack && !o.gpu_only_full);
     if (gdn_dtype == strata::core::GdnStateDtype::BF16) {
         std::fprintf(stderr, "strata generate: GDN recurrent state: BF16 (-50%% GDN state VRAM, FP32 recurrence math)\n");
     }
@@ -8333,7 +8343,7 @@ int main(int argc, char** argv) {
         return bytes;
     };
     float* d_logits = nullptr;
-    if (cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
+    if ((!native_pack || o.gpu_only_full) && cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
         (void) cudaGetLastError();
         std::fprintf(stderr, "strata generate: the logits buffer failed%s\n", vram_free_note().c_str());
         return 1;
@@ -9048,17 +9058,20 @@ int main(int argc, char** argv) {
                 o.vram_reserve_mib = kWddmAutoReserveMib;
             }
 #elif defined(_WIN32) && !defined(STRATA_GPU_METAL)
-            // Windows WDDM CUDA: captured Verifier CUDA graphs (T=1..8 lazily instantiated at runtime,
-            // ~50-65 MiB each) + cuBLAS/driver workspaces live outside the upfront reserve. Empirical
-            // sweep on RTX 4070 Ti 12 GB WDDM proved 700 MiB crosses the DXGI local budget and triggers
-            // silent PCIe paging (wait-for-rings 15.73 ms, 54.7 tok/s), whereas 1280 MiB stays paging-
-            // free (wait-for-rings 10.26 ms, 61.7 tok/s cold / 88.2+ warm). User --vram-reserve-mib wins.
-            constexpr int kWddmCudaReserveMib = 1280;
-            if (o.vram_reserve_mib < kWddmCudaReserveMib) {
+            // Wave 6 W6-B: Windows WDDM CUDA: STRATA_WINDOW_GRAPH_CAP=4 + kWddmGraphHeadroom=256 MiB +
+            // kLateAllocMib=256 MiB already protect the DXGI local VRAM budget (>420 MiB free headroom),
+            // so 800 MiB (was 1280 MiB) reclaims ~480 MiB of expert cache VRAM safely. User --vram-reserve-mib
+            // or STRATA_WDDM_RESERVE_MIB overrides it.
+            constexpr int kWddmCudaReserveMib = 800;
+            const char* wr_env = std::getenv("STRATA_WDDM_RESERVE_MIB");
+            const bool wr_given = wr_env != nullptr && wr_env[0] != '\0';
+            const int wddm_reserve = wr_given ? (std::max)(0, std::atoi(wr_env)) : kWddmCudaReserveMib;
+            if (wr_given || o.vram_reserve_mib < wddm_reserve) {
                 std::fprintf(stderr, "strata generate: expert cache auto: Windows CUDA keeps %d MiB free "
                                      "(was %d MiB) to stay inside WDDM local VRAM budget during graph capture; "
-                                     "--vram-reserve-mib N sets it\n", kWddmCudaReserveMib, o.vram_reserve_mib);
-                o.vram_reserve_mib = kWddmCudaReserveMib;
+                                     "--vram-reserve-mib N or STRATA_WDDM_RESERVE_MIB sets it\n",
+                             wddm_reserve, o.vram_reserve_mib);
+                o.vram_reserve_mib = wddm_reserve;
             }
 #endif
         }
@@ -10097,44 +10110,48 @@ int main(int argc, char** argv) {
     float* d_hit_q8_scale = nullptr;   ///< R4.2h: the fp32 activation scales the CPU path also uses
     float* d_hit_out = nullptr;
     if (o.expert_cache > 0 && !o.no_pool) {
-        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
-        if (cudaMalloc(&hit_scratch, (size_t) sb) != cudaSuccess ||
-            cudaMalloc((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void**) &d_hit_q8, (size_t) (g.n_embd / 32) * 34) != cudaSuccess ||
-            // R4.2h: the fp32 activation scales.  Without this the GPU's hits use the block's fp16 `d`
-            // while the CPU's misses use `ActQ::scale`, which is fp32 - a 4.761e-04 relative disagreement on
-            // every chunk, and the reason enabling the cache changed the tokens.
-            cudaMalloc((void**) &d_hit_q8_scale, (size_t) (g.n_embd / 32) * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &d_hit_out, (size_t) K * g.n_embd * 4) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: the R4 hit path could not allocate its device buffers\n");
-            return 1;
-        }
         drive.d.cache = &xcache;
         drive.d.cache_stream = main_cs;
         drive.d.cache_base = (const uint8_t*) xcache.device_slot(0);
         drive.d.cache_blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         drive.d.cache_slot_off = xcache.slot_offsets();
-        drive.d.hit_scratch = hit_scratch;
-        drive.d.parts_out = d_parts;
-        drive.d.hit_out = d_hit_out;
-        drive.d.parts_elems = K * g.n_embd;
-        drive.d.mixed = ss.block.mixed;
-        drive.d.x_q8_0_hit = d_hit_q8;
-        drive.d.x_q8_0_hit_scale = d_hit_q8_scale;
-        drive.d.d_slot = d_hit_slot;
-        drive.d.d_dst = d_hit_dst;
-        drive.d.h_slot.resize((size_t) K);
-        cudaEvent_t hit_done = nullptr;
-        if (cudaEventCreate(&hit_done) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: the hit path could not create its probe event\n");
-            return 1;
+        // Wave 6 W6-B: native packs run Verifier windows only (session_capture / session_capture_token /
+        // expert_hit_run are skipped), so omit the single-token R4 hit path scratch buffers on native packs.
+        if (!native_pack) {
+            const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
+            if (cudaMalloc(&hit_scratch, (size_t) sb) != cudaSuccess ||
+                cudaMalloc((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc((void**) &d_hit_q8, (size_t) (g.n_embd / 32) * 34) != cudaSuccess ||
+                // R4.2h: the fp32 activation scales.  Without this the GPU's hits use the block's fp16 `d`
+                // while the CPU's misses use `ActQ::scale`, which is fp32 - a 4.761e-04 relative disagreement on
+                // every chunk, and the reason enabling the cache changed the tokens.
+                cudaMalloc((void**) &d_hit_q8_scale, (size_t) (g.n_embd / 32) * sizeof(float)) != cudaSuccess ||
+                cudaMalloc((void**) &d_hit_out, (size_t) K * g.n_embd * 4) != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: the R4 hit path could not allocate its device buffers\n");
+                return 1;
+            }
+            drive.d.hit_scratch = hit_scratch;
+            drive.d.parts_out = d_parts;
+            drive.d.hit_out = d_hit_out;
+            drive.d.parts_elems = K * g.n_embd;
+            drive.d.mixed = ss.block.mixed;
+            drive.d.x_q8_0_hit = d_hit_q8;
+            drive.d.x_q8_0_hit_scale = d_hit_q8_scale;
+            drive.d.d_slot = d_hit_slot;
+            drive.d.d_dst = d_hit_dst;
+            drive.d.h_slot.resize((size_t) K);
+            cudaEvent_t hit_done = nullptr;
+            if (cudaEventCreate(&hit_done) != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: the hit path could not create its probe event\n");
+                return 1;
+            }
+            drive.d.hit_done = (void*) hit_done;
+            drive.d.hit_poke = !o.no_hit_poke;
+            drive.d.h_dst.resize((size_t) K);
+            mem_mark("the R4 hit path");
+            std::fprintf(stderr, "strata generate: R4 hit path ON - resident experts are computed on the GPU\n");
         }
-        drive.d.hit_done = (void*) hit_done;
-        drive.d.hit_poke = !o.no_hit_poke;
-        drive.d.h_dst.resize((size_t) K);
-        mem_mark("the R4 hit path");
-        std::fprintf(stderr, "strata generate: R4 hit path ON - resident experts are computed on the GPU\n");
     }
     // ---- P0.S8: the routing trace.  Only meaningful with the pool running, because the ids arrive through
     // the doorbell that the pool consumes - so `--no-pool` is refused rather than silently producing an empty
@@ -10190,7 +10207,7 @@ int main(int argc, char** argv) {
     // The hit hook rides the same switch as the pool: with no pool there is no `parts` staging to
     // write into, and a hit path with nowhere to write is a wrong token rather than an error.
     strata::core::HitFn hit_fn =
-        (o.no_pool || o.expert_cache <= 0) ? nullptr : &strata::core::expert_hit_run;
+        (o.no_pool || o.expert_cache <= 0 || native_pack) ? nullptr : &strata::core::expert_hit_run;
     void* pool_user = o.no_pool ? nullptr : (void*) &drive;
     std::fprintf(stderr, "strata generate: %d expert-pool workers%s%s\n", pool.workers(),
                  pool.host_works() ? " + the host thread" : "",
@@ -10258,6 +10275,7 @@ int main(int argc, char** argv) {
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "strata generate: session is up (engine %s)\n", STRATA_VERSION);
     auto run_head = [&](void* stream) -> bool {
+        if (d_logits == nullptr) { err = "run_head: d_logits was not allocated"; return false; }
         if (!native_head.loaded())
             return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
         return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
@@ -10666,7 +10684,7 @@ int main(int argc, char** argv) {
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
     strata::core::TokenHits thits;
-    const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;
+    const bool graph_hits = (hit_fn != nullptr || (native_pack && o.expert_cache > 0)) && !profile.empty() && !o.no_pool;
     if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
         host_res.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
         int64_t resident = 0;
@@ -14198,6 +14216,7 @@ int main(int argc, char** argv) {
                         if ((size_t) st < pf_parts.size() && pf_parts[(size_t) st].first > 0 &&
                             pf_parts[(size_t) st].first < us)
                             us = pf_parts[(size_t) st].first;
+                        const strata::core::OnDevice on_st(stages[(size_t) st - 1]->dev);
                         const double rfs = strata::core::resolve_cache_recency_frac(
                             us, xc_s->per_layer_admission(), xc_s->sealed(), o.batch > 0);
                         xc_s->configure_slru(us, rfs);
@@ -14639,7 +14658,9 @@ int main(int argc, char** argv) {
             std::vector<Swap> swaps;
             std::vector<Entry> cand, vict;
             const auto& lay = strata::kernels::cpu::expert_layout();
-            const bool allow_cross = cross_layer_adapt && !src.complement_ready() && !aov;
+            // Wave 6 W6-B: cross-layer swaps stay strictly inside equal-blob-size pools ({stage, blob_bytes}),
+            // keeping exchange_cache_complement RAM-neutral even in complement mode.
+            const bool allow_cross = cross_layer_adapt && !aov;
             // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
             // left to fetch admission; the tier swaps only the rest (unpinned or layers with no PCIe fetch)
             std::vector<uint8_t> fetched_l;
@@ -15033,24 +15054,31 @@ int main(int argc, char** argv) {
         Clock::time_point a_t0;
         std::atomic<bool> a_err{false};
         double a_pick_ms = 0;             // the arena's inline choice, summed (the stats line)
-        size_t a_lo = 0, a_hi = 0, a_bi = 0;   // the batch being copied in (a_copy_in), and where the next one starts
+        size_t a_lo = 0, a_hi = 0, a_bi = 0, a_back_bi = 0;   // current copy-in batch, next copy-in index, next copy-back index
         std::vector<AHome> ahomes;   // [0] = CUDA0's cache, [k] = layer split stage k's
         std::unique_ptr<JobThread> ajob;
         std::unique_ptr<JobThread> ram_bg_job;   // STRATA_RAM_ADAPT_BG
+        std::unique_ptr<JobThread> adapt_sync_job;   // Wave 6 W6-B: persistent worker for blocking adapt rounds
         // the arena mode (srcp == &arena_src): every expert is in the arena already, so a round is a copy in only - no
         // exchange buffers, no RAM moves (see a_arena below)
         const bool a_arena = srcp == &arena_src;
         // as the blocking tier's exchange buffers; the arena has none, so its rounds are as large as the blocking tier's
-        const int64_t a_cap = a_arena ? o.adapt_swaps : std::min<int64_t>(o.adapt_swaps, 96);
+        const int64_t a_cap = a_arena ? (int64_t) o.adapt_swaps : (std::min)((int64_t) o.adapt_swaps, int64_t{96});
         const auto a_env = [](const char* name, int def) {
             const char* v = std::getenv(name);
             return v != nullptr && *v != 0 ? std::atoi(v) : def;
         };
-        // arena only (the other modes keep their steps as they were): the choice on this thread (STRATA_ADAPT_PICK_INLINE),
-        // the wait for the copies (STRATA_ADAPT_ASYNC_WAIT), the copies in flight per tick (STRATA_ADAPT_ASYNC_BATCH, 0 = all)
+        // arena: inline choice (STRATA_ADAPT_PICK_INLINE), copy wait (STRATA_ADAPT_ASYNC_WAIT).
+        // Wave 6 W6-B: pace async transfers in BOTH arena (default 16) and complement mode (default 12,
+        // avoiding an unpaced 96-expert D2H+H2D burst); STRATA_ADAPT_ASYNC_BATCH or STRATA_ADAPT_BATCH overrides.
         const bool a_inline = a_arena && a_env("STRATA_ADAPT_PICK_INLINE", 1) != 0;
         const bool a_wait = a_arena && a_env("STRATA_ADAPT_ASYNC_WAIT", 1) != 0;
-        const size_t a_batch = a_arena ? (size_t) std::max(0, a_env("STRATA_ADAPT_ASYNC_BATCH", o.adapt_async == 1 ? 16 : 0)) : 0;
+        const int a_batch_def = (a_arena && o.adapt_async == 1) ? 16 : 0;
+        const size_t a_batch = (size_t) (std::max)(0, [](int def) {
+            if (const char* v = std::getenv("STRATA_ADAPT_ASYNC_BATCH"); v != nullptr && *v != 0) return std::atoi(v);
+            if (const char* v = std::getenv("STRATA_ADAPT_BATCH"); v != nullptr && *v != 0) return std::atoi(v);
+            return def;
+        }(a_batch_def));
         // o.adapt_async_self (arena, one GPU, nothing explicit): the homes are set up, the job thread is created only when the
         // session's measurement turns the asynchronous tier on (asw_*, in the decode loop)
         const bool a_self = o.adapt_async_self && !o.adapt_async && a_arena && !drive.d.usage.empty();
@@ -15096,7 +15124,8 @@ int main(int argc, char** argv) {
             std::vector<C> all;
             std::vector<Entry> cand, vict;
             const auto& lay = strata::kernels::cpu::expert_layout();
-            const bool allow_cross = cross_layer_adapt && !src.complement_ready();
+            // Wave 6 W6-B: equal-blob-size cross-layer swaps stay RAM-neutral in complement mode.
+            const bool allow_cross = cross_layer_adapt;
             auto score_pool = [&](const std::vector<int32_t>& layers, const strata::core::ExpertCache* xc_st, uint64_t min_room) {
                 cand.clear();
                 vict.clear();
@@ -15216,25 +15245,48 @@ int main(int argc, char** argv) {
                                   nullptr});
             }
         };
-        auto a_back = [&](int hi) {   // step 1's copies back (D2H) from home hi's cache, then its event
+        auto a_back = [&](int hi) {   // step 1's copies back (D2H) from home hi's cache (pipelined path), then its event
             AHome& h = ahomes[(size_t) hi];
             bool any = false;
             {
                 const strata::core::OnDevice on(h.dev);
                 for (const ASwap& w : aswaps) {
                     if (w.home != hi || !w.exchange) continue;
-                    nib::guard_raw(w.layer, "the async adaptive tier's copy back (a_back)");
-                    if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.layer), h.cache->device_slot(w.slot),
-                                                              (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer),
+                    nib::guard_raw(w.out_layer, "the async adaptive tier's copy back (a_back)");
+                    if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer), h.cache->device_slot(w.slot),
+                                                              (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer),
                                                               cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
                         std::fprintf(stderr, "strata serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
-                                     (int) w.layer, (int) w.slot, h.dev, cudaGetErrorString(e));
+                                     (int) w.out_layer, (int) w.slot, h.dev, cudaGetErrorString(e));
                         a_err = true;
                     }
                     any = true;
                 }
             }
             if (any) a_mark(h);
+        };
+        auto a_copy_back_batch = [&]() {   // step 1's paced D2H copies back (serial loop: up to a_batch exchanges per tick)
+            for (AHome& h : ahomes) h.used = false;
+            std::vector<uint8_t> used(ahomes.size(), 0);
+            size_t sent = 0;
+            while (a_back_bi < aswaps.size() && (a_batch == 0 || sent < a_batch)) {
+                const ASwap& w = aswaps[a_back_bi++];
+                if (!w.exchange) continue;
+                AHome& h = ahomes[(size_t) w.home];
+                const strata::core::OnDevice on(h.dev);
+                nib::guard_raw(w.out_layer, "the async adaptive tier's copy back (a_copy_back_batch)");
+                if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer), h.cache->device_slot(w.slot),
+                                                          (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer),
+                                                          cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
+                    std::fprintf(stderr, "strata serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
+                                 (int) w.out_layer, (int) w.slot, h.dev, cudaGetErrorString(e));
+                    a_err = true;
+                }
+                used[(size_t) w.home] = 1;
+                ++sent;
+            }
+            for (size_t hi = 0; hi < ahomes.size(); ++hi)
+                if (used[hi]) a_mark(ahomes[hi]);
         };
         auto a_from = [&](const ASwap& w) -> const uint8_t* {   // step 2: where `in` is copied from (host work)
             if (a_arena) {   // the arena's blob, pinned or not (a pageable one blocks the job thread, not the host)
@@ -15272,8 +15324,8 @@ int main(int argc, char** argv) {
         };
         auto a_choose = [&]() {   // step 1 on the job thread (the serial loop)
             a_pick();
-            for (AHome& h : ahomes) h.used = false;
-            for (size_t hi = 0; hi < ahomes.size(); ++hi) a_back((int) hi);
+            a_back_bi = 0;
+            a_copy_back_batch();
         };
         auto a_copy_in = [&]() {   // step 2 on the job thread (the serial loop): each source read, then copied in
             std::vector<uint8_t> used(ahomes.size(), 0);
@@ -15408,6 +15460,17 @@ int main(int argc, char** argv) {
                     if (a_due(a_back_due)) return true;   // (pipelined) a card not seen idle since the choice
                     if (!a_ready(drain)) return true;
                     if (a_err.load()) return false;
+                    // Wave 6 W6-B: paced D2H copy-back in serial complement mode (up to a_batch per tick)
+                    if (!pl && !a_arena && a_batch > 0) {
+                        bool more_back = false;
+                        for (size_t i = a_back_bi; i < aswaps.size(); ++i)
+                            if (aswaps[i].exchange) { more_back = true; break; }
+                        if (more_back) {
+                            ajob->post(a_copy_back_batch);
+                            if (!drain) return true;
+                            continue;
+                        }
+                    }
                     const AtT at_b{at_back};
                     if (!a_grads.empty()) {
                         for (const auto& gr : a_grads) {
@@ -15433,9 +15496,9 @@ int main(int argc, char** argv) {
                         const ASwap w = aswaps[i];
                         const size_t out = (size_t) w.out_layer * g.n_expert + w.out;
                         if (host_res[out] != w.slot) continue;   // the table moved since the snapshot: not this one
-                        if (w.exchange && !src.stage_exchange(w.layer, w.in, w.out, w.j)) {
-                            std::fprintf(stderr, "strata serve: adaptive tier: stage_exchange refused layer %d in %d out %d\n",
-                                         (int) w.layer, (int) w.in, (int) w.out);
+                        if (w.exchange && !src.stage_exchange(w.layer, w.in, w.out, w.j, w.out_layer)) {
+                            std::fprintf(stderr, "strata serve: adaptive tier: stage_exchange refused layer %d in %d out_layer %d out %d\n",
+                                         (int) w.layer, (int) w.in, (int) w.out_layer, (int) w.out);
                             return false;
                         }
                         host_res[out] = strata::core::kNotResident;   // the CPU computes it from the next window on
@@ -21617,19 +21680,35 @@ int main(int argc, char** argv) {
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
                 const Clock::time_point tw1 = Clock::now();
-                std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
+                // Wave 6 W6-B: reuse a persistent JobThread for blocking adapt rounds instead of spawning/joining a
+                // fresh OS thread every 2-4 windows. RAII guard guarantees join on every exit path.
+                bool adapt_launched = false;
                 bool adapt_ok = true;
+                auto wait_adapt_sync = [&]() {
+                    if (adapt_launched) {
+                        adapt_sync_job->wait();
+                        adapt_launched = false;
+                    }
+                };
+                struct AdaptSyncGuard {
+                    std::unique_ptr<JobThread>& jt;
+                    bool& live;
+                    ~AdaptSyncGuard() { if (live && jt) { jt->wait(); live = false; } }
+                } adapt_sync_guard{adapt_sync_job, adapt_launched};
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !ajob && ((rounds + 1) % adapt_eff_every(rounds)) == 0)
-                    adapt_thr = std::thread([&] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
+                if (!drive.d.usage.empty() && !ajob && ((rounds + 1) % adapt_eff_every(rounds)) == 0) {
+                    if (!adapt_sync_job) adapt_sync_job = std::make_unique<JobThread>();
+                    adapt_sync_job->post([&] { adapt_ok = adapt(); });
+                    adapt_launched = true;
+                }
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    wait_adapt_sync();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    wait_adapt_sync();
                     if (!adapt_ok) {
                         std::printf("ERR an adaptive refill failed\n");
                         return 1;
@@ -21639,7 +21718,7 @@ int main(int argc, char** argv) {
                 }
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    wait_adapt_sync();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
@@ -21652,10 +21731,10 @@ int main(int argc, char** argv) {
                     const Clock::time_point tk0 = Clock::now();
                     // queued on the idle drafter's own stream, overlapped with the other's draft; keep_sync() below waits before the next window rewrites the taps / rows
                     if (!req_df2) {
-                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { wait_adapt_sync(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     } else if (use_mtp) {
-                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { wait_adapt_sync(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     }
                     keep_ms += std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
@@ -21686,7 +21765,9 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                 };
                 const bool done_after_emit = eos || produced_n >= max_new;
-                if (done_after_emit) emit_tokens();
+                // Wave 6 W6-B: tokens are already verified & committed; emit + flush before MTP/DFlash2 drafting
+                // so stdout/pipe consumer overlaps with GPU draft execution.
+                emit_tokens();
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
@@ -21701,7 +21782,7 @@ int main(int argc, char** argv) {
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
                 if (df2_end_update && use_df2 && req_df2 && !merged && done_after_emit) {
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
-                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { wait_adapt_sync(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
                 const bool ram_bg_now = ram_adapt_bg && !ram_adapt2.on && !eos && ram_adapt_round_due();
@@ -21714,7 +21795,6 @@ int main(int argc, char** argv) {
                 const bool drafted = !draft_on || done_after_emit ||
                                      (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
                                                                                nullptr, gated_proposal ? &generation : nullptr));
-                if (!done_after_emit) emit_tokens();
                 if (ram_bg_now) ram_bg_job->wait();
                 {
                     const Clock::time_point tw3 = Clock::now();
@@ -21723,9 +21803,9 @@ int main(int argc, char** argv) {
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
-                if (adapt_thr.joinable()) {
+                if (adapt_launched) {
                     const Clock::time_point taj0 = Clock::now();
-                    adapt_thr.join();
+                    wait_adapt_sync();
                     const double asw_join = std::chrono::duration<double, std::milli>(Clock::now() - taj0).count();
                     dt_adapt_join += asw_join;
                     asw_wait_ms += asw_join;
@@ -23222,7 +23302,8 @@ int main(int argc, char** argv) {
             std::vector<Swap> swaps;
             std::vector<Entry> cand, vict;
             const auto& lay = strata::kernels::cpu::expert_layout();
-            const bool allow_cross = cross_layer_adapt && !src.complement_ready();
+            // Wave 6 W6-B: equal-blob-size cross-layer swaps stay RAM-neutral in complement mode.
+            const bool allow_cross = cross_layer_adapt;
             std::vector<uint8_t> fetched_l;
             if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty()) {
                 fetched_l = drive.d.fetch_avail;

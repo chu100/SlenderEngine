@@ -24,7 +24,12 @@
 #include <thread>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include "pool_affinity_win.hpp"
 #else
@@ -826,6 +831,46 @@ int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+#if defined(_WIN32)
+// Request 1 ms Windows system timer resolution while any ExpertPool is alive so Sleep / condition_variable wakes
+// do not stall at the default 15.6 ms tick. Loaded dynamically from winmm.dll so no extra link library is needed.
+struct WinMmTimer {
+    std::mutex mu;
+    int refs = 0;
+    HMODULE mod = nullptr;
+    using PeriodFn = UINT(WINAPI*)(UINT);
+    PeriodFn begin_fn = nullptr;
+    PeriodFn end_fn = nullptr;
+    bool active = false;
+
+    void acquire() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (refs++ != 0) return;
+        if (mod == nullptr) {
+            mod = LoadLibraryA("winmm.dll");
+            if (mod != nullptr) {
+                begin_fn = reinterpret_cast<PeriodFn>(reinterpret_cast<void*>(GetProcAddress(mod, "timeBeginPeriod")));
+                end_fn = reinterpret_cast<PeriodFn>(reinterpret_cast<void*>(GetProcAddress(mod, "timeEndPeriod")));
+            }
+        }
+        if (begin_fn != nullptr && begin_fn(1u) == 0u) active = true;
+    }
+
+    void release() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (refs <= 0) return;
+        if (--refs != 0) return;
+        if (active && end_fn != nullptr) (void) end_fn(1u);
+        active = false;
+    }
+};
+
+WinMmTimer& winmm_timer() {
+    static WinMmTimer t;
+    return t;
+}
+#endif
+
 // CBA: one plain global, written by the constructor and destructor of the pool that owns it; fine while pools are
 // built and destroyed on one thread (generate's measure pools, then the main one), an atomic owner if that changes.
 NumaSplitPlan g_numa_plan;
@@ -1068,12 +1113,18 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     }
     g_numa_plan = std::move(plan);
     g_numa_owner = this;
+#if defined(_WIN32)
+    winmm_timer().acquire();
+#endif
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
         threads_.emplace_back([this, i, core] {
             strata::platform::name_this_thread("strata-pool", i);
             strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
+#if defined(_WIN32)
+            (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
             // a failed pin only costs locality under the split: the worker keeps the slice it was given
             if (!pin_this_thread(core, i) && core >= 0 && numa_n_ > 0)
                 std::fprintf(stderr, "strata cpu pool: NUMA split: worker %d not pinned to CPU %d, its slice's rows may "
@@ -1104,6 +1155,9 @@ ExpertPool::~ExpertPool() {
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
     for (auto& t : threads_) t.join();
+#if defined(_WIN32)
+    winmm_timer().release();
+#endif
 }
 
 void ExpertPool::publish() {
@@ -1497,7 +1551,18 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     const int64_t ph = pt ? now_ns() : 0;
     wait_done(n_tasks);
     const int64_t p2 = pt ? now_ns() : 0;
-    wait_parked("after a phase");
+    // Non-NUMA phases return immediately upon `done == n_tasks` so the host can signal the GPU (or quantize h) while
+    // workers park in parallel: `wait_done` already acquired every task's completion (no worker can succeed in
+    // `claim(e)` or touch batch buffers again), and pre-phase `wait_parked("before a phase")` guards the next batch.
+    // Under NUMA split, each slice's `drained_ns` stamp is written after its last `done` increment, so acquire the
+    // re-park here before reading those stamps.
+    if (numa_phase()) {
+        wait_parked("after a phase");
+        for (int k = 0; k < numa_n_; ++k) {
+            const int64_t t = nsync_[(size_t) k].drained_ns.load(std::memory_order_acquire);
+            if (t != 0) slice_ms_[k] += (double) (t - pub_ns_) / 1e6;
+        }
+    }
     if (pt) {
         const int64_t p3 = now_ns();
         pt_park_ms += (double) ((p1 - p0) + (p3 - p2)) / 1e6;
@@ -1506,14 +1571,6 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
         pt_busy_ms += (double) pt_busy_ns_.exchange(0, std::memory_order_relaxed) / 1e6;
         ++pt_phases;
     }
-    // Each slice's stamp is stored after its last `done` increment, so `wait_done` can return before it lands; the
-    // thread that stored it has parked again since (it left the park to claim), and that re-park is what the wait
-    // above acquired.  So the stamps are read here, not in `wait_done`.
-    if (numa_phase())
-        for (int k = 0; k < numa_n_; ++k) {
-            const int64_t t = nsync_[(size_t) k].drained_ns.load(std::memory_order_acquire);
-            if (t != 0) slice_ms_[k] += (double) (t - pub_ns_) / 1e6;
-        }
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
@@ -1588,10 +1645,40 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
+    ExpertJobMulti lpt_jobs[kMaxSplitMulti];
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
-        mjobs_ = jobs + b0;
+        // LPT (Longest Processing Time first): sort by nt descending when mixed token counts are present so heavy
+        // nt=4 experts launch first and do not become tail stragglers at wait_done. Uses a local copy (preserving
+        // caller's `jobs` array and each job's `out` pointers) so `mjobs_[e]`, `split_multi_[e]`, `dep_[e].gu_left`,
+        // `quant_expert_h(e)`, and `wait_h_ready(e, epoch)` all share one consistent expert index `e`.
+        const ExpertJobMulti* src_jobs = jobs + b0;
+        bool need_lpt = false;
+        for (int e = 1; e < nb; ++e) {
+            if (src_jobs[e].nt > src_jobs[e - 1].nt) {
+                need_lpt = true;
+                break;
+            }
+        }
+        if (need_lpt) {
+            int order[kMaxSplitMulti];
+            for (int e = 0; e < nb; ++e) order[e] = e;
+            for (int i = 1; i < nb; ++i) {
+                const int key = order[i];
+                const int key_nt = src_jobs[key].nt;
+                int j = i - 1;
+                while (j >= 0 && src_jobs[order[j]].nt < key_nt) {
+                    order[j + 1] = order[j];
+                    --j;
+                }
+                order[j + 1] = key;
+            }
+            for (int e = 0; e < nb; ++e) lpt_jobs[e] = src_jobs[order[e]];
+            mjobs_ = lpt_jobs;
+        } else {
+            mjobs_ = jobs + b0;
+        }
         nfmt_ = &f;
         narithmetic_ = arithmetic;
         const int64_t gu_row_bytes = (int64_t) f.gu_row * 2;
@@ -1629,6 +1716,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         ms_multi_down += std::chrono::duration<double, std::milli>(d - c).count();
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
+    mjobs_ = nullptr;
     mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }

@@ -32,7 +32,16 @@ constexpr uint64_t SESSION_STATE_ALIGN = 256;
 
 uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 
+// Wave 6 W6-B: when native verify-window decode skips single-token graph capture/execution, omit the unused
+// single-token GDN and QSA scratch arenas (~8-10 MiB). Keep s.moe and s.block (still referenced by verify.cpp
+// fallback paths and s.R). Guarded in session_capture/session_token/session_capture_token against nullptr.
+std::atomic<bool> g_skip_single_tok_scratch{false};
+
 }  // namespace
+
+void session_set_skip_single_token_scratch(bool skip) {
+    g_skip_single_tok_scratch.store(skip, std::memory_order_relaxed);
+}
 
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
 /// session arena.  The table and the weights are model-level and the caller owns them.
@@ -60,16 +69,18 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
         n += align_up(ple_hist_bytes(g), SESSION_STATE_ALIGN);
         return n;
     }
+    const bool skip_scratch = g_skip_single_tok_scratch.load(std::memory_order_relaxed);
     uint64_t n = 0;
-    n += gdn_buffers_bytes(g);
-    n += (uint64_t) gdn_n * gdn_row_bytes;
+    if (!skip_scratch) n += align_up(gdn_buffers_bytes(g), SESSION_STATE_ALIGN);
+    n += align_up((uint64_t) gdn_n * gdn_row_bytes, SESSION_STATE_ALIGN);
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
-    n += qsa_buffers_bytes(g, max_cells);
-    n += moe_buffers_bytes(g, k);
-    n += block_buffers_bytes(g);
-    n += ple_hist_bytes(g);                       // the PLE's NG_HIST normalized history rows
+        n += align_up(qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false),
+                      SESSION_STATE_ALIGN);
+    if (!skip_scratch) n += align_up(qsa_buffers_bytes(g, max_cells), SESSION_STATE_ALIGN);
+    n += align_up(moe_buffers_bytes(g, k), SESSION_STATE_ALIGN);
+    n += align_up(block_buffers_bytes(g), SESSION_STATE_ALIGN);
+    n += align_up(ple_hist_bytes(g), SESSION_STATE_ALIGN);   // the PLE's NG_HIST normalized history rows
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
@@ -134,7 +145,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         return used;
     }
 
-    gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
+    const bool skip_scratch = g_skip_single_tok_scratch.load(std::memory_order_relaxed);
+    if (skip_scratch) {
+        s.gdn = GdnBuffers{};
+    } else {
+        gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
+    }
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_row_bytes);
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
@@ -145,7 +161,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
-    s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
+    if (skip_scratch) {
+        s.qsa_bufs = QsaBuffers{};
+        s.qsa_buf_arena = nullptr;
+    } else {
+        s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
+    }
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
@@ -154,7 +175,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
                            s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
             return 0;
-    qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
+    if (!skip_scratch) qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
     moe_buffers_init(g, k, s.moe_arena, s.moe);
@@ -251,6 +272,10 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split, int64_t layer_lo, int64_t layer_hi) {
     if (gr.captured) return true;
+    if (s.gdn.qkv == nullptr || s.qsa_bufs.q_full == nullptr) {
+        err = "session_capture: single-token scratch buffers were not allocated";
+        return false;
+    }
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     gr.execs = new cudaGraphExec_t[(size_t) g.n_layers]();
@@ -852,6 +877,10 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t pos, int32_t pos_base,
                    SessionState& s, const float* parts, void* stream, bool sync_every_layer,
                    std::string& err) {
+    if (s.gdn.qkv == nullptr || s.qsa_bufs.q_full == nullptr) {
+        err = "session_token: single-token scratch buffers were not allocated";
+        return false;
+    }
     cudaStream_t cs = (cudaStream_t) stream;
     int64_t qsa_index = 0;
     int64_t gdn_index = 0;
@@ -902,6 +931,10 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
                            const TokenHits* hits) {
     if (hits != nullptr && !hits->on()) { err = "session_capture_token: incomplete hit configuration"; return false; }
     if (tg.captured) return true;
+    if (s.gdn.qkv == nullptr || s.qsa_bufs.q_full == nullptr) {
+        err = "session_capture_token: single-token scratch buffers were not allocated";
+        return false;
+    }
     if (s.db == nullptr || s.db->d_flag == nullptr || s.db->d_seq == nullptr) {
         err = "session_capture_token: the doorbell has no flag";
         return false;

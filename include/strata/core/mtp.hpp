@@ -28,10 +28,29 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
+
+namespace strata::kernels {
+#if !defined(STRATA_GPU_METAL)
+/// Mapped 2-bit proxy screener for MTP's pruned Q8_0 draft head (implemented in verify_kernels.cu).
+/// Stores only a 2.5 bit/weight 2-bit proxy of the subset rows (+ dynamic OOV tail) and rescores Stage-2
+/// candidates directly against the main Q8_0 head (standard GGUF Q8_0 or 4+2+2 in-place bit-plane layout).
+bool mtp_screen_supported(int n_in) noexcept;
+size_t mtp_screen_bytes(int n_in, int64_t n_rows);
+size_t mtp_screen_scratch_bytes(int64_t n_rows);
+void mtp_screen_pack_mapped(const void* head_weights, const int32_t* idx_map, int64_t row0, int64_t n_pack,
+                            int64_t n_rows_total, int n_in, int64_t n_vocab, bool bp_inplace, void* screen,
+                            void* stream);
+void mtp_screen_top1_mapped(const void* screen, const void* head_weights, const void* x_q8_1, int n_in,
+                            int64_t n_rows, int64_t n_vocab, int k_cand, const int32_t* idx_map,
+                            bool bp_inplace, bool map_out, void* scratch, int32_t* out_tok, float* out_prob,
+                            void* stream);
+#endif
+}  // namespace strata::kernels
 
 namespace strata::core {
 
@@ -81,8 +100,8 @@ public:
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
-    /// The VRAM held by this drafter's own draft head (`dhead_`), in bytes (0 if unowned or using the main head directly).
-    uint64_t draft_head_bytes() const { return owns_draft_head_ ? dhead_bytes_ : 0; }
+    /// The VRAM held by this drafter's own draft head (`dhead_` or `dscreen_`), in bytes (0 if unowned or using the main head directly).
+    uint64_t draft_head_bytes() const { return owns_draft_head_ ? (dhead_bytes_ + dscreen_bytes_) : 0; }
 
     /// THE PROMPT ROOM (STRATA_MTP_ROOM_MIN).  The layer's 512 routed experts (708 MB) are read by the DECODE alone:
     /// `record_rest` is their only reader, and every prompt pass - the capture's K/V (record_front) and the prompt
@@ -103,7 +122,13 @@ public:
     bool experts_reclaim(std::string& err);   ///< the snapshot back into the block, at the address it never left
 
     /// The draft layer's K/V state (read-only: --serve's STRATA_STATE_HASH check hashes it)
-    const QsaState& kv_state() const { return st_; }
+    const QsaState& kv_state() const {
+        if (cs_busy_ && cs_) {
+            (void) cudaStreamSynchronize(cs_);
+            cs_busy_ = false;
+        }
+        return st_;
+    }
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
     void kv_restore(int64_t upto);
@@ -250,12 +275,18 @@ public:
     const float* tensor_f32(const char* name) const { return f32(name); }
     const uint16_t* tensor_bf16(const char* name) const { return bf16(name); }
     const void* tensor_q8(const char* name) const { return q8(name); }
-    QsaState& kv_state_rw() { return st_; }
+    QsaState& kv_state_rw() {
+        if (cs_busy_ && cs_) {
+            (void) cudaStreamSynchronize(cs_);
+            cs_busy_ = false;
+        }
+        return st_;
+    }
     /// The first cell whose K/V the draft layer can still read: the window's start for this prompt, and never below
     /// the KVA floor (cells built from approximated rows are not read, so they are not built either).
     int64_t first_needed() const {
         const int64_t w = (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0;
-        return std::max<int64_t>(w, cell_floor_);
+        return (std::max)(w, cell_floor_);
     }
     /// The cells the draft layer attends to (0 = every cell), as load() settled it.
     int64_t window() const { return window_; }
@@ -266,13 +297,22 @@ public:
     /// KVA: the first draft cell that holds a K/V built from a real (not approximated) row.  The attention starts no
     /// lower; draft_kv / prefill build no cell below it.  Between requests (the drafter idle).  0 = every cell is real.
     void set_cell_floor(int64_t cell) {
-        cell_floor_ = std::max<int64_t>(0, cell);
-        if (m_floor_ != nullptr) *(volatile int32_t*) h_floor_ = (int32_t) std::min<int64_t>(cell_floor_, 0x7fffffff);
+        if (cs_busy_ && cs_) {
+            (void) cudaStreamSynchronize(cs_);
+            cs_busy_ = false;
+        }
+        cell_floor_ = (std::max)(int64_t{0}, cell);
+        if (m_floor_ != nullptr) *(volatile int32_t*) h_floor_ = (int32_t) (std::min)(cell_floor_, int64_t{0x7fffffff});
     }
     int64_t cell_floor() const { return cell_floor_; }
     int device() const { return device_; }
     bool idle(std::string& err) {
-        if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
+        if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) {
+            cs_busy_ = false;
+            err = "mtp: its stream failed";
+            return false;
+        }
+        cs_busy_ = false;
         return true;
     }
 
@@ -300,7 +340,9 @@ private:
     /// (2 <= steps <= kMaxChainGraphSteps) in one CUDA graph, eliminating per-step launch + host-sync roundtrips.
     /// `need_prob == false` captures a leaner graph without `row_top_prob_split`; `need_prob == true` uses CUDA >= 12.4
     /// conditional early-exit (`STRATA_MTP_COND_GRAPH=1`) when supported.
-    static constexpr int kMaxChainGraphSteps = 4;
+    static constexpr int kMaxChainGraphSteps = 6;
+    bool sync_if_busy(std::string& err);
+    void drop_decode_graphs();
     bool capture_chain(int T, int steps, bool need_prob, std::string& err);
     cudaGraphExec_t step_exec_[9] = {};
     cudaGraphExec_t chain_exec_[9][kMaxChainGraphSteps + 1] = {};
@@ -309,6 +351,8 @@ private:
     bool skip_prob_rec_ = false;
     bool map_in_select_rec_ = false;
     bool cond_graph_ok_ = true;
+    bool head_bp_captured_ = false;
+    bool head_graphs_valid_ = false;
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err, const MtpDrafter* shared = nullptr);
@@ -364,6 +408,7 @@ private:
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     cudaStream_t cs_ = nullptr;
+    mutable bool cs_busy_ = false;   ///< Zero-sync MTP exit: cs_ has asynchronous tail work pending lazy sync
     cudaGraphExec_t prefill_exec_[9] = {};
     cudaGraphExec_t prefill_dev_exec_[9] = {};
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
@@ -413,8 +458,13 @@ private:
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
     float *h_min_p_ = nullptr, *m_min_p_ = nullptr;   // mapped early-exit probability floor for conditional chain graphs
-    // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
+    // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or a 2-bit mapped proxy screen
     uint8_t* dhead_ = nullptr;
+    void* dscreen_ = nullptr;
+    void* dscreen_scr_ = nullptr;
+    uint64_t dscreen_bytes_ = 0;
+    int dscreen_k_ = 256;
+    bool owns_dscreen_scr_ = false;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
     std::string rt_dir_;

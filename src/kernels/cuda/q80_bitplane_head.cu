@@ -2375,7 +2375,23 @@ void validate_args(int n_in, int n_out, int ncols, const char* who) {
     }
 }
 
+struct BpThreadNonfinite {
+    uint32_t* out = nullptr;
+    int stride = 0;
+};
+
+BpThreadNonfinite& bp_thread_nonfinite() noexcept {
+    static thread_local BpThreadNonfinite state{};
+    return state;
+}
+
 }  // namespace
+
+void q80_bp_set_thread_nonfinite(uint32_t* out_nonfinite, int nonfinite_stride) noexcept {
+    auto& st = bp_thread_nonfinite();
+    st.out = out_nonfinite;
+    st.stride = nonfinite_stride;
+}
 
 bool q80_bp_supported(int n_in, int ncols) noexcept {
     return (n_in == 2048 || n_in == 2560) && ncols >= 1 && ncols <= kQ80BpMaxCols;
@@ -2476,6 +2492,13 @@ void q80_bp_argmax_split(const void* hi_plane, const void* lo_plane, const void*
     if (!hi_plane || !lo_plane || !x_q8_1 || !scratch || !out_ids) {
         throw std::invalid_argument("q80_bp_argmax_split: null pointer");
     }
+    if (out_nonfinite == nullptr) {
+        const auto& st = bp_thread_nonfinite();
+        if (st.out != nullptr) {
+            out_nonfinite = st.out;
+            nonfinite_stride = st.stride;
+        }
+    }
     const auto s = static_cast<cudaStream_t>(stream);
     if (n_in == 2048) {
         dispatch_argmax_nb<64, false>(static_cast<const uint8_t*>(hi_plane),
@@ -2500,6 +2523,13 @@ void q80_bp_argmax_inplace(const void* bp_weights, const void* x_q8_1,
     validate_args(n_in, n_out, ncols, "q80_bp_argmax_inplace");
     if (!bp_weights || !x_q8_1 || !scratch || !out_ids) {
         throw std::invalid_argument("q80_bp_argmax_inplace: null pointer");
+    }
+    if (out_nonfinite == nullptr) {
+        const auto& st = bp_thread_nonfinite();
+        if (st.out != nullptr) {
+            out_nonfinite = st.out;
+            nonfinite_stride = st.stride;
+        }
     }
     const auto s = static_cast<cudaStream_t>(stream);
     const std::size_t nb = std::size_t(n_in / 32);
@@ -2526,6 +2556,13 @@ void q80_bp_argmax_with_q80(const void* hi_plane, const void* raw_q80, const voi
     validate_args(n_in, n_out, ncols, "q80_bp_argmax_with_q80");
     if (!hi_plane || !raw_q80 || !x_q8_1 || !scratch || !out_ids) {
         throw std::invalid_argument("q80_bp_argmax_with_q80: null pointer");
+    }
+    if (out_nonfinite == nullptr) {
+        const auto& st = bp_thread_nonfinite();
+        if (st.out != nullptr) {
+            out_nonfinite = st.out;
+            nonfinite_stride = st.stride;
+        }
     }
     const auto s = static_cast<cudaStream_t>(stream);
     if (n_in == 2048) {

@@ -414,17 +414,53 @@ bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set
     return true;
 }
 
-// STRATA_HC_Q8 without a bf16 copy: the two dequantization scratches (one bf16 matrix each) of `hc_bf16_view`, per device,
-// allocated by `load` - never on first use, so a graph capture cannot meet the allocation
-static void* g_hc_scratch[64][2][2] = {};     // [device][class][slot]
-static cudaEvent_t g_hc_ev[64][2] = {};        // [device][slot]: the prompt path's last reader of the slot
+// STRATA_HC_Q8 without a bf16 copy: the dequantization scratches of `hc_bf16_view`, per device.
+// Wave 6 W6-B: allocated lazily on first actual fallback call (on sm_80+ with STRATA_HC_Q8_TC=1, prefill
+// uses Q8_0 Tensor Core GEMM directly and Verifier decode reads Q8_0 natively, saving ~16 MiB upfront VRAM).
+static std::mutex g_hc_scratch_mu;
+static void* g_hc_scratch[64][2][2] = {};         // [device][class][slot]
+static uint64_t g_hc_scratch_bytes[64][2][2] = {};
+static uint64_t g_hc_scratch_hint[64] = {};       // max bf16 matrix bytes seen on device at load
+static std::vector<std::pair<const NativeDense*, int>> g_hc_owners;
+static cudaEvent_t g_hc_ev[64][2] = {};           // [device][slot]: the prompt path's last reader of the slot
 static bool g_hc_ev_set[64][2] = {};
 
 NativeDense::~NativeDense() {
-    for (auto& dev : g_hc_scratch)
-        for (auto& cl : dev)
-            for (void*& b : cl)
-                if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_hc_scratch_mu);
+        std::vector<int> released_devs;
+        for (auto it = g_hc_owners.begin(); it != g_hc_owners.end();) {
+            if (it->first == this) {
+                released_devs.push_back(it->second);
+                it = g_hc_owners.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (int dev : released_devs) {
+            bool still_owned = false;
+            for (const auto& kv : g_hc_owners)
+                if (kv.second == dev) { still_owned = true; break; }
+            if (!still_owned && dev >= 0 && dev < 64) {
+                int prev_dev = -1;
+                const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev;
+                if (!restore_dev || cudaSetDevice(dev) == cudaSuccess) {
+                    for (int c = 0; c < 2; ++c)
+                        for (int i = 0; i < 2; ++i) {
+                            if (g_hc_scratch[dev][c][i] != nullptr) {
+                                cudaFree(g_hc_scratch[dev][c][i]);
+                                g_hc_scratch[dev][c][i] = nullptr;
+                                g_hc_scratch_bytes[dev][c][i] = 0;
+                            }
+                        }
+                    if (restore_dev) (void) cudaSetDevice(prev_dev);
+                }
+                g_hc_scratch_hint[dev] = 0;
+                g_hc_ev_set[dev][0] = false;
+                g_hc_ev_set[dev][1] = false;
+            }
+        }
+    }
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     if (scratch_) cudaFree(scratch_);
     for (void* p : weights_) if (!in_arena(p)) cudaFree(p);
@@ -630,18 +666,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     hc_need += arena_round(bytes);
                     hc_arena_granules += alloc_bytes(bytes);
                 }
-                uint64_t pre_scratch_elems = 0;
-                for (const auto& [name, ref] : table.table_) {
-                    if ((ref.hc_q8 != nullptr || hc_pre_seen.count(name)) && ref.data == nullptr)
-                        pre_scratch_elems = (std::max)(pre_scratch_elems, (uint64_t) ref.elements);
-                }
-                int dev = 0;
-                if (pre_scratch_elems != 0 && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 &&
-                    g_hc_scratch[dev][0][0] == nullptr) {
-                    const uint64_t scratch_bytes = pre_scratch_elems * 2;
-                    hc_need += 4 * arena_round(scratch_bytes);
-                    hc_arena_granules += 4 * alloc_bytes(scratch_bytes);
-                }
+                // Wave 6 W6-B: hc_bf16_view dequant scratches are allocated lazily on demand (not carved upfront).
                 if (hc_need > 0) {
                     if (cudaMalloc(&hc_arena_, hc_need) == cudaSuccess) {
                         hc_arena_bytes_ = hc_need;
@@ -961,25 +986,18 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
             }
         }
-        if (want_hc_q8) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use
+        int hc_owner_dev = -1;
+        if (want_hc_q8) {   // Wave 6 W6-B: record max hc_bf16_view size hint + sync events; allocate scratch on first fallback use
             uint64_t elems = 0;
             for (const auto& [name, ref] : table.table_)
                 if (ref.hc_q8 != nullptr && ref.data == nullptr) elems = (std::max)(elems, (uint64_t) ref.elements);
             int dev = 0;
-            if (elems != 0 && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_hc_scratch[dev][0][0] == nullptr) {
-                const uint64_t scratch_bytes = elems * 2;
-                for (int c = 0; c < 2; ++c)
-                    for (int i = 0; i < 2; ++i) {
-                        bool carved = false;
-                        cudaError_t st = cudaSuccess;
-                        DevicePtr b = alloc_hc_buf(scratch_bytes, carved, st);
-                        if (st != cudaSuccess) { err = "native dense (STRATA_HC_Q8): scratch alloc"; return false; }
-                        void* raw = b.release();
-                        weights_.push_back(raw);
-                        g_hc_scratch[dev][c][i] = raw;
-                        hc_scratch_published.push_back(&g_hc_scratch[dev][c][i]);
-                        if (!carved) allocated += alloc_bytes(scratch_bytes);
-                    }
+            if (elems != 0 && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+                hc_owner_dev = dev;
+                {
+                    std::lock_guard<std::mutex> lk(g_hc_scratch_mu);
+                    g_hc_scratch_hint[dev] = (std::max)(g_hc_scratch_hint[dev], elems * 2);
+                }
                 for (int i = 0; i < 2; ++i)
                     if (g_hc_ev[dev][i] == nullptr && cudaEventCreateWithFlags(&g_hc_ev[dev][i], cudaEventDisableTiming) != cudaSuccess) {
                         err = "native dense (STRATA_HC_Q8): scratch event"; return false;
@@ -1032,6 +1050,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (want_hc_q8)
             std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
                          (double) hc_q8_bytes / 1073741824.0);
+        if (hc_owner_dev >= 0) {
+            std::lock_guard<std::mutex> lk(g_hc_scratch_mu);
+            g_hc_owners.emplace_back(this, hc_owner_dev);
+        }
         committed = true;
         return true;
     } catch (const std::exception& error) {
@@ -1057,13 +1079,37 @@ bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>
 
 const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls) {
     if (w.data != nullptr) return (const uint16_t*) w.data;
-    if (w.hc_q8 == nullptr) return nullptr;
-    // the device's scratch (allocated at load, one pair per device): the prompt path and the single-token read run one
-    // after the other on a device, and each use is stream-ordered after the previous GEMM that read the slot
+    if (w.hc_q8 == nullptr || w.elements <= 0) return nullptr;
+    // the device's scratch (lazily allocated per [dev][cls][slot] on first fallback call): the prompt path and
+    // the single-token read run one after the other on a device, and each use is stream-ordered after the previous GEMM
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || slot < 0 || slot > 1 || cls < 0 || cls > 1) return nullptr;
-    void* buf = g_hc_scratch[dev][cls][slot];
-    if (buf == nullptr) return nullptr;
+    const uint64_t need_bytes = (uint64_t) w.elements * 2;
+    void* buf = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_hc_scratch_mu);
+        buf = g_hc_scratch[dev][cls][slot];
+        if (buf == nullptr || g_hc_scratch_bytes[dev][cls][slot] < need_bytes) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (stream != nullptr && cudaStreamIsCapturing((cudaStream_t) stream, &cap_st) == cudaSuccess &&
+                cap_st != cudaStreamCaptureStatusNone)
+                return nullptr;
+            const uint64_t alloc_sz = (std::max)(need_bytes, g_hc_scratch_hint[dev]);
+            void* fresh = nullptr;
+            if (cudaMalloc(&fresh, (size_t) alloc_sz) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+            if (buf != nullptr) {
+                if (cls == 0 && g_hc_ev_set[dev][slot] && g_hc_ev[dev][slot] != nullptr)
+                    (void) cudaEventSynchronize(g_hc_ev[dev][slot]);
+                cudaFree(buf);
+            }
+            g_hc_scratch[dev][cls][slot] = fresh;
+            g_hc_scratch_bytes[dev][cls][slot] = alloc_sz;
+            buf = fresh;
+        }
+    }
     // the prompt path: the scratch may still be read by a GEMM another stream enqueued (batch serving: several slots' prompts)
     if (cls == 0 && g_hc_ev_set[dev][slot]) cudaStreamWaitEvent((cudaStream_t) stream, g_hc_ev[dev][slot], 0);
     strata::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);

@@ -225,9 +225,15 @@ void DraftPolicy::apply_costs(int64_t committed) {
 }
 
 namespace {
+// Fine upper-tail probability bins for DraftPolicy's 8 buckets (kPBuckets = 8):
+//   [0, 0.5), [0.5, 0.7), [0.7, 0.8), [0.8, 0.9), [0.9, 0.95), [0.95, 0.98), [0.98, 0.995), [0.995, 1.0].
+// Matches basalt's upper-tail resolution {0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.995} (merging <0.3 and [0.3, 0.5)
+// into bin 0 to fit kPBuckets = 8) so STRATA_SPEC_COST=1 accurately gates T=4..6 near p -> 1.
 int p_bucket(double p) {
-    const int b = (int) (p * 8.0);
-    return b < 0 ? 0 : b > 7 ? 7 : b;
+    static constexpr double kEdges[7] = {0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.995};
+    int b = 0;
+    while (b < 7 && p >= kEdges[b]) ++b;
+    return b;
 }
 }  // namespace
 
