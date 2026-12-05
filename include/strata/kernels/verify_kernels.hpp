@@ -208,7 +208,7 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
 /// copies dst[0, n) = src[0, n) (mapped host memory, volatile reads).  One kernel node fewer per layer: a dependent
 /// kernel costs ~2.4 us on a gfx1201 graph whatever it does.  n <= 128 * k for any k (a strided loop).
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
-                               void* stream);
+                               void* stream, unsigned long long* t_out = nullptr);
 
 /// Layer split, overlapped hand-off (STRATA_SPLIT_OVERLAP): dst (mapped) = [a (na) | b (nb) | c (nc)] with volatile
 /// stores, then the LAST block to finish raises *flag = 1 (mapped) after a system fence, so the next stage's GPU can

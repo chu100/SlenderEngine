@@ -334,6 +334,8 @@ public:
     /// `routers[l]`: layer l's ffn_gate_inp as BF16 bits, n_expert rows of n_embd.
     bool start(std::vector<std::vector<uint16_t>> routers, int64_t n_embd, int64_t n_expert, int k, ExpertSource* src,
                std::string& err, bool allow_cold_source = false);
+    /// Stop the background thread and release router weights (safe to call repeatedly).
+    void stop();
     /// One prefetch design (#1348): the predicted experts that no cache holds also go to the Foresight swap space
     /// (ForesightSwap::predict), which copies them to VRAM ahead of the layer.  nullptr detaches it (waits for a
     /// prediction in progress), so the swap space can be destroyed first.
@@ -1150,7 +1152,13 @@ public:
     bool io_sched() const { return io_sched_; }
     bool wants_scores() const override { return io_sched_ && io_pf_; }
     /// Not when the reads are unbuffered: the warmed pages would be read through the file cache, a second time.
-    bool warms() const override { return direct_.empty() ? !role_ptr_.empty() || io_pf_ : direct_ahead_; }
+    /// Not when the full non-GPU complement is already resident in RAM: warm() skips 100% of those blobs, so
+    /// running the background router-lookahead GEMV every layer only burns CPU and DDR5 bandwidth for zero I/O.
+    bool warms() const override {
+        if (complement_ready_ && complement_full_) return false;
+        return direct_.empty() ? !role_ptr_.empty() || io_pf_ : direct_ahead_;
+    }
+    bool complement_full() const { return complement_ready_ && complement_full_; }
     /// Windows, an unbuffered experts.bin (STRATA_DIRECT_AHEAD, default 2 threads, 0 off): `warm` reads the predicted blobs into
     /// the stage buffers on `threads` threads, so the layer that routes to them finds them there or on the way.  Only reads
     /// ahead: what `blob` returns is unchanged.
@@ -1510,6 +1518,7 @@ private:
     std::vector<std::pair<size_t, uint64_t>> tier_released_;   ///< ...and the (index, offset) it released, to bring back
     std::chrono::steady_clock::time_point tier_last_release_{};
     bool complement_ready_ = false;
+    bool complement_full_ = false;            ///< true when the RAM complement holds 100% of non-GPU experts (no file reads)
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region

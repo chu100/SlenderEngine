@@ -9007,10 +9007,18 @@ int main(int argc, char** argv) {
                 o.vram_reserve_mib = kWddmAutoReserveMib;
             }
 #elif defined(_WIN32) && !defined(STRATA_GPU_METAL)
-            // Windows WDDM CUDA: device_free_bytes() already clamps against DXGI LOCAL budget headroom
-            // (~1 GiB below physical VRAM for DWM/desktop), and both auto_slots and the post-write-back
-            // check already add mtp_bind + kLateAllocMib (256 MiB). Keep the standard 700 MiB reserve so
-            // 12 GB cards don't double-count the desktop reserve and lose ~320 VRAM expert slots.
+            // Windows WDDM CUDA: captured Verifier CUDA graphs (T=1..8 lazily instantiated at runtime,
+            // ~50-65 MiB each) + cuBLAS/driver workspaces live outside the upfront reserve. Empirical
+            // sweep on RTX 4070 Ti 12 GB WDDM proved 700 MiB crosses the DXGI local budget and triggers
+            // silent PCIe paging (wait-for-rings 15.73 ms, 54.7 tok/s), whereas 1280 MiB stays paging-
+            // free (wait-for-rings 10.26 ms, 61.7 tok/s cold / 88.2+ warm). User --vram-reserve-mib wins.
+            constexpr int kWddmCudaReserveMib = 1280;
+            if (o.vram_reserve_mib < kWddmCudaReserveMib) {
+                std::fprintf(stderr, "strata generate: expert cache auto: Windows CUDA keeps %d MiB free "
+                                     "(was %d MiB) to stay inside WDDM local VRAM budget during graph capture; "
+                                     "--vram-reserve-mib N sets it\n", kWddmCudaReserveMib, o.vram_reserve_mib);
+                o.vram_reserve_mib = kWddmCudaReserveMib;
+            }
 #endif
         }
         const int64_t prefill_mib = owned_prefill_mib();
@@ -11548,6 +11556,13 @@ int main(int argc, char** argv) {
                          (long long) xcache.resident(),
                          o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
                                                                 : "off");
+            if (drive.d.lookahead != nullptr && src.complement_full() && !fs_ahead && !la_stats && !at_shadow &&
+                [] { const char* v = std::getenv("STRATA_LOOKAHEAD"); return v == nullptr || v[0] == '\0'; }()) {
+                drive.d.lookahead = nullptr;
+                lookahead.stop();
+                std::fprintf(stderr, "strata generate: routing-aware prefetch off (all non-GPU experts are resident in RAM; "
+                                     "STRATA_LOOKAHEAD=1 forces on)\n");
+            }
         } else if (o.resident_soft) {
             std::fprintf(stderr, "strata generate: WARNING: the resident RAM mode does not fit (%s); the experts the "
                                  "GPU does not hold are read from the model folder through the OS file cache "

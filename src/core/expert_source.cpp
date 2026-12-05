@@ -1717,6 +1717,7 @@ void FileExpertSource::close() {
     complement_pin_limit_ = 0;
     complement_lock_off_ = 0;
     complement_ready_ = false;
+    complement_full_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
     if (!maps_.empty()) {
@@ -3787,13 +3788,19 @@ static inline int la_pc64(uint64_t x) {   // (portable: no compiler builtin)
     return n;
 }
 
-RouterLookahead::~RouterLookahead() {
+void RouterLookahead::stop() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         quit_ = true;
     }
     cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    routers_.clear();
+    routers_.shrink_to_fit();
+}
+
+RouterLookahead::~RouterLookahead() {
+    stop();
 }
 
 void RouterLookahead::set_foresight(ForesightSwap* fs) {
@@ -4372,6 +4379,7 @@ bool FileExpertSource::pin_cache_complement(
                          (double) before / 1073741824.0, (double) after / 1073741824.0);
     }
 #endif
+    const bool full_complement = (budget_bytes == 0);
     const bool what_fits = budget_bytes == kResidentWhatFits;   // #467: the soft mode's second try
     int64_t budget_lent = 0, budget_lendable = 0;   // the lend region's slots kept by a budget (below), and its size
     uint64_t budget_physical = 0;   // #403: reuse the memory snapshot a budget was sized from
@@ -5181,6 +5189,7 @@ bool FileExpertSource::pin_cache_complement(
     complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
     complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
     complement_ready_ = true;
+    complement_full_ = full_complement;
     std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s\n",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,

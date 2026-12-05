@@ -2983,18 +2983,19 @@ void copy_rows_or_zero_from_mapped(float* dst, const float* src, int64_t rows, i
 
 namespace {
 __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
-                                     const volatile int32_t* src, int n) {
+                                     const volatile int32_t* src, int n, volatile unsigned long long* t_out) {
     if (threadIdx.x == 0) {
         while (*flag < value) strata_spin_pause();
         __threadfence_system();
+        if (t_out != nullptr) *t_out = strata_now_ns();
     }
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
-                               void* stream) {
-    wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+                               void* stream, unsigned long long* t_out) {
+    wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n, t_out);
     check("wait_copy_i32_from_mapped");
 }
 

@@ -51,6 +51,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include "strata/platform/cpu_relax.hpp"
@@ -988,7 +989,36 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             const uint8_t* d_base = raw_of(*t_d, d_shard);
             if ((sep_gu && (!g_base || !u_base)) || (!sep_gu && !gu_base) || !d_base) return false;
 
-            nat_l_ = strata::kernels::native_expert_layout(gu_t, d_t, N, FF);
+            const strata::kernels::NativeExpertLayout src_l = strata::kernels::native_expert_layout(gu_t, d_t, N, FF);
+            int dst_gu_t = gu_t, dst_d_t = d_t;
+            const char* dst_label = nullptr;
+#ifdef STRATA_NATIVE_EXPERTS
+            // Opt-in STRATA_MTP_EXP_Q=q4_0|q4_k|q3_k|q2_k shrinks blk.40's routed experts at load (e.g. 528 MiB Q5_K ->
+            // 432/330/252 MiB) for ultra-tight 8 GB GPUs. Kept off by default because requantizing blk.40 reduces MTP
+            // draft acceptance enough on 12 GB+ cards to outweigh the extra trunk slots.
+            {
+                const char* eq = std::getenv("STRATA_MTP_EXP_Q");
+                int want_t = -1;
+                if (eq != nullptr && eq[0] != '\0') {
+                    if (std::strcmp(eq, "q4_0") == 0) { want_t = (int) GGML_TYPE_Q4_0; dst_label = "Q4_0"; }
+                    else if (std::strcmp(eq, "q3_k") == 0) { want_t = (int) GGML_TYPE_Q3_K; dst_label = "Q3_K"; }
+                    else if (std::strcmp(eq, "q2_k") == 0) { want_t = (int) GGML_TYPE_Q2_K; dst_label = "Q2_K"; }
+                    else if (std::strcmp(eq, "q4_k") == 0) { want_t = (int) GGML_TYPE_Q4_K; dst_label = "Q4_K"; }
+                }
+                if (want_t >= 0 && strata::kernels::native_expert_supported(want_t, want_t, N, FF)) {
+                    const auto cand_l = strata::kernels::native_expert_layout(want_t, want_t, N, FF);
+                    const auto* gu_tt = ggml_get_type_traits((ggml_type) gu_t);
+                    const auto* d_tt = ggml_get_type_traits((ggml_type) d_t);
+                    if (cand_l.bytes > 0 && cand_l.bytes < src_l.bytes &&
+                        gu_tt != nullptr && gu_tt->to_float != nullptr &&
+                        d_tt != nullptr && d_tt->to_float != nullptr) {
+                        dst_gu_t = want_t;
+                        dst_d_t = want_t;
+                    }
+                }
+            }
+#endif
+            nat_l_ = strata::kernels::native_expert_layout(dst_gu_t, dst_d_t, N, FF);
             exp_fmt_ = 8;
             blob_bytes_ = nat_l_.bytes;
             const uint64_t bytes = (uint64_t) NE * blob_bytes_;
@@ -996,26 +1026,79 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 err = "mtp: the " + std::to_string(NE) + " experts do not fit in VRAM";
                 return false;
             }
-            const size_t gu_e = nat_l_.up_off;
-            const size_t dn_e = (size_t) N * nat_l_.d_row;
-            std::vector<uint8_t> stage(blob_bytes_, 0);
-            for (int64_t e = 0; e < NE; ++e) {
-                if (sep_gu) {
-                    std::memcpy(stage.data(), g_base + (size_t) e * gu_e, gu_e);
-                    std::memcpy(stage.data() + nat_l_.up_off, u_base + (size_t) e * gu_e, gu_e);
-                } else {
-                    std::memcpy(stage.data(), gu_base + (size_t) e * 2 * gu_e, 2 * gu_e);
-                }
-                std::memcpy(stage.data() + nat_l_.down_off, d_base + (size_t) e * dn_e, dn_e);
-                if (cudaMemcpy(experts_ + (size_t) e * blob_bytes_, stage.data(), blob_bytes_,
-                               cudaMemcpyHostToDevice) != cudaSuccess) {
-                    err = "mtp gguf: uploading routed experts failed";
+            const size_t src_gu_e = src_l.up_off;
+            const size_t src_dn_e = (size_t) N * src_l.d_row;
+#ifdef STRATA_NATIVE_EXPERTS
+            if (dst_gu_t != gu_t || dst_d_t != d_t) {
+                const auto qt0 = std::chrono::steady_clock::now();
+                const auto* gu_tt = ggml_get_type_traits((ggml_type) gu_t);
+                const auto* d_tt = ggml_get_type_traits((ggml_type) d_t);
+                std::vector<uint8_t> host_buf((size_t) bytes, 0);
+                std::atomic<int64_t> next_e{0};
+                const unsigned n_thr = std::min<unsigned>(8u, std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+                auto quant_worker = [&]() {
+                    std::vector<float> row_gu((size_t) N);
+                    std::vector<float> row_d((size_t) FF);
+                    for (;;) {
+                        const int64_t e = next_e.fetch_add(1, std::memory_order_relaxed);
+                        if (e >= NE) break;
+                        const uint8_t* sg = sep_gu ? g_base + (size_t) e * src_gu_e
+                                                   : gu_base + (size_t) e * 2 * src_gu_e;
+                        const uint8_t* su = sep_gu ? u_base + (size_t) e * src_gu_e
+                                                   : gu_base + (size_t) e * 2 * src_gu_e + src_gu_e;
+                        const uint8_t* sd = d_base + (size_t) e * src_dn_e;
+                        uint8_t* de = host_buf.data() + (size_t) e * (size_t) blob_bytes_;
+                        for (int64_t r = 0; r < FF; ++r) {
+                            gu_tt->to_float(sg + (size_t) r * src_l.gu_row, row_gu.data(), N);
+                            ggml_quantize_chunk((ggml_type) dst_gu_t, row_gu.data(),
+                                                de + (size_t) r * nat_l_.gu_row, 0, 1, N, nullptr);
+                            gu_tt->to_float(su + (size_t) r * src_l.gu_row, row_gu.data(), N);
+                            ggml_quantize_chunk((ggml_type) dst_gu_t, row_gu.data(),
+                                                de + nat_l_.up_off + (size_t) r * nat_l_.gu_row, 0, 1, N, nullptr);
+                        }
+                        for (int64_t r = 0; r < N; ++r) {
+                            d_tt->to_float(sd + (size_t) r * src_l.d_row, row_d.data(), FF);
+                            ggml_quantize_chunk((ggml_type) dst_d_t, row_d.data(),
+                                                de + nat_l_.down_off + (size_t) r * nat_l_.d_row, 0, 1, FF, nullptr);
+                        }
+                    }
+                };
+                std::vector<std::thread> workers;
+                workers.reserve(n_thr > 1 ? n_thr - 1 : 0);
+                for (unsigned t = 1; t < n_thr; ++t) workers.emplace_back(quant_worker);
+                quant_worker();
+                for (auto& w : workers) w.join();
+                if (cudaMemcpy(experts_, host_buf.data(), (size_t) bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "mtp gguf: uploading quantized routed experts failed";
                     return false;
+                }
+                const double qsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - qt0).count();
+                std::fprintf(stderr, "strata mtp: --mtp-q4: quantized %lld draft experts (%d/%d -> %s): "
+                                     "%.1f MiB VRAM (was %.1f MiB) in %.2f s\n",
+                             (long long) NE, gu_t, d_t, dst_label ? dst_label : "Q",
+                             (double) bytes / 1048576.0, (double) ((uint64_t) NE * src_l.bytes) / 1048576.0, qsec);
+            } else
+#endif
+            {
+                std::vector<uint8_t> stage(blob_bytes_, 0);
+                for (int64_t e = 0; e < NE; ++e) {
+                    if (sep_gu) {
+                        std::memcpy(stage.data(), g_base + (size_t) e * src_gu_e, src_gu_e);
+                        std::memcpy(stage.data() + nat_l_.up_off, u_base + (size_t) e * src_gu_e, src_gu_e);
+                    } else {
+                        std::memcpy(stage.data(), gu_base + (size_t) e * 2 * src_gu_e, 2 * src_gu_e);
+                    }
+                    std::memcpy(stage.data() + nat_l_.down_off, d_base + (size_t) e * src_dn_e, src_dn_e);
+                    if (cudaMemcpy(experts_ + (size_t) e * blob_bytes_, stage.data(), blob_bytes_,
+                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "mtp gguf: uploading routed experts failed";
+                        return false;
+                    }
                 }
             }
             vram_ += bytes;
             std::fprintf(stderr, "mtp: loaded GGUF %s (%s, %lld experts, gate/up type %d, down type %d): %llu B/expert\n",
-                         rt_dir.c_str(), p.c_str(), (long long) NE, gu_t, d_t, (unsigned long long) blob_bytes_);
+                         rt_dir.c_str(), p.c_str(), (long long) NE, dst_gu_t, dst_d_t, (unsigned long long) blob_bytes_);
         } catch (const std::exception& e) {
             err = std::string("mtp gguf: ") + e.what();
             return false;

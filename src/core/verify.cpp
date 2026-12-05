@@ -10,6 +10,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/expert_cache.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -3580,8 +3581,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
             } else {
-                if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
-                    wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+                if (fuse_wait_on() && !prof_on_) {   // 143-amdk: one launch for the wait and the copy (also stamps m_bal_)
+                    unsigned long long* t_out = m_bal_ != nullptr ? m_bal_ + ((l - lb_) * 2 + grp) * 4 : nullptr;
+                    wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs, t_out);
                 } else {
                 if (m_bal_ != nullptr)   // set_pcie_balance: the GPU's share starts as the plan arrives
                     wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((l - lb_) * 2 + grp) * 4, cs);
@@ -3628,7 +3630,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
             } else {
-                const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
+                const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch;   // 143-amdk (also stamps m_bal_)
                 if (!fuse_rows) {
                     if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
                         wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
@@ -3638,10 +3640,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 23, grp);
                 if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
                     remote_opt_->copy_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
-                else if (fuse_rows)   // the wait folded into the copy's blocks
+                else if (fuse_rows) {   // the wait folded into the copy's blocks
+                    unsigned long long* t_in = m_bal_ != nullptr ? m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2 : nullptr;
                     copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                                p_dst, p_counts + 1, cs);
-                else if (dec_batch)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
+                                                p_dst, p_counts + 1, cs, t_in);
+                } else if (dec_batch)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
                     copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
                                           p_dst, p_counts + 1, cs);
                 else
@@ -3652,7 +3655,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               native_moe_combine_enabled() && n <= 8 &&
                               (((uintptr_t) hit_out & 15u) == 0) &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
+            strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
@@ -5981,6 +5984,55 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     // (into a local: what a failed instantiate leaves in the output is not specified, and `ex` is a member that
     // capture() reads as "captured" when it is not null)
     capture_oom_ = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    // Windows WDDM never returns cudaErrorMemoryAllocation on graph instantiation: instead it silently
+    // pages VRAM to system RAM over PCIe. Bound retained single-request window graphs on Windows WDDM
+    // and <= 13 GiB CUDA cards (STRATA_WINDOW_GRAPH_CAP overrides; default 4 keeps T=1..4 hot for --spec 4
+    // while evicting rare T=5..8 suffix graphs) and proactively evict before crossing DXGI local headroom.
+    if (keep_t > 0 && !no_window_eviction_) {
+        static const int win_cap_env = [] {
+            const char* v = std::getenv("STRATA_WINDOW_GRAPH_CAP");
+            return v != nullptr && v[0] != '\0' ? std::atoi(v) : -1;
+        }();
+        int cap = win_cap_env;
+        if (cap < 0) {
+            cudaDeviceProp prop{};
+            const bool small_vram = cudaGetDeviceProperties(&prop, device_) == cudaSuccess &&
+                                    prop.totalGlobalMem > 0 && prop.totalGlobalMem <= (13ull << 30);
+            cap = small_vram ? 4 : 0;
+        }
+        if (cap > 0) {
+            const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+            auto live_graphs = [&]() {
+                int n = 0;
+                for (int t = 1; t <= top; ++t)
+                    if ((ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr) ++n;
+                return n;
+            };
+            int pro_freed = 0;
+            for (bool evicted = true; live_graphs() >= cap && evicted;) {
+                if (!evict_window_graph(keep_t, evicted, err)) return false;
+                if (evicted) ++pro_freed;
+            }
+            if (pro_freed > 0)
+                std::fprintf(stderr, "strata verify: capped retained window graphs at %d: freed %d older graph(s) "
+                                     "before capturing T=%d (STRATA_WINDOW_GRAPH_CAP=0 disables)\n",
+                             cap, pro_freed, keep_t);
+        }
+#if defined(_WIN32)
+        // Proactively keep at least 256 MiB of DXGI local VRAM headroom before instantiating a new graph.
+        constexpr size_t kWddmGraphHeadroom = 256ull << 20;
+        int wddm_freed = 0;
+        for (bool evicted = true; strata::core::device_free_bytes() < kWddmGraphHeadroom && evicted;) {
+            if (!evict_window_graph(keep_t, evicted, err)) return false;
+            if (evicted) ++wddm_freed;
+        }
+        if (wddm_freed > 0)
+            std::fprintf(stderr, "strata verify: Windows WDDM VRAM headroom low before capturing T=%d: freed %d "
+                                 "older window graph(s) to avoid paging\n", keep_t, wddm_freed);
+#endif
+    }
+#endif
     cudaGraphExec_t got = nullptr;
     cudaError_t ie = cudaGraphInstantiate(&got, graph, flags);
     int freed = 0;
