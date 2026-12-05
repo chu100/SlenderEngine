@@ -95,15 +95,23 @@ int64_t read_int(Cur& c, uint32_t t) {
 }
 }  // namespace
 
-Gguf::Gguf(const std::string& first) {
+Gguf::Gguf(const std::string& first, OpenMode mode) {
     std::smatch m;
     static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
-    if (std::regex_match(first, m, split)) {
+    if (mode != OpenMode::SingleFile && std::regex_match(first, m, split)) {
         const int n = std::stoi(m[4]);
         for (int i = 1; i <= n; ++i) {
             char num[8];
             std::snprintf(num, sizeof num, "%05d", i);
-            load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
+            const std::string p = m[1].str() + num + m[3].str() + m[4].str() + m[5].str();
+            if (mode == OpenMode::AllowMissingPle && i == n && n >= 2 && access(p.c_str(), R_OK) != 0) {
+                std::fprintf(stderr,
+                             "fnx: GGUF split %s not found; assuming it only holds "
+                             "per_layer_token_embd.weight (supplied via --ple-gguf)\n",
+                             p.c_str());
+                continue;
+            }
+            load_shard(p, i == 1);
         }
     } else {
         load_shard(first, true);

@@ -801,5 +801,42 @@ class NativeExpertsV5Tests(unittest.TestCase):
             self.assertFalse((out / "hadamard.txt").exists())
 
 
+class SeparatePleEngramTests(unittest.TestCase):
+    """Unsloth Qwen4-35B-A3B separate PLE/engram file and set_split.py swap support."""
+    setUpClass = require_gguf_py(unittest.TestCase)
+
+    def test_missing_ple_shard_2_and_set_split_swap(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            s1 = root / "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+            s2 = root / "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"
+            write_gguf(s1, [
+                ("token_embd.weight", np.ones((4, 32), np.float32), Q.Q8_0),
+                ("blk.0.ffn_gate_inp.weight", np.ones((4, 32), np.float32), Q.BF16),
+            ], split=(0, 2, 3))
+            # 1) Shard 2 absent (user passes separate engram/*.gguf_file via --ple-gguf): opens cleanly.
+            with contextlib.redirect_stderr(io.StringIO()):
+                m = iq_pack.Model(s1)
+            self.assertEqual(len(m.paths), 1)
+            self.assertIn("token_embd.weight", m.where)
+            self.assertNotIn("per_layer_token_embd.weight", m.where)
+
+            # 2) Unsloth set_split.py swap: shard 2 has only per_layer_token_embd.weight with
+            #    mismatched split.tensors.count=882 (instead of 3).
+            write_gguf(s2, [
+                ("per_layer_token_embd.weight", np.ones((4, 32), np.float32), Q.Q8_0),
+            ], split=(1, 2, 882), arch=False)
+            m2 = iq_pack.Model(s1)
+            self.assertEqual(len(m2.paths), 2)
+            self.assertIn("per_layer_token_embd.weight", m2.where)
+
+            # 3) Non-PLE shard 2 with mismatched split.tensors.count is still refused.
+            write_gguf(s2, [
+                ("output_norm.weight", np.ones((32,), np.float32), Q.F32),
+            ], split=(1, 2, 882), arch=False)
+            with self.assertRaisesRegex(ValueError, "does not declare itself shard 2 of 2"):
+                iq_pack.Model(s1)
+
+
 if __name__ == "__main__":
     unittest.main()

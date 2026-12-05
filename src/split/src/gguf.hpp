@@ -47,7 +47,9 @@ struct Tensor {
 
 class Gguf {
 public:
-    explicit Gguf(const std::string& first_shard);   // finds the other "-0000N-of-0000M" shards beside it
+    enum class OpenMode { AllShards, AllowMissingPle, SingleFile };
+    explicit Gguf(const std::string& first_shard,
+                  OpenMode mode = OpenMode::AllShards);   // finds the other "-0000N-of-0000M" shards beside it
     ~Gguf();
     const Tensor& t(const std::string& name) const;          // throws when missing
     const Tensor* find(const std::string& name) const;

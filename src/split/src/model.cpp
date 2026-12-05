@@ -1686,7 +1686,8 @@ static void check_supported(const Gguf& g) {
     }
 }
 
-Model::Model(const std::string& path, Load how, Store* store, const std::string* image, const std::string& ple_gguf) : g(path) {
+Model::Model(const std::string& path, Load how, Store* store, const std::string* image, const std::string& ple_gguf)
+    : g(path, ple_gguf.empty() ? Gguf::OpenMode::AllShards : Gguf::OpenMode::AllowMissingPle) {
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;
@@ -1767,7 +1768,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }
 #else
     if (!ple_gguf.empty()) {
-        ple_g = std::make_unique<Gguf>(ple_gguf);
+        ple_g = std::make_unique<Gguf>(ple_gguf, Gguf::OpenMode::SingleFile);
         ple_table = &ple_g->t("per_layer_token_embd.weight");
         std::fprintf(stderr, "fnx: using external PLE table from %s\n", ple_gguf.c_str());
     } else {

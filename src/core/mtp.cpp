@@ -727,7 +727,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // ---- direct GGUF MTP loader (standalone mtp-*.gguf or main model shard containing blk.<id>.nextn.*)
     if (shared == nullptr && is_gguf_path(rt_dir)) {
         try {
-            strata::GgufModel gm = strata::GgufModel::open(rt_dir);
+            strata::GgufModel gm = strata::GgufModel::open_allow_missing_ple(rt_dir);
             const std::string p = detect_mtp_block_prefix(gm);
             if (p.empty()) {
                 err = "mtp gguf: no blk.<id>.nextn.eh_proj.weight tensor found in " + rt_dir +

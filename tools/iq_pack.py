@@ -149,15 +149,34 @@ class Model:
             total = int(m.group(2))
             paths = [first.with_name(first.name[:m.start()] + "-%05d-of-%05d.gguf" % (i, total))
                      for i in range(1, total + 1)]
-        missing = [str(p) for p in paths if not p.is_file()]
+        missing = [p for p in paths if not p.is_file()]
+        present_paths = [p for p in paths if p.is_file()]
         if missing:
-            raise FileNotFoundError("missing model shards (wait for the download): " + ", ".join(missing))
-        self.paths = paths
-        self.files = [G.GGUFFile(p) for p in paths]
-        self.sizes = [p.stat().st_size for p in paths]
-        check_split(self.files)
+            # Unsloth Qwen4-35B-A3B ships shard 2 as a 1-tensor PLE/engram file that users often
+            # skip in favour of a separately downloaded engram/*.gguf_file (passed via --ple-gguf).
+            # Allow opening the present shards ONLY when strictly that 1-tensor PLE shard is absent.
+            allow_missing_ple = False
+            if len(missing) == 1 and len(paths) >= 2 and missing[0] == paths[-1] and present_paths:
+                try:
+                    probe = [G.GGUFFile(p) for p in present_paths]
+                    check_split(probe)
+                    allow_missing_ple = True
+                    self.paths = present_paths
+                    self.files = probe
+                    print(f"iq_pack: GGUF split {missing[0]} not found; assuming it only holds "
+                          "per_layer_token_embd.weight (pass --ple-gguf when running)", file=sys.stderr)
+                except Exception:
+                    allow_missing_ple = False
+            if not allow_missing_ple:
+                raise FileNotFoundError("missing model shards (wait for the download): " +
+                                        ", ".join(str(p) for p in missing))
+        else:
+            self.paths = paths
+            self.files = [G.GGUFFile(p) for p in paths]
+            check_split(self.files)
+        self.sizes = [p.stat().st_size for p in self.paths]
         self.where = {}
-        for p, g in zip(paths, self.files):
+        for p, g in zip(self.paths, self.files):
             mm = np.memmap(p, dtype=np.uint8, mode="r")
             for t in g.tensors:
                 size = t.expected_bytes()
@@ -172,29 +191,57 @@ class Model:
         return tensor_bytes(mm, g, t)
 
 
+def _is_ple_only_file(g) -> bool:
+    return len(g.tensors) == 1 and g.tensors[0].name == "per_layer_token_embd.weight"
+
+
 def check_split(files) -> None:
     """The split keys, as the engine checks them (strata::GgufModel): shard 1 carries the metadata, and every shard
     declares split.count / split.no (and split.tensors.count) consistently - a shard of another model, or a shard
-    renamed into the family, is refused rather than mixed in."""
+    renamed into the family, is refused rather than mixed in.
+
+    Two Unsloth Qwen4-35B-A3B exemptions:
+    1. A 1-tensor PLE-only shard (per_layer_token_embd.weight) swapped in via Unsloth's set_split.py may carry its
+       original split.tensors.count (e.g. 882 vs shard 1's 912); accept it as long as split.count / split.no and
+       the combined tensor sum match.
+    2. When strictly the 1-tensor PLE shard is absent (len(files) + 1 == split.count, general.architecture == qwen4exp,
+       present tensors + 1 == split.tensors.count, token_embd.weight present, per_layer_token_embd.weight absent),
+       allow opening the remaining shards so --ple-gguf can supply the table separately."""
     n = len(files)
     meta0 = files[0].metadata
+    count0 = meta0.get("split.count")
+    total = meta0.get("split.tensors.count")
+    present_tensors = sum(len(g.tensors) for g in files)
+    has_ple = any(t.name == "per_layer_token_embd.weight" for g in files for t in g.tensors)
+    has_tok = any(t.name == "token_embd.weight" for g in files for t in g.tensors)
+    missing_only_ple = (
+        count0 is not None and int(count0) >= 2 and n + 1 == int(count0)
+        and meta0.get("general.architecture") == "qwen4exp"
+        and total is not None and present_tensors + 1 == int(total)
+        and not has_ple and has_tok
+    )
     if n == 1:
-        if int(meta0.get("split.count", 1)) > 1:
+        if int(meta0.get("split.count", 1)) > 1 and not missing_only_ple:
             raise ValueError(f"{files[0].path.name} is shard 1 of {meta0['split.count']}, but its name has no "
                              "-00001-of-0000N.gguf to find the others by")
+        if missing_only_ple and meta0.get("split.no") != 0:
+            raise ValueError(f"{files[0].path.name} does not declare itself shard 1 of {count0} of this model "
+                             "(split.count / split.no / split.tensors.count)")
         return
     if "general.architecture" not in meta0:
         raise ValueError(f"{files[0].path.name} has no general.architecture; the first shard of a split model "
                          "carries the metadata")
-    total = meta0.get("split.tensors.count")
+    expected_shards = int(count0) if missing_only_ple else n
     for i, g in enumerate(files):
         md = g.metadata
-        if md.get("split.count") != n or md.get("split.no") != i or \
-                (total is not None and md.get("split.tensors.count") != total):
-            raise ValueError(f"{g.path.name} does not declare itself shard {i + 1} of {n} of this model "
+        ple_only = (i > 0 and _is_ple_only_file(g))
+        if md.get("split.count") != expected_shards or md.get("split.no") != i or \
+                (total is not None and not ple_only and md.get("split.tensors.count") != total):
+            raise ValueError(f"{g.path.name} does not declare itself shard {i + 1} of {expected_shards} of this model "
                              "(split.count / split.no / split.tensors.count)")
-    if total is not None and sum(len(g.tensors) for g in files) != total:
-        raise ValueError(f"the {n} shards hold {sum(len(g.tensors) for g in files)} tensors, but "
+    expected_tensors = int(total) - (1 if missing_only_ple else 0) if total is not None else None
+    if expected_tensors is not None and present_tensors != expected_tensors:
+        raise ValueError(f"the {n} shards hold {present_tensors} tensors, but "
                          f"split.tensors.count is {total}")
 
 

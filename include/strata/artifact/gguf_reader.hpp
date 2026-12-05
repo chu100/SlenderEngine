@@ -673,6 +673,14 @@ public:
     }
     /// Opens every shard of the model that `any_shard` belongs to (throws when one is missing).
     static GgufModel open(const std::string& any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
+    static GgufModel open_allow_missing_ple(const std::string& any_shard) {
+        std::vector<std::string> missing;
+        auto paths = gguf_split_paths_present(any_shard, &missing);
+        return GgufModel(paths);
+    }
+    static bool is_ple_only_gguf(const GgufFile& g) {
+        return g.tensors().size() == 1 && g.tensors()[0].name == "per_layer_token_embd.weight";
+    }
 
     size_t size() const { return shards_.size(); }
     const GgufFile& shard(size_t i) const { return *shards_[i]; }
@@ -708,29 +716,50 @@ private:
     void validate_split() const {
         const size_t n = shards_.size();
         const MetaValue* count0 = shards_[0]->get("split.count");
+        const MetaValue* total = shards_[0]->get("split.tensors.count");
+        const MetaValue* arch0 = shards_[0]->get("general.architecture");
+        const bool is_qwen4 = arch0 && arch0->s == "qwen4exp";
+        const uint64_t expected_shards = (count0 && count0->u > 1) ? count0->u : (uint64_t) n;
+        // Separate PLE/engram layout (e.g. Unsloth Qwen4-35B-A3B shard 1 + external --ple-gguf *.gguf_file):
+        // exactly 1 shard is absent and literally 1 tensor (per_layer_token_embd.weight) is missing while
+        // the rest of the model (including token_embd.weight) is present.
+        uint64_t present_tensors = 0;
+        bool has_ple = false, has_tok = false;
+        for (const auto& sp : shards_) {
+            present_tensors += sp->tensors().size();
+            if (!has_ple && sp->find("per_layer_token_embd.weight") != nullptr) has_ple = true;
+            if (!has_tok && sp->find("token_embd.weight") != nullptr) has_tok = true;
+        }
+        const bool missing_only_ple =
+            is_qwen4 && count0 && count0->u >= 2 && n + 1 == count0->u && total &&
+            present_tensors + 1 == total->u && !has_ple && has_tok;
         if (n == 1) {
-            if (count0 && count0->u > 1)
+            if (count0 && count0->u > 1 && !missing_only_ple)
                 throw std::runtime_error("GGUF: " + shards_[0]->path() + " is shard 1 of " + std::to_string(count0->u) +
                                          ", but it was opened as a whole model");
             return;
         }
-        if (!shards_[0]->get("general.architecture"))
+        if (!arch0)
             throw std::runtime_error("GGUF: " + shards_[0]->path() + " has no general.architecture; the first shard "
                                      "of a split model carries the metadata");
-        const MetaValue* total = shards_[0]->get("split.tensors.count");
         uint64_t tensors = 0;
         for (size_t i = 0; i < n; ++i) {
             const GgufFile& g = *shards_[i];
             const MetaValue* count = g.get("split.count");
             const MetaValue* no = g.get("split.no");
             const MetaValue* tc = g.get("split.tensors.count");
-            if (!count || !no || count->u != n || no->u != i || (total && (!tc || tc->u != total->u)))
+            // Unsloth's engram swap (set_split.py) updates split.no & split.count on the 1-tensor PLE shard
+            // without rewriting split.tensors.count (which stays at the engram file's original count).
+            const bool ple_only = i > 0 && is_ple_only_gguf(g);
+            const bool tc_ok = !total || ple_only || (tc && tc->u == total->u);
+            if (!count || !no || count->u != expected_shards || no->u != i || !tc_ok)
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
-                                         " of " + std::to_string(n) + " of this model (split.count / split.no / "
-                                         "split.tensors.count)");
+                                         " of " + std::to_string(expected_shards) +
+                                         " of this model (split.count / split.no / split.tensors.count)");
             tensors += g.tensors().size();
         }
-        if (total && tensors != total->u)
+        const uint64_t want_tensors = (total && missing_only_ple) ? (total->u - 1) : (total ? total->u : tensors);
+        if (total && tensors != want_tensors)
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
                                      " tensors, but split.tensors.count is " + std::to_string(total->u));
     }
