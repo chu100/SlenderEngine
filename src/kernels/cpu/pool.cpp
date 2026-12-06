@@ -885,7 +885,7 @@ void ExpertPool::diag(std::FILE* f) const {
              done = done_.load();
     // CBA: this summed-slices branch is never run by a test (it needs a diag call mid-phase), it is a trivial sum, a mid-phase
     // diag test if it ever misreports
-    if (numa_n_ > 0 && mode_ >= 5) {   // a split native batch never writes head_/done_: the slices' sums instead
+    if (numa_n_ > 0 && (mode_ == 5 || mode_ == 6)) {   // a split native batch never writes head_/done_: the slices' sums instead
         claimed = total = done = 0;
         for (int k = 0; k < numa_n_; ++k) {
             const uint64_t sh = nsync_[(size_t) k].head.load();
@@ -915,8 +915,8 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks)
-    : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
+ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks, bool auxiliary)
+    : tasks_(tasks), host_works_(host_works), auxiliary_(auxiliary), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     pt_on_ = std::getenv("STRATA_POOL_PHASE_TIMING") != nullptr;
@@ -938,9 +938,9 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
     // 0.2.2: with 2 or more NUMA nodes and neither variable set the split is tried by itself, and STRATA_NUMA_POOL=0 turns that
     // off (numa_pool.hpp).  One node: pick_numa_pool says Unchanged and nothing below differs from the pool before the split.
-    const char* env = std::getenv("STRATA_NUMA_SPLIT");
-    const int numa_nodes = numa_node_count();
-    const NumaPoolPick pool_pick = pick_numa_pool(std::getenv("STRATA_NUMA_POOL"), env, numa_nodes);
+    const char* env = auxiliary_ ? nullptr : std::getenv("STRATA_NUMA_SPLIT");
+    const int numa_nodes = auxiliary_ ? 1 : numa_node_count();
+    const NumaPoolPick pool_pick = auxiliary_ ? NumaPoolPick{} : pick_numa_pool(std::getenv("STRATA_NUMA_POOL"), env, numa_nodes);
     if (!pool_pick.log.empty()) std::fprintf(stderr, "%s\n", pool_pick.log.c_str());
     if (pool_pick.choice == NumaPoolChoice::Off) env = nullptr;
     bool auto_pool = pool_pick.choice == NumaPoolChoice::Auto;   // the split without STRATA_NUMA_SPLIT: only if it can run
@@ -1041,8 +1041,10 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     wstate_.reset(new PaddedState[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].v.store(kParked, std::memory_order_relaxed);
     hstate_ms_.store(now_ms());
-    g_diag_pool.store(this);
-    strata::core::diag_pool_fn().store(&diag_active_pool);
+    if (!auxiliary_) {
+        g_diag_pool.store(this);
+        strata::core::diag_pool_fn().store(&diag_active_pool);
+    }
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
     // STRATA_NUMA_SPLIT: decided here, before any worker starts (a worker counts into its slice's `parked` from its
@@ -1101,7 +1103,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
             std::fprintf(stderr, "strata cpu pool: NUMA split off: %s\n", plan.why.c_str());
         }
     }
-    if (n_workers > 0) {
+    if (n_workers > 0 && !auxiliary_) {
         // recommend, never force: a count above what this CPU uses well runs as configured, with a plain warning
         // (STRATA_NUMA_SPLIT on: workers on the other socket are the point, that case is not warned about)
         PoolPlanInput warn_in = plan_in;
@@ -1111,8 +1113,10 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         const std::string why = pool_workers_warning(n_workers, warn_in, plan_pool_workers(warn_in));
         if (!why.empty() && !warned.exchange(true)) std::fprintf(stderr, "strata cpu pool: warning: %s\n", why.c_str());
     }
-    g_numa_plan = std::move(plan);
-    g_numa_owner = this;
+    if (!auxiliary_) {
+        g_numa_plan = std::move(plan);
+        g_numa_owner = this;
+    }
 #if defined(_WIN32)
     winmm_timer().acquire();
 #endif
@@ -1400,7 +1404,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].v.store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        const int64_t pt0 = pt_on_ && mode_ >= 5 ? now_ns() : 0;
+        const int64_t pt0 = pt_on_ && (mode_ == 5 || mode_ == 6 || mode_ == 7) ? now_ns() : 0;
         if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
             s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
@@ -1414,6 +1418,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int r0 = (int) aligned_row_cut(H, part, parts_b_);
             const int r1 = (int) aligned_row_cut(H, part + 1, parts_b_);
             if (r1 > r0) s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
+        } else if (mode_ == 8) {
+            range_fn_(range_ctx_, (int) i);
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or another family's smaller expert); 7 = both in one batch (STRATA_POOL_FUSED, pool.hpp)
@@ -1539,8 +1545,22 @@ void ExpertPool::wait_h_ready(int e, uint32_t epoch) {
     }
 }
 
+void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
+    if (n_tasks <= 0 || fn == nullptr) return;
+    if (n_ <= 0 || n_tasks == 1 || n_tasks > 0xffff) {
+        for (int i = 0; i < n_tasks; ++i) fn(ctx, i);
+        return;
+    }
+    range_fn_ = fn;
+    range_ctx_ = ctx;
+    run_phase(8, n_tasks);
+    range_fn_ = nullptr;
+    range_ctx_ = nullptr;
+    mode_ = 0;
+}
+
 void ExpertPool::run_phase(int mode, int n_tasks) {
-    const bool pt = pt_on_ && mode >= 5;
+    const bool pt = pt_on_ && (mode == 5 || mode == 6 || mode == 7);
     const int64_t p0 = pt ? now_ns() : 0;
     wait_parked("before a phase");
     const int64_t p1 = pt ? now_ns() : 0;

@@ -8919,6 +8919,40 @@ int main(int argc, char** argv) {
         o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks);
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,
                                         o.pool_affinity, o.pool_tasks);
+    // Dedicated prefill CPU expert pool on hybrid P+E CPUs: decode `pool` stays strictly P-cores-only to avoid
+    // E-core barrier stalls during token decode, while prefill CPU experts run large multi-token batches that
+    // scale across all P+E cores (leaving 2 physical cores headroom for stager/PCIe). Non-hybrid CPUs (e.g.
+    // Ryzen 5900XT 16C) already use optimal physical cores in `pool` and share it directly without extra threads.
+    std::unique_ptr<strata::kernels::cpu::ExpertPool> prefill_pool_owned;
+    {
+        const char* pf_env = std::getenv("STRATA_PREFILL_POOL_ALL");
+        const bool pf_pool_all = pf_env == nullptr || pf_env[0] == '\0' || std::atoi(pf_env) != 0;
+        if (pf_pool_all && !o.no_pool && pool.is_hybrid() && pool.e_cores() > 0 &&
+            pool.affinity() != strata::kernels::cpu::PoolAffinity::All &&
+            !o.pool_workers_explicit && strata::kernels::cpu::pool_cores_setting().empty()) {
+            const strata::kernels::cpu::CpuTopology ptopo =
+                strata::kernels::cpu::detect_cpu_topology(true, strata::kernels::cpu::PoolAffinity::All);
+            const int total_phys = pool.p_cores() + pool.e_cores();
+            int pf_workers = (std::max)(pool.workers(), total_phys - 3);
+            const int max_pinned = (std::max)(1, (int) ptopo.worker_cores.size() - 2);
+            pf_workers = (std::min)(pf_workers, max_pinned);
+            if (ptopo.cpu_quota > 0.0) {
+                pf_workers = (std::min)(pf_workers, (std::max)(1, (int) ptopo.cpu_quota - 3));
+            }
+            if (pf_workers > pool.workers()) {
+                prefill_pool_owned = std::make_unique<strata::kernels::cpu::ExpertPool>(
+                    pf_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,
+                    strata::kernels::cpu::PoolAffinity::All, o.pool_tasks, /*auxiliary=*/true);
+                std::fprintf(stderr,
+                             "strata generate: hybrid CPU (%dP+%dE): dedicated prefill pool with PoolAffinity::All "
+                             "(%d workers%s, leaving 2 cores headroom for stager/PCIe; decode pool stays %d P-core workers; "
+                             "STRATA_PREFILL_POOL_ALL=0 disables)\n",
+                             pool.p_cores(), pool.e_cores(), prefill_pool_owned->workers(),
+                             prefill_pool_owned->host_works() ? " + caller" : "", pool.workers());
+            }
+        }
+    }
+    strata::kernels::cpu::ExpertPool* const prefill_pool = prefill_pool_owned ? prefill_pool_owned.get() : &pool;
     std::fprintf(stderr, "strata generate: CPU pool tasks/phase: %d%s, participating threads: %d\n",
                  o.pool_tasks ? o.pool_tasks : 3 * (pool.workers() + (pool.host_works() ? 1 : 0)),
                  o.pool_tasks ? " (capped by rows)" : " (automatic)",
@@ -11862,6 +11896,15 @@ int main(int argc, char** argv) {
                                  "nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
                          (long long) xcache.slots(), (long long) (g.n_layers * g.n_expert));
         if (share_pool && stages.empty() && !multi_gpu && share_has_work && !share_default_ok()) share_has_work = false;   // H11
+        if (share_pool && stages.empty() && !multi_gpu) {
+            const double blob_mb = xcache.slots() > 0
+                                       ? (double) xcache.bytes() / (double) xcache.slots() / 1e6
+                                       : (double) strata::kernels::cpu::expert_layout().max_blob / 1e6;
+            const double link_bw = o.pcie_probe_gbps > 0.0 ? o.pcie_probe_gbps : g_last_h2d_gbps;
+            strata::prefill::share_rules::set_card_share_context(
+                (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), blob_mb, link_bw,
+                prefill_pool->workers() + (prefill_pool->host_works() ? 1 : 0));
+        }
         strata::prefill::Prefill::arm_cpu_share(share_pool, share_pool && stages.empty() && !multi_gpu && share_has_work);
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
@@ -12512,7 +12555,7 @@ int main(int argc, char** argv) {
                 if (room_here) room_path = &st.sp;
                 st.sp.set_ring_room(room_here ? mtp_room_slots : 0);
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
-                if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
+                if (share_pool) st.sp.set_cpu_pool(prefill_pool);   // one stage at a time takes it for a chunk (prefill.cpp)
                 if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
                                 err, sb, sbb, o.prefill_head_alias)) {
                     err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
@@ -12520,7 +12563,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
-            if (share_pool) sp.set_cpu_pool(&pool);
+            if (share_pool) sp.set_cpu_pool(prefill_pool);
             int cur_dev = 0;
             cudaGetDevice(&cur_dev);   // the device this path is about to run on (dev -1: the current one)
             const bool room_here = mtp_room_slots > 0 && mtp.device() == cur_dev;
@@ -22544,6 +22587,15 @@ int main(int argc, char** argv) {
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
     strata::prefill::Prefill prefill;
     // #1595: not by default when the cache holds every expert (nothing to take)
+    if (!multi_gpu && !o.no_pool && o.batch <= 0) {
+        const double blob_mb = xcache.slots() > 0
+                                   ? (double) xcache.bytes() / (double) xcache.slots() / 1e6
+                                   : (double) strata::kernels::cpu::expert_layout().max_blob / 1e6;
+        const double link_bw = o.pcie_probe_gbps > 0.0 ? o.pcie_probe_gbps : g_last_h2d_gbps;
+        strata::prefill::share_rules::set_card_share_context(
+            (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), blob_mb, link_bw,
+            prefill_pool->workers() + (prefill_pool->host_works() ? 1 : 0));
+    }
     strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool,
         !multi_gpu && !o.no_pool && o.batch <= 0 &&
         strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert)) &&
@@ -22641,7 +22693,7 @@ int main(int argc, char** argv) {
         }
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
-        if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
+        if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(prefill_pool);
         {
             const int64_t init_tail = (!multi_gpu && !peer.valid())
                                           ? strata::prefill::loan_rules::segment_tail(

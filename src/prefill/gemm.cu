@@ -2160,6 +2160,203 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     f16(X, scratch_, Y, T, N, K, ldy, beta);
 }
 
+void Gemm::native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_segs, int64_t T, int64_t K,
+                        int64_t ldx) {
+    if (segs == nullptr || num_segs <= 0 || T <= 0 || K <= 0) return;
+    if (num_segs == 1) {
+        native(X, segs[0].ggml_type, segs[0].W_blocks, segs[0].Y, T, segs[0].N, K, segs[0].ldy, 0.0f, ldx);
+        return;
+    }
+#if !defined(__HIPCC__)
+    static const bool multi_on = [] {
+        const char* v = std::getenv("STRATA_Q8TC_MULTI");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    static const bool act_cache_env = [] {
+        const char* v = std::getenv("STRATA_PF_ACT_CACHE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    static const bool q8_tc_on = [] {
+        const char* v = std::getenv("STRATA_PF_Q8_TC");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    static const bool kq_tc_on = [] {
+        const char* v = std::getenv("STRATA_PF_KQ_TC");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    const bool use_act_cache = act_cache_env && act_cache_enabled_;
+
+    if (multi_on && num_segs <= 3 && (ldx == 0 || ldx == K) &&
+        K >= 256 && (K % 256) == 0 && T <= INT_MAX && K <= INT_MAX &&
+        ((uintptr_t) X & 7u) == 0 && scratch_ != nullptr && scratch_elems_ > 0 &&
+        strata::kernels::q8tc::available()) {
+        const int t0 = segs[0].ggml_type;
+        bool same_type = true;
+        bool has_q8_or_q6 = false;
+        bool has_q4_or_q5 = false;
+        for (int s = 0; s < num_segs; ++s) {
+            const int st = segs[s].ggml_type;
+            if (st != t0) same_type = false;
+            if (st == 8 || st == 14) has_q8_or_q6 = true;
+            if (st == 12 || st == 13) has_q4_or_q5 = true;
+        }
+
+        const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
+        if (same_type && t0 == 8 && q8_tc_on &&
+            scratch_bytes >= strata::kernels::q8tc::act_bytes(1, (int) K)) {
+            bool all_ok = true;
+            strata::kernels::q8tc::MultiSeg qsegs[3]{};
+            int64_t ldy_effs[3]{};
+            for (int s = 0; s < num_segs; ++s) {
+                const int64_t ldy_eff = segs[s].ldy > 0 ? segs[s].ldy : segs[s].N;
+                if (segs[s].N < 1 || segs[s].N > INT_MAX || ldy_eff > INT_MAX ||
+                    segs[s].W_blocks == nullptr || segs[s].Y == nullptr ||
+                    ((uintptr_t) segs[s].W_blocks & 15u) != 0) {
+                    all_ok = false;
+                    break;
+                }
+                ldy_effs[s] = ldy_eff;
+                qsegs[s] = {segs[s].W_blocks, segs[s].Y, (int) segs[s].N, (int) ldy_eff};
+            }
+            if (all_ok) {
+                const size_t need_all = strata::kernels::q8tc::act_bytes((int) T, (int) K);
+                if (need_all <= scratch_bytes) {
+                    const bool hit = use_act_cache && act_cache_valid_ && act_cache_x_ == X && act_cache_t_ == T &&
+                                     act_cache_k_ == K && act_cache_stream_ == stream_;
+                    if (!hit) {
+                        strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
+                        if (use_act_cache) {
+                            act_cache_valid_ = true;
+                            act_cache_has_sum_ = false;
+                            act_cache_x_ = X;
+                            act_cache_t_ = T;
+                            act_cache_k_ = K;
+                            act_cache_stream_ = stream_;
+                        } else {
+                            invalidate_act_cache();
+                        }
+                    }
+                    strata::kernels::q8tc::gemm_q8_0_multi(qsegs, num_segs, scratch_, (int) T, (int) K, stream_);
+                } else {
+                    invalidate_act_cache();
+                    const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float);
+                    int64_t max_t = (int64_t) (scratch_bytes / per_tok);
+                    if (max_t > T) max_t = T;
+                    while (max_t > 1 && strata::kernels::q8tc::act_bytes((int) max_t, (int) K) > scratch_bytes) --max_t;
+                    if (max_t >= 128) max_t = (max_t / 128) * 128;
+                    else if (max_t >= 64) max_t = (max_t / 64) * 64;
+                    if (max_t < 1) max_t = 1;
+                    for (int64_t tok0 = 0; tok0 < T; tok0 += max_t) {
+                        const int64_t chunk = (T - tok0 < max_t) ? (T - tok0) : max_t;
+                        strata::kernels::q8tc::quantize_act_f16(X + tok0 * K, scratch_, (int) chunk, (int) K, stream_);
+                        strata::kernels::q8tc::MultiSeg csegs[3]{};
+                        for (int s = 0; s < num_segs; ++s) {
+                            csegs[s] = {segs[s].W_blocks, segs[s].Y + tok0 * ldy_effs[s],
+                                        (int) segs[s].N, (int) ldy_effs[s]};
+                        }
+                        strata::kernels::q8tc::gemm_q8_0_multi(csegs, num_segs, scratch_, (int) chunk, (int) K, stream_);
+                    }
+                }
+                if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                return;
+            }
+        } else if (same_type && (t0 == 12 || t0 == 13 || t0 == 14) && kq_tc_on && T >= 32) {
+            const bool need_sum = (t0 == 12 || t0 == 13);
+            const size_t min_act = need_sum ? strata::kernels::q8tc::act_bytes_kq(1, (int) K)
+                                            : strata::kernels::q8tc::act_bytes(1, (int) K);
+            if (scratch_bytes >= min_act) {
+                bool all_ok = true;
+                strata::kernels::q8tc::MultiSeg qsegs[3]{};
+                int64_t ldy_effs[3]{};
+                for (int s = 0; s < num_segs; ++s) {
+                    const int64_t ldy_eff = segs[s].ldy > 0 ? segs[s].ldy : segs[s].N;
+                    if (segs[s].N < 64 || (segs[s].N % 64) != 0 || segs[s].N > INT_MAX || ldy_eff > INT_MAX ||
+                        segs[s].W_blocks == nullptr || segs[s].Y == nullptr ||
+                        ((uintptr_t) segs[s].W_blocks & 15u) != 0) {
+                        all_ok = false;
+                        break;
+                    }
+                    ldy_effs[s] = ldy_eff;
+                    qsegs[s] = {segs[s].W_blocks, segs[s].Y, (int) segs[s].N, (int) ldy_eff};
+                }
+                if (all_ok) {
+                    const size_t need_all = need_sum ? strata::kernels::q8tc::act_bytes_kq((int) T, (int) K)
+                                                     : strata::kernels::q8tc::act_bytes((int) T, (int) K);
+                    if (need_all <= scratch_bytes) {
+                        const bool hit = use_act_cache && act_cache_valid_ && act_cache_x_ == X && act_cache_t_ == T &&
+                                         act_cache_k_ == K && act_cache_stream_ == stream_ &&
+                                         (!need_sum || act_cache_has_sum_);
+                        if (!hit) {
+                            if (need_sum) strata::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
+                            else strata::kernels::q8tc::quantize_act_f16(X, scratch_, (int) T, (int) K, stream_);
+                            if (use_act_cache) {
+                                act_cache_valid_ = true;
+                                act_cache_has_sum_ = need_sum;
+                                act_cache_x_ = X;
+                                act_cache_t_ = T;
+                                act_cache_k_ = K;
+                                act_cache_stream_ = stream_;
+                            } else {
+                                invalidate_act_cache();
+                            }
+                        }
+                        strata::kernels::q8tc::gemm_kq_multi(t0, qsegs, num_segs, scratch_, (int) T, (int) K, stream_);
+                    } else {
+                        invalidate_act_cache();
+                        const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float) * (need_sum ? 2u : 1u);
+                        int64_t max_t = (int64_t) (scratch_bytes / per_tok);
+                        if (max_t > T) max_t = T;
+                        auto req_bytes = [&](int64_t tt) {
+                            return need_sum ? strata::kernels::q8tc::act_bytes_kq((int) tt, (int) K)
+                                            : strata::kernels::q8tc::act_bytes((int) tt, (int) K);
+                        };
+                        while (max_t > 1 && req_bytes(max_t) > scratch_bytes) --max_t;
+                        if (max_t >= 128) max_t = (max_t / 128) * 128;
+                        else if (max_t >= 64) max_t = (max_t / 64) * 64;
+                        if (max_t < 1) max_t = 1;
+                        for (int64_t tok0 = 0; tok0 < T; tok0 += max_t) {
+                            const int64_t chunk = (T - tok0 < max_t) ? (T - tok0) : max_t;
+                            if (need_sum)
+                                strata::kernels::q8tc::quantize_act_f16_kq(X + tok0 * K, scratch_, (int) chunk, (int) K, stream_);
+                            else
+                                strata::kernels::q8tc::quantize_act_f16(X + tok0 * K, scratch_, (int) chunk, (int) K, stream_);
+                            strata::kernels::q8tc::MultiSeg csegs[3]{};
+                            for (int s = 0; s < num_segs; ++s) {
+                                csegs[s] = {segs[s].W_blocks, segs[s].Y + tok0 * ldy_effs[s],
+                                            (int) segs[s].N, (int) ldy_effs[s]};
+                            }
+                            strata::kernels::q8tc::gemm_kq_multi(t0, csegs, num_segs, scratch_, (int) chunk, (int) K, stream_);
+                        }
+                    }
+                    if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                    return;
+                }
+            }
+        } else if (!same_type && use_act_cache && has_q4_or_q5 && has_q8_or_q6 && kq_tc_on && T >= 32) {
+            // Mixed q8tc types (e.g. Q6_K K/V + Q4_K Q): prime the activation cache with sums once so every
+            // subsequent sequential `native()` call hits the cache without re-quantizing X.
+            const size_t need_kq = strata::kernels::q8tc::act_bytes_kq((int) T, (int) K);
+            if (need_kq <= scratch_bytes) {
+                const bool hit = act_cache_valid_ && act_cache_has_sum_ && act_cache_x_ == X && act_cache_t_ == T &&
+                                 act_cache_k_ == K && act_cache_stream_ == stream_;
+                if (!hit) {
+                    strata::kernels::q8tc::quantize_act_f16_kq(X, scratch_, (int) T, (int) K, stream_);
+                    act_cache_valid_ = true;
+                    act_cache_has_sum_ = true;
+                    act_cache_x_ = X;
+                    act_cache_t_ = T;
+                    act_cache_k_ = K;
+                    act_cache_stream_ = stream_;
+                }
+            }
+        }
+    }
+#endif
+    for (int s = 0; s < num_segs; ++s) {
+        native(X, segs[s].ggml_type, segs[s].W_blocks, segs[s].Y, T, segs[s].N, K, segs[s].ldy, 0.0f, ldx);
+    }
+}
+
 void gemm_fp8_block(Gemm& g, const uint16_t* X, const uint8_t* W_fp8, const float* scale_inv, float* Y, int64_t T,
                     int64_t N, int64_t K, int block_n, int block_k, int64_t ldy, float beta) {
     strata::kernels::fp8blk::BlockFp8Weight desc;

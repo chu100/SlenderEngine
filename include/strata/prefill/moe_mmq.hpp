@@ -122,11 +122,16 @@ void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stre
 /// h[r, k] = silu(gate) * up of GU rows [2 n_ff wide]: interleaved (gate 2k, up 2k+1: the Strata pack) or split
 /// (gate k, up n_ff + k: GGUF).  FP32 out (the down product's quantizer reads floats).
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream);
-/// swiglu (n_ff 640), then quantize() of its rows for a down product of `ggml_type`, in one pass: H never stored,
-/// the same bytes in hq.  Only where swiglu_quant_ok (a q8_1 D4 down type; gu 16-byte aligned): CUDA, the
-/// STRATA_EXPERIMENTAL_SM60 build.
+/// swiglu (any n_ff % 4 == 0), then quantize() of its rows for a down product of `ggml_type`, in one pass: H never
+/// stored, bit-for-bit identical bytes in hq for all q8_1 layouts (D4, DS4, D2S6).  Default ON on CUDA;
+/// STRATA_MMQ_FUSED_SWIGLU=0 (or STRATA_MMQ_SWIGLU_QUANT=0) disables.
 bool swiglu_quant_ok(int ggml_type);
 void swiglu_quant(const float* gu, void* hq, int64_t rows, bool interleaved, void* stream);
+void swiglu_quant(const float* gu, void* hq, int64_t rows, int64_t n_ff, bool interleaved, void* stream);
+void swiglu_quant(const float* gu, void* hq, int d_type, int64_t rows, int64_t n_ff, bool interleaved, void* stream);
+/// swiglu_scaled + quantize() in one pass for NVFP4 W4A8 down products (split halves, tails applied as read).
+void swiglu_scaled_quant(const float* gu, void* hq, int d_type, int64_t rows, int64_t n_ff, const int32_t* bounds,
+                         int n, const float* tails, int64_t row0, void* stream);
 /// swiglu of an NVFP4 group's gate/up rows (split halves) with scale_gu_rows' scales applied as they are read.
 void swiglu_scaled(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n,
                    const float* tails, int64_t row0, void* stream);
@@ -158,9 +163,12 @@ constexpr size_t kSlotGuard = 256;
 /// expert's rows get the same bits in any such launch, whatever its group-mates and max_rows (STRATA_MMQ_GROUP_SORT).
 /// 160 or 320 tiles per column tile on 82 SMs: yes; 108 or 128 SMs: no (stream-k splits the few-tile launches).
 bool whole_tiles(int ggml_type, int64_t w_rows, int n_experts);
-/// STRATA_MMQ_DIRECT, read once: 0 (default) today's gather; 1 the guard layout and resident experts read in
-/// place; 2 the guard layout with today's gather (the bitwise A/B reference).  0 whenever !tab_built().
+/// STRATA_MMQ_PTR_TABLE / STRATA_MMQ_DIRECT, read once: when `tab_built()`, defaults to 1 (in-place pointer-table MMQ
+/// for resident and staged experts, eliminating D2D gather copies); STRATA_MMQ_PTR_TABLE=0 or STRATA_MMQ_DIRECT=0
+/// disables; STRATA_MMQ_DIRECT=2 keeps the guard layout with gather (bitwise A/B reference).  0 whenever !tab_built().
 int direct_mode();
+/// True when in-place pointer-table MMQ is active (direct_mode() == 1).
+bool ptr_table_enabled();
 /// kSlotGuard when direct_mode() != 0, else 0 (no CUDA call).
 size_t direct_slot_guard();
 /// The guards a group's direct experts' down over-reads land in (each `guard_bytes` long).

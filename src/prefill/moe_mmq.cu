@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace strata::prefill::mmq {
 namespace {
@@ -149,60 +150,134 @@ __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ 
 }
 
 #if !defined(__HIPCC__)
-// swiglu_kernel (for any n_ff divisible by 4, e.g. 512 or 640), then quantize_mmq_q8_1<D4|DS4>'s rows of its output,
-// in one pass: a block per row (128 threads, 4 values each, blockIdx.y the row's 512-value chunk), H never stored.
-// Each value is swiglu_kernel's expression and each 32-value block quantize_mmq_q8_1's (the same unit and flags:
-// the same bits for both D4 and DS4).
-thread_local bool g_swiglu_quant_ds4 = false;
+// Fused SwiGLU + block_q8_1_mmq quantization (for any n_ff % 4 == 0, e.g. 512 or 640), eliminating intermediate FP32 H
+// global R/W: one block per row (128 threads, 4 values each, blockIdx.y = 512-value chunk).  Matches swiglu_kernel /
+// swiglu_scaled_kernel + quantize_mmq_q8_1 bit-for-bit (0-ULP) across all three q8_1 layouts (D4, DS4, D2S6).
+thread_local int g_swiglu_quant_last_type = (int) GGML_TYPE_Q2_0;
 
-template <bool IL, bool DS4>
-__global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restrict__ gu, block_q8_1_mmq* __restrict__ y,
-                                                           int64_t rows, int64_t n_ff, int64_t ne0) {
+template <bool IL, mmq_q8_1_ds_layout DS_LAYOUT, bool SCALED, bool ALIGNED16>
+__global__ void __launch_bounds__(128)
+swiglu_quant_kernel(const float* __restrict__ gu, block_q8_1_mmq* __restrict__ y, int64_t rows, int64_t n_ff,
+                    int64_t ne0, const int32_t* __restrict__ bounds, int n_exp, const float* __restrict__ tails,
+                    int64_t row0) {
+    constexpr int vals_per_scale = DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
+    constexpr int vals_per_sum   = DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= ne0) return;
     const int64_t r = blockIdx.x;
+
+    float sg = 1.0f, su = 1.0f;
+    if constexpr (SCALED) {
+        const int64_t ra = row0 + r;
+        int q = 0;
+        while (q + 1 < n_exp && ra >= bounds[q + 1]) ++q;
+        sg = tails[4 * q];
+        su = tails[4 * q + 1];
+    }
+
     float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (i0 < n_ff) {
         const float* row = gu + r * 2 * n_ff;
         float4 g4, u4;
         if constexpr (IL) {   // gate 2k, up 2k + 1
-            const float4 a = *reinterpret_cast<const float4*>(row + 2 * i0), b = *reinterpret_cast<const float4*>(row + 2 * i0 + 4);
-            g4 = make_float4(a.x, a.z, b.x, b.z);
-            u4 = make_float4(a.y, a.w, b.y, b.w);
+            if constexpr (ALIGNED16) {
+                const float4 a = *reinterpret_cast<const float4*>(row + 2 * i0);
+                const float4 b = *reinterpret_cast<const float4*>(row + 2 * i0 + 4);
+                g4 = make_float4(a.x, a.z, b.x, b.z);
+                u4 = make_float4(a.y, a.w, b.y, b.w);
+            } else {
+                g4 = make_float4(row[2 * i0], row[2 * i0 + 2], row[2 * i0 + 4], row[2 * i0 + 6]);
+                u4 = make_float4(row[2 * i0 + 1], row[2 * i0 + 3], row[2 * i0 + 5], row[2 * i0 + 7]);
+            }
         } else {
-            g4 = *reinterpret_cast<const float4*>(row + i0);
-            u4 = *reinterpret_cast<const float4*>(row + n_ff + i0);
+            if constexpr (ALIGNED16) {
+                g4 = *reinterpret_cast<const float4*>(row + i0);
+                u4 = *reinterpret_cast<const float4*>(row + n_ff + i0);
+            } else {
+                g4 = make_float4(row[i0], row[i0 + 1], row[i0 + 2], row[i0 + 3]);
+                u4 = make_float4(row[n_ff + i0], row[n_ff + i0 + 1], row[n_ff + i0 + 2], row[n_ff + i0 + 3]);
+            }
+        }
+        if constexpr (SCALED) {
+            g4.x *= sg; g4.y *= sg; g4.z *= sg; g4.w *= sg;
+            u4.x *= su; u4.y *= su; u4.z *= su; u4.w *= su;
         }
         xi.x = g4.x / (1.0f + __expf(-g4.x)) * u4.x;
         xi.y = g4.y / (1.0f + __expf(-g4.y)) * u4.y;
         xi.z = g4.z / (1.0f + __expf(-g4.z)) * u4.z;
         xi.w = g4.w / (1.0f + __expf(-g4.w)) * u4.w;
     }
+
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
     amax = fmaxf(amax, fabsf(xi.z));
     amax = fmaxf(amax, fabsf(xi.w));
 #pragma unroll
-    for (int offset = 32 / 8; offset > 0; offset >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    }
+
     float sum = 0.0f;
-    if constexpr (DS4) {
+    if constexpr (DS_LAYOUT != MMQ_Q8_1_DS_LAYOUT_D4) {
         sum = xi.x + xi.y + xi.z + xi.w;
 #pragma unroll
-        for (int offset = 32 / 8; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+        }
     }
-    const float d_inv = 127.0f / amax;
-    char4 c;
-    c.x = roundf(xi.x * d_inv);
-    c.y = roundf(xi.y * d_inv);
-    c.z = roundf(xi.z * d_inv);
-    c.w = roundf(xi.w * d_inv);
-    const float d = 1.0f / d_inv;
+
+    char4 c = make_char4(0, 0, 0, 0);
+    float d = 0.0f;
+    if (amax > 0.0f) {
+        const float d_inv = 127.0f / amax;
+        c.x = roundf(xi.x * d_inv);
+        c.y = roundf(xi.y * d_inv);
+        c.z = roundf(xi.z * d_inv);
+        c.w = roundf(xi.w * d_inv);
+        d = 1.0f / d_inv;
+    }
+
     const int64_t k_block = i0 / QK8_1_MMQ, iqs = i0 % QK8_1_MMQ;
     block_q8_1_mmq* yb = y + k_block * rows + r;
     reinterpret_cast<char4*>(yb->qs)[iqs / 4] = c;
-    if (iqs % 32 == 0) {
-        if constexpr (DS4) yb->ds4[iqs / 32] = make_half2(d, sum);
-        else yb->d4[iqs / 32] = d;
+    if constexpr (DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+        if (iqs % 16 == 0 && iqs < 96) {
+            yb->d2s6[2 + iqs / 16] = __float2half(sum);
+            if (iqs % 64 == 0) {
+                yb->d2s6[iqs / 64] = __float2half(d);
+            }
+        }
+    } else if (iqs % 32 == 0) {
+        if constexpr (DS_LAYOUT == MMQ_Q8_1_DS_LAYOUT_DS4) {
+            yb->ds4[iqs / 32] = make_half2(d, sum);
+        } else {
+            yb->d4[iqs / 32] = d;
+        }
+    }
+}
+
+template <bool IL, bool SCALED>
+void launch_swiglu_quant(const float* gu, void* hq, ggml_type dt, int64_t rows, int64_t n_ff,
+                         const int32_t* bounds, int n_exp, const float* tails, int64_t row0, cudaStream_t s) {
+    const int64_t ne0 = pad512(n_ff);
+    const dim3 grid((unsigned) rows, (unsigned) (ne0 / 512));
+    const bool aligned16 = (((uintptr_t) gu & 15u) == 0) && ((n_ff & 3) == 0);
+    const mmq_q8_1_ds_layout layout = mmq_get_q8_1_ds_layout(dt);
+    auto go = [&](auto layout_tag) {
+        constexpr mmq_q8_1_ds_layout L = decltype(layout_tag)::value;
+        if (aligned16) {
+            swiglu_quant_kernel<IL, L, SCALED, true><<<grid, 128, 0, s>>>(
+                gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0, bounds, n_exp, tails, row0);
+        } else {
+            swiglu_quant_kernel<IL, L, SCALED, false><<<grid, 128, 0, s>>>(
+                gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0, bounds, n_exp, tails, row0);
+        }
+    };
+    switch (layout) {
+        case MMQ_Q8_1_DS_LAYOUT_D4:   go(std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_D4>{}); break;
+        case MMQ_Q8_1_DS_LAYOUT_DS4:  go(std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_DS4>{}); break;
+        case MMQ_Q8_1_DS_LAYOUT_D2S6: go(std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_D2S6>{}); break;
     }
 }
 #endif
@@ -629,18 +704,26 @@ bool whole_tiles(int t, int64_t w_rows, int n_experts) {
 
 int direct_mode() {
     static const int mode = [] {
+        const char* vp = std::getenv("STRATA_MMQ_PTR_TABLE");
+        if (vp != nullptr && vp[0] != '\0' && std::atoi(vp) == 0) return 0;
         const char* v = std::getenv("STRATA_MMQ_DIRECT");
-        const int m = v ? std::atoi(v) : 0;
-        if (m != 1 && m != 2) return 0;
-        if (!tab_built()) {
-            std::fprintf(stderr, "strata: STRATA_MMQ_DIRECT=%d is ignored: this build has no pointer-table MMQ "
-                                 "(CUDA with STRATA_MMQ_TAB only)\n", m);
-            return 0;
+        if (v != nullptr && v[0] != '\0') {
+            const int m = std::atoi(v);
+            if (m != 1 && m != 2) return 0;
+            if (!tab_built()) {
+                std::fprintf(stderr, "strata: STRATA_MMQ_DIRECT=%d is ignored: this build has no pointer-table MMQ "
+                                     "(CUDA with STRATA_MMQ_TAB only)\n", m);
+                return 0;
+            }
+            return m;
         }
-        return m;
+        // Default ON when pointer-table MMQ is compiled into this build (STRATA_MMQ_PTR_TABLE=0 disables).
+        return tab_built() ? 1 : 0;
     }();
     return mode;
 }
+
+bool ptr_table_enabled() { return direct_mode() == 1; }
 
 size_t direct_slot_guard() { return direct_mode() != 0 ? kSlotGuard : 0; }
 
@@ -739,15 +822,18 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
 bool swiglu_quant_ok(int t) {
 #if !defined(__HIPCC__)
     static const bool env_on = [] {
+        const char* vf = std::getenv("STRATA_MMQ_FUSED_SWIGLU");
+        if (vf != nullptr && vf[0] != '\0' && std::atoi(vf) == 0) return false;
         const char* v = std::getenv("STRATA_MMQ_SWIGLU_QUANT");
-        return v == nullptr || std::atoi(v) != 0;
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     if (!env_on || !supported(t) || fp4_activations(t)) return false;
-    // the q8_1 D4 or DS4 rows quantize() writes for a down product's H (any n_ff % 32 == 0, e.g. 512 or 640):
-    // covers D4 types as well as DS4 types (Q4_K, Q5_K, Q5_1)
+    // Covers all three q8_1 layouts (D4, DS4, D2S6) for any n_ff % 4 == 0 (512, 640, ...).
     const mmq_q8_1_ds_layout layout = mmq_get_q8_1_ds_layout((ggml_type) t);
-    if (layout != MMQ_Q8_1_DS_LAYOUT_D4 && layout != MMQ_Q8_1_DS_LAYOUT_DS4) return false;
-    g_swiglu_quant_ds4 = (layout == MMQ_Q8_1_DS_LAYOUT_DS4);
+    if (layout != MMQ_Q8_1_DS_LAYOUT_D4 && layout != MMQ_Q8_1_DS_LAYOUT_DS4 &&
+        layout != MMQ_Q8_1_DS_LAYOUT_D2S6)
+        return false;
+    g_swiglu_quant_last_type = t;
     return true;
 #else
     (void) t;
@@ -755,19 +841,31 @@ bool swiglu_quant_ok(int t) {
 #endif
 }
 
-void swiglu_quant(const float* gu, void* hq, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {
+void swiglu_quant(const float* gu, void* hq, int d_type, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {
 #if !defined(__HIPCC__)
     if (rows <= 0 || n_ff <= 0) return;
-    const int64_t ne0 = pad512(n_ff);
-    const dim3 grid((unsigned) rows, (unsigned) (ne0 / 512));
-    if (g_swiglu_quant_ds4) {
-        if (interleaved) swiglu_quant_kernel<true, true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
-        else swiglu_quant_kernel<false, true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
-    } else {
-        if (interleaved) swiglu_quant_kernel<true, false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
-        else swiglu_quant_kernel<false, false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, n_ff, ne0);
-    }
+    if (interleaved) launch_swiglu_quant<true, false>(gu, hq, (ggml_type) d_type, rows, n_ff, nullptr, 0, nullptr, 0, (cudaStream_t) stream);
+    else launch_swiglu_quant<false, false>(gu, hq, (ggml_type) d_type, rows, n_ff, nullptr, 0, nullptr, 0, (cudaStream_t) stream);
     ck(cudaGetLastError(), "swiglu_quant");
+#else
+    (void) gu; (void) hq; (void) d_type; (void) rows; (void) n_ff; (void) interleaved; (void) stream;
+#endif
+}
+
+void swiglu_scaled_quant(const float* gu, void* hq, int d_type, int64_t rows, int64_t n_ff, const int32_t* bounds,
+                         int n, const float* tails, int64_t row0, void* stream) {
+#if !defined(__HIPCC__)
+    if (rows <= 0 || n_ff <= 0 || n <= 0) return;
+    launch_swiglu_quant<false, true>(gu, hq, (ggml_type) d_type, rows, n_ff, bounds, n, tails, row0, (cudaStream_t) stream);
+    ck(cudaGetLastError(), "swiglu_scaled_quant");
+#else
+    (void) gu; (void) hq; (void) d_type; (void) rows; (void) n_ff; (void) bounds; (void) n; (void) tails; (void) row0; (void) stream;
+#endif
+}
+
+void swiglu_quant(const float* gu, void* hq, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {
+#if !defined(__HIPCC__)
+    swiglu_quant(gu, hq, g_swiglu_quant_last_type, rows, n_ff, interleaved, stream);
 #else
     (void) gu; (void) hq; (void) rows; (void) n_ff; (void) interleaved; (void) stream;
 #endif

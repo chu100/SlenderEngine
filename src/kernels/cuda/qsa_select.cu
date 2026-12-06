@@ -2910,6 +2910,474 @@ bool topk_sample_on() {
     }
     return ok[dev] == 1;
 }
+// ---- Partitioned Radix Top-512 (`block_topk_radix_part_kernel`, default-ON on CUDA, STRATA_QSA_RADIX_TOPK=0 opt-out):
+// Adapted from NInfer/basalt's 1-pass top-exponent histogram + exact 64-bit radix fallback, extended with zero-VRAM
+// streaming partitioning in SMEM so contexts of ANY length (4K..524K+) run with 1 CTA/query (256 threads, ~16 KiB SMEM,
+// 4-6 CTAs/SM), reading each query's scores once coalesced and preserving exact ascending-block-index tie-breaking
+// (including all tail-block score orderings and equal-score ties, 0-diff vs block_topk_kernel).
+constexpr int RPART_T = 256;
+constexpr int RPART_PART = 2048;
+constexpr int RPART_ITEMS = RPART_PART / RPART_T;   // 8 keys/thread per partition (fits <=64 regs, 4 CTAs/SM, 0 spill)
+constexpr int RPART_KMAX = 513;                     // ceil(2051 / 4) = 513 complete blocks
+constexpr int RPART_CAND = 1024;                    // SMEM candidate buffer for streaming partitions (8 KiB)
+constexpr int RPART_WIN_WORDS = 512;                // 512 x 32 = 16,384 blocks (64K cells) per emit bitmap window
+constexpr int RPART_WIN_BLOCKS = RPART_WIN_WORDS * 32;
+
+__device__ __forceinline__ uint64_t rpart_key(float s, int b) {
+    return ((uint64_t) order_key(s) << 32) | (uint32_t) (0xffffffffu - (uint32_t) b);
+}
+__device__ __forceinline__ int rpart_id(uint64_t k) {
+    return (int) (0xffffffffu - (uint32_t) k);
+}
+__device__ __forceinline__ uint32_t rpart_warp_or(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_or_sync(0xffffffffu, v);
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v |= __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+#endif
+}
+__device__ __forceinline__ uint32_t rpart_warp_max(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xffffffffu, v);
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const uint32_t y = __shfl_xor_sync(0xffffffffu, v, o);
+        if (y > v) v = y;
+    }
+    return v;
+#endif
+}
+
+struct RpartStorage {
+    union {
+        int hist[4][256];
+        uint32_t diff[16];
+        uint64_t ties[512];
+    } temp;
+    int scan_w[9];
+    uint64_t prefix, anchor, mask;
+    int shift, remaining, selected_count;
+};
+
+__device__ __forceinline__ int rpart_excl_scan(int v, int* wsum, int& total) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) wsum[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        const int w = lane < 8 ? wsum[lane] : 0;
+        int z = w;
+#pragma unroll
+        for (int o = 1; o < 8; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, z, o);
+            if (lane >= o) z += y;
+        }
+        if (lane < 8) wsum[lane] = z - w;
+        if (lane == 7) wsum[8] = z;
+    }
+    __syncthreads();
+    const int r = wsum[warp] + x - v;
+    total = wsum[8];
+    __syncthreads();
+    return r;
+}
+
+template <int Items, class Store>
+__device__ void rpart_select_exact(const uint64_t (&keys)[Items], int count, int K, RpartStorage& s, Store store) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (count <= K) {
+        int kept = 0;
+#pragma unroll
+        for (int j = 0; j < Items; ++j) kept += (keys[j] != 0ull);
+        int total_k = 0;
+        int rank = rpart_excl_scan(kept, s.scan_w, total_k);
+#pragma unroll
+        for (int j = 0; j < Items; ++j)
+            if (keys[j] != 0ull) store(rank++, keys[j]);
+        return;
+    }
+    if (tid == 0) {
+        uint64_t a = 0ull;
+        for (int j = 0; j < Items && a == 0ull; ++j) a = keys[j];
+        s.anchor = a;
+    }
+    __syncthreads();
+    if (s.anchor == 0ull) {
+        __syncthreads();
+        uint64_t mine = 0ull;
+#pragma unroll
+        for (int j = 0; j < Items; ++j)
+            if (mine == 0ull && keys[j] != 0ull) mine = keys[j];
+        if (mine != 0ull) atomicMax((unsigned long long*) &s.anchor, (unsigned long long) mine);
+        __syncthreads();
+    }
+    const uint64_t anchor = s.anchor;
+    uint64_t diff = 0ull;
+#pragma unroll
+    for (int j = 0; j < Items; ++j)
+        if (keys[j] != 0ull) diff |= (keys[j] ^ anchor);
+    const uint32_t low = rpart_warp_or((uint32_t) diff);
+    const uint32_t high = rpart_warp_or((uint32_t) (diff >> 32));
+    __syncthreads();
+    if (lane == 0) {
+        s.temp.diff[warp] = low;
+        s.temp.diff[8 + warp] = high;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const uint32_t lo = rpart_warp_or(lane < 8 ? s.temp.diff[lane] : 0u);
+        const uint32_t hi = rpart_warp_or(lane < 8 ? s.temp.diff[8 + lane] : 0u);
+        if (lane == 0) {
+            const int bit = hi ? (63 - __clz(hi)) : (lo ? (31 - __clz(lo)) : 0);
+            s.shift = (bit / 8) * 8;
+            s.mask = s.shift >= 56 ? 0ull : (~uint64_t(0) << (s.shift + 8));
+            s.prefix = anchor & s.mask;
+            s.remaining = K;
+            s.selected_count = -1;
+        }
+    }
+    __syncthreads();
+    for (int shift = s.shift; shift >= 0; shift -= 8) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) s.temp.hist[c][tid] = 0;
+        __syncthreads();
+        const uint64_t mask = s.mask, prefix = s.prefix;
+#pragma unroll
+        for (int j = 0; j < Items; ++j) {
+            const uint64_t key = keys[j];
+            if (key != 0ull && (key & mask) == prefix)
+                atomicAdd(&s.temp.hist[warp & 3][(int) ((key >> shift) & 255u)], 1);
+        }
+        __syncthreads();
+        const int h = s.temp.hist[0][tid] + s.temp.hist[1][tid] + s.temp.hist[2][tid] + s.temp.hist[3][tid];
+        __syncthreads();
+        int total = 0;
+        const int below = rpart_excl_scan(h, s.scan_w, total);
+        const int above = total - below - h;
+        const int rem = s.remaining;
+        __syncthreads();
+        if (above < rem && above + h >= rem) {
+            s.prefix |= ((uint64_t) tid << shift);
+            s.mask |= (uint64_t(255u) << shift);
+            s.remaining = rem - above;
+            s.selected_count = h;
+        }
+        __syncthreads();
+        if (s.selected_count == s.remaining) break;
+    }
+    const uint64_t thr = s.prefix;
+    int kept = 0;
+#pragma unroll
+    for (int j = 0; j < Items; ++j) kept += (keys[j] != 0ull && keys[j] >= thr);
+    int total_k = 0;
+    int rank = rpart_excl_scan(kept, s.scan_w, total_k);
+#pragma unroll
+    for (int j = 0; j < Items; ++j)
+        if (keys[j] != 0ull && keys[j] >= thr) store(rank++, keys[j]);
+}
+
+template <int Items, class Store>
+__device__ void rpart_select_fast(const uint64_t (&keys)[Items], int count, int K, RpartStorage& s, Store store) {
+    static_assert(Items <= 16, "bitmask fits 16 bits");
+    if (count <= K) {
+        rpart_select_exact(keys, count, K, s, store);
+        return;
+    }
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    uint32_t highest = 0u;
+#pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        const uint32_t hi = (uint32_t) (keys[j] >> 32);
+        if (keys[j] != 0ull && hi > highest) highest = hi;
+    }
+    highest = rpart_warp_max(highest);
+    if (lane == 0) s.temp.diff[warp] = highest;
+    __syncthreads();
+    if (warp == 0) {
+        highest = rpart_warp_max(lane < 8 ? s.temp.diff[lane] : 0u);
+        if (lane == 0) s.anchor = highest > (4u << 23) ? (uint64_t) (highest - (4u << 23)) : 0ull;
+    }
+    __syncthreads();
+    const uint32_t base = (uint32_t) s.anchor;
+    auto bin_for = [&](uint64_t key) -> uint32_t {
+        const uint32_t sc = (uint32_t) (key >> 32);
+        const uint32_t d = (sc > base ? sc - base : 0u) >> 17;
+        return d < 255u ? d : 255u;
+    };
+#pragma unroll
+    for (int c = 0; c < 4; ++c) s.temp.hist[c][tid] = 0;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < Items; ++j)
+        if (keys[j] != 0ull) atomicAdd(&s.temp.hist[warp & 3][(int) bin_for(keys[j])], 1);
+    __syncthreads();
+    const int n = s.temp.hist[0][tid] + s.temp.hist[1][tid] + s.temp.hist[2][tid] + s.temp.hist[3][tid];
+    __syncthreads();
+    int total = 0;
+    const int below = rpart_excl_scan(n, s.scan_w, total);
+    const int above = count - below - n;
+    if (above < K && above + n >= K) {
+        s.shift = tid;
+        s.remaining = K - above;
+        s.selected_count = n;
+    }
+    __syncthreads();
+    const uint32_t cutoff = (uint32_t) s.shift;
+    const int boundary = s.selected_count, keep = s.remaining;
+    __syncthreads();
+    if (boundary > 128 && keep != boundary) {
+        rpart_select_exact(keys, count, K, s, store);
+        return;
+    }
+    uint32_t in_mask = 0u, eq_mask = 0u;
+#pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        if (keys[j] == 0ull) continue;
+        const uint32_t bin = bin_for(keys[j]);
+        if (bin > cutoff || (keep == boundary && bin == cutoff)) in_mask |= (1u << j);
+        else if (bin == cutoff) eq_mask |= (1u << j);
+    }
+    int total_packed = 0;
+    const int rank = rpart_excl_scan((__popc(in_mask) << 16) + __popc(eq_mask), s.scan_w, total_packed);
+    uint64_t* ties = s.temp.ties;
+    int pos_i = rank >> 16, pos_t = rank & 65535;
+#pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        if (in_mask & (1u << j)) store(pos_i++, keys[j]);
+        if (eq_mask & (1u << j)) ties[pos_t++] = keys[j];
+    }
+    if (keep == boundary) return;
+    __syncthreads();
+    if (tid < boundary) {
+        const uint64_t key = ties[tid];
+        int better = 0;
+        for (int p = 0; p < boundary; ++p) better += (int) (ties[p] > key);
+        if (better < keep) store(K - keep + better, key);
+    }
+}
+
+struct SmemRadixPart {
+    RpartStorage s;
+    uint64_t sel[RPART_KMAX];
+    union {
+        uint64_t cand[RPART_CAND];
+        uint32_t bits[RPART_WIN_WORDS];
+    } u;
+    uint64_t wmin[8];
+};
+
+__global__ void __launch_bounds__(RPART_T, 4) block_topk_radix_part_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ steps, int64_t max_blocks, int64_t cap,
+    int32_t* __restrict__ ids) {
+    __shared__ SmemRadixPart m;
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (n_kv <= width) {
+        for (int j = tid; j < n_kv; j += RPART_T) out[j] = j;
+        return;
+    }
+    const float* sc = scores + qi * max_blocks;
+    const int tail_cells = n_kv - n_bid * R;
+    const int K_full = (width + R - 1) / R;   // <= RPART_KMAX (513)
+
+    auto min_sel = [&](int K_n, uint64_t skip_key) -> uint64_t {
+        uint64_t mn = ~0ull;
+        for (int i = tid; i < K_n; i += RPART_T) {
+            const uint64_t v = m.sel[i];
+            if (v != skip_key && v < mn) mn = v;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const uint64_t y = __shfl_xor_sync(0xffffffffu, mn, o);
+            if (y < mn) mn = y;
+        }
+        if (lane == 0) m.wmin[warp] = mn;
+        __syncthreads();
+        uint64_t gmn = ~0ull;
+#pragma unroll
+        for (int w = 0; w < 8; ++w)
+            if (m.wmin[w] < gmn) gmn = m.wmin[w];
+        __syncthreads();
+        return gmn;
+    };
+
+    // Partition 0: blocks [0, min(RPART_PART, n_bid))
+    {
+        const int p0 = n_bid < RPART_PART ? n_bid : RPART_PART;
+        uint64_t keys[RPART_ITEMS];
+#pragma unroll
+        for (int j = 0; j < RPART_ITEMS; ++j) {
+            const int i = j * RPART_T + tid;
+            keys[j] = i < p0 ? rpart_key(__ldg(sc + i), i) : 0ull;
+        }
+        rpart_select_fast(keys, p0, K_full, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
+        __syncthreads();
+    }
+
+    // Streaming partitions for n_bid > RPART_PART (zero extra persistent VRAM)
+    if (n_bid > RPART_PART) {
+        uint64_t kth_min = min_sel(K_full, 0ull);
+        int cand_cnt = 0;
+        auto flush_cand = [&]() {
+            if (cand_cnt == 0) return;
+            const int total_m = K_full + cand_cnt;   // <= 513 + 1024 = 1537 -> 7 items/thread
+            uint64_t mkeys[7];
+#pragma unroll
+            for (int j = 0; j < 7; ++j) {
+                const int idx = j * RPART_T + tid;
+                if (idx < K_full) mkeys[j] = m.sel[idx];
+                else if (idx < total_m) mkeys[j] = m.u.cand[idx - K_full];
+                else mkeys[j] = 0ull;
+            }
+            __syncthreads();
+            rpart_select_fast(mkeys, total_m, K_full, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
+            __syncthreads();
+            kth_min = min_sel(K_full, 0ull);
+            cand_cnt = 0;
+        };
+        for (int base_b = RPART_PART; base_b < n_bid; base_b += RPART_PART) {
+            const int pcnt = (n_bid - base_b) < RPART_PART ? (n_bid - base_b) : RPART_PART;
+            uint64_t keys[RPART_ITEMS];
+            uint32_t surv_mask = 0u;
+#pragma unroll
+            for (int j = 0; j < RPART_ITEMS; ++j) {
+                const int i = j * RPART_T + tid;
+                if (i < pcnt) {
+                    const uint64_t k = rpart_key(__ldg(sc + base_b + i), base_b + i);
+                    keys[j] = k;
+                    if (k > kth_min) surv_mask |= (1u << j);
+                } else {
+                    keys[j] = 0ull;
+                }
+            }
+            int n_surv = 0;
+            const int pos = rpart_excl_scan(__popc(surv_mask), m.s.scan_w, n_surv);
+            if (n_surv == 0) continue;
+            if (n_surv <= RPART_CAND) {
+                if (cand_cnt + n_surv > RPART_CAND) flush_cand();
+                int wp = cand_cnt + pos;
+#pragma unroll
+                for (int j = 0; j < RPART_ITEMS; ++j)
+                    if (surv_mask & (1u << j)) m.u.cand[wp++] = keys[j];
+                cand_cnt += n_surv;
+                __syncthreads();
+                if (cand_cnt >= RPART_KMAX) flush_cand();
+            } else {
+                // Rare: > 1024 survivors in one partition -> reduce this partition to its top K_full, then merge
+                flush_cand();
+                rpart_select_fast(keys, pcnt, K_full, m.s, [&](int r, uint64_t k) { m.u.cand[r] = k; });
+                cand_cnt = K_full;
+                __syncthreads();
+                flush_cand();
+            }
+        }
+        flush_cand();
+    }
+
+    // Exact combination of top K_full complete blocks with tail block n_bid (0-diff vs block_topk_kernel for ALL scores)
+    const uint64_t min0 = min_sel(K_full, 0ull);
+    int cutoff_blk = rpart_id(min0);
+    int cutoff_cells = width - (K_full - 1) * R;
+    int tail_emit = 0;
+    uint64_t drop_key = 0ull;
+    bool filter_gt_tail = false;
+    uint64_t tail_key = 0ull;
+
+    if (tail_cells > 0) {
+        tail_key = rpart_key(__ldg(sc + n_bid), n_bid);
+        int my_gt = 0;
+        for (int i = tid; i < K_full; i += RPART_T) my_gt += (int) (m.sel[i] > tail_key);
+        int tail_better = 0;
+        (void) rpart_excl_scan(my_gt, m.s.scan_w, tail_better);
+        if (tail_better * R < width) {
+            const int rem = width - tail_better * R;
+            if (rem <= tail_cells) {
+                // Tail block is itself the cutoff block
+                filter_gt_tail = true;
+                cutoff_blk = -1;
+                cutoff_cells = R;
+                tail_emit = rem;
+            } else {
+                // Tail block gets all its cells; remaining come from complete blocks
+                tail_emit = tail_cells;
+                const int from_c = width - tail_cells;
+                const int K_c = (from_c + R - 1) / R;
+                if (K_c == K_full) {
+                    cutoff_blk = rpart_id(min0);
+                    cutoff_cells = from_c - (K_full - 1) * R;
+                } else {
+                    // K_c == K_full - 1: drop the K_full-th best complete block (min0)
+                    drop_key = min0;
+                    const uint64_t min1 = min_sel(K_full, min0);
+                    cutoff_blk = rpart_id(min1);
+                    cutoff_cells = from_c - (K_c - 1) * R;
+                }
+            }
+        }
+    }
+
+    // Windowed ascending cell emit (16,384 blocks/window -> 1 pass up to 64K context, unlimited context length)
+    int run_base = 0;
+    for (int wb0 = 0; wb0 < n_bid; wb0 += RPART_WIN_BLOCKS) {
+        const int wlim = (n_bid - wb0) < RPART_WIN_BLOCKS ? (n_bid - wb0) : RPART_WIN_BLOCKS;
+        const int words = (wlim + 31) / 32;
+        for (int i = tid; i < words; i += RPART_T) m.u.bits[i] = 0u;
+        __syncthreads();
+        for (int i = tid; i < K_full; i += RPART_T) {
+            const uint64_t k = m.sel[i];
+            if (k == drop_key) continue;
+            if (filter_gt_tail && !(k > tail_key)) continue;
+            const int b = rpart_id(k) - wb0;
+            if (b >= 0 && b < wlim) atomicOr(&m.u.bits[b >> 5], 1u << (b & 31));
+        }
+        __syncthreads();
+        const int per = (words + RPART_T - 1) / RPART_T;
+        const int w0 = tid * per;
+        const int w1 = (w0 + per < words) ? (w0 + per) : words;
+        int c = 0;
+        for (int w = w0; w < w1; ++w) c += __popc(m.u.bits[w]);
+        int win_total = 0;
+        int run = run_base + rpart_excl_scan(c, m.s.scan_w, win_total);
+        for (int w = w0; w < w1; ++w) {
+            uint32_t bm = m.u.bits[w];
+            while (bm != 0u) {
+                const int bit = __ffs((int) bm) - 1;
+                bm &= bm - 1u;
+                const int b = wb0 + w * 32 + bit;
+                int at = run * R;
+                if (cutoff_blk >= 0 && b > cutoff_blk) at -= (R - cutoff_cells);
+                const int nc = (b == cutoff_blk) ? cutoff_cells : R;
+                for (int k = 0; k < nc; ++k) out[at + k] = b * R + k;
+                ++run;
+            }
+        }
+        run_base += win_total;
+        if (wb0 + RPART_WIN_BLOCKS < n_bid) __syncthreads();
+    }
+    if (tail_emit > 0) {
+        const int head = width - tail_emit;
+        for (int k = tid; k < tail_emit; k += RPART_T) out[head + k] = n_bid * R + k;
+    }
+}
+
+bool radix_topk_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_RADIX_TOPK");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
 #endif
 
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -2935,6 +3403,17 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         qsa_block_topk_split(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream)) {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (split): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+    // Partitioned Radix Top-512 (default-ON on CUDA, STRATA_QSA_RADIX_TOPK=0 opt-out): 1 CTA/query (256 threads),
+    // zero extra persistent VRAM, 0-diff exact tie-breaking vs block_topk_kernel across all contexts (4K..524K+).
+    if (!old && radix_topk_on() && s.idx_block == R &&
+        qsa_selection_width(kTopkMaxCells, s) <= RPART_KMAX * R &&
+        cap >= qsa_selection_width(kTopkMaxCells, s)) {
+        block_topk_radix_part_kernel<<<(unsigned) nq, RPART_T, 0, (cudaStream_t) stream>>>(
+            scores, steps, max_blocks, cap, ids);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (radix_part): %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
     }
 #endif

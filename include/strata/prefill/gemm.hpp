@@ -21,6 +21,16 @@ void gemm_set_f16_range(bool on);
 bool gemm_f16_range_read(float max_abs[2], unsigned long long over[2], bool reset);
 
 
+/// One segment for `Gemm::native_multi`: `(ggml_type, W_blocks, Y, N, ldy)` sharing the same `X[T, K]`.
+struct NativeMultiSeg {
+    int ggml_type = 0;
+    const void* W_blocks = nullptr;
+    float* Y = nullptr;
+    int64_t N = 0;
+    int64_t ldy = 0;
+};
+
+
 class Gemm {
 public:
     Gemm() = default;
@@ -84,6 +94,14 @@ public:
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+
+    /// Compute 1..3 native-quantized projections sharing the SAME FP16 activation `X[T, K]` (`beta == 0`).
+    /// When all segments share a q8tc-eligible `ggml_type` (`Q8_0`, `Q4_K`, `Q5_K`, or `Q6_K`), runs one activation
+    /// quantize + one fused multi-segment kernel launch (lifting smaller segments like QSA K/V to 128x128 tiles).
+    /// Cleanly falls back to cached sequential `native()` calls when types differ or on ineligible paths/HIP
+    /// (`STRATA_Q8TC_MULTI=0` disables the fused launch).
+    void native_multi(const uint16_t* X, const NativeMultiSeg* segs, int num_segs, int64_t T, int64_t K,
+                      int64_t ldx = 0);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
