@@ -443,6 +443,7 @@ struct PcieModel {
     double g0_sum = 0, g0_w = 0;                         ///< forgetting-weighted mean of GPU time at n_p == 0
     int ncpu = 0, ngpu = 0, ngpu_p = 0, ngpu0 = 0;       ///< samples in each (ngpu_p: n_p > 0, ngpu0: n_p == 0)
     uint32_t explore = 0;
+    uint32_t explore_all = 0;
     static void mean(double& v, int& n, double x) {   // the first 16 evenly, then 1/20 each
         if (n < 16) v += (x - v) / ++n;
         else v += 0.05 * (x - v);
@@ -450,11 +451,27 @@ struct PcieModel {
     /// One layer's times: the pool's `p` with `n_c` CPU and `n_p` PCIe experts, the GPU's `gpu` (ms).
     void sample(int n_c, int n_p, double p, double gpu) {
         constexpr double lam = 0.995;   // ~200 layers' memory: a few windows
-        if (n_c == 0) mean(p0, np0, p);
-        else {
+        if (p < 0.0 || p > 25.0 || gpu < 0.0 || gpu > 25.0) return;   // ignore OS preemption / page-fault stalls
+        if (n_c == 0) {
+            mean(p0, np0, p);
+            // Keep stale CPU normal equations gently decaying while n_c == 0 so a transient spike cannot lock out CPU forever.
+            if (A[0][0] > 8.0) {
+                constexpr double lam_idle = 0.992;
+                for (int i = 0; i < 3; ++i) {
+                    B[i] *= lam_idle;
+                    for (int j = 0; j < 3; ++j) A[i][j] *= lam_idle;
+                }
+            }
+        } else {
+            double p_use = p;
+            if (ncpu >= 8) {
+                const double pred = a + c * (double) n_c + d * (double) n_p;
+                const double cap = (std::max)(2.0, 5.0 * pred);
+                if (p_use > cap) p_use = cap;
+            }
             const double x[3] = {1.0, (double) n_c, (double) n_p};
             for (int i = 0; i < 3; ++i) {
-                B[i] = lam * B[i] + x[i] * p;
+                B[i] = lam * B[i] + x[i] * p_use;
                 for (int j = 0; j < 3; ++j) A[i][j] = lam * A[i][j] + x[i] * x[j];
             }
             ++ncpu;
@@ -500,7 +517,9 @@ struct PcieModel {
             if (ok) {
                 a = (std::max)(M[0][3] / M[0][0], 0.0);
                 c = (std::max)(M[1][3] / M[1][1], 0.0);
-                d = std::clamp(M[2][3] / M[2][2], 0.0, c);   // a PCIe expert slows the pool at most as one of its own
+                // Cap d <= 0.65*c: physically PCIe BW < 60% of host DDR BW, and allowing d == c flattens
+                // cpu(k) = a + c*(nmiss-k) + d*k across all interior k < nmiss (causing bang-bang 0/nmiss lockout).
+                d = std::clamp(M[2][3] / M[2][2], 0.0, 0.65 * c);
             }
         }
         gpu_fit_pos = false;
@@ -530,20 +549,26 @@ struct PcieModel {
         }
     }
     bool ready() const { return on && ncpu >= 8 && ngpu_p >= 4; }
-    /// The PCIe count for a layer of `nmiss` misses (`fixed`: pcie_num's).  Every 64th layer with a miss that would
-    /// keep them all on one side moves one to the other, so both fits keep seeing both.
-    int pick(int nmiss, int fixed) {
+    /// The PCIe count for a layer of `nmiss` misses (`fixed`: pcie_num's).  When `want_min1` is true (e.g. ADAPT_FETCH
+    /// is active with >= 2 misses), keeps at least 1 miss on the overlapped PCIe lane so hot experts keep admitting
+    /// into VRAM.  Fast-probes `nmiss - 1` every 8th layer when `m == nmiss` so CPU recovery never stalls.
+    int pick(int nmiss, int fixed, bool want_min1 = false) {
         int m = fixed;
+        const int k0 = (want_min1 && nmiss >= 2) ? 1 : 0;
         if (ready()) {
             double best = 1e300;
-            for (int k = 0; k <= nmiss; ++k) {
+            for (int k = k0; k <= nmiss; ++k) {
                 const double cpu = nmiss - k > 0 ? a + c * (nmiss - k) + d * k : p0;
                 const double gpu = k == 0 ? g0 : (gpu_fit_pos ? (std::max)(g0, g1 + g * k) : g0 + g * k);
                 const double t = (std::max)(gpu, cpu);
                 if (t < best - 1e-6) { best = t; m = k; }
             }
+        } else if (m < k0) {
+            m = k0;
         }
-        if (on && nmiss >= 1 && (++explore & 63u) == 0) {
+        if (on && nmiss >= 2 && m == nmiss && (++explore_all & 7u) == 0) {
+            m = nmiss - 1;
+        } else if (on && nmiss >= 1 && (++explore & 63u) == 0) {
             if (m == 0) m = 1;
             else if (m == nmiss) m = nmiss - 1;
             else if (!gpu_fit_pos && m == 1 && nmiss >= 2) m = 2;

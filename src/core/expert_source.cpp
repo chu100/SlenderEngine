@@ -6694,9 +6694,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             fixed = std::clamp((acc + 128) >> 8, 0, nmiss);
             d.pcie_err = std::clamp(acc - fixed * 256, -128, 127);
         }
-        int m = pcie_ok ? d.pcie_model.pick(nmiss, fixed) : 0;
         // STRATA_PCIE_MIN1 (default ON on CUDA, opt-out =0): with >= 2 misses give the PCIe lane at least one miss
-        // so it runs in parallel with the CPU pool.  It only flies if a pinned miss exists below.
+        // so it runs in parallel with the CPU pool and keeps STRATA_ADAPT_FETCH admitting hot experts into VRAM.
+        // It only flies if a pinned miss exists below.
         static const bool pcie_min1 = [] {
             const char* v = std::getenv("STRATA_PCIE_MIN1");
 #if !defined(STRATA_USE_HIP)
@@ -6705,7 +6705,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return v != nullptr && std::atoi(v) != 0;
 #endif
         }();
-        if (pcie_min1 && pcie_ok && d.pcie_num > 0 && !d.pcie_model.ready() && m < 1 && nmiss >= 2) m = 1;
+        const bool want_min1 = pcie_min1 && pcie_ok && nmiss >= 2 &&
+                               (d.fetch_can(d.layers) || (d.pcie_num > 0 && !d.pcie_model.ready()));
+        int m = pcie_ok ? d.pcie_model.pick(nmiss, fixed, want_min1) : 0;
+        if (want_min1 && m < 1) m = 1;
         int groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];

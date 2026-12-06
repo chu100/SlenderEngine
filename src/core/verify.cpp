@@ -5121,6 +5121,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
         }
+        // Measure CPU pool latency BEFORE fallback PLE completion on layer 0 so PLE I/O never contaminates PcieModel!
+        const double pool_ms_layer = ms_since(b);
         // Fallback PLE completion for ple_p2p_on_ (async P2P copy running in parallel with Layer 0) or lb_ > 0.
         if (k == 0 && do_ple && !ple_done) {
             const Clock::time_point tp = Clock::now();
@@ -5136,9 +5138,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ple_done = true;
         }
         if (!(test_stall && k + 1 == steps)) *flag = want;
-        if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
+        if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = pool_ms_layer;
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        ms_pool += pool_ms_layer;
     }
     }
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
