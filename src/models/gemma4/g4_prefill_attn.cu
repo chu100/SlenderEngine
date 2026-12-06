@@ -149,6 +149,27 @@ __device__ __forceinline__ uint4 pack8_f32_to_f16(const float v[8]) {
                       *reinterpret_cast<const unsigned*>(&h3));
 }
 
+/// Load 2 consecutive elements at dim `d` (even, `0..254`) of a 256-dim typed KV slice in exact FP32.
+template <KvType T>
+__device__ __forceinline__ float2 kv_load_2_f32(const uint8_t* __restrict__ slice_ptr, int d) {
+    if constexpr (T == KvType::F32) {
+        return *reinterpret_cast<const float2*>(slice_ptr + (size_t) d * 4u);
+    } else if constexpr (T == KvType::F16) {
+        return __half22float2(*reinterpret_cast<const __half2*>(slice_ptr + (size_t) d * 2u));
+    } else if constexpr (T == KvType::Fp8) {
+        const uint16_t raw = *reinterpret_cast<const uint16_t*>(slice_ptr + (size_t) d);
+        const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) raw, __NV_E4M3);
+        return __half22float2(__half2(hr));
+    } else {
+        const int blk = d >> 5;
+        const int off = d & 31;
+        const uint8_t* bp = slice_ptr + (size_t) blk * kQ8BlockBytes;
+        const float scale = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(bp)));
+        const uint16_t q01 = *reinterpret_cast<const uint16_t*>(bp + 2u + (size_t) off);
+        return make_float2(scale * (float) (int8_t) (q01 & 0xffu), scale * (float) (int8_t) (q01 >> 8));
+    }
+}
+
 /// Load 8 elements at group index `c` (dims `8*c .. 8*c + 7`) of one typed KV row and return packed FP16 `uint4`.
 template <KvType T>
 __device__ __forceinline__ uint4 kv_load_8_as_f16(const uint8_t* __restrict__ row_ptr, int c) {
@@ -524,9 +545,13 @@ static_assert(Fa2Cfg<512, 4, 4>::kSmemBytes <= 96u * 1024u, "HD=512 FA2 SMEM mus
 struct Fa2Args {
     G4KvLayer kv;
     const __half* q16;
-    const __half* k16;   // k16_buf ([n_kv][pos0+n_tok][HD]) for k_eq_v, or k16_chunk ([n_kv][n_tok][HD]) for SWA
+    const __half* k16;   // k16_buf ([n_kv][pos0+n_tok][HD]) for k_eq_v (or nullptr when fused), or k16_chunk for SWA
     const __half* v16;   // v16_chunk ([n_kv][n_tok][HD]) for SWA, nullptr for k_eq_v
     float* att_out;
+    const float* k_norm;     // non-null for fused on-the-fly k_eq_v K = rope(V * k_norm)
+    const float2* rope_lo;
+    const float2* rope_hi;
+    int rope_pairs;
     int n_tok;
     int pos0;
     int H;
@@ -592,7 +617,7 @@ __device__ __forceinline__ float quad_sum(float v) {
     return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
-template <int HD, int RG, int NS, KvType T, bool KEQV>
+template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false>
 __global__ void __launch_bounds__(Fa2Cfg<HD, RG, NS>::kThreads, (HD == 256 ? 2 : 1))
 k_prefill_attn_fa2(const Fa2Args a) {
     using C = Fa2Cfg<HD, RG, NS>;
@@ -658,7 +683,73 @@ k_prefill_attn_fa2(const Fa2Args a) {
         __half* vt = kt + (size_t) kKeys * (size_t) C::kLd;
         constexpr int kPerMat = kKeys * kChunksPerRow;
 
-        if constexpr (KEQV) {
+        if constexpr (FUSED_KEQV && KEQV && HD == 512) {
+            // Fused on-the-fly global k_eq_v (HD=512, 512 threads = 16 warps = 1 warp per key row):
+            // 1 coalesced read of `kv.v` produces BOTH `vt` and `kt = rope(V * k_norm)` (0-ULP identical to
+            // `k_prefill_derive_k16_512`), eliminating `d_k16_full` (100-300 MiB VRAM) and O(N^2) re-derivation!
+            // Processes 2 dims per iteration to keep temporary live regs minimal (0 bytes local spill).
+            const int j = tid >> 5;
+            const int ln = tid & 31;
+            const int key = tile * kKeys + j;
+            const bool ok = (key >= kmin && key <= kmax);
+            const int d0 = ln * 8;
+            __half* vt_lo = vt + (size_t) j * (size_t) C::kLd + d0;
+            __half* vt_hi = vt_lo + 256;
+            __half* kt_lo = kt + (size_t) j * (size_t) C::kLd + d0;
+            __half* kt_hi = kt_lo + 256;
+            if (ok) {
+                const int cell = a.kv.ring ? (key % a.kv.cap) : key;
+                const size_t row_idx = (size_t) h * (size_t) a.kv.cap + (size_t) cell;
+                constexpr size_t kHalfBytes = kv_slice256_bytes<T>();
+                const uint8_t* row_ptr = reinterpret_cast<const uint8_t*>(a.kv.v) + row_idx * (2u * kHalfBytes);
+
+                const bool do_rope = (a.rope_lo != nullptr && a.rope_hi != nullptr && d0 < a.rope_pairs);
+                __half2* vt_lo2 = reinterpret_cast<__half2*>(vt_lo);
+                __half2* vt_hi2 = reinterpret_cast<__half2*>(vt_hi);
+                __half2* kt_lo2 = reinterpret_cast<__half2*>(kt_lo);
+                __half2* kt_hi2 = reinterpret_cast<__half2*>(kt_hi);
+#pragma unroll 1
+                for (int q = 0; q < 4; ++q) {
+                    const int d = d0 + q * 2;
+                    const float2 f_lo = kv_load_2_f32<T>(row_ptr, d);
+                    const float2 f_hi = kv_load_2_f32<T>(row_ptr + kHalfBytes, d);
+                    vt_lo2[q] = __floats2half2_rn(f_lo.x, f_lo.y);
+                    vt_hi2[q] = __floats2half2_rn(f_hi.x, f_hi.y);
+                    const float2 kn_lo = *reinterpret_cast<const float2*>(a.k_norm + d);
+                    const float2 kn_hi = *reinterpret_cast<const float2*>(a.k_norm + 256 + d);
+                    float a0 = f_lo.x * kn_lo.x;
+                    float a1 = f_lo.y * kn_lo.y;
+                    float b0 = f_hi.x * kn_hi.x;
+                    float b1 = f_hi.y * kn_hi.y;
+                    if (do_rope) {
+                        if (d < a.rope_pairs) {
+                            float cs, sn;
+                            rope_cs(a.rope_lo, a.rope_hi, a.rope_pairs, key, d, cs, sn);
+                            const float ka = fmaf(a0, cs, -b0 * sn);
+                            const float kb = fmaf(a0, sn,  b0 * cs);
+                            a0 = ka;
+                            b0 = kb;
+                        }
+                        if (d + 1 < a.rope_pairs) {
+                            float cs, sn;
+                            rope_cs(a.rope_lo, a.rope_hi, a.rope_pairs, key, d + 1, cs, sn);
+                            const float ka = fmaf(a1, cs, -b1 * sn);
+                            const float kb = fmaf(a1, sn,  b1 * cs);
+                            a1 = ka;
+                            b1 = kb;
+                        }
+                    }
+                    kt_lo2[q] = __floats2half2_rn(a0, a1);
+                    kt_hi2[q] = __floats2half2_rn(b0, b1);
+                }
+            } else {
+                const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(vt_lo) = z4;
+                *reinterpret_cast<uint4*>(vt_hi) = z4;
+                *reinterpret_cast<uint4*>(kt_lo) = z4;
+                *reinterpret_cast<uint4*>(kt_hi) = z4;
+            }
+        } else if constexpr (KEQV) {
             // Global k_eq_v: K is always contiguous FP16 in `a.k16` ([n_kv][n_total][HD]); V is in `a.kv.v`.
             if constexpr (T == KvType::F16) {
 #pragma unroll 1
@@ -763,17 +854,17 @@ k_prefill_attn_fa2(const Fa2Args a) {
 
     // Prologue: prime stage 0
     stage_tile(t0, 0);
-    cp_commit();
+    if constexpr (!FUSED_KEQV) cp_commit();
 
     for (int tile = t0; tile <= t1; ++tile) {
         const int buf = (tile - t0) & 1;
-        cp_wait_0();
+        if constexpr (!FUSED_KEQV) cp_wait_0();
         __syncthreads();
 
         // Prefetch next tile into `buf ^ 1` while computing MMA on `buf` (1 __syncthreads() per tile).
         if (tile < t1) {
             stage_tile(tile + 1, buf ^ 1);
-            cp_commit();
+            if constexpr (!FUSED_KEQV) cp_commit();
         }
 
         const __half* Kt = sm_tiles + (size_t) buf * 2u * (size_t) kKeys * (size_t) C::kLd;
@@ -879,12 +970,12 @@ k_prefill_attn_fa2(const Fa2Args a) {
 
 #else
 
-template <int HD, int RG, int NS, KvType T, bool KEQV>
+template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false>
 __global__ void k_prefill_attn_fa2(const Fa2Args) {}
 
 #endif
 
-template <int HD, int RG, int NS, KvType T, bool KEQV>
+template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false>
 void launch_fa2_typed(const Fa2Args& a, cudaStream_t st) {
     using C = Fa2Cfg<HD, RG, NS>;
     const int G = a.H / a.kv.n_kv;
@@ -896,22 +987,22 @@ void launch_fa2_typed(const Fa2Args& a, cudaStream_t st) {
     G4PF_CK(cudaGetDevice(&dev));
     if (sized_dev != dev) {
         if constexpr (C::kSmemBytes > 48u * 1024u) {
-            G4PF_CK(cudaFuncSetAttribute(k_prefill_attn_fa2<HD, RG, NS, T, KEQV>,
+            G4PF_CK(cudaFuncSetAttribute(k_prefill_attn_fa2<HD, RG, NS, T, KEQV, FUSED_KEQV>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::kSmemBytes));
         }
         sized_dev = dev;
     }
-    k_prefill_attn_fa2<HD, RG, NS, T, KEQV><<<grid, C::kThreads, C::kSmemBytes, st>>>(a);
+    k_prefill_attn_fa2<HD, RG, NS, T, KEQV, FUSED_KEQV><<<grid, C::kThreads, C::kSmemBytes, st>>>(a);
     G4PF_CK(cudaGetLastError());
 }
 
-template <int HD, int RG, int NS, bool KEQV>
+template <int HD, int RG, int NS, bool KEQV, bool FUSED_KEQV = false>
 void dispatch_fa2_kvtype(const Fa2Args& a, cudaStream_t st) {
     switch (a.kv.type) {
-    case KvType::F32:  launch_fa2_typed<HD, RG, NS, KvType::F32,  KEQV>(a, st); break;
-    case KvType::F16:  launch_fa2_typed<HD, RG, NS, KvType::F16,  KEQV>(a, st); break;
-    case KvType::Fp8:  launch_fa2_typed<HD, RG, NS, KvType::Fp8,  KEQV>(a, st); break;
-    case KvType::Q8_0: launch_fa2_typed<HD, RG, NS, KvType::Q8_0, KEQV>(a, st); break;
+    case KvType::F32:  launch_fa2_typed<HD, RG, NS, KvType::F32,  KEQV, FUSED_KEQV>(a, st); break;
+    case KvType::F16:  launch_fa2_typed<HD, RG, NS, KvType::F16,  KEQV, FUSED_KEQV>(a, st); break;
+    case KvType::Fp8:  launch_fa2_typed<HD, RG, NS, KvType::Fp8,  KEQV, FUSED_KEQV>(a, st); break;
+    case KvType::Q8_0: launch_fa2_typed<HD, RG, NS, KvType::Q8_0, KEQV, FUSED_KEQV>(a, st); break;
     }
 }
 
@@ -1027,7 +1118,7 @@ void prefill_kv_commit_swa(const G4KvLayer& kv, const void* k16_chunk, const voi
                            int n_tok, int pos0, void* stream) {
     if (n_tok <= 0 || kv.cap <= 0 || kv.n_kv <= 0) return;
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
-    const int n_copy = std::min(n_tok, kv.cap);
+    const int n_copy = (std::min)(n_tok, kv.cap);
     const int t_start = n_tok - n_copy;
     const dim3 grid((unsigned) n_copy, (unsigned) kv.n_kv);
     const __half* k16 = reinterpret_cast<const __half*>(k16_chunk);
@@ -1044,7 +1135,9 @@ void prefill_kv_commit_swa(const G4KvLayer& kv, const void* k16_chunk, const voi
 
 void prefill_attn_fa2(const G4KvLayer& kv, const void* q16, const void* k16_all_or_chunk, const void* v16_chunk,
                       float* att_out, int n_tok, int pos0, int H, int D, int window, bool swa, bool k_eq_v,
-                      void* stream) {
+                      void* stream,
+                      const float* k_norm,
+                      const float2* rope_lo, const float2* rope_hi, int rope_pairs) {
     if (n_tok <= 0) return;
     if ((D != 256 && D != 512) || kv.n_kv <= 0 || H % kv.n_kv != 0) {
         std::fprintf(stderr, "g4_prefill: unsupported FA2 shape (H=%d, n_kv=%d, D=%d)\n", H, kv.n_kv, D);
@@ -1058,6 +1151,10 @@ void prefill_attn_fa2(const G4KvLayer& kv, const void* q16, const void* k16_all_
     a.k16 = reinterpret_cast<const __half*>(k16_all_or_chunk);
     a.v16 = reinterpret_cast<const __half*>(v16_chunk);
     a.att_out = att_out;
+    a.k_norm = k_norm;
+    a.rope_lo = rope_lo;
+    a.rope_hi = rope_hi;
+    a.rope_pairs = rope_pairs;
     a.n_tok = n_tok;
     a.pos0 = pos0;
     a.H = H;
@@ -1068,8 +1165,15 @@ void prefill_attn_fa2(const G4KvLayer& kv, const void* q16, const void* k16_all_
         if (k_eq_v) dispatch_fa2_kvtype<256, 4, 2, true>(a, st);
         else        dispatch_fa2_kvtype<256, 4, 2, false>(a, st);
     } else {
-        if (k_eq_v) dispatch_fa2_kvtype<512, 4, 4, true>(a, st);
-        else        dispatch_fa2_kvtype<512, 4, 4, false>(a, st);
+        if (k_eq_v) {
+            if (k16_all_or_chunk == nullptr && k_norm != nullptr) {
+                dispatch_fa2_kvtype<512, 4, 4, true, true>(a, st);
+            } else {
+                dispatch_fa2_kvtype<512, 4, 4, true, false>(a, st);
+            }
+        } else {
+            dispatch_fa2_kvtype<512, 4, 4, false>(a, st);
+        }
     }
 
     // Complete deferred SWA ring commit after FA2 has finished reading live past ring slots.

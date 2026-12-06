@@ -96,7 +96,7 @@ struct G4RopeTab {
     int n_hi = 0;
 };
 
-inline constexpr int kMaxFlashSplits = 64;
+inline constexpr int kMaxFlashSplits = 128;
 
 /// Build 2-table cos/sin RoPE lookup tables on host in FP64 and upload to device (~0.4-1.9 MiB total).
 G4RopeTab rope_tab_build(const G4Rope& rope, int ctx);

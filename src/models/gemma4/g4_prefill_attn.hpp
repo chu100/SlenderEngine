@@ -63,7 +63,8 @@ void prefill_kv_commit_swa(const G4KvLayer& kv, const void* k16_chunk, const voi
 ///
 /// Layouts:
 ///   - `q16`:              [n_tok][H][D] __half
-///   - `k16_all_or_chunk`: for `k_eq_v == true`, `[HKV][pos0 + n_tok][D] __half` (`k16_buf` from `prefill_derive_k16`);
+///   - `k16_all_or_chunk`: for `k_eq_v == true`, either `[HKV][pos0 + n_tok][D] __half` (`k16_buf` from `prefill_derive_k16`)
+///                         OR `nullptr` when `k_norm != nullptr` (fused on-the-fly `K = rope(V * k_norm)`, zero extra VRAM);
 ///                         for `k_eq_v == false`, `[HKV][n_tok][D] __half` (`k16_chunk` from `prefill_qkv_prep`, or nullptr)
 ///   - `v16_chunk`:        for `k_eq_v == false`, `[HKV][n_tok][D] __half` (`v16_chunk` from `prefill_qkv_prep`, or nullptr);
 ///                         ignored when `k_eq_v == true` (V is read directly from `kv.v`)
@@ -72,6 +73,8 @@ void prefill_kv_commit_swa(const G4KvLayer& kv, const void* k16_chunk, const voi
 /// Schedules longest causal tiles first across KV heads to eliminate tail waves on both 60-SM sm_89 and 36-SM sm_120.
 void prefill_attn_fa2(const G4KvLayer& kv, const void* q16, const void* k16_all_or_chunk, const void* v16_chunk,
                       float* att_out, int n_tok, int pos0, int H, int D, int window, bool swa, bool k_eq_v,
-                      void* stream);
+                      void* stream,
+                      const float* k_norm = nullptr,
+                      const float2* rope_lo = nullptr, const float2* rope_hi = nullptr, int rope_pairs = 0);
 
 }  // namespace strata::models::gemma4::gpu

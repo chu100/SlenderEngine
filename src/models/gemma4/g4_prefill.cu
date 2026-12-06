@@ -551,6 +551,11 @@ __global__ void k_batch_geglu_f16(const float* __restrict__ gu, __half* __restri
     h16[idx] = __float2half_rn(gelu_tanh(row[k]) * row[(size_t) FE + k]);
 }
 
+__global__ void k_iota_sub(int32_t* __restrict__ dst, int n) {
+    const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (i < n) dst[i] = i;
+}
+
 /// Weighted scatter-add of expert outputs `dm[nr, N]` into `my[T, N]`.
 __global__ void k_scatter_add_weighted(const float* __restrict__ dm, const int32_t* __restrict__ src_tok,
                                        const float* __restrict__ row_wt, float* __restrict__ my,
@@ -626,30 +631,31 @@ __global__ void k_batch_post_moe_combine(
 
 struct ArenaLayout {
     int chunk_T = 0;
+    int sub_T = 0;
     int group_cap = 0;
     size_t ws_bytes = 0;
     int64_t dequant_elems = 0;
     size_t total_bytes = 0;
 
-    // Persistent across chunk
-    size_t off_x = 0, off_x1 = 0, off_dy = 0, off_he = 0, off_rt_my = 0;
+    // Persistent across chunk (`d_x` is reused in-place for router `rt` and MoE accumulator `my`)
+    size_t off_x = 0, off_x1 = 0, off_dy = 0, off_he = 0;
     size_t off_k16_full = 0;
     size_t off_cublas_ws = 0;
     size_t off_dequant = 0;
     // Metadata
     size_t off_toks = 0, off_rl = 0, off_ids = 0, off_wts = 0;
     size_t off_counts = 0, off_offsets = 0, off_src_tok = 0, off_slot = 0, off_row_wt = 0;
-    size_t off_inv_order = 0, off_bounds = 0, off_ident = 0;
+    size_t off_inv_order = 0, off_bounds = 0, off_ident = 0, off_gu_ids = 0;
     size_t max_bounds_ints = 0;
 
     // Shared phase arena base & sub-offsets (relative to `off_phase`)
     size_t off_phase = 0;
-    // Phase A (Attention)
+    // Phase A (Attention, sized to `sub_T`)
     size_t a_q = 0, a_k = 0, a_v = 0, a_att = 0, a_q16 = 0, a_k16_chunk = 0, a_v16_chunk = 0;
     size_t a_h16 = 0, a_h32 = 0, a_att16 = 0, a_y = 0;
-    // Phase B (Dense FFN)
+    // Phase B (Dense FFN, sized to `sub_T`)
     size_t b_h16 = 0, b_h32 = 0, b_dg = 0, b_du = 0, b_dh16 = 0, b_dh32 = 0;
-    // Phase C (MoE - MMQ)
+    // Phase C (MoE - MMQ, sized to `chunk_T` / `group_cap`)
     size_t c_xq = 0, c_grp_gu = 0, c_grp_d = 0, c_gu = 0, c_h = 0, c_hq = 0, c_dm = 0;
     // Phase C (MoE - FP16 fallback)
     size_t c_xs16 = 0, c_gu1 = 0, c_h16_1 = 0, c_dm1 = 0;
@@ -666,20 +672,22 @@ struct ActiveExpert {
 ArenaLayout plan_layout(const G4PrefillModelView& mv, int chunk_T, int total_ctx_need,
                         int max_kv_global, int max_kv_d, int max_kv_non_keqv, int max_hd_non_keqv,
                         size_t max_gu_bytes, size_t max_d_bytes,
-                        bool has_keqv, bool any_mmq, bool any_f16_moe,
+                        bool has_keqv, bool fused_keqv, bool any_mmq, bool any_f16_moe,
                         bool any_qkv_f32, bool any_ffn_gu_f32, bool any_ffn_dn_f32, bool any_bf16_dense,
                         size_t ws_bytes, int64_t dequant_elems) {
     ArenaLayout L{};
     L.chunk_T = chunk_T;
-    L.group_cap = std::min(chunk_T * mv.top_k, std::max(chunk_T, 1024));
+    L.sub_T = (std::min)(chunk_T, 1024);
+    L.group_cap = (std::min)(chunk_T * mv.top_k, (std::max)(chunk_T, 1024));
     L.ws_bytes = ws_bytes;
     L.dequant_elems = dequant_elems;
 
+    const int sub_T = L.sub_T;
     const int N = mv.N;
     const int K = mv.top_k;
     const int E = mv.n_expert;
     const int FE = mv.n_ff_exp;
-    const int hd_max = std::max(mv.hd_full, mv.hd_swa);
+    const int hd_max = (std::max)(mv.hd_full, mv.hd_swa);
     const int HDQ = mv.n_head * hd_max;
     const size_t n_pairs = (size_t) chunk_T * (size_t) K;
 
@@ -690,15 +698,14 @@ ArenaLayout plan_layout(const G4PrefillModelView& mv, int chunk_T, int total_ctx
         return r;
     };
 
-    // 1. Persistent chunk tensors
+    // 1. Persistent chunk tensors (4 buffers: `d_x` is reused in-place for router `rt` and MoE `my`)
     const size_t tn_f32 = (size_t) chunk_T * (size_t) N * sizeof(float);
     L.off_x = alloc(tn_f32);
     L.off_x1 = alloc(tn_f32);
     L.off_dy = alloc(tn_f32);
     L.off_he = alloc(tn_f32);
-    L.off_rt_my = alloc(tn_f32);
 
-    if (has_keqv && max_kv_global > 0 && total_ctx_need > 0) {
+    if (has_keqv && !fused_keqv && max_kv_global > 0 && total_ctx_need > 0) {
         L.off_k16_full = alloc((size_t) max_kv_global * (size_t) total_ctx_need * (size_t) mv.hd_full * sizeof(__half));
     }
     L.off_cublas_ws = alloc(ws_bytes);
@@ -717,67 +724,70 @@ ArenaLayout plan_layout(const G4PrefillModelView& mv, int chunk_T, int total_ctx
     L.off_inv_order = alloc((size_t) mv.n_layers * (size_t) E * sizeof(int32_t));
     L.max_bounds_ints = (size_t) (4 * (E + 1) + 256);
     L.off_bounds = alloc(L.max_bounds_ints * sizeof(int32_t));
-    L.off_ident = alloc(n_pairs * sizeof(int32_t));
+    L.off_ident = alloc((size_t) L.group_cap * sizeof(int32_t));
+    L.off_gu_ids = alloc(n_pairs * sizeof(int32_t));
 
     // 3. Shared Phase Arena
     L.off_phase = cur;
 
-    // ---- Phase B (Dense FFN) offsets first so Phase A `a_y` stays strictly disjoint from `b_h16`
+    // ---- Phase B (Dense FFN, sized to `sub_T`)
+    const size_t sub_y_bytes = align_up((size_t) sub_T * (size_t) N * sizeof(float));
+    const size_t sub_h16_bytes = align_up((size_t) sub_T * (size_t) N * sizeof(__half));
     size_t pb = 0;
     L.b_h16 = pb;
-    pb += align_up((size_t) chunk_T * (size_t) N * sizeof(__half));
+    pb += sub_h16_bytes;
     L.b_dg = pb;
-    pb += align_up((size_t) chunk_T * (size_t) mv.n_ff * sizeof(float));
+    pb += align_up((size_t) sub_T * (size_t) mv.n_ff * sizeof(float));
     L.b_du = pb;
-    pb += align_up((size_t) chunk_T * (size_t) mv.n_ff * sizeof(float));
+    pb += align_up((size_t) sub_T * (size_t) mv.n_ff * sizeof(float));
     L.b_dh16 = pb;
-    pb += align_up((size_t) chunk_T * (size_t) mv.n_ff * sizeof(__half));
+    pb += align_up((size_t) sub_T * (size_t) mv.n_ff * sizeof(__half));
     if (any_ffn_dn_f32) {
         L.b_dh32 = pb;
-        pb += align_up((size_t) chunk_T * (size_t) mv.n_ff * sizeof(float));
+        pb += align_up((size_t) sub_T * (size_t) mv.n_ff * sizeof(float));
     }
 
-    // ---- Phase A (Attention)
-    const size_t q_bytes = align_up((size_t) chunk_T * (size_t) HDQ * sizeof(float));
-    const size_t kv_bytes = align_up((size_t) chunk_T * (size_t) max_kv_d * sizeof(float));
-    const size_t att16_bytes = align_up((size_t) chunk_T * (size_t) HDQ * sizeof(__half));
-    const size_t h16_bytes = align_up((size_t) chunk_T * (size_t) N * sizeof(__half));
-    const size_t y_bytes = align_up(tn_f32);
+    // ---- Phase A (Attention, sized to `sub_T`, compact lifetime-disjoint overlay):
+    //   Steps 1-2: `a_h16`/`a_h32` at [q+2kv, ...) -> `a_q, a_k, a_v` at [0, q+2kv)
+    //   Step 3a:   `a_q, a_k, a_v` [0, q+2kv) -> `a_q16, a_k16_chunk, a_v16_chunk` at [q+2kv, ...)
+    //   Step 3b:   `a_q16, a_k16_chunk, a_v16_chunk` [q+2kv, ...) -> `a_att` at [0, q)
+    //   Step 4:    `a_att` [0, q) -> `a_att16` [q, q+att16) -> `a_y` [max(q+att16, h16), ...)
+    //   Step 5:    `a_y` -> `b_h16` [0, h16) (+ optional `b_h32` strictly after `a_y`)
+    const size_t q_bytes = align_up((size_t) sub_T * (size_t) HDQ * sizeof(float));
+    const size_t kv_bytes = align_up((size_t) sub_T * (size_t) max_kv_d * sizeof(float));
+    const size_t att16_bytes = align_up((size_t) sub_T * (size_t) HDQ * sizeof(__half));
+    const size_t qkv_end = q_bytes + 2u * kv_bytes;
 
     L.a_q = 0;
     L.a_k = q_bytes;
     L.a_v = L.a_k + kv_bytes;
-    // Step 4 (`att -> att16 -> y`) and Step 5 (`y -> x1, b_h16, rt, he`):
-    // `a_att16` starts at 0, `b_h16` starts at 0; `a_y` starts strictly after both `a_att16` and `b_h16`.
-    L.a_att16 = 0;
-    L.a_y = std::max(att16_bytes, h16_bytes);
-    size_t pa = std::max(L.a_v + kv_bytes, L.a_y + y_bytes);
-    // Optional `b_h32` placed strictly after `a_y` so Step 5 can write `b_h32` while reading `a_y`.
+    L.a_att = 0;
+    L.a_att16 = q_bytes;
+    L.a_y = (std::max)(q_bytes + att16_bytes, sub_h16_bytes);
     if (any_ffn_gu_f32) {
-        L.b_h32 = std::max(pb, L.a_y + y_bytes);
-        pb = L.b_h32 + align_up(tn_f32);
+        L.b_h32 = (std::max)(pb, L.a_y + sub_y_bytes);
+        pb = L.b_h32 + sub_y_bytes;
     }
-    // `a_att` starts after `a_q/a_k/a_v` and after `a_y`. `a_h16`/`a_h32` alias `a_att` before FA2 runs.
-    L.a_att = pa;
-    L.a_h16 = L.a_att;
-    size_t h_need = h16_bytes;
+
+    L.a_h16 = qkv_end;
+    size_t h_end = qkv_end + sub_h16_bytes;
     if (any_qkv_f32) {
-        L.a_h32 = L.a_att + h16_bytes;
-        h_need += align_up(tn_f32);
+        L.a_h32 = h_end;
+        h_end += sub_y_bytes;
     }
-    pa += std::max(q_bytes, h_need);
-    L.a_q16 = pa;
-    pa += att16_bytes;
+    L.a_q16 = qkv_end;
+    size_t pa_kv16 = L.a_q16 + att16_bytes;
     const size_t chunk_kv16 = (max_kv_non_keqv > 0 && max_hd_non_keqv > 0)
-                                  ? align_up((size_t) max_kv_non_keqv * (size_t) chunk_T *
+                                  ? align_up((size_t) max_kv_non_keqv * (size_t) sub_T *
                                              (size_t) max_hd_non_keqv * sizeof(__half))
                                   : 0u;
-    L.a_k16_chunk = pa;
-    pa += chunk_kv16;
-    L.a_v16_chunk = pa;
-    pa += chunk_kv16;
+    L.a_k16_chunk = pa_kv16;
+    pa_kv16 += chunk_kv16;
+    L.a_v16_chunk = pa_kv16;
+    pa_kv16 += chunk_kv16;
+    const size_t pa = (std::max)((std::max)(L.a_y + sub_y_bytes, h_end), pa_kv16);
 
-    // ---- Phase C (MoE - MMQ)
+    // ---- Phase C (MoE - MMQ): `c_gu` sized to `group_cap` (8x smaller than `n_pairs`!), `c_dm` aliases dead `c_gu+c_h`
     size_t pc_mmq = 0;
     if (any_mmq) {
         L.c_xq = pc_mmq;
@@ -786,14 +796,15 @@ ArenaLayout plan_layout(const G4PrefillModelView& mv, int chunk_T, int total_ctx
         pc_mmq += align_up((size_t) kMmqGroup * max_gu_bytes + kMmqTail);
         L.c_grp_d = pc_mmq;
         pc_mmq += align_up((size_t) kMmqGroup * max_d_bytes + kMmqTail);
-        L.c_gu = pc_mmq;
-        pc_mmq += align_up(n_pairs * (size_t) (2 * FE) * sizeof(float));
-        L.c_h = pc_mmq;
-        pc_mmq += align_up((size_t) L.group_cap * (size_t) FE * sizeof(float));
         L.c_hq = pc_mmq;
         pc_mmq += align_up(strata::prefill::mmq::q8_bytes((int64_t) L.group_cap, FE));
+        const size_t gu_buf_bytes = align_up((size_t) L.group_cap * (size_t) (2 * FE) * sizeof(float));
+        const size_t h_buf_bytes = align_up((size_t) L.group_cap * (size_t) FE * sizeof(float));
+        const size_t dm_buf_bytes = align_up((size_t) L.group_cap * (size_t) N * sizeof(float));
+        L.c_gu = pc_mmq;
+        L.c_h = pc_mmq + gu_buf_bytes;
         L.c_dm = pc_mmq;
-        pc_mmq += align_up((size_t) L.group_cap * (size_t) N * sizeof(float));
+        pc_mmq += (std::max)(gu_buf_bytes + h_buf_bytes, dm_buf_bytes);
     }
 
     // ---- Phase C (MoE - FP16 TC fallback)
@@ -809,12 +820,12 @@ ArenaLayout plan_layout(const G4PrefillModelView& mv, int chunk_T, int total_ctx
         pc_f16 += align_up(tn_f32);
     }
 
-    size_t phase_bytes = std::max(std::max(pa, pb), std::max(pc_mmq, pc_f16));
+    size_t phase_bytes = (std::max)((std::max)(pa, pb), (std::max)(pc_mmq, pc_f16));
     if (any_bf16_dense) {
         // Place BF16 conversion buffer at end of phase arena so it never aliases any live tensor.
-        const int max_k = std::max(std::max(N, mv.n_ff), HDQ);
+        const int max_k = (std::max)((std::max)(N, mv.n_ff), HDQ);
         L.bf16_tmp = phase_bytes;
-        phase_bytes += align_up((size_t) chunk_T * (size_t) max_k * sizeof(uint16_t));
+        phase_bytes += align_up((size_t) sub_T * (size_t) max_k * sizeof(uint16_t));
     }
 
     cur += phase_bytes;
@@ -1039,13 +1050,13 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
         const int hkv = mv.n_kv[l];
         const int d = sw ? mv.hd_swa : mv.hd_full;
         const bool k_eq_v = (mv.wv[l].d == nullptr);
-        max_kv_d = std::max(max_kv_d, hkv * d);
+        max_kv_d = (std::max)(max_kv_d, hkv * d);
         if (k_eq_v) {
             has_keqv = true;
-            max_kv_global = std::max(max_kv_global, hkv);
+            max_kv_global = (std::max)(max_kv_global, hkv);
         } else {
-            max_kv_non_keqv = std::max(max_kv_non_keqv, hkv);
-            max_hd_non_keqv = std::max(max_hd_non_keqv, d);
+            max_kv_non_keqv = (std::max)(max_kv_non_keqv, hkv);
+            max_hd_non_keqv = (std::max)(max_hd_non_keqv, d);
         }
 
         const int gt = mv.gu_type[l];
@@ -1057,8 +1068,8 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
         layer_down_off[(size_t) l] = (mv.tier == nullptr && mv.gate_up && mv.down && mv.down[l].d >= mv.gate_up[l].d)
                                          ? (size_t) (mv.down[l].d - mv.gate_up[l].d)
                                          : align_up(gub, 256);
-        max_gu_bytes = std::max(max_gu_bytes, gub);
-        max_d_bytes = std::max(max_d_bytes, db);
+        max_gu_bytes = (std::max)(max_gu_bytes, gub);
+        max_d_bytes = (std::max)(max_d_bytes, db);
 
         const bool ok_mmq = strata::prefill::mmq::built() &&
                             strata::prefill::mmq::fits(gt, 2 * FE) &&
@@ -1088,12 +1099,23 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
 
     // G4Tier packs resident experts down to ~reserve_bytes (typically 1024 MiB) free. Keep a hard safety floor
     // free *during* transient prefill so the driver never spills; full reserve_bytes is restored on release().
-    const size_t safety_floor =
-        std::min<size_t>(256ull << 20, std::max<size_t>(reserve_bytes / 4u, 128ull << 20));
+    const size_t floor_min = (size_t) (128ull << 20);
+    const size_t floor_max = (size_t) (256ull << 20);
+    const size_t safety_floor = (std::min)(floor_max, (std::max)(reserve_bytes / 4u, floor_min));
     const size_t avail_b = (free_b > safety_floor) ? (free_b - safety_floor) : 0u;
 
-    const int max_chunk = std::min(512, std::min(n_tok, mv.window));
-    const int candidates[] = {512, 256, 128, 64, 32, 16};
+    const bool fused_keqv = [&]() {
+        if (mv.hd_full != 512) return false;
+        const char* ev = std::getenv("STRATA_G4_PREFILL_KEQV_FUSED");
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
+    }();
+    int max_chunk_cap = 8192;
+    if (const char* ev = std::getenv("STRATA_G4_PREFILL_MAX_CHUNK"); ev && *ev) {
+        const int v = std::atoi(ev);
+        if (v >= 16) max_chunk_cap = v;
+    }
+    const int max_chunk = (std::min)(max_chunk_cap, n_tok);
+    const int candidates[] = {8192, 6144, 4096, 3072, 2048, 1536, 1024, 512, 256, 128, 64, 32, 16};
     const int total_ctx_need = pos0 + n_tok;
 
     ArenaLayout L{};
@@ -1103,12 +1125,14 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
         // Pass 1 (tight VRAM): 8 MiB cuBLAS WS + 8 MiB dequant scratch.
         const size_t ws_bytes = (pass == 0) ? (16ull << 20) : (8ull << 20);
         const int64_t dq_elems = (pass == 0) ? (8ll << 20) : (4ll << 20);
+        int last_tried = -1;
         for (int c : candidates) {
-            const int try_T = std::min(c, max_chunk);
-            if (try_T <= 0) continue;
+            const int try_T = (std::min)(c, max_chunk);
+            if (try_T <= 0 || try_T == last_tried) continue;
+            last_tried = try_T;
             const ArenaLayout cand = plan_layout(
                 mv, try_T, total_ctx_need, max_kv_global, max_kv_d, max_kv_non_keqv, max_hd_non_keqv,
-                max_gu_bytes, max_d_bytes, has_keqv, any_mmq, any_f16_moe,
+                max_gu_bytes, max_d_bytes, has_keqv, fused_keqv, any_mmq, any_f16_moe,
                 any_qkv_f32, any_ffn_gu_f32, any_ffn_dn_f32, any_bf16_dense, ws_bytes, dq_elems);
             if (cand.total_bytes > avail_b) continue;
             uint8_t* ptr = nullptr;
@@ -1130,6 +1154,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
     }
 
     const int chunk_T = L.chunk_T;
+    const int sub_T = L.sub_T;
     auto at_ptr = [&](size_t off) -> uint8_t* { return arena_ + off; };
     auto ph_ptr = [&](size_t off) -> uint8_t* { return arena_ + L.off_phase + off; };
 
@@ -1137,8 +1162,9 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
     float* const d_x1 = reinterpret_cast<float*>(at_ptr(L.off_x1));
     float* const d_dy = reinterpret_cast<float*>(at_ptr(L.off_dy));
     float* const d_he = reinterpret_cast<float*>(at_ptr(L.off_he));
-    float* const d_rt_my = reinterpret_cast<float*>(at_ptr(L.off_rt_my));
-    void* const d_k16_full = has_keqv ? static_cast<void*>(at_ptr(L.off_k16_full)) : nullptr;
+    // `d_x` is dead after Step 5 (until Step 8 overwrites it), so it safely doubles as router `rt` and MoE `my`.
+    float* const d_rt_my = d_x;
+    void* const d_k16_full = (has_keqv && !fused_keqv) ? static_cast<void*>(at_ptr(L.off_k16_full)) : nullptr;
     void* const d_cublas_ws = static_cast<void*>(at_ptr(L.off_cublas_ws));
     uint16_t* const d_dequant = reinterpret_cast<uint16_t*>(at_ptr(L.off_dequant));
 
@@ -1154,6 +1180,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
     int32_t* const d_inv_order = reinterpret_cast<int32_t*>(at_ptr(L.off_inv_order));
     int32_t* const d_bounds = reinterpret_cast<int32_t*>(at_ptr(L.off_bounds));
     int32_t* const d_ident = reinterpret_cast<int32_t*>(at_ptr(L.off_ident));
+    int32_t* const d_gu_ids = reinterpret_cast<int32_t*>(at_ptr(L.off_gu_ids));
 
     // Phase A views
     float* const a_q = reinterpret_cast<float*>(ph_ptr(L.a_q));
@@ -1206,7 +1233,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
     last_copy_stream_ = cp;
 
     if (any_mmq) {
-        strata::prefill::mmq::iota(d_ident, (int64_t) chunk_T * (int64_t) K, cs);
+        strata::prefill::mmq::iota(d_ident, (int64_t) L.group_cap, cs);
     }
 
     // 4. Precompute static per-layer resident-first expert permutation & upload `d_inv_order`.
@@ -1286,7 +1313,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
         tier_stage_stride = mv.tier->stage_stride();
         if (tier_stage != nullptr && tier_stage_stride > 0) {
             const int total_slabs = (int) (mv.tier->stage_bytes() / tier_stage_stride);
-            cold_half_slabs = std::max(1, std::min(kMmqGroup, total_slabs / 2));
+            cold_half_slabs = (std::max)(1, (std::min)(kMmqGroup, total_slabs / 2));
         }
     }
 
@@ -1301,7 +1328,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
 
     // 5. Chunk loop over prompt tokens.
     for (int offset = 0; offset < n_tok; offset += chunk_T) {
-        const int T = std::min(chunk_T, n_tok - offset);
+        const int T = (std::min)(chunk_T, n_tok - offset);
         const int cur_pos = pos0 + offset;
         const int n_pairs = T * K;
 
@@ -1355,63 +1382,81 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
             const bool k_eq_v = !has_v;
             const G4KvLayer& c = kv[l];
 
-            // ---- Step 1: Attention RMSNorm -> FP16 (+ optional FP32)
-            k_batch_rms_f16<<<(unsigned) T, 256, 0, cs>>>(d_x, mv.attn_norm[l], a_h16, a_h32, N, mv.eps);
-
-            // ---- Step 2: Q, K, V projections
-            if (!dense_proj(mv.wq[l], a_h32, a_h16, a_q, T)) return false;
-            if (!dense_proj(mv.wk[l], a_h32, a_h16, a_k, T)) return false;
-            if (has_v) {
-                if (!dense_proj(mv.wv[l], a_h32, a_h16, a_v, T)) return false;
-            }
-
-            // ---- Step 3: QKV prep (per-head RMSNorm + 2-table NEOX RoPE + KV store) + Tensor-Core FA2
+            // ---- Steps 1..6 + Router projection: sub-chunked at `sub_T <= 1024` so Phase A+B VRAM stays tiny
+            //      while Step 7 (MoE) amortizes cold-expert PCIe streaming over the full `chunk_T` (up to 8192)!
             const float2* r_lo = sw ? rope_swa_lo : rope_full_lo;
             const float2* r_hi = sw ? rope_swa_hi : rope_full_hi;
             const int r_pairs = sw ? rope_swa_pairs : rope_full_pairs;
 
-            gpu::prefill_qkv_prep(a_q, a_k, has_v ? a_v : nullptr, mv.q_norm[l], mv.k_norm[l],
-                                  T, cur_pos, H, HKV, D, r_lo, r_hi, r_pairs, k_eq_v, mv.eps, c,
-                                  a_q16, k_eq_v ? nullptr : a_k16_chunk, k_eq_v ? nullptr : a_v16_chunk, cs);
-            if (k_eq_v) {
-                gpu::prefill_derive_k16(c, cur_pos + T, mv.k_norm[l], r_lo, r_hi, r_pairs, d_k16_full, cs);
-            }
-            gpu::prefill_attn_fa2(c, a_q16, k_eq_v ? d_k16_full : static_cast<const void*>(a_k16_chunk),
-                                  k_eq_v ? nullptr : static_cast<const void*>(a_v16_chunk),
-                                  a_att, T, cur_pos, H, D, mv.window, sw, k_eq_v, cs);
+            for (int s0 = 0; s0 < T; s0 += sub_T) {
+                const int st = (std::min)(sub_T, T - s0);
+                const int sub_pos = cur_pos + s0;
+                float* const sx = d_x + (size_t) s0 * (size_t) N;
+                float* const sx1 = d_x1 + (size_t) s0 * (size_t) N;
+                float* const sdy = d_dy + (size_t) s0 * (size_t) N;
+                float* const she = d_he + (size_t) s0 * (size_t) N;
+                float* const srl = d_rl + (size_t) s0 * (size_t) E;
 
-            // ---- Step 4: Attention output projection (`wo`)
-            {
-                const size_t att_elems = (size_t) T * (size_t) H * (size_t) D;
-                if (mv.wo[l].type != gpu::T_F32) {
-                    k_f32_to_f16<<<(unsigned) ((att_elems + 255u) / 256u), 256, 0, cs>>>(a_att, a_att16, att_elems);
+                // ---- Step 1: Attention RMSNorm -> FP16 (+ optional FP32)
+                k_batch_rms_f16<<<(unsigned) st, 256, 0, cs>>>(sx, mv.attn_norm[l], a_h16, a_h32, N, mv.eps);
+
+                // ---- Step 2: Q, K, V projections
+                if (!dense_proj(mv.wq[l], a_h32, a_h16, a_q, st)) return false;
+                if (!dense_proj(mv.wk[l], a_h32, a_h16, a_k, st)) return false;
+                if (has_v) {
+                    if (!dense_proj(mv.wv[l], a_h32, a_h16, a_v, st)) return false;
                 }
-                if (!dense_proj(mv.wo[l], a_att, a_att16, a_y, T)) return false;
+
+                // ---- Step 3: QKV prep (per-head RMSNorm + 2-table NEOX RoPE + KV store) + Tensor-Core FA2
+                gpu::prefill_qkv_prep(a_q, a_k, has_v ? a_v : nullptr, mv.q_norm[l], mv.k_norm[l],
+                                      st, sub_pos, H, HKV, D, r_lo, r_hi, r_pairs, k_eq_v, mv.eps, c,
+                                      a_q16, k_eq_v ? nullptr : a_k16_chunk, k_eq_v ? nullptr : a_v16_chunk, cs);
+                if (k_eq_v && !fused_keqv) {
+                    gpu::prefill_derive_k16(c, sub_pos + st, mv.k_norm[l], r_lo, r_hi, r_pairs, d_k16_full, cs);
+                }
+                gpu::prefill_attn_fa2(c, a_q16,
+                                      k_eq_v ? (fused_keqv ? nullptr : d_k16_full) : static_cast<const void*>(a_k16_chunk),
+                                      k_eq_v ? nullptr : static_cast<const void*>(a_v16_chunk),
+                                      a_att, st, sub_pos, H, D, mv.window, sw, k_eq_v, cs,
+                                      (k_eq_v && fused_keqv) ? mv.k_norm[l] : nullptr,
+                                      (k_eq_v && fused_keqv) ? r_lo : nullptr,
+                                      (k_eq_v && fused_keqv) ? r_hi : nullptr,
+                                      (k_eq_v && fused_keqv) ? r_pairs : 0);
+
+                // ---- Step 4: Attention output projection (`wo`)
+                {
+                    const size_t att_elems = (size_t) st * (size_t) H * (size_t) D;
+                    if (mv.wo[l].type != gpu::T_F32) {
+                        k_f32_to_f16<<<(unsigned) ((att_elems + 255u) / 256u), 256, 0, cs>>>(a_att, a_att16, att_elems);
+                    }
+                    if (!dense_proj(mv.wo[l], a_att, a_att16, a_y, st)) return false;
+                }
+
+                // ---- Step 5: Fused post-attn norm + residual + dense/router/expert pre-norms (`rt` writes in-place into `sx`)
+                k_batch_post_attn_pre_ffn<<<(unsigned) st, 256, smem_n_bytes, cs>>>(
+                    sx, a_y, mv.post_attn_norm[l], mv.ffn_norm[l], mv.gate_inp_scale[l], mv.pre_ffw_norm_2[l],
+                    sx1, b_h16, b_h32, sx, she, N, mv.eps);
+
+                // ---- Step 6: Dense FFN (`ffn_gate`, `ffn_up`, GeGLU, `ffn_down`, `post_ffw_norm_1`)
+                if (!dense_proj(mv.ffn_gate[l], b_h32, b_h16, b_dg, st)) return false;
+                if (!dense_proj(mv.ffn_up[l], b_h32, b_h16, b_du, st)) return false;
+                {
+                    const size_t ff_elems = (size_t) st * (size_t) n_ff;
+                    k_batch_gelu_mul_f16<<<(unsigned) ((ff_elems + 255u) / 256u), 256, 0, cs>>>(
+                        b_dg, b_du, b_dh16, b_dh32, ff_elems);
+                }
+                if (!dense_proj(mv.ffn_down[l], b_dh32, b_dh16, sdy, st)) return false;
+                k_batch_rms_inplace<<<(unsigned) st, 256, 0, cs>>>(sdy, mv.post_ffw_norm_1[l], N, mv.eps);
+
+                // ---- Step 7a (part 1): Router projection (`sx` holds `rt`, dead right after this!)
+                if (mv.gate_inp[l].type != gpu::T_F32) {
+                    const size_t rt_elems = (size_t) st * (size_t) N;
+                    k_f32_to_f16<<<(unsigned) ((rt_elems + 255u) / 256u), 256, 0, cs>>>(sx, b_h16, rt_elems);
+                }
+                if (!dense_proj(mv.gate_inp[l], sx, b_h16, srl, st)) return false;
             }
 
-            // ---- Step 5: Fused post-attn norm + residual + dense/router/expert pre-norms
-            k_batch_post_attn_pre_ffn<<<(unsigned) T, 256, smem_n_bytes, cs>>>(
-                d_x, a_y, mv.post_attn_norm[l], mv.ffn_norm[l], mv.gate_inp_scale[l], mv.pre_ffw_norm_2[l],
-                d_x1, b_h16, b_h32, d_rt_my, d_he, N, mv.eps);
-
-            // ---- Step 6: Dense FFN (`ffn_gate`, `ffn_up`, GeGLU, `ffn_down`, `post_ffw_norm_1`)
-            if (!dense_proj(mv.ffn_gate[l], b_h32, b_h16, b_dg, T)) return false;
-            if (!dense_proj(mv.ffn_up[l], b_h32, b_h16, b_du, T)) return false;
-            {
-                const size_t ff_elems = (size_t) T * (size_t) n_ff;
-                k_batch_gelu_mul_f16<<<(unsigned) ((ff_elems + 255u) / 256u), 256, 0, cs>>>(
-                    b_dg, b_du, b_dh16, b_dh32, ff_elems);
-            }
-            if (!dense_proj(mv.ffn_down[l], b_dh32, b_dh16, d_dy, T)) return false;
-            k_batch_rms_inplace<<<(unsigned) T, 256, 0, cs>>>(d_dy, mv.post_ffw_norm_1[l], N, mv.eps);
-
-            // ---- Step 7a: Router projection + Top-K + 1-block counting sort (resident-first buckets)
-            if (mv.gate_inp[l].type != gpu::T_F32) {
-                const size_t rt_elems = (size_t) T * (size_t) N;
-                k_f32_to_f16<<<(unsigned) ((rt_elems + 255u) / 256u), 256, 0, cs>>>(d_rt_my, b_h16, rt_elems);
-            }
-            if (!dense_proj(mv.gate_inp[l], d_rt_my, b_h16, d_rl, T)) return false;
-
+            // ---- Step 7a (part 2): Top-K + 1-block counting sort over the full `T` chunk (resident-first buckets)
             k_batch_router_topk<<<(unsigned) ((T + 3) / 4), 128, 0, cs>>>(
                 d_rl, mv.down_scale[l], d_ids, d_wts, T, E, K);
 
@@ -1498,14 +1543,14 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                     for (int g = 0; g < ng; ++g) {
                         grp_start[(size_t) g] = (int) subs.size();
                         const int g0 = g * grp_sz;
-                        const int g1 = std::min(n, g0 + grp_sz);
+                        const int g1 = (std::min)(n, g0 + grp_sz);
                         for (int a = g0; a < g1;) {
                             int b = a + 1;
                             int sum = list[(size_t) a].count;
                             int mx = sum;
                             while (b < g1 && sum + list[(size_t) b].count <= L.group_cap) {
                                 sum += list[(size_t) b].count;
-                                mx = std::max(mx, list[(size_t) b].count);
+                                mx = (std::max)(mx, list[(size_t) b].count);
                                 ++b;
                             }
                             const int rel_off = (int) bi;
@@ -1545,7 +1590,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                     }
                 }
                 const int c0 = cb * cold_grp_sz;
-                const int c1 = std::min(n_act_cold, c0 + cold_grp_sz);
+                const int c1 = (std::min)(n_act_cold, c0 + cold_grp_sz);
                 for (int q = 0; q < c1 - c0; ++q) {
                     const int eid = act_cold[(size_t) (c0 + q)].expert_id;
                     const G4TierSlot& sl = mv.tier->slot(l, eid);
@@ -1571,6 +1616,8 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                     const int r1 = list[(size_t) (idx_b - 1)].offset + list[(size_t) (idx_b - 1)].count;
                     const int nr = r1 - r0;
 
+                    k_iota_sub<<<(unsigned) ((nr + 255) / 256), 256, 0, cs>>>(d_gu_ids + r0, nr);
+
                     strata::prefill::mmq::Product gu;
                     gu.w = c_grp_gu + (size_t) sb.a * gu_bytes;
                     gu.type = gu_type;
@@ -1580,7 +1627,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                     gu.n = nx;
                     gu.xq = c_xq;
                     gu.bounds = d_bounds + global_base + idx_a;
-                    gu.ids = d_ident;
+                    gu.ids = d_gu_ids;
                     gu.total_rows = n_pairs;
                     gu.max_rows = sb.maxr;
                     gu.dst = c_gu;
@@ -1589,7 +1636,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
 
                     const size_t geglu_n = (size_t) nr * (size_t) FE;
                     k_batch_geglu_f32<<<(unsigned) ((geglu_n + 255u) / 256u), 256, 0, cs>>>(
-                        c_gu + (size_t) r0 * (size_t) (2 * FE), c_h, nr, FE);
+                        c_gu, c_h, nr, FE);
                     strata::prefill::mmq::quantize(c_h, nullptr, c_hq, d_type, FE, FE, nr, cs);
 
                     strata::prefill::mmq::Product dn;
@@ -1653,7 +1700,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                 const int n_res_grps = (n_act_res + kMmqGroup - 1) / kMmqGroup;
                 for (int g = 0; g < n_res_grps; ++g) {
                     const int g0 = g * kMmqGroup;
-                    const int g1 = std::min(n_act_res, g0 + kMmqGroup);
+                    const int g1 = (std::min)(n_act_res, g0 + kMmqGroup);
                     strata::prefill::mmq::GatherGroup gg;
                     gg.first = 0;
                     gg.n = g1 - g0;
@@ -1681,7 +1728,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
             for (int cb = 0; cb < n_cold_batches; ++cb) {
                 const int half = cb & 1;
                 const int c0 = cb * cold_grp_sz;
-                const int c1 = std::min(n_act_cold, c0 + cold_grp_sz);
+                const int c1 = (std::min)(n_act_cold, c0 + cold_grp_sz);
                 const int cnt = c1 - c0;
 
                 if (mv.tier != nullptr) {
