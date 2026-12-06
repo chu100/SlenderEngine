@@ -75,6 +75,7 @@ std::string g4_find_default_profile() {
     if (!ed.empty()) {
         cands.emplace_back(ed + "/data/gemma4-30x128.prof");
         cands.emplace_back(ed + "/../data/gemma4-30x128.prof");
+        cands.emplace_back(ed + "/../../data/gemma4-30x128.prof");
     }
     cands.emplace_back("/data/slenderenginestuff/SlenderEngine-refactor/data/gemma4-30x128.prof");
     for (const std::string& p : cands) {
