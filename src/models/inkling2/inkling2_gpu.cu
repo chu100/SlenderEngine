@@ -27,6 +27,7 @@
 #include "inkling2_gpu.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -36,6 +37,16 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <cuda_runtime.h>
 
@@ -89,6 +100,73 @@ int env_int(const char* name, int dflt) {
     const char* v = std::getenv(name);
     return (v && *v) ? std::atoi(v) : dflt;
 }
+
+std::atomic<const char*> g_open_phase{nullptr};
+
+bool open_trace_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_INK2_OPEN_TRACE");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+void open_trace(const char* phase) {
+    g_open_phase.store(phase, std::memory_order_release);
+    if (open_trace_enabled()) {
+        std::fprintf(stderr, "ink2gpu: [trace] %s\n", phase ? phase : "<none>");
+        std::fflush(stderr);
+    }
+}
+
+#if defined(_WIN32)
+LONG WINAPI win32_open_exception_filter(EXCEPTION_POINTERS* ep) {
+    const char* phase = g_open_phase.load(std::memory_order_acquire);
+    const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    const void* ip = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    char mod_path[MAX_PATH] = {};
+    const char* mod_name = "<unknown>";
+    unsigned long long rva = 0;
+    HMODULE mod = nullptr;
+    if (ip != nullptr &&
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(ip), &mod) &&
+        mod != nullptr) {
+        rva = (unsigned long long) ((uintptr_t) ip - (uintptr_t) mod);
+        if (GetModuleFileNameA(mod, mod_path, MAX_PATH) > 0) {
+            const char* s1 = std::strrchr(mod_path, '\\');
+            const char* s2 = std::strrchr(mod_path, '/');
+            const char* slash = s1;
+            if (s2 != nullptr && (slash == nullptr || s2 > slash)) slash = s2;
+            mod_name = slash ? (slash + 1) : mod_path;
+        }
+    }
+    const char* op_str = "N/A";
+    unsigned long long fault_addr = 0;
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep && ep->ExceptionRecord &&
+        ep->ExceptionRecord->NumberParameters >= 2) {
+        const ULONG_PTR op = ep->ExceptionRecord->ExceptionInformation[0];
+        op_str = (op == 0) ? "READ" : (op == 1) ? "WRITE" : (op == 8) ? "DEP" : "OTHER";
+        fault_addr = (unsigned long long) ep->ExceptionRecord->ExceptionInformation[1];
+    }
+    std::fprintf(stderr,
+                 "ink2gpu: FATAL Win32 exception 0x%08lX at %s+0x%llX (ip=0x%llX, op=%s, fault_addr=0x%llX) "
+                 "during phase \"%s\"\n",
+                 (unsigned long) code, mod_name, rva, (unsigned long long) (uintptr_t) ip, op_str, fault_addr,
+                 phase ? phase : "<unknown>");
+    std::fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+struct ScopedWin32CrashBreadcrumb {
+    LPTOP_LEVEL_EXCEPTION_FILTER prev_ = nullptr;
+    ScopedWin32CrashBreadcrumb() : prev_(SetUnhandledExceptionFilter(&win32_open_exception_filter)) {}
+    ~ScopedWin32CrashBreadcrumb() {
+        SetUnhandledExceptionFilter(prev_);
+        g_open_phase.store(nullptr, std::memory_order_release);
+    }
+};
+#endif
 
 /// Stage 2 Prefill tile allocation plan (shared between `place_experts` budget reservation and `prefill_tiles_alloc`).
 struct TileLayoutCfg {
@@ -1822,6 +1900,7 @@ W GpuModel::Impl::upload_padded_relbias(const std::string& name, std::string& er
 }
 
 bool GpuModel::Impl::load_dense(std::string& err) {
+    open_trace("load_dense:blocks");
     blocks.resize((size_t) NPHYS);
     int n_fused_trunk = 0;
     const bool allow_fuse = std::getenv("STRATA_INK2_NO_FUSED_TRUNK") == nullptr;
@@ -1946,15 +2025,26 @@ bool GpuModel::Impl::load_dense(std::string& err) {
         if (ok && !b.dn_scale.present()) return false;
     }
     if (n_fused_trunk > 0) {
-        CK(cudaMalloc(&d_trunk_out, sizeof(float) * (size_t) kTrunkProjFull * (size_t) kVerifyMax));
+        if (cudaMalloc(&d_trunk_out, sizeof(float) * (size_t) kTrunkProjFull * (size_t) kVerifyMax) != cudaSuccess ||
+            d_trunk_out == nullptr) {
+            (void) cudaGetLastError();
+            err = "ink2gpu: cudaMalloc failed for d_trunk_out";
+            return false;
+        }
         std::fprintf(stderr, "ink2gpu: fused Q8_0 attention trunk on %d/%d layers (8600 SWA / 8664 full rows)\n",
                      n_fused_trunk, NPHYS);
+        std::fflush(stderr);
     }
     dec_q8_ne_stride = (q8_1_bytes(NE, kVerifyMax) + 127) / 128 * 128;
     const size_t attn_q8_stride = (q8_1_bytes(3072, kVerifyMax) + 127) / 128 * 128;
-    CK(cudaMalloc(&d_dec_q8, 3 * dec_q8_ne_stride + attn_q8_stride));
+    if (cudaMalloc(&d_dec_q8, 3 * dec_q8_ne_stride + attn_q8_stride) != cudaSuccess || d_dec_q8 == nullptr) {
+        (void) cudaGetLastError();
+        err = "ink2gpu: cudaMalloc failed for d_dec_q8";
+        return false;
+    }
     // P8 Step 1: keep token_embd.weight in page-locked host memory (0 MiB VRAM) via cudaHostGetDevicePointer.
     // A decode step gathers only 1 row (4.6 KiB BF16) over PCIe; STRATA_INK2_EMBED_VRAM=1 forces VRAM.
+    open_trace("load_dense:emb");
     {
         size_t sh = 0;
         const strata::TensorInfo* te = find_tensor("token_embd.weight", &sh);
@@ -1972,6 +2062,7 @@ bool GpuModel::Impl::load_dense(std::string& err) {
             const bool ram_allows_pin = (avail_ram == 0 || avail_ram > eb + (2048ULL << 20));
             if (ram_allows_pin) {
                 (void) cudaSetDeviceFlags(cudaDeviceMapHost);
+                (void) cudaGetLastError();
                 void* hp = nullptr;
                 void* dp = nullptr;
                 if (cudaHostAlloc(&hp, eb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
@@ -1999,6 +2090,7 @@ bool GpuModel::Impl::load_dense(std::string& err) {
                         mapped_ok = true;
                         std::fprintf(stderr, "ink2gpu: token_embd.weight in pinned host RAM (%.1f MiB host, 0 MiB VRAM)\n",
                                      (double) eb / 1048576.0);
+                        std::fflush(stderr);
                     } else {
                         cudaFreeHost(hp);
                         return false;
@@ -2011,10 +2103,12 @@ bool GpuModel::Impl::load_dense(std::string& err) {
         }
         if (!mapped_ok && !must(emb, "token_embd.weight")) return false;
     }
+    open_trace("load_dense:head");
     if (!must(head, "output.weight") || !must(tok_norm, "token_embd_norm.weight") ||
         !must(out_res_q, "output_res_query.weight") || !must(out_norm, "output_norm.weight") ||
         !must(res_q, "loop_res_query.weight") || !must(res_kv, "loop_kv_res_query.weight"))
         return false;
+    open_trace("load_dense:sync");
     CK(cudaStreamSynchronize(stream));
     // Release reusable single-tensor scratch immediately (e.g. 467 MiB output.weight buffer) before expert placement!
     std::vector<uint8_t>().swap(load_scratch);
@@ -2022,9 +2116,15 @@ bool GpuModel::Impl::load_dense(std::string& err) {
 }
 
 bool GpuModel::Impl::place_experts(std::string& err) {
+    open_trace("place_experts:plan");
     size_t free_now = 0, total = 0;
     CK(cudaMemGetInfo(&free_now, &total));
+#if defined(_WIN32)
+    // Windows WDDM shares local VRAM with DWM/compositor; keep 256 MiB headroom by default.
+    const int64_t def_res = 256;
+#else
     const int64_t def_res = 128;
+#endif
     int64_t def_ctx = 64;
     if (!sparse.sparse_kv && this->ctx > kFullCapFloor) {
         const int64_t growth = 8LL * 2LL * (this->ctx - kFullCapFloor) * (int64_t) kv_row_bytes(kv_mode, KVROW);
@@ -2110,12 +2210,15 @@ bool GpuModel::Impl::place_experts(std::string& err) {
                  (long long) (free_now >> 20), (long long) (reserve >> 20), (long long) (ctx >> 20),
                  (long long) (state >> 20), (long long) (workspace >> 20), (long long) (tiles >> 20),
                  (long long) (budget >> 20));
+    std::fflush(stderr);
 
+    open_trace("place_experts:res_open");
     std::string why;
     const bool res_ok = (ns != nullptr) ? res.open(*ns, (size_t) budget, why) : res.open(*gm, (size_t) budget, why);
     if (!res_ok) {
         err = "ink2gpu: expert placement failed: " + why;
         std::fprintf(stderr, "%s\n", err.c_str());
+        std::fflush(stderr);
         return false;
     }
     // Defense-in-depth: verify fp4pf can run on every pinned layer (either via whole-layer contiguous staging
@@ -2144,6 +2247,7 @@ bool GpuModel::Impl::place_experts(std::string& err) {
                  (long long) (free_now >> 20), (long long) (budget >> 20), (long long) (reserve >> 20),
                  (long long) (ctx >> 20));
     std::fprintf(stderr, "ink2gpu: %s\n", res.note().c_str());
+    std::fflush(stderr);
 
     // The load:
     //   * Streaming native source (`ns != nullptr`):
@@ -2153,6 +2257,7 @@ bool GpuModel::Impl::place_experts(std::string& err) {
     //          (zero intermediate heap copy!).
     //   * GGUF source (`gm != nullptr`): copy directly from the mmapped GGUF shards with null-pointer checks.
     if (ns != nullptr) {
+        open_trace("place_experts:upload_vram");
         size_t max_vram_half = 0;
         for (int phys = 0; phys < NPHYS; ++phys) {
             Block& b = blocks[(size_t) phys];
@@ -2186,6 +2291,7 @@ bool GpuModel::Impl::place_experts(std::string& err) {
             }
             std::vector<uint8_t>().swap(tmp);
         }
+        open_trace("place_experts:pack_host");
         for (int phys = 0; phys < NPHYS; ++phys) {
             const Block& b = blocks[(size_t) phys];
             if (b.ex.where != Residency::Pinned) continue;
@@ -4583,10 +4689,8 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     float* keep_bank = nullptr;
     float* prev_bank = prelude + nke;
     float* pass_out = prev_bank + (size_t) prev_max * nke;
-    static bool prev_alloc = false;
-    if (!prev_alloc) {
+    if (!bank_prev_ptrs) {
         CK(cudaMalloc(&bank_prev_ptrs, sizeof(float*) * (size_t) prev_max));
-        prev_alloc = true;
     }
 
     // MR-7b.2 P3a: the decode-side launch accounting starts at the first decode step, on BOTH paths, so a run's
@@ -4999,6 +5103,10 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
                                               const strata::inkling2native::NativeSource* ns,
                                               int64_t context, const TauParams& tau,
                                               const SparseCfg& sparse_cfg, std::string& err) {
+#if defined(_WIN32)
+    ScopedWin32CrashBreadcrumb win32_crash_guard;
+#endif
+    open_trace("open_impl:make_impl");
     auto impl = std::make_unique<Impl>();
     impl->gm = gm;
     impl->ns = ns;
@@ -5015,6 +5123,24 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     if (!impl->flash_attn)
         std::fprintf(stderr, "ink2gpu: STRATA_INK2_NO_FLASH_ATTN=1: the legacy full-attention kernel (the Split-K "
                              "oracle)\n");
+    // Initialize device and enable cudaDeviceMapHost BEFORE the CUDA primary context is created by
+    // cudaStreamCreateWithFlags so mapped host allocations (token_embd, ResidencyMap, DSpark) never fail or leave a
+    // sticky cudaErrorSetOnActiveProcess error on Windows WDDM.
+    open_trace("open_impl:cuda_device_init");
+    {
+        int dev_count = 0;
+        const cudaError_t e_cnt = cudaGetDeviceCount(&dev_count);
+        if (e_cnt != cudaSuccess || dev_count <= 0) {
+            (void) cudaGetLastError();
+            err = std::string("ink2gpu: no CUDA device available: ") + cudaGetErrorString(e_cnt);
+            return nullptr;
+        }
+        (void) cudaSetDevice(0);
+        (void) cudaGetLastError();
+        (void) cudaSetDeviceFlags(cudaDeviceMapHost);
+        (void) cudaGetLastError();
+    }
+    open_trace("open_impl:create_stream");
     const cudaError_t e = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
     if (e != cudaSuccess) {
         err = std::string("ink2gpu: the CUDA stream could not be created: ") + cudaGetErrorString(e);
@@ -5047,6 +5173,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
         std::fprintf(stderr, "ink2gpu: dp4a decode on (%s): q8_1 activations, fused NVFP4 MoE + glue chain "
                              "(STRATA_INK2_NVFP4_REF=1 is the oracle)\n",
                      impl->fused_decode ? "P8 fused glue+MoE" : "unfused");
+    std::fflush(stderr);
     // MR-7b.2 P2: the vectorized per-type decode is the default; this keeps the exact scalar `row_at` loop in the
     // single-token GEMV and the routed-expert kernels as an oracle on the same binary.
     set_scalar_gemv(env_int("STRATA_INK2_SCALAR_GEMV", 0) != 0);
@@ -5133,12 +5260,15 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     if (!impl->load_dense(err)) return nullptr;
     // MR-7c P7b: open DSpark BEFORE place_experts() so its exact VRAM footprint (~330 MiB) is deducted automatically.
     if (impl->sparse.spec_max >= 2) {
+        open_trace("open_impl:open_dspark");
         if (!impl->open_dspark(err)) return nullptr;
+        std::fflush(stderr);
     }
     // MR-7c P5: the paged store must exist before the slots are allocated (a full-attention slot's VRAM cache is the
     // store's job under it) and after the dense weights (its VRAM price is checked against what is still free).
     bool sparse_ok = true;
     if (impl->sparse.sparse_kv) {
+        open_trace("open_impl:sparse_open");
         sparse_ok = impl->sparse_open();
         if (!sparse_ok) {
             err = "the paged-sparse KV store could not be opened (see the lines above)";
@@ -5146,8 +5276,10 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
         }
     }
     if (!impl->place_experts(err)) return nullptr;
+    open_trace("open_impl:init_slots");
     impl->init_slots();
     impl->init_verify_tables();
+    open_trace("open_impl:ensure_work");
     impl->ensure_work(impl->max_cols);
     impl->ensure_bank(impl->max_cols);
     if (impl->store) {
@@ -5155,6 +5287,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
         CK(cudaMemsetAsync(impl->d_kvscratch, 0, (size_t) NLOG * 2 * KVROW * sizeof(float), impl->stream));
     }
     // the prompt tiles go last: place_experts already held their bytes back out of the expert budget
+    open_trace("open_impl:prefill_tiles");
     const bool tiles = !impl->gemv_prefill && impl->prefill_tiles_alloc();
     if (impl->gemv_prefill)
         std::fprintf(stderr, "ink2gpu: STRATA_INK2_GEMV_PREFILL=1: the exact GEMV path for every width (the parity "
@@ -5231,6 +5364,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
 
     // MR-7c P8 Step 4 + Queue 3 Tasks 3.3 & 3.6: per-expert hot/cold VRAM cache + Prompt Loan + Prompt-Arena Lending.
     if (impl->fused_decode && !impl->res.pinned_layers().empty()) {
+        open_trace("open_impl:expert_cache");
         impl->expert_cache.open(impl->res, impl->stream);
         const char* no_arena = std::getenv("STRATA_INK2_NO_ARENA_LOAN");
         const bool allow_arena_loan = !(no_arena != nullptr && no_arena[0] == '1');
@@ -5271,6 +5405,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
 
     // MR-7b.2 P3b: the pinned layers' CPU doorbell + AVX2 pool (only when P8 expert cache does not cover them).
     if (!(impl->fused_decode && impl->expert_cache.covers_all_pinned(impl->res))) {
+        open_trace("open_impl:cpu_moe");
         impl->cpu_moe_open();
     }
 
@@ -5285,6 +5420,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     // Stage 2 Prefill: pre-load lazy CUDA modules and dynamic SMEM attributes at open so the first prefill suffers
     // zero cold `cuLibraryLoadData` stalls (~167 ms saved on first prompt!).
     if (!impl->gemv_prefill) {
+        open_trace("open_impl:warmup");
         if (impl->fp4_prefill_on) fp4pf::warmup();
         q8pf::warmup();
         if (impl->kv_mode == KV_MODE_Q8 && attn_prompt_tc_available()) attn_prompt_warmup();
@@ -5304,12 +5440,16 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     impl->ns = nullptr;
     std::vector<uint8_t>().swap(impl->load_scratch);
 
+    open_trace("open_impl:device_sync");
     const cudaError_t sync = cudaDeviceSynchronize();
     if (sync != cudaSuccess) {
         err = std::string("ink2gpu: CUDA setup failed: ") + cudaGetErrorString(sync);
         std::fprintf(stderr, "ink2gpu: %s\n", err.c_str());
+        std::fflush(stderr);
         return nullptr;
     }
+    open_trace("open_impl:done");
+    std::fflush(stderr);
     return std::unique_ptr<GpuModel>(new GpuModel(std::move(impl)));
 }
 
@@ -5338,7 +5478,7 @@ bool GpuModel::prefill(const std::vector<int>& ids, std::vector<float>& logits) 
     for (size_t at = 0; at < ids.size();) {
         const int n = (int) (std::min)((size_t) width, ids.size() - at);
         const bool want_logits = dump || (at + (size_t) n >= ids.size());
-        buf.assign(ids.begin() + (long) at, ids.begin() + (long) (at + (size_t) n));
+        buf.assign(ids.begin() + (ptrdiff_t) at, ids.begin() + (ptrdiff_t) (at + (size_t) n));
         impl_->forward(buf.data(), n, want_logits ? logits.data() : nullptr);
         at += (size_t) n;
     }

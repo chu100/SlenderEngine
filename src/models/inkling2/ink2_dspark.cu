@@ -1554,6 +1554,7 @@ bool DsparkDrafter::open(const std::string& mtp_path,
     {
         const size_t w1_bytes = (size_t) N_VOCAB_UNPADDED * kDsRank * sizeof(uint16_t);
         (void) cudaSetDeviceFlags(cudaDeviceMapHost);
+        (void) cudaGetLastError();
         void* hp = nullptr;
         void* dp = nullptr;
         if (cudaHostAlloc(&hp, w1_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&

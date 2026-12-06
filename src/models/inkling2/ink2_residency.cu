@@ -129,6 +129,7 @@ void* ResidencyMap::pin(size_t bytes) {
     // have to allow host mapping first: without cudaDeviceMapHost the driver returns the HOST address from
     // cudaHostGetDevicePointer, and a kernel handed that address reads nothing (silently - no fault).
     (void) cudaSetDeviceFlags(cudaDeviceMapHost);
+    (void) cudaGetLastError();
     if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess || p == nullptr) {
         (void) cudaGetLastError();
         return nullptr;

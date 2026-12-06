@@ -465,7 +465,7 @@ M mul(const M& W, const M& X) {
     M Y(W.r, X.c);
     const int T = std::max(1, std::min(thread_count(), W.r));
     auto work = [&](int t) {
-        const int lo = (int) ((long) W.r * t / T), hi = (int) ((long) W.r * (t + 1) / T);
+        const int lo = (int) ((int64_t) W.r * t / T), hi = (int) ((int64_t) W.r * (t + 1) / T);
         for (int i = lo; i < hi; ++i) {
             const float* w = &W.a[(size_t) i * W.c];
             float* y = &Y.a[(size_t) i * X.c];
@@ -1501,7 +1501,7 @@ void forward_one_token(Ctx& c, State& st, int tok, std::vector<float>& logits) {
         std::vector<M> bank_prev;
         M bank_out;
         if (pass > 0) {
-            bank_prev.assign(bank.begin() + (long) prelude_bank.size() + 1, bank.end());
+            bank_prev.assign(bank.begin() + (ptrdiff_t) prelude_bank.size() + 1, bank.end());
             bank_out = st.pass_out;
             cur = prelude;
             bank = prelude_bank;
@@ -1569,7 +1569,7 @@ void forward_prompt(Ctx& c, State& st, const std::vector<int>& ids, std::vector<
     std::vector<M> bank_prev;
     for (int pass = 0; pass < NPASS; ++pass) {
         if (pass > 0) {
-            bank_prev.assign(bank.begin() + (long) prelude_bank.size() + 1, bank.end());
+            bank_prev.assign(bank.begin() + (ptrdiff_t) prelude_bank.size() + 1, bank.end());
             bank_out = cur;
             cur = prelude;
             bank = prelude_bank;
@@ -1641,7 +1641,7 @@ std::vector<float> forward_ctx(Ctx& c, const std::vector<int>& ids, int logit_co
     std::vector<M> bank_prev;
     for (int pass = 0; pass < NPASS; ++pass) {
         if (pass > 0) {
-            bank_prev.assign(bank.begin() + (long) prelude_bank.size() + 1, bank.end());
+            bank_prev.assign(bank.begin() + (ptrdiff_t) prelude_bank.size() + 1, bank.end());
             bank_out = cur;
             cur = prelude;
             bank = prelude_bank;
@@ -1870,7 +1870,10 @@ public:
             open_gpu();
         } else {
             ensure_cpu_ctx();
-            if (!replay_ && cpu_) st_.init();
+            if (!replay_ && cpu_) {
+                if (!st_) st_ = std::make_unique<ink2::State>();
+                st_->init();
+            }
         }
     }
 
@@ -1909,7 +1912,11 @@ public:
         // one batched forward for the whole prompt that also fills the decode state (MR-6), so a prompt costs what the
         // replay costs while the session comes out ready to step token by token
         if (!ensure_cpu_ctx()) return false;
-        ink2::forward_prompt(*c_, st_, ids_, logits_);
+        if (!st_) {
+            st_ = std::make_unique<ink2::State>();
+            st_->init();
+        }
+        ink2::forward_prompt(*c_, *st_, ids_, logits_);
         return sink.on_chunk(n);
     }
 
@@ -1971,7 +1978,7 @@ public:
         spec_idx_ = 0;
         spec_pick_ = -1;
         if (gpu_) gpu_->reset();
-        if (!replay_ && cpu_) st_.reset_seq();
+        if (!replay_ && cpu_ && st_) st_->reset_seq();
     }
 
 private:
@@ -2005,6 +2012,12 @@ private:
     /// MR-7a: the device model.  A failure here is not fatal: the session falls back to the host forward, which is the
     /// oracle anyway, with a line saying so (a GPU-less box then runs, slowly, instead of refusing).
     void open_gpu() {
+        const char* tr = std::getenv("STRATA_INK2_OPEN_TRACE");
+        const bool trace = (tr != nullptr && tr[0] == '1');
+        if (trace) {
+            std::fprintf(stderr, "ink2gpu: [trace] session:open_gpu enter (native=%d)\n", native_src_ != nullptr ? 1 : 0);
+            std::fflush(stderr);
+        }
         std::string err;
         // MR-7b.2 P1a: the tau the loader read from the GGUF (or its default) goes to the device path too, so the host
         // forward and the GPU forward scale the same positions by the same factor.
@@ -2021,8 +2034,12 @@ private:
         if (!gpu_) {
             std::fprintf(stderr, "strata-q36: inkling2: the GPU path is unavailable (%s); using the host forward\n",
                          err.c_str());
+            std::fflush(stderr);
             cpu_ = true;
-            if (ensure_cpu_ctx()) st_.init();
+            if (ensure_cpu_ctx()) {
+                if (!st_) st_ = std::make_unique<ink2::State>();
+                st_->init();
+            }
             return;
         }
         // `GpuModel` has already uploaded/pinned everything it needs and holds zero pointers into `native_src_` / `gm_`.
@@ -2049,6 +2066,7 @@ private:
             (void) host_pinned;
             (void) store_vram;
         }
+        std::fflush(stderr);
     }
 
     bool run() {
@@ -2060,7 +2078,11 @@ private:
     /// one stateful token: the whole model for this token only, state carried in st_
     bool token(int tok) {
         if (!ensure_cpu_ctx()) return false;
-        ink2::forward_one_token(*c_, st_, tok, logits_);
+        if (!st_) {
+            st_ = std::make_unique<ink2::State>();
+            st_->init();
+        }
+        ink2::forward_one_token(*c_, *st_, tok, logits_);
         return !logits_.empty();
     }
 
@@ -2069,7 +2091,7 @@ private:
     std::string native_path_;
     bool dense_bf16_ = false;
     std::unique_ptr<ink2::Ctx> c_;
-    ink2::State st_;
+    std::unique_ptr<ink2::State> st_;
     std::unique_ptr<strata::ink2gpu::GpuModel> gpu_;   ///< MR-7a: the device path (null: host, or replay)
     bool replay_ = false;
     bool cpu_ = false;
@@ -2107,6 +2129,11 @@ public:
     strata::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
         if (!s_) {
+            const char* tr = std::getenv("STRATA_INK2_OPEN_TRACE");
+            if (tr != nullptr && tr[0] == '1') {
+                std::fprintf(stderr, "ink2gpu: [trace] backend:session(0) enter\n");
+                std::fflush(stderr);
+            }
             s_ = std::make_unique<InkSession>(gm_, native_src_, native_path_, dense_bf16_, replay_, cpu_, ctx_,
                                               tau_floor_, tau_alpha_, sparse_);
             if (s_->gpu_model() != nullptr) {
@@ -2231,6 +2258,7 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                      (tf && tf->is_num()) ? "read from GGUF" : "DEFAULT 8192: the file has no such key",
                      (double) tau.alpha,
                      (ta && ta->is_num()) ? "read from GGUF" : "DEFAULT 0.1: the file has no such key");
+        std::fflush(stderr);
         // MR-7b: --inkling-kv / --inkling-acc, with the environment as the fallback.  The device model reads the same
         // two variables at open, so a flag is applied by putting it where that one read looks - one decision site.
         auto arg_of = [&](const char* name) -> std::string {

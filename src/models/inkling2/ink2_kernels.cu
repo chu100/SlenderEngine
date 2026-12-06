@@ -793,8 +793,8 @@ __global__ void add_inplace_kernel(float* y, const float* x, int n) {
     if (i < n) y[i] += x[i];
 }
 
-__global__ void dequant_kernel(int type, const unsigned char* __restrict__ src, float* __restrict__ dst, long n) {
-    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void dequant_kernel(int type, const unsigned char* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int el = dev_block_elems(type), by = block_bytes(type);
     if (el == 1) { dst[i] = at(type, src + i * by, 0); return; }
@@ -802,8 +802,8 @@ __global__ void dequant_kernel(int type, const unsigned char* __restrict__ src, 
 }
 
 __global__ void copy_cols_kernel(float* __restrict__ dst, const float* __restrict__ src, int rows, int ncols) {
-    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < (long) rows * ncols) dst[i] = src[i];
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (int64_t) rows * ncols) dst[i] = src[i];
 }
 
 /// MR-7b: tau on Q and R, one thread an element a column.  `full` gates it off for the sliding-window layers.
@@ -891,10 +891,10 @@ void add_inplace(float* y, const float* x, int n, void* stream) {
 void dequant_f32(int ggml_type, const void* src, float* dst, int64_t n, void* stream) {
     ink2_launch();
     dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
-        ggml_type, (const unsigned char*) src, dst, (long) n);
+        ggml_type, (const unsigned char*) src, dst, n);
 }
 void copy_cols(float* dst, const float* src, int rows, int ncols, void* stream) {
-    const long n = (long) rows * ncols;
+    const int64_t n = (int64_t) rows * ncols;
     if (n <= 0) return;
     ink2_launch();
     copy_cols_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(dst, src, rows, ncols);
@@ -3739,8 +3739,8 @@ __global__ void dequant_bf16_q8_0_kernel(const unsigned char* __restrict__ w, in
 }
 
 /// Vectorized f32 -> bf16 (`float4` load -> `uint2` store)
-__global__ void cast_bf16_vec_kernel(const float4* __restrict__ src, uint2* __restrict__ dst, long n4) {
-    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long) blockDim.x * gridDim.x) {
+__global__ void cast_bf16_vec_kernel(const float4* __restrict__ src, uint2* __restrict__ dst, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) blockDim.x * gridDim.x) {
         const float4 v = src[i];
         const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
         const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
@@ -3749,8 +3749,8 @@ __global__ void cast_bf16_vec_kernel(const float4* __restrict__ src, uint2* __re
 }
 
 /// plain f32 -> bf16 over `n` contiguous values
-__global__ void cast_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, long n) {
-    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) blockDim.x * gridDim.x) {
+__global__ void cast_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) blockDim.x * gridDim.x) {
         dst[i] = __float2bfloat16(src[i]);
     }
 }
@@ -3766,7 +3766,7 @@ void dequant_bf16_mat(int ggml_type, const void* w, int n_out, int n_in, const f
     if (ggml_type == 8 && (n_in & 31) == 0) {
         const int nb_in = n_in >> 5;
         const int64_t total_q = (int64_t) n_out * (int64_t) nb_in * 4;
-        const int64_t blocks = std::min<int64_t>((total_q + kDqThreads - 1) / kDqThreads, 65535L);
+        const int64_t blocks = (std::min)((total_q + kDqThreads - 1) / kDqThreads, (int64_t) 65535);
         ink2_launch();
         dequant_bf16_q8_0_kernel<<<(unsigned) blocks, kDqThreads, 0, (cudaStream_t) stream>>>(
             (const unsigned char*) w, n_out, nb_in, scale, (__nv_bfloat16*) dst);
@@ -3777,7 +3777,7 @@ void dequant_bf16_mat(int ggml_type, const void* w, int n_out, int n_in, const f
         return;
     }
     // 16 block-columns of 256 threads a row: a 6,912-value row is one wave of blocks, a 2,304-value row is 9 of 16
-    const int bx = std::max(1, std::min(16, (n_in + kDqThreads - 1) / kDqThreads));
+    const int bx = (std::max)(1, (std::min)(16, (n_in + kDqThreads - 1) / kDqThreads));
     const dim3 grid((unsigned) bx, (unsigned) n_out);
     ink2_launch();
     dequant_bf16_mat_kernel<<<grid, kDqThreads, 0, (cudaStream_t) stream>>>(
@@ -3787,17 +3787,17 @@ void dequant_bf16_mat(int ggml_type, const void* w, int n_out, int n_in, const f
 void cast_f32_to_bf16(const float* src, uint16_t* dst, int64_t n, void* stream) {
     if (n <= 0) return;
     if ((n & 3) == 0 && ((((uintptr_t) src) & 15u) == 0) && ((((uintptr_t) dst) & 7u) == 0)) {
-        const long n4 = (long) (n >> 2);
-        const long blocks = (n4 + kDqThreads - 1) / kDqThreads;
+        const int64_t n4 = n >> 2;
+        const int64_t blocks = (n4 + kDqThreads - 1) / kDqThreads;
         ink2_launch();
-        cast_bf16_vec_kernel<<<(unsigned) std::min<long>(blocks, 65535L), kDqThreads, 0, (cudaStream_t) stream>>>(
+        cast_bf16_vec_kernel<<<(unsigned) (std::min)(blocks, (int64_t) 65535), kDqThreads, 0, (cudaStream_t) stream>>>(
             reinterpret_cast<const float4*>(src), reinterpret_cast<uint2*>(dst), n4);
         return;
     }
-    const long blocks = (long) ((n + kDqThreads - 1) / kDqThreads);
+    const int64_t blocks = (n + kDqThreads - 1) / kDqThreads;
     ink2_launch();
-    cast_bf16_kernel<<<(unsigned) std::min<long>(blocks, 65535L), kDqThreads, 0, (cudaStream_t) stream>>>(
-        src, (__nv_bfloat16*) dst, (long) n);
+    cast_bf16_kernel<<<(unsigned) (std::min)(blocks, (int64_t) 65535), kDqThreads, 0, (cudaStream_t) stream>>>(
+        src, (__nv_bfloat16*) dst, n);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

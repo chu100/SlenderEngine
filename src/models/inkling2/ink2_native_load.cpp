@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -53,12 +54,22 @@ void parallel_for_range(int64_t n, Fn&& fn) {
     if ((int64_t) nt > n) nt = (unsigned) n;
     std::vector<std::thread> threads;
     threads.reserve(nt);
+    std::mutex exc_mu;
+    std::exception_ptr first_exc;
     for (unsigned t = 0; t < nt; ++t) {
         const int64_t i0 = (n * t) / nt;
         const int64_t i1 = (n * (t + 1)) / nt;
-        threads.emplace_back([&, i0, i1]() { fn(i0, i1); });
+        threads.emplace_back([&, i0, i1]() {
+            try {
+                fn(i0, i1);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(exc_mu);
+                if (!first_exc) first_exc = std::current_exception();
+            }
+        });
     }
     for (auto& th : threads) th.join();
+    if (first_exc) std::rethrow_exception(first_exc);
 }
 
 /// Run `fn(i)` for `i in [0, n)` across up to 16 worker threads.

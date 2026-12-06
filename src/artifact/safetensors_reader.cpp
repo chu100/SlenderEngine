@@ -93,15 +93,30 @@ SafetensorsFile::SafetensorsFile(const std::string& path) : path_(path) {
     try {
         open();
     } catch (...) {
-        // the base_ pointer is unmapped by the destructor's own paths; a half-open file must not leak the mapping
-        if (base_) {
+        // the base_ pointer and OS handles must not leak if a half-open file throws during header parse
 #ifdef _WIN32
+        if (base_) {
             UnmapViewOfFile(base_);
-#else
-            munmap((void*) base_, size_);
-#endif
             base_ = nullptr;
         }
+        if (map_) {
+            CloseHandle((HANDLE) map_);
+            map_ = nullptr;
+        }
+        if (file_) {
+            CloseHandle((HANDLE) file_);
+            file_ = nullptr;
+        }
+#else
+        if (base_) {
+            munmap((void*) base_, size_);
+            base_ = nullptr;
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
         throw;
     }
 }
