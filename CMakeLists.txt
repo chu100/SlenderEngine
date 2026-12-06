@@ -215,7 +215,17 @@ elseif(STRATA_ENABLE_CUDA)
   # DLL's import library).  MSVC with a CUDA 12.x toolkit - the experimental Pascal/Volta build - then fails with
   # LNK1169 (every cudart symbol defined twice); GNU ld lets it pass.  That build links the shared runtime alone.  The
   # ready-made engine (CUDA 13, no STRATA_EXPERIMENTAL_SM60) is unchanged; -DCMAKE_CUDA_RUNTIME_LIBRARY overrides.
-  if(MSVC AND STRATA_EXPERIMENTAL_SM60 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
+  set(_strata_want_sm70 OFF)
+  if(DEFINED CMAKE_CUDA_ARCHITECTURES)
+    foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
+      string(REGEX REPLACE "-.*$" "" _base "${_a}")
+      string(REGEX REPLACE "[a-zA-Z]+$" "" _base "${_base}")
+      if(_base MATCHES "^[0-9]+$" AND _base GREATER_EQUAL 70 AND _base LESS 75)
+        set(_strata_want_sm70 ON)
+      endif()
+    endforeach()
+  endif()
+  if(MSVC AND (STRATA_EXPERIMENTAL_SM60 OR _strata_want_sm70) AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
   endif()
   # #4023: the default below has to be set BEFORE enable_language(CUDA): since CMake 3.18 that call fills an unset
@@ -243,25 +253,26 @@ elseif(STRATA_ENABLE_CUDA)
                     "card pass it: -DCMAKE_CUDA_ARCHITECTURES=native (the GPUs in this PC), 75 (RTX 20), 86 (RTX 30), "
                     "89 (RTX 40), or a list like \"86;120\".")
   endif()
+  set(_strata_has_sm70 OFF)
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")     # 120-real / 120-virtual are still 120
     # Turing port: developed and measured on sm_120 (RTX 50); the tf32 mma in the QSA scorer has a
-    # portable fp32-FMA fallback, so RTX 20 (75), 30 (86), RTX 40 (89) and RTX 50 (120) build too.
-    # Pre-sm_75 is refused.
+    # portable fp32-FMA fallback, so Volta (70, CUDA 12.x), RTX 20 (75), 30 (86), RTX 40 (89) and RTX 50 (120) build too.
+    # Pre-sm_70 (Pascal/Maxwell) requires STRATA_EXPERIMENTAL_SM60=ON.
     if(_base STREQUAL "native" OR _base STREQUAL "all" OR _base STREQUAL "all-major")
       continue()
     endif()
     string(REGEX REPLACE "[a-zA-Z]+$" "" _base "${_base}")  # 120a / 90a / 100f -> 120 / 90 / 100 for numeric checks
-    # STRATA_EXPERIMENTAL_SM60: a Pascal (sm_60, GP100-class) or Volta (sm_70, V100 / Titan V, #236) build.
-    # These sit below every architecture the kernels were written for, so two intrinsics are replaced below
-    # their arch - `__dp4a` (6.1+) and `__nanosleep` (7.0+) - in include/strata/kernels/dp4a.hpp, which is
-    # bit-exact for the first and merely a shorter pause for the second (sm_70 has both).  Community-tested,
-    # not in the ready-made engine; RTX 20/30/40/50 cards must use the release engine instead.  It needs a CUDA
-    # 12.x toolkit: CUDA 13 dropped sm_60 and sm_70 (nvcc fails CMake's compiler test with "compute_70").
-    if(_base LESS 75 AND NOT STRATA_EXPERIMENTAL_SM60)
+    if(_base GREATER_EQUAL 70 AND _base LESS 75)
+      set(_strata_has_sm70 ON)
+    endif()
+    # STRATA_EXPERIMENTAL_SM60: a Pascal (sm_60/61) or Maxwell (sm_52) build (#236).
+    # Volta (sm_70: V100 / Titan V) is first-class under CUDA 12.x without requiring STRATA_EXPERIMENTAL_SM60.
+    # CUDA 13 dropped sm_60 and sm_70 (nvcc fails CMake's compiler test with "compute_70").
+    if(_base LESS 70 AND NOT STRATA_EXPERIMENTAL_SM60)
       message(FATAL_ERROR
-        "Strata needs an NVIDIA GPU of compute capability 7.5 or newer (RTX 20 / 30 / 40 / 50 series), but "
-        "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.  (A Pascal sm_60 or Volta sm_70 build is "
+        "Strata needs an NVIDIA GPU of compute capability 7.0 or newer (Volta V100 / RTX 20 / 30 / 40 / 50 series), but "
+        "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.  (A Pascal sm_60/61 or Maxwell sm_52 build is "
         "-DSTRATA_EXPERIMENTAL_SM60=ON; upstream does not support it.)")
     endif()
     if(_base LESS 52)
@@ -285,6 +296,11 @@ elseif(STRATA_ENABLE_CUDA)
     # every target sees it: the Pascal / Volta code paths (the Volta prompt attention, PR #600) are compiled into this
     # build only, so the ready-made engine (sm_75+) keeps exactly the code it had
     add_compile_definitions(STRATA_EXPERIMENTAL_SM60=1)
+  endif()
+  if(_strata_has_sm70)
+    # Volta (sm_70) first-class support: compiles Volta prompt attention (m8n8k4) and lowers device_info floor to 7.0
+    # without requiring STRATA_EXPERIMENTAL_SM60; sm_75+ CUDA 13 builds never define this.
+    add_compile_definitions(STRATA_SM70_BUILT=1)
   endif()
   message(STATUS "Strata: CUDA enabled, arch ${CMAKE_CUDA_ARCHITECTURES}")
   set(_strata_gpu_runtime_target CUDA::cudart)
@@ -591,9 +607,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(qsa_select_long_parity PROPERTIES ENVIRONMENT "STRATA_SCORES_DX=1;STRATA_TOPK_MULTI=1")
     set_tests_properties(qsa_select_long_parity_n3 PROPERTIES ENVIRONMENT "STRATA_SCORES_DX=1;STRATA_TOPK_MULTI=1;STRATA_TOPK_MULTI_N=3")
   endif()
-  # PR #600: the Volta (sm_70) prompt attention's latency pipeline against the FP32 kernel it replaces.  Only in the
-  # experimental sm_60/sm_70 build, where prompt_attn_v70_kernel is compiled in.
-  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60)
+  # PR #600: the Volta (sm_70) prompt attention's latency pipeline against the FP32 kernel it replaces.
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND (STRATA_EXPERIMENTAL_SM60 OR _strata_has_sm70))
     add_executable(qsa_prompt_attn_sm70_bench bench/qsa_prompt_attn_sm70_bench.cpp)
     target_include_directories(qsa_prompt_attn_sm70_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_prompt_attn_sm70_bench PRIVATE strata_kernels CUDA::cudart)

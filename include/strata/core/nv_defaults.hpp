@@ -25,10 +25,12 @@
 namespace strata::core {
 
 /// STRATA_ADAPT_FETCH=2 as a default (0.2.17 / 0.2.20): compute capability 12.x cards with at most
-/// kAdaptFetchMaxVramBytes (16 GiB), or sm_86/sm_89 cards with at most kAdaptFetchLowVramBytes (13 GiB).
+/// kAdaptFetchMaxVramBytes (16 GiB), Volta sm_70 cards with at most kAdaptFetchVoltaVramBytes (17 GiB, V100 16 GB),
+/// or sm_75/sm_86/sm_89 cards with at most kAdaptFetchLowVramBytes (13 GiB).
 /// A card with more VRAM keeps it opt-in.  Only a single-GPU run uses it (a layer split, helper cards,
 /// a peer tier, --batch, resident RAM mode and the other cases the start-up line names turn it off).
 constexpr uint64_t kAdaptFetchMaxVramBytes = 16ull << 30;
+constexpr uint64_t kAdaptFetchVoltaVramBytes = 17ull << 30;
 constexpr uint64_t kAdaptFetchLowVramBytes = 13ull << 30;
 /// Whether STRATA_ADAPT_FETCH=2 is the default of a card with compute capability major.minor (raw) and `vram_bytes`
 /// of memory (cudaDeviceProp::totalGlobalMem; 0 = unknown, which is no).  Not about the environment: the off switches

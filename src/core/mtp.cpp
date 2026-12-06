@@ -135,7 +135,7 @@ bool mtp_hc_q8_on() {
     return on;
 #endif
 }
-// STRATA_MTP_SCREEN_HEAD (default 1 on CUDA sm_80+): use the 2-bit mapped Q8_0 proxy screener for MTP's pruned
+// STRATA_MTP_SCREEN_HEAD (default 1 on CUDA sm_70+): use the 2-bit mapped Q8_0 proxy screener for MTP's pruned
 // draft head (2.5 bits/weight proxy + exact Q8_0 Stage-2 rescore directly from the main head, including 4+2+2
 // in-place bit-plane layout), cutting head traffic and VRAM while keeping Dynamic OOV vocab active even under
 // --mtp-q4 all. Set =0 to fall back to a gathered Q4_0/Q8_0 dhead_ copy.
@@ -150,13 +150,14 @@ bool mtp_screen_head_on(int dev) {
     (void) dev;
     return false;
 #else
-    int cc_major = 0;
+    int cc_major = 0, cc_minor = 0;
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
-    return strata::cc_major_of(cc_major) >= 8;
+    return strata::cc_major_of(cc_major) * 10 + strata::cc_minor_of(cc_minor) >= 70;
 #endif
 #endif
 }
@@ -215,12 +216,15 @@ bool mtp_device_is_sm89_or_sm120() {
         if (!ok) (void) cudaGetLastError();
         const int cc = ok ? 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr) : 0;
         const char* nv_off = std::getenv("STRATA_NV_DEFAULTS");
+        const char* sm70_off = std::getenv("STRATA_SM70_PERF");
         const char* sm89_off = std::getenv("STRATA_SM89_PERF");
         const bool allow_nv = !(nv_off != nullptr && nv_off[0] == '0');
+        const bool allow_70 = allow_nv && !(sm70_off != nullptr && sm70_off[0] == '0');
         const bool allow_89 = allow_nv && !(sm89_off != nullptr && sm89_off[0] == '0');
+        const bool is_70 = cc == 70 && allow_70;
         const bool is_89 = cc == 89 && allow_89;
         const bool is_120 = allow_nv && strata::sm120_default(maj, mnr);
-        per_dev[dev] = (is_89 || is_120) ? 2 : 1;
+        per_dev[dev] = (is_70 || is_89 || is_120) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }
@@ -3713,8 +3717,14 @@ bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& er
                 np.conditional.type = cudaGraphCondTypeIf;
                 np.conditional.size = 1;
                 cudaGraphNode_t cnode = nullptr;
-                if (cudaGraphAddNode(&cnode, parent_graph, leaves.empty() ? nullptr : leaves.data(), nullptr,
-                                     leaves.size(), &np) != cudaSuccess ||
+#if CUDART_VERSION >= 13000
+                const cudaError_t add_e = cudaGraphAddNode(&cnode, parent_graph, leaves.empty() ? nullptr : leaves.data(),
+                                                           nullptr, leaves.size(), &np);
+#else
+                const cudaError_t add_e = cudaGraphAddNode(&cnode, parent_graph, leaves.empty() ? nullptr : leaves.data(),
+                                                           leaves.size(), &np);
+#endif
+                if (add_e != cudaSuccess ||
                     np.conditional.phGraph_out == nullptr || np.conditional.phGraph_out[0] == nullptr) {
                     cond_setup_ok = false;
                     break;

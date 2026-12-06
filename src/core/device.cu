@@ -311,6 +311,9 @@ DeviceInfo device_info(int ordinal) {
 #if defined(STRATA_EXPERIMENTAL_SM60)
     constexpr int kMinCc = 60;
     const char* const kNeed = "6.0 or newer (this is the experimental Pascal / Volta build)";
+#elif defined(STRATA_SM70_BUILT)
+    constexpr int kMinCc = 70;
+    const char* const kNeed = "7.0 or newer (Volta V100 / RTX 20 / 30 / 40 / 50 series)";
 #else
     constexpr int kMinCc = 75;
     const char* const kNeed = "7.5 or newer (RTX 20 / 30 / 40 / 50 series)";

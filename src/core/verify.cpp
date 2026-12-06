@@ -142,12 +142,15 @@ inline bool device_is_sm89_or_sm120() {
         if (!ok) (void) cudaGetLastError();
         const int cc = ok ? 10 * strata::cc_major_of(maj) + strata::cc_minor_of(mnr) : 0;
         const char* nv_off = std::getenv("STRATA_NV_DEFAULTS");
+        const char* sm70_off = std::getenv("STRATA_SM70_PERF");
         const char* sm89_off = std::getenv("STRATA_SM89_PERF");
         const bool allow_nv = !(nv_off != nullptr && nv_off[0] == '0');
+        const bool allow_70 = allow_nv && !(sm70_off != nullptr && sm70_off[0] == '0');
         const bool allow_89 = allow_nv && !(sm89_off != nullptr && sm89_off[0] == '0');
+        const bool is_70 = cc == 70 && allow_70;
         const bool is_89 = cc == 89 && allow_89;
         const bool is_120 = allow_nv && strata::sm120_default(maj, mnr);
-        per_dev[dev] = (is_89 || is_120) ? 2 : 1;
+        per_dev[dev] = (is_70 || is_89 || is_120) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }

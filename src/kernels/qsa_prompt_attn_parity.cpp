@@ -9,6 +9,7 @@
 // then times both over a prompt chunk (the old one in batches of 32, as prefill.cpp calls it).
 // HIP builds (S6): the same checks for the RDNA4 matrix-core kernel (STRATA_HIP_WMMA), skipped (77) off gfx12.
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
+#include "strata/core/emulate.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -368,11 +369,23 @@ int main(int argc, char** argv) {
     fails += run(1, ctx, nq, reps);
 #if !defined(__HIP_PLATFORM_AMD__)
     fails += run(0, ctx, nq, reps);   // FP16 KV: the RDNA4 kernel takes int8 KV only
-    fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
-    fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
+    int dev = 0, maj = 0, mnr = 0;
+    const bool has_q4_tc = cudaGetDevice(&dev) == cudaSuccess &&
+                           cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                           cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                           (strata::cc_major_of(maj) * 10 + strata::cc_minor_of(mnr) >= 80 ||
+                            (strata::cc_major_of(maj) * 10 + strata::cc_minor_of(mnr) == 75 &&
+                             std::getenv("STRATA_PROMPT_ATTN_Q4_TC") != nullptr &&
+                             std::getenv("STRATA_PROMPT_ATTN_Q4_TC")[0] == '1'));
+    if (has_q4_tc) {
+        fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
+        fails += run(2, 1500, (std::min)(nq, (int64_t) 1500), reps);
+    } else {
+        std::printf("SKIP q4_0 prompt attn TC on cc < 80 (uses decode fallback)\n");
+    }
 #endif
-    fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
-    fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
+    fails += run(1, 1500, (std::min)(nq, (int64_t) 1500), reps);   // short context: the selection is every cell
+    fails += run(1, 2100, (std::min)(nq, (int64_t) 256), reps);    // the identity-to-sparse edge
     std::printf("FAILURES: %d\n", fails);
     return fails;
 }

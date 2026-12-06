@@ -156,10 +156,41 @@ int main() {
         CHECK(nv_default_env(7, 5, false).empty());
         unset("STRATA_SM75_PERF");
     }
-    // Pre-sm_75 tables (sm_70 Volta, sm_61 Pascal): 7 safe switches, no sm_80+-only GDN_TC
-    for (const auto& [mj, mn, off_env] : std::vector<std::tuple<int, int, const char*>>{
-             {7, 0, "STRATA_SM70_PERF"}, {6, 1, "STRATA_SM61_PERF"}}) {
-        const auto t = nv_default_env(mj, mn, false);
+    // Volta (sm_70 V100 / Titan V): 19 verified switches + PF_WMMA (when !defaults026), no sm_80+-only GDN_TC
+    {
+        const auto t = nv_default_env(7, 0, false);
+        CHECK(t.size() == 20);
+        CHECK(find(t, "STRATA_SIDE_MIXER") && *find(t, "STRATA_SIDE_MIXER") == "2");
+        CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
+        CHECK(find(t, "STRATA_GR_UP75") && *find(t, "STRATA_GR_UP75") == "1");
+        CHECK(find(t, "STRATA_GU_SWIGLU") && *find(t, "STRATA_GU_SWIGLU") == "1");
+        CHECK(find(t, "STRATA_QSA_ROWS") && *find(t, "STRATA_QSA_ROWS") == "1");
+        CHECK(find(t, "STRATA_B6_MMVQ_ROWS") && *find(t, "STRATA_B6_MMVQ_ROWS") == "1");
+        CHECK(find(t, "STRATA_SPEC_COST") && *find(t, "STRATA_SPEC_COST") == "1");
+        CHECK(find(t, "STRATA_GDN_SPLIT") && *find(t, "STRATA_GDN_SPLIT") == "1");
+        CHECK(find(t, "STRATA_FUSE_CONVAB") && *find(t, "STRATA_FUSE_CONVAB") == "1");
+        CHECK(find(t, "STRATA_FUSE_WAIT") && *find(t, "STRATA_FUSE_WAIT") == "2");
+        CHECK(find(t, "STRATA_DF_PLE") && *find(t, "STRATA_DF_PLE") == "1");
+        CHECK(find(t, "STRATA_QFUSE") && *find(t, "STRATA_QFUSE") == "1");
+        CHECK(find(t, "STRATA_GDN_CONVL2") && *find(t, "STRATA_GDN_CONVL2") == "1");
+        CHECK(find(t, "STRATA_DEQUANT_SIDE") && *find(t, "STRATA_DEQUANT_SIDE") == "1");
+        CHECK(find(t, "STRATA_PLE_COPY_STREAM") && *find(t, "STRATA_PLE_COPY_STREAM") == "1");
+        CHECK(find(t, "STRATA_LFUSE") && *find(t, "STRATA_LFUSE") == "1");
+        CHECK(find(t, "STRATA_EXP_MODE") && *find(t, "STRATA_EXP_MODE") == "8");
+        CHECK(find(t, "STRATA_SM70_TABLE") && *find(t, "STRATA_SM70_TABLE") == "1");
+        CHECK(find(t, "STRATA_Q80_ROWS1") && *find(t, "STRATA_Q80_ROWS1") == "1");
+        CHECK(find(t, "STRATA_PF_WMMA") && *find(t, "STRATA_PF_WMMA") == "1");
+        CHECK(!find(t, "STRATA_GDN_TC"));
+        CHECK(!find(t, "STRATA_HC_UPMIX"));
+        const auto t026 = nv_default_env(7, 0, true);
+        CHECK(t026.size() == 19 && !find(t026, "STRATA_PF_WMMA"));
+        put("STRATA_SM70_PERF", "0");
+        CHECK(nv_default_env(7, 0, false).empty());
+        unset("STRATA_SM70_PERF");
+    }
+    // Pascal (sm_61 P40 / 1080 Ti): 7 safe switches, no sm_80+-only GDN_TC
+    {
+        const auto t = nv_default_env(6, 1, false);
         CHECK(t.size() == 7);
         CHECK(find(t, "STRATA_SPEC_COST") && *find(t, "STRATA_SPEC_COST") == "1");
         CHECK(find(t, "STRATA_GDN_SPLIT") && *find(t, "STRATA_GDN_SPLIT") == "1");
@@ -169,9 +200,9 @@ int main() {
         CHECK(find(t, "STRATA_QFUSE") && *find(t, "STRATA_QFUSE") == "1");
         CHECK(find(t, "STRATA_GDN_CONVL2") && *find(t, "STRATA_GDN_CONVL2") == "1");
         CHECK(!find(t, "STRATA_GDN_TC"));
-        put(off_env, "0");
-        CHECK(nv_default_env(mj, mn, false).empty());
-        unset(off_env);
+        put("STRATA_SM61_PERF", "0");
+        CHECK(nv_default_env(6, 1, false).empty());
+        unset("STRATA_SM61_PERF");
     }
     {
         const auto a = nv_default_env(8, 6, false), b = nv_default_env(8, 6, true);
@@ -244,7 +275,18 @@ int main() {
         CHECK(adapt_fetch_default_card(7, 5, 11ull << 30));
         CHECK(adapt_fetch_default_card(7, 5, 13ull << 30));
         CHECK(!adapt_fetch_default_card(7, 5, 16ull << 30));
+        CHECK(!adapt_fetch_default_card(7, 0, 0));
+        CHECK(adapt_fetch_default_card(7, 0, 16ull << 30));
+        CHECK(adapt_fetch_default_card(7, 0, 17ull << 30));
+        CHECK(!adapt_fetch_default_card(7, 0, 32ull << 30));
         CHECK(!adapt_fetch_default_card(6, 0, 12ull << 30));
+
+        const auto v16 = nv_default_env(7, 0, false, 16ull << 30);
+        CHECK(v16.size() == 21 && find(v16, "STRATA_ADAPT_FETCH") && *find(v16, "STRATA_ADAPT_FETCH") == "2");
+        const auto v16_026 = nv_default_env(7, 0, true, 16ull << 30);
+        CHECK(v16_026.size() == 19 && !find(v16_026, "STRATA_ADAPT_FETCH") && !find(v16_026, "STRATA_PF_WMMA"));
+        const auto v32 = nv_default_env(7, 0, false, 32ull << 30);
+        CHECK(v32.size() == 20 && !find(v32, "STRATA_ADAPT_FETCH"));
 
         const auto b16 = nv_default_env(12, 0, false, 16ull << 30);
         CHECK(b16.size() == 19 && find(b16, "STRATA_ADAPT_FETCH") && *find(b16, "STRATA_ADAPT_FETCH") == "2");

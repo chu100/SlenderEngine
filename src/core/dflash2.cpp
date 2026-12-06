@@ -87,7 +87,7 @@ bool df2_screen_env_allowed(int device, bool& forced) {
         int cc_major = 0, cc_minor = 0;
         if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
             cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
-            strata::cc_major_of(cc_major) * 10 + strata::cc_minor_of(cc_minor) < 75) {
+            strata::cc_major_of(cc_major) * 10 + strata::cc_minor_of(cc_minor) < 70) {
             (void) cudaGetLastError();
             return false;
         }

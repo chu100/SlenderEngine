@@ -2301,14 +2301,22 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         }
         if (cc_major[dev] < 8) {
             // no TF32 tensor cores: FP32 tiled block scorer. Default =2 on sm_75 Turing (STRATA_SELECT_SIMT=0 or
-            // STRATA_SM75_PERF=0 opts out); opt-in on Volta/Pascal.
+            // STRATA_SM75_PERF=0 opts out) and sm_70 Volta (STRATA_SELECT_SIMT=0, STRATA_SM70_PERF=0, or
+            // STRATA_NV_DEFAULTS=0 opts out); opt-in on Pascal.
             const bool t75 = (cc_major[dev] == 7 && cc_minor[dev] == 5);
+            const bool v70 = (cc_major[dev] == 7 && cc_minor[dev] == 0);
             static const int simt_env = [] {
                 const char* v = std::getenv("STRATA_SELECT_SIMT");
                 if (v == nullptr || v[0] == '\0') return -1;
                 return v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
             }();
-            const int simt = (simt_env >= 0) ? simt_env : (t75 && strata::sm75_series() ? 2 : 0);
+            static const bool sm70_on = [] {
+                const char* nv = std::getenv("STRATA_NV_DEFAULTS");
+                if (nv != nullptr && nv[0] == '0') return false;
+                const char* p = std::getenv("STRATA_SM70_PERF");
+                return p == nullptr || p[0] == '\0' || std::atoi(p) != 0;
+            }();
+            const int simt = (simt_env >= 0) ? simt_env : ((t75 && strata::sm75_series()) || (v70 && sm70_on) ? 2 : 0);
             if (!simt) return false;
             const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
             if (simt == 2) {

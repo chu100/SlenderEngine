@@ -20,6 +20,7 @@ bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
     const int mj = strata::cc_major_of(major), mn = strata::cc_minor_of(minor);
     if (vram_bytes == 0) return false;
     if (mj == 12) return vram_bytes <= kAdaptFetchMaxVramBytes;
+    if (mj == 7 && mn == 0) return vram_bytes <= kAdaptFetchVoltaVramBytes;
     if ((mj == 8 && (mn == 6 || mn == 9)) || (mj == 7 && mn == 5)) return vram_bytes <= kAdaptFetchLowVramBytes;
     return false;
 }
@@ -148,11 +149,40 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_LFUSE", "1"},
         };
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
-    } else if ((mj == 7 && mn == 0) || (mj == 6 && mn == 1)) {
-        // Pre-sm_75 (Volta sm_70 V100, Pascal sm_61 P40/1080 Ti):
+    } else if (mj == 7 && mn == 0) {
+        // Volta (sm_70: Tesla V100 16/32 GB, Titan V):
+        // 19 verified bitwise / exact / portable Volta speed switches + PF_WMMA (FP16->FP32 Tensor Core grouped MoE
+        // prefill, 112-125 TF vs 28 TOPS dp4a) + ADAPT_FETCH=2 on 16 GB cards (<= 17 GiB). No sm_80+-only GDN_TC/HC_UPMIX.
+        if (off("STRATA_SM70_PERF")) return t;
+        t = {
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_ATTN_DAILY", "1"},
+            {"STRATA_GR_UP75", "1"},
+            {"STRATA_GU_SWIGLU", "1"},
+            {"STRATA_QSA_ROWS", "1"},
+            {"STRATA_B6_MMVQ_ROWS", "1"},
+            {"STRATA_SPEC_COST", "1"},
+            {"STRATA_GDN_SPLIT", "1"},
+            {"STRATA_FUSE_CONVAB", "1"},
+            {"STRATA_FUSE_WAIT", "2"},
+            {"STRATA_DF_PLE", "1"},
+            {"STRATA_QFUSE", "1"},
+            {"STRATA_GDN_CONVL2", "1"},
+            {"STRATA_DEQUANT_SIDE", "1"},
+            {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_LFUSE", "1"},
+            {"STRATA_EXP_MODE", "8"},
+            {"STRATA_SM70_TABLE", "1"},
+            {"STRATA_Q80_ROWS1", "1"},
+        };
+        if (!defaults026) {
+            t.push_back({"STRATA_PF_WMMA", "1"});
+            if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
+        }
+    } else if (mj == 6 && mn == 1) {
+        // Pascal (sm_61: P40 / 1080 Ti):
         // safe 0-ULP / fork-verified speed switches (no sm_80+-only GDN_TC).
-        const char* perf_env = (mj == 7 && mn == 0) ? "STRATA_SM70_PERF" : "STRATA_SM61_PERF";
-        if (off(perf_env)) return t;
+        if (off("STRATA_SM61_PERF")) return t;
         t = {
             {"STRATA_SPEC_COST", "1"},
             {"STRATA_GDN_SPLIT", "1"},
@@ -227,7 +257,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
                      set.size(), (sm60 && !fetch_set) ? "exact " : "",
                      perf_env,
                      (sm120 || sm121) ? ", as does STRATA_DEFAULTS=026" : "",
-                     fetch_set ? (mj == 12
+                     fetch_set ? ((mj == 12 || (mj == 7 && mn == 0))
                                       ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off"
                                       : "; ADAPT_FETCH is on because this card has 13 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off")
                                : "");

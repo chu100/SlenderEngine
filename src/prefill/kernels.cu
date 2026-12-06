@@ -4129,15 +4129,18 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
 #else
     (void) variant;   // the quad recurrence kernels are AMD-only
 #endif
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__)
     const char* chunk_v = std::getenv("STRATA_GDN_CHUNK");
     const int chunk_env = chunk_v && *chunk_v ? std::atoi(chunk_v) : -1;
-    static const bool volta = gdn_chunk_available();   // runtime cc == 7.0 (the kernels are compiled for sm_70 only)
-    const bool chunked = !serial && T > 0 && (HV_T == 48 && C_T == 10240) && (chunk_env >= 0 ? chunk_env != 0 : false);
+    const bool volta_chunk_48 = !serial && T >= 64 && (HV_T == 48 && C_T == 10240) &&
+                                (gdn_chunk_volta_enabled() || (chunk_env > 0 && !gdn_chunk_turing_enabled()));
+#if defined(STRATA_EXPERIMENTAL_SM60)
+    static const bool volta_rec_ok = gdn_chunk_available();
     const char* warp_v = std::getenv("STRATA_GDN_REC_WARP");
     const int warp_env = warp_v && *warp_v ? std::atoi(warp_v) : 0;
-    const bool warp_rec = !serial && !chunked && T > 0 && volta && warp_env != 0;
-    if (chunked && T >= 64) {
+    const bool warp_rec = !serial && !volta_chunk_48 && T > 0 && volta_rec_ok && warp_env != 0;
+#endif
+    if (volta_chunk_48) {
         const int64_t T64 = T - T % 64;
         gdn_chunk_recurrence(state, h, gate, beta, y, T64, stream, state_bf16);
         if (T > T64)
@@ -4145,7 +4148,9 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
                 state, h + T64 * C_T, gate + T64 * HV_T, beta + T64 * HV_T, y + T64 * (size_t) HV_T * S, T - T64, state_bf16);
         if (with_out)
             gdn_out_norm_kernel<HV_T><<<dim3((unsigned) T, HV_T), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
-    } else if (warp_rec) {
+    }
+#if defined(STRATA_EXPERIMENTAL_SM60)
+    else if (warp_rec) {
         if (warp_env == 2)
             gdn_rec_cols_pipe_fast_kernel<HV_T, C_T><<<HV_T * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta,
                                                                                                              y, T, state_bf16);
@@ -4153,7 +4158,9 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
             gdn_rec_cols_warp_kernel<HV_T, C_T><<<HV_T * NCB, S, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T, state_bf16);
         if (with_out)
             gdn_out_norm_kernel<HV_T><<<dim3((unsigned) T, HV_T), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
-    } else
+    }
+#endif
+    else
 #endif
     if ((serial && with_out) || T <= 0 || variant == 2) {   // the fused kernel needs z/gamma: only with the output
         gdn_rec_kernel<HV_T, C_T><<<HV_T, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, z, gamma, eps, y, y16, T, ld16, state_bf16);
@@ -4214,7 +4221,7 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
                 if (e == cudaSuccess) sel = kGdnChunked;
                 else if (pr && wanted == kGdnChunked) why = gdn_chunk_why(false, e, false);
             }
-            if (sel == kGdnNone && T >= 32 && gdn_chunk_turing_enabled()) {
+            if (sel == kGdnNone && T >= 32 && (gdn_chunk_turing_enabled() || gdn_chunk_volta_enabled())) {
                 const int64_t T32 = T - (T % 32);
                 if (gdn_chunk32_recurrence(state, h, gate, beta, y, T32, HV_T, C_T, cs, state_bf16)) {
                     if (T > T32) {

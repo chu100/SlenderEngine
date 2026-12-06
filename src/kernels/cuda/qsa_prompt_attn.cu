@@ -2693,9 +2693,8 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
 }
 
 
-// PR #600: compiled only into the experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON), the one build that runs on a
-// Volta card; the ready-made engine has none of it (no extra kernels to load, the same code as before).
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+// PR #600: compiled into Volta (sm_70) and experimental sm_60/sm_70 builds; sm_75+ CUDA 13 builds omit it.
+#if !defined(__HIPCC__) && (defined(STRATA_EXPERIMENTAL_SM60) || defined(STRATA_SM70_BUILT))
 // ---- sm_70 (Volta): v1's structure on mma.m8n8k4 ------------------------------------------------------------------
 // Volta's tensor cores only have m8n8k4 (FP16 in, FP32 accumulate): per warp FOUR independent 8x8x4 products, one per
 // quad-pair (QP q = lanes 4q..4q+3 and 4q+16..4q+19; thread j = (lane & 3) + 4 * (lane >> 4) within it). Layout, measured on
@@ -3105,13 +3104,13 @@ bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     }
     return true;
 }
-#else   // AMD, or a build without STRATA_EXPERIMENTAL_SM60: no m8n8k4 kernel (the caller keeps the old one)
+#else   // AMD, or a build without sm_70 support: no m8n8k4 kernel (the caller keeps the old one)
 template <int G, int KV_MODE>
 bool launch70(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&, float*,
               int64_t, cudaStream_t) {
     return false;
 }
-#endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
+#endif  // !__HIPCC__ && (STRATA_EXPERIMENTAL_SM60 || STRATA_SM70_BUILT)
 
 #if defined(__HIPCC__)
 // ---- S6: the int8-KV prompt attention on RDNA4 matrix cores (opt-in: STRATA_HIP_WMMA=1, gfx12 only). The design of
@@ -3677,12 +3676,13 @@ bool prompt_attn_batch_g(const float* q, const QsaAttnPools& pools, const int32_
             if (volta) return launch70<G, 1>(q, pools, ids, steps, cap, s, attn, n_q, st);
         }
         // Turing: v2 with register staging instead of cp.async — default ON on sm_75 (STRATA_PA_V2T=0 or STRATA_SM75_PERF=0 opts out).
+        // Never allow launch_i8 (m16n8k8, sm_75+) on Volta (cc == 70).
         static const bool v2t = [] {
             const char* e = std::getenv("STRATA_PA_V2T");
             if (e != nullptr && e[0] != '\0') return e[0] != '0';
             return strata::sm75_series();
         }();
-        if (v1 || (turing && !v2t)) {
+        if (v1 || volta || (turing && !v2t)) {
             // #1821 (xrip): v1 with the next chunk's rows prefetched in registers and K/V sharing one buffer (two blocks an
             // SM), the same bits.  STRATA_PA_V1_PREFETCH=0 / 1 forces it off / on; unset: a Turing card with
             // STRATA_SM75_PERF=1.

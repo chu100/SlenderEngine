@@ -153,6 +153,10 @@ int main() {
         fails += run(42, 2560, 640, rng);
         for (int ty : {20, 21, 23}) fails += run(ty, 1280, 2560, rng);   // this pack's gate/up formats, generic WK=256 path
         fails += run(20, 2560, 640, rng);                                // the IQ4_NL down, the new WK=128 lane
+        fails += run(23, 1024, 2048, rng);                               // Qwen4-35B-A3B UD-Q4_K_M gate/up (IQ4_XS)
+        fails += run(12, 1024, 2048, rng);                               // Qwen4-35B-A3B UD-Q4_K_M gate/up (Q4_K)
+        fails += run(13, 2048, 512, rng);                                // Qwen4-35B-A3B UD-Q4_K_M down (Q5_K)
+        fails += run(14, 2048, 512, rng);                                // Q6_K down
     }
     if (!ran) { std::printf("pf_wmma_parity: needs sm_70+, skipped\n"); return 77; }
     std::printf("pf_wmma_parity: %d failures on %d devices\n", fails, ran);

@@ -859,11 +859,32 @@ Ws32& ws32() {
 bool gdn_chunk_available() {
 #if defined(__HIPCC__)
     return false;
-#elif defined(STRATA_EXPERIMENTAL_SM60)
+#else
     const int cc = gdn_chunk_cc();
     return cc == 70 || (cc == 75 && gdn_chunk_turing_enabled());
+#endif
+}
+
+bool gdn_chunk_volta_enabled() {
+#if defined(__HIPCC__)
+    return false;
 #else
-    return gdn_chunk_turing_enabled();
+    const char* env = std::getenv("STRATA_GDN_CHUNK");
+    if (env != nullptr && env[0] != '\0') {
+        const int v = std::atoi(env);
+        if (v == 0 || v == 2) return false;   // 0 = off, 2 = FP32 FMA parity oracle
+    } else {
+        const char* nv = std::getenv("STRATA_NV_DEFAULTS");
+        if (nv != nullptr && nv[0] == '0') return false;
+        const char* p = std::getenv("STRATA_SM70_PERF");
+        if (p != nullptr && p[0] != '\0' && std::atoi(p) == 0) return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return gdn_chunk_cc_of(dev) == 70 && gdn_chunk_has_tc_of(dev);
 #endif
 }
 

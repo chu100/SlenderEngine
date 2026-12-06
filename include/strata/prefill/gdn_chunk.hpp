@@ -64,6 +64,10 @@ bool gdn_chunk_available();
 /// (default ON on sm_75 GPUs with Tensor Cores; STRATA_GDN_CHUNK=0 or STRATA_SM75_PERF=0 opts out; false on GTX 16xx).
 bool gdn_chunk_turing_enabled();
 
+/// True when the Volta (sm_70, CH=64 for HV=48 and CH=32 for HV=32/48) WMMA chunked GDN path is active on the current
+/// device (default ON on sm_70 GPUs; STRATA_GDN_CHUNK=0, STRATA_SM70_PERF=0, or STRATA_NV_DEFAULTS=0 opts out).
+bool gdn_chunk_volta_enabled();
+
 /// The chunked recurrence over `T` tokens (T a multiple of 64 for Volta CH=64 - the caller keeps `T % 64` for the
 /// recurrent kernel; `gdn_recurrence` does this itself).  Same buffers and conventions as `gdn_recurrence`, minus the
 /// output norm, which the caller runs over the whole chunk as before:

@@ -5,6 +5,7 @@
 #include "mcpm5_kernels.hpp"
 #include "mcpm5_quant.cuh"
 
+#include "strata/core/emulate.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -2991,8 +2992,10 @@ bool mcpm5_device_no_tensor_cores() noexcept {
     if (cudaGetDevice(&dev) != cudaSuccess) return true;
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return true;
-    const int cc = prop.major * 10 + prop.minor;
-    if (cc < 75) return true;
+    const int cc = strata::cc_major_of(prop.major) * 10 + strata::cc_minor_of(prop.minor);
+    // Volta (sm_70) has FP16 Tensor Cores (cuBLAS TC GEMM); only Pascal (< 70) and
+    // GTX 16xx / Quadro T-series Turing parts lack Tensor Cores.
+    if (cc < 70) return true;
     if (cc == 75) {
         const char* nm = prop.name;
         if (std::strstr(nm, "GTX 16") != nullptr ||
@@ -3008,13 +3011,11 @@ bool mcpm5_device_no_tensor_cores() noexcept {
 bool mcpm5_device_has_sm80_tc() noexcept {
     const char* no_tc = std::getenv("STRATA_MCPM5_NO_TC");
     if (no_tc != nullptr && no_tc[0] != '\0' && std::strcmp(no_tc, "0") != 0) return false;
-    const char* emu = std::getenv("STRATA_EMULATE_CC");
-    if (emu != nullptr && emu[0] != '\0' && std::atoi(emu) < 80) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-    const int cc = prop.major * 10 + prop.minor;
+    const int cc = strata::cc_major_of(prop.major) * 10 + strata::cc_minor_of(prop.minor);
     if (cc < 80) return false;
     return !mcpm5_device_no_tensor_cores();
 }
