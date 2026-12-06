@@ -139,6 +139,17 @@ inline bool prefill_layer_major_resolve(const char* env, bool hip, int stages, b
     return prefill_layer_major_default(hip, stages, v026);
 }
 
+/// Auto-enable layer-major prefill for long prompts (n >= 2 * chunk) on single-card CUDA sm_80+ when residual rows
+/// fit in VRAM (r_dev = true, 0 B of FP32 R_host PCIe traffic), avoiding repeated expert re-streaming across chunks.
+/// STRATA_PREFILL_LAYER_MAJOR=0 disables; STRATA_PREFILL_LAYER_MAJOR=1 forces; STRATA_DEFAULTS=026 disables auto.
+inline bool prefill_layer_major_long_default(bool hip, int cc, int stages, bool v026 = false) {
+    return !v026 && !hip && cc >= 80 && stages <= 1;
+}
+inline bool prefill_layer_major_long_resolve(const char* env, bool hip, int cc, int stages, bool v026 = false) {
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    return prefill_layer_major_long_default(hip, cc, stages, v026);
+}
+
 
 /// The small-card prompt path (owner's yes 2026-11-02; DF2-MEM, phaseA-tests/blackwell/RESULTS-DF2MEM.md sections 5-10).  On one CUDA card whose expert
 /// cache is small, the default prompt path has to read prompts in chunks below 8,192 tokens and streams every expert again for every chunk; reading them

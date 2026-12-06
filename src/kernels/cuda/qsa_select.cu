@@ -2364,20 +2364,26 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 }
 
 #if !defined(__HIPCC__)
-// Only Turing has a retained model measurement for this CUDA dispatch. Other CUDA devices keep the capacity rule
-// (the RTX 5070 regression below). Cache the properties per calling thread; layer-split device switches are checked.
-static bool topk_active_turing_device() {
+// Turing (sm_75) and Ampere+ (sm_80/86/89/120): use the caller's active block count when known (prefill), keeping
+// max_blocks as the score-row stride so large --max-context values do not force 6-pass wide fallback when active
+// blocks fit in registers or sample top-k. Decode/captured graphs omit active_blocks and never query the device here.
+static bool topk_active_device() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     static thread_local int cached_device = -1;
-    static thread_local bool turing = false;
+    static thread_local bool enabled = false;
     if (dev != cached_device) {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-        turing = prop.major == 7 && prop.minor == 5;
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        const int cc = strata::cc_major_of(major) * 10 + strata::cc_minor_of(minor);
+        enabled = (cc == 75 || cc >= 80);
         cached_device = dev;
     }
-    return turing;
+    return enabled;
 }
 #endif
 
@@ -2673,7 +2679,8 @@ bool topk_split_device() {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = (env == 1 || strata::sm75_default(major, minor)) ? 1 : 2;   // Turing, STRATA_SM75_PERF=1
+        const int cc = strata::cc_major_of(major) * 10 + strata::cc_minor_of(minor);
+        ok[dev] = (env == 1 || strata::sm75_default(major, minor) || cc >= 80) ? 1 : 2;   // Turing + Ampere/Ada/Blackwell (sm_80+)
     }
     return ok[dev] == 1;
 }
@@ -2906,7 +2913,8 @@ bool topk_sample_on() {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = strata::sm75_default(major, minor) ? 1 : 2;
+        const int cc = strata::cc_major_of(major) * 10 + strata::cc_minor_of(minor);
+        ok[dev] = (strata::sm75_default(major, minor) || cc >= 80) ? 1 : 2;
     }
     return ok[dev] == 1;
 }
@@ -3431,7 +3439,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     // on whatever card runs the tests (the kernels are the same on every architecture)
     static const bool any_card = [] { const char* v = std::getenv("STRATA_TOPK_ACTIVE_ANY"); return v && v[0] == '1'; }();
     const bool counted = !capacity_guard && active_blocks > 0 && active_blocks <= max_blocks &&
-                         (any_card || topk_active_turing_device());
+                         (any_card || topk_active_device());
 #endif
     const int64_t reach = counted && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t fit = (int64_t) TK_T * (counted ? TK_PER_MAX : TK_PER);

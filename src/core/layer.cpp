@@ -757,18 +757,21 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
         p.slots = g_shared_kv_pool->total_subpages();
         return p;
     }
-    if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
+    if (ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
     static const bool main_off = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
-    if (ring_cells > 0 ? ring_off : main_off) return p;
+    // Always ring the MTP drafter KV to its attention window when smaller than max_cells, even if main KV is
+    // fully resident (g_kv_resident == 0): frees 118-244 MiB VRAM at 150K-262K for extra expert cache slots.
     if (ring_cells > 0) {
+        if (ring_off) return p;
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
-    } else {
-        const int64_t r = (std::max(g_kv_resident, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
-        if (r < p.pages) { p.mode = 1; p.slots = r; }
+        return p;
     }
+    if (g_kv_resident <= 0 || main_off) return p;
+    const int64_t r = ((std::max)(g_kv_resident, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
+    if (r < p.pages) { p.mode = 1; p.slots = r; }
     return p;
 }
 uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8) {
