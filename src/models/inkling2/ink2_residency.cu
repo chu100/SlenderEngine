@@ -165,6 +165,12 @@ bool ResidencyMap::open(const strata::GgufModel& gm, size_t room, std::string& w
         L.dn_type = (int) tdn->type;
         L.row_gu = row_bytes(L.gu_type, (int64_t) tgu->shape[0]);
         L.row_dn = row_bytes(L.dn_type, (int64_t) tdn->shape[0]);
+        if (L.row_gu == 0 || L.row_dn == 0) {
+            why = "layer " + std::to_string(phys) + " has unsupported expert quant types (" +
+                  std::to_string(L.gu_type) + "/" + std::to_string(L.dn_type) + ")";
+            close();
+            return false;
+        }
         const uint64_t rows_all_gu = tgu->elements() / (uint64_t) tgu->shape[0];
         const uint64_t rows_all_dn = tdn->elements() / (uint64_t) tdn->shape[0];
         L.gu_bytes = L.row_gu * (size_t) rows_all_gu;
@@ -192,6 +198,12 @@ bool ResidencyMap::open(const strata::inkling2native::NativeSource& ns, size_t r
         L.dn_type = (int) tdn->type;
         L.row_gu = row_bytes(L.gu_type, (int64_t) tgu->shape[0]);
         L.row_dn = row_bytes(L.dn_type, (int64_t) tdn->shape[0]);
+        if (L.row_gu == 0 || L.row_dn == 0) {
+            why = "layer " + std::to_string(phys) + " has unsupported expert quant types (" +
+                  std::to_string(L.gu_type) + "/" + std::to_string(L.dn_type) + ")";
+            close();
+            return false;
+        }
         const uint64_t rows_all_gu = tgu->elements() / (uint64_t) tgu->shape[0];
         const uint64_t rows_all_dn = tdn->elements() / (uint64_t) tdn->shape[0];
         L.gu_bytes = L.row_gu * (size_t) rows_all_gu;

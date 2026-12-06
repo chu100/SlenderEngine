@@ -1144,6 +1144,7 @@ struct GpuModel::Impl {
     uint64_t q8_epoch = 0;
     int q8_next = 0;
     Dev d_q8;                            ///< kQ8Slots x the widest slot's q8_1 bytes, bought at open
+    size_t q8_slot_stride = 0;           ///< fixed per-slot stride (covers up to kVerifyMax columns, zero overlap)
     size_t q8_bytes_cap = 0;             ///< the bytes `d_q8` holds (never allocated inside a capture)
     /// MR-7c P7a: the routed experts' dp4a halves - the hidden's q8_1 image (one block a 32 values of NE) and every
     /// job's Situ output quantized (n_jobs x NFF/32 blocks).
@@ -1413,17 +1414,16 @@ const void* GpuModel::Impl::q8_apply(const float* x, int n_in, int ncols) {
     const size_t bytes = q8_1_bytes(n_in, ncols);
     if (bytes == 0 || n_in <= 0 || ncols <= 0) return nullptr;
     const size_t stride = (bytes + 127) / 128 * 128;   // 16-byte aligned slots, so each quantize is aligned
-    if (stride == 0) return nullptr;
+    if (stride == 0 || stride > q8_slot_stride) return nullptr;
     // **The buffer is bought at OPEN, never here.**  A decode's `apply` runs inside a CUDA graph capture, where a
-    // `cudaMalloc` is illegal (it turned into a 27 KiB allocation failure with 616 MiB free, and every later launch
-    // then saw a sticky context error).  `q8_bytes_cap` is the widest a slot can ever be, so this is a pure test.
-    if (stride * (size_t) kQ8Slots > q8_bytes_cap) return nullptr;
+    // `cudaMalloc` is illegal.  Using fixed `q8_slot_stride` guarantees slots never overlap across varying `n_in`.
+    if (q8_slot_stride * (size_t) kQ8Slots > q8_bytes_cap) return nullptr;
     if (q8_next >= kQ8Slots) return nullptr;   // more distinct buffers than slots in one application: stay exact
     Q8Slot& s = q8_slot[q8_next++];
     s.x = x;
     s.n_in = n_in;
     s.ncols = ncols;
-    s.q = (uint8_t*) d_q8.p + stride * (size_t) (q8_next - 1);
+    s.q = (uint8_t*) d_q8.p + q8_slot_stride * (size_t) (q8_next - 1);
     s.epoch = q8_epoch;
     quantize_q8_1(x, s.q, n_in, ncols, stream);
     return s.q;
@@ -1879,8 +1879,18 @@ W GpuModel::Impl::upload_padded_relbias(const std::string& name, std::string& er
     W w = upload(name, err);
     if (!w.present()) return W{};
     std::vector<float> host((size_t) (RELEXT + 1) * RELLEN, 0.0f);
-    CK(cudaMemcpyAsync(host.data(), w.p, w.bytes, cudaMemcpyDeviceToHost, stream));
-    CK(cudaStreamSynchronize(stream));
+    if (w.type == 0) {
+        CK(cudaMemcpyAsync(host.data(), w.p, w.bytes, cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
+    } else {
+        const size_t elems = (size_t) w.n_in * (size_t) w.n_out;
+        float* tmp_d = nullptr;
+        CK(cudaMalloc((void**) &tmp_d, elems * sizeof(float)));
+        dequant_f32(w.type, w.p, tmp_d, (int64_t) elems, stream);
+        CK(cudaMemcpyAsync(host.data(), tmp_d, elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
+        cudaFree(tmp_d);
+    }
     W p;
     p.type = 0;
     p.n_in = RELLEN;
@@ -2054,6 +2064,10 @@ bool GpuModel::Impl::load_dense(std::string& err) {
         }
         const bool force_vram = std::getenv("STRATA_INK2_EMBED_VRAM") != nullptr;
         const size_t rb = row_bytes((int) te->type, (int) te->shape[0]);
+        if (rb == 0) {
+            err = "ink2gpu: token_embd.weight has unsupported type " + std::to_string(te->type);
+            return false;
+        }
         const size_t eb = rb * (size_t) (te->elements() / te->shape[0]);
         bool mapped_ok = false;
         if (!force_vram) {
@@ -2386,20 +2400,24 @@ bool GpuModel::Impl::place_experts(std::string& err) {
             if (stage_gu_cap + stage_dn_cap <= one) {
                 st_gu = res.stage(0);
                 st_dn = res.stage(0) + stage_gu_cap;
+            } else if (res.staging_contiguous() && stage_gu_cap + stage_dn_cap <= res.staging_bytes()) {
+                st_gu = res.stage(0);
+                st_dn = res.stage(0) + stage_gu_cap;
             }
         }
     }
     CK(cudaMalloc(&d_pos, sizeof(int32_t)));
     CK(cudaMalloc(&d_tok, sizeof(int32_t) * (size_t) max_cols));
-    // MR-7c P7a: the decode's q8_1 slot buffer, bought HERE (never inside a capture, where a cudaMalloc is illegal).
-    // A slot holds one projection's activation image at a decode's 1 column, and the widest input any dense product of
-    // this model reads is the control block's `cat` (2 * NE = 4,608 values); 8 slots cover `apply`'s distinct buffers.
-    q8_bytes_cap = 0;
+    // Pre-allocate `moe_experts_jobs` scratch for verify widths outside any CUDA graph capture.
+    moe_scratch_reserve(TOPK * kVerifyMax);
+    // MR-7c P7a: the decode/verify q8_1 slot buffer, bought HERE (never inside a capture, where cudaMalloc is illegal).
+    // Fixed per-slot stride covers up to `kVerifyMax` columns and the widest input (`2 * NE = 4608`), zero slot overlap.
+    q8_slot_stride = 0;
     for (int n_in : {NE, 2 * NE, 64, 3072, KVROW, NHEADS * HD, NHEADS * RELLEN, NEXP, NFF, kPfMaxK}) {
-        const size_t s = (q8_1_bytes(n_in, 1) + 127) / 128 * 128;
-        q8_bytes_cap = std::max(q8_bytes_cap, s);
+        const size_t s = (q8_1_bytes(n_in, kVerifyMax) + 127) / 128 * 128;
+        q8_slot_stride = (std::max)(q8_slot_stride, s);
     }
-    q8_bytes_cap *= (size_t) kQ8Slots;
+    q8_bytes_cap = q8_slot_stride * (size_t) kQ8Slots;
     CK(cudaMalloc(&d_q8.p, q8_bytes_cap));
     d_q8.n = q8_bytes_cap;
     d_q8.stream = stream;
@@ -2837,6 +2855,7 @@ void GpuModel::Impl::flush_sparse(int pos) {
 /// second.  Two strided writes into the interleaved layout are what make the two agree at every chunk width (at
 /// ncols == 1 the two layouts coincide, which is why this only showed up on a prompt).
 void GpuModel::Impl::control_into(float* dst, const float* cur, const float* msg, const Block& b, int j, int ncols) {
+    q8_new_epoch();
     rmsplain_into(work.cat, 0, 2 * NE, cur, NE, ncols, stream);
     rmsplain_into(work.cat, NE, 2 * NE, msg, NE, ncols, stream);
     if (!gemm_rows(b.ctrl_down[j].type, b.ctrl_down[j].p, work.cat, work.g64, 2 * NE, 64, ncols))
@@ -3384,17 +3403,39 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base, int il) {
     }
     // MR-7c P8 Step 4: a pinned NVFP4 outer layer managed by ExpertCache runs via device pointer tables (VRAM pool +
     // Prompt Loan + UVA cold fallback) even on non-fused-trunk models (e.g. mixed-quant GGUFs) with zero host syncs!
-    if (fused_decode && ncols == 1 && expert_cache.has_layer(b.phys) && L.gu_type == 40 && L.dn_type == 40 &&
+    // Covers both decode (`ncols == 1`) and batched DSpark verify (`verify_mode && ncols <= kVerifyMax`), row-invariant.
+    if (fused_decode && (ncols == 1 || (verify_mode && ncols <= kVerifyMax)) &&
+        expert_cache.has_layer(b.phys) && L.gu_type == 40 && L.dn_type == 40 &&
         d_moe_xq != nullptr && d_moe_hq != nullptr) {
         ProfZone zc(PC_PIN_COMP);
-        moe_build_jobs(work.ids, work.weights, 1, TOPK, d_jobs, stream);
-        quantize_q8_1(work.cur2, d_moe_xq, NE, 1, stream);
+        const int nj = ncols * TOPK;
+        moe_build_jobs(work.ids, work.weights, ncols, TOPK, d_jobs, stream);
+        quantize_q8_1(work.cur2, d_moe_xq, NE, ncols, stream);
         const float* s_gu_d = b.gu_scale.present() ? b.gu_scale.f() : nullptr;
         const float* s_dn_d = b.dn_scale.present() ? b.dn_scale.f() : nullptr;
-        moe_gu_situ_q8_fused(nullptr, 0, expert_cache.gu_ptrs(b.phys), s_gu_d, d_jobs, TOPK, d_moe_xq, d_moe_hq, 1,
+        moe_gu_situ_q8_fused(nullptr, 0, expert_cache.gu_ptrs(b.phys), s_gu_d, d_jobs, nj, d_moe_xq, d_moe_hq, ncols,
                              stream);
         moe_down_finish_q8_fused(nullptr, 0, expert_cache.dn_ptrs(b.phys), s_dn_d, d_jobs, d_moe_hq, nullptr,
-                                 nullptr, nullptr, nullptr, work.moe, 0, 1, stream);
+                                 nullptr, nullptr, nullptr, work.moe, 0, ncols, stream);
+        return;
+    }
+    // Same fused dp4a NVFP4 path for VRAM-resident NVFP4 layers on non-fused-trunk models (e.g. UD-IQ4_XS),
+    // keeping decode (`ncols == 1`) and DSpark verify (`ncols = 2..8`) 100% row-invariant and graph-capturable.
+    if (fused_decode && (ncols == 1 || (verify_mode && ncols <= kVerifyMax)) &&
+        L.where == Residency::Vram && L.gu_type == 40 && L.dn_type == 40 &&
+        d_moe_xq != nullptr && d_moe_hq != nullptr) {
+        ProfZone zr(PC_MOE_RES);
+        const int nj = ncols * TOPK;
+        const size_t gu_e = L.gu_bytes / (size_t) NEXP, dn_e = L.dn_bytes / (size_t) NEXP;
+        const unsigned char* gu = (const unsigned char*) L.dev;
+        const unsigned char* dn = gu + L.gu_bytes;
+        const float* s_gu_d = b.gu_scale.present() ? b.gu_scale.f() : nullptr;
+        const float* s_dn_d = b.dn_scale.present() ? b.dn_scale.f() : nullptr;
+        moe_build_jobs(work.ids, work.weights, ncols, TOPK, d_jobs, stream);
+        quantize_q8_1(work.cur2, d_moe_xq, NE, ncols, stream);
+        moe_gu_situ_q8_fused(gu, gu_e, nullptr, s_gu_d, d_jobs, nj, d_moe_xq, d_moe_hq, ncols, stream);
+        moe_down_finish_q8_fused(dn, dn_e, nullptr, s_dn_d, d_jobs, d_moe_hq, nullptr,
+                                 nullptr, nullptr, nullptr, work.moe, 0, ncols, stream);
         return;
     }
 
@@ -3604,8 +3645,8 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         else if (il == 47) CK(cudaMemcpyAsync(d_taps[2], w.cur, tbytes, cudaMemcpyDeviceToDevice, stream));
     }
     // MR-7c P7a: a new application overwrites every activation buffer the previous one's q8_1 images were taken
-    // from, so the cache starts empty here (a decode only: a prompt chunk's width takes the GEMM path anyway).
-    if (c == 1) q8_new_epoch();
+    // from, so the cache starts empty here (both single-token decode and batched M=2..8 verify / small prefill!).
+    q8_new_epoch();
     // MR-7b.2 P3a: inside a captured decode the position is DATA, so these three consumers read it from
     // `d_step_args` rather than from `base`; `graph_pos_top` is the bucket top the capture was sized for (>= 0 means
     // "captured step").  Every other argument below is a fixed address or a width, which a graph may bake.
@@ -4128,9 +4169,16 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         }
         conv_dynamic_nd(xv_ptr, b.vconv.f(), dyn_v_ptr, slot.hv, slot.filled_v, KVROW, c, w.v, stream);
     }
-    // Push K/V conv histories immediately while `xk_ptr`/`xv_ptr` are live (before FFN/MoE aliases the region).
-    hist_push_n(slot.hk, slot.filled_k, xk_ptr, KVROW, c, keep_from, stream);
-    hist_push_n(slot.hv, slot.filled_v, xv_ptr, KVROW, c, keep_from, stream);
+    // Push K/V conv histories immediately while `xk_ptr`/`xv_ptr` are live (before FFN/MoE aliases the region),
+    // EXCEPT in `verify_mode`, where conv histories are deferred to `verify_hist_commit` for accepted tokens only!
+    if (verify_mode) {
+        const size_t kvb = sizeof(float) * (size_t) c * KVROW;
+        CK(cudaMemcpyAsync(d_vhist_xk + (size_t) il * kVerifyMax * KVROW, xk_ptr, kvb, cudaMemcpyDeviceToDevice, stream));
+        CK(cudaMemcpyAsync(d_vhist_xv + (size_t) il * kVerifyMax * KVROW, xv_ptr, kvb, cudaMemcpyDeviceToDevice, stream));
+    } else {
+        hist_push_n(slot.hk, slot.filled_k, xk_ptr, KVROW, c, keep_from, stream);
+        hist_push_n(slot.hv, slot.filled_v, xv_ptr, KVROW, c, keep_from, stream);
+    }
     }
     {
     ProfZone ze2(PC_ELEM);    // the K/V clips
@@ -4171,7 +4219,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
             sparse_attention(il, c, base, pa != nullptr, q_ptr, r_ptr, sink_ptr, w.attn);
         }
     } else if (pa == nullptr) {
-        if (c > 1 && kv_mode == KV_MODE_Q8 && !acc_double() && attn_prompt_tc_available()) {
+        if (c > 1 && !verify_mode && kv_mode == KV_MODE_Q8 && !acc_double() && attn_prompt_tc_available()) {
             // Stage 1 Prefill: Tensor-Core FlashAttention-2 (m16n8k16 FP16 TC, GQA-3, sm_80+ portable) for
             // BOTH Full attention (4-stage cp.async far fast-path) and SWA (chunk-staged so ring never overwrites).
             if (!b.swa) {
@@ -4191,7 +4239,11 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         } else {
             ensure_cap(slot, base + c - 1);
             kv_store(kv_mode, slot.ck, slot.cv, w.k, w.v, base, nullptr, c, b.swa ? 1 : 0, slot.cap, stream);
-            if (!b.swa && flash_attn) {
+            if (b.swa && swa_gqa3_on && kv_mode == KV_MODE_Q8 && !acc_double() && (c == 1 || verify_mode)) {
+                ensure_flash_partial(kSwaSplits);
+                attention_swa_gqa3_q8(q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(), base, c,
+                                      d_flash_partial, w.attn, stream);
+            } else if (!b.swa && flash_attn) {
                 // MR-7c P5 (a): the dense Split-K FlashDecoding over this slot's own VRAM cache
                 const int64_t n_k = (int64_t) base + c;
                 const int splits = attention_splits(n_k);
@@ -4215,11 +4267,14 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         const int key_pos = graph_pos_top;
         const int lo = b.swa ? (key_pos - RELEXT + 1 > 0 ? key_pos - RELEXT + 1 : 0) : 0;
         const int n_k = key_pos - lo + 1;
-        if (!b.swa && flash_attn) {
+        if (b.swa && swa_gqa3_on && kv_mode == KV_MODE_Q8 && !acc_double()) {
+            attention_swa_gqa3_q8_captured(q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(),
+                                           d_step_args, c, d_flash_partial, w.attn, stream);
+        } else if (!b.swa && flash_attn) {
             // the captured form of the dense Split-K kernel: the position is `d_step_args`, the split count is the
             // bucket's (graph_prepare sized it), and no host value is read at replay
             const int splits = attention_splits((int64_t) key_pos + 1);
-            attention_flash_captured(kv_mode, q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(), d_step_args, 1,
+            attention_flash_captured(kv_mode, q_ptr, slot.ck, slot.cv, r_ptr, sink_ptr, b.relbias.f(), d_step_args, c,
                                      splits, splits > 1 ? d_flash_partial : nullptr, w.attn, stream);
         } else {
             const int tiled = n_k > kAttnSinglePass ? 1 : 0;
@@ -4264,10 +4319,15 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     } else {
         {
         ProfZone zpc(PC_CONV);    // the post-conv
-        const int keep_from = std::max(0, c - (NCONV - 1));
+        const int keep_from = (std::max)(0, c - (NCONV - 1));
         conv_static_nd(w.wo, b.postconv.f(), slot.hp, slot.filled_p, NE, c, w.post, stream);
-        // Push post-conv history immediately while `w.wo` is live (before FFN/MoE aliases the region).
-        hist_push_n(slot.hp, slot.filled_p, w.wo, NE, c, keep_from, stream);
+        // Push post-conv history immediately while `w.wo` is live (unless verify_mode defers to `verify_hist_commit`).
+        if (verify_mode) {
+            CK(cudaMemcpyAsync(d_vhist_wo + (size_t) il * kVerifyMax * NE, w.wo,
+                               sizeof(float) * (size_t) c * NE, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            hist_push_n(slot.hp, slot.filled_p, w.wo, NE, c, keep_from, stream);
+        }
         }
 
         if (ip % 6 == 0) {
@@ -4320,6 +4380,10 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
     if (c > 1 && !verify_mode && expert_cache.has_layer(ip)) {
         tally_expert_hits(w.ids, c * TOPK, expert_cache.hits_dev(ip), stream);
         expert_cache.mark_prefill_hits();
+    } else if (verify_mode && expert_cache.has_layer(ip) && d_vhist_jobs != nullptr) {
+        moe_build_jobs(w.ids, w.weights, c, TOPK, d_jobs, stream);
+        CK(cudaMemcpyAsync(d_vhist_jobs + (size_t) il * kVerifyMax * TOPK, d_jobs,
+                           sizeof(ExpertJob) * (size_t) c * TOPK, cudaMemcpyDeviceToDevice, stream));
     }
     }
 
@@ -4341,9 +4405,14 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         CK(cudaMemcpyAsync(w.res, w.ffn_inp, sizeof(float) * (size_t) NE * c, cudaMemcpyDeviceToDevice, stream));
         add_inplace(w.res, w.ffn_out, NE * c, stream);
 
-        // Push FFN post-conv history (hk/hv/hp were already pushed immediately after their respective convs).
-        const int keep_from = std::max(0, c - (NCONV - 1));
-        hist_push_n(slot.hm, slot.filled_m, w.moe, NE, c, keep_from, stream);
+        // Push FFN post-conv history (unless verify_mode defers to `verify_hist_commit`).
+        if (verify_mode) {
+            CK(cudaMemcpyAsync(d_vhist_moe + (size_t) il * kVerifyMax * NE, w.moe,
+                               sizeof(float) * (size_t) c * NE, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            const int keep_from = (std::max)(0, c - (NCONV - 1));
+            hist_push_n(slot.hm, slot.filled_m, w.moe, NE, c, keep_from, stream);
+        }
         }
 
         if (ink2::dump_enabled()) {
@@ -4602,13 +4671,22 @@ void GpuModel::Impl::core_passes(int n, int base, float* prelude, float* keep_ba
 /// The output head's kernels, without the read-back: what a decode's head graph records.  `head_row` is this plus the
 /// logits copy to the host, which must stay outside a capture.
 void GpuModel::Impl::head_body(int ncols) {
+    q8_new_epoch();
     Work& w = work;
-    if (verify_mode && fused_decode && mmvq_on && d_dec_q8 != nullptr && gemv_q8_supported(head.type, NE)) {
-        mix_norm_fused((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), out_norm.f(), nullptr, nullptr,
-                       w.cur2, d_dec_q8, dec_q8_ne_stride, 1, NE, ncols, stream);
-        if (spec_on && d_taps[3] != nullptr)
-            CK(cudaMemcpyAsync(d_taps[3], w.cur2, sizeof(float) * (size_t) ncols * NE, cudaMemcpyDeviceToDevice, stream));
-        gemv_q8(head.type, head.p, d_dec_q8, d_verify_logits, NE, N_VOCAB_UNPADDED, ncols, stream);
+    if (verify_mode) {
+        if (fused_decode && mmvq_on && d_dec_q8 != nullptr && gemv_q8_supported(head.type, NE)) {
+            mix_norm_fused((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), out_norm.f(), nullptr, nullptr,
+                           w.cur2, d_dec_q8, dec_q8_ne_stride, 1, NE, ncols, stream);
+            if (spec_on && d_taps[3] != nullptr)
+                CK(cudaMemcpyAsync(d_taps[3], w.cur2, sizeof(float) * (size_t) ncols * NE, cudaMemcpyDeviceToDevice, stream));
+            gemv_q8(head.type, head.p, d_dec_q8, d_verify_logits, NE, N_VOCAB_UNPADDED, ncols, stream);
+        } else {
+            mix_states((const float* const*) bank_ptrs, bank_n, w.cur, out_res_q.f(), w.tmp, 1, NE, ncols, stream);
+            rmsnorm_copy_into(w.cur2, out_norm.f(), NE, ncols, w.tmp, stream);
+            if (spec_on && d_taps[3] != nullptr)
+                CK(cudaMemcpyAsync(d_taps[3], w.cur2, sizeof(float) * (size_t) ncols * NE, cudaMemcpyDeviceToDevice, stream));
+            gemv_f32(head.type, head.p, w.cur2, d_verify_logits, NE, N_VOCAB_UNPADDED, ncols, stream);
+        }
         argmax_rows(d_verify_logits, d_verify_argmax, N_VOCAB_UNPADDED, ncols, stream);
         return;
     }

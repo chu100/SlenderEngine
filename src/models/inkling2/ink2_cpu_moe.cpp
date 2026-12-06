@@ -336,7 +336,10 @@ RowDot row_dot_for(int type) {
 
 }  // namespace
 
-bool cpu_moe_type_ok(int type, int n_in) { return row_dot_for(type) != nullptr && n_in % 32 == 0; }
+bool cpu_moe_type_ok(int type, int n_in) {
+    if (row_dot_for(type) == nullptr) return false;
+    return row_bytes(type, n_in) != 0;
+}
 bool cpu_moe_have_avx2() { return cpu_avx2_fma_ok(); }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -513,7 +516,7 @@ void CpuMoe::compute(int tid) {
     // burst and defeats the prefetcher.  Measured on this box: 3.95 ms a request strided, ~1.0 ms contiguous.
     auto span = [&](int64_t total, int64_t& lo, int64_t& hi) {
         const int64_t per = total / nthreads_, rem = total % nthreads_;
-        lo = (int64_t) tid * per + std::min<int64_t>(tid, rem);
+        lo = (int64_t) tid * per + (std::min)((int64_t) tid, rem);
         hi = lo + per + (tid < rem ? 1 : 0);
     };
 

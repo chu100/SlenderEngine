@@ -236,6 +236,8 @@ struct ExpertJob {
 void moe_experts_jobs(int gu_type, int dn_type, const void* gu_w, const void* dn_w, size_t gu_stride, size_t dn_stride,
                       const float* s_gu, const float* s_dn, const ExpertJob* jobs, int n_jobs, const float* x,
                       int ncols, float* parts, void* stream);
+/// Pre-allocate `moe_experts_jobs` scratch for up to `max_jobs` jobs outside CUDA graph capture.
+void moe_scratch_reserve(int max_jobs);
 /// MR-7c P7a: the CUDA-graph-safe dp4a MoE decode.  The same jobs, the same Situ and the same per-expert scales, but
 /// each product runs the q8_1 dp4a dot (`gemv_q8`'s kernels) instead of the FP32 unpack: the hidden is quantized to q8_1
 /// once in `x_q8_1` and every job reads it, so nothing here reads router ids on the host - a captured decode can call

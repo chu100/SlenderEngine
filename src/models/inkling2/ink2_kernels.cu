@@ -35,6 +35,10 @@
 #include <strata/kernels/native_mmvq.hpp>
 #include <strata/kernels/dp4a.hpp>
 
+#define GGML_COMMON_DECL_CUDA
+#define GGML_COMMON_IMPL_CUDA
+#include "../../../third_party/ggml/ggml-common.h"
+
 namespace strata::ink2gpu {
 namespace {
 
@@ -165,19 +169,212 @@ __device__ __forceinline__ float bf16_at(const unsigned char* p, int i) {
     return __uint_as_float(h << 16);
 }
 
+__device__ __forceinline__ unsigned u16_le(const unsigned char* p) {
+    return (unsigned) p[0] | ((unsigned) p[1] << 8);
+}
+
+__device__ __forceinline__ unsigned u32_le(const unsigned char* p) {
+    return (unsigned) p[0] | ((unsigned) p[1] << 8) | ((unsigned) p[2] << 16) | ((unsigned) p[3] << 24);
+}
+
+__device__ __forceinline__ float f16_bits(unsigned u) {
+    return __half2float(__ushort_as_half((unsigned short) u));
+}
+
+__device__ __forceinline__ float q4_0_at(const unsigned char* b, int i) {
+    const float d = f16f(b);
+    if (i < 16) return (float) ((int) (b[2 + i] & 0x0Fu) - 8) * d;
+    return (float) ((int) (b[2 + i - 16] >> 4) - 8) * d;
+}
+
+__device__ __forceinline__ float q4_1_at(const unsigned char* b, int i) {
+    const float d = f16f(b);
+    const float m = f16f(b + 2);
+    if (i < 16) return (float) (b[4 + i] & 0x0Fu) * d + m;
+    return (float) (b[4 + i - 16] >> 4) * d + m;
+}
+
+__device__ __forceinline__ float q5_1_at(const unsigned char* b, int i) {
+    const float d = f16f(b);
+    const float m = f16f(b + 2);
+    const unsigned h = u32_le(b + 4);
+    if (i < 16) {
+        const int x = (int) (b[8 + i] & 0x0Fu) | (int) (((h >> i) & 1u) << 4);
+        return (float) x * d + m;
+    }
+    const int j = i - 16;
+    const int x = (int) (b[8 + j] >> 4) | (int) (((h >> (j + 16)) & 1u) << 4);
+    return (float) x * d + m;
+}
+
+__device__ __forceinline__ float q2_K_at(const unsigned char* b, int i) {
+    const float d = f16f(b + 80);
+    const float mn = f16f(b + 82);
+    const unsigned sc = b[i >> 4];
+    const float dl = d * (float) (sc & 0x0Fu);
+    const float ml = mn * (float) (sc >> 4);
+    const int half = i >> 7;
+    const int rem = i & 127;
+    const int j = rem >> 5;
+    const int idx32 = rem & 31;
+    const int q = (int) ((b[16 + half * 32 + idx32] >> (2 * j)) & 3u);
+    return dl * (float) q - ml;
+}
+
+__device__ __forceinline__ int q3_K_scale(const unsigned char* s, int is) {
+    const unsigned lo4 = (is < 8) ? (s[is] & 0x0Fu) : (unsigned) (s[is - 8] >> 4);
+    const unsigned hi2 = (s[8 + (is & 3)] >> (2 * (is >> 2))) & 3u;
+    return (int) (lo4 | (hi2 << 4)) - 32;
+}
+
+__device__ __forceinline__ float q3_K_at(const unsigned char* b, int i) {
+    const float d_all = f16f(b + 108);
+    const int is = i >> 4;
+    const float dl = d_all * (float) q3_K_scale(b + 96, is);
+    const int half = i >> 7;
+    const int rem = i & 127;
+    const int j = rem >> 5;
+    const int idx32 = rem & 31;
+    const unsigned m_bit = 1u << (i >> 5);
+    const int q2 = (int) ((b[32 + half * 32 + idx32] >> (2 * j)) & 3u);
+    const int qv = q2 - ((b[idx32] & m_bit) ? 0 : 4);
+    return dl * (float) qv;
+}
+
+__device__ __forceinline__ float iq2_xxs_at(const unsigned char* b, int i) {
+    const float d = f16f(b);
+    const int ib32 = i >> 5, l = (i >> 3) & 3, j = i & 7;
+    const unsigned char* p = b + 2 + ib32 * 8;
+    const unsigned aux1 = u32_le(p + 4);
+    const float db = d * (0.5f + (float) (aux1 >> 28)) * 0.25f;
+    const uint64_t gw = iq2xxs_grid[p[l]];
+    const unsigned g = (unsigned) ((gw >> (8 * j)) & 0xFFu);
+    const unsigned signs = ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+    return db * (float) g * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+}
+
+__device__ __forceinline__ float iq2_xs_at(const unsigned char* b, int i) {
+    const float d = f16f(b);
+    const int ib32 = i >> 5, l = (i >> 3) & 3, j = i & 7;
+    const unsigned sc_byte = b[66 + ib32];
+    const unsigned sc4 = (l < 2) ? (sc_byte & 0x0Fu) : (sc_byte >> 4);
+    const float db = d * (0.5f + (float) sc4) * 0.25f;
+    const unsigned q16 = u16_le(b + 2 + (ib32 * 4 + l) * 2);
+    const uint64_t gw = iq2xs_grid[q16 & 511u];
+    const unsigned g = (unsigned) ((gw >> (8 * j)) & 0xFFu);
+    const unsigned signs = ksigns_iq2xs[q16 >> 9];
+    return db * (float) g * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+}
+
+__device__ __forceinline__ float iq3_xxs_at(const unsigned char* b, int i) {
+    const float d = f16f(b);
+    const int ib32 = i >> 5, l = (i >> 3) & 3, j = i & 7;
+    const unsigned aux32 = u32_le(b + 66 + ib32 * 4);
+    const float db = d * (0.5f + (float) (aux32 >> 28)) * 0.5f;
+    const unsigned signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+    const int sub4 = j >> 2, jj = j & 3;
+    const uint32_t gw = iq3xxs_grid[b[2 + ib32 * 8 + 2 * l + sub4]];
+    const unsigned g = (gw >> (8 * jj)) & 0xFFu;
+    return db * (float) g * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+}
+
+__device__ __forceinline__ float iq1_s_at(const unsigned char* b, int i) {
+    const float d = f16f(b);
+    const int ib = i >> 5, l = (i >> 3) & 3, j = i & 7;
+    const unsigned qh = u16_le(b + 34 + ib * 2);
+    const float dl = d * (float) (2 * ((qh >> 12) & 7u) + 1);
+    const float delta = (qh & 0x8000u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+    const unsigned idx = (unsigned) b[2 + ib * 4 + l] | (((qh >> (3 * l)) & 7u) << 8);
+    const uint32_t gw = iq1s_grid_gpu[idx];
+    const unsigned q = (j < 4) ? ((gw >> (8 * j)) & 0x0Fu) : ((gw >> (8 * (j - 4) + 4)) & 0x0Fu);
+    return dl * ((float) q + delta);
+}
+
+__device__ __forceinline__ float iq3_s_at(const unsigned char* b, int i) {
+    const float d = f16f(b);
+    const int ib32 = i >> 5, l = (i >> 3) & 3, j = i & 7;
+    const unsigned sc_byte = b[106 + (ib32 >> 1)];
+    const unsigned sc4 = (ib32 & 1) ? (sc_byte >> 4) : (sc_byte & 0x0Fu);
+    const float db = d * (float) (1 + 2 * (int) sc4);
+    const unsigned qh_byte = b[66 + ib32];
+    const int sub4 = j >> 2, jj = j & 3;
+    const unsigned idx = (unsigned) b[2 + ib32 * 8 + 2 * l + sub4] | ((qh_byte << (8 - 2 * l - sub4)) & 256u);
+    const uint32_t gw = iq3s_grid[idx];
+    const unsigned g = (gw >> (8 * jj)) & 0xFFu;
+    const unsigned sign_byte = b[74 + ib32 * 4 + l];
+    return db * (float) g * ((sign_byte & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+}
+
+__device__ __forceinline__ float iq2_s_at(const unsigned char* b, int i) {
+    const float d = f16f(b);
+    const int ib32 = i >> 5, l = (i >> 3) & 3, j = i & 7;
+    const unsigned sc_byte = b[74 + ib32];
+    const unsigned sc4 = (l < 2) ? (sc_byte & 0x0Fu) : (sc_byte >> 4);
+    const float dl = d * (0.5f + (float) sc4) * 0.25f;
+    const unsigned qh_byte = b[66 + ib32];
+    const unsigned idx = (unsigned) b[2 + ib32 * 4 + l] | ((qh_byte << (8 - 2 * l)) & 0x300u);
+    const uint64_t gw = iq2s_grid[idx];
+    const unsigned g = (unsigned) ((gw >> (8 * j)) & 0xFFu);
+    const unsigned sign_byte = b[34 + ib32 * 4 + l];
+    return dl * (float) g * ((sign_byte & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+}
+
+__device__ __forceinline__ float iq1_m_at(const unsigned char* b, int i) {
+    const unsigned sc0 = u16_le(b + 48);
+    const unsigned sc1 = u16_le(b + 50);
+    const unsigned sc2 = u16_le(b + 52);
+    const unsigned sc3 = u16_le(b + 54);
+    const unsigned d_u16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+    const float d = f16_bits(d_u16);
+    const int ib = i >> 5, l = (i >> 3) & 3, j = i & 7;
+    const int ib16 = 2 * ib + (l >> 1);
+    const unsigned sc_w = u16_le(b + 48 + (ib16 >> 2) * 2);
+    const float dl = d * (float) (2 * ((sc_w >> (3 * (ib16 & 3))) & 7u) + 1);
+    const unsigned qh_byte = b[32 + ib * 2 + (l >> 1)];
+    const unsigned idx = (unsigned) b[ib * 4 + l] | (((qh_byte >> (4 * (l & 1))) & 7u) << 8);
+    const float delta = (qh_byte & (0x08u << (4 * (l & 1)))) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+    const uint32_t gw = iq1s_grid_gpu[idx];
+    const unsigned q = (j < 4) ? ((gw >> (8 * j)) & 0x0Fu) : ((gw >> (8 * (j - 4) + 4)) & 0x0Fu);
+    return dl * ((float) q + delta);
+}
+
+__device__ __forceinline__ float e8m0_half_f(unsigned e) {
+    const unsigned bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23);
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float mxfp4_at(const unsigned char* b, int i) {
+    const float d = e8m0_half_f(b[0]);
+    if (i < 16) return (float) kvalues_mxfp4[b[1 + i] & 0x0Fu] * d;
+    return (float) kvalues_mxfp4[b[1 + i - 16] >> 4] * d;
+}
+
 /// element `i` of a block of `type` at `b`
 __device__ __forceinline__ float at(int type, const unsigned char* b, int i) {
     switch (type) {
     case 0: return *reinterpret_cast<const float*>(b + 4 * i);
     case 1: return f16f(b + 2 * i);
-    case 30: return bf16_at(b, i);
-    case 8: return q8_0_at(b, i);
+    case 2: return q4_0_at(b, i);
+    case 3: return q4_1_at(b, i);
     case 6: return q5_0_at(b, i);
+    case 7: return q5_1_at(b, i);
+    case 8: return q8_0_at(b, i);
+    case 10: return q2_K_at(b, i);
+    case 11: return q3_K_at(b, i);
     case 12: return q4_K_at(b, i);
     case 13: return q5_K_at(b, i);
     case 14: return q6_K_at(b, i);
+    case 16: return iq2_xxs_at(b, i);
+    case 17: return iq2_xs_at(b, i);
+    case 18: return iq3_xxs_at(b, i);
+    case 19: return iq1_s_at(b, i);
     case 20: return iq4_nl_at(b, i);
+    case 21: return iq3_s_at(b, i);
+    case 22: return iq2_s_at(b, i);
     case 23: return iq4_xs_at(b, i);
+    case 29: return iq1_m_at(b, i);
+    case 30: return bf16_at(b, i);
+    case 39: return mxfp4_at(b, i);
     case 40: return nvfp4_at(b, i);
     default: return 0.0f;
     }
@@ -194,8 +391,9 @@ __device__ __forceinline__ float row_at(int type, const unsigned char* rowp, int
 __device__ __forceinline__ int dev_block_elems(int type) {
     switch (type) {
     case 0: case 1: case 30: return 1;
-    case 6: case 8: case 20: return 32;
-    case 12: case 13: case 14: case 23: return 256;
+    case 2: case 3: case 6: case 7: case 8: case 20: case 39: return 32;
+    case 10: case 11: case 12: case 13: case 14:
+    case 16: case 17: case 18: case 19: case 21: case 22: case 23: case 29: return 256;
     case 40: return 64;
     default: return 0;
     }
@@ -205,14 +403,27 @@ __host__ __device__ __forceinline__ int block_bytes(int type) {
     switch (type) {
     case 0: return 4;
     case 1: return 2;
-    case 30: return 2;
+    case 2: return 18;
+    case 3: return 20;
     case 6: return 22;
+    case 7: return 24;
     case 8: return 34;
+    case 10: return 84;
+    case 11: return 110;
     case 12: return 144;
     case 13: return 176;
     case 14: return 210;
+    case 16: return 66;
+    case 17: return 74;
+    case 18: return 98;
+    case 19: return 50;
     case 20: return 18;
+    case 21: return 110;
+    case 22: return 82;
     case 23: return 136;
+    case 29: return 56;
+    case 30: return 2;
+    case 39: return 17;
     case 40: return 36;
     default: return 0;
     }
@@ -506,6 +717,132 @@ __device__ __forceinline__ Acc dot_nvfp4(const unsigned char* __restrict__ rowp,
     return acc;
 }
 
+/// ggml Q4_0: 18 bytes a 32-value block, `[f16 d][16 bytes nibbles]`
+template <class Acc>
+__device__ __forceinline__ Acc dot_q4_0(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                        int lane) {
+    const int nb = n_in >> 5;
+    const bool hi = lane >= 16;
+    const int j = hi ? lane - 16 : lane;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 18;
+        const float d = f16f(blk);
+        const unsigned char qb = blk[2 + j];
+        const int q = (int) (hi ? (qb >> 4) : (qb & 0x0Fu)) - 8;
+        acc += (Acc) ((float) q * d) * (Acc) xc[(b << 5) + lane];
+    }
+    if (nb << 5 < n_in) acc += dot_tail<Acc>(2, rowp, xc, nb << 5, n_in, lane);
+    return acc;
+}
+
+/// ggml Q4_1: 20 bytes a 32-value block, `[f16 d][f16 m][16 bytes nibbles]`
+template <class Acc>
+__device__ __forceinline__ Acc dot_q4_1(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                        int lane) {
+    const int nb = n_in >> 5;
+    const bool hi = lane >= 16;
+    const int j = hi ? lane - 16 : lane;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 20;
+        const float d = f16f(blk), m = f16f(blk + 2);
+        const unsigned char qb = blk[4 + j];
+        const int q = (int) (hi ? (qb >> 4) : (qb & 0x0Fu));
+        acc += (Acc) ((float) q * d + m) * (Acc) xc[(b << 5) + lane];
+    }
+    if (nb << 5 < n_in) acc += dot_tail<Acc>(3, rowp, xc, nb << 5, n_in, lane);
+    return acc;
+}
+
+/// ggml Q5_1: 24 bytes a 32-value block, `[f16 d][f16 m][4 bytes qh][16 bytes qs]`
+template <class Acc>
+__device__ __forceinline__ Acc dot_q5_1(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                        int lane) {
+    const int nb = n_in >> 5;
+    const bool hi = lane >= 16;
+    const int j = hi ? lane - 16 : lane;
+    const int shift = hi ? j + 16 : j;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 24;
+        const float d = f16f(blk), m = f16f(blk + 2);
+        const unsigned h = u32_le(blk + 4);
+        const unsigned char qb = blk[8 + j];
+        const int q = (int) (hi ? (qb >> 4) : (qb & 0x0Fu)) | (int) (((h >> shift) & 1u) << 4);
+        acc += (Acc) ((float) q * d + m) * (Acc) xc[(b << 5) + lane];
+    }
+    if (nb << 5 < n_in) acc += dot_tail<Acc>(7, rowp, xc, nb << 5, n_in, lane);
+    return acc;
+}
+
+/// ggml Q2_K: 84 bytes a 256-value block, `[16 scales][64 qs][f16 d][f16 dmin]`
+template <class Acc>
+__device__ __forceinline__ Acc dot_q2_K(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                        int lane) {
+    const int nb = n_in >> 8;
+    const int sub = lane >> 4;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 84;
+        const float d = f16f(blk + 80), mn = f16f(blk + 82);
+        const float* xb = xc + (b << 8);
+        for (int m = 0; m < 8; ++m) {
+            const int half = m >> 2, j = m & 3;
+            const unsigned sc = blk[m * 2 + sub];
+            const float dl = d * (float) (sc & 0x0Fu);
+            const float ml = mn * (float) (sc >> 4);
+            const int q = (int) ((blk[16 + half * 32 + lane] >> (2 * j)) & 3u);
+            acc += (Acc) (dl * (float) q - ml) * (Acc) xb[(m << 5) + lane];
+        }
+    }
+    if (nb << 8 < n_in) acc += dot_tail<Acc>(10, rowp, xc, nb << 8, n_in, lane);
+    return acc;
+}
+
+/// ggml Q3_K: 110 bytes a 256-value block, `[32 hmask][64 qs][12 scales][f16 d]`
+template <class Acc>
+__device__ __forceinline__ Acc dot_q3_K(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                        int lane) {
+    const int nb = n_in >> 8;
+    const int sub = lane >> 4;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 110;
+        const float d_all = f16f(blk + 108);
+        const unsigned char hm = blk[lane];
+        const float* xb = xc + (b << 8);
+        for (int m = 0; m < 8; ++m) {
+            const int half = m >> 2, j = m & 3;
+            const float dl = d_all * (float) q3_K_scale(blk + 96, m * 2 + sub);
+            const int q2 = (int) ((blk[32 + half * 32 + lane] >> (2 * j)) & 3u);
+            const int qv = q2 - ((hm & (1u << m)) ? 0 : 4);
+            acc += (Acc) (dl * (float) qv) * (Acc) xb[(m << 5) + lane];
+        }
+    }
+    if (nb << 8 < n_in) acc += dot_tail<Acc>(11, rowp, xc, nb << 8, n_in, lane);
+    return acc;
+}
+
+/// ggml MXFP4: 17 bytes a 32-value block, `[u8 e8m0][16 bytes e2m1]`
+template <class Acc>
+__device__ __forceinline__ Acc dot_mxfp4(const unsigned char* __restrict__ rowp, const float* __restrict__ xc, int n_in,
+                                         int lane) {
+    const int nb = n_in >> 5;
+    const bool hi = lane >= 16;
+    const int j = hi ? lane - 16 : lane;
+    Acc acc = (Acc) 0;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = rowp + (size_t) b * 17;
+        const float d = e8m0_half_f(blk[0]);
+        const unsigned char qb = blk[1 + j];
+        const int v = (int) kvalues_mxfp4[hi ? (qb >> 4) : (qb & 0x0Fu)];
+        acc += (Acc) ((float) v * d) * (Acc) xc[(b << 5) + lane];
+    }
+    if (nb << 5 < n_in) acc += dot_tail<Acc>(39, rowp, xc, nb << 5, n_in, lane);
+    return acc;
+}
+
 /// One lane's contribution over a row of `type`.  `scalar` is the process-wide STRATA_INK2_SCALAR_GEMV oracle: it
 /// takes the untouched `row_at` loop for every type, so the fast path can be gated against the exact path it replaces.
 template <class Acc>
@@ -515,14 +852,20 @@ __device__ __forceinline__ Acc dot_row(bool scalar, int type, const unsigned cha
         switch (type) {
         case 0: return dot_f32<Acc>(rowp, xc, n_in, lane);
         case 1: return dot_f16<Acc>(rowp, xc, n_in, lane);
-        case 30: return dot_bf16<Acc>(rowp, xc, n_in, lane);
-        case 8: return dot_q8_0<Acc>(rowp, xc, n_in, lane);
+        case 2: return dot_q4_0<Acc>(rowp, xc, n_in, lane);
+        case 3: return dot_q4_1<Acc>(rowp, xc, n_in, lane);
         case 6: return dot_q5_0<Acc>(rowp, xc, n_in, lane);
+        case 7: return dot_q5_1<Acc>(rowp, xc, n_in, lane);
+        case 8: return dot_q8_0<Acc>(rowp, xc, n_in, lane);
+        case 10: return dot_q2_K<Acc>(rowp, xc, n_in, lane);
+        case 11: return dot_q3_K<Acc>(rowp, xc, n_in, lane);
         case 12: return dot_q4_K<Acc>(rowp, xc, n_in, lane);
         case 13: return dot_q5_K<Acc>(rowp, xc, n_in, lane);
         case 14: return dot_q6_K<Acc>(rowp, xc, n_in, lane);
         case 20: return dot_iq4_nl<Acc>(rowp, xc, n_in, lane);
         case 23: return dot_iq4_xs<Acc>(rowp, xc, n_in, lane);
+        case 30: return dot_bf16<Acc>(rowp, xc, n_in, lane);
+        case 39: return dot_mxfp4<Acc>(rowp, xc, n_in, lane);
         case 40: return dot_nvfp4<Acc>(rowp, xc, n_in, lane);
         default: break;
         }
@@ -593,8 +936,9 @@ size_t kv_bytes(int mode, int rows, int cap) noexcept { return kv_row_bytes(mode
 int block_elems(int ggml_type) noexcept {
     switch (ggml_type) {
     case 0: case 1: case 30: return 1;
-    case 6: case 8: case 20: return 32;
-    case 12: case 13: case 14: case 23: return 256;
+    case 2: case 3: case 6: case 7: case 8: case 20: case 39: return 32;
+    case 10: case 11: case 12: case 13: case 14:
+    case 16: case 17: case 18: case 19: case 21: case 22: case 23: case 29: return 256;
     case 40: return 64;
     default: return 0;
     }
@@ -1412,13 +1756,26 @@ bool gemv_q8_supported(int ggml_type, int n_in) noexcept {
     switch (ggml_type) {
     case 40:   // NVFP4: iq_mmvq's Fmt<40>, qk 64, 36 bytes a block
         return n_in % 64 == 0;
-    case 8:    // Q8_0
-    case 6:    // Q5_0
+    case 2:    // Q4_0  (native_mmvq)
+    case 3:    // Q4_1  (iq_mmvq)
+    case 6:    // Q5_0  (native_mmvq)
+    case 7:    // Q5_1  (iq_mmvq)
+    case 8:    // Q8_0  (native_mmvq)
+    case 20:   // IQ4_NL (native_mmvq)
         return n_in % 32 == 0;
-    case 12:   // Q4_K
-    case 13:   // Q5_K
-    case 14:   // Q6_K
-    case 23:   // IQ4_XS
+    case 10:   // Q2_K    (iq_mmvq)
+    case 11:   // Q3_K    (native_mmvq)
+    case 12:   // Q4_K    (native_mmvq)
+    case 13:   // Q5_K    (native_mmvq)
+    case 14:   // Q6_K    (native_mmvq)
+    case 16:   // IQ2_XXS (iq_mmvq)
+    case 17:   // IQ2_XS  (iq_mmvq)
+    case 18:   // IQ3_XXS (iq_mmvq)
+    case 19:   // IQ1_S   (iq_mmvq)
+    case 21:   // IQ3_S   (iq_mmvq)
+    case 22:   // IQ2_S   (iq_mmvq)
+    case 23:   // IQ4_XS  (native_mmvq)
+    case 29:   // IQ1_M   (iq_mmvq)
         return n_in % 256 == 0;
     default:
         return false;
@@ -1427,10 +1784,10 @@ bool gemv_q8_supported(int ggml_type, int n_in) noexcept {
 
 void gemv_q8(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     ink2_launch();
-    if (ggml_type == 40)
-        strata::kernels::iq_mmvq(ggml_type, w, x_q8_1, y, n_in, n_out, ncols, stream);
-    else
+    if (strata::kernels::native_mmvq_supported(ggml_type))
         strata::kernels::native_mmvq(ggml_type, w, x_q8_1, y, n_in, n_out, ncols, stream);
+    else
+        strata::kernels::iq_mmvq(ggml_type, w, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1540,6 +1897,12 @@ __global__ void moe_build_jobs_kernel(const int32_t* __restrict__ ids, const flo
 }
 
 }  // namespace
+
+void moe_scratch_reserve(int max_jobs) {
+    if (max_jobs <= 0) return;
+    size_t cap = 0;
+    (void) moe_scratch(&cap, (size_t) max_jobs * (size_t) (2 * NFF + NFF));
+}
 
 void moe_experts_jobs(int gu_type, int dn_type, const void* gu_w, const void* dn_w, size_t gu_stride,
                       size_t dn_stride, const float* s_gu, const float* s_dn, const ExpertJob* jobs, int n_jobs,

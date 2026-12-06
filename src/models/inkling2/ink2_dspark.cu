@@ -891,6 +891,46 @@ __global__ void ds_build_head_proxy_kernel(const uint8_t* __restrict__ head_q8,
     }
 }
 
+// Generic FP32 version of `ds_build_head_proxy_kernel` for non-Q8_0 target `output.weight`
+// (Q6_K, Q4_K, Q5_K, Q4_0, IQ4_XS, F16, BF16, etc., dequantized in chunks at open() time).
+__global__ void ds_build_head_proxy_f32_kernel(const float* __restrict__ head_f32,
+                                               __half* __restrict__ proxy_d2,
+                                               uint2* __restrict__ proxy_codes, int n_rows) {
+    const int row = (int) blockIdx.x;
+    const int b = (int) threadIdx.x;  // 0..17 (kProxyBlocks = 18)
+    if (row >= n_rows || b >= kProxyBlocks) return;
+    const float* src = head_f32 + (size_t) row * NE + b * 128;
+    float vals[128];
+    float amax = 0.0f;
+    for (int i = 0; i < 128; ++i) {
+        const float v = src[i];
+        vals[i] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    const float d2 = amax * (1.0f / 3.0f);
+    const float inv = d2 > 0.0f ? (1.0f / d2) : 0.0f;
+    proxy_d2[(size_t) row * kProxyBlocks + b] = __float2half_rn(d2);
+    uint2* dst_u2 = proxy_codes + (size_t) row * kProxyRowU2 + b * 4;
+    for (int sub = 0; sub < 4; ++sub) {
+        uint32_t w0 = 0, w1 = 0;
+        for (int j = 0; j < 4; ++j) {
+            uint8_t p0 = 0, p1 = 0;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float x0 = vals[sub * 32 + j * 4 + u] * inv;
+                const uint8_t c0 = (x0 < -2.0f) ? 0u : (x0 < 0.0f ? 1u : (x0 < 2.0f ? 2u : 3u));
+                p0 |= (uint8_t) (c0 << (2 * u));
+                const float x1 = vals[sub * 32 + 16 + j * 4 + u] * inv;
+                const uint8_t c1 = (x1 < -2.0f) ? 0u : (x1 < 0.0f ? 1u : (x1 < 2.0f ? 2u : 3u));
+                p1 |= (uint8_t) (c1 << (2 * u));
+            }
+            w0 |= ((uint32_t) p0) << (8 * j);
+            w1 |= ((uint32_t) p1) << (8 * j);
+        }
+        dst_u2[sub] = make_uint2(w0, w1);
+    }
+}
+
 __device__ __forceinline__ int ds_unpack_2bit_byte(uint32_t b) {
     return (int) ((b & 0x03u) | ((b & 0x0Cu) << 6) | ((b & 0x30u) << 12) | ((b & 0xC0u) << 18));
 }
@@ -978,6 +1018,97 @@ ds_build_fold_proxy_kernel(const uint8_t* __restrict__ head_q8,
         __syncthreads();
 
         const int b128 = warp >> 2;  // 0 (warps 0..3) or 1 (warps 4..7)
+        const int w0_idx = b128 * 4;
+        const float amax = fmaxf(fmaxf(sh_max[w0_idx + 0], sh_max[w0_idx + 1]),
+                                 fmaxf(sh_max[w0_idx + 2], sh_max[w0_idx + 3]));
+        const float d2 = amax * (1.0f / 3.0f);
+        const float inv = d2 > 0.0f ? (1.0f / d2) : 0.0f;
+        if ((tid & 127) == 0) {
+            fold_d2[(size_t) row * kFoldBlocks + b128] = __float2half_rn(d2);
+        }
+
+        const float x = v * inv;
+        const uint32_t c = (x < -2.0f) ? 0u : (x < 0.0f ? 1u : (x < 2.0f ? 2u : 3u));
+        uint32_t pw0 = (lane < 16) ? (c << (2 * lane)) : 0u;
+        uint32_t pw1 = (lane >= 16) ? (c << (2 * (lane - 16))) : 0u;
+        for (int off = 16; off; off >>= 1) {
+            pw0 |= __shfl_xor_sync(0xFFFFFFFFu, pw0, off);
+            pw1 |= __shfl_xor_sync(0xFFFFFFFFu, pw1, off);
+        }
+        if (lane == 0) {
+            fold_codes[(size_t) row * kFoldRowU2 + warp] = make_uint2(pw0, pw1);
+        }
+        __syncthreads();
+    }
+}
+
+// Generic FP32 version of `ds_build_fold_proxy_kernel` for non-Q8_0 target `output.weight`.
+__global__ void __launch_bounds__(256)
+ds_build_fold_proxy_f32_kernel(const float* __restrict__ head_f32,
+                               const uint16_t* __restrict__ hidden_w,
+                               const float* __restrict__ hidden_b,
+                               __half* __restrict__ fold_d2,
+                               uint2* __restrict__ fold_codes,
+                               __half* __restrict__ fold_b_out,
+                               int n_rows) {
+    const int row0 = (int) blockIdx.x * kFoldBuildRows;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float sh_h[kFoldBuildRows][32];
+    __shared__ float sh_hb[32];
+    __shared__ float sh_max[8];
+
+    float acc[kFoldBuildRows];
+#pragma unroll
+    for (int r = 0; r < kFoldBuildRows; ++r) acc[r] = 0.0f;
+    float fb_acc = 0.0f;
+
+    constexpr int kBlocks32 = NE / 32;  // 72
+    for (int b = 0; b < kBlocks32; ++b) {
+        const int r_load = row0 + warp;
+        if (r_load < n_rows) {
+            sh_h[warp][lane] = head_f32[(size_t) r_load * NE + b * 32 + lane];
+        } else {
+            sh_h[warp][lane] = 0.0f;
+        }
+        if (tid < 32) {
+            sh_hb[tid] = hidden_b[b * 32 + tid];
+        }
+        __syncthreads();
+
+        fb_acc = fmaf(sh_h[warp][lane], sh_hb[lane], fb_acc);
+
+        const uint16_t* wp = hidden_w + (size_t) (b * 32) * kDsRank + tid;
+#pragma unroll 4
+        for (int i = 0; i < 32; ++i) {
+            const float w = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(wp + (size_t) i * kDsRank));
+#pragma unroll
+            for (int r = 0; r < kFoldBuildRows; ++r) {
+                acc[r] = fmaf(sh_h[r][i], w, acc[r]);
+            }
+        }
+        __syncthreads();
+    }
+
+    fb_acc = ds_warp_sum(fb_acc);
+    if (lane == 0 && (row0 + warp) < n_rows) {
+        const float clamped = fminf(fmaxf(fb_acc, -65000.0f), 65000.0f);
+        fold_b_out[row0 + warp] = __float2half_rn(clamped);
+    }
+
+#pragma unroll
+    for (int r = 0; r < kFoldBuildRows; ++r) {
+        const int row = row0 + r;
+        if (row >= n_rows) break;
+        const float v = acc[r];
+        float wmax = fabsf(v);
+        for (int off = 16; off; off >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(0xFFFFFFFFu, wmax, off));
+        if (lane == 0) sh_max[warp] = wmax;
+        __syncthreads();
+
+        const int b128 = warp >> 2;
         const int w0_idx = b128 * 4;
         const float amax = fmaxf(fmaxf(sh_max[w0_idx + 0], sh_max[w0_idx + 1]),
                                  fmaxf(sh_max[w0_idx + 2], sh_max[w0_idx + 3]));
@@ -1273,6 +1404,54 @@ __global__ void ds_rescore_q8_kernel(const uint8_t* __restrict__ head_q8, const 
     }
 }
 
+// Generic rescore of `kScreenTopK` (128) pre-dequantized FP32 candidate rows (from `embed_rows` on any quant type).
+__global__ void ds_rescore_f32_kernel(const float* __restrict__ cand_rows, const Q8_1Blk* __restrict__ v_q8,
+                                      const int32_t* __restrict__ cand_ids,
+                                      int32_t* __restrict__ out_tok, float* __restrict__ out_conf) {
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ uint32_t sh_vq_raw[(NE / 32) * 9];
+    const uint32_t* vq_src = (const uint32_t*) v_q8;
+    for (int i = tid; i < (NE / 32) * 9; i += 256) sh_vq_raw[i] = vq_src[i];
+    __syncthreads();
+    const Q8_1Blk* sh_vq = (const Q8_1Blk*) sh_vq_raw;
+
+    __shared__ float sh_logits[kScreenTopK];
+    __shared__ int32_t sh_ids[kScreenTopK];
+
+    for (int ci = warp; ci < kScreenTopK; ci += 8) {
+        if (lane == 0) sh_ids[ci] = cand_ids[ci];
+        const float* wr = cand_rows + (size_t) ci * NE;
+        float sum = 0.0f;
+        for (int b = 0; b < NE / 32; ++b) {
+            const float dx = __low2float(*reinterpret_cast<const half2*>(&sh_vq[b].d));
+            sum = fmaf(wr[b * 32 + lane], dx * (float) sh_vq[b].qs[lane], sum);
+        }
+        sum = ds_warp_sum(sum);
+        if (lane == 0) {
+            sh_logits[ci] = SOFTCAP * tanhf(sum / SOFTCAP);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float mx = sh_logits[0];
+        int bi = sh_ids[0];
+        for (int i = 1; i < kScreenTopK; ++i) {
+            if (sh_logits[i] > mx) { mx = sh_logits[i]; bi = sh_ids[i]; }
+        }
+        float z = 0.0f;
+        for (int i = 0; i < kScreenTopK; ++i) z += expf(sh_logits[i] - mx);
+        *out_tok = bi;
+        *out_conf = 1.0f / fmaxf(z, 1.0f);
+    }
+}
+
+__global__ void ds_dequant_q8_1_kernel(const Q8_1Blk* __restrict__ v_q8, float* __restrict__ v_f32) {
+    const int b = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    const float dx = __low2float(*reinterpret_cast<const half2*>(&v_q8[b].d));
+    v_f32[b * 32 + lane] = dx * (float) v_q8[b].qs[lane];
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // CPU helper: quantize BF16 [n_out, n_in] matrix to NVFP4 (`NvFp4Blk` + per-matrix FP32 global scale)
 // ---------------------------------------------------------------------------------------------------------------
@@ -1378,6 +1557,7 @@ struct DsparkDrafter::Impl {
     // External target pointers (borrowed, non-owning)
     const void* head_q8 = nullptr;
     int head_type = 8;
+    size_t head_row_bytes = 0;
     const void* emb_dev = nullptr;
     int emb_type = 30;
     size_t emb_row_bytes = 0;
@@ -1448,6 +1628,8 @@ struct DsparkDrafter::Impl {
     int32_t* d_pos0 = nullptr;      // [1] device pos0 for CUDA-graph-captured draft_block
     float* d_draft_conf = nullptr;  // [kDsMaxDrafts]
     float* d_attn_partial = nullptr; // [kDsSplits][NHEADS][kDsBlock][HD + 2]
+    float* d_rescore_rows = nullptr; // [kScreenTopK][NE] for non-Q8_0 target output.weight rescore
+    float* d_exact_v_f32 = nullptr;  // [NE] for exact_head with non-dp4a head types (F32/F16/BF16/MXFP4)
     float* d_exact_logits = nullptr; // optional STRATA_INK2_DSPARK_EXACT_HEAD=1
     cudaGraph_t draft_graphs[kDsMaxDrafts + 1] = {};
     cudaGraphExec_t draft_execs[kDsMaxDrafts + 1] = {};
@@ -1462,8 +1644,12 @@ bool DsparkDrafter::open(const std::string& mtp_path,
                          const float* tok_norm_dev,
                          int max_ctx, void* stream, std::string& err) {
     close();
-    if (head_type != 8 || head_q8_dev == nullptr) {
-        err = "DSpark requires Q8_0 target output.weight";
+    if (head_q8_dev == nullptr || !type_supported(head_type) || row_bytes(head_type, NE) == 0) {
+        err = "DSpark: unsupported target output.weight type " + std::to_string(head_type);
+        return false;
+    }
+    if (emb_dev == nullptr || !type_supported(emb_type) || emb_row_bytes == 0) {
+        err = "DSpark: unsupported target token_embd.weight type " + std::to_string(emb_type);
         return false;
     }
 
@@ -1487,6 +1673,7 @@ bool DsparkDrafter::open(const std::string& mtp_path,
     impl_ = new Impl();
     impl_->head_q8 = head_q8_dev;
     impl_->head_type = head_type;
+    impl_->head_row_bytes = row_bytes(head_type, NE);
     impl_->emb_dev = emb_dev;
     impl_->emb_type = emb_type;
     impl_->emb_row_bytes = emb_row_bytes;
@@ -1645,18 +1832,20 @@ bool DsparkDrafter::open(const std::string& mtp_path,
         vram_bytes_ += 2 * (kv_q + kv_s);
     }
 
-    // 4. Build planar 8-byte aligned 2-bit `head_proxy` on GPU from target Q8_0 `output.weight` (~116.7 MiB VRAM)
+    // 4. Build planar 8-byte aligned 2-bit `head_proxy` on GPU from target `output.weight` (~116.7 MiB VRAM)
     {
         const size_t db = (size_t) N_VOCAB_UNPADDED * kProxyBlocks * sizeof(__half);
         const size_t cb = (size_t) N_VOCAB_UNPADDED * kProxyRowU2 * sizeof(uint2);
         CK(cudaMalloc((void**) &impl_->d_head_proxy_d2, db));
         CK(cudaMalloc((void**) &impl_->d_head_proxy_codes, cb));
         vram_bytes_ += db + cb;
-        ds_build_head_proxy_kernel<<<(unsigned) N_VOCAB_UNPADDED, kProxyBlocks, 0, (cudaStream_t) stream>>>(
-            (const uint8_t*) head_q8_dev, impl_->d_head_proxy_d2, impl_->d_head_proxy_codes, N_VOCAB_UNPADDED);
+        if (head_type == 8) {
+            ds_build_head_proxy_kernel<<<(unsigned) N_VOCAB_UNPADDED, kProxyBlocks, 0, (cudaStream_t) stream>>>(
+                (const uint8_t*) head_q8_dev, impl_->d_head_proxy_d2, impl_->d_head_proxy_codes, N_VOCAB_UNPADDED);
+        }
     }
 
-    // 5. Runtime scratch buffers (~2 MiB total)
+    // 5. Runtime scratch buffers (~2 MiB total; +1.1 MiB rescore rows when head_type != 8)
     auto alloc_f = [&](float*& p, size_t n) {
         CK(cudaMalloc((void**) &p, n * sizeof(float)));
         vram_bytes_ += n * sizeof(float);
@@ -1676,6 +1865,9 @@ bool DsparkDrafter::open(const std::string& mtp_path,
     alloc_f(impl_->d_latent, kDsRank);
     alloc_f(impl_->d_draft_conf, kDsMaxDrafts);
     alloc_f(impl_->d_attn_partial, (size_t) kDsSplits * NHEADS * kDsBlock * (HD + 2));
+    if (head_type != 8) {
+        alloc_f(impl_->d_rescore_rows, (size_t) kScreenTopK * NE);
+    }
 
     const size_t xq_b = (size_t) kDsBlock * (kDsMlp / 32) * sizeof(Q8_1Blk);
     CK(cudaMalloc((void**) &impl_->d_xq, xq_b));
@@ -1713,10 +1905,52 @@ bool DsparkDrafter::open(const std::string& mtp_path,
         CK(cudaMalloc((void**) &impl_->d_base_approx, bab));
         CK(cudaMalloc((void**) &impl_->d_lat_q, lqb));
         vram_bytes_ += fdb + fcb + fbb + bab + lqb;
-        const unsigned fold_blocks = (unsigned) ((N_VOCAB_UNPADDED + kFoldBuildRows - 1) / kFoldBuildRows);
-        ds_build_fold_proxy_kernel<<<fold_blocks, kDsRank, 0, (cudaStream_t) stream>>>(
-            (const uint8_t*) head_q8_dev, impl_->d_hidden_w, impl_->d_hidden_b,
-            impl_->d_fold_proxy_d2, impl_->d_fold_proxy_codes, impl_->d_fold_b, N_VOCAB_UNPADDED);
+        if (head_type == 8) {
+            const unsigned fold_blocks = (unsigned) ((N_VOCAB_UNPADDED + kFoldBuildRows - 1) / kFoldBuildRows);
+            ds_build_fold_proxy_kernel<<<fold_blocks, kDsRank, 0, (cudaStream_t) stream>>>(
+                (const uint8_t*) head_q8_dev, impl_->d_hidden_w, impl_->d_hidden_b,
+                impl_->d_fold_proxy_d2, impl_->d_fold_proxy_codes, impl_->d_fold_b, N_VOCAB_UNPADDED);
+        }
+    }
+
+    // 6b. For non-Q8_0 target `output.weight` (Q6_K, Q4_K, IQ4_XS, BF16, etc.), dequantize in small chunks
+    // once at open() time and build both `head_proxy` and optional `fold_proxy` in one pass, then free scratch!
+    if (head_type != 8) {
+        cudaStream_t s = (cudaStream_t) stream;
+        int chunk_rows = tight_vram ? 512 : 2048;
+        float* d_chunk = nullptr;
+        while (chunk_rows >= 64) {
+            if (cudaMalloc((void**) &d_chunk, (size_t) chunk_rows * NE * sizeof(float)) == cudaSuccess &&
+                d_chunk != nullptr) {
+                break;
+            }
+            (void) cudaGetLastError();
+            d_chunk = nullptr;
+            chunk_rows >>= 1;
+        }
+        if (d_chunk == nullptr) {
+            err = "DSpark: failed to allocate temp chunk buffer for non-Q8_0 head_proxy build";
+            close();
+            return false;
+        }
+        const uint8_t* hbytes = static_cast<const uint8_t*>(head_q8_dev);
+        for (int row0 = 0; row0 < N_VOCAB_UNPADDED; row0 += chunk_rows) {
+            const int rows = (std::min)(chunk_rows, N_VOCAB_UNPADDED - row0);
+            dequant_f32(head_type, hbytes + (size_t) row0 * impl_->head_row_bytes, d_chunk, (int64_t) rows * NE, stream);
+            ds_build_head_proxy_f32_kernel<<<(unsigned) rows, kProxyBlocks, 0, s>>>(
+                d_chunk, impl_->d_head_proxy_d2 + (size_t) row0 * kProxyBlocks,
+                impl_->d_head_proxy_codes + (size_t) row0 * kProxyRowU2, rows);
+            if (impl_->batched_head) {
+                const unsigned fb = (unsigned) ((rows + kFoldBuildRows - 1) / kFoldBuildRows);
+                ds_build_fold_proxy_f32_kernel<<<fb, kDsRank, 0, s>>>(
+                    d_chunk, impl_->d_hidden_w, impl_->d_hidden_b,
+                    impl_->d_fold_proxy_d2 + (size_t) row0 * kFoldBlocks,
+                    impl_->d_fold_proxy_codes + (size_t) row0 * kFoldRowU2,
+                    impl_->d_fold_b + row0, rows);
+            }
+        }
+        CK(cudaStreamSynchronize(s));
+        cudaFree(d_chunk);
     }
 
     CK(cudaStreamSynchronize((cudaStream_t) stream));
@@ -1758,7 +1992,7 @@ void DsparkDrafter::close() {
         impl_->draft_graphs[i] = nullptr;
     }
     cf(impl_->d_vq); cf(impl_->d_cands); cf(impl_->d_draft_ids); cf(impl_->d_pos0); cf(impl_->d_draft_conf);
-    cf(impl_->d_attn_partial); cf(impl_->d_exact_logits);
+    cf(impl_->d_attn_partial); cf(impl_->d_rescore_rows); cf(impl_->d_exact_v_f32); cf(impl_->d_exact_logits);
     delete impl_;
     impl_ = nullptr;
     ready_ = false;
@@ -1810,6 +2044,9 @@ void DsparkDrafter::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
     static const bool no_graph = std::getenv("STRATA_INK2_NO_GRAPH") != nullptr;
     if (exact_head && impl_->d_exact_logits == nullptr) {
         CK(cudaMalloc((void**) &impl_->d_exact_logits, sizeof(float) * (size_t) N_VOCAB_UNPADDED));
+        if (!gemv_q8_supported(impl_->head_type, NE) && impl_->d_exact_v_f32 == nullptr) {
+            CK(cudaMalloc((void**) &impl_->d_exact_v_f32, sizeof(float) * (size_t) NE));
+        }
     }
 
     // Upload per-step scalar inputs (`anchor_tok`, `pos0`) outside the captured graph.
@@ -1884,22 +2121,43 @@ void DsparkDrafter::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
             ds_hidden_out_q8_kernel<<<NE / 32, 32, 0, s>>>(
                 impl_->d_h + (size_t) i * NE, impl_->d_hidden_w, impl_->d_hidden_b, impl_->d_latent, impl_->d_vq);
             if (exact_head) {
-                gemv_q8(impl_->head_type, impl_->head_q8, impl_->d_vq, impl_->d_exact_logits, NE, N_VOCAB_UNPADDED, 1, s);
+                if (gemv_q8_supported(impl_->head_type, NE)) {
+                    gemv_q8(impl_->head_type, impl_->head_q8, impl_->d_vq, impl_->d_exact_logits, NE, N_VOCAB_UNPADDED, 1, s);
+                } else {
+                    ds_dequant_q8_1_kernel<<<NE / 32, 32, 0, s>>>(impl_->d_vq, impl_->d_exact_v_f32);
+                    gemv_f32(impl_->head_type, impl_->head_q8, impl_->d_exact_v_f32, impl_->d_exact_logits, NE, N_VOCAB_UNPADDED, 1, s);
+                }
                 argmax_rows(impl_->d_exact_logits, impl_->d_draft_ids + (i + 1), N_VOCAB_UNPADDED, 1, s);
             } else if (use_batched) {
                 ds_fold_screen_2bit_kernel<<<kScreenChunks, 256, 0, s>>>(
                     impl_->d_fold_proxy_d2, impl_->d_fold_proxy_codes, impl_->d_fold_b,
                     impl_->d_base_approx + (size_t) i * N_VOCAB_UNPADDED,
                     impl_->d_lat_q, impl_->d_cands, N_VOCAB_UNPADDED);
-                ds_rescore_q8_kernel<<<1, 256, 0, s>>>(
-                    (const uint8_t*) impl_->head_q8, impl_->d_vq, impl_->d_cands,
-                    impl_->d_draft_ids + (i + 1), impl_->d_draft_conf + i);
+                if (impl_->head_type == 8) {
+                    ds_rescore_q8_kernel<<<1, 256, 0, s>>>(
+                        (const uint8_t*) impl_->head_q8, impl_->d_vq, impl_->d_cands,
+                        impl_->d_draft_ids + (i + 1), impl_->d_draft_conf + i);
+                } else {
+                    embed_rows(impl_->head_type, impl_->head_q8, impl_->head_row_bytes, impl_->d_cands, kScreenTopK, NE,
+                               impl_->d_rescore_rows, s);
+                    ds_rescore_f32_kernel<<<1, 256, 0, s>>>(
+                        impl_->d_rescore_rows, impl_->d_vq, impl_->d_cands,
+                        impl_->d_draft_ids + (i + 1), impl_->d_draft_conf + i);
+                }
             } else {
                 ds_screen_2bit_kernel<<<kScreenChunks, 256, 0, s>>>(
                     impl_->d_head_proxy_d2, impl_->d_head_proxy_codes, impl_->d_vq, impl_->d_cands, N_VOCAB_UNPADDED);
-                ds_rescore_q8_kernel<<<1, 256, 0, s>>>(
-                    (const uint8_t*) impl_->head_q8, impl_->d_vq, impl_->d_cands,
-                    impl_->d_draft_ids + (i + 1), impl_->d_draft_conf + i);
+                if (impl_->head_type == 8) {
+                    ds_rescore_q8_kernel<<<1, 256, 0, s>>>(
+                        (const uint8_t*) impl_->head_q8, impl_->d_vq, impl_->d_cands,
+                        impl_->d_draft_ids + (i + 1), impl_->d_draft_conf + i);
+                } else {
+                    embed_rows(impl_->head_type, impl_->head_q8, impl_->head_row_bytes, impl_->d_cands, kScreenTopK, NE,
+                               impl_->d_rescore_rows, s);
+                    ds_rescore_f32_kernel<<<1, 256, 0, s>>>(
+                        impl_->d_rescore_rows, impl_->d_vq, impl_->d_cands,
+                        impl_->d_draft_ids + (i + 1), impl_->d_draft_conf + i);
+                }
             }
         }
     };

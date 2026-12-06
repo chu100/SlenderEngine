@@ -43,6 +43,10 @@
 #include "models/inkling2/inkling2_gpu.hpp"
 #include "models/model_types.hpp"
 
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "../../../third_party/ggml/ggml-common.h"
+
 namespace ink2 {
 int run_from_env(const strata::GgufModel& gm);   // INK-6, defined below
 }
@@ -226,19 +230,32 @@ static_assert(NLOG == 48, "the loop geometry changed");
 constexpr float QKCLIP = 22.627416997969522f, RELCLIP = 8.0f, WSCALE = 8.0f;
 constexpr float SITU_BETA = 4.0f, SITU_LB = 25.0f, SOFTCAP = 30.0f, EPS = 1e-6f;
 
-/// block geometry per ggml type, for the types this model carries
+/// block geometry per ggml type, for all 24 supported GGML quant formats
 bool blk_geom(uint32_t t, int& elems, int& bytes) {
     switch (t) {
     case 0:  elems = 1;   bytes = 4;   return true;   // F32
     case 1:  elems = 1;   bytes = 2;   return true;   // F16
-    case 30: elems = 1;   bytes = 2;   return true;   // BF16 (this reader's id; attn_sink_proj uses it)
+    case 2:  elems = 32;  bytes = 18;  return true;   // Q4_0
+    case 3:  elems = 32;  bytes = 20;  return true;   // Q4_1
     case 6:  elems = 32;  bytes = 22;  return true;   // Q5_0
+    case 7:  elems = 32;  bytes = 24;  return true;   // Q5_1
     case 8:  elems = 32;  bytes = 34;  return true;   // Q8_0
+    case 10: elems = 256; bytes = 84;  return true;   // Q2_K
+    case 11: elems = 256; bytes = 110; return true;   // Q3_K
     case 12: elems = 256; bytes = 144; return true;   // Q4_K
     case 13: elems = 256; bytes = 176; return true;   // Q5_K
     case 14: elems = 256; bytes = 210; return true;   // Q6_K
+    case 16: elems = 256; bytes = 66;  return true;   // IQ2_XXS
+    case 17: elems = 256; bytes = 74;  return true;   // IQ2_XS
+    case 18: elems = 256; bytes = 98;  return true;   // IQ3_XXS
+    case 19: elems = 256; bytes = 50;  return true;   // IQ1_S
     case 20: elems = 32;  bytes = 18;  return true;   // IQ4_NL
+    case 21: elems = 256; bytes = 110; return true;   // IQ3_S
+    case 22: elems = 256; bytes = 82;  return true;   // IQ2_S
     case 23: elems = 256; bytes = 136; return true;   // IQ4_XS
+    case 29: elems = 256; bytes = 56;  return true;   // IQ1_M
+    case 30: elems = 1;   bytes = 2;   return true;   // BF16
+    case 39: elems = 32;  bytes = 17;  return true;   // MXFP4
     case 40: elems = 64;  bytes = 36;  return true;   // NVFP4
     default: return false;
     }
@@ -259,6 +276,9 @@ inline float e2m1(unsigned c) {
                                 0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f};
     return t[c & 15];
 }
+inline uint32_t read_u32_le(const uint8_t* p) {
+    return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+}
 
 void dequant_nvfp4(const uint8_t* src, float* out, int64_t n) {
     for (int64_t b = 0; b < n / 64; ++b) {
@@ -269,6 +289,214 @@ void dequant_nvfp4(const uint8_t* src, float* out, int64_t n) {
             for (int j = 0; j < 8; ++j) out[(size_t) b * 64 + s * 16 + j] = d * e2m1(codes[j] & 0x0F);
             for (int j = 0; j < 8; ++j) out[(size_t) b * 64 + s * 16 + 8 + j] = d * e2m1(codes[j] >> 4);
         }
+    }
+}
+
+inline void dequant_q4_1_blk(const uint8_t* b, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    const float m = strata::fp16_to_fp32(strata::read_u16(b + 2));
+    const uint8_t* qs = b + 4;
+    for (int j = 0; j < 16; ++j) {
+        out[j] = (float) (qs[j] & 0x0F) * d + m;
+        out[j + 16] = (float) (qs[j] >> 4) * d + m;
+    }
+}
+
+inline void dequant_q2_K_blk(const uint8_t* b, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(b + 80));
+    const float mn = strata::fp16_to_fp32(strata::read_u16(b + 82));
+    const uint8_t* q = b + 16;
+    float* y = out;
+    int is = 0;
+    for (int n = 0; n < 256; n += 128) {
+        int shift = 0;
+        for (int j = 0; j < 4; ++j) {
+            uint8_t sc = b[is++];
+            float dl = d * (float) (sc & 0x0F), ml = mn * (float) (sc >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl * (float) ((int8_t) ((q[l] >> shift) & 3)) - ml;
+            sc = b[is++];
+            dl = d * (float) (sc & 0x0F);
+            ml = mn * (float) (sc >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl * (float) ((int8_t) ((q[l + 16] >> shift) & 3)) - ml;
+            shift += 2;
+        }
+        q += 32;
+    }
+}
+
+inline void dequant_iq2_xxs_blk(const uint8_t* b, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    float* y = out;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint8_t* p = b + 2 + ib32 * 8;
+        const uint32_t aux1 = read_u32_le(p + 4);
+        const float db = d * (0.5f + (float) (aux1 >> 28)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t gw = iq2xxs_grid[p[l]];
+            const uint8_t signs = ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t g = (uint8_t) ((gw >> (8 * j)) & 0xFFu);
+                y[j] = db * (float) g * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+    }
+}
+
+inline void dequant_iq2_xs_blk(const uint8_t* b, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    float* y = out;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint8_t sc = b[66 + ib32];
+        const float db[2] = {d * (0.5f + (float) (sc & 0x0F)) * 0.25f, d * (0.5f + (float) (sc >> 4)) * 0.25f};
+        for (int l = 0; l < 4; ++l) {
+            const uint16_t q16 = strata::read_u16(b + 2 + (ib32 * 4 + l) * 2);
+            const uint64_t gw = iq2xs_grid[q16 & 511u];
+            const uint8_t signs = ksigns_iq2xs[q16 >> 9];
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t g = (uint8_t) ((gw >> (8 * j)) & 0xFFu);
+                y[j] = db[l >> 1] * (float) g * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+    }
+}
+
+inline void dequant_iq3_xxs_blk(const uint8_t* b, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    const uint8_t* qs = b + 2;
+    const uint8_t* ss = b + 66;
+    float* y = out;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint32_t aux32 = read_u32_le(ss + ib32 * 4);
+        const float db = d * (0.5f + (float) (aux32 >> 28)) * 0.5f;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+            const uint32_t g1 = iq3xxs_grid[qs[2 * l + 0]];
+            const uint32_t g2 = iq3xxs_grid[qs[2 * l + 1]];
+            for (int j = 0; j < 4; ++j) {
+                y[j + 0] = db * (float) ((g1 >> (8 * j)) & 0xFFu) * ((signs & kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+                y[j + 4] = db * (float) ((g2 >> (8 * j)) & 0xFFu) * ((signs & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+        qs += 8;
+    }
+}
+
+inline void dequant_iq1_s_blk(const uint8_t* b, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    const uint8_t* qs = b + 2;
+    float* y = out;
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint16_t qh = strata::read_u16(b + 34 + ib * 2);
+        const float dl = d * (float) (2 * ((qh >> 12) & 7u) + 1);
+        const float delta = (qh & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t gw = iq1s_grid[qs[l] | (((qh >> (3 * l)) & 7u) << 8)];
+            for (int j = 0; j < 8; ++j) {
+                const int8_t g = (int8_t) ((gw >> (8 * j)) & 0xFFu);
+                y[j] = dl * ((float) g + delta);
+            }
+            y += 8;
+        }
+        qs += 4;
+    }
+}
+
+inline void dequant_iq3_s_blk(const uint8_t* b, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    const uint8_t* qs = b + 2;
+    const uint8_t* qh = b + 66;
+    const uint8_t* signs = b + 74;
+    float* y = out;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint8_t sc = b[106 + (ib32 >> 1)];
+        const float db = d * (float) (1 + 2 * (int) ((ib32 & 1) ? (sc >> 4) : (sc & 0x0F)));
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g1 = iq3s_grid[(unsigned) qs[2 * l + 0] | (((unsigned) qh[ib32] << (8 - 2 * l)) & 256u)];
+            const uint32_t g2 = iq3s_grid[(unsigned) qs[2 * l + 1] | (((unsigned) qh[ib32] << (7 - 2 * l)) & 256u)];
+            for (int j = 0; j < 4; ++j) {
+                y[j + 0] = db * (float) ((g1 >> (8 * j)) & 0xFFu) * ((signs[l] & kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+                y[j + 4] = db * (float) ((g2 >> (8 * j)) & 0xFFu) * ((signs[l] & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+        qs += 8;
+        signs += 4;
+    }
+}
+
+inline void dequant_iq2_s_blk(const uint8_t* b, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(b));
+    const uint8_t* qs = b + 2;
+    const uint8_t* signs = b + 34;
+    const uint8_t* qh = b + 66;
+    float* y = out;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const uint8_t sc = b[74 + ib32];
+        const float db[2] = {d * (0.5f + (float) (sc & 0x0F)) * 0.25f, d * (0.5f + (float) (sc >> 4)) * 0.25f};
+        for (int l = 0; l < 4; ++l) {
+            const float dl = db[l >> 1];
+            const uint64_t gw = iq2s_grid[(unsigned) qs[l] | (((unsigned) qh[ib32] << (8 - 2 * l)) & 0x300u)];
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t g = (uint8_t) ((gw >> (8 * j)) & 0xFFu);
+                y[j] = dl * (float) g * ((signs[l] & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+        qs += 4;
+        signs += 4;
+    }
+}
+
+inline void dequant_iq1_m_blk(const uint8_t* b, float* out) {
+    const uint16_t sc[4] = {strata::read_u16(b + 48), strata::read_u16(b + 50),
+                            strata::read_u16(b + 52), strata::read_u16(b + 54)};
+    const uint16_t d_u16 = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
+                                       ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
+    const float d = strata::fp16_to_fp32(d_u16);
+    const uint8_t* qs = b;
+    const uint8_t* qh = b + 32;
+    float* y = out;
+    for (int ib = 0; ib < 8; ++ib) {
+        const float dl1 = d * (float) (2 * ((sc[ib >> 1] >> (6 * (ib & 1) + 0)) & 0x7u) + 1);
+        const float dl2 = d * (float) (2 * ((sc[ib >> 1] >> (6 * (ib & 1) + 3)) & 0x7u) + 1);
+        const uint16_t idx[4] = {
+            (uint16_t) (qs[0] | (((unsigned) qh[0] << 8) & 0x700u)),
+            (uint16_t) (qs[1] | (((unsigned) qh[0] << 4) & 0x700u)),
+            (uint16_t) (qs[2] | (((unsigned) qh[1] << 8) & 0x700u)),
+            (uint16_t) (qs[3] | (((unsigned) qh[1] << 4) & 0x700u)),
+        };
+        const float delta[4] = {
+            (qh[0] & 0x08u) ? -IQ1S_DELTA : IQ1S_DELTA,
+            (qh[0] & 0x80u) ? -IQ1S_DELTA : IQ1S_DELTA,
+            (qh[1] & 0x08u) ? -IQ1S_DELTA : IQ1S_DELTA,
+            (qh[1] & 0x80u) ? -IQ1S_DELTA : IQ1S_DELTA,
+        };
+        for (int l = 0; l < 4; ++l) {
+            const float dl = (l < 2) ? dl1 : dl2;
+            const uint64_t gw = iq1s_grid[idx[l]];
+            for (int j = 0; j < 8; ++j) {
+                const int8_t g = (int8_t) ((gw >> (8 * j)) & 0xFFu);
+                y[j] = dl * ((float) g + delta[l]);
+            }
+            y += 8;
+        }
+        qs += 4;
+        qh += 2;
+    }
+}
+
+inline void dequant_mxfp4_blk(const uint8_t* b, float* out) {
+    const uint8_t e = b[0];
+    const uint32_t bits = (e < 2u) ? (0x00200000u << e) : ((uint32_t) (e - 1u) << 23);
+    float d;
+    std::memcpy(&d, &bits, sizeof(float));
+    const uint8_t* qs = b + 1;
+    for (int j = 0; j < 16; ++j) {
+        out[j + 0] = (float) kvalues_mxfp4[qs[j] & 0x0F] * d;
+        out[j + 16] = (float) kvalues_mxfp4[qs[j] >> 4] * d;
     }
 }
 
@@ -285,14 +513,27 @@ void dequant(uint32_t type, const uint8_t* src, float* out, int64_t n) {
         switch (type) {
         case 0:  strata::dequantize_f32(b, out + i, (int) el); break;
         case 1:  strata::dequantize_f16(b, out + i, (int) el); break;
-        case 30: strata::dequantize_bf16(b, out + i, (int) el); break;
-        case 8:  strata::dequantize_q8_0(b, out + i); break;
+        case 2:  strata::dequantize_q4_0(b, out + i); break;
+        case 3:  dequant_q4_1_blk(b, out + i); break;
         case 6:  strata::dequantize_q5_0(b, out + i); break;
+        case 7:  strata::dequantize_q5_1(b, out + i); break;
+        case 8:  strata::dequantize_q8_0(b, out + i); break;
+        case 10: dequant_q2_K_blk(b, out + i); break;
+        case 11: strata::dequantize_q3_K(b, out + i); break;
         case 12: strata::dequantize_q4_K(b, out + i); break;
         case 13: strata::dequantize_q5_K(b, out + i); break;
         case 14: strata::dequantize_q6_K(b, out + i); break;
+        case 16: dequant_iq2_xxs_blk(b, out + i); break;
+        case 17: dequant_iq2_xs_blk(b, out + i); break;
+        case 18: dequant_iq3_xxs_blk(b, out + i); break;
+        case 19: dequant_iq1_s_blk(b, out + i); break;
         case 20: strata::dequantize_iq4_nl(b, out + i); break;
+        case 21: dequant_iq3_s_blk(b, out + i); break;
+        case 22: dequant_iq2_s_blk(b, out + i); break;
         case 23: strata::dequantize_iq4_xs(b, out + i); break;
+        case 29: dequant_iq1_m_blk(b, out + i); break;
+        case 30: strata::dequantize_bf16(b, out + i, (int) el); break;
+        case 39: dequant_mxfp4_blk(b, out + i); break;
         default: std::exit(1);
         }
     }

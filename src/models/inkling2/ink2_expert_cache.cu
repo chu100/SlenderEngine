@@ -27,9 +27,21 @@ bool ExpertCache::open(const ResidencyMap& res, void* stream) {
         const char* e = std::getenv("STRATA_INK2_NO_PROMPT_LOAN");
         return !(e != nullptr && e[0] == '1');
     }();
-    // If any spilled layer fell back to pageable host RAM (`L.devmap == nullptr`), keep `res.stage(0)` reserved for
-    // `moe_apply` H2D staging copies instead of lending it to Prompt Loan during decode.
-    stage_loan_cap_ = (loan_allowed_ && !res.has_pageable_layers()) ? res.loan_slots_cap() : 0;
+    // If any spilled layer fell back to pageable host RAM (`L.devmap == nullptr`) OR is non-NVFP4 (unmanaged by
+    // ExpertCache), keep `res.stage(0)` reserved for `moe_apply` H2D staging copies instead of lending it to
+    // Prompt Loan during decode (prevents staging from overwriting Prompt Loan slots on mixed-quant GGUFs!).
+    bool has_unmanaged_pinned = res.has_pageable_layers();
+    if (!has_unmanaged_pinned) {
+        for (int phys : res.pinned_layers()) {
+            const LayerExperts& L = res.layer(phys);
+            if (L.where == Residency::Pinned &&
+                (L.gu_type != 40 || L.dn_type != 40 || L.host == nullptr || L.devmap == nullptr)) {
+                has_unmanaged_pinned = true;
+                break;
+            }
+        }
+    }
+    stage_loan_cap_ = (loan_allowed_ && !has_unmanaged_pinned) ? res.loan_slots_cap() : 0;
     arena_loan_cap_ = 0;
     loan_cap_ = stage_loan_cap_;
 
