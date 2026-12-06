@@ -979,6 +979,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(strata-g4ref src/gemma4/g4ref.cu)
   target_include_directories(strata-g4ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-g4ref PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  # V1-Vision-Encoder: in-process 2-slot double-buffered layer-streaming CUDA Vision Encoder (Qwen4 + Gemma 4 mmproj,
+  # 0 MiB VRAM at rest, BF16 TC + m16n8k16 FlashAttention + GPU Pillow-exact bicubic resize).
+  if(NOT STRATA_ENABLE_HIP)
+    add_library(strata_vision STATIC
+      src/vision/mmproj.cpp
+      src/vision/preprocess.cpp
+      src/vision/mrope_positions.cpp
+      src/vision/encoder_region.cpp
+      src/vision/vision_kernels.cu
+      src/vision/encoder_cuda.cu
+    )
+    target_include_directories(strata_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+    target_link_libraries(strata_vision PUBLIC CUDA::cudart CUDA::cublas strata_warnings)
+    set_target_properties(strata_vision PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+  endif()
   # MM2b-3 / G1a-G1b-2: the Gemma 4 26B-A4B backend - the same family's engine path, in its own module (src/models/gemma4/),
   # registered through src/models/backends.cpp like every other family.  `strata --model <gemma4.gguf>` reaches it.
   # g4_test_parity is gate E1 (the global layers' proportional RoPE, and then the forward's own parity lanes): it needs no
