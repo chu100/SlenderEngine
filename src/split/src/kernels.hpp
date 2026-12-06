@@ -96,6 +96,15 @@ size_t gdn_scratch_floats(int nv);
 void gdn_core(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
               const float* nw, float* S, void* yq, const int* ctl, float* scratch, float* snap, float* hsnap, int nk, int nv,
               const int* vmap, int T, float eps, void* st, float* y32 = nullptr);
+// RecoverSSM Stage 1A: runs gdn_core over T >= 2 rows without writing full-matrix snap (leaving S untouched) and captures tiny
+// (corr, k_norm, decay) vectors for deferred zero-barrier commit via gdn_recover_ssm_commit_all.
+void gdn_core_recover(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
+                      const float* nw, float* S, void* yq, const int* ctl, float* scratch,
+                      float* rec_corr, float* rec_k_norm, float* rec_decay, float* hsnap,
+                      int nk, int nv, const int* vmap, int T, float eps, void* st, float* y32 = nullptr);
+// Single-launch batched commit folding `n_commit` accepted steps across all `n_rec` recurrent layers into S_arr[0..n_rec-1].
+void gdn_recover_ssm_commit_all(float* const* S_arr, const float* corr_all, const float* k_norm_all, const float* decay_all,
+                                const int* vmap, int nk, int nv, int n_rec, int n_commit, void* st);
 // a batched window's T rows, one row each from a lane of its own: device arrays of row r's lane's state, conv history
 // (this layer's) and ctl. With row0: segments of several rows of one lane, indexed by segment, segment s's rows from
 // window row row0[s] (device), its snapshots (snap and hsnap as gdn_core's, this layer's) from that row on
@@ -232,6 +241,7 @@ struct AttRing {
     void* next_in = nullptr;
     void* peer_in[NCARD] = {};   // every card's `in` (the one-hop merge pushes each owner its partials: set when the engine links the cards)
     bool onehop = false;         // NCARD > 2: the partials go to their owners in one hop instead of NCARD - 1
+    bool peer = false;           // true when peer_in[] points into P2P device memory (CUDA PLX P2P v2 uint4 + doorbell)
     unsigned* err = nullptr;
 };
 size_t att_ring_words();
@@ -288,7 +298,7 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
 // sh_gu (rows sh_rows < 4096): the shared expert's gate|up over the q8_1 rows sh_y into sh_out, in the same launch
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
-                  int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr);
+                  int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, const uint16_t* W_bf16 = nullptr);
 // gu rows of 2*ffs: [gate | up] (A: per-expert stacked rows, stride sa). sh_down (Q4_K experts only): the shared
 // expert's swiglu of sh_gu ([T][2 * sh_ffs]) and down (N rows) into sh_out (row stride N), in the same launch
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,

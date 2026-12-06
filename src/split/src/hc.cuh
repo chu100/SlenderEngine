@@ -15,12 +15,13 @@
 namespace {
 
 #if FNX_QWEN4
-// Qwen4-35B-A3B (N=2048, D=8192, LR=256, HC=4): 16 slices x 4 row groups = 64 blocks -> 64 * 32 = 2048 = N
-constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 68;
+// Qwen4-35B-A3B (N=2048, D=8192, LR=256, HC=4): 16 slices x 2 row groups = 32 blocks -> 32 * 64 = 2048 = N
+// Fits 36-SM RTX 5060 Ti (and 60-SM RTX 4070 Ti) in a single resident grid (WALK=false) with zero serial double-pass!
+constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 130;
 constexpr int H_ROWS = LR + HC, H_RG = (H_ROWS + H_RPG - 1) / H_RPG;
-constexpr int H_TPRD = 8, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
-// up: 32 columns per block, H_TPRU = 8 lanes per column; lane b < LR / 32 (= 8) takes lo's 32-value block b
-constexpr int H_UPC = 32, H_TPRU = 8, H_UB = LR / 32;
+constexpr int H_TPRD = 4, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
+// up: 64 columns per block, H_TPRU = 8 lanes per column; lane b < LR / 32 (= 8) takes lo's 32-value block b
+constexpr int H_UPC = 64, H_TPRU = 8, H_UB = LR / 32;
 #else
 // row groups of 96 rows: lo's quantization blocks (32 rows) never straddle two groups
 constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 96;
@@ -93,7 +94,7 @@ __device__ __forceinline__ void grid_sync(unsigned* bar, unsigned* err, unsigned
                 atomicOr(err, 4u);
                 break;
             }
-            __nanosleep(64);
+            __nanosleep(32);
         }
         __threadfence();
     }
@@ -180,48 +181,53 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         const int nrows = a.w_inj ? H_ROWS : LR;
         const bool live = t / H_TPRD < H_RPG && row < nrows;
         const int rr = live ? row : 0;
-        // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
-        // of code, fetched cold at every launch)
+        // Stream weights chunk-by-chunk across all T rows in registers: keeps identical q=0..NQ-1
+        // summation order (0-ULP bit-exact) while eliminating u[NQ]/sc[NQ] local-memory register spills.
         if (rr < LR) {
             const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) rr * D + col0);
             const uint16_t* wd = a.w_down.d + ((size_t) rr * D + col0) / 32;
-            uint2 u[NQ];
-            float sc[NQ];
+            float acc[T];
 #pragma unroll
+            for (int k = 0; k < T; ++k) acc[k] = 0.f;
+#pragma unroll 2
             for (int q = 0; q < NQ; ++q) {
-                u[q] = __ldg(w2 + q * H_TPRD + j);
-                sc[q] = f16(__ldg(wd + (q * H_TPRD + j) / 4));
-            }
-#pragma unroll 1
-            for (int k = 0; k < T; ++k) {
-                float acc = 0.f;
+                const int ch = q * H_TPRD + j;
+                const uint2 u = __ldg(w2 + ch);
+                const float sc = f16(__ldg(wd + (ch >> 2)));
 #pragma unroll
-                for (int q = 0; q < NQ; ++q) {
-                    const int ch = q * H_TPRD + j;
-                    acc = fmaf(sc[q] * xd[k][ch / 4], (float) dot8i(u[q], *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc);
+                for (int k = 0; k < T; ++k) {
+                    acc[k] = fmaf(sc * xd[k][ch >> 2], (float) dot8i(u, *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc[k]);
                 }
-                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-                if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
+            }
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                float v = acc[k];
+                for (int o = 1; o < H_TPRD; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = v;
             }
         } else {
             const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inj + (size_t) (rr - LR) * D + col0);
-            uint4 u[NQ];
+            float acc[T];
 #pragma unroll
-            for (int q = 0; q < NQ; ++q) u[q] = __ldg(w4 + q * H_TPRD + j);
+            for (int k = 0; k < T; ++k) acc[k] = 0.f;
 #pragma unroll 1
-            for (int k = 0; k < T; ++k) {
-                float acc = 0.f;
+            for (int q = 0; q < NQ; ++q) {
+                const int ch = q * H_TPRD + j;
+                const uint4 u = __ldg(w4 + ch);
+                const uint16_t* hh = reinterpret_cast<const uint16_t*>(&u);
 #pragma unroll
-                for (int q = 0; q < NQ; ++q) {
-                    const int ch = q * H_TPRD + j;
-                    const uint16_t* hh = reinterpret_cast<const uint16_t*>(&u[q]);
+                for (int k = 0; k < T; ++k) {
                     const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
                     const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ch * 8 + 4]);
-                    acc += bf(hh[0]) * x0.x + bf(hh[1]) * x0.y + bf(hh[2]) * x0.z + bf(hh[3]) * x0.w + bf(hh[4]) * x1.x +
-                           bf(hh[5]) * x1.y + bf(hh[6]) * x1.z + bf(hh[7]) * x1.w;
+                    acc[k] += bf(hh[0]) * x0.x + bf(hh[1]) * x0.y + bf(hh[2]) * x0.z + bf(hh[3]) * x0.w + bf(hh[4]) * x1.x +
+                              bf(hh[5]) * x1.y + bf(hh[6]) * x1.z + bf(hh[7]) * x1.w;
                 }
-                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-                if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
+            }
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                float v = acc[k];
+                for (int o = 1; o < H_TPRD; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = v;
             }
         }
     }
@@ -371,18 +377,21 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     }
     if (!a.q8) continue;
     __syncthreads();
-    static_assert(H_UPC == 32, "one q8_1 block per token per up block");
-    if (warp < T) {
-        const float xi = ms[warp][lane];
+    static_assert(H_UPC % 32 == 0, "q8_1 blocks per up block");
+    constexpr int UQ = H_UPC / 32;
+    for (int qi = warp; qi < T * UQ; qi += H_DT / 32) {
+        const int k = qi / UQ, sub = qi % UQ;
+        const float xi = ms[k][sub * 32 + lane];
         const float amax = wmax(fabsf(xi)), sm = wsum(xi);
         const float dq = amax / 127.0f;
-        block_q8_1& yq = a.q8[(size_t) warp * (N / 32) + b];
+        const int gb = b * UQ + sub;
+        block_q8_1& yq = a.q8[(size_t) k * (N / 32) + gb];
         const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / dq);
         yq.qs[lane] = qv;
         if (lane == 0) yq.ds = make_half2(__float2half(dq), __float2half(sm));
         if (a.tq) {
-            a.tq[(size_t) warp * N + b * 32 + lane] = qv;
-            if (lane == 0) a.td[(size_t) warp * (N / 32) + b] = __half2float(__float2half(dq));
+            a.tq[(size_t) k * N + gb * 32 + lane] = qv;
+            if (lane == 0) a.td[(size_t) k * (N / 32) + gb] = __half2float(__float2half(dq));
         }
     }
     } while (WALK && (vb += grid) < H_BLOCKS);

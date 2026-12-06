@@ -740,6 +740,27 @@ struct Up {
         h.insert(h.end(), (const float*) t2.data, (const float*) t2.data + t2.ne[0] * t2.ne[1]);
         return put<float>(h.data(), h.size() * 4);
     }
+    uint16_t* bf16_cat(const Tensor& t1, const Tensor& t2, size_t row_floats) {
+        if (t1.ne[0] != t2.ne[0] || (size_t) t1.ne[0] != row_floats)
+            throw std::runtime_error(t1.name + " and " + t2.name + " do not stack as bf16");
+        const size_t n1 = (size_t) (t1.ne[0] * t1.ne[1]), n2 = (size_t) (t2.ne[0] * t2.ne[1]);
+        std::vector<uint16_t> h(n1 + n2);
+        auto fill = [&](const Tensor& t, size_t dst_off, size_t cnt) {
+            if (t.type == T_BF16) {
+                std::memcpy(h.data() + dst_off, t.data, cnt * 2);
+            } else if (t.type == T_F32) {
+                const float* f = (const float*) t.data;
+                for (size_t i = 0; i < cnt; ++i) h[dst_off + i] = f32_to_bf16(f[i]);
+            } else {
+                std::vector<float> f(cnt);
+                conv::dequantize(t.type, t.data, cnt, f.data());
+                for (size_t i = 0; i < cnt; ++i) h[dst_off + i] = f32_to_bf16(f[i]);
+            }
+        };
+        fill(t1, 0, n1);
+        fill(t2, n1, n2);
+        return put<uint16_t>(h.data(), h.size() * 2);
+    }
     // per expert: every row, input blocks [b0, b1) (in 32-value units) (down), expert-major.
     // Supports both 32-value block types (direct slice) and 256-value super-block types (direct slice when
     // aligned to the super-block, e.g. Qwen4 TP2 ffs=256; lossless Q8_0 slice conversion when unaligned, e.g. TP4 ffs=128).
@@ -769,7 +790,32 @@ struct Up {
             return w;
         }
         // Unaligned column slice of a super-block quant (e.g. Q4_K/Q5_K/IQ4_XS with ffs=128 on TP4):
-        // dequantize each row and quantize the [c0, c1) slice losslessly to Q8_0.
+        // repack 32-element sub-blocks losslessly to compact 32-block formats (Q4_K/Q5_K -> Q5_1, IQ4_XS -> IQ4_NL)
+        // unless FNX_SLICE_Q8=1 forces legacy Q8_0 re-quantization.
+        static const bool force_q8 = env_flag("FNX_SLICE_Q8");
+        if (!force_q8 && (t.type == T_Q4_K || t.type == T_Q5_K || t.type == T_IQ4_XS)) {
+            DW w;
+            w.type = (t.type == T_IQ4_XS) ? T_IQ4_NL : T_Q5_1;
+            const size_t blk_b = (w.type == T_IQ4_NL) ? 18 : 24;
+            w.n_in = c1 - c0;
+            w.n_out = (int) t.ne[1];
+            w.row_bytes = (size_t) (w.n_in / 32) * blk_b;
+            stride = (size_t) w.n_out * w.row_bytes;
+            std::vector<uint8_t> tmp;
+            const size_t bytes = (size_t) t.ne[2] * stride;
+            uint8_t* h = expert_buf(bytes, host_of, tmp);
+            for (int64_t e = 0; e < t.ne[2]; ++e) {
+                for (int r = 0; r < w.n_out; ++r) {
+                    const uint8_t* sr = t.data + e * src_mat + (size_t) r * src_row;
+                    uint8_t* dr = &h[e * stride + (size_t) r * w.row_bytes];
+                    if (t.type == T_Q4_K) conv::slice_q4k_to_q5_1(sr, c0, c1, dr);
+                    else if (t.type == T_Q5_K) conv::slice_q5k_to_q5_1(sr, c0, c1, dr);
+                    else conv::slice_iq4xs_to_iq4_nl(sr, c0, c1, dr);
+                }
+            }
+            place(w, h, bytes, stride, host_of);
+            return w;
+        }
         DW w;
         w.type = T_Q8_0;
         w.n_in = c1 - c0;
@@ -965,7 +1011,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             throw std::runtime_error("fnx: " + gi.name + " holds " + std::to_string(gi.ne[1]) + " rows and " + gs.name + " " +
                                      std::to_string(gs.ne[1]) + ", not the " + std::to_string(NEXP) +
                                      " gate rows and 1 shared row k_router_route reads");
-        w.router = up.f32_cat(gi, gs, N);
+        const bool router_bf16 = env_int("FNX_ROUTER_BF16", FNX_QWEN4 ? 1 : 0) != 0;
+        if (router_bf16) w.router_bf16 = up.bf16_cat(gi, gs, N);
+        else w.router = up.f32_cat(gi, gs, N);
         if (!is_attn(l)) {
             if (const Tensor* t_qkv = L_opt(l, "attn_qkv.weight")) {
                 w.qkvz = up.dense(up.rows2(*t_qkv, conv_rows, L(l, "attn_gate.weight"), zrows));
@@ -1276,12 +1324,19 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         if (sg.ne[0] != N || sg.ne[1] != 1)
             throw std::runtime_error("mtp: mlp.shared_expert_gate.weight is " + std::to_string(sg.ne[0]) + " by " +
                                      std::to_string(sg.ne[1]) + ", not the " + std::to_string(N) + " by 1 it reads");
-        std::vector<float> h((size_t) (NEXP + 1) * N);
-        const uint16_t* a = bf16_of(r);
-        for (size_t i = 0; i < (size_t) NEXP * N; ++i) { const uint32_t u = (uint32_t) a[i] << 16; std::memcpy(&h[i], &u, 4); }
-        const uint16_t* b = bf16_of(sg);
-        for (size_t i = 0; i < (size_t) N; ++i) { const uint32_t u = (uint32_t) b[i] << 16; std::memcpy(&h[(size_t) NEXP * N + i], &u, 4); }
-        w.router = up.put<float>(h.data(), h.size() * 4);
+        if (env_int("FNX_ROUTER_BF16", FNX_QWEN4 ? 1 : 0) != 0) {
+            std::vector<uint16_t> h((size_t) (NEXP + 1) * N);
+            std::memcpy(h.data(), bf16_of(r), (size_t) NEXP * N * 2);
+            std::memcpy(h.data() + (size_t) NEXP * N, bf16_of(sg), (size_t) N * 2);
+            w.router_bf16 = up.put<uint16_t>(h.data(), h.size() * 2);
+        } else {
+            std::vector<float> h((size_t) (NEXP + 1) * N);
+            const uint16_t* a = bf16_of(r);
+            for (size_t i = 0; i < (size_t) NEXP * N; ++i) { const uint32_t u = (uint32_t) a[i] << 16; std::memcpy(&h[i], &u, 4); }
+            const uint16_t* b = bf16_of(sg);
+            for (size_t i = 0; i < (size_t) N; ++i) { const uint32_t u = (uint32_t) b[i] << 16; std::memcpy(&h[(size_t) NEXP * N + i], &u, 4); }
+            w.router = up.put<float>(h.data(), h.size() * 4);
+        }
     }
     w.wq = up.dense(up.rows(f["self_attn.q_proj.weight"], qrows_all));
     w.wk = up.dense(up.rows(f["self_attn.k_proj.weight"], kvrows_all));
@@ -1396,10 +1451,14 @@ void load_mtp_gguf_card(const Model& m, const Gguf& mg, const std::string& prefi
         const Tensor& gs = T("ffn_gate_inp_shexp.weight");
         if (gi.ne[1] != NEXP || gi.ne[0] != N || gs.ne[1] != 1 || gs.ne[0] != N)
             throw std::runtime_error("mtp: router weight shape mismatch");
-        std::vector<float> rbuf((size_t) (NEXP + 1) * N);
-        conv::dequantize(gi.type, gi.data, (size_t) NEXP * N, rbuf.data());
-        conv::dequantize(gs.type, gs.data, (size_t) N, rbuf.data() + (size_t) NEXP * N);
-        w.router = up.put<float>(rbuf.data(), rbuf.size() * 4);
+        if (env_int("FNX_ROUTER_BF16", FNX_QWEN4 ? 1 : 0) != 0) {
+            w.router_bf16 = up.bf16_cat(gi, gs, N);
+        } else {
+            std::vector<float> rbuf((size_t) (NEXP + 1) * N);
+            conv::dequantize(gi.type, gi.data, (size_t) NEXP * N, rbuf.data());
+            conv::dequantize(gs.type, gs.data, (size_t) N, rbuf.data() + (size_t) NEXP * N);
+            w.router = up.put<float>(rbuf.data(), rbuf.size() * 4);
+        }
     }
     if (const Tensor* tq = T_opt("attn_q.weight")) {
         w.wq = up.dense(up.rows(*tq, qrows_all));
@@ -2091,7 +2150,7 @@ void card_ptrs(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv);
     for (LayerW& w : c.L) {
         for (int h = 0; h < 2; ++h) f(w.hc_norm[h]), q8(w.hc_down[h]), q8(w.hc_up[h]), f(w.hc_inj[h]);
-        f(w.router), dw(w.qkv), dw(w.z), dw(w.ssm_out), dw(w.qkvz), f(w.ab), f(w.conv), f(w.alpha), f(w.beta), f(w.ssm_a),
+        f(w.router), f(w.router_bf16), dw(w.qkv), dw(w.z), dw(w.ssm_out), dw(w.qkvz), f(w.ab), f(w.conv), f(w.alpha), f(w.beta), f(w.ssm_a),
             f(w.dt_bias), f(w.ssm_norm);
         dw(w.wq), dw(w.wk), dw(w.wv), dw(w.wo), f(w.q_norm), f(w.k_norm), f(w.idx_wq), f(w.idx_wk), dw(w.idx_qk), f(w.idx_qn),
             f(w.idx_kn);
@@ -2101,7 +2160,7 @@ void card_ptrs(CardW& c, F f) {
     for (const char*& p : c.ec_host_dn) f(p);
 }
 #if !FNX_27B
-static_assert(sizeof(LayerW) == 952, "LayerW changed: put its new addresses in card_ptrs, then update this size");
+static_assert(sizeof(LayerW) == 960, "LayerW changed: put its new addresses in card_ptrs, then update this size");
 #endif
 }  // namespace
 

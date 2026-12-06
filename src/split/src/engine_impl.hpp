@@ -22,6 +22,7 @@ struct LaneDev {
     std::vector<uint16_t*> ring;      // per layer (attention layers only)
     uint16_t* mtp_ring = nullptr;
     int* ctl = nullptr;               // [2]: the lane's position and tag in a batched window
+    float** rec_S_dev = nullptr;      // [n_rec] device pointers to this lane's recurrent S[l] (RecoverSSM)
     int* mrope_buf = nullptr;         // the lane's rotary table ([max_ctx][3]), made at its first image
     int* mrope = nullptr;             // mrope_buf while its sequence holds an image, else null (rotary position = cell)
 };
@@ -71,6 +72,10 @@ struct CardBuf {
     // path borrows it for scratch
     float* snap_block = nullptr;
     size_t snap_block_bytes = 0;
+    // RecoverSSM Stage 1A tiny-vector capture buffers (replaces full-matrix snap writes on T > 1 verify)
+    float *rec_corr = nullptr, *rec_k_norm = nullptr, *rec_decay = nullptr;
+    float** rec_S_dev = nullptr;      // current lane's [rec_n] device S pointers
+    int rec_n = 0;
     float* ple_hsnap;
     Ring ring;
     AttRing att_ring;   // the attention partials' merge
@@ -162,6 +167,7 @@ inline void card_lane(CardBuf& b, const LaneDev& L) {
     b.pg.pt = L.pt;
     b.S = L.S;
     b.chist = L.chist;
+    b.rec_S_dev = L.rec_S_dev;
     b.ple_hist = L.ple_hist;
     for (int l = 0; l < NL; ++l)
         if (is_attn(l)) b.qsa_ring[l] = L.ring[l];
@@ -176,7 +182,7 @@ inline int hist_jobs(CopyJob* jobs, const CardBuf& b, const LaneDev* L, size_t a
     return 1;
 }
 inline const float* draft_src(const CardBuf& b, bool from_main) { return from_main ? b.R : b.mtp_R; }
-constexpr bool MTP_HEAD_EVERY_ROW = true;
+constexpr bool MTP_HEAD_EVERY_ROW = false;
 inline unsigned* err_word(CardBuf& b) { return b.ring.err; }
 inline const char* window_error(unsigned err, bool draft) {
     if (err & 1u) return "a ring sum timed out";

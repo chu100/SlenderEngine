@@ -25,6 +25,8 @@ namespace fnx {
 struct RowCost {
 #if FNX_27B
     double round_ms = 16.5, row_lo = 1.24, row_hi = 2.25, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
+#elif FNX_QWEN4
+    double round_ms = 4.5, row_lo = 0.35, row_hi = 0.50, call_ms = 0.35, chain_ms = 0.30, group_ms = 0.25;
 #else
     double round_ms = 10.8, row_lo = 1.5, row_hi = 1.8, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
 #endif

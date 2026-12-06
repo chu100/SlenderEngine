@@ -400,6 +400,75 @@ __global__ void __launch_bounds__(128) gdn_recover_ssm_commit_kernel(
     }
 }
 
+// Batched zero-barrier RecoverSSM commit across all `n_rec` recurrent layers in ONE kernel launch:
+//   grid = dim3(nv, HS / 32, n_rec), block = 128 threads.
+// Reads S_arr[blockIdx.z] and contiguous per-layer (corr_all, k_norm_all, decay_all) slices,
+// folding `n_commit` accepted steps in exact FP32 register order (0-ULP bit-exact with k_gdn_core).
+template <typename StateT>
+__global__ void __launch_bounds__(128) gdn_recover_ssm_commit_all_kernel(
+    StateT* const* __restrict__ S_arr,
+    const float* __restrict__ corr_all,
+    const float* __restrict__ k_norm_all,
+    const float* __restrict__ decay_all,
+    const int* __restrict__ vmap,
+    int nk, int nv,
+    int n_commit) {
+    static_assert(HS == 128, "gdn_recover_ssm_commit_all_kernel assumes HS == 128");
+    if (n_commit <= 0) return;
+    const int n = n_commit > MAXT ? MAXT : n_commit;
+
+    const int lv = (int) blockIdx.x;
+    const int r0 = (int) blockIdx.y * 32;
+    const int rec_idx = (int) blockIdx.z;
+    const int tid = (int) threadIdx.x;
+    const int lane_c = tid & 15;
+    const int row_g = tid >> 4;
+    const int col0 = lane_c * 8;
+    const int r_base = r0 + row_g * 4;
+    const int kh = vmap ? (vmap[lv] & 255) : lv;
+    const int k_heads = vmap ? nk : nv;
+
+    StateT* S = S_arr[rec_idx];
+    const float* corr = corr_all + (size_t) rec_idx * MAXT * nv * HS;
+    const float* k_norm = k_norm_all + (size_t) rec_idx * MAXT * k_heads * HS;
+    const float* decay = decay_all + (size_t) rec_idx * MAXT * nv;
+
+    StateT* row_ptr = S + (size_t) lv * HS * HS + (size_t) r_base * HS + col0;
+    float s[4][8];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        gdn_state_load8<StateT>(row_ptr + (size_t) r * HS, s[r]);
+    }
+
+#pragma unroll 1
+    for (int t = 0; t < n; ++t) {
+        const float g_t = __ldg(&decay[(size_t) t * nv + lv]);
+        const float4 k4 = __ldg(reinterpret_cast<const float4*>(
+            k_norm + ((size_t) t * k_heads + kh) * HS + r_base));
+        const float4 c0 = __ldg(reinterpret_cast<const float4*>(
+            corr + ((size_t) t * nv + lv) * HS + col0));
+        const float4 c1 = __ldg(reinterpret_cast<const float4*>(
+            corr + ((size_t) t * nv + lv) * HS + col0 + 4));
+        const float kv[4] = {k4.x, k4.y, k4.z, k4.w};
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            s[r][0] = fmaf(g_t, s[r][0], kv[r] * c0.x);
+            s[r][1] = fmaf(g_t, s[r][1], kv[r] * c0.y);
+            s[r][2] = fmaf(g_t, s[r][2], kv[r] * c0.z);
+            s[r][3] = fmaf(g_t, s[r][3], kv[r] * c0.w);
+            s[r][4] = fmaf(g_t, s[r][4], kv[r] * c1.x);
+            s[r][5] = fmaf(g_t, s[r][5], kv[r] * c1.y);
+            s[r][6] = fmaf(g_t, s[r][6], kv[r] * c1.z);
+            s[r][7] = fmaf(g_t, s[r][7], kv[r] * c1.w);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        gdn_state_store8<StateT>(row_ptr + (size_t) r * HS, s[r]);
+    }
+}
+
 // Templated BF16/FP32 GDN core helper with optional RecoverSSM tiny-vector capture:
 // Reads S in StateT (uint16_t BF16 or float FP32), runs all delta-rule recurrence and RMS norm in FP32,
 // and either writes tiny (corr, k_norm, decay) vectors for deferred zero-barrier commit (when rec.corr != nullptr,

@@ -1457,7 +1457,76 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     static const int hcs_min = (int) env_int("FNX_PF_HCSPLIT_MIN", 3);
     if ((int) chunks.size() < hcs_min) hs = false;
     for (const PfChunk& ck : chunks)
-        if ((int) ck.tokens.size() < 512 || (pf_[0]->hcs_mode == 1 && (!pf_[0]->down_lt || (int) ck.tokens.size() != 4096))) hs = false;
+        if ((int) ck.tokens.size() < 512 || (int) ck.tokens.size() != pf_c_ ||
+            (pf_[0]->hcs_mode == 1 && (!pf_[0]->down_lt || (int) ck.tokens.size() != 4096)))
+            hs = false;
+    // CUDA 13.x cublasGemmEx/cublasSgemm can invoke cuKernelSetAttribute() on the first launch of an unseen chunk
+    // width C, which synchronizes the device context. Under FNX_CUDA_PEER (P2P barriers across cards enqueued
+    // sequentially on one host thread), a context sync on card 0 while a peer barrier awaits cards 1..3 deadlocks.
+    // Pre-warm every unseen chunk width C across all prompt GEMM shapes while all streams are idle.
+    {
+        static std::set<int> warmed_cublas_c;
+        std::vector<int> need_warm;
+        for (const PfChunk& ck : chunks) {
+            const int cw = (int) ck.tokens.size();
+            if (cw > 0 && warmed_cublas_c.insert(cw).second) need_warm.push_back(cw);
+        }
+        if (!need_warm.empty()) {
+            each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+                const int ffs = w.ff1 - w.ff0, rs_qkvz = w.conv_ch() + w.nv() * HS;
+                const float one = 1.0f, zero = 0.0f;
+                const __half hone = __float2half(1.0f), hzero = __float2half(0.0f);
+                for (int cw : need_warm) {
+                    auto wg = [&](int rows, int cols, float* out, int ldo) {
+                        pf_gemm(p, p.wh, rows, cols, p.xh, cw, out, ldo, b.st);
+                    };
+                    wg(LR, D, p.lo32, LR);
+                    if (cw >= NCARD) pf_gemm(p, p.wh, LR, D, p.xh, cw / NCARD, p.lo32, LR, b.st);
+                    if (p.f16acc) {
+                        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, cw, LR, &hone, p.wh, CUDA_R_16F, LR,
+                                         p.lo16, CUDA_R_16F, LR, &hzero, p.xh, CUDA_R_16F, D, CUBLAS_COMPUTE_16F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                            "warm hc up f16");
+                        if (cw >= NCARD) {
+                            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, cw / NCARD, LR, &hone, p.wh, CUDA_R_16F, LR,
+                                             p.lo16, CUDA_R_16F, LR, &hzero, p.xh, CUDA_R_16F, D, CUBLAS_COMPUTE_16F,
+                                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                "warm hc up f16 split");
+                        }
+                    } else {
+                        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, cw, LR, &one, p.wh, CUDA_R_16F, LR,
+                                         p.lo16, CUDA_R_16F, LR, &zero, p.up32, CUDA_R_32F, D, CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                            "warm hc up");
+                        if (cw >= NCARD) {
+                            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, cw / NCARD, LR, &one, p.wh, CUDA_R_16F, LR,
+                                             p.lo16, CUDA_R_16F, LR, &zero, p.up32, CUDA_R_32F, D, CUBLAS_COMPUTE_32F,
+                                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                "warm hc up split");
+                        }
+                    }
+                    wg(rs_qkvz, N, p.qkvz, rs_qkvz);
+                    wg(N, w.nv() * HS, p.bo_a, N);
+                    wg(NQH * 2 * HD, N, p.qg, NQH * 2 * HD);
+                    wg(NKVH * HD, N, p.k, NKVH * HD);
+                    wg(N, w.nq * HD, p.bo_a, N);
+                    wg(2 * ffs, N, p.shg, 2 * ffs);
+                    wg(N, ffs, p.bo_f, N);
+                    if (w.ple_key.n_out > 0 && w.ple_key.n_in > 0) wg(w.ple_key.n_out, w.ple_key.n_in, p.ple_key, w.ple_key.n_out);
+                    if (w.ple_value.n_out > 0 && w.ple_value.n_in > 0) wg(w.ple_value.n_out, w.ple_value.n_in, p.ple_val, w.ple_value.n_out);
+                    if (mtp_) {
+                        wg(N, N, p.bo_f, N);
+                        pf_gemm(p, p.wh, N, N, p.xh, HC * cw, p.up32, N, b.st);
+                        if (qsa_rows() > 0) wg(qsa_rows(), N, p.yidx, qsa_rows());
+                    }
+                    pf_sgemm(p, p.widx, 2 * w.nv(), N, p.mixed, cw, p.ab, 2 * w.nv());
+                    pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, cw, p.yidx, qsa_rows());
+                    pf_sgemm(p, p.widx, NEXP + 1, N, p.mixed, cw, p.logits, NEXP + 1);
+                }
+                ckc(cudaStreamSynchronize(b.st), "warm cublas C");
+            });
+        }
+    }
     auto use = [&](int j) {
         C = (int) chunks[(size_t) j].tokens.size(), ng = (C + MAXT - 1) / MAXT, set = chunks[(size_t) j].set;
         for (Pf* p : pf_) {
@@ -1752,7 +1821,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (sf) swap_join(b, p, j);
                 else pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
-                pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                if (L.router_bf16) {
+                    k_bf16_f32<<<grid_for((size_t) (NEXP + 1) * N), 256, 0, s>>>(L.router_bf16, (size_t) (NEXP + 1) * N, p.widx);
+                    pf_sgemm(p, p.widx, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                } else {
+                    pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                }
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                 ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
                 k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);

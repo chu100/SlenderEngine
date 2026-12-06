@@ -31,120 +31,6 @@
 
 namespace fnx {
 
-namespace {
-
-// Self-contained RecoverSSM per-card scratch for src/split (opt-in via FNX_RECOVER_SSM=1):
-// replaces the ~360-810 MiB FP32 full-matrix GDN snapshot (`snap_block`) with tiny per-step
-// (corr, k_norm, decay) vectors (~4.5-9 MiB/card, ~90x smaller) plus a zero-barrier outer-product
-// commit kernel matching gdn_core's [nv][HS][HS] layout.
-struct SplitRecoverSsmScratch {
-    float* corr = nullptr;    // [n_rec][MAXT][nv][HS]
-    float* k_norm = nullptr;  // [n_rec][MAXT][nk][HS]
-    float* decay = nullptr;   // [n_rec][MAXT][nv]
-    int n_rec = 0;
-    int nk = 0;
-    int nv = 0;
-    size_t bytes = 0;
-};
-
-struct SplitRecoverSsmRegistry {
-    std::mutex mu;
-    std::unordered_map<const CardBuf*, SplitRecoverSsmScratch> by_card;
-};
-
-SplitRecoverSsmRegistry& recover_ssm_reg() {
-    static SplitRecoverSsmRegistry reg;
-    return reg;
-}
-
-// Zero-barrier outer-product GDN RecoverSSM commit kernel (portable CUDA sm_80/89/120 & HIP).
-// Updates S ([nv][HS][HS], FP32) from committed pre-window S_0 over `n_acc` accepted tokens:
-//   S <- (prod_{j=0}^{n-1} g_j) * S + sum_{t=0}^{n-1} (prod_{j=t+1}^{n-1} g_j) * k_t * corr_t^T
-__global__ void __launch_bounds__(128)
-k_split_gdn_recover_commit(float* __restrict__ S, const float* __restrict__ corr,
-                           const float* __restrict__ k_norm, const float* __restrict__ decay,
-                           const int* __restrict__ vmap, int nk, int nv, int n_acc) {
-    if (n_acc <= 0) return;
-    const int n = n_acc > MAXT ? MAXT : n_acc;
-    const int lv = static_cast<int>(blockIdx.x);
-    const int r0 = static_cast<int>(blockIdx.y) * 32;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane_c = tid & 15;   // 16 col-lanes x 8 cols = 128 cols (HS)
-    const int row_g = tid >> 4;    // 8 row-groups x 4 rows = 32 rows/block
-    const int col0 = lane_c * 8;
-    const int kh = vmap[lv] & 255;
-
-    __shared__ float sk[MAXT][32];
-    __shared__ float sc[MAXT][HS];
-    __shared__ float s_dec[MAXT];
-    __shared__ float s_gtotal;
-
-    if (tid == 0) {
-        float prod = 1.0f;
-        for (int t = n - 1; t >= 0; --t) {
-            s_dec[t] = prod;
-            prod *= decay[(size_t) t * nv + lv];
-        }
-        s_gtotal = prod;
-    }
-    for (int p = tid; p < n * 32; p += 128) {
-        const int t = p >> 5, rr = p & 31;
-        sk[t][rr] = k_norm[((size_t) t * nk + kh) * HS + r0 + rr];
-    }
-    for (int p = tid; p < n * HS; p += 128) {
-        const int t = p >> 7, cc = p & 127;
-        sc[t][cc] = corr[((size_t) t * nv + lv) * HS + cc];
-    }
-    __syncthreads();
-
-    float* base = S + ((size_t) lv * HS + r0 + row_g * 4) * HS + col0;
-    const float g_total = s_gtotal;
-    float s[4][8];
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const float4 v0 = *reinterpret_cast<const float4*>(base + (size_t) r * HS);
-        const float4 v1 = *reinterpret_cast<const float4*>(base + (size_t) r * HS + 4);
-        s[r][0] = v0.x * g_total; s[r][1] = v0.y * g_total;
-        s[r][2] = v0.z * g_total; s[r][3] = v0.w * g_total;
-        s[r][4] = v1.x * g_total; s[r][5] = v1.y * g_total;
-        s[r][6] = v1.z * g_total; s[r][7] = v1.w * g_total;
-    }
-
-    for (int t = 0; t < n; ++t) {
-        const float dt = s_dec[t];
-        const float4 c0 = *reinterpret_cast<const float4*>(&sc[t][col0]);
-        const float4 c1 = *reinterpret_cast<const float4*>(&sc[t][col0 + 4]);
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const float kr = sk[t][row_g * 4 + r] * dt;
-            s[r][0] = fmaf(kr, c0.x, s[r][0]); s[r][1] = fmaf(kr, c0.y, s[r][1]);
-            s[r][2] = fmaf(kr, c0.z, s[r][2]); s[r][3] = fmaf(kr, c0.w, s[r][3]);
-            s[r][4] = fmaf(kr, c1.x, s[r][4]); s[r][5] = fmaf(kr, c1.y, s[r][5]);
-            s[r][6] = fmaf(kr, c1.z, s[r][6]); s[r][7] = fmaf(kr, c1.w, s[r][7]);
-        }
-    }
-
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        *reinterpret_cast<float4*>(base + (size_t) r * HS) = make_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
-        *reinterpret_cast<float4*>(base + (size_t) r * HS + 4) = make_float4(s[r][4], s[r][5], s[r][6], s[r][7]);
-    }
-}
-
-[[maybe_unused]] inline void split_gdn_recover_commit(float* S, const SplitRecoverSsmScratch& sc, int rec_idx,
-                                                      const int* vmap, int n_acc, cudaStream_t st) {
-    if (n_acc <= 0 || !sc.corr || !sc.k_norm || !sc.decay || rec_idx < 0 || rec_idx >= sc.n_rec) return;
-    const size_t corr_stride = (size_t) MAXT * sc.nv * HS;
-    const size_t k_stride = (size_t) MAXT * sc.nk * HS;
-    const size_t dec_stride = (size_t) MAXT * sc.nv;
-    k_split_gdn_recover_commit<<<dim3((unsigned) sc.nv, 4u), 128, 0, st>>>(
-        S, sc.corr + (size_t) rec_idx * corr_stride, sc.k_norm + (size_t) rec_idx * k_stride,
-        sc.decay + (size_t) rec_idx * dec_stride, vmap, sc.nk, sc.nv, n_acc);
-}
-
-}  // namespace
-
-
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
@@ -318,8 +204,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         std::fprintf(stderr, "fnx: FNX_PEER requested on HOSTRING build: falling back cleanly to page-locked host-staged exchange "
                              "(use strata::kernels::P2pAllReduceContext for CUDA PLX P2P)\n");
 #endif
-    const bool recover_ssm = env_flag("FNX_RECOVER_SSM");
-    const bool recover_skip_snap = recover_ssm && (env_flag("FNX_RECOVER_SSM_NO_SNAP") || env_int("FNX_SPECULATE", 1) == 0);
+    recover_ssm_ = env_int("FNX_RECOVER_SSM", FNX_QWEN4 ? 1 : 0) != 0;
+    const bool recover_skip_snap = recover_ssm_ && env_flag("FNX_RECOVER_SSM_NO_SNAP");
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[c];
         CardBuf* b = new CardBuf();
@@ -428,56 +314,48 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
         int n_rec = 0;
         for (int l = 0; l < NL; ++l) n_rec += is_attn(l) ? 0 : 1;
-        if (recover_ssm) {
-            SplitRecoverSsmScratch sc{};
-            sc.n_rec = n_rec;
-            sc.nk = w.nk;
-            sc.nv = w.nv();
+        if (recover_ssm_) {
             const size_t corr_f = (size_t) n_rec * MAXT * w.nv() * HS;
             const size_t k_f = (size_t) n_rec * MAXT * w.nk * HS;
             const size_t dec_f = (size_t) n_rec * MAXT * w.nv();
-            sc.corr = dalloc<float>(corr_f);
-            sc.k_norm = dalloc<float>(k_f);
-            sc.decay = dalloc<float>(dec_f);
-            sc.bytes = (corr_f + k_f + dec_f) * sizeof(float);
-            {
-                auto& reg = recover_ssm_reg();
-                std::lock_guard<std::mutex> lk(reg.mu);
-                reg.by_card[b] = sc;
-            }
-            own([b] {
-                auto& reg = recover_ssm_reg();
-                std::lock_guard<std::mutex> lk(reg.mu);
-                reg.by_card.erase(b);
-            });
+            b->rec_n = n_rec;
+            b->rec_corr = dalloc<float>(corr_f);
+            b->rec_k_norm = dalloc<float>(k_f);
+            b->rec_decay = dalloc<float>(dec_f);
+            b->rec_S_dev = dalloc<float*>((size_t) n_rec);
             const double snap_mib = (double) (snap_floats * n_rec * sizeof(float)) / (1024.0 * 1024.0);
-            const double rec_mib = (double) sc.bytes / (1024.0 * 1024.0);
+            const double rec_mib = (double) ((corr_f + k_f + dec_f) * sizeof(float)) / (1024.0 * 1024.0);
             if (recover_skip_snap) {
                 b->snap_block = nullptr;
                 b->snap_block_bytes = 0;
-                std::fprintf(stderr, "fnx: RecoverSSM: card %d: allocated %.2f MiB (corr, k_norm, decay) scratch, skipped %.1f MiB snap_block\n",
-                             c, rec_mib, snap_mib);
+                if (c == 0)
+                    std::fprintf(stderr, "fnx: RecoverSSM: %.2f MiB/card scratch (skipped %.1f MiB snap_block)\n", rec_mib, snap_mib);
             } else {
                 b->snap_block = dalloc<float>(snap_floats * n_rec);
                 b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
-                std::fprintf(stderr, "fnx: RecoverSSM: card %d: allocated %.2f MiB (corr, k_norm, decay) scratch (keeping %.1f MiB snap_block for speculative T>1)\n",
-                             c, rec_mib, snap_mib);
+                if (c == 0)
+                    std::fprintf(stderr, "fnx: RecoverSSM: active (%.2f MiB/card scratch, zero-snap T>1 verify)\n", rec_mib);
             }
         } else {
             b->snap_block = dalloc<float>(snap_floats * n_rec);
             b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
         }
+        std::vector<float*> rec_S_host;
+        rec_S_host.reserve((size_t) n_rec);
         for (int l = 0, k = 0; l < NL; ++l) {
             if (is_attn(l)) {
                 b->qsa_ring[l] = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);
             } else {
                 b->S[l] = dalloc<float>((size_t) w.nv() * HS * HS);
+                rec_S_host.push_back(b->S[l]);
                 b->chist[l] = dalloc<float>((size_t) 2 * 3 * w.conv_ch());
                 b->snap[l] = b->snap_block ? (b->snap_block + snap_floats * k) : nullptr;
                 ++k;
                 b->hsnap[l] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
             }
         }
+        if (recover_ssm_ && !rec_S_host.empty())
+            ck(cudaMemcpy(b->rec_S_dev, rec_S_host.data(), rec_S_host.size() * sizeof(float*), cudaMemcpyHostToDevice), "rec_S_dev");
         b->ple_hist = dalloc<float>((size_t) 9 * D);
         b->ple_hsnap = dalloc<float>((size_t) MAXT * 9 * D);
         b->ctl = dalloc<int>(2);
@@ -542,6 +420,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             if (!cb_[d]->ring.pk) all_pk = false;
         }
         cb_[c]->ring.peer = onehop && all_pk;
+        cb_[c]->att_ring.peer = onehop && peer_on && (peer_parts & 2) != 0;
     }
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
@@ -660,6 +539,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             L.pt = b->pt;
             L.S = b->S;
             L.chist = b->chist;
+            L.rec_S_dev = b->rec_S_dev;
             L.ple_hist = b->ple_hist;
             L.ring = b->qsa_ring;
             L.ctl = dalloc<int>(2);
@@ -1025,13 +905,19 @@ int Engine::add_lane() {
         L.S.assign(NL, nullptr);
         L.chist.assign(NL, nullptr);
         L.ring.assign(NL, nullptr);
+        std::vector<float*> rec_S_host;
         for (int l = 0; l < NL; ++l) {
             if (is_attn(l)) {
                 L.ring[l] = (uint16_t*) take(ring_bytes);
             } else {
                 L.S[l] = (float*) take((size_t) w.nv() * HS * HS * 4);
+                rec_S_host.push_back(L.S[l]);
                 L.chist[l] = (float*) take((size_t) 2 * 3 * w.conv_ch() * 4);
             }
+        }
+        if (recover_ssm_ && !rec_S_host.empty()) {
+            L.rec_S_dev = dalloc<float*>(rec_S_host.size());
+            ck(cudaMemcpy(L.rec_S_dev, rec_S_host.data(), rec_S_host.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane rec_S_dev");
         }
         L.ple_hist = (float*) take((size_t) 9 * D * 4);
         L.mtp_ring = (uint16_t*) take(ring_bytes);
@@ -1190,7 +1076,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
     const bool plan_in_router = live && !b.probe_cnt;
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
-                 lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu);
+                 lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, L.router_bf16);
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
         if (b.route_trace) fnx::route_trace(b.topi, P, l, b.route_trace, b.route_trace_len, b.route_trace_cap, b.st);
@@ -1198,7 +1084,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
             if (l > 0)
                 probe_score(b.topi, b.probe_guess + (size_t) l * MAXT * TOPK, T, w.ec.n_slots ? w.ec.slot_of + (size_t) l * NEXP : nullptr,
                             b.probe_cnt, b.st);
-            if (l + 1 < NL) {
+            if (l + 1 < NL && w.L[(size_t) l + 1].router) {
                 gemv_f32(w.L[(size_t) l + 1].router, b.mixed, b.probe_logits, NEXP, N, T, b.st);
                 probe_guess(b.probe_logits, T, b.probe_guess + (size_t) (l + 1) * MAXT * TOPK, b.st);
             }
@@ -1230,6 +1116,7 @@ void Engine::enqueue(int T, bool dumps) {
     auto dd = [&](const std::string& name, int layer, const float* p, int n) {
         if (dumps) dump_dev(name, layer, p, T, n);
     };
+    int rec_idx = 0;
     for (int l = 0; l < NL; ++l) {
         const bool pending = l > 0;
         // ---- attention half
@@ -1260,16 +1147,26 @@ void Engine::enqueue(int T, bool dumps) {
                     dense(L.qkvz, b.xq, b.qkvz, b, T);
                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
                 }
-                if (T > 1 && !b.snap[l])
-                    throw std::runtime_error("FNX_RECOVER_SSM: multi-row speculative window (T > 1) requires snap_block (unset FNX_RECOVER_SSM_NO_SNAP / enable FNX_SPECULATE=1)");
-                gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
-                         b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
+                if (recover_ssm_ && T > 1) {
+                    const size_t c_off = (size_t) rec_idx * MAXT * nv * HS;
+                    const size_t k_off = (size_t) rec_idx * MAXT * w.nk * HS;
+                    const size_t d_off = (size_t) rec_idx * MAXT * nv;
+                    gdn_core_recover(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl,
+                                     b.gdn_scratch, b.rec_corr + c_off, b.rec_k_norm + k_off, b.rec_decay + d_off,
+                                     b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
+                } else {
+                    if (T > 1 && !b.snap[l])
+                        throw std::runtime_error("FNX_RECOVER_SSM: multi-row speculative window (T > 1) requires snap_block");
+                    gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
+                             b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
+                }
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
             } else {
                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
             }
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
+        if (!is_attn(l)) ++rec_idx;
         ++call;
         dd("hc_mixed", l, cb_[0]->mixed, N);
         dd("mixer_out", l, cb_[0]->bo_a, N);
@@ -1323,34 +1220,50 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
             if (!is_attn(l)) {
                 const int nv = w.nv();
-                gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
-                dense(L.qkvz, b.xq, b.qkvz, b, T);
+                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= (FNX_QWEN4 ? 1 : 4096) && L.qkvz.n_out < 8192) {
+                    q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+                } else {
+                    gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
+                    dense(L.qkvz, b.xq, b.qkvz, b, T);
+                }
                 float** rec = b.lane_gdn[(size_t) T];
                 const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
                 gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st);
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
             } else {
-                if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
-                else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.xq, b.qg, b, T);
-                dense(L.wk, b.xq, b.k, b, T);
-                dense(L.wv, b.xq, b.v, b, T);
+                const bool use_qsa = (L.idx_wq != nullptr || L.idx_qk.s.q != nullptr);
+                if (use_qsa) {
+                    if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+                    else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+                }
+                if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
+                    L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {
+                    const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
+                    const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
+                    float* const outs[3] = {b.qg, b.k, b.v};
+                    q8s_gemv_segs(ws, rows, outs, rows, 3, L.wq.n_in, b.xq, T, b.st);
+                } else {
+                    dense(L.wq, b.xq, b.qg, b, T);
+                    dense(L.wk, b.xq, b.k, b, T);
+                    dense(L.wv, b.xq, b.v, b, T);
+                }
                 const int mp = max_ctx_ / 4;
                 for (int r = 0; r < T; ++r) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[r]];
                     KvPages pg = b.pg;   // the card's page size and rows, the lane's table
                     pg.pt = LD.pt;
-                    qsa_index(b.qsa_y + (size_t) r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + (size_t) r * 512,
-                              LD.ctl, 1, eps, rope_of(LD.mrope), b.st);
-                    attn_prep(b.qg + (size_t) r * NQH * 2 * HD, b.k + (size_t) r * NKVH * HD, L.q_norm, L.k_norm, NQH, NKVH, LD.ctl, 1, eps,
-                              rope_of(LD.mrope), b.st);
-                    kv_append(b.k + (size_t) r * NKVH * HD, b.v + (size_t) r * NKVH * HD, b.kc[l], b.vc[l], pg, b.att_ring.card, 1, LD.ctl,
-                              b.st);
+                    if (use_qsa)
+                        qsa_index(b.qsa_y + (size_t) r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + (size_t) r * 512,
+                                  LD.ctl, 1, eps, rope_of(LD.mrope), b.st);
+                    attn_prep_append(b.qg + (size_t) r * NQH * 2 * HD, b.k + (size_t) r * NKVH * HD, b.v + (size_t) r * NKVH * HD,
+                                     L.q_norm, L.k_norm, b.kc[l], b.vc[l], pg, b.att_ring.card, 1, LD.ctl, eps, rope_of(LD.mrope), b.st);
                 }
                 // every row's selection and attention partials at once, each on its lane's position and pages
                 const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
-                qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
-                attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
+                if (use_qsa)
+                    qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
+                attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st,
+                                use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr, b.att_ring.card);
                 attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.xq, b.bo_a, b, T);
@@ -1404,12 +1317,16 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
             if (!is_attn(l)) {
                 const int nv = w.nv();
-                gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
-                dense(L.qkvz, b.xq, b.qkvz, b, T);
+                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= (FNX_QWEN4 ? 1 : 4096) && L.qkvz.n_out < 8192) {
+                    q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+                } else {
+                    gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
+                    dense(L.qkvz, b.xq, b.qkvz, b, T);
+                }
                 float** rec = b.lane_gdn[(size_t) T];
                 for (const RowGroup& g : sg.groups) {
                     if (g.count > 1 && !b.snap[l])
-                        throw std::runtime_error("FNX_RECOVER_SSM: multi-row speculative verify_rows (count > 1) requires snap_block (unset FNX_RECOVER_SSM_NO_SNAP / enable FNX_SPECULATE=1)");
+                        throw std::runtime_error("FNX_RECOVER_SSM: multi-row speculative verify_rows (count > 1) requires snap_block (unset FNX_RECOVER_SSM_NO_SNAP)");
                     const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) T] + g.s0,
                                       b.seg_row0[(size_t) T] + g.s0, b.snap[l], b.hsnap[l]};
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,
@@ -1417,11 +1334,22 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 }
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
             } else {
-                if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
-                else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.xq, b.qg, b, T);
-                dense(L.wk, b.xq, b.k, b, T);
-                dense(L.wv, b.xq, b.v, b, T);
+                const bool use_qsa = (L.idx_wq != nullptr || L.idx_qk.s.q != nullptr);
+                if (use_qsa) {
+                    if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+                    else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+                }
+                if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
+                    L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {
+                    const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
+                    const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
+                    float* const outs[3] = {b.qg, b.k, b.v};
+                    q8s_gemv_segs(ws, rows, outs, rows, 3, L.wq.n_in, b.xq, T, b.st);
+                } else {
+                    dense(L.wq, b.xq, b.qg, b, T);
+                    dense(L.wk, b.xq, b.k, b, T);
+                    dense(L.wv, b.xq, b.v, b, T);
+                }
                 const int mp = max_ctx_ / 4;
                 for (int i = 0; i < nl; ++i) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
@@ -1429,15 +1357,17 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     pg.pt = LD.pt;
                     const size_t r = (size_t) sg.r0[(size_t) i];
                     const int k = counts[(size_t) i];
-                    qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + r * 512, LD.ctl, k, eps,
-                              rope_of(LD.mrope), b.st);
-                    attn_prep(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, L.q_norm, L.k_norm, NQH, NKVH, LD.ctl, k, eps,
-                              rope_of(LD.mrope), b.st);
-                    kv_append(b.k + r * NKVH * HD, b.v + r * NKVH * HD, b.kc[l], b.vc[l], pg, b.att_ring.card, k, LD.ctl, b.st);
+                    if (use_qsa)
+                        qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + r * 512, LD.ctl, k, eps,
+                                  rope_of(LD.mrope), b.st);
+                    attn_prep_append(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, b.v + r * NKVH * HD, L.q_norm, L.k_norm,
+                                     b.kc[l], b.vc[l], pg, b.att_ring.card, k, LD.ctl, eps, rope_of(LD.mrope), b.st);
                 }
                 const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
-                qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
-                attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
+                if (use_qsa)
+                    qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
+                attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st,
+                                use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr, b.att_ring.card);
                 attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.xq, b.bo_a, b, T);
@@ -1589,10 +1519,14 @@ void Engine::mtp_enqueue(int T) {
         CardBuf& b = *cb_[c];
         const MtpCard& mc = mtp_->cards[c];
         ck(cudaSetDevice(b.dev), "set");
-        hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(mc.head, b.xq, b.mtp_logits, b, T);
-        penalize_row(b.mtp_logits + (size_t) (T - 1) * (mc.dv1 - mc.dv0), mc.dv1 - mc.dv0, b.mtp_pen, b.mtp_pen_par, b.st);
-        argmax(b.mtp_logits, mc.dv1 - mc.dv0, T, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
+        // Solo draft() only reads the last row (T - 1) of mtp_R and its draft logits:
+        // fold bo_f[T-1] into mtp_R[T-1] and run the draft LM head + argmax on 1 row instead of T rows (up to 4x faster).
+        const size_t last = (size_t) (T - 1);
+        hc_read(b.mtp_R + last * D, b.bo_f + last * N, b.inj_f + last * HC, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, eps,
+                b.mixed, b.inj_a, b.hcs, b.ring.err, 1, b.st, b.xq);
+        dense(mc.head, b.xq, b.mtp_logits, b, 1);
+        penalize_row(b.mtp_logits, mc.dv1 - mc.dv0, b.mtp_pen, b.mtp_pen_par, b.st);
+        argmax(b.mtp_logits, mc.dv1 - mc.dv0, 1, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
     }
 }
 
@@ -1625,9 +1559,17 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
             if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
             else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
         }
-        dense(L.wq, b.xq, b.qg, b, T);
-        dense(L.wk, b.xq, b.k, b, T);
-        dense(L.wv, b.xq, b.v, b, T);
+        if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
+            L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {
+            const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
+            const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
+            float* const outs[3] = {b.qg, b.k, b.v};
+            q8s_gemv_segs(ws, rows, outs, rows, 3, L.wq.n_in, b.xq, T, b.st);
+        } else {
+            dense(L.wq, b.xq, b.qg, b, T);
+            dense(L.wk, b.xq, b.k, b, T);
+            dense(L.wv, b.xq, b.v, b, T);
+        }
         for (int i = 0; i < nl; ++i) {
             const LaneDev& LD = b.lanes[(size_t) reqs[(size_t) i].lane];
             KvPages pg = b.pg;
@@ -1636,8 +1578,8 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
             const int k = reqs[(size_t) i].T;
             const int* lc = b.mtp_lctl + 2 * i;
             if (use_qsa) qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.mtp_ring, b.mtp_qsa_pooled, pg, b.qsa_q + r * 512, lc, k, eps, rope_of(LD.mrope), b.st);
-            attn_prep(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, L.q_norm, L.k_norm, NQH, NKVH, lc, k, eps, rope_of(LD.mrope), b.st);
-            kv_append(b.k + r * NKVH * HD, b.v + r * NKVH * HD, b.mtp_kc, b.mtp_vc, pg, b.att_ring.card, k, lc, b.st);
+            attn_prep_append(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, b.v + r * NKVH * HD, L.q_norm, L.k_norm,
+                             b.mtp_kc, b.mtp_vc, pg, b.att_ring.card, k, lc, eps, rope_of(LD.mrope), b.st);
         }
         const LaneRows lr{b.mtp_lane_rows, b.mtp_lane_rows + MAXT};
         if (use_qsa) qsa_select_lanes(b.qsa_q, b.mtp_qsa_pooled, b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);

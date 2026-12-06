@@ -648,6 +648,7 @@ void Engine::commit(int n) {
     const int T = (int) pending_.size();
     if (T == 0) throw std::runtime_error("commit: no window to commit");
     if (n < 1 || n > T) throw std::runtime_error("commit: keep 1..T rows");
+    const bool use_recover = recover_ssm_ && T > 1;
     if (n < T) {
         // the window read history parity tag & 1 and wrote the other: that one becomes the kept count's history. The
         // kept row's states and histories in one copy_many per card (Flash-Next's as cudaMemcpyAsync calls: 73 a card,
@@ -665,6 +666,9 @@ void Engine::commit(int n) {
         on_cards([&](int c) {
             CardBuf& b = *cb_[c];
             const CardW& w = m_.cards[c];
+            if (use_recover) {
+                gdn_recover_ssm_commit_all(b.rec_S_dev, b.rec_corr, b.rec_k_norm, b.rec_decay, w.vmap, w.nk, w.nv(), b.rec_n, n, b.st);
+            }
             const size_t sbytes = (size_t) w.nv() * HS * HS * 4, hfloats = (size_t) 3 * w.conv_ch();
             // the page-locked table again only once the last commit's upload from it is done
             ck(cudaEventSynchronize(b.commit_ev), "commit table");
@@ -672,7 +676,7 @@ void Engine::commit(int n) {
             int k = 0;
             for (int l = 0; l < NL; ++l) {
                 if (is_attn(l)) continue;
-                jobs[k++] = {b.S[l], b.snap[l] + (size_t) (n - 1) * w.nv() * HS * HS, sbytes};
+                if (!use_recover) jobs[k++] = {b.S[l], b.snap[l] + (size_t) (n - 1) * w.nv() * HS * HS, sbytes};
                 jobs[k++] = {b.chist[l] + wrote * hfloats, b.hsnap[l] + (size_t) (n - 1) * hfloats, hfloats * 4};
             }
             k += hist_jobs(jobs + k, b, nullptr, (size_t) (n - 1));
@@ -682,6 +686,12 @@ void Engine::commit(int n) {
             ck(cudaMemcpyAsync(b.commit_jobs, jobs, (size_t) k * sizeof(CopyJob), cudaMemcpyHostToDevice, b.st), "commit jobs");
             ck(cudaEventRecord(b.commit_ev, b.st), "commit event");
             copy_many(b.commit_jobs, k, b.st);
+        });
+    } else if (use_recover) {
+        on_cards([&](int c) {
+            CardBuf& b = *cb_[c];
+            const CardW& w = m_.cards[c];
+            gdn_recover_ssm_commit_all(b.rec_S_dev, b.rec_corr, b.rec_k_norm, b.rec_decay, w.vmap, w.nk, w.nv(), b.rec_n, n, b.st);
         });
     }
     history_.insert(history_.end(), pending_.begin(), pending_.begin() + n);
@@ -806,8 +816,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     h_.ctl[1] = (int) take_tags(1);
     float* bv = h_.bv;
     int* bi = h_.bi;
+    const bool want_timing = env_flag("FNX_TIMING");
     auto upload = [&](int, CardBuf& b, const CardW&) {
-        ck(cudaEventRecord(b.ev0, b.st), "event");
+        if (want_timing) ck(cudaEventRecord(b.ev0, b.st), "event");
         rows_upload(b, T);
         ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
     };
@@ -815,7 +826,7 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         ck(cudaMemcpyAsync(&bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
         ck(cudaMemcpyAsync(&bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
-        ck(cudaEventRecord(b.ev1, b.st), "event");
+        if (want_timing) ck(cudaEventRecord(b.ev1, b.st), "event");
     };
     if (dump) {
         each(upload);
@@ -853,7 +864,7 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         ck(cudaStreamSynchronize(b.st), "window sync");
         err |= h_.err[c];
         float ms = 0.f;
-        ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
+        if (want_timing) ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
         gpu_ms = std::max(gpu_ms, ms);
         last_card_ms[c] = ms;
     });
@@ -923,7 +934,8 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
             f(c, *cb_[c], m_.cards[c]);
         }
     };
-    each([&](int, CardBuf& b, const CardW&) {
+    on_cards([&](int c) {
+        CardBuf& b = *cb_[c];
         ck(cudaEventRecord(b.ev0, b.st), "event");
         rows_upload(b, T);
         ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
@@ -964,8 +976,9 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         ++cap_stat[3].n;
         cap_stat[3].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
     }
-    each([&](int, CardBuf& b, const CardW&) { ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch"); });
-    each([&](int c, CardBuf& b, const CardW&) {
+    on_cards([&](int c) {
+        CardBuf& b = *cb_[c];
+        ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch");
         ck(cudaMemcpyAsync(&h_.bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
         ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
@@ -1115,7 +1128,8 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             f(c, *cb_[c], m_.cards[c]);
         }
     };
-    each([&](int, CardBuf& b, const CardW&) {
+    on_cards([&](int c) {
+        CardBuf& b = *cb_[c];
         ck(cudaEventRecord(b.ev0, b.st), "event");
         rows_upload(b, T);
         ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
@@ -1254,8 +1268,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             }
         }
     }
-    if (!eager) each([&](int, CardBuf& b, const CardW&) { ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch"); });
-    each([&](int c, CardBuf& b, const CardW&) {
+    on_cards([&](int c) {
+        CardBuf& b = *cb_[c];
+        if (!eager) ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch");
         ck(cudaMemcpyAsync(&h_.bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
         ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
@@ -1428,6 +1443,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         ++cap_stat[1].n;
         cap_stat[1].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
     }
+    const bool want_timing = env_flag("FNX_TIMING");
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
         ck(cudaMemcpyAsync(b.mtp_src, src[c], (size_t) T * ROW_W * 4, cudaMemcpyDeviceToDevice, b.st), "draft source rows");
@@ -1436,7 +1452,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         ck(cudaMemcpyAsync(b.mtp_pen, h_.mtp_pen + (size_t) c * (1 + 2 * PEN_CAP), (size_t) (1 + 2 * pen_k[c]) * 4,
                            cudaMemcpyHostToDevice, b.st), "draft penalties");
         if (pen_k[c]) ck(cudaMemcpyAsync(b.mtp_pen_par, h_.mtp_pen_par, 3 * 4, cudaMemcpyHostToDevice, b.st), "draft penalties");
-        ck(cudaEventRecord(b.ev0, b.st), "event");
+        if (want_timing) ck(cudaEventRecord(b.ev0, b.st), "event");
         ck(cudaGraphLaunch(b.mtp_graphs[T].exec, b.st), "graph launch");
         const MtpCard& mc = mtp_->cards[c];
         const int nv = mc.dv1 - mc.dv0, last = MTP_HEAD_EVERY_ROW ? T - 1 : 0;   // the last row's head row
@@ -1445,7 +1461,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
             fnx::top_tokens(b.mtp_logits + (size_t) last * nv, nv, 1, mc.dv0, b.mtp_zero, b.mtp_zero, b.mtp_zero, 0, b.mtp_pen_par,
                        b.mtp_tk_v, b.mtp_tk_i, b.mtp_tk_err, b.st);
         }
-        ck(cudaEventRecord(b.ev1, b.st), "event");
+        if (want_timing) ck(cudaEventRecord(b.ev1, b.st), "event");
         ck(cudaMemcpyAsync(&h_.bv[c], b.mtp_bv + last, 4, cudaMemcpyDeviceToHost, b.st), "draft v");
         ck(cudaMemcpyAsync(&h_.bi[c], b.mtp_bi + last, 4, cudaMemcpyDeviceToHost, b.st), "draft i");
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
@@ -1462,7 +1478,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         ck(cudaStreamSynchronize(cb_[c]->st), "draft sync");
         err |= h_.err[c];
         float ms = 0.f;
-        ck(cudaEventElapsedTime(&ms, cb_[c]->ev0, cb_[c]->ev1), "event time");
+        if (want_timing) ck(cudaEventElapsedTime(&ms, cb_[c]->ev0, cb_[c]->ev1), "event time");
         gpu_ms = std::max(gpu_ms, ms);
     }
     last_draft_gpu_ms = gpu_ms;
@@ -1543,9 +1559,11 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
         }
     }
     last_lane_cands.assign((size_t) nl, {});
-    for (int c = 0; c < NCARD; ++c) {
+    for (int i = 0; i < nl; ++i)
+        if (!reqs[(size_t) i].pen && reqs[(size_t) i].cands)
+            h_.mtp_pen_par_l[3 * i] = 1.f, h_.mtp_pen_par_l[3 * i + 1] = 0.f, h_.mtp_pen_par_l[3 * i + 2] = 0.f;
+    on_cards([&](int c) {
         CardBuf& b = *cb_[c];
-        ck(cudaSetDevice(b.dev), "set");
         std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
         for (int i = 0; i < nl; ++i)
             for (int t = 0; t < reqs[(size_t) i].T; ++t) {
@@ -1571,15 +1589,13 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
                                    (size_t) (1 + 2 * pen_k[(size_t) i][c]) * 4, cudaMemcpyHostToDevice, b.st), "draft penalties");
                 ck(cudaMemcpyAsync(b.mtp_pen_par_l + 3 * i, h_.mtp_pen_par_l + 3 * i, 3 * 4, cudaMemcpyHostToDevice, b.st), "draft penalties");
             } else if (reqs[(size_t) i].cands) {
-                h_.mtp_pen_par_l[3 * i] = 1.f, h_.mtp_pen_par_l[3 * i + 1] = 0.f, h_.mtp_pen_par_l[3 * i + 2] = 0.f;
                 ck(cudaMemcpyAsync(b.mtp_pen_par_l + 3 * i, h_.mtp_pen_par_l + 3 * i, 3 * 4, cudaMemcpyHostToDevice, b.st), "draft penalties");
             }
         ck(cudaEventRecord(b.ev0, b.st), "event");
-    }
+    });
     mtp_enqueue_lanes(reqs, T);
-    for (int c = 0; c < NCARD; ++c) {
+    on_cards([&](int c) {
         CardBuf& b = *cb_[c];
-        ck(cudaSetDevice(b.dev), "set");
         ck(cudaEventRecord(b.ev1, b.st), "event");
         ck(cudaMemcpyAsync(h_.bv + (size_t) c * MAXT, b.mtp_bv, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "draft v");
         ck(cudaMemcpyAsync(h_.bi + (size_t) c * MAXT, b.mtp_bi, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "draft i");
@@ -1592,7 +1608,7 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
                 ck(cudaMemcpyAsync(h_.mtp_tk_i_l + at * TOPK_N, b.mtp_tk_i_l + (size_t) i * TOPK_N, TOPK_N * 4, cudaMemcpyDeviceToHost, b.st), "draft top i");
                 ck(cudaMemcpyAsync(h_.mtp_tk_err_l + at, b.mtp_tk_err_l + i, 4, cudaMemcpyDeviceToHost, b.st), "draft top err");
             }
-    }
+    });
     unsigned err = 0;
     float gpu_ms = 0.f;
     for (int c = 0; c < NCARD; ++c) {

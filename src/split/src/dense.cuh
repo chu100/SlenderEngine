@@ -67,7 +67,8 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
                 float da[TC];
 #pragma unroll
                 for (int tt = 0; tt < TC; ++tt) {
-                    const int t = min(t0 + tt, T - 1);
+                    if (t0 + tt >= T) break;
+                    const int t = t0 + tt;
                     if constexpr (SPLIT) {
                         const int4 v = *reinterpret_cast<const int4*>(tq + (size_t) t * cols + c);
                         a[tt][0] = v.x;
@@ -178,23 +179,69 @@ template <int T> __device__ __forceinline__ void shexp_up_block(const ShexpUp& s
     if (s.tq) q8s_block<T, 1, true, false>(s.w, s.rows, s.cols, s.y, s.tq, s.td, bx);
     else q8s_block<T, 1, false, false>(s.w, s.rows, s.cols, s.y, nullptr, nullptr, bx);
 }
+// Fast 8-lanes-per-row shared-expert down path when ffs == 128 (4 rows/warp, 32 rows/block = 100% lane utilization,
+// 4x fewer redundant SwiGLU blocks vs 32-lane q8s_block where lanes 8..31 sat idle). 0-ULP bit-exact.
+template <int T> __device__ __noinline__ void shexp_down_128(const ShexpDown& s, int bx0, int nbx) {
+    __shared__ __align__(16) int8_t tq[T * 128];
+    __shared__ float td[T * 4];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int it = warp; it < T * 4; it += blockDim.x / 32) {
+        const int t = it >> 2, b = it & 3;
+        const float* g = s.gu + (size_t) t * 256;
+        const float xi = silu_(g[b * 32 + lane]) * g[128 + b * 32 + lane];
+        const float amax = wmax(fabsf(xi)), d = amax / 127.0f;
+        tq[t * 128 + b * 32 + lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+        if (lane == 0) td[t * 4 + b] = __half2float(__float2half(d));
+    }
+    __syncthreads();
+    constexpr int RPB = Q8S_THREADS / 8;  // 32 rows per 256-thread block
+    const int nqb = (s.rows + RPB - 1) / RPB;
+    const int r_in_blk = threadIdx.x >> 3;
+    const int sub_lane = threadIdx.x & 7;  // 0..7 -> 16 bytes each = 128 cols in 1 step!
+    const int b = sub_lane >> 1;           // 0..3 -> Q8_0 block index
+    for (int bx = bx0; bx < nqb; bx += nbx) {
+        const int row = bx * RPB + r_in_blk;
+        if (row >= s.rows) continue;
+        const int4 w = __ldg(reinterpret_cast<const int4*>(s.w.q[0] + (size_t) row * 128 + sub_lane * 16));
+        const float dw = __half2float(__ushort_as_half(__ldg(s.w.d[0] + (size_t) row * 4 + b)));
+#pragma unroll 1
+        for (int t = 0; t < T; ++t) {
+            const int4 a = *reinterpret_cast<const int4*>(tq + t * 128 + sub_lane * 16);
+            const float da = td[t * 4 + b];
+            int dp = __dp4a(w.x, a.x, 0);
+            dp = __dp4a(w.y, a.y, dp);
+            dp = __dp4a(w.z, a.z, dp);
+            dp = __dp4a(w.w, a.w, dp);
+            float v = (dw * da) * (float) dp;
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            if (sub_lane == 0) s.w.out[0][(size_t) t * s.w.stride[0] + row] = v;
+        }
+    }
+}
+
 // this block's share (q8s blocks bx0, bx0 + nbx, ...) of the down rows, after the swiglu made in shared memory as
 // k_swiglu_stacked makes its split twin
 template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, int nbx) {
-    __shared__ __align__(16) int8_t tq[T * SH_MAXF];
-    __shared__ float td[T * (SH_MAXF / 32)];
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = s.ffs / 32;
-    for (int it = warp; it < T * nb; it += blockDim.x / 32) {
-        const int t = it / nb, b = it % nb;
-        const float* g = s.gu + (size_t) t * 2 * s.ffs;
-        const float xi = silu_(g[b * 32 + lane]) * g[s.ffs + b * 32 + lane];
-        const float amax = wmax(fabsf(xi)), d = amax / 127.0f;
-        tq[t * s.ffs + b * 32 + lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
-        if (lane == 0) td[t * nb + b] = __half2float(__float2half(d));
+    if constexpr (FF_SH % NCARD == 0 && FF_SH / NCARD == 128) {
+        shexp_down_128<T>(s, bx0, nbx);
+    } else {
+        __shared__ __align__(16) int8_t tq[T * SH_MAXF];
+        __shared__ float td[T * (SH_MAXF / 32)];
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = s.ffs / 32;
+        for (int it = warp; it < T * nb; it += blockDim.x / 32) {
+            const int t = it / nb, b = it % nb;
+            const float* g = s.gu + (size_t) t * 2 * s.ffs;
+            const float xi = silu_(g[b * 32 + lane]) * g[s.ffs + b * 32 + lane];
+            const float amax = wmax(fabsf(xi)), d = amax / 127.0f;
+            tq[t * s.ffs + b * 32 + lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+            if (lane == 0) td[t * nb + b] = __half2float(__float2half(d));
+        }
+        __syncthreads();
+        const int nqb = (s.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
+        for (int bx = bx0; bx < nqb; bx += nbx) q8s_block<T, 1, true, false>(s.w, s.rows, s.ffs, nullptr, tq, td, bx);
     }
-    __syncthreads();
-    const int nqb = (s.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
-    for (int bx = bx0; bx < nqb; bx += nbx) q8s_block<T, 1, true, false>(s.w, s.rows, s.ffs, nullptr, tq, td, bx);
 }
 
 }  // namespace
