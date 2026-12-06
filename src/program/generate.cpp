@@ -152,6 +152,13 @@ namespace strata::core { void session_set_skip_single_token_scratch(bool skip); 
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
+#if defined(STRATA_HAVE_VISION)
+#include "strata/vision/encoder_cuda.hpp"
+#include "strata/vision/encoder_region.hpp"
+#include "strata/vision/mmproj.hpp"
+#include "strata/vision/mrope_positions.hpp"
+#include "strata/vision/preprocess.hpp"
+#endif
 #if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
@@ -1068,8 +1075,18 @@ struct Options {
     bool split_skip_if_fits = false;
     /// Plan v0.3 P8: stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
-    /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
+    /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve / CLI can take images.
     bool vision = false;
+    /// --no-vision: disable vision and mmproj auto-discovery.
+    bool no_vision = false;
+    /// --mmproj PATH (or --vision PATH): Qwen4 mmproj GGUF staged in pinned host RAM (0 MiB VRAM at rest).
+    std::string mmproj_path;
+    /// --vision-max-tokens N: cap merged image tokens per image (0 = default 4096).
+    int vision_max_tokens = 0;
+    /// --image PATH (repeatable): raw PNG/JPEG/BMP/GIF image file(s) for non-serve CLI prompts.
+    std::vector<std::string> cli_images;
+    /// --emb PATH: pre-encoded SVE1 embeddings file for non-serve CLI prompts.
+    std::string cli_emb;
     int adapt_swaps = 96;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole
     /// prompt again, the v0.1.2 behaviour).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and
@@ -1259,7 +1276,12 @@ void usage() {
                  "  --no-capture         run the layers directly instead of replaying graphs\n"
                  "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
-                 "  --vision             --serve takes images too (GENI requests; embeddings from strata-vision)\n"
+                 "  --vision [PATH]      enable vision (GENI raw images / SVE1; optional mmproj GGUF or auto-discover sibling)\n"
+                 "  --mmproj PATH        Qwen4 vision projector GGUF staged in pinned host RAM (0 MiB VRAM at rest)\n"
+                 "  --no-vision          disable vision and sibling mmproj auto-discovery\n"
+                 "  --vision-max-tokens N  max merged tokens per image (default 4096)\n"
+                 "  --image PATH         (CLI) raw PNG/JPG/BMP/GIF image file (repeatable; pairs with <|image_pad|> spans)\n"
+                 "  --emb PATH           (CLI) pre-encoded SVE1 embeddings file\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off)\n"
@@ -3963,7 +3985,30 @@ int main(int argc, char** argv) {
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--serve") o.serve = true;
-        else if (a == "--vision") o.vision = true;
+        else if (a == "--mmproj") { o.mmproj_path = next("--mmproj"); o.vision = true; o.no_vision = false; }
+        else if (a == "--vision") {
+            o.vision = true;
+            o.no_vision = false;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const std::string cand = argv[i + 1];
+                std::error_code ec;
+                const bool looks_gguf = cand.size() >= 5 && cand.compare(cand.size() - 5, 5, ".gguf") == 0;
+                if (looks_gguf || std::filesystem::is_regular_file(cand, ec)) {
+                    o.mmproj_path = cand;
+                    ++i;
+                }
+            }
+        }
+        else if (a == "--no-vision") { o.no_vision = true; o.vision = false; o.mmproj_path.clear(); }
+        else if (a == "--vision-max-tokens") {
+            o.vision_max_tokens = std::atoi(next("--vision-max-tokens"));
+            if (o.vision_max_tokens <= 0) {
+                std::fprintf(stderr, "strata generate: --vision-max-tokens needs a positive integer\n");
+                return 2;
+            }
+        }
+        else if (a == "--image") { o.cli_images.push_back(next("--image")); o.vision = true; o.no_vision = false; }
+        else if (a == "--emb") { o.cli_emb = next("--emb"); o.vision = true; o.no_vision = false; }
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
@@ -4952,6 +4997,143 @@ int main(int argc, char** argv) {
     if (!o.no_ple && o.ple_gguf.empty()) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
+    }
+    // Auto-discover sibling mmproj-F16.gguf / mmproj-BF16.gguf when --vision / --image is enabled without --mmproj.
+    if (o.vision && !o.no_vision && o.mmproj_path.empty()) {
+        auto find_mmproj_in = [](const std::filesystem::path& dir) -> std::string {
+            if (dir.empty()) return {};
+            std::error_code ec;
+            static const char* const kNames[] = {
+                "mmproj-F16.gguf",
+                "mmproj-BF16.gguf",
+                "mmproj-f16.gguf",
+                "mmproj-bf16.gguf",
+                "mmproj-model-f16.gguf",
+                "mmproj.gguf",
+            };
+            for (const char* name : kNames) {
+                const std::filesystem::path cand = dir / name;
+                if (std::filesystem::is_regular_file(cand, ec)) return cand.string();
+            }
+            return {};
+        };
+        std::vector<std::filesystem::path> dirs;
+        auto add_dirs = [&](const std::string& p) {
+            if (p.empty()) return;
+            std::error_code ec;
+            const std::filesystem::path fp(p);
+            const std::filesystem::path d = std::filesystem::is_directory(fp, ec) ? fp : fp.parent_path();
+            if (!d.empty()) {
+                dirs.push_back(d);
+                if (d.has_parent_path() && d.parent_path() != d) dirs.push_back(d.parent_path());
+            }
+        };
+        add_dirs(o.pack);
+        for (const auto& s : o.native_shards) add_dirs(s);
+        for (const auto& s : o.native_dense_gguf) add_dirs(s);
+        add_dirs(o.ple_gguf);
+        for (const auto& d : dirs) {
+            const std::string found = find_mmproj_in(d);
+            if (!found.empty()) {
+                o.mmproj_path = found;
+                std::fprintf(stderr, "strata vision: auto-discovered mmproj: %s\n", o.mmproj_path.c_str());
+                break;
+            }
+        }
+    }
+    if (!o.cli_images.empty() && !o.cli_emb.empty()) {
+        std::fprintf(stderr, "strata generate: --image and --emb are mutually exclusive\n");
+        return 2;
+    }
+    if (!o.serve && !o.cli_images.empty()) {
+#if defined(STRATA_HAVE_VISION)
+        if (o.mmproj_path.empty()) {
+            std::fprintf(stderr, "strata generate: --image requires --mmproj <path> (or a sibling mmproj-F16.gguf / mmproj-BF16.gguf)\n");
+            return 2;
+        }
+        // If CLI --tokens has single <|image_pad|> placeholders (1 per --image), auto-expand them to each image's
+        // planned merged token count (nx * ny) before max_context / prefill sizing runs.
+        constexpr int64_t kCliImagePad = 248056;
+        std::vector<std::pair<size_t, size_t>> runs;
+        for (size_t ti = 0; ti < o.tokens.size();) {
+            if (o.tokens[ti] != kCliImagePad) { ++ti; continue; }
+            size_t tj = ti + 1;
+            while (tj < o.tokens.size() && o.tokens[tj] == kCliImagePad) ++tj;
+            runs.emplace_back(ti, tj - ti);
+            ti = tj;
+        }
+        bool all_single = !runs.empty() && runs.size() == o.cli_images.size();
+        for (const auto& r : runs) if (r.second != 1) all_single = false;
+        if (all_single) {
+            strata::vision::Mmproj mp_hdr;
+            std::string mh_err;
+            if (!mp_hdr.open(o.mmproj_path, mh_err, "qwen3vl_merger")) {
+                std::fprintf(stderr, "strata vision: cannot open mmproj %s: %s\n", o.mmproj_path.c_str(), mh_err.c_str());
+                return 2;
+            }
+            strata::vision::Geometry vg;
+            vg.patch = mp_hdr.hp().patch;
+            vg.merge = mp_hdr.hp().merge;
+            const int64_t cell_px = (int64_t) vg.patch * (int64_t) vg.merge * (int64_t) vg.patch * (int64_t) vg.merge;
+            vg.min_tokens = (mp_hdr.hp().min_pixels > 0 && cell_px > 0)
+                                ? (int) (mp_hdr.hp().min_pixels / cell_px)
+                                : 64;
+            vg.max_tokens = o.vision_max_tokens > 0 ? o.vision_max_tokens : 4096;
+            mp_hdr.release();
+
+            std::vector<int64_t> counts(o.cli_images.size(), 0);
+            for (size_t k = 0; k < o.cli_images.size(); ++k) {
+                std::FILE* f = std::fopen(o.cli_images[k].c_str(), "rb");
+                if (!f) {
+                    std::fprintf(stderr, "strata vision: cannot open %s\n", o.cli_images[k].c_str());
+                    return 2;
+                }
+                std::fseek(f, 0, SEEK_END);
+                const long sz = std::ftell(f);
+                if (sz <= 0 || sz > (256l << 20)) {
+                    std::fclose(f);
+                    std::fprintf(stderr, "strata vision: invalid or oversized image %s\n", o.cli_images[k].c_str());
+                    return 2;
+                }
+                std::rewind(f);
+                std::vector<uint8_t> raw((size_t) sz);
+                const size_t got = std::fread(raw.data(), 1, (size_t) sz, f);
+                std::fclose(f);
+                if (got != (size_t) sz) {
+                    std::fprintf(stderr, "strata vision: short read on %s\n", o.cli_images[k].c_str());
+                    return 2;
+                }
+                strata::vision::Image img;
+                std::string derr;
+                if (!strata::vision::decode_image(raw.data(), raw.size(), img, derr)) {
+                    std::fprintf(stderr, "strata vision: decode failed (%s): %s\n", o.cli_images[k].c_str(), derr.c_str());
+                    return 2;
+                }
+                const strata::vision::Size canvas = strata::vision::fit_size(img.w, img.h, vg);
+                if (canvas.w <= 0 || canvas.h <= 0) {
+                    std::fprintf(stderr, "strata vision: fit_size failed for %s\n", o.cli_images[k].c_str());
+                    return 2;
+                }
+                const int64_t fside = (int64_t) vg.patch * (int64_t) vg.merge;
+                counts[k] = (int64_t) (canvas.w / fside) * (int64_t) (canvas.h / fside);
+            }
+            std::vector<int64_t> expanded;
+            expanded.reserve(o.tokens.size() + 1024);
+            size_t run_k = 0;
+            for (size_t ti = 0; ti < o.tokens.size(); ++ti) {
+                if (run_k < runs.size() && ti == runs[run_k].first) {
+                    for (int64_t c = 0; c < counts[run_k]; ++c) expanded.push_back(kCliImagePad);
+                    ++run_k;
+                } else {
+                    expanded.push_back(o.tokens[ti]);
+                }
+            }
+            o.tokens = std::move(expanded);
+        }
+#else
+        std::fprintf(stderr, "strata generate: --image requires CUDA build with strata_vision\n");
+        return 2;
+#endif
     }
     // P7 audit: positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
@@ -11822,6 +12004,581 @@ int main(int argc, char** argv) {
 #endif
     }
 #endif
+    // ---- V1-Qwen4 Vision: stage mmproj once into pinned host RAM (0 MiB VRAM at rest; deferred create()).
+#if defined(STRATA_HAVE_VISION)
+    std::unique_ptr<strata::vision::CudaEncoder> vision_enc;
+    if (!o.mmproj_path.empty()) {
+        strata::vision::Mmproj mp;
+        std::string verr;
+        if (!mp.open(o.mmproj_path, verr, "qwen3vl_merger")) {
+            std::fprintf(stderr, "strata vision: cannot open mmproj %s: %s\n", o.mmproj_path.c_str(), verr.c_str());
+            return 2;
+        }
+        if (mp.hp().proj != (int) g.n_embd) {
+            std::fprintf(stderr, "strata vision: mmproj projection width (%d) differs from model n_embd (%lld)\n",
+                         mp.hp().proj, (long long) g.n_embd);
+            return 2;
+        }
+        auto enc = std::make_unique<strata::vision::CudaEncoder>();
+        if (!enc->stage(mp, true, verr)) {
+            std::fprintf(stderr, "strata vision: staging mmproj failed: %s\n", verr.c_str());
+            return 2;
+        }
+        const int vp = mp.hp().patch;
+        const int vm = mp.hp().merge;
+        const int vproj = mp.hp().proj;
+        mp.release();
+        std::fprintf(stderr,
+                     "strata vision: projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
+                     "merge=%dx%d, proj=%d)\n",
+                     o.mmproj_path.c_str(), (double) enc->weights_bytes() / 1048576.0,
+                     enc->is_pinned() ? "pinned" : "pageable", vp, vm, vm, vproj);
+        vision_enc = std::move(enc);
+    }
+#else
+    if (!o.mmproj_path.empty()) {
+        std::fprintf(stderr, "strata vision: --mmproj requires CUDA build with strata_vision\n");
+        return 2;
+    }
+#endif
+    struct PreparedVision {
+        float* d_img_embd = nullptr;
+        size_t d_img_embd_bytes = 0;
+        std::vector<strata::prefill::Prefill::DeviceImageSpan> dev_spans;
+        std::vector<float> host_img_rows;
+        std::vector<const float*> host_row_ptr;
+        std::vector<ImgKey> img_keys;
+        bool use_legacy_host = false;
+        void release_device() {
+            if (d_img_embd != nullptr) {
+                (void) cudaFree(d_img_embd);
+                d_img_embd = nullptr;
+                d_img_embd_bytes = 0;
+            }
+            dev_spans.clear();
+        }
+        ~PreparedVision() { release_device(); }
+    };
+    auto split_media_paths = [](const std::string& spec) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        if (spec.empty()) return out;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(spec, ec)) {
+            out.push_back(spec);
+            return out;
+        }
+        const char sep = (spec.find('|') != std::string::npos) ? '|' : ',';
+        size_t p = 0;
+        while (p < spec.size()) {
+            const size_t c = spec.find(sep, p);
+            std::string item = spec.substr(p, c == std::string::npos ? std::string::npos : c - p);
+            if (!item.empty()) out.push_back(std::move(item));
+            if (c == std::string::npos) break;
+            p = c + 1;
+        }
+        if (out.empty()) out.push_back(spec);
+        return out;
+    };
+    auto upload_mrope_all = [&]() -> bool {
+        if (d_mrope == nullptr || mrope_host.empty()) return true;
+        bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                             cudaMemcpyHostToDevice) == cudaSuccess;
+        for (auto& st : stages) {
+            const strata::core::OnDevice on(st->dev);
+            cudaDeviceSynchronize();
+            ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice) == cudaSuccess;
+        }
+        return ok;
+    };
+    auto prepare_vision_inputs = [&](const std::vector<std::string>& media_paths, std::vector<int64_t>& prompt_ids,
+                                     const std::vector<uint64_t>& req_keys, bool allow_expand_single_pad,
+                                     PreparedVision& out, std::string& ve,
+                                     const std::function<void()>& sync_res) -> bool {
+        out.release_device();
+        out.host_img_rows.clear();
+        out.host_row_ptr.clear();
+        out.img_keys.clear();
+        out.use_legacy_host = false;
+        ve.clear();
+        if (media_paths.empty()) {
+            ve = "empty image path list";
+            return false;
+        }
+        constexpr int64_t kImgPad = 248056;   // qwen4exp.ple.image_token_id
+        const int64_t cells = (int64_t) mrope_host.size() / 3;
+        auto put_mrope = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
+            mrope_host[(size_t) c * 3] = (int32_t) t;
+            mrope_host[(size_t) c * 3 + 1] = (int32_t) h;
+            mrope_host[(size_t) c * 3 + 2] = (int32_t) w;
+        };
+        static const bool legacy_host = [] {
+            const char* v = std::getenv("STRATA_VISION_LEGACY_HOST");
+            return v != nullptr && v[0] == '1';
+        }();
+
+        // Detect SVE1 pre-encoded embeddings (magic 0x31455653) vs raw PNG/JPEG/BMP/GIF image file(s).
+        uint32_t magic = 0;
+        {
+            std::FILE* f = std::fopen(media_paths[0].c_str(), "rb");
+            if (!f) {
+                ve = "cannot open " + media_paths[0];
+                return false;
+            }
+            (void) std::fread(&magic, sizeof(uint32_t), 1, f);
+            std::fclose(f);
+        }
+
+        if (magic == 0x31455653u) {
+            struct SveImg { int64_t n, nx, ny; size_t off; };
+            std::vector<SveImg> imgs;
+            for (const std::string& mp_path : media_paths) {
+                std::FILE* f = std::fopen(mp_path.c_str(), "rb");
+                if (!f) { ve = "cannot open " + mp_path; break; }
+                while (ve.empty()) {
+                    int32_t hdr[5] = {};
+                    const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+                    if (got == 0) break;
+                    if (got != 5 || (uint32_t) hdr[0] != 0x31455653u || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+                        (int64_t) hdr[2] * (int64_t) hdr[3] != (int64_t) hdr[1] || hdr[4] != (int32_t) g.n_embd) {
+                        ve = "bad embeddings file (expected strata-vision records of width " +
+                             std::to_string((long long) g.n_embd) + ")";
+                        break;
+                    }
+                    const size_t off = out.host_img_rows.size();
+                    const size_t cnt = (size_t) hdr[1] * (size_t) hdr[4];
+                    out.host_img_rows.resize(off + cnt);
+                    if (std::fread(out.host_img_rows.data() + off, sizeof(float), cnt, f) != cnt) {
+                        ve = "short embeddings file";
+                        break;
+                    }
+                    imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+                }
+                std::fclose(f);
+                if (!ve.empty()) break;
+            }
+            const int64_t n = (int64_t) prompt_ids.size();
+            if (ve.empty() && n > cells) ve = "prompt exceeds image position table capacity";
+            out.host_row_ptr.assign((size_t) n, nullptr);
+            int64_t p = 0, i = 0;
+            size_t k = 0;
+            while (ve.empty() && i < n) {
+                if (prompt_ids[(size_t) i] != kImgPad) { put_mrope(i, p, p, p); ++p; ++i; continue; }
+                if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
+                const SveImg& im = imgs[k++];
+                const int64_t grid[3] = {im.n, im.nx, im.ny};
+                uint64_t h = fnv1a(grid, sizeof grid);
+                if (req_keys.size() == imgs.size())
+                    h = fnv1a(&req_keys[k - 1], sizeof(uint64_t), h);
+                else
+                    h = fnv1a(out.host_img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
+                out.img_keys.push_back({i, h});
+                for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
+                    if (i + j >= n || prompt_ids[(size_t) (i + j)] != kImgPad) {
+                        ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+                             " rows but fewer <|image_pad|> tokens";
+                    }
+                }
+                for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
+                    const int64_t y = j / im.nx, x = j % im.nx;
+                    put_mrope(i + j, p, p + y, p + x);
+                    out.host_row_ptr[(size_t) (i + j)] = out.host_img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+                }
+                out.dev_spans.push_back({i, im.n, (int64_t) (im.off / (size_t) g.n_embd)});
+                i += im.n;
+                p += (std::max)(im.nx, im.ny);
+            }
+            if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
+            if (ve.empty() && n > 0 && prompt_ids[(size_t) (n - 1)] == kImgPad) ve = "the prompt cannot end in an image";
+            for (int64_t c = n; ve.empty() && c < cells; ++c) put_mrope(c, p + (c - n), p + (c - n), p + (c - n));
+            if (!ve.empty()) {
+                out.dev_spans.clear();
+                return false;
+            }
+            cudaDeviceSynchronize();
+            if (!upload_mrope_all()) {
+                ve = "the image position upload failed";
+                out.dev_spans.clear();
+                return false;
+            }
+            if (legacy_host) {
+                out.use_legacy_host = true;
+                out.dev_spans.clear();
+                return true;
+            }
+            if (!out.host_img_rows.empty()) {
+                const size_t bytes = out.host_img_rows.size() * sizeof(float);
+                if (cudaMalloc((void**) &out.d_img_embd, bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    out.d_img_embd = nullptr;
+                    // Graceful fallback to legacy host path if VRAM is tight for the small embedding upload.
+                    out.use_legacy_host = true;
+                    out.dev_spans.clear();
+                    return true;
+                }
+                out.d_img_embd_bytes = bytes;
+                if (cudaMemcpyAsync(out.d_img_embd, out.host_img_rows.data(), bytes, cudaMemcpyHostToDevice,
+                                    main_stream) != cudaSuccess ||
+                    cudaStreamSynchronize(main_stream) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    out.release_device();
+                    ve = "failed uploading SVE1 image embeddings to device";
+                    return false;
+                }
+                out.host_img_rows.clear();
+                out.host_row_ptr.clear();
+            }
+            return true;
+        }
+
+#if defined(STRATA_HAVE_VISION)
+        if (!vision_enc || !vision_enc->staged()) {
+            ve = "raw image input requires --mmproj <path> (or sibling mmproj-F16.gguf / mmproj-BF16.gguf)";
+            return false;
+        }
+        const size_t K = media_paths.size();
+        std::vector<std::pair<int64_t, int64_t>> runs;
+        for (int64_t ti = 0; ti < (int64_t) prompt_ids.size();) {
+            if (prompt_ids[(size_t) ti] != kImgPad) { ++ti; continue; }
+            int64_t tj = ti + 1;
+            while (tj < (int64_t) prompt_ids.size() && prompt_ids[(size_t) tj] == kImgPad) ++tj;
+            runs.emplace_back(ti, tj - ti);
+            ti = tj;
+        }
+        if (runs.size() != K) {
+            ve = "prompt <|image_pad|> span count (" + std::to_string(runs.size()) +
+                 ") does not match image count (" + std::to_string(K) + ")";
+            return false;
+        }
+
+        strata::vision::Geometry vg;
+        vg.patch = vision_enc->hp().patch;
+        vg.merge = vision_enc->hp().merge;
+        const int64_t fside = (int64_t) vg.patch * (int64_t) vg.merge;
+        const int64_t cell_px = fside * fside;
+        vg.min_tokens = (vision_enc->hp().min_pixels > 0 && cell_px > 0)
+                            ? (int) (vision_enc->hp().min_pixels / cell_px)
+                            : 64;
+        vg.max_tokens = o.vision_max_tokens > 0 ? o.vision_max_tokens : 4096;
+
+        std::vector<strata::vision::Image> imgs(K);
+        std::vector<strata::vision::Size> canvases(K);
+        std::vector<strata::vision::MediaGrid> grids(K);
+        std::vector<uint64_t> hashes(K, 0);
+        int max_tok = 0;
+        int64_t total_rows = 0;
+        for (size_t k = 0; k < K; ++k) {
+            std::FILE* f = std::fopen(media_paths[k].c_str(), "rb");
+            if (!f) { ve = "cannot open " + media_paths[k]; return false; }
+            if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); ve = "cannot seek " + media_paths[k]; return false; }
+            const long sz = std::ftell(f);
+            if (sz <= 0 || sz > (256l << 20)) { std::fclose(f); ve = "invalid or oversized image: " + media_paths[k]; return false; }
+            std::rewind(f);
+            std::vector<uint8_t> raw((size_t) sz);
+            const size_t got = std::fread(raw.data(), 1, (size_t) sz, f);
+            std::fclose(f);
+            if (got != (size_t) sz) { ve = "short read on " + media_paths[k]; return false; }
+
+            std::vector<uint8_t> alpha;
+            std::string derr;
+            if (!strata::vision::decode_image(raw.data(), raw.size(), imgs[k], derr, strata::vision::kMaxImagePixels, &alpha)) {
+                ve = media_paths[k] + ": " + derr;
+                return false;
+            }
+            if (!alpha.empty()) imgs[k] = strata::vision::composite_alpha_white(imgs[k], alpha);
+            canvases[k] = strata::vision::fit_size(imgs[k].w, imgs[k].h, vg);
+            if (canvases[k].w <= 0 || canvases[k].h <= 0) {
+                ve = media_paths[k] + ": fit_size failed";
+                return false;
+            }
+            const int64_t nx = (int64_t) canvases[k].w / fside;
+            const int64_t ny = (int64_t) canvases[k].h / fside;
+            const int64_t rows = nx * ny;
+            grids[k] = {rows, nx, ny};
+            const int64_t gkey[3] = {rows, nx, ny};
+            uint64_t h = fnv1a(gkey, sizeof gkey);
+            if (req_keys.size() == K) h = fnv1a(&req_keys[k], sizeof(uint64_t), h);
+            else h = fnv1a(raw.data(), raw.size(), h);
+            hashes[k] = h;
+            max_tok = (std::max)(max_tok, (int) rows);
+            total_rows += rows;
+        }
+
+        // Optional single-<|image_pad|> expansion (when caller sends 1 pad token per image).
+        bool all_single = true;
+        bool need_expand = false;
+        for (size_t k = 0; k < K; ++k) {
+            if (runs[k].second != 1) all_single = false;
+            if (grids[k].rows != runs[k].second) need_expand = true;
+        }
+        if (allow_expand_single_pad && all_single && need_expand) {
+            std::vector<int64_t> expanded;
+            expanded.reserve(prompt_ids.size() + (size_t) total_rows);
+            size_t rk = 0;
+            for (int64_t ti = 0; ti < (int64_t) prompt_ids.size(); ++ti) {
+                if (rk < K && ti == runs[rk].first) {
+                    runs[rk].first = (int64_t) expanded.size();
+                    runs[rk].second = grids[rk].rows;
+                    for (int64_t r = 0; r < grids[rk].rows; ++r) expanded.push_back(kImgPad);
+                    ++rk;
+                } else {
+                    expanded.push_back(prompt_ids[(size_t) ti]);
+                }
+            }
+            prompt_ids = std::move(expanded);
+        }
+
+        const int64_t n = (int64_t) prompt_ids.size();
+        if (n > cells) {
+            ve = "expanded multimodal prompt (" + std::to_string((long long) n) +
+                 " tokens) exceeds image position table capacity (" + std::to_string((long long) cells) + ")";
+            return false;
+        }
+        std::vector<int64_t> mrope_runs;
+        const std::vector<int64_t> pad_ids{kImgPad};
+        ve = strata::vision::mrope_positions(prompt_ids.data(), n, pad_ids, grids, cells, mrope_host.data(), mrope_runs);
+        if (!ve.empty()) return false;
+        for (size_t k = 0; k < K; ++k) out.img_keys.push_back({mrope_runs[k], hashes[k]});
+
+        // Deferred CUDA stream/cuBLAS initialization on first raw image -> 0 MiB VRAM at rest on text-only runs.
+        if (!vision_enc->create(ve, nullptr, main_cs)) {
+            ve = "vision encoder create failed: " + ve;
+            return false;
+        }
+        cudaDeviceSynchronize();
+
+        // Allocate tiny transient device output buffer (~2 MiB for 512px, ~8 MiB for 1024px) — zero D2H/H2D roundtrip!
+        const size_t embd_bytes = (size_t) total_rows * (size_t) g.n_embd * sizeof(float);
+        if (cudaMalloc((void**) &out.d_img_embd, embd_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            out.d_img_embd = nullptr;
+            ve = "out of VRAM allocating transient image embeddings (" +
+                 std::to_string((unsigned long long) (embd_bytes >> 20)) + " MiB)";
+            return false;
+        }
+        out.d_img_embd_bytes = embd_bytes;
+
+        // Transient VRAM acquisition for the encoder workspace:
+        //   1. Prefer free VRAM headroom (above safety floor) -> 0 expert slots touched, 0.0 ms refill!
+        //   2. Otherwise borrow from the top tail of ExpertCache (zero cudaMalloc, 0 permanent evictions) and refill!
+        //   3. Tight fallback: free VRAM above 64 MiB floor in Streaming2Slot.
+        static const bool force_cache_borrow = [] {
+            const char* v = std::getenv("STRATA_VISION_FORCE_CACHE_BORROW");
+            return v != nullptr && v[0] == '1';
+        }();
+        size_t free_b = 0, tot_b = 0;
+        if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            free_b = 0;
+            tot_b = 0;
+        }
+        const size_t floor_min = (size_t) (128ull << 20);
+        const size_t floor_max = (size_t) (256ull << 20);
+        const size_t reserve_b = (size_t) (std::max)(0, o.vram_reserve_mib) << 20;
+        const size_t safety_floor = (std::min)(floor_max, (std::max)(reserve_b / 4u, floor_min));
+        const size_t avail_free = (free_b > safety_floor) ? (free_b - safety_floor) : 0u;
+
+        void* vis_owned_arena = nullptr;
+        void* slab_ptr = nullptr;
+        size_t slab_bytes = 0;
+        const char* slab_src = "free VRAM";
+        strata::vision::EncoderPlan enc_plan{};
+        std::vector<std::pair<int32_t, int32_t>> vis_lent;
+
+        if (!force_cache_borrow && avail_free > 0) {
+            const strata::vision::EncoderPlan pf =
+                vision_enc->select_plan(max_tok, avail_free, (int) K, strata::vision::ExecMode::Auto, 0, 0);
+            if (pf.vram_bytes > 0 && pf.vram_bytes <= avail_free) {
+                if (cudaMalloc(&vis_owned_arena, pf.vram_bytes) == cudaSuccess) {
+                    enc_plan = pf;
+                    slab_ptr = vis_owned_arena;
+                    slab_bytes = pf.vram_bytes;
+                    slab_src = "free VRAM";
+                } else {
+                    (void) cudaGetLastError();
+                    vis_owned_arena = nullptr;
+                }
+            }
+        }
+        if (slab_ptr == nullptr && xcache.valid() && xcache.slots() > 0 && !host_res.empty() && d_res != nullptr &&
+            srcp != nullptr && !nib::any_on()) {
+            const int64_t keep_slots = (std::min)((int64_t) 16, xcache.slots() / 4);
+            const int64_t max_tail = xcache.bytes() - xcache.bytes_of(keep_slots);
+            if (max_tail > 0) {
+                const strata::vision::EncoderPlan pb =
+                    vision_enc->select_plan(max_tok, (size_t) max_tail, (int) K, strata::vision::ExecMode::Auto, 0, 0);
+                if (pb.vram_bytes > 0 && (int64_t) pb.vram_bytes <= max_tail) {
+                    const int64_t target_keep = xcache.bytes() - (int64_t) pb.vram_bytes;
+                    int32_t first = (int32_t) xcache.slots_within(target_keep);
+                    while (first > 0 && (size_t) (xcache.bytes() - xcache.bytes_of(first)) < pb.vram_bytes) --first;
+                    if (first >= 0 && first < xcache.slots() &&
+                        (size_t) (xcache.bytes() - xcache.bytes_of(first)) >= pb.vram_bytes) {
+                        const int64_t primary_le = (multi_gpu && !split_at.empty()) ? split_at[0] : g.n_layers;
+                        for (int64_t l = 0; l < primary_le; ++l) {
+                            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                                const size_t idx = (size_t) (l * g.n_expert + ex);
+                                if (host_res[idx] >= first) {
+                                    vis_lent.emplace_back((int32_t) idx, host_res[idx]);
+                                    host_res[idx] = strata::core::kNotResident;
+                                }
+                            }
+                        }
+                        if (!vis_lent.empty()) {
+                            if (sync_res) sync_res();
+                            else res_put(d_res);
+                        }
+                        enc_plan = pb;
+                        slab_ptr = xcache.device_slot(first);
+                        slab_bytes = (size_t) (xcache.bytes() - xcache.bytes_of(first));
+                        slab_src = "ExpertCache tail";
+                    }
+                }
+            }
+        }
+        if (slab_ptr == nullptr) {
+            const size_t min_floor = (size_t) (64ull << 20);
+            const size_t tight_avail = (free_b > min_floor) ? (free_b - min_floor) : 0u;
+            const strata::vision::EncoderPlan pt = vision_enc->select_plan(
+                max_tok, tight_avail, (int) K, strata::vision::ExecMode::Streaming2Slot, 0, 0);
+            if (pt.vram_bytes > 0 && pt.vram_bytes <= tight_avail &&
+                cudaMalloc(&vis_owned_arena, pt.vram_bytes) == cudaSuccess) {
+                enc_plan = pt;
+                slab_ptr = vis_owned_arena;
+                slab_bytes = pt.vram_bytes;
+                slab_src = "tight free VRAM";
+            } else {
+                (void) cudaGetLastError();
+                out.release_device();
+                ve = "insufficient transient VRAM for vision encoder (" +
+                     std::to_string((unsigned long long) (free_b >> 20)) + " MiB free, need " +
+                     std::to_string((unsigned long long) (pt.vram_bytes >> 20)) + " MiB)";
+                return false;
+            }
+        }
+
+        double refill_ms = 0.0;
+        std::string refill_err;
+        strata::vision::EncoderRegion reg;
+        auto finish_slab = [&]() {
+            reg.release(true);
+            if (vis_owned_arena != nullptr) {
+                (void) cudaFree(vis_owned_arena);
+                vis_owned_arena = nullptr;
+            }
+            if (!vis_lent.empty()) {
+                const auto tr0 = Clock::now();
+                std::string rerr;
+                int rp_rc = (!multi_gpu && refill_pinned_threads() > 0 && !refill_blocking())
+                                ? refill_pinned(*srcp, xcache, primary_device, vis_lent, g.n_layers, g.n_expert, rerr)
+                                : 0;
+                if (rp_rc < 0) {
+                    refill_err = rerr;
+                } else if (rp_rc == 0) {
+                    for (const auto& [idx, slot] : vis_lent) {
+                        const uint8_t* b = srcp->blob_stable(idx / g.n_expert, idx % g.n_expert);
+                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(idx / g.n_expert);
+                        if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, rerr, nb)
+                                                                : xcache.fill_slot_queued(slot, b, rerr, nb))) {
+                            refill_err = rerr.empty() ? "refilling vision-borrowed cache slot failed" : rerr;
+                            break;
+                        }
+                        if (!refill_blocking()) srcp->note_async_read(b, nullptr);
+                    }
+                    if (refill_err.empty() && !xcache.sync_queued(rerr)) refill_err = rerr;
+#if defined(_WIN32)
+                    for (const auto& [idx, slot] : vis_lent) srcp->release(idx / g.n_expert, idx % g.n_expert);
+#endif
+                }
+                if (refill_err.empty()) {
+                    for (const auto& [idx, slot] : vis_lent) host_res[(size_t) idx] = slot;
+                    if (sync_res) sync_res();
+                    else res_put(d_res);
+                }
+                refill_ms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+                vis_lent.clear();
+            }
+        };
+        struct VisSlabGuard {
+            std::function<void()> fn;
+            ~VisSlabGuard() { if (fn) fn(); }
+        } slab_guard{finish_slab};
+
+        if (!reg.open_borrowed(*vision_enc, slab_ptr, slab_bytes, max_tok, (int) K, ve, enc_plan.mode)) {
+            out.release_device();
+            return false;
+        }
+        const auto te0 = Clock::now();
+        int64_t row_off = 0;
+        for (size_t k = 0; k < K; ++k) {
+            int out_rows = 0;
+            float* dst = out.d_img_embd + row_off * g.n_embd;
+            if (!vision_enc->encode_rgb_to_device(imgs[k].rgb.data(), imgs[k].w, imgs[k].h, canvases[k], dst,
+                                                  out_rows, main_cs)) {
+                ve = media_paths[k] + ": vision encode failed: " + vision_enc->last_error();
+                out.release_device();
+                return false;
+            }
+            if ((int64_t) out_rows != grids[k].rows) {
+                ve = media_paths[k] + ": vision encoder produced " + std::to_string(out_rows) + " rows, expected " +
+                     std::to_string((long long) grids[k].rows);
+                out.release_device();
+                return false;
+            }
+            out.dev_spans.push_back({mrope_runs[k], (int64_t) out_rows, row_off});
+            row_off += (int64_t) out_rows;
+        }
+        if (cudaStreamSynchronize(main_stream) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ve = "cudaStreamSynchronize failed after vision encode";
+            out.release_device();
+            return false;
+        }
+        const double enc_ms = std::chrono::duration<double, std::milli>(Clock::now() - te0).count();
+        const size_t n_borrowed = vis_lent.size();
+        // Immediately release 100% of vision encoder VRAM and refill any borrowed ExpertCache slots!
+        finish_slab();
+        if (!refill_err.empty()) {
+            ve = refill_err;
+            out.release_device();
+            return false;
+        }
+        if (!upload_mrope_all()) {
+            ve = "the image position upload failed";
+            out.release_device();
+            return false;
+        }
+        std::fprintf(stderr,
+                     "strata vision: encoded %zu image(s) (%lld tokens) in %.1f ms [%s, transient %.1f MiB (%s) -> "
+                     "0 MiB, d_img_embd %.2f MiB, %zu slots borrowed/refilled in %.1f ms]\n",
+                     K, (long long) total_rows, enc_ms, strata::vision::exec_mode_name(enc_plan.mode),
+                     (double) enc_plan.vram_bytes / 1048576.0, slab_src, (double) embd_bytes / 1048576.0, n_borrowed,
+                     refill_ms);
+        if (legacy_host) {
+            // Optional A/B parity switch (STRATA_VISION_LEGACY_HOST=1): copy d_img_embd to host and route through embd_rows.
+            out.host_img_rows.resize((size_t) total_rows * (size_t) g.n_embd);
+            if (cudaMemcpy(out.host_img_rows.data(), out.d_img_embd, embd_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ve = "legacy host vision copy failed";
+                out.release_device();
+                return false;
+            }
+            out.host_row_ptr.assign((size_t) n, nullptr);
+            for (const auto& spn : out.dev_spans) {
+                for (int64_t j = 0; j < spn.count; ++j) {
+                    out.host_row_ptr[(size_t) (spn.pos_start + j)] =
+                        out.host_img_rows.data() + (size_t) (spn.img_offset + j) * (size_t) g.n_embd;
+                }
+            }
+            out.release_device();
+            out.use_legacy_host = true;
+        }
+        return true;
+#else
+        ve = "raw image input requires CUDA build with strata_vision";
+        return false;
+#endif
+    };
+
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
@@ -16088,14 +16845,9 @@ int main(int argc, char** argv) {
             }
             return 1;
         };
-        // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
-        // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
-        // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
-        // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
-        constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
+        // The vision path (--vision / --mmproj): GENI <max_new> <file> <id,id,...> accepts either raw PNG/JPG/BMP/GIF
+        // image path(s) (encoded in-process on demand via strata_vision with 0 MiB VRAM at rest) or SVE1 records.
         bool mrope_identity = true;
-        std::vector<float> img_rows;
-        std::vector<const float*> row_ptr;
         // ---- #533: VRAM <reserve_mib>, between requests, only with --vram-elastic.  It shrinks the expert cache
         // until that much VRAM is free for other programs (a game, a CAD session), or grows it back towards its full
         // size when more than that is free.  Never on its own: only this command (the server's POST /v1/vram) moves
@@ -17942,7 +18694,7 @@ int main(int argc, char** argv) {
                 std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
                 continue;
             }
-            const int64_t n = (int64_t) ids.size();
+            int64_t n = (int64_t) ids.size();
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -17976,12 +18728,12 @@ int main(int argc, char** argv) {
             // reads the last conversation's cells, a restore writes this one's); the rest is lent before the prompt read
             const int64_t kv_lend_first = kv_lend ? kv_lend_keep(n + max_new) : 0;
             kv_lend_to(kv_lend_first, true);
+            PreparedVision req_vis;
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             if (geni || (!mrope_identity && active_vision_slots() == 0)) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
-                row_ptr.assign((size_t) n, nullptr);
                 const int64_t cells = (int64_t) mrope_host.size() / 3;
                 auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
                     mrope_host[(size_t) c * 3] = (int32_t) t;
@@ -17990,87 +18742,40 @@ int main(int argc, char** argv) {
                 };
                 if (!geni) {
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
+                    cudaDeviceSynchronize();
+                    if (!upload_mrope_all()) ve = "the image position upload failed";
                 } else {
-                    struct Img { int64_t n, nx, ny; size_t off; };
-                    std::vector<Img> imgs;
-                    img_rows.clear();
-                    std::FILE* f = std::fopen(emb_path.c_str(), "rb");
-                    if (!f) ve = "cannot open " + emb_path;
-                    while (f && ve.empty()) {
-                        int32_t hdr[5];
-                        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-                        if (got == 0) break;
-                        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
-                            (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
-                            ve = "bad embeddings file (expected strata-vision records of width " +
-                                 std::to_string((long long) g.n_embd) + ")";
-                            break;
-                        }
-                        const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
-                        img_rows.resize(off + cnt);
-                        if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-                        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+                    const std::vector<std::string> media_paths = split_media_paths(emb_path);
+                    const int64_t n_before = n;
+                    (void) prepare_vision_inputs(media_paths, ids, req_img_keys, /*allow_expand_single_pad=*/true,
+                                                 req_vis, ve, [&]() { (void) res_upload(); });
+                    if (ve.empty()) {
+                        n = (int64_t) ids.size();
+                        if (n != n_before && kv_lend) kv_lend_to(kv_lend_keep(n + max_new), true);
+                        req_imgs = req_vis.img_keys;
+                        tr("positions built", (long long) req_vis.dev_spans.size());
                     }
-                    if (f) std::fclose(f);
-                    int64_t p = 0, i = 0;
-                    size_t k = 0;
-                    while (ve.empty() && i < n) {
-                        if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
-                        if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
-                        const Img& im = imgs[k++];
-                        {   // what the conversation cache compares: a picture is its grid and its embeddings
-                            const int64_t grid[3] = {im.n, im.nx, im.ny};
-                            uint64_t h = fnv1a(grid, sizeof grid);
-                            if (req_img_keys.size() == imgs.size())   // #2228: the server's key for picture k
-                                h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
-                            else
-                                h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
-                            req_imgs.push_back({i, h});
-                        }
-                        for (int64_t j = 0; j < im.n && ve.empty(); ++j)
-                            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
-                                ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
-                                     " rows but fewer <|image_pad|> tokens";
-                        for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
-                            const int64_t y = j / im.nx, x = j % im.nx;
-                            put(i + j, p, p + y, p + x);
-                            row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
-                        }
-                        i += im.n;
-                        p += std::max(im.nx, im.ny);
-                    }
-                    if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
-                    if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
-                    for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
-                tr("positions built", (long long) img_rows.size());
-                cudaDeviceSynchronize();
-                tr("device idle");
-                // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
-                auto upload_mrope = [&]() -> bool {
-                    bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
-                                         cudaMemcpyHostToDevice) == cudaSuccess;
-                    for (auto& st : stages) {
-                        const strata::core::OnDevice on(st->dev);
-                        cudaDeviceSynchronize();
-                        ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
-                                              cudaMemcpyHostToDevice) == cudaSuccess;
-                    }
-                    return ok;
-                };
-                if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";
                 if (!ve.empty()) {
                     // leave the table as the identity so the next text request is untouched
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
-                    upload_mrope();
+                    (void) upload_mrope_all();
                     mrope_identity = true;
+                    sp.embd_rows = nullptr;
+                    sp.clear_device_images();
                     std::printf("ERR %s\n", ve.c_str());
                     std::fflush(stdout);
                     continue;
                 }
                 mrope_identity = !geni || req_imgs.empty();
             }
-            sp.embd_rows = geni ? row_ptr.data() : nullptr;
+            if (geni && !req_vis.use_legacy_host && req_vis.d_img_embd != nullptr) {
+                sp.embd_rows = nullptr;
+                sp.set_device_images(req_vis.d_img_embd, req_vis.dev_spans);
+            } else {
+                sp.clear_device_images();
+                sp.embd_rows = (geni && req_vis.use_legacy_host) ? req_vis.host_row_ptr.data() : nullptr;
+            }
             if (n + max_new + 8 > o.max_context) {
                 std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
                             (long long) max_new, (long long) o.max_context);
@@ -19030,6 +19735,7 @@ int main(int argc, char** argv) {
                 if (sp.embd_rows != nullptr)
                     for (int64_t i = a; i < b; ++i)
                         if (sp.embd_rows[i] != nullptr) return false;
+                if (sp.has_device_image_in_range(a, b)) return false;
                 return true;
             };
             // --pipeline-windows, testing: STRATA_PIPELINE_SWITCH=<file> is read at every request, "pw=<0|1|2>
@@ -20595,6 +21301,9 @@ int main(int argc, char** argv) {
             }
             sp.clear_prompt_counts();
             for (auto& st : stages) st->sp.clear_prompt_counts();
+            sp.clear_device_images();
+            sp.embd_rows = nullptr;
+            req_vis.release_device();
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
             if (df2_room_open && df2_room_close("prompt done", true) != 0) return 1;
             if (head_restore() != 0) return 1;
@@ -22644,6 +23353,28 @@ int main(int argc, char** argv) {
     std::vector<float> final_r_host(final_r ? (size_t) (g.hc * g.n_embd) : 0);
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
+    PreparedVision cli_vis;
+    if (!o.cli_images.empty() || !o.cli_emb.empty()) {
+        if (o.prefill_chunk <= 0 || n_prompt <= 1) {
+            std::fprintf(stderr, "strata generate: --image / --emb requires batched prefill (omit --prefill 0) and a multi-token prompt\n");
+            return 2;
+        }
+        const std::vector<std::string> cli_media =
+            !o.cli_images.empty() ? o.cli_images : std::vector<std::string>{o.cli_emb};
+        std::string verr;
+        if (!prepare_vision_inputs(cli_media, o.tokens, {}, /*allow_expand_single_pad=*/false, cli_vis, verr,
+                                   [&]() { (void) res_put(d_res); })) {
+            std::fprintf(stderr, "strata vision: %s\n", verr.c_str());
+            return 1;
+        }
+        if (cli_vis.use_legacy_host) {
+            prefill.clear_device_images();
+            prefill.embd_rows = cli_vis.host_row_ptr.data();
+        } else {
+            prefill.embd_rows = nullptr;
+            prefill.set_device_images(cli_vis.d_img_embd, cli_vis.dev_spans);
+        }
+    }
     if (o.prefill_chunk > 0 && n_prompt > 1) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
@@ -22795,6 +23526,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        prefill.clear_device_images();
+        prefill.embd_rows = nullptr;
+        cli_vis.release_device();
         prompt_counts_saved = prefill.last_prompt_counts();
         prefill.clear_prompt_counts();
         // refill the lent slots from the arena and give them back to the decode tier

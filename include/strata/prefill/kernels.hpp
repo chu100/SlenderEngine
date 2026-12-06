@@ -66,6 +66,10 @@ void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
+/// Vision overlay: overwrite `count` consecutive token rows of `R` starting at `dst_row0` with `img` (`[count][n_embd]`
+/// fp32 device rows), replicated across all `hc` residual streams identically to `gr_broadcast` (0-ULP bit-for-bit).
+void overlay_img_emb(float* R, const float* img, int64_t dst_row0, int64_t count, int64_t n_embd, int64_t hc,
+                     void* stream);
 
 // ---- GDN (state 128, 16 k heads, 48 v heads, 10240 conv channels, 4 taps)
 /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, 48 + h])  (ab: [T, 96])

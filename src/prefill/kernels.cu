@@ -352,6 +352,17 @@ __global__ void gr_broadcast_kernel(const float* __restrict__ e, float* __restri
     const int64_t t = i / D_T, d = i % N_T;
     R[i] = e[t * N_T + d];
 }
+__global__ void k_overlay_img_emb(float* __restrict__ R, const float* __restrict__ img, int64_t dst_row0,
+                                  int64_t count, int64_t n_embd, int64_t hc) {
+    const int64_t D = n_embd * hc;
+    const int64_t total = count * D;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / D;
+    const int64_t rem = i - r * D;
+    const int64_t d = rem % n_embd;
+    R[(dst_row0 + r) * D + rem] = img[r * n_embd + d];
+}
 
 // ---------------------------------------------------------------- GDN
 template <int HV_T>
@@ -4006,6 +4017,13 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
     else
         gr_broadcast_kernel<2560><<<blocks_for(T * 2560 * HC), 256, 0, (cudaStream_t) stream>>>(e, R, T);
     check("gr_broadcast");
+}
+void overlay_img_emb(float* R, const float* img, int64_t dst_row0, int64_t count, int64_t n_embd, int64_t hc,
+                     void* stream) {
+    if (count <= 0 || n_embd <= 0 || hc <= 0) return;
+    const int64_t total = count * n_embd * hc;
+    k_overlay_img_emb<<<blocks_for(total), 256, 0, (cudaStream_t) stream>>>(R, img, dst_row0, count, n_embd, hc);
+    check("overlay_img_emb");
 }
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
     if (g_geom.ssm_v_heads == 32)

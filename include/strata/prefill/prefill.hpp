@@ -280,6 +280,35 @@ public:
     /// embedding where non-null (an image's <|image_pad|> cells).  Null (default): every position embeds its token.
     const float* const* embd_rows = nullptr;
 
+    /// Device-side image embedding span for zero-roundtrip vision prefill (`set_device_images`).
+    /// Overwrites prompt positions `[pos_start, pos_start + count)` in `m.R` from `d_img_embd + img_offset * n_embd`.
+    struct DeviceImageSpan {
+        int64_t pos_start = 0;   ///< absolute prompt position of first <|image_pad|> in this image
+        int64_t count = 0;       ///< number of consecutive <|image_pad|> rows
+        int64_t img_offset = 0;  ///< row offset into `d_img_embd` (in rows of `n_embd` floats)
+    };
+
+    /// Configures device-resident image embeddings (`d_img_embd`, shape `[total_rows][n_embd]` fp32 on device) and
+    /// their prompt spans. Keeps `m.R` initialization on the fast batched GPU embed gather (`embed_rows_gpu`) for
+    /// all tokens, then launches `k_overlay_img_emb` for overlapping spans in BOTH `run_impl` and `lm_run` (unlocking
+    /// Layer-Major prefill on multimodal prompts!). Pass `nullptr` / empty to clear.
+    void set_device_images(const float* d_img_embd, std::vector<DeviceImageSpan> spans) {
+        d_img_embd_ = d_img_embd;
+        dev_img_spans_ = std::move(spans);
+    }
+    void clear_device_images() {
+        d_img_embd_ = nullptr;
+        dev_img_spans_.clear();
+    }
+    bool has_device_images() const { return d_img_embd_ != nullptr && !dev_img_spans_.empty(); }
+    bool has_device_image_in_range(int64_t pos_begin, int64_t pos_end) const {
+        if (!has_device_images()) return false;
+        for (const DeviceImageSpan& sp : dev_img_spans_) {
+            if (sp.count > 0 && sp.pos_start < pos_end && sp.pos_start + sp.count > pos_begin) return true;
+        }
+        return false;
+    }
+
     /// LAYER SPLIT (multi-GPU): this prompt path runs layers [layer_begin, layer_end) (-1: to the last) on the
     /// device `init` runs on.  A stage that does not start at layer 0 reads each chunk's residual rows from the
     /// previous stage instead of embedding the tokens; a stage that does not end at the last layer copies its rows
@@ -343,6 +372,8 @@ private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool owned_pages, bool src);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
+    const float* d_img_embd_ = nullptr;
+    std::vector<DeviceImageSpan> dev_img_spans_;
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages
     // share one size); lm_prepare_chain sizes every stage of a split.

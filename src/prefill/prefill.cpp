@@ -3756,7 +3756,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t kva_suffix = kva.effective_suffix();
     bool kva_routine = false;
     const char* kva_why_not = kva.decline(kva_eng, pos0, n, LB, LE < 0 ? -1 : LE, (int64_t) g.n_layers,
-                                          embd_rows != nullptr, !tap_layers_.empty(), &kva_routine,
+                                          embd_rows != nullptr || has_device_images(), !tap_layers_.empty(), &kva_routine,
                                           g.n_layers != 48 || g.n_expert != 512);
     if (kva_why_not == nullptr && (g.n_layers != 48 || g.n_expert != 512)) {
         // STRATA_KVA_ANY_MODEL=1 (research): allowed on a shape KVA was not measured on, with a warning once
@@ -4092,7 +4092,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 ++t;
             }
         }
-        if (hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, m.cs);
+        if (hand_in_ == nullptr) {
+            gr_broadcast(m.emb, m.R, T, m.cs);
+            if (has_device_images()) {
+                for (const DeviceImageSpan& sp : dev_img_spans_) {
+                    if (sp.count <= 0) continue;
+                    const int64_t lo = (std::max)(sp.pos_start, p0);
+                    const int64_t hi = (std::min)(sp.pos_start + sp.count, p0 + T);
+                    if (lo < hi) {
+                        const float* src = d_img_embd_ + (sp.img_offset + (lo - sp.pos_start)) * N;
+                        overlay_img_emb(m.R, src, lo - p0, hi - lo, N, HC, m.cs);
+                    }
+                }
+            }
+        }
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
@@ -8088,6 +8101,7 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     std::string why;
     if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
     if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
+    if (has_device_images() && segs.size() > 1) { err = "prefill: multi-prompt read declined (device image embeddings are for one prompt)"; return false; }
     for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = true;
     struct ForceOff { Prefill* h; ~ForceOff() { for (Prefill* q = h; q != nullptr; q = q->next_) q->lm_force_ = false; } } force_off{this};
     if (lm_prepare_chain(total, why) <= 0) { err = "prefill: multi-prompt read declined: " + why; return false; }
@@ -9132,6 +9146,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     for (int64_t t = 0; !batched && t < T; ++t)
                         if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, cs, err)) return false;
                     gr_broadcast(m.emb, m.R, T, cs);
+                    if (has_device_images()) {
+                        for (const DeviceImageSpan& sp : dev_img_spans_) {
+                            if (sp.count <= 0) continue;
+                            const int64_t lo = (std::max)(sp.pos_start, p0);
+                            const int64_t hi = (std::min)(sp.pos_start + sp.count, p0 + T);
+                            if (lo < hi) {
+                                const float* src = d_img_embd_ + (sp.img_offset + (lo - sp.pos_start)) * N;
+                                overlay_img_emb(m.R, src, lo - p0, hi - lo, N, HC, cs);
+                            }
+                        }
+                    }
                     if (ple_on && ple_async && !ple_next.valid())
                         ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, gi, b = ple_buf] {
                             strata::aux_cpus::pin_current_thread();

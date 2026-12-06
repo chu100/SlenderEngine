@@ -995,6 +995,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(strata_vision PUBLIC CUDA::cudart CUDA::cublas strata_warnings)
     set_target_properties(strata_vision PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   endif()
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
+    target_link_libraries(strata PRIVATE strata_vision)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_VISION=1)
+  endif()
   # MM2b-3 / G1a-G1b-2: the Gemma 4 26B-A4B backend - the same family's engine path, in its own module (src/models/gemma4/),
   # registered through src/models/backends.cpp like every other family.  `strata --model <gemma4.gguf>` reaches it.
   # g4_test_parity is gate E1 (the global layers' proportional RoPE, and then the forward's own parity lanes): it needs no
