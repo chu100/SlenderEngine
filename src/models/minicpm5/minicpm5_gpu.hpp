@@ -15,6 +15,8 @@ struct GpuOptions {
     int max_context = 32768;
     int max_cols = 0;          // 0 = adaptive
     int spec_max = 1;          // 1 = off, 2..8 = DSpark
+    double vram_budget_gib = 0.0;   // > 0 caps total VRAM budget (--vram-budget / STRATA_MCPM5_VRAM_MIB)
+    double expert_vram_gib = 0.0;   // > 0 caps expert VRAM budget (--expert-vram / STRATA_MCPM5_EXPERT_VRAM_GIB)
     std::string dspark_path;   // optional override; auto-locates sibling/dspark dir if empty
 };
 

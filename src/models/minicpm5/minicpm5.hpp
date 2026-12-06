@@ -118,6 +118,16 @@ struct Mcpm5HostState {
 bool load_model(std::shared_ptr<const strata::GgufModel> gm, const std::string& path,
                 Mcpm5Model& out, std::string& err);
 
+/// Dequantizes `n` elements of any supported GGML type (`0,1,2,3,6,7,8,10,11,12,13,14,16,17,18,19,20,21,22,23,29,30,39,40,42`)
+/// into FP32 `out[0..n-1]`. Returns false if `type` is unsupported or `n` is not a multiple of its block size.
+bool dequantize_row_host(uint32_t type, const uint8_t* src, float* out, int n);
+
+/// Returns true if `type` is supported by both CPU and GPU MiniCPM5 paths.
+bool quant_type_supported(uint32_t type) noexcept;
+
+/// Block geometry `(elems, bytes)` for every quant type supported by MiniCPM5 (including IQ1_S=19: 256/50).
+bool block_geometry_host(uint32_t type, int& elems, int& bytes) noexcept;
+
 /// CPU FP32 reference oracle: runs one token at `pos` and writes `hp.vocab_size` logits if `logits_out != nullptr`.
 bool host_forward_token(const Mcpm5Model& model, Mcpm5HostState& st, int32_t tok, int pos, float* logits_out);
 

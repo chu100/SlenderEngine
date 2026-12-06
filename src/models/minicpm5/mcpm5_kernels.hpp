@@ -62,17 +62,35 @@ constexpr size_t q8_1_bytes(int K, int ncols) noexcept {
 int flash_decode_splits(int64_t n_k) noexcept;
 size_t flash_decode_partial_bytes(int n_splits, int ncols) noexcept;
 size_t moe_q8_decode_scratch_bytes(int max_ncols) noexcept;
+size_t moe_any_decode_scratch_bytes(int max_ncols) noexcept;
 size_t moe_q8_prefill_scratch_bytes(int max_ncols) noexcept;
 size_t q8_act_bytes(int ncols, int K) noexcept;
 
 /// Pre-load CUDA module & configure dynamic SMEM attributes at model open (outside CUDA graphs).
 void mcpm5_kernels_warmup();
 
+/// Returns true if the current CUDA device supports sm_80+ Tensor-Core PTX kernels (Ampere/Ada/Blackwell)
+/// and Tensor-Core execution is not disabled (returns false on sm_75 Turing / GTX 16xx / T-series / STRATA_MCPM5_NO_TC=1).
+bool mcpm5_device_has_sm80_tc() noexcept;
+
+/// Returns true if the current CUDA device is a known non-TC Turing GPU (GTX 16xx, Quadro T400..T2000) or cc < 75.
+bool mcpm5_device_no_tensor_cores() noexcept;
+
 // ---------------------------------------------------------------------------------------------------------------
-// 1. Embedding gather (Q8_0, 4 threads per 34B block — reads mapped pinned host RAM once over PCIe)
+// 1. Embedding gather (Q8_0 fast path + general multi-quant support for all 25 GGML types)
 // ---------------------------------------------------------------------------------------------------------------
 void embed_rows_q8_0(const void* tok_embd_q8, const int32_t* d_toks, float* out,
                      int ncols, int K, cudaStream_t s);
+
+void embed_rows_any(uint32_t type, size_t row_bytes, const void* tok_embd, const int32_t* d_toks,
+                    float* out, int ncols, int K, cudaStream_t s);
+
+/// Dequantize `n_elems` contiguous values of any supported GGML type to FP16 or FP32 on device.
+void dequant_to_f16_any(uint32_t type, const void* src, int64_t n_elems, uint16_t* dst_f16, cudaStream_t s);
+void dequant_to_f32_any(uint32_t type, const void* src, int64_t n_elems, float* dst_f32, cudaStream_t s);
+
+/// Vectorized FP32 -> FP16 conversion (`n_elems` elements).
+void f32_to_f16(const float* src, uint16_t* dst, int64_t n_elems, cudaStream_t s);
 
 // ---------------------------------------------------------------------------------------------------------------
 // 2. RMSNorm (row-invariant M=1..N; optional fused Q8_1 output for decode/verify)
@@ -96,6 +114,13 @@ void gemv_q8_multi(const void* W_q8, const void* xq, float* y,
 
 void gemv_q8_multi_segs(const void* W_q8, const void* xq, const OutSeg* segs, int n_segs,
                         int nrows, int K, int ncols, cudaStream_t s);
+
+/// Multi-quant row-invariant decode/verify GEMV for any of the 25 GGML quant types (0-ULP bit-exact M=1 vs M=2..8).
+/// Routes `Q8_0` to `gemv_q8_multi`, K/I/legacy/NVFP4 quants to `native_mmvq`/`iq_mmvq`, MXFP4 to native dp4a,
+/// and F32/F16/BF16 to exact FP32 (when `x_f32 != nullptr`) or Q8_1 dot.
+void gemv_any_multi(uint32_t type, const void* W, size_t row_bytes,
+                    const void* xq, const float* x_f32, float* y,
+                    int nrows, int K, int ncols, cudaStream_t s);
 
 /// Deinterleave fused Q|K|V|gate `[ncols][8704]` (`Q[4096] | K[256] | V[256] | gate[4096]`).
 void deinterleave_qkvg(const float* qkvg, float* q, float* k, float* v, float* gate,
@@ -153,6 +178,32 @@ void moe_q8_decode_verify(const uint8_t* const* gate_ptrs, const void* gate_base
                           const float* shared_out, const float* resid, float* out,
                           uint32_t* d_hits, void* scratch, size_t scratch_sz,
                           int ncols, cudaStream_t s);
+
+/// Multi-quant grouped MoE Decode & Verify supporting arbitrary mixed `(gate_type, up_type, dn_type)` across all
+/// 25 GGML quant types (0-ULP bit-exact M=1 vs M=2..8, CUDA-graph-capturable, 0 host syncs, sm_75..sm_120).
+/// Delegates directly to `moe_q8_decode_verify` when all three types are `Q8_0 (8)`.
+void moe_any_decode_verify(uint32_t gate_type, size_t gate_row_bytes,
+                           const uint8_t* const* gate_ptrs, const void* gate_base, size_t gate_stride,
+                           uint32_t up_type, size_t up_row_bytes,
+                           const uint8_t* const* up_ptrs, const void* up_base, size_t up_stride,
+                           uint32_t dn_type, size_t dn_row_bytes,
+                           const uint8_t* const* dn_ptrs, const void* dn_base, size_t dn_stride,
+                           const int32_t* ids, const float* wts, const void* x_q8_1,
+                           const float* shared_out, const float* resid, float* out,
+                           uint32_t* d_hits, void* scratch, size_t scratch_sz,
+                           int ncols, cudaStream_t s);
+
+/// Prefill MoE planner + FP16 gather/SwiGLU/scatter/combine helpers (used by multi-quant & sm_75 cuBLAS MoE prefill).
+void moe_plan_160(const int32_t* ids, int ncols,
+                  int32_t* bounds, int32_t* tile_off, int32_t* tok_idx, int32_t* dst_ids, cudaStream_t s);
+void moe_gather_f16_rows(const uint16_t* x_f16, const int32_t* tok_idx, int b0, int cnt, int K,
+                         uint16_t* dst_f16, cudaStream_t s);
+void moe_swiglu_split_to_f16(const float* gu_f32, uint16_t* h_f16, int cnt, int n_ff, cudaStream_t s);
+void moe_scatter_f32_to_f16_parts(const float* src_f32, const int32_t* dst_ids, int b0, int cnt, int K,
+                                  uint16_t* parts_f16, cudaStream_t s);
+void moe_combine_f16_rank16(const uint16_t* parts_f16, const float* wts,
+                            const float* shared_out, const float* resid, float* out,
+                            int ncols, cudaStream_t s);
 
 /// Commit expert hit counts strictly for `n_accepted` verified tokens across `n_managed` cached MoE layers.
 /// `ids_all` holds `[n_managed][layer_ids_stride]` token-major router IDs; if `layer_ids_stride <= 0`, defaults to

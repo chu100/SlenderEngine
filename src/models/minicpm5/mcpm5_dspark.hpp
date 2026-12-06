@@ -34,8 +34,10 @@ public:
     Mcpm5Dspark(const Mcpm5Dspark&) = delete;
     Mcpm5Dspark& operator=(const Mcpm5Dspark&) = delete;
 
-    /// Load `MiniCPM5-15B-A2.5B-DSpark.gguf` and build the 2-bit `head_proxy` from the target's Q8_0 `output.weight`.
-    bool open(const std::string& gguf_path, const void* target_output_q8, int vocab, int max_ctx, std::string& err);
+    /// Load `MiniCPM5-15B-A2.5B-DSpark.gguf` and build the 2-bit `head_proxy` from the target's `output.weight`
+    /// (supports Q8_0 fast path and all other 25 GGML quant types).
+    bool open(const std::string& gguf_path, const void* target_output, int vocab, int max_ctx, std::string& err,
+              uint32_t target_output_type = 8, size_t target_output_row_bytes = 0);
     void close();
 
     bool ready() const { return ready_; }
@@ -53,12 +55,14 @@ public:
     void commit_context(const float* const taps[5], int n_toks, int pos0, void* stream);
 
     /// Draft `n_drafts` (`1..7`) tokens starting at `pos0` given `anchor_tok`.
-    /// `target_tok_embd_q8`: Q8_0 `[vocab, 2048]` (device or mapped pinned host UVA pointer).
-    /// `target_output_q8`: Q8_0 `[vocab, 2048]` (device pointer).
+    /// `target_tok_embd`: `[vocab, 2048]` in `target_embd_type` (device or mapped pinned host UVA pointer).
+    /// `target_output`: `[vocab, 2048]` in `target_output_type` (device pointer).
     /// Writes `h_drafts_out[0..n_drafts-1]` and optional `h_confs_out[0..n_drafts-1]` to host.
     void draft_block(int32_t anchor_tok, int pos0, int n_drafts,
-                     const void* target_tok_embd_q8, const void* target_output_q8,
-                     int32_t* h_drafts_out, float* h_confs_out, void* stream);
+                     const void* target_tok_embd, const void* target_output,
+                     int32_t* h_drafts_out, float* h_confs_out, void* stream,
+                     uint32_t target_embd_type = 8, size_t target_embd_row_bytes = 0,
+                     uint32_t target_output_type = 8, size_t target_output_row_bytes = 0);
 
 private:
     struct Impl;

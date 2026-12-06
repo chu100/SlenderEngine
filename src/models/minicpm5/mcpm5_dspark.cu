@@ -1,11 +1,11 @@
 // Queue 2 Wave 2A-3: MiniCPM5-15B-A2.5B DSpark speculative drafter — 100% sm_89 + sm_120 portable CUDA, 0-spill.
 
 #include "mcpm5_dspark.hpp"
+#include "mcpm5_kernels.hpp"
 #include "memory/detail.hpp"
 
 #include <strata/artifact/gguf_reader.hpp>
 
-#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -39,13 +39,7 @@ namespace {
 constexpr int kLayers = 5;
 constexpr int kNumTaps = Mcpm5Dspark::kNumTaps;       // 5
 constexpr int kMaxBlock = 8;                          // supports sample_from_anchor=true (<=7) & false (<=8) + commit chunk 8
-constexpr int kNE = 2048;
 constexpr int kEncIn = kNumTaps * kNE;                // 10240
-constexpr int kNH = 32;
-constexpr int kNKVH = 2;
-constexpr int kHD = 128;
-constexpr int kNQ = kNH * kHD;                        // 4096
-constexpr int kNKV = kNKVH * kHD;                     // 256
 constexpr int kNFF = 8192;
 constexpr int kRank = 256;
 constexpr int kConfIn = kNE + kRank;                  // 2304
@@ -246,6 +240,17 @@ __global__ void ds_embed_block_q8_kernel(const uint8_t* __restrict__ emb_q8,
     const Q8_0Blk* blk = (const Q8_0Blk*) (emb_q8 + (size_t) tok * kNb * sizeof(Q8_0Blk)) + b;
     const float sc = __half2float(blk->d) * (embd_scale > 0.0f ? embd_scale : 1.0f);
     out_x[(size_t) row * kNE + b * 32 + lane] = sc * (float) blk->qs[lane];
+}
+
+__global__ void ds_fill_block_toks_kernel(const int32_t* __restrict__ anchor_tok_d,
+                                          int32_t mask_tok, int32_t* __restrict__ out_toks, int n_block) {
+    const int i = threadIdx.x;
+    if (i < n_block) out_toks[i] = (i == 0) ? *anchor_tok_d : mask_tok;
+}
+
+__global__ void ds_scale_f32_kernel(float* __restrict__ x, float scale, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) x[i] *= scale;
 }
 
 // Fused RMSNorm -> optional F32 + optional Q8_1 for `ncols` rows of width `kNE`.
@@ -716,6 +721,52 @@ __global__ void ds_build_head_proxy_kernel(const uint8_t* __restrict__ head_q8,
     }
 }
 
+// Build 2-bit `head_proxy` rows [row0 .. row0 + n_rows - 1] from dequantized FP32 rows (any GGML quant type!).
+// Grid: (n_rows), Block: 256 (8 warps; each warp handles 2 of the 16 128-elem blocks).
+__global__ void ds_build_head_proxy_f32_kernel(const float* __restrict__ head_f32,
+                                               __half* __restrict__ proxy_d2,
+                                               uint2* __restrict__ proxy_codes,
+                                               int row0, int n_rows) {
+    const int lr = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lr >= n_rows) return;
+    const int row = row0 + lr;
+
+    const float* rf = head_f32 + (size_t) lr * kNE;
+    for (int b = warp; b < kProxyBlocks; b += 8) {
+        const float* blk = rf + b * 128;
+        const float v0 = blk[0 * 32 + lane];
+        const float v1 = blk[1 * 32 + lane];
+        const float v2 = blk[2 * 32 + lane];
+        const float v3 = blk[3 * 32 + lane];
+        float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        for (int off = 16; off; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+
+        const float d2 = amax * (1.0f / 3.0f);
+        const float inv = d2 > 0.0f ? (1.0f / d2) : 0.0f;
+        if (lane == 0) proxy_d2[(size_t) row * kProxyBlocks + b] = __float2half_rn(d2);
+
+        uint2* dst_u2 = proxy_codes + (size_t) row * kProxyRowU2 + b * 4;
+        const int shift = 2 * (lane & 15);
+        auto pack_sub = [&](float v, int sub) {
+            const float x = v * inv;
+            const uint32_t c = (x < -2.0f) ? 0u : (x < 0.0f ? 1u : (x < 2.0f ? 2u : 3u));
+            uint32_t bits = c << shift;
+            bits |= __shfl_xor_sync(0xFFFFFFFFu, bits, 1);
+            bits |= __shfl_xor_sync(0xFFFFFFFFu, bits, 2);
+            bits |= __shfl_xor_sync(0xFFFFFFFFu, bits, 4);
+            bits |= __shfl_xor_sync(0xFFFFFFFFu, bits, 8);
+            const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, bits, 16);
+            if (lane == 0) dst_u2[sub] = make_uint2(bits, w1);
+        };
+        pack_sub(v0, 0);
+        pack_sub(v1, 1);
+        pack_sub(v2, 2);
+        pack_sub(v3, 3);
+    }
+}
+
 // Batched 1-pass 2-bit `head_proxy` screen: scans `67.7 MiB` head_proxy ONCE across ALL `n_drafts` (1..7) rows,
 // emitting FP16 `out_base[n_drafts][n_vocab]` (~1.74 MiB).
 // Grid: 256 blocks, Block: 256 (8 warps).
@@ -807,7 +858,7 @@ __global__ void ds_markov_prep_q8_kernel(const float* __restrict__ h_i,
     const int warp = tid >> 5, lane = tid & 31;
     const int prev = *prev_tok_d;
     const uint16_t* w1_row = markov_w1 + (size_t) prev * kRank;
-    const float w1_val = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&w1_row[tid]));
+    const float w1_val = __uint_as_float(static_cast<uint32_t>(w1_row[tid]) << 16);
     out_w1_f32[tid] = w1_val;
     ds_warp_store_q8_1(w1_val, out_w1_q8 + warp, lane);
 
@@ -1037,6 +1088,138 @@ __global__ void ds_rescore_q8_markov_kernel(const uint8_t* __restrict__ head_q8,
     }
 }
 
+// Fused per-draft screen over FP32 base logits (used by exact-head debug path for non-Q8_0 output.weight).
+__global__ void ds_markov_screen_nvfp4_f32base_kernel(const float* __restrict__ base_i,
+                                                      const NvFp4Blk* __restrict__ w2, float w2_scale,
+                                                      const float* __restrict__ w2_bias,
+                                                      const Q8_1Blk* __restrict__ w1_q8,
+                                                      int32_t* __restrict__ cand_ids, int n_vocab) {
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int sub_row = lane >> 3;
+    const int sub_lane = lane & 7;
+    const int kbx = sub_lane >> 1;
+    const int iqs = 4 * (sub_lane & 1);
+
+    constexpr int kW1Words = (kRank / 32) * 9;
+    __shared__ uint32_t sh_w1_raw[kW1Words];
+    const uint32_t* src = (const uint32_t*) w1_q8;
+    if (tid < kW1Words) sh_w1_raw[tid] = src[tid];
+    __syncthreads();
+    const Q8_1Blk* sh_w1 = (const Q8_1Blk*) sh_w1_raw;
+
+    float best_val = -1e30f;
+    int best_id = 0;
+
+    for (int base_row = bid + warp * 4 * kScreenChunks; base_row < n_vocab; base_row += kScreenChunks * 32) {
+        const int row = base_row + sub_row * kScreenChunks;
+        float part = 0.0f;
+        if (row < n_vocab) {
+            const NvFp4Blk* wr = w2 + (size_t) row * 4;
+            const Q8_1Blk* bq0 = sh_w1 + kbx * 2;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int iqs0 = iqs + 2 * i, iqs1 = iqs0 + 1, is = iqs0 >> 1;
+                const int2 v0 = ds_kv_expand(*(const int*) (wr[kbx].qs + 4 * iqs0));
+                const int2 v1 = ds_kv_expand(*(const int*) (wr[kbx].qs + 4 * iqs1));
+                const float sc = ds_ue4m3_half(wr[kbx].d[is]);
+                const Q8_1Blk* bq8 = bq0 + (is >> 1);
+                const int i8 = (is & 1) << 2;
+                int sumi = MCPM5_DS_DP4A(v0.x, *(const int*) (bq8->qs + 4 * (i8 + 0)), 0);
+                sumi = MCPM5_DS_DP4A(v0.y, *(const int*) (bq8->qs + 4 * (i8 + 2)), sumi);
+                sumi = MCPM5_DS_DP4A(v1.x, *(const int*) (bq8->qs + 4 * (i8 + 1)), sumi);
+                sumi = MCPM5_DS_DP4A(v1.y, *(const int*) (bq8->qs + 4 * (i8 + 3)), sumi);
+                part += sc * __low2float(*reinterpret_cast<const half2*>(&bq8->d)) * (float) sumi;
+            }
+        }
+        part += __shfl_xor_sync(0xFFFFFFFFu, part, 4);
+        part += __shfl_xor_sync(0xFFFFFFFFu, part, 2);
+        part += __shfl_xor_sync(0xFFFFFFFFu, part, 1);
+        if (sub_lane == 0 && row < n_vocab) {
+            const float score = base_i[row] + part * w2_scale + (w2_bias ? w2_bias[row] : 0.0f);
+            if (score > best_val) { best_val = score; best_id = row; }
+        }
+    }
+
+    __shared__ float sh_bv[32];
+    __shared__ int32_t sh_bi[32];
+    if (sub_lane == 0) {
+        sh_bv[warp * 4 + sub_row] = best_val;
+        sh_bi[warp * 4 + sub_row] = best_id;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float v = sh_bv[lane];
+        int id = sh_bi[lane];
+        for (int off = 16; off; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+            const int oid = __shfl_xor_sync(0xFFFFFFFFu, id, off);
+            if (ov > v) { v = ov; id = oid; }
+        }
+        if (lane == 0) cand_ids[bid] = id;
+    }
+}
+
+// Exact FP32-dequantized `output.weight` rows + exact NVFP4 `markov_w2` rescore of top-128 candidates.
+// Grid: 1, Block: 256 (8 warps, 16 candidates/warp).
+__global__ void ds_rescore_f32_markov_kernel(const float* __restrict__ cand_rows_f32,
+                                             const float* __restrict__ h_i,
+                                             const NvFp4Blk* __restrict__ w2, float w2_scale,
+                                             const float* __restrict__ w2_bias,
+                                             const float* __restrict__ w1_f32,
+                                             const int32_t* __restrict__ cand_ids,
+                                             float softcap, bool write_softmax_conf,
+                                             int32_t* __restrict__ out_tok,
+                                             float* __restrict__ out_conf) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int sub = lane >> 3, j = lane & 7;
+
+    __shared__ float sh_h[kNE];
+    __shared__ float sh_w1[kRank];
+    __shared__ float sh_logits[kScreenTopK];
+    __shared__ int32_t sh_ids[kScreenTopK];
+
+    for (int k = tid; k < kNE; k += 256) sh_h[k] = h_i[k];
+    sh_w1[tid] = w1_f32[tid];
+    __syncthreads();
+
+    for (int ci = warp; ci < kScreenTopK; ci += 8) {
+        const int id = cand_ids[ci];
+        if (lane == 0) sh_ids[ci] = id;
+        const float* wr = cand_rows_f32 + (size_t) ci * kNE;
+        float sum = 0.0f;
+        for (int k = lane; k < kNE; k += 32) sum = fmaf(wr[k], sh_h[k], sum);
+        const NvFp4Blk* mr = w2 + (size_t) id * 4;
+        float mdot = 0.0f;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const float sc = ds_ue4m3_half(mr[b].d[sub]);
+            const uint8_t cb = mr[b].qs[sub * 8 + j];
+            mdot += sc * ((float) kDsFp4Tab[cb & 0x0Fu] * sh_w1[b * 64 + sub * 16 + j] +
+                          (float) kDsFp4Tab[cb >> 4] * sh_w1[b * 64 + sub * 16 + 8 + j]);
+        }
+        float tot = ds_warp_sum(sum) + ds_warp_sum(mdot) * w2_scale + (w2_bias ? w2_bias[id] : 0.0f);
+        if (softcap > 0.0f) tot = softcap * tanhf(tot / softcap);
+        if (lane == 0) sh_logits[ci] = tot;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float mx = sh_logits[0];
+        int bi = sh_ids[0];
+        for (int i = 1; i < kScreenTopK; ++i) {
+            if (sh_logits[i] > mx) { mx = sh_logits[i]; bi = sh_ids[i]; }
+        }
+        *out_tok = bi;
+        if (write_softmax_conf && out_conf != nullptr) {
+            float z = 0.0f;
+            for (int i = 0; i < kScreenTopK; ++i) z += expf(sh_logits[i] - mx);
+            *out_conf = 1.0f / fmaxf(z, 1.0f);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Self-contained CPU conversion & NVFP4 quantization helpers (zero cross-model dependency!)
 // ---------------------------------------------------------------------------------------------------------------
@@ -1161,7 +1344,7 @@ float* upload_tensor_as_f32(const uint8_t* raw, uint32_t type, size_t n, size_t&
 
 NvFp4Mat upload_tensor_as_nvfp4(const uint8_t* raw, uint32_t type, int n_out, int n_in, size_t& vram_acc) {
     const size_t total = (size_t) n_out * (size_t) n_in;
-    const unsigned nthr = std::min<unsigned>(16, std::max<unsigned>(1, std::thread::hardware_concurrency()));
+    const unsigned nthr = (std::min)(16u, (std::max)(1u, std::thread::hardware_concurrency()));
 
     // Pass 1: parallel per-matrix amax
     std::vector<float> amax_t(nthr, 0.0f);
@@ -1324,6 +1507,9 @@ struct Mcpm5Dspark::Impl {
     float* d_w1_f32 = nullptr;         // [kRank]
     Q8_1Blk* d_w1_q8 = nullptr;        // [kRank / 32]
     int32_t* d_cands = nullptr;        // [kScreenTopK]
+    int32_t* d_block_toks = nullptr;   // [kMaxBlock] (used for non-Q8_0 embed_rows_any)
+    float* d_rescore_rows = nullptr;   // [kScreenTopK][kNE] (1.0 MiB, allocated only when target output != Q8_0)
+    float* d_exact_base_f32 = nullptr; // [vocab] (lazy, only when STRATA_MCPM5_DSPARK_EXACT_HEAD=1 and output != Q8_0)
     int32_t* d_pos0 = nullptr;         // [1]
     DraftOutPack* d_out_pack = nullptr;  // 64B device output pack (ids[8] + confs[8])
     DraftOutPack* h_out_pack = nullptr;  // 64B pinned host readback buffer
@@ -1333,21 +1519,26 @@ struct Mcpm5Dspark::Impl {
     cudaGraphExec_t draft_execs[kMaxDrafts + 1] = {};
     const void* graph_tok_embd[kMaxDrafts + 1] = {};
     const void* graph_output[kMaxDrafts + 1] = {};
+    uint32_t graph_embd_type[kMaxDrafts + 1] = {};
+    uint32_t graph_output_type[kMaxDrafts + 1] = {};
 };
 
 Mcpm5Dspark::Mcpm5Dspark() = default;
 Mcpm5Dspark::~Mcpm5Dspark() { close(); }
 
-bool Mcpm5Dspark::open(const std::string& gguf_path, const void* target_output_q8, int vocab, int max_ctx,
-                       std::string& err) {
+bool Mcpm5Dspark::open(const std::string& gguf_path, const void* target_output, int vocab, int max_ctx,
+                       std::string& err, uint32_t target_output_type, size_t target_output_row_bytes) {
     close();
-    if (target_output_q8 == nullptr) {
-        err = "Mcpm5Dspark: target_output_q8 is null";
+    if (target_output == nullptr) {
+        err = "Mcpm5Dspark: target_output is null";
         return false;
     }
     if (vocab <= 0) {
         err = "Mcpm5Dspark: invalid vocab size";
         return false;
+    }
+    if (target_output_row_bytes == 0 && target_output_type == 8) {
+        target_output_row_bytes = q8_0_row_bytes(kNE);
     }
 
     std::unique_ptr<strata::GgufModel> model;
@@ -1422,7 +1613,7 @@ bool Mcpm5Dspark::open(const std::string& gguf_path, const void* target_output_q
 
     impl_ = new Impl();
     impl_->vocab = vocab;
-    impl_->cap = std::min<int>(std::max<int>(max_ctx, 2048), 65536) + 16;
+    impl_->cap = (std::min)((std::max)(max_ctx, 2048), 65536) + 16;
     if (const strata::MetaValue* v = meta.get("dflash.attention.layer_norm_rms_epsilon")) {
         if (v->is_num() && v->num() > 0.0) impl_->eps = (float) v->num();
     }
@@ -1585,15 +1776,31 @@ bool Mcpm5Dspark::open(const std::string& gguf_path, const void* target_output_q
         vram_bytes_ += 2 * (kv_q + kv_s);
     }
 
-    // 4. Build planar 8-byte aligned 2-bit `head_proxy` on GPU from target Q8_0 `output.weight` (~67.73 MiB VRAM)
+    // 4. Build planar 8-byte aligned 2-bit `head_proxy` on GPU from target `output.weight` (~67.73 MiB VRAM)
     {
         const size_t db = (size_t) vocab * kProxyBlocks * sizeof(__half);
         const size_t cb = (size_t) vocab * kProxyRowU2 * sizeof(uint2);
         CK(cudaMalloc((void**) &impl_->d_head_proxy_d2, db));
         CK(cudaMalloc((void**) &impl_->d_head_proxy_codes, cb));
         vram_bytes_ += db + cb;
-        ds_build_head_proxy_kernel<<<(unsigned) vocab, 256, 0, nullptr>>>(
-            (const uint8_t*) target_output_q8, impl_->d_head_proxy_d2, impl_->d_head_proxy_codes, vocab);
+        if (target_output_type == 8) {
+            ds_build_head_proxy_kernel<<<(unsigned) vocab, 256, 0, nullptr>>>(
+                (const uint8_t*) target_output, impl_->d_head_proxy_d2, impl_->d_head_proxy_codes, vocab);
+        } else {
+            constexpr int kChunkRows = 1024;
+            float* tmp_f32 = nullptr;
+            CK(cudaMalloc((void**) &tmp_f32, (size_t) kChunkRows * kNE * sizeof(float)));
+            const uint8_t* src_base = (const uint8_t*) target_output;
+            for (int r0 = 0; r0 < vocab; r0 += kChunkRows) {
+                const int nr = (vocab - r0 < kChunkRows) ? (vocab - r0) : kChunkRows;
+                dequant_to_f32_any(target_output_type, src_base + (size_t) r0 * target_output_row_bytes,
+                                   (int64_t) nr * kNE, tmp_f32, nullptr);
+                ds_build_head_proxy_f32_kernel<<<(unsigned) nr, 256, 0, nullptr>>>(
+                    tmp_f32, impl_->d_head_proxy_d2, impl_->d_head_proxy_codes, r0, nr);
+            }
+            CK(cudaStreamSynchronize(nullptr));
+            cudaFree(tmp_f32);
+        }
     }
 
     // 5. Runtime scratch buffers (~5.6 MiB total)
@@ -1625,11 +1832,17 @@ bool Mcpm5Dspark::open(const std::string& gguf_path, const void* target_output_q
     CK(cudaMalloc((void**) &impl_->d_w1_q8, w1_q8_b));
     CK(cudaMalloc((void**) &impl_->d_base_approx, base_b));
     CK(cudaMalloc((void**) &impl_->d_cands, sizeof(int32_t) * kScreenTopK));
+    CK(cudaMalloc((void**) &impl_->d_block_toks, sizeof(int32_t) * kMaxBlock));
     CK(cudaMalloc((void**) &impl_->d_pos0, sizeof(int32_t)));
     CK(cudaMalloc((void**) &impl_->d_out_pack, sizeof(DraftOutPack)));
     CK(cudaHostAlloc((void**) &impl_->h_out_pack, sizeof(DraftOutPack), cudaHostAllocPortable));
     vram_bytes_ += fc_xq_b + xq_b + h_q8_b + w1_q8_b + base_b +
-                   sizeof(int32_t) * (kScreenTopK + 1) + sizeof(DraftOutPack);
+                   sizeof(int32_t) * (kScreenTopK + kMaxBlock + 1) + sizeof(DraftOutPack);
+    if (target_output_type != 8) {
+        const size_t rescore_b = (size_t) kScreenTopK * kNE * sizeof(float);
+        CK(cudaMalloc((void**) &impl_->d_rescore_rows, rescore_b));
+        vram_bytes_ += rescore_b;
+    }
     host_bytes_ += sizeof(DraftOutPack);
 
     CK(cudaGetLastError());
@@ -1670,7 +1883,8 @@ void Mcpm5Dspark::close() {
     cf(impl_->d_g); cf(impl_->d_u); cf(impl_->d_xq);
     cf(impl_->d_attn_partial); cf(impl_->d_base_approx);
     cf(impl_->d_w1_f32); cf(impl_->d_w1_q8);
-    cf(impl_->d_cands); cf(impl_->d_pos0); cf(impl_->d_out_pack);
+    cf(impl_->d_cands); cf(impl_->d_block_toks); cf(impl_->d_rescore_rows); cf(impl_->d_exact_base_f32);
+    cf(impl_->d_pos0); cf(impl_->d_out_pack);
     if (impl_->h_out_pack) cudaFreeHost(impl_->h_out_pack);
 
     for (int i = 0; i <= kMaxDrafts; ++i) {
@@ -1698,7 +1912,7 @@ void Mcpm5Dspark::commit_context(const float* const taps[5], int n_toks, int pos
     if (!ready_ || n_toks <= 0) return;
     cudaStream_t s = (cudaStream_t) stream;
     for (int off = 0; off < n_toks; off += kMaxBlock) {
-        const int m = std::min(kMaxBlock, n_toks - off);
+        const int m = (std::min)(kMaxBlock, n_toks - off);
         const float* t0 = taps[0] + (size_t) off * kNE;
         const float* t1 = taps[1] + (size_t) off * kNE;
         const float* t2 = taps[2] + (size_t) off * kNE;
@@ -1725,16 +1939,26 @@ void Mcpm5Dspark::commit_context(const float* const taps[5], int n_toks, int pos
 }
 
 void Mcpm5Dspark::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
-                              const void* target_tok_embd_q8, const void* target_output_q8,
-                              int32_t* h_drafts_out, float* h_confs_out, void* stream) {
+                              const void* target_tok_embd, const void* target_output,
+                              int32_t* h_drafts_out, float* h_confs_out, void* stream,
+                              uint32_t target_embd_type, size_t target_embd_row_bytes,
+                              uint32_t target_output_type, size_t target_output_row_bytes) {
     if (!ready_ || n_drafts <= 0) return;
-    const int max_allowed = sample_from_anchor_ ? std::min(kMaxDrafts, block_size_) : std::min(kMaxDrafts, block_size_ - 1);
+    const int max_allowed = sample_from_anchor_ ? (std::min)(kMaxDrafts, block_size_) : (std::min)(kMaxDrafts, block_size_ - 1);
     if (n_drafts > max_allowed) n_drafts = max_allowed;
     if (n_drafts <= 0) return;
     cudaStream_t s = (cudaStream_t) stream;
+    if (target_embd_row_bytes == 0 && target_embd_type == 8) target_embd_row_bytes = q8_0_row_bytes(kNE);
+    if (target_output_row_bytes == 0 && target_output_type == 8) target_output_row_bytes = q8_0_row_bytes(kNE);
 
     static const bool exact_head = std::getenv("STRATA_MCPM5_DSPARK_EXACT_HEAD") != nullptr;
     static const bool no_graph = std::getenv("STRATA_MCPM5_DSPARK_NO_GRAPH") != nullptr;
+    if (exact_head && target_output_type != 8 && impl_->d_exact_base_f32 == nullptr) {
+        CK(cudaMalloc((void**) &impl_->d_exact_base_f32, (size_t) impl_->vocab * sizeof(float)));
+    }
+    if (target_output_type != 8 && impl_->d_rescore_rows == nullptr) {
+        CK(cudaMalloc((void**) &impl_->d_rescore_rows, (size_t) kScreenTopK * kNE * sizeof(float)));
+    }
 
     // Upload per-step scalar inputs (`anchor_tok` -> d_out_pack->ids[0], `pos0` -> d_pos0) outside the captured graph.
     CK(cudaMemcpyAsync(&impl_->d_out_pack->ids[0], &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, s));
@@ -1748,9 +1972,21 @@ void Mcpm5Dspark::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
 
     auto run_body = [&]() {
         // 1. Embed block rows: row 0 = embed(anchor_tok), rows 1..n_block-1 = embed(mask_token_id)
-        ds_embed_block_q8_kernel<<<dim3(kNE / 32, (unsigned) n_block), 32, 0, s>>>(
-            (const uint8_t*) target_tok_embd_q8, &impl_->d_out_pack->ids[0],
-            mask_token_id_, impl_->embd_scale, impl_->d_x, n_block);
+        if (target_embd_type == 8) {
+            ds_embed_block_q8_kernel<<<dim3(kNE / 32, (unsigned) n_block), 32, 0, s>>>(
+                (const uint8_t*) target_tok_embd, &impl_->d_out_pack->ids[0],
+                mask_token_id_, impl_->embd_scale, impl_->d_x, n_block);
+        } else {
+            ds_fill_block_toks_kernel<<<1, 32, 0, s>>>(&impl_->d_out_pack->ids[0], mask_token_id_,
+                                                       impl_->d_block_toks, n_block);
+            embed_rows_any(target_embd_type, target_embd_row_bytes, target_tok_embd,
+                           impl_->d_block_toks, impl_->d_x, n_block, kNE, s);
+            if (impl_->embd_scale > 0.0f) {
+                const int n_elem = n_block * kNE;
+                ds_scale_f32_kernel<<<(unsigned) ((n_elem + 255) / 256), 256, 0, s>>>(
+                    impl_->d_x, impl_->embd_scale, n_elem);
+            }
+        }
 
         // 2. Run 5 DFlash full-attention layers across all `n_block` rows
         for (int l = 0; l < kLayers; ++l) {
@@ -1807,10 +2043,20 @@ void Mcpm5Dspark::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
                 impl_->d_w1_f32, impl_->d_w1_q8, &impl_->d_out_pack->confs[i]);
 
             if (exact_head) {
-                ds_exact_screen_q8_markov_kernel<<<kScreenChunks, 256, 0, s>>>(
-                    (const uint8_t*) target_output_q8, h_i,
-                    (const NvFp4Blk*) impl_->markov_w2.dev, impl_->markov_w2.scale, impl_->d_markov_w2_b,
-                    impl_->d_w1_f32, impl_->d_cands, impl_->vocab);
+                if (target_output_type == 8) {
+                    ds_exact_screen_q8_markov_kernel<<<kScreenChunks, 256, 0, s>>>(
+                        (const uint8_t*) target_output, h_i,
+                        (const NvFp4Blk*) impl_->markov_w2.dev, impl_->markov_w2.scale, impl_->d_markov_w2_b,
+                        impl_->d_w1_f32, impl_->d_cands, impl_->vocab);
+                } else {
+                    gemv_any_multi(target_output_type, target_output, target_output_row_bytes,
+                                   impl_->d_h_q8 + (size_t) i * (kNE / 32), h_i,
+                                   impl_->d_exact_base_f32, impl_->vocab, kNE, 1, s);
+                    ds_markov_screen_nvfp4_f32base_kernel<<<kScreenChunks, 256, 0, s>>>(
+                        impl_->d_exact_base_f32,
+                        (const NvFp4Blk*) impl_->markov_w2.dev, impl_->markov_w2.scale, impl_->d_markov_w2_b,
+                        impl_->d_w1_q8, impl_->d_cands, impl_->vocab);
+                }
             } else {
                 ds_markov_screen_nvfp4_kernel<<<kScreenChunks, 256, 0, s>>>(
                     impl_->d_base_approx + (size_t) i * impl_->vocab,
@@ -1818,17 +2064,28 @@ void Mcpm5Dspark::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
                     impl_->d_w1_q8, impl_->d_cands, impl_->vocab);
             }
 
-            ds_rescore_q8_markov_kernel<<<1, 256, 0, s>>>(
-                (const uint8_t*) target_output_q8, h_i,
-                (const NvFp4Blk*) impl_->markov_w2.dev, impl_->markov_w2.scale, impl_->d_markov_w2_b,
-                impl_->d_w1_f32, impl_->d_cands, impl_->softcap, write_softmax_conf,
-                &impl_->d_out_pack->ids[i + 1], &impl_->d_out_pack->confs[i]);
+            if (target_output_type == 8) {
+                ds_rescore_q8_markov_kernel<<<1, 256, 0, s>>>(
+                    (const uint8_t*) target_output, h_i,
+                    (const NvFp4Blk*) impl_->markov_w2.dev, impl_->markov_w2.scale, impl_->d_markov_w2_b,
+                    impl_->d_w1_f32, impl_->d_cands, impl_->softcap, write_softmax_conf,
+                    &impl_->d_out_pack->ids[i + 1], &impl_->d_out_pack->confs[i]);
+            } else {
+                embed_rows_any(target_output_type, target_output_row_bytes, target_output,
+                               impl_->d_cands, impl_->d_rescore_rows, kScreenTopK, kNE, s);
+                ds_rescore_f32_markov_kernel<<<1, 256, 0, s>>>(
+                    impl_->d_rescore_rows, h_i,
+                    (const NvFp4Blk*) impl_->markov_w2.dev, impl_->markov_w2.scale, impl_->d_markov_w2_b,
+                    impl_->d_w1_f32, impl_->d_cands, impl_->softcap, write_softmax_conf,
+                    &impl_->d_out_pack->ids[i + 1], &impl_->d_out_pack->confs[i]);
+            }
         }
     };
 
     if (!no_graph) {
         if (impl_->draft_execs[n_drafts] != nullptr &&
-            (impl_->graph_tok_embd[n_drafts] != target_tok_embd_q8 || impl_->graph_output[n_drafts] != target_output_q8)) {
+            (impl_->graph_tok_embd[n_drafts] != target_tok_embd || impl_->graph_output[n_drafts] != target_output ||
+             impl_->graph_embd_type[n_drafts] != target_embd_type || impl_->graph_output_type[n_drafts] != target_output_type)) {
             cudaGraphExecDestroy(impl_->draft_execs[n_drafts]);
             cudaGraphDestroy(impl_->draft_graphs[n_drafts]);
             impl_->draft_execs[n_drafts] = nullptr;
@@ -1843,8 +2100,10 @@ void Mcpm5Dspark::draft_block(int32_t anchor_tok, int pos0, int n_drafts,
                     if (cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0) == cudaSuccess && ex != nullptr) {
                         impl_->draft_graphs[n_drafts] = g;
                         impl_->draft_execs[n_drafts] = ex;
-                        impl_->graph_tok_embd[n_drafts] = target_tok_embd_q8;
-                        impl_->graph_output[n_drafts] = target_output_q8;
+                        impl_->graph_tok_embd[n_drafts] = target_tok_embd;
+                        impl_->graph_output[n_drafts] = target_output;
+                        impl_->graph_embd_type[n_drafts] = target_embd_type;
+                        impl_->graph_output_type[n_drafts] = target_output_type;
                     } else {
                         cudaGraphDestroy(g);
                     }

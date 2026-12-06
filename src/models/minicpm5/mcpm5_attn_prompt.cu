@@ -29,7 +29,7 @@ constexpr int kStages = 3;                      // 3-stage raw Q8_0 cp.async pip
 constexpr int kQ8HeadB = kKvHeadBytes;          // 136 B per KV head (8x16B + 1x8B)
 constexpr int kQ8RowB = kKvRowBytes;            // 272 B per KV row (17x16B exact)
 constexpr int kQ8PadB = 144;                    // 16B-aligned SMEM stride per head (>= 136 + 8)
-constexpr float kLog2e = 1.4426950408889634f;
+[[maybe_unused]] constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kInvSqrtHd = 0.08838834764831844f;  // 1 / sqrt(128)
 
 static_assert(kQPerKV == 16 && kHD == 128 && kNH == 32 && kNKVH == 2, "MiniCPM5 geometry");
@@ -473,12 +473,172 @@ __global__ void mcpm5_attn_prompt_q8_kernel(const float*, const uint8_t*, const 
 
 #endif
 
+// ---------------------------------------------------------------------------------------------------------------
+// Portable SIMT Causal GQA 16:1 FlashAttention-2 over Q8_0 KV (sm_75 GTX 1650 / non-TC safe, 17 KiB static SMEM)
+// 1 CTA = 1 query position x 8 query heads sharing 1 KV head; 8 warps = 256 threads; 0 Tensor Core / cp.async ops.
+// ---------------------------------------------------------------------------------------------------------------
+constexpr int kSimtKeys = 32;
+
+__device__ __forceinline__ float simt_warp_sum_down(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ float simt_warp_sum_xor(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ float simt_warp_max_xor(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    return v;
+}
+
+__global__ void __launch_bounds__(kThreads, 2)
+mcpm5_attn_prompt_q8_simt_kernel(const float* __restrict__ q,
+                                 const uint8_t* __restrict__ k_cache,
+                                 const uint8_t* __restrict__ v_cache,
+                                 const float* __restrict__ gate,
+                                 float* __restrict__ out,
+                                 const int ncols,
+                                 const int64_t pos0) {
+    const int q_idx = ncols - 1 - static_cast<int>(blockIdx.x);
+    if (q_idx < 0 || q_idx >= ncols) return;
+    const int kvh = static_cast<int>(blockIdx.y);  // 0..1
+    const int hg = static_cast<int>(blockIdx.z);   // 0..1
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;  // 0..7
+    const int lane = tid & 31;  // 0..31
+    const int head = kvh * kQPerKV + hg * kHeadGroup + warp;
+
+    const int64_t q_pos = pos0 + static_cast<int64_t>(q_idx);
+    if (q_pos < 0) return;
+
+    __shared__ __half sh_k[kSimtKeys][kHD];
+    __shared__ __half sh_v[kSimtKeys][kHD];
+    __shared__ float sh_s[kWarps][kSimtKeys];
+
+    const size_t q_off = (static_cast<size_t>(q_idx) * kNH + head) * kHD + static_cast<size_t>(lane) * 4u;
+    const float4 qv = *reinterpret_cast<const float4*>(q + q_off);
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    const uint8_t* kc = k_cache + static_cast<size_t>(kvh) * kQ8HeadB;
+    const uint8_t* vc = v_cache + static_cast<size_t>(kvh) * kQ8HeadB;
+
+    const int j_load = tid >> 3;        // 0..31
+    const int col_load = (tid & 7) * 16;  // 0, 16, ..., 112
+    const int blk_load = col_load >> 5;   // 0..3
+    const int half_off = col_load & 16;   // 0 or 16
+
+    for (int64_t k0 = 0; k0 <= q_pos; k0 += kSimtKeys) {
+        const int64_t rem = q_pos + 1 - k0;
+        const int nt = (rem < kSimtKeys) ? static_cast<int>(rem) : kSimtKeys;
+
+        if (j_load < nt) {
+            const size_t row_off = static_cast<size_t>(k0 + j_load) * kQ8RowB + static_cast<size_t>(blk_load) * 34u;
+            // K unpack (16 int8 -> 8 half2)
+            {
+                const uint8_t* bp = kc + row_off;
+                const float sc = __half2float(__ldg(reinterpret_cast<const __half*>(bp)));
+                const uint16_t* q2 = reinterpret_cast<const uint16_t*>(bp + 2 + half_off);
+                __half2* dst = reinterpret_cast<__half2*>(&sh_k[j_load][col_load]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint16_t w = __ldg(q2 + i);
+                    const float a = static_cast<float>(static_cast<int8_t>(w & 0xFFu)) * sc;
+                    const float b = static_cast<float>(static_cast<int8_t>(w >> 8)) * sc;
+                    dst[i] = __floats2half2_rn(a, b);
+                }
+            }
+            // V unpack (16 int8 -> 8 half2)
+            {
+                const uint8_t* bp = vc + row_off;
+                const float sc = __half2float(__ldg(reinterpret_cast<const __half*>(bp)));
+                const uint16_t* q2 = reinterpret_cast<const uint16_t*>(bp + 2 + half_off);
+                __half2* dst = reinterpret_cast<__half2*>(&sh_v[j_load][col_load]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint16_t w = __ldg(q2 + i);
+                    const float a = static_cast<float>(static_cast<int8_t>(w & 0xFFu)) * sc;
+                    const float b = static_cast<float>(static_cast<int8_t>(w >> 8)) * sc;
+                    dst[i] = __floats2half2_rn(a, b);
+                }
+            }
+        }
+        __syncthreads();
+
+        // 1. Q * K scores for this warp's head
+        for (int j = 0; j < nt; ++j) {
+            const __half2* kp = reinterpret_cast<const __half2*>(&sh_k[j][lane * 4]);
+            const float2 k01 = __half22float2(kp[0]);
+            const float2 k23 = __half22float2(kp[1]);
+            const float dot = simt_warp_sum_down(
+                fmaf(qv.x, k01.x, fmaf(qv.y, k01.y, fmaf(qv.z, k23.x, qv.w * k23.y))));
+            if (lane == 0) sh_s[warp][j] = dot * kInvSqrtHd;
+        }
+        __syncwarp();
+
+        // 2. Online softmax over nt <= 32 keys (1 key per lane)
+        const float sc = (lane < nt) ? sh_s[warp][lane] : -INFINITY;
+        const float mx = fmaxf(m, simt_warp_max_xor(sc));
+        const float p = (lane < nt) ? expf(sc - mx) : 0.0f;
+        const float ps = simt_warp_sum_xor(p);
+        const float corr = (m > -1e29f) ? expf(m - mx) : 0.0f;
+        l = l * corr + ps;
+        m = mx;
+        o0 *= corr;
+        o1 *= corr;
+        o2 *= corr;
+        o3 *= corr;
+        sh_s[warp][lane] = p;
+        __syncwarp();
+
+        // 3. P * V accumulation
+        for (int j = 0; j < nt; ++j) {
+            const float pj = sh_s[warp][j];
+            const __half2* vp = reinterpret_cast<const __half2*>(&sh_v[j][lane * 4]);
+            const float2 v01 = __half22float2(vp[0]);
+            const float2 v23 = __half22float2(vp[1]);
+            o0 = fmaf(pj, v01.x, o0);
+            o1 = fmaf(pj, v01.y, o1);
+            o2 = fmaf(pj, v23.x, o2);
+            o3 = fmaf(pj, v23.y, o3);
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    o0 *= inv_l;
+    o1 *= inv_l;
+    o2 *= inv_l;
+    o3 *= inv_l;
+    if (gate != nullptr) {
+        const float4 gv = *reinterpret_cast<const float4*>(gate + q_off);
+        o0 *= 1.0f / (1.0f + expf(-gv.x));
+        o1 *= 1.0f / (1.0f + expf(-gv.y));
+        o2 *= 1.0f / (1.0f + expf(-gv.z));
+        o3 *= 1.0f / (1.0f + expf(-gv.w));
+    }
+    *reinterpret_cast<float4*>(out + q_off) = make_float4(o0, o1, o2, o3);
+}
+
 }  // namespace
 
 void mcpm5_attn_prompt_warmup() {
-    (void) cudaFuncSetAttribute(mcpm5_attn_prompt_q8_kernel,
-                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                static_cast<int>(sizeof(SmemQ8)));
+    if (mcpm5_device_has_sm80_tc()) {
+        (void) cudaFuncSetAttribute(mcpm5_attn_prompt_q8_kernel,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(sizeof(SmemQ8)));
+    } else {
+        cudaFuncAttributes attr{};
+        (void) cudaFuncGetAttributes(&attr, mcpm5_attn_prompt_q8_simt_kernel);
+    }
     (void) cudaGetLastError();
 }
 
@@ -486,6 +646,20 @@ void mcpm5_attn_prompt_q8_tc(const float* q, const void* k_cache, const void* v_
                              const float* gate, float* out,
                              int ncols, int64_t pos0, cudaStream_t s) {
     if (ncols <= 0) return;
+    if (!mcpm5_device_has_sm80_tc()) {
+        const dim3 grid(static_cast<unsigned>(ncols),
+                        static_cast<unsigned>(kNKVH),
+                        static_cast<unsigned>(kNumHeadGroups));
+        mcpm5_attn_prompt_q8_simt_kernel<<<grid, kThreads, 0, s>>>(
+            q,
+            static_cast<const uint8_t*>(k_cache),
+            static_cast<const uint8_t*>(v_cache),
+            gate,
+            out,
+            ncols,
+            pos0);
+        return;
+    }
     static std::atomic<bool> configured[64];
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 &&

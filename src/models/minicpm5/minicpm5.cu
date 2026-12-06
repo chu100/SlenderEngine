@@ -26,6 +26,10 @@
 
 #include <cuda_runtime.h>
 
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "../../../third_party/ggml/ggml-common.h"
+
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/ctx_bound.hpp"
@@ -47,7 +51,7 @@ public:
         return pool;
     }
 
-    int num_threads() const { return n_workers_; }
+    // num_threads() omitted (unused)
 
     void parallel_for(int count, const std::function<void(int, int)>& fn) {
         if (count <= 0) return;
@@ -73,7 +77,7 @@ private:
             const int v = std::atoi(env);
             if (v > 0) hw = (unsigned) v;
         }
-        n_workers_ = (int) std::min<unsigned>(hw, 32u);
+        n_workers_ = (int) (std::min)(hw, 32u);
         if (n_workers_ <= 1) return;
         workers_.reserve((size_t) n_workers_);
         for (int tid = 0; tid < n_workers_; ++tid) {
@@ -126,38 +130,272 @@ private:
 };
 
 // ---- scalar dequantization & dot products ------------------------------------------------------------------
-inline bool dequantize_row(uint32_t type, const uint8_t* src, float* out, int n) {
-    int el = 0, by = 0;
-    if (!strata::block_geometry(type, el, by) || (n % el) != 0) return false;
-    switch (type) {
-    case 0:  strata::dequantize_f32(src, out, n); return true;
-    case 1:  strata::dequantize_f16(src, out, n); return true;
-    case 30: strata::dequantize_bf16(src, out, n); return true;
-    default: break;
-    }
-    const int nb = n / el;
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* p = src + (size_t) b * (size_t) by;
-        float* y = out + (size_t) b * (size_t) el;
-        switch (type) {
-        case 2:  strata::dequantize_q4_0(p, y); break;
-        case 6:  strata::dequantize_q5_0(p, y); break;
-        case 7:  strata::dequantize_q5_1(p, y); break;
-        case 8:  strata::dequantize_q8_0(p, y); break;
-        case 11: strata::dequantize_q3_K(p, y); break;
-        case 12: strata::dequantize_q4_K(p, y); break;
-        case 13: strata::dequantize_q5_K(p, y); break;
-        case 14: strata::dequantize_q6_K(p, y); break;
-        case 20: strata::dequantize_iq4_nl(p, y); break;
-        case 23: strata::dequantize_iq4_xs(p, y); break;
-        case 42: strata::dequantize_q2_0(p, y); break;
-        default: return false;
-        }
-    }
-    return true;
+inline float e8m0_to_fp32_half_host(uint8_t x) {
+    const uint32_t bits = (x < 2) ? (0x00200000u << x) : (static_cast<uint32_t>(x - 1) << 23);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
 }
 
-inline float dot_row(uint32_t type, const uint8_t* row, const float* x, int n, float* scratch) {
+inline float ue4m3_to_fp32_half_host(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const int exp = (x >> 3) & 0xF;
+    const int man = x & 0x7;
+    const float raw = (exp == 0) ? std::ldexp((float) man, -9)
+                                 : std::ldexp(1.0f + (float) man / 8.0f, exp - 7);
+    return raw * 0.5f;
+}
+
+inline void dequantize_q4_1_host(const uint8_t* block, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const float m = strata::fp16_to_fp32(strata::read_u16(block + 2));
+    const uint8_t* qs = block + 4;
+    for (int j = 0; j < 16; ++j) {
+        out[j + 0]  = (float) (qs[j] & 0x0F) * d + m;
+        out[j + 16] = (float) (qs[j] >> 4)   * d + m;
+    }
+}
+
+inline void dequantize_q2_K_host(const uint8_t* block, float* out) {
+    const uint8_t* scales = block;
+    const uint8_t* q = block + 16;
+    const float d = strata::fp16_to_fp32(strata::read_u16(block + 80));
+    const float mn = strata::fp16_to_fp32(strata::read_u16(block + 82));
+    float* y = out;
+    int is = 0;
+    for (int n = 0; n < 256; n += 128) {
+        int shift = 0;
+        for (int j = 0; j < 4; ++j) {
+            uint8_t sc = scales[is++];
+            float dl = d * (float) (sc & 0x0F), ml = mn * (float) (sc >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl * (float) ((int8_t) ((q[l] >> shift) & 3)) - ml;
+            sc = scales[is++];
+            dl = d * (float) (sc & 0x0F);
+            ml = mn * (float) (sc >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl * (float) ((int8_t) ((q[l + 16] >> shift) & 3)) - ml;
+            shift += 2;
+        }
+        q += 32;
+    }
+}
+
+inline void dequantize_iq2_xxs_host(const uint8_t* block, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const uint8_t* qs = block + 2;
+    uint32_t aux32[2];
+    const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(aux32);
+    float* y = out;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        std::memcpy(aux32, qs + 8 * ib32, 8);
+        const float db = d * (0.5f + (float) (aux32[1] >> 28)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xxs_grid + aux8[l]);
+            const uint8_t signs = ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127u];
+            for (int j = 0; j < 8; ++j) {
+                y[j] = db * (float) grid[j] * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+    }
+}
+
+inline void dequantize_iq2_xs_host(const uint8_t* block, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const uint8_t* qs_raw = block + 2;
+    const uint8_t* scales = block + 66;
+    float* y = out;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const float db[2] = {
+            d * (0.5f + (float) (scales[ib32] & 0x0F)) * 0.25f,
+            d * (0.5f + (float) (scales[ib32] >> 4)) * 0.25f,
+        };
+        for (int l = 0; l < 4; ++l) {
+            const uint16_t q = strata::read_u16(qs_raw + 2 * (4 * ib32 + l));
+            const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xs_grid + (q & 511u));
+            const uint8_t signs = ksigns_iq2xs[q >> 9];
+            const float dl = db[l / 2];
+            for (int j = 0; j < 8; ++j) {
+                y[j] = dl * (float) grid[j] * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+    }
+}
+
+inline void dequantize_iq2_s_host(const uint8_t* block, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const uint8_t* qs = block + 2;
+    const uint8_t* signs = qs + 32;
+    const uint8_t* qh = block + 66;
+    const uint8_t* scales = block + 74;
+    float* y = out;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const float db[2] = {
+            d * (0.5f + (float) (scales[ib32] & 0x0F)) * 0.25f,
+            d * (0.5f + (float) (scales[ib32] >> 4)) * 0.25f,
+        };
+        for (int l = 0; l < 4; ++l) {
+            const float dl = db[l / 2];
+            const uint32_t idx = (uint32_t) qs[l] | (((uint32_t) qh[ib32] << (8 - 2 * l)) & 0x300u);
+            const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2s_grid + idx);
+            for (int j = 0; j < 8; ++j) {
+                y[j] = dl * (float) grid[j] * ((signs[l] & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+        qs += 4;
+        signs += 4;
+    }
+}
+
+inline void dequantize_iq3_xxs_host(const uint8_t* block, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const uint8_t* qs = block + 2;
+    const uint8_t* scales_and_signs = qs + 64;
+    float* y = out;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        uint32_t aux32 = 0;
+        std::memcpy(&aux32, scales_and_signs + 4 * ib32, 4);
+        const float db = d * (0.5f + (float) (aux32 >> 28)) * 0.5f;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+            const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(iq3xxs_grid + qs[2 * l + 0]);
+            const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(iq3xxs_grid + qs[2 * l + 1]);
+            for (int j = 0; j < 4; ++j) {
+                y[j + 0] = db * (float) grid1[j] * ((signs & kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+                y[j + 4] = db * (float) grid2[j] * ((signs & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+        qs += 8;
+    }
+}
+
+inline void dequantize_iq3_s_host(const uint8_t* block, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const uint8_t* qs = block + 2;
+    const uint8_t* qh = block + 66;
+    const uint8_t* signs = block + 74;
+    const uint8_t* scales = block + 106;
+    float* y = out;
+    for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+        const float db1 = d * (float) (1 + 2 * (scales[ib32 / 2] & 0x0F));
+        const float db2 = d * (float) (1 + 2 * (scales[ib32 / 2] >> 4));
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2 * l + 0] | (((uint32_t) qh[0] << (8 - 2 * l)) & 256u)));
+            const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2 * l + 1] | (((uint32_t) qh[0] << (7 - 2 * l)) & 256u)));
+            for (int j = 0; j < 4; ++j) {
+                y[j + 0] = db1 * (float) grid1[j] * ((signs[l] & kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+                y[j + 4] = db1 * (float) grid2[j] * ((signs[l] & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+        qs += 8;
+        signs += 4;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2 * l + 0] | (((uint32_t) qh[1] << (8 - 2 * l)) & 256u)));
+            const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2 * l + 1] | (((uint32_t) qh[1] << (7 - 2 * l)) & 256u)));
+            for (int j = 0; j < 4; ++j) {
+                y[j + 0] = db2 * (float) grid1[j] * ((signs[l] & kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+                y[j + 4] = db2 * (float) grid2[j] * ((signs[l] & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+            }
+            y += 8;
+        }
+        qh += 2;
+        qs += 8;
+        signs += 4;
+    }
+}
+
+inline void dequantize_iq1_s_host(const uint8_t* block, float* out) {
+    const float d = strata::fp16_to_fp32(strata::read_u16(block));
+    const uint8_t* qs = block + 2;
+    const uint8_t* qh_raw = block + 34;
+    float* y = out;
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint16_t qhi = strata::read_u16(qh_raw + 2 * ib);
+        const float dl = d * (float) (2 * ((qhi >> 12) & 7u) + 1);
+        const float delta = (qhi & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = (uint32_t) qs[l] | ((((uint32_t) qhi >> (3 * l)) & 7u) << 8);
+            const int8_t* grid = reinterpret_cast<const int8_t*>(iq1s_grid + idx);
+            for (int j = 0; j < 8; ++j) y[j] = dl * ((float) grid[j] + delta);
+            y += 8;
+        }
+        qs += 4;
+    }
+}
+
+inline void dequantize_iq1_m_host(const uint8_t* block, float* out) {
+    const uint8_t* qs = block;
+    const uint8_t* qh = block + 32;
+    const uint8_t* sc_raw = block + 48;
+    const uint16_t sc[4] = {
+        strata::read_u16(sc_raw + 0), strata::read_u16(sc_raw + 2),
+        strata::read_u16(sc_raw + 4), strata::read_u16(sc_raw + 6),
+    };
+    const uint16_t d_u16 = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
+                                       ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
+    const float d = strata::fp16_to_fp32(d_u16);
+    float* y = out;
+    for (int ib = 0; ib < 8; ++ib) {
+        const float dl1 = d * (float) (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 7u) + 1);
+        const float dl2 = d * (float) (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7u) + 1);
+        const uint16_t idx[4] = {
+            (uint16_t) (qs[0] | (((uint32_t) qh[0] << 8) & 0x700u)),
+            (uint16_t) (qs[1] | (((uint32_t) qh[0] << 4) & 0x700u)),
+            (uint16_t) (qs[2] | (((uint32_t) qh[1] << 8) & 0x700u)),
+            (uint16_t) (qs[3] | (((uint32_t) qh[1] << 4) & 0x700u)),
+        };
+        const float delta[4] = {
+            (qh[0] & 0x08u) ? -IQ1M_DELTA : IQ1M_DELTA,
+            (qh[0] & 0x80u) ? -IQ1M_DELTA : IQ1M_DELTA,
+            (qh[1] & 0x08u) ? -IQ1M_DELTA : IQ1M_DELTA,
+            (qh[1] & 0x80u) ? -IQ1M_DELTA : IQ1M_DELTA,
+        };
+        for (int l = 0; l < 2; ++l) {
+            const int8_t* grid = reinterpret_cast<const int8_t*>(iq1s_grid + idx[l]);
+            for (int j = 0; j < 8; ++j) y[j] = dl1 * ((float) grid[j] + delta[l]);
+            y += 8;
+        }
+        for (int l = 2; l < 4; ++l) {
+            const int8_t* grid = reinterpret_cast<const int8_t*>(iq1s_grid + idx[l]);
+            for (int j = 0; j < 8; ++j) y[j] = dl2 * ((float) grid[j] + delta[l]);
+            y += 8;
+        }
+        qs += 4;
+        qh += 2;
+    }
+}
+
+inline void dequantize_mxfp4_host(const uint8_t* block, float* out) {
+    const float d = e8m0_to_fp32_half_host(block[0]);
+    const uint8_t* qs = block + 1;
+    for (int j = 0; j < 16; ++j) {
+        out[j + 0]  = (float) kvalues_mxfp4[qs[j] & 0x0F] * d;
+        out[j + 16] = (float) kvalues_mxfp4[qs[j] >> 4]   * d;
+    }
+}
+
+inline void dequantize_nvfp4_host(const uint8_t* block, float* out) {
+    const uint8_t* d4 = block;
+    const uint8_t* qs = block + 4;
+    for (int s = 0; s < 4; ++s) {
+        const float d = ue4m3_to_fp32_half_host(d4[s]);
+        float* yb = out + s * 16;
+        const uint8_t* qb = qs + s * 8;
+        for (int j = 0; j < 8; ++j) {
+            yb[j + 0] = (float) kvalues_fp4[qb[j] & 0x0F] * d;
+            yb[j + 8] = (float) kvalues_fp4[qb[j] >> 4]   * d;
+        }
+    }
+}
+
+inline bool dequantize_row(uint32_t type, const uint8_t* src, float* out, int n) {
+    return dequantize_row_host(type, src, out, n);
+}
+
+inline float dot_row(uint32_t type, const uint8_t* row, const float* x, int n, float* scratch, bool& ok) {
     if (type == 8) {  // Q8_0 fast path (32 elems, 34 bytes: fp16 d + int8 qs[32])
         double acc = 0.0;
         const int nb = n / 32;
@@ -188,45 +426,62 @@ inline float dot_row(uint32_t type, const uint8_t* row, const float* x, int n, f
         for (int i = 0; i < n; ++i) acc += (double) strata::bf16_to_fp32(strata::read_u16(row + (size_t) i * 2)) * (double) x[i];
         return (float) acc;
     }
-    // Generic K-quant / I-quant fallback (Q4_K, Q6_K, Q5_K, Q4_0, Q5_0, etc.)
-    dequantize_row(type, row, scratch, n);
+    // Generic K-quant / I-quant / FP4 fallback
+    if (!dequantize_row(type, row, scratch, n)) {
+        ok = false;
+        return 0.0f;
+    }
     double acc = 0.0;
     for (int i = 0; i < n; ++i) acc += (double) scratch[i] * (double) x[i];
     return (float) acc;
 }
 
 /// Computes `y[0..out_dim-1] = W @ x[0..in_dim-1]` where W is stored row-major [out_dim][in_dim] (GGUF [in_dim, out_dim]).
-void matvec_raw(const uint8_t* w_data, uint32_t type, uint64_t row_bytes, int in_dim, int out_dim,
+bool matvec_raw(const uint8_t* w_data, uint32_t type, uint64_t row_bytes, int in_dim, int out_dim,
                 const float* x, float* y) {
+    std::atomic<bool> all_ok{true};
     if (out_dim >= 256) {
         HostPool::instance().parallel_for(out_dim, [&](int r0, int r1) {
             std::vector<float> scratch;
             if (type != 8 && type != 0 && type != 1 && type != 30) scratch.resize((size_t) in_dim);
+            bool local_ok = true;
             for (int r = r0; r < r1; ++r) {
-                y[r] = dot_row(type, w_data + (uint64_t) r * row_bytes, x, in_dim, scratch.data());
+                y[r] = dot_row(type, w_data + (uint64_t) r * row_bytes, x, in_dim, scratch.data(), local_ok);
             }
+            if (!local_ok) all_ok.store(false, std::memory_order_relaxed);
         });
     } else {
         std::vector<float> scratch;
         if (type != 8 && type != 0 && type != 1 && type != 30) scratch.resize((size_t) in_dim);
+        bool local_ok = true;
         for (int r = 0; r < out_dim; ++r) {
-            y[r] = dot_row(type, w_data + (uint64_t) r * row_bytes, x, in_dim, scratch.data());
+            y[r] = dot_row(type, w_data + (uint64_t) r * row_bytes, x, in_dim, scratch.data(), local_ok);
         }
+        if (!local_ok) all_ok.store(false, std::memory_order_relaxed);
     }
+    if (!all_ok.load(std::memory_order_relaxed)) {
+        std::fprintf(stderr, "minicpm5 host: unsupported quant type %u (in_dim=%d)\n", type, in_dim);
+        return false;
+    }
+    return true;
 }
 
-void matvec(const Mcpm5Tensor& w, const float* x, float* y) {
-    matvec_raw(w.data, w.type, w.row_bytes, (int) w.ne[0], (int) w.ne[1], x, y);
+bool matvec(const Mcpm5Tensor& w, const float* x, float* y) {
+    return matvec_raw(w.data, w.type, w.row_bytes, (int) w.ne[0], (int) w.ne[1], x, y);
 }
 
-void matvec_expert(const Mcpm5Tensor& w3d, int expert_id, const float* x, float* y) {
-    matvec_raw(w3d.expert_data(expert_id), w3d.type, w3d.row_bytes, (int) w3d.ne[0], (int) w3d.ne[1], x, y);
+bool matvec_expert(const Mcpm5Tensor& w3d, int expert_id, const float* x, float* y) {
+    return matvec_raw(w3d.expert_data(expert_id), w3d.type, w3d.row_bytes, (int) w3d.ne[0], (int) w3d.ne[1], x, y);
 }
 
-void read_f32_vec(const Mcpm5Tensor& t, std::vector<float>& out) {
+bool read_f32_vec(const Mcpm5Tensor& t, std::vector<float>& out) {
     const int n = (int) t.ne[0];
     out.resize((size_t) n);
-    dequantize_row(t.type, t.data, out.data(), n);
+    if (!dequantize_row(t.type, t.data, out.data(), n)) {
+        std::fprintf(stderr, "minicpm5 host: failed to dequantize 1D tensor type %u (n=%d)\n", t.type, n);
+        return false;
+    }
+    return true;
 }
 
 void rmsnorm(const float* x, const float* w, float* out, int n, float eps) {
@@ -264,12 +519,79 @@ void apply_rope_neox(float* vec, int n_heads, int head_dim, int n_rot, int pos, 
 
 }  // namespace
 
+// ---- Public host quant helpers -----------------------------------------------------------------------------
+
+bool quant_type_supported(uint32_t type) noexcept {
+    switch (type) {
+    case 0: case 1: case 2: case 3: case 6: case 7: case 8:
+    case 10: case 11: case 12: case 13: case 14:
+    case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29:
+    case 30: case 39: case 40: case 42:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool block_geometry_host(uint32_t type, int& elems, int& bytes) noexcept {
+    if (type == 19u) {  // GGML_TYPE_IQ1_S (block_iq1_s: 2 + 32 + 16 = 50 B, 256 elems)
+        elems = 256;
+        bytes = 50;
+        return true;
+    }
+    return strata::block_geometry(type, elems, bytes);
+}
+
+bool dequantize_row_host(uint32_t type, const uint8_t* src, float* out, int n) {
+    if (src == nullptr || out == nullptr || n < 0) return false;
+    if (n == 0) return true;
+    int el = 0, by = 0;
+    if (!block_geometry_host(type, el, by) || (n % el) != 0) return false;
+    switch (type) {
+    case 0:  strata::dequantize_f32(src, out, n); return true;
+    case 1:  strata::dequantize_f16(src, out, n); return true;
+    case 30: strata::dequantize_bf16(src, out, n); return true;
+    default: break;
+    }
+    const int nb = n / el;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = src + (size_t) b * (size_t) by;
+        float* y = out + (size_t) b * (size_t) el;
+        switch (type) {
+        case 2:  strata::dequantize_q4_0(p, y); break;
+        case 3:  dequantize_q4_1_host(p, y); break;
+        case 6:  strata::dequantize_q5_0(p, y); break;
+        case 7:  strata::dequantize_q5_1(p, y); break;
+        case 8:  strata::dequantize_q8_0(p, y); break;
+        case 10: dequantize_q2_K_host(p, y); break;
+        case 11: strata::dequantize_q3_K(p, y); break;
+        case 12: strata::dequantize_q4_K(p, y); break;
+        case 13: strata::dequantize_q5_K(p, y); break;
+        case 14: strata::dequantize_q6_K(p, y); break;
+        case 16: dequantize_iq2_xxs_host(p, y); break;
+        case 17: dequantize_iq2_xs_host(p, y); break;
+        case 18: dequantize_iq3_xxs_host(p, y); break;
+        case 19: dequantize_iq1_s_host(p, y); break;
+        case 20: strata::dequantize_iq4_nl(p, y); break;
+        case 21: dequantize_iq3_s_host(p, y); break;
+        case 22: dequantize_iq2_s_host(p, y); break;
+        case 23: strata::dequantize_iq4_xs(p, y); break;
+        case 29: dequantize_iq1_m_host(p, y); break;
+        case 39: dequantize_mxfp4_host(p, y); break;
+        case 40: dequantize_nvfp4_host(p, y); break;
+        case 42: strata::dequantize_q2_0(p, y); break;
+        default: return false;
+        }
+    }
+    return true;
+}
+
 // ---- Mcpm5HostState ----------------------------------------------------------------------------------------
 
 void Mcpm5HostState::init(const Mcpm5Hparams& hp, int max_context) {
     n_layer = hp.n_layer;
     kv_dim = hp.kv_dim();
-    max_ctx = std::max(1, max_context);
+    max_ctx = (std::max)(1, max_context);
     pos = 0;
     k_cache.assign((size_t) n_layer, std::vector<float>());
     v_cache.assign((size_t) n_layer, std::vector<float>());
@@ -368,7 +690,7 @@ bool load_model(std::shared_ptr<const strata::GgufModel> gm, const std::string& 
             return false;
         }
         int be = 0, bb = 0;
-        if (!strata::block_geometry(ti->type, be, bb) || (ti->shape[0] % (uint64_t) be) != 0) {
+        if (!quant_type_supported(ti->type) || !block_geometry_host(ti->type, be, bb) || (ti->shape[0] % (uint64_t) be) != 0) {
             err = "minicpm5_moe: tensor '" + name + "' has unsupported quant type " + std::to_string(ti->type);
             return false;
         }
@@ -479,8 +801,8 @@ bool host_forward_token(const Mcpm5Model& model, Mcpm5HostState& st, int32_t tok
     const size_t need_floats = (size_t) (pos + 1) * (size_t) kv_dim;
     if ((int) st.k_cache.size() != hp.n_layer) st.init(hp, st.max_ctx);
     if (st.k_cache[0].size() < need_floats) {
-        int new_cap = std::max(64, (int) (st.k_cache[0].size() / (size_t) kv_dim));
-        while (new_cap <= pos) new_cap = std::min(st.max_ctx, new_cap * 2);
+        int new_cap = (std::max)(64, (int) (st.k_cache[0].size() / (size_t) kv_dim));
+        while (new_cap <= pos) new_cap = (std::min)(st.max_ctx, new_cap * 2);
         const size_t sz = (size_t) new_cap * (size_t) kv_dim;
         for (int l = 0; l < hp.n_layer; ++l) {
             st.k_cache[(size_t) l].resize(sz, 0.0f);
@@ -505,7 +827,7 @@ bool host_forward_token(const Mcpm5Model& model, Mcpm5HostState& st, int32_t tok
     std::vector<float> proj_out((size_t) n_embd);
     std::vector<float> attn_scores((size_t) (pos + 1));
 
-    const int max_ff = std::max(hp.n_ff_dense, std::max(hp.n_ff_exp, hp.n_ff_shexp()));
+    const int max_ff = (std::max)(hp.n_ff_dense, (std::max)(hp.n_ff_exp, hp.n_ff_shexp()));
     std::vector<float> ff_gate((size_t) max_ff);
     std::vector<float> ff_up((size_t) max_ff);
     std::vector<float> ff_act((size_t) max_ff);
@@ -523,14 +845,14 @@ bool host_forward_token(const Mcpm5Model& model, Mcpm5HostState& st, int32_t tok
         const Mcpm5Layer& layer = model.layers[(size_t) il];
 
         // Attention pre-norm
-        read_f32_vec(layer.attn_norm, norm_w);
+        if (!read_f32_vec(layer.attn_norm, norm_w)) return false;
         rmsnorm(x.data(), norm_w.data(), h_norm.data(), n_embd, hp.rms_eps);
 
         // Q, K, V, Gate projections
-        matvec(layer.attn_q, h_norm.data(), q.data());
-        matvec(layer.attn_k, h_norm.data(), k.data());
-        matvec(layer.attn_v, h_norm.data(), v.data());
-        matvec(layer.attn_gate, h_norm.data(), gate.data());
+        if (!matvec(layer.attn_q, h_norm.data(), q.data())) return false;
+        if (!matvec(layer.attn_k, h_norm.data(), k.data())) return false;
+        if (!matvec(layer.attn_v, h_norm.data(), v.data())) return false;
+        if (!matvec(layer.attn_gate, h_norm.data(), gate.data())) return false;
 
         // NeoX RoPE on Q and K (no QK-norm)
         apply_rope_neox(q.data(), hp.n_head, hp.head_dim, hp.n_rot, pos, hp.rope_theta);
@@ -577,28 +899,28 @@ bool host_forward_token(const Mcpm5Model& model, Mcpm5HostState& st, int32_t tok
         }
 
         // Output projection + residual
-        matvec(layer.attn_output, attn_out.data(), proj_out.data());
+        if (!matvec(layer.attn_output, attn_out.data(), proj_out.data())) return false;
         for (int i = 0; i < n_embd; ++i) x[(size_t) i] += proj_out[(size_t) i];
 
         // FFN pre-norm
-        read_f32_vec(layer.ffn_norm, norm_w);
+        if (!read_f32_vec(layer.ffn_norm, norm_w)) return false;
         rmsnorm(x.data(), norm_w.data(), h_norm.data(), n_embd, hp.rms_eps);
 
         if (!layer.is_moe) {
             // Dense SwiGLU layer (layer 0)
             const int nf = hp.n_ff_dense;
-            matvec(layer.ffn_gate, h_norm.data(), ff_gate.data());
-            matvec(layer.ffn_up, h_norm.data(), ff_up.data());
+            if (!matvec(layer.ffn_gate, h_norm.data(), ff_gate.data())) return false;
+            if (!matvec(layer.ffn_up, h_norm.data(), ff_up.data())) return false;
             for (int j = 0; j < nf; ++j) ff_act[(size_t) j] = siluf(ff_gate[(size_t) j]) * ff_up[(size_t) j];
-            matvec(layer.ffn_down, ff_act.data(), proj_out.data());
+            if (!matvec(layer.ffn_down, ff_act.data(), proj_out.data())) return false;
             for (int i = 0; i < n_embd; ++i) x[(size_t) i] += proj_out[(size_t) i];
         } else {
             // MoE layer: router + top-k routed experts + shared expert
             std::fill(moe_acc.begin(), moe_acc.end(), 0.0f);
 
             // Router: logits -> sigmoid -> add exp_probs_b for selection -> gather unbiased probs
-            matvec(layer.ffn_gate_inp, h_norm.data(), router_logits.data());
-            read_f32_vec(layer.exp_probs_b, exp_bias);
+            if (!matvec(layer.ffn_gate_inp, h_norm.data(), router_logits.data())) return false;
+            if (!read_f32_vec(layer.exp_probs_b, exp_bias)) return false;
             for (int e = 0; e < hp.n_exp; ++e) {
                 const float pr = sigmoidf(router_logits[(size_t) e]);
                 router_probs[(size_t) e] = pr;
@@ -620,7 +942,7 @@ bool host_forward_token(const Mcpm5Model& model, Mcpm5HostState& st, int32_t tok
                 w_sum += (double) w;
             }
             if (hp.expert_weights_norm) {
-                const float denom = std::max((float) w_sum, 6.103515625e-5f);
+                const float denom = (std::max)((float) w_sum, 6.103515625e-5f);
                 for (int r = 0; r < topk; ++r) exp_weights[(size_t) r] /= denom;
             }
             for (int r = 0; r < topk; ++r) exp_weights[(size_t) r] *= hp.expert_weights_scale;
@@ -630,20 +952,20 @@ bool host_forward_token(const Mcpm5Model& model, Mcpm5HostState& st, int32_t tok
             for (int r = 0; r < topk; ++r) {
                 const int e = exp_order[(size_t) r];
                 const float w = exp_weights[(size_t) r];
-                matvec_expert(layer.ffn_gate_exps, e, h_norm.data(), ff_gate.data());
-                matvec_expert(layer.ffn_up_exps, e, h_norm.data(), ff_up.data());
+                if (!matvec_expert(layer.ffn_gate_exps, e, h_norm.data(), ff_gate.data())) return false;
+                if (!matvec_expert(layer.ffn_up_exps, e, h_norm.data(), ff_up.data())) return false;
                 for (int j = 0; j < nfe; ++j) ff_act[(size_t) j] = siluf(ff_gate[(size_t) j]) * ff_up[(size_t) j];
-                matvec_expert(layer.ffn_down_exps, e, ff_act.data(), ff_tmp.data());
+                if (!matvec_expert(layer.ffn_down_exps, e, ff_act.data(), ff_tmp.data())) return false;
                 for (int i = 0; i < n_embd; ++i) moe_acc[(size_t) i] += w * ff_tmp[(size_t) i];
             }
 
             // Shared expert
             if (hp.n_exp_shared > 0 && layer.ffn_gate_shexp.valid()) {
                 const int nfsh = hp.n_ff_shexp();
-                matvec(layer.ffn_gate_shexp, h_norm.data(), ff_gate.data());
-                matvec(layer.ffn_up_shexp, h_norm.data(), ff_up.data());
+                if (!matvec(layer.ffn_gate_shexp, h_norm.data(), ff_gate.data())) return false;
+                if (!matvec(layer.ffn_up_shexp, h_norm.data(), ff_up.data())) return false;
                 for (int j = 0; j < nfsh; ++j) ff_act[(size_t) j] = siluf(ff_gate[(size_t) j]) * ff_up[(size_t) j];
-                matvec(layer.ffn_down_shexp, ff_act.data(), ff_tmp.data());
+                if (!matvec(layer.ffn_down_shexp, ff_act.data(), ff_tmp.data())) return false;
                 for (int i = 0; i < n_embd; ++i) moe_acc[(size_t) i] += ff_tmp[(size_t) i];
             }
 
@@ -655,9 +977,9 @@ bool host_forward_token(const Mcpm5Model& model, Mcpm5HostState& st, int32_t tok
 
     // 3. Final RMSNorm + lm_head (only when logits are requested)
     if (logits_out != nullptr) {
-        read_f32_vec(model.output_norm, norm_w);
+        if (!read_f32_vec(model.output_norm, norm_w)) return false;
         rmsnorm(x.data(), norm_w.data(), h_norm.data(), n_embd, hp.rms_eps);
-        matvec(model.output, h_norm.data(), logits_out);
+        if (!matvec(model.output, h_norm.data(), logits_out)) return false;
     }
     return true;
 }
@@ -775,8 +1097,8 @@ public:
                     return true;
                 }
                 clear_spec_buf();
-                const int room = (int) std::min<int64_t>(16, std::max<int64_t>(1, ctx_ - pos0));
-                const int max_out = std::min(std::max(1, gpu_opt_.spec_max), room);
+                const int room = (int) (std::min)(int64_t(16), (std::max)(int64_t(1), ctx_ - pos0));
+                const int max_out = (std::min)((std::max)(1, gpu_opt_.spec_max), room);
                 int32_t out_toks[16] = {};
                 const int n_commit = gpu_->spec_step(tok, (int) pos0, out_toks, max_out, logits_.data());
                 if (n_commit < 1) return false;
@@ -811,7 +1133,7 @@ public:
     }
 
     bool logits(int, float* dst, int64_t n) const override {
-        const int64_t m = std::min<int64_t>(n, (int64_t) logits_.size());
+        const int64_t m = (std::min)(n, (int64_t) logits_.size());
         std::memcpy(dst, logits_.data(), (size_t) m * sizeof(float));
         return m == n;
     }
@@ -949,6 +1271,19 @@ std::unique_ptr<strata::runtime::ModelBackend> minicpm5_open(const strata::runti
             if (*mce) gpu_opt.max_cols = std::atoi(mce);
         }
 
+        const std::string vb = arg_of("--vram-budget");
+        if (!vb.empty() && vb != "auto") {
+            gpu_opt.vram_budget_gib = std::strtod(vb.c_str(), nullptr);
+        } else if (const char* vmib = std::getenv("STRATA_MCPM5_VRAM_MIB")) {
+            if (*vmib) gpu_opt.vram_budget_gib = std::strtod(vmib, nullptr) / 1024.0;
+        }
+        const std::string ev = arg_of("--expert-vram");
+        if (!ev.empty() && ev != "auto") {
+            gpu_opt.expert_vram_gib = std::strtod(ev.c_str(), nullptr);
+        } else if (const char* egib = std::getenv("STRATA_MCPM5_EXPERT_VRAM_GIB")) {
+            if (*egib) gpu_opt.expert_vram_gib = std::strtod(egib, nullptr);
+        }
+
         // Speculative drafting (`--spec N`, `STRATA_MCPM5_SPEC=N`, or `--mtp N` / `--mtp <dspark_path>`).
         // U1: `--drafter auto|none|mtp|dspark|<path>` is the model-agnostic spelling of the same request, read only
         // when the family-specific flags named nothing (so an existing command line keeps its exact meaning).  `auto`
@@ -982,12 +1317,12 @@ std::unique_ptr<strata::runtime::ModelBackend> minicpm5_open(const strata::runti
             if (drafts >= 1) sm = drafts + 1;
         }
         if (sm >= 2) {
-            gpu_opt.spec_max = std::min(8, sm);
+            gpu_opt.spec_max = (std::min)(8, sm);
         } else {
             gpu_opt.spec_max = 1;
         }
         if (drafter_named && drafter_spec > 0) {
-            gpu_opt.spec_max = std::min(8, std::max(gpu_opt.spec_max, drafter_spec));
+            gpu_opt.spec_max = (std::min)(8, (std::max)(gpu_opt.spec_max, drafter_spec));
         }
 
         if (!dsp.empty()) {
