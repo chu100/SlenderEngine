@@ -98,8 +98,31 @@ class ChatTemplate:
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
+        self.thinking_style = "gemma4" if ("<|channel>thought" in self.source and "<channel|>" in self.source) else "think"
+        self.tool_format = "gemma4" if ("<|tool_call>" in self.source and "<tool_call|>" in self.source) else "qwen"
+        self.tools_wrapped = self._detect_tools_wrapped()
         self.caps = self._detect_caps()
+        self.default_thinking = True
         self.effort_profile, self.effort_options, self.default_effort = self._detect_efforts()
+
+    def _detect_tools_wrapped(self) -> bool:
+        """True when this template requires OpenAI's {"type": "function", "function": {...}} tool wrapper
+        (e.g. Gemma 4's chat_template.jinja reads tool['function']['name']) rather than flat tool dicts."""
+        probe = [{"role": "user", "content": "strata_caps_user"}]
+        flat = [{"name": "strata_caps_call_0", "description": "strata_caps_description",
+                 "parameters": {"type": "object", "properties": {"arg": {"type": "string"}}}}]
+        try:
+            out = self.template.render(messages=probe, tools=flat, add_generation_prompt=True)
+            if "strata_caps_call_0" in out:
+                return False
+        except Exception:  # noqa: BLE001 - template may expect tool['function']
+            pass
+        wrapped = [{"type": "function", "function": flat[0]}]
+        try:
+            out = self.template.render(messages=probe, tools=wrapped, add_generation_prompt=True)
+            return "strata_caps_call_0" in out
+        except Exception:  # noqa: BLE001
+            return False
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -110,6 +133,37 @@ class ChatTemplate:
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls"))]
         messages = _reorder_tool_results(messages)
+        if self.tool_format == "gemma4":
+            # Gemma 4's template names each tool_response block by matching tool_call_id or message['name'].
+            # After openai_to_messages strips private IDs and orders tool results to match assistant tool_calls,
+            # attach positional function names on shallow copies so parallel tool responses resolve accurately.
+            patched = None
+            i = 0
+            while i < len(messages):
+                m = messages[i]
+                if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls"):
+                    calls = m["tool_calls"]
+                    j = i + 1
+                    idx = 0
+                    while j < len(messages) and isinstance(messages[j], dict) and messages[j].get("role") == "tool":
+                        tm = messages[j]
+                        if not tm.get("name") and not tm.get("tool_call_id") and idx < len(calls):
+                            fn = calls[idx].get("function") if isinstance(calls[idx], dict) else None
+                            cname = fn.get("name") if isinstance(fn, dict) else None
+                            if cname:
+                                if patched is None:
+                                    patched = list(messages)
+                                patched[j] = {**tm, "name": cname}
+                        j += 1
+                        idx += 1
+                    i = j
+                else:
+                    i += 1
+            if patched is not None:
+                messages = patched
+        if tools and self.tools_wrapped:
+            tools = [{"type": "function", "function": t} if isinstance(t, dict) and "function" not in t else t
+                     for t in tools]
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -141,19 +195,32 @@ class ChatTemplate:
             prompt = render(messages, tools)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
-            bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
-                                prompt, re.S)
-            try:
-                parsed = [parse_tool_call(body) for body in bodies]
-            except ValueError:
-                return False
+            if self.tool_format == "gemma4":
+                bodies = re.findall(r"<\|tool_call>\s*(call:strata_caps_call_\d+\{.*?\})\s*<tool_call\|>",
+                                    prompt, re.S)
+                try:
+                    parsed = [parse_gemma4_tool_call(body) for body in bodies]
+                except ValueError:
+                    return False
+            else:
+                bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
+                                    prompt, re.S)
+                try:
+                    parsed = [parse_tool_call(body) for body in bodies]
+                except ValueError:
+                    return False
             return [{"name": call.name, "arguments": call.arguments} for call in parsed] == calls \
                 and all(reply in prompt for reply in replies)
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
-        return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
+        if self.tool_format == "gemma4":
+            supports_tools = all(s in tool_prompt for s in
+                                 ("strata_caps_call_0", "strata_caps_description", "<|tool>", "declaration:"))
+        else:
+            supports_tools = all(s in tool_prompt for s in
+                                 ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function="))
+        return {"supports_tools": supports_tools,
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -161,11 +228,12 @@ class ChatTemplate:
                 "supports_preserve_reasoning": "strata_caps_reasoning" in render(history)}
 
     def _detect_efforts(self) -> tuple[str, list[dict[str, str]], str]:
-        """Probe which reasoning_effort values this chat template actually accepts and distinguishes.
+        """Probe which reasoning_effort / enable_thinking values this chat template actually accepts and distinguishes.
 
         - Qwen4-35B-A3B supports ('xhigh', 'high', 'low', 'off') with default 'high' and rejects 'medium'.
         - Qwen3.8-Flash-Next supports ('xhigh', 'medium', 'low') where 'high' aliases 'xhigh'.
-        - DeepSeek-V4.1 supports ('low', 'medium', 'high', 'max') with default 'high'."""
+        - DeepSeek-V4.1 supports ('low', 'medium', 'high', 'max') with default 'high'.
+        - Gemma 4 / boolean-thinking templates ignore reasoning_effort and toggle boolean enable_thinking."""
         probe = [{"role": "user", "content": "strata_effort_probe"}]
 
         def try_render(**kw) -> str | None:
@@ -175,6 +243,11 @@ class ChatTemplate:
                 return None
 
         default_out = try_render()
+        think_on = try_render(enable_thinking=True)
+        think_off = try_render(enable_thinking=False)
+        toggle_thinking = (think_on is not None and think_off is not None and think_on != think_off)
+        self.default_thinking = not (toggle_thinking and default_out == think_off)
+
         outputs: dict[str, str] = {}
         for lvl in ("low", "medium", "high", "xhigh", "max"):
             rendered = try_render(reasoning_effort=lvl)
@@ -187,6 +260,7 @@ class ChatTemplate:
         has_max = "max" in outputs
         distinct_xhigh = has_high and has_xhigh and outputs["high"] != outputs["xhigh"]
         distinct_max = has_high and has_max and outputs["high"] != outputs["max"]
+        distinct_efforts = len(set(outputs.values()))
 
         # Qwen4-35B-A3B: distinct 'high' and 'xhigh', no 'medium'.
         if distinct_xhigh and not has_medium:
@@ -211,6 +285,22 @@ class ChatTemplate:
                 {"value": "max", "label": "Max", "note": "Maximum reasoning budget"},
             ]
             return "deepseek41", opts, "high"
+
+        # Boolean-thinking-only templates (e.g. Gemma 4, MiniCPM5): reasoning_effort has no effect,
+        # only boolean enable_thinking toggles thinking on/off.
+        if distinct_efforts <= 1 and toggle_thinking:
+            profile = "gemma4" if self.thinking_style == "gemma4" else "boolean"
+            if not self.default_thinking:
+                opts = [
+                    {"value": "none", "label": "Off", "note": "Answers straight away, no thinking (the model's default)"},
+                    {"value": "on", "label": "On", "note": "Thinks before answering"},
+                ]
+                return profile, opts, "none"
+            opts = [
+                {"value": "none", "label": "Off", "note": "Answers straight away, no thinking"},
+                {"value": "on", "label": "On", "note": "Thinks before answering (the model's default)"},
+            ]
+            return profile, opts, "on"
 
         # Default (Qwen3.8-Flash-Next / generic): Off, Low, Medium, High (plus XHigh only if distinct)
         opts = [
@@ -256,9 +346,14 @@ EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": None, "disabled": None,
 # clients sending 'medium' do not fail template rendering.
 EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
                 "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+# Gemma 4 / boolean-thinking-only templates ignore reasoning_effort and toggle enable_thinking (False/True).
+EFFORT_BOOLEAN = {"none": False, "off": False, "minimal": False, "disabled": False, "false": False,
+                  "on": True, "enabled": True, "true": True,
+                  "low": True, "medium": True, "high": True, "xhigh": True, "max": True, "maximum": True}
 _EFFORT_QWEN = dict(EFFORT)
 _FAMILY: str | None = None
 _EFFORT_PROFILE: str = "qwen38"
+_THINK_STYLE: str = "think"
 _NUMERIC_EFFORT = False
 
 
@@ -266,19 +361,31 @@ def _is_qwen4_family(family: str | None) -> bool:
     return bool(family) and str(family).strip().lower().startswith("qwen4")
 
 
+def _is_gemma4_family(family: str | None) -> bool:
+    return bool(family) and str(family).strip().lower().startswith("gemma4")
+
+
 def use_template_efforts(template: ChatTemplate | None) -> None:
-    """Apply the reasoning-effort table detected from the loaded ChatTemplate."""
-    global _EFFORT_PROFILE, _NUMERIC_EFFORT
+    """Apply the reasoning-effort table and thinking style detected from the loaded ChatTemplate."""
+    global _EFFORT_PROFILE, _NUMERIC_EFFORT, _THINK_STYLE
     profile = getattr(template, "effort_profile", "qwen38") if template is not None else "qwen38"
+    think_style = getattr(template, "thinking_style", "think") if template is not None else "think"
     if _FAMILY == "deepseek41":
         profile = "deepseek41"
+        think_style = "think"
+    elif _FAMILY == "inkling2":
+        think_style = "think"
     _EFFORT_PROFILE = profile
+    _THINK_STYLE = think_style
     EFFORT.clear()
     if profile == "deepseek41":
         EFFORT.update(EFFORT_DEEPSEEK)
         _NUMERIC_EFFORT = True
     elif profile == "qwen4":
         EFFORT.update(EFFORT_QWEN4)
+        _NUMERIC_EFFORT = False
+    elif profile in ("gemma4", "boolean"):
+        EFFORT.update(EFFORT_BOOLEAN)
         _NUMERIC_EFFORT = False
     else:
         EFFORT.update(_EFFORT_QWEN)
@@ -287,10 +394,11 @@ def use_template_efforts(template: ChatTemplate | None) -> None:
 
 def use_family(family: str | None, template: ChatTemplate | None = None) -> None:
     """The reasoning-effort words and parser policy of the model family this server runs (module state, like ENV_TO_USER)."""
-    global _FAMILY, _EFFORT_PROFILE, _NUMERIC_EFFORT
+    global _FAMILY, _EFFORT_PROFILE, _NUMERIC_EFFORT, _THINK_STYLE
     _FAMILY = family
     if family == "deepseek41":
         _EFFORT_PROFILE = "deepseek41"
+        _THINK_STYLE = "think"
         EFFORT.clear()
         EFFORT.update(EFFORT_DEEPSEEK)
         _NUMERIC_EFFORT = True
@@ -298,11 +406,19 @@ def use_family(family: str | None, template: ChatTemplate | None = None) -> None
         use_template_efforts(template)
     elif family in ("qwen4", "qwen4_35b"):
         _EFFORT_PROFILE = "qwen4"
+        _THINK_STYLE = "think"
         EFFORT.clear()
         EFFORT.update(EFFORT_QWEN4)
         _NUMERIC_EFFORT = False
+    elif _is_gemma4_family(family):
+        _EFFORT_PROFILE = "gemma4"
+        _THINK_STYLE = "gemma4"
+        EFFORT.clear()
+        EFFORT.update(EFFORT_BOOLEAN)
+        _NUMERIC_EFFORT = False
     else:
         _EFFORT_PROFILE = "qwen38"
+        _THINK_STYLE = "think"
         EFFORT.clear()
         EFFORT.update(_EFFORT_QWEN)
         _NUMERIC_EFFORT = False
@@ -314,17 +430,23 @@ def effort_kwargs(value) -> dict:
         return {}
     if value is False:
         return {"enable_thinking": False}
+    if value is True:
+        return {"enable_thinking": True}
     if _NUMERIC_EFFORT and isinstance(value, int) and not isinstance(value, bool):
         if not 1 <= value <= 100:
             raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high, max or 1..100")
         return {"reasoning_effort": value}
     key = str(value).strip().lower()
     if key not in EFFORT:
+        if _EFFORT_PROFILE in ("gemma4", "boolean"):
+            raise ValueError(f"unknown reasoning effort {value!r}: use off/none or on")
         if _EFFORT_PROFILE == "qwen4":
             raise ValueError(f"unknown reasoning effort {value!r}: use off/none, low, high or xhigh")
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high"
                          + (", max or 1..100" if _NUMERIC_EFFORT else ""))
     level = EFFORT[key]
+    if _EFFORT_PROFILE in ("gemma4", "boolean"):
+        return {"enable_thinking": bool(level)}
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
 
 
@@ -334,6 +456,8 @@ def budget_effort(tokens) -> dict:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
+    if _EFFORT_PROFILE in ("gemma4", "boolean"):
+        return {"enable_thinking": True}
     if _EFFORT_PROFILE == "qwen4":
         return {"reasoning_effort": "low" if n < 2048 else "high" if n < 8192 else "xhigh"}
     return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else EFFORT["high"]}
@@ -418,7 +542,9 @@ def images_of(messages: list[dict]) -> list[str]:
 # tokenizer matches those two strings as their special tokens everywhere (GGUF token type 4, as llama.cpp does), so
 # a user quoting "</think>" used to hand the model a real end-of-reasoning token.  Before the template is rendered
 # they are swapped for these private-use characters, and the server encodes the spans they mark as ordinary text.
-THINK_TAGS = {"<think>": "\U000F0E01", "</think>": "\U000F0E02"}
+THINK_TAGS = {"<think>": "\U000F0E01", "</think>": "\U000F0E02",
+              "<|channel>thought": "\U000F0E0B", "<|channel>": "\U000F0E0C", "<channel|>": "\U000F0E0D",
+              "<|think|>": "\U000F0E0E", "<|turn>": "\U000F0E0F", "<turn|>": "\U000F0E10"}
 # #554: the vision markers the same way.  They are special tokens only where the template writes them for an image
 # item; the same strings in a message's text (an agent reading chat_template.jinja, a tool result quoting it) became
 # the same special ids, so text with <|vision_start|><|image_pad|> before a picture took that picture's embeddings
@@ -430,11 +556,16 @@ VISION_TAGS = {"<|vision_start|>": "\U000F0E03", "<|image_pad|>": "\U000F0E04", 
 # 0.1.44: `<tool_call>`, `<tool_response>` and `</tool_response>` are type 4 too (ids 248058, 248066, 248070), so a quoted
 # one handed the model the real call / tool-result marker in the same way (found by 47Hunter47 in #2026).  The template
 # writes the tool-result markers around a tool message itself; only the text inside a message is marked.
+# Gemma 4's type-4/control tool markers (`<|tool_call>`, `<tool_call|>`, `<|tool_response>`, `<tool_response|>`,
+# `<|tool>`, `<tool|>`, `<|"|>`) follow the exact same rule.
 TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", "<tool_response>": "\U000F0E09",
-                     "</tool_response>": "\U000F0E0A"}
-LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
+                     "</tool_response>": "\U000F0E0A",
+                     "<|tool_call>": "\U000F0E11", "<tool_call|>": "\U000F0E12",
+                     "<|tool_response>": "\U000F0E13", "<tool_response|>": "\U000F0E14",
+                     "<|tool>": "\U000F0E15", "<tool|>": "\U000F0E16", '<|"|>': "\U000F0E17"}
+LITERAL_TAGS = dict(sorted({**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}.items(), key=lambda t: -len(t[0])))
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
-CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
+CONTROL_MARK0 = 0xF0E30      # the control tokens' marks start here, clear of the sets above
 
 
 def literal_tags(controls) -> dict[str, str]:
@@ -532,11 +663,17 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
             kept = _keep_tool_result_wrap(content, tags)
             if kept is not None:
                 m["content"] = kept
-        if m.get("role") == "assistant" and isinstance(content, str) and content.lstrip().startswith("<think>") \
-                and "</think>" in content:
-            i, j = content.index("<think>") + len("<think>"), content.index("</think>")
-            m["content"] = (content[:i] + _mark(content[i:j], own) + "</think>" +
-                            _mark(content[j + len("</think>"):], own))
+        if m.get("role") == "assistant" and isinstance(content, str):
+            stripped = content.lstrip()
+            if stripped.startswith("<think>") and "</think>" in content:
+                i, j = content.index("<think>") + len("<think>"), content.index("</think>")
+                m["content"] = (content[:i] + _mark(content[i:j], own) + "</think>" +
+                                _mark(content[j + len("</think>"):], own))
+            elif stripped.startswith("<|channel>thought") and "<channel|>" in content:
+                i = content.index("<|channel>thought") + len("<|channel>thought")
+                j = content.index("<channel|>", i)
+                m["content"] = (content[:i] + _mark(content[i:j], own) + "<channel|>" +
+                                _mark(content[j + len("<channel|>"):], own))
         out.append(m)
     return out, _mark_deep(tools, tags), True
 
@@ -809,18 +946,23 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     given = req.get("reasoning_effort")
     # `false` is a level (thinking off, effort_kwargs): an `or` between the two fields dropped it
     kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort")))
-    # OpenAI-compatible `thinking: false` override (honored without clobbering preserve_thinking)
+    # OpenAI-compatible `thinking: false` / `thinking: true` override (honored without clobbering preserve_thinking)
     if req.get("thinking") is False:
         kwargs.pop("reasoning_effort", None)
         kwargs["enable_thinking"] = False
+    elif req.get("thinking") is True:
+        kwargs["enable_thinking"] = True
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low", "preserve_thinking": true}}
     ctk = req.get("chat_template_kwargs")
     if isinstance(ctk, dict):
         if ("enable_thinking" in ctk and not ctk["enable_thinking"]) or ctk.get("thinking") is False:
             kwargs.pop("reasoning_effort", None)
             kwargs["enable_thinking"] = False
-        elif "reasoning_effort" in ctk and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(ctk["reasoning_effort"]))
+        else:
+            if ctk.get("enable_thinking") is True or ctk.get("thinking") is True:
+                kwargs["enable_thinking"] = True
+            if "reasoning_effort" in ctk and kwargs.get("enable_thinking") is not False:
+                kwargs.update(effort_kwargs(ctk["reasoning_effort"]))
         if isinstance(ctk.get("preserve_thinking"), bool):
             kwargs["preserve_thinking"] = ctk["preserve_thinking"]
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
@@ -946,6 +1088,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         kwargs.update(effort_kwargs(effort))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"]))
+    elif thinking is True or (isinstance(thinking, dict) and thinking.get("type") in ("enabled", "adaptive")):
+        kwargs["enable_thinking"] = True
     elif thinking is None and not req.get("reasoning_budget_tokens") and not think_unasked:
         # Opt-in (the config's "anthropic_thinking": "on_request"; the default thinks as 0.1.31 did, since a
         # client that never asks would otherwise lose the thinking on every turn).  Anthropic's thinking is
@@ -976,8 +1120,32 @@ class Event:
 
 
 THINK_END = "</think>"
+GEMMA_THINK_OPEN = "<|channel>thought"
+GEMMA_THINK_END = "<channel|>"
+GEMMA_CALL_START = "<|tool_call>"
+GEMMA_CALL_END = "<tool_call|>"
+GEMMA_STR_DELIM = '<|"|>'
+GEMMA_REASONING_CLOSE = "\n" + GEMMA_THINK_END + "\n"
+GEMMA_REASONING_WRAP_UP = ("\n\nI have thought about this long enough; time to give my answer.\n"
+                           + GEMMA_THINK_END + "\n")
 CALL_START = "<tool_call>"
 CALL_END = "</tool_call>"
+
+
+def to_gemma4_force(force: str | None) -> str | None:
+    """forced_call's opening of a call in the Qwen form -> the same opening in Gemma 4's spelling.
+
+    `<tool_call>\\n<function=NAME>\\n` -> `<|tool_call>call:NAME{`; `<tool_call>\\n<function=` -> `<|tool_call>call:`."""
+    if not force:
+        return force
+    at = force.find(FUNC_START)
+    if at < 0:
+        return force
+    rest = force[at + len(FUNC_START):]
+    if ">" not in rest:
+        return GEMMA_CALL_START + "call:"
+    name = rest.split(">", 1)[0].strip()
+    return f"{GEMMA_CALL_START}call:{name}{{" if name else GEMMA_CALL_START + "call:"
 
 
 PARAM_END = "</parameter>"
@@ -1365,6 +1533,210 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
     return ToolCall(name=name, arguments=args)
 
 
+class _Gemma4Args:
+    """Recursive-descent parser for Gemma 4's tool-call argument DSL:
+    `{city:<|"|>Tokyo<|"|>,nested:{a:1,b:[true,false,null,<|"|>x<|"|>]}}`.
+
+    Strings delimited by `<|"|>` carry raw characters with no backslash escaping (matching Gemma 4's
+    chat_template.jinja `format_argument`). Standard JSON double-quoted strings and quoted keys are also
+    accepted as a fallback."""
+
+    _WORDS = {"true": True, "false": False, "null": None}
+    _ESC = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    _NUM = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+    _BARE_KEY = re.compile(r"[^:\s,\{\}\[\]\"']+")
+
+    def __init__(self, text: str):
+        self.s, self.i, self.n = text, 0, len(text)
+
+    def _ws(self) -> None:
+        while self.i < self.n and self.s[self.i] in " \t\r\n":
+            self.i += 1
+
+    def _gemma_str(self) -> str:
+        self.i += len(GEMMA_STR_DELIM)
+        end = self.s.find(GEMMA_STR_DELIM, self.i)
+        if end < 0:
+            raise ValueError("unclosed Gemma string")
+        val = self.s[self.i:end]
+        self.i = end + len(GEMMA_STR_DELIM)
+        return val
+
+    def _json_str(self) -> str:
+        start = self.i
+        self.i += 1
+        out = []
+        while self.i < self.n:
+            c = self.s[self.i]
+            if c == '"':
+                self.i += 1
+                return "".join(out)
+            if c == "\\":
+                self.i += 1
+                if self.i >= self.n:
+                    raise ValueError("unclosed string")
+                e = self.s[self.i]
+                if e == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", self.s[self.i + 1:self.i + 5]):
+                    out.append(chr(int(self.s[self.i + 1:self.i + 5], 16)))
+                    self.i += 5
+                    continue
+                if e not in self._ESC:
+                    raise ValueError(f"bad escape at {start}")
+                out.append(self._ESC[e])
+            else:
+                out.append(c)
+            self.i += 1
+        raise ValueError("unclosed string")
+
+    def _key(self) -> str:
+        self._ws()
+        if self.s.startswith(GEMMA_STR_DELIM, self.i):
+            return self._gemma_str()
+        if self.i < self.n and self.s[self.i] == '"':
+            return self._json_str()
+        m = self._BARE_KEY.match(self.s, self.i)
+        if not m:
+            raise ValueError(f"expected key at {self.i}")
+        self.i = m.end()
+        return m.group(0)
+
+    def value(self, depth: int = 0):
+        if depth > 64:
+            raise ValueError("nesting too deep")
+        self._ws()
+        if self.i >= self.n:
+            raise ValueError("unexpected end of arguments")
+        if self.s.startswith(GEMMA_STR_DELIM, self.i):
+            return self._gemma_str()
+        c = self.s[self.i]
+        if c == "{":
+            return self.obj(depth + 1)
+        if c == "[":
+            return self.arr(depth + 1)
+        if c == '"':
+            return self._json_str()
+        for word, val in self._WORDS.items():
+            if self.s.startswith(word, self.i):
+                end = self.i + len(word)
+                if end == self.n or self.s[end] in " \t\r\n,}]":
+                    self.i = end
+                    return val
+        m = self._NUM.match(self.s, self.i)
+        if m:
+            end = m.end()
+            if end == self.n or self.s[end] in " \t\r\n,}]":
+                self.i = end
+                return json.loads(m.group(0))
+        raise ValueError(f"unexpected value at {self.i}: {self.s[self.i:self.i + 20]!r}")
+
+    def obj(self, depth: int = 0) -> dict:
+        self._ws()
+        if self.i >= self.n or self.s[self.i] != "{":
+            raise ValueError("expected '{'")
+        self.i += 1
+        out: dict = {}
+        while True:
+            self._ws()
+            if self.i >= self.n:
+                raise ValueError("unclosed object")
+            if self.s[self.i] == "}":
+                self.i += 1
+                return out
+            key = self._key()
+            self._ws()
+            if self.i >= self.n or self.s[self.i] != ":":
+                raise ValueError(f"expected ':' after key {key!r}")
+            self.i += 1
+            out[key] = self.value(depth)
+            self._ws()
+            if self.i < self.n and self.s[self.i] == ",":
+                self.i += 1
+            elif self.i < self.n and self.s[self.i] == "}":
+                continue
+            else:
+                raise ValueError(f"expected ',' or '}}' at {self.i}")
+
+    def arr(self, depth: int = 0) -> list:
+        self.i += 1
+        out: list = []
+        while True:
+            self._ws()
+            if self.i >= self.n:
+                raise ValueError("unclosed array")
+            if self.s[self.i] == "]":
+                self.i += 1
+                return out
+            out.append(self.value(depth))
+            self._ws()
+            if self.i < self.n and self.s[self.i] == ",":
+                self.i += 1
+            elif self.i < self.n and self.s[self.i] == "]":
+                continue
+            else:
+                raise ValueError(f"expected ',' or ']' at {self.i}")
+
+
+def gemma4_call_end(text: str) -> int:
+    """Index of `<tool_call|>` closing a Gemma 4 `call:NAME{...}` body, ignoring `<tool_call|>` inside
+    `<|"|>...<|"|>` or JSON `"..."` strings and nested `{...}`.  -1 while not yet closed."""
+    brace = text.find("{")
+    if brace < 0:
+        return text.find(GEMMA_CALL_END)
+    i, n, depth = brace, len(text), 0
+    while i < n:
+        if text.startswith(GEMMA_STR_DELIM, i):
+            end = text.find(GEMMA_STR_DELIM, i + len(GEMMA_STR_DELIM))
+            if end < 0:
+                return -1
+            i = end + len(GEMMA_STR_DELIM)
+            continue
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            else:
+                return -1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                rest = text[i + 1:].lstrip()
+                if rest.startswith(GEMMA_CALL_END):
+                    return i + 1 + (len(text[i + 1:]) - len(rest))
+                if not rest or GEMMA_CALL_END.startswith(rest):
+                    return -1
+                return text.find(GEMMA_CALL_END, i + 1)
+        i += 1
+    return -1
+
+
+def parse_gemma4_tool_call(body: str, schema: dict | None = None, notes: list | None = None) -> ToolCall:
+    """`call:NAME{key:<|"|>val<|"|>,...}` -> ToolCall."""
+    s = body.strip()
+    if not s.startswith("call:") or "{" not in s:
+        raise ValueError("malformed Gemma 4 tool call: " + s[:80])
+    brace = s.index("{")
+    name = s[len("call:"):brace].strip()
+    if not name or any(c in name for c in "<>\r\n \t"):
+        raise ValueError("malformed Gemma 4 tool call name: " + s[:80])
+    args_text = s[brace:]
+    parser = _Gemma4Args(args_text)
+    args = parser.obj()
+    parser._ws()
+    if parser.i != parser.n:
+        raise ValueError(f"trailing text in Gemma 4 tool call: {args_text[parser.i:parser.i + 40]!r}")
+    return ToolCall(name=name, arguments=args)
+
+
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
 
 
@@ -1374,8 +1746,27 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 family: str | None = None, allow_bare_function: bool | None = None):
-        self.state = "reasoning" if thinking else "content"
+                 family: str | None = None, allow_bare_function: bool | None = None,
+                 think_style: str | None = None, think_prefilled: bool | None = None):
+        if think_style is None:
+            if family is not None:
+                think_style = "gemma4" if _is_gemma4_family(family) else "think"
+            elif _THINK_STYLE == "gemma4" or _is_gemma4_family(_FAMILY):
+                think_style = "gemma4"
+            else:
+                think_style = "think"
+        self.think_style = think_style
+        self.think_end = GEMMA_THINK_END if think_style == "gemma4" else THINK_END
+        if think_prefilled is None:
+            think_prefilled = (think_style != "gemma4")
+        self.think_prefilled = bool(think_prefilled)
+        if not thinking:
+            self.state = "content"
+        elif think_style == "gemma4" and not self.think_prefilled:
+            self.state = "gemma_open"
+        else:
+            self.state = "reasoning"
+        self._strip_think_open = (self.state == "reasoning" and think_style == "gemma4")
         self.buf = ""
         self.lead = False
         self.schemas = {t.get("name"): t for t in tools or []}
@@ -1411,7 +1802,7 @@ class OutputParser:
         # prefix is not part of the declared name; the same unambiguous-alias rule applies, an exactly declared name always wins.
         for name in self.schemas:
             if isinstance(name, str) and name:
-                for prefix in ("tools.", "functions.", "default_api."):
+                for prefix in ("tools.", "functions.", "default_api.", "default_api:"):
                     aliases.setdefault(prefix + name, set()).add(name)
         self.aliases = {alias: next(iter(names)) for alias, names in aliases.items()
                         if len(names) == 1 and alias not in self.schemas}
@@ -1629,21 +2020,21 @@ class OutputParser:
         cur_line = prefix.rsplit("\n", 1)[1] if "\n" in prefix else self.line + prefix
         if cur_line.count(before) % 2 == 0:
             return False
-        after = self.buf[i + len(THINK_END):]
+        after = self.buf[i + len(self.think_end):]
         if not after:
             return None
         return after[0] not in "\r\n"
 
     def _stray_think_at(self) -> int:
-        """#4077: where self.buf has a `</think>` at the start of a line, in the answer of a turn whose reasoning
-        already ended at one; -1 for none.  A fence or backtick is no reason to keep it: the reasoning may have left
-        one open, and the answer's own tracking of code is wrong from there on."""
-        k = self.buf.find(THINK_END)
+        """#4077: where self.buf has a `</think>` (or `<channel|>`) at the start of a line, in the answer of a turn whose
+        reasoning already ended at one; -1 for none.  A fence or backtick is no reason to keep it: the reasoning may have
+        left one open, and the answer's own tracking of code is wrong from there on."""
+        k = self.buf.find(self.think_end)
         while k >= 0:
             before = self.buf[:k]
             if not (before.rsplit("\n", 1)[1] if "\n" in before else self.line + before).strip():
                 return k
-            k = self.buf.find(THINK_END, k + 1)
+            k = self.buf.find(self.think_end, k + 1)
         return -1
 
     def _release(self, deliver: bool) -> list[Event]:
@@ -1815,11 +2206,38 @@ class OutputParser:
         self.buf += delta
         out: list[Event] = []
         while True:
-            if self.state == "rcall":
+            if self.state == "gemma_open":
+                # Gemma 4 with enable_thinking=True on a normal turn ends the prompt with `<|turn>model\n`:
+                # the model itself emits `<|channel>thought\n...<channel|>Answer` (or empty `<channel|>Answer`,
+                # or skips thinking and emits `Answer` directly).
+                if not self.buf:
+                    return out
+                if self.buf.startswith(GEMMA_THINK_OPEN):
+                    rest = self.buf[len(GEMMA_THINK_OPEN):]
+                    if not rest or rest == "\r":
+                        return out
+                    drop = len(GEMMA_THINK_OPEN)
+                    if rest.startswith("\r\n"):
+                        drop += 2
+                    elif rest[0] in "\r\n":
+                        drop += 1
+                    self.buf = self.buf[drop:]
+                    self.state = "reasoning"
+                    continue
+                if self.buf.startswith(GEMMA_THINK_END):
+                    self.buf = self.buf[len(GEMMA_THINK_END):]
+                    self.state, self.lead, self.after_think = "content", True, True
+                    self._reset_track()
+                    continue
+                if GEMMA_THINK_OPEN.startswith(self.buf) or GEMMA_THINK_END.startswith(self.buf):
+                    return out
+                self.state = "content"
+                continue
+            elif self.state == "rcall":
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 body = self.buf[len(CALL_START):]
-                end, think = call_end(body, hold=False), body.find(THINK_END)
+                end, think = call_end(body, hold=False), body.find(self.think_end)
                 drop = len(CALL_END)
                 f = function_end(body)               # #4427: as in the answer, a following call opener confirms an omitted closer
                 if f >= 0 and (end < 0 or f < end) and re.match(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>", body[f:].lstrip()):
@@ -1854,6 +2272,24 @@ class OutputParser:
                 else:
                     return out
             elif self.state == "reasoning":
+                if self._strip_think_open:
+                    if not self.buf:
+                        return out
+                    if self.buf.startswith(GEMMA_THINK_OPEN):
+                        rest = self.buf[len(GEMMA_THINK_OPEN):]
+                        if not rest or rest == "\r":
+                            return out
+                        drop = len(GEMMA_THINK_OPEN)
+                        if rest.startswith("\r\n"):
+                            drop += 2
+                        elif rest[0] in "\r\n":
+                            drop += 1
+                        self.buf = self.buf[drop:]
+                        self._strip_think_open = False
+                        continue
+                    if GEMMA_THINK_OPEN.startswith(self.buf):
+                        return out
+                    self._strip_think_open = False
                 if self.pending:
                     # calls wait for what follows: more calls or whitespace keep them, `</think>` makes them acts,
                     # any other text means they were quoted
@@ -1865,15 +2301,15 @@ class OutputParser:
                         return out
                     if self.buf.startswith(CALL_START):
                         self.state = "rcall"
-                    elif self.buf.startswith(THINK_END):
+                    elif self.buf.startswith(self.think_end):
                         out += self._release(True)
-                    elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf):
+                    elif CALL_START.startswith(self.buf) or self.think_end.startswith(self.buf):
                         return out
                     else:
                         out += self._release(False)
                     continue
-                i = self.buf.find(THINK_END)
-                tool = self.buf.find(CALL_START) if self.schemas else -1
+                i = self.buf.find(self.think_end)
+                tool = self.buf.find(CALL_START) if (self.schemas and self.think_style != "gemma4") else -1
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
@@ -1885,7 +2321,8 @@ class OutputParser:
                         self.buf = self.buf[tool + len(CALL_START):]
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, (THINK_END, CALL_START) if self.schemas else (THINK_END,))
+                    hold = (self.think_end, CALL_START) if (self.schemas and self.think_style != "gemma4") else (self.think_end,)
+                    keep = self._hold(self.buf, hold)
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -1896,38 +2333,40 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(self.buf[:i])))
                         self.buf = self.buf[i:]
                     return out
-                if quoted:                           # #537: a quoted `</think>` is reasoning text
-                    out.append(Event("reasoning", self._track(self.buf[:i + len(THINK_END)])))
-                    self.buf = self.buf[i + len(THINK_END):]
+                if quoted:                           # #537: a quoted `</think>` / `<channel|>` is reasoning text
+                    out.append(Event("reasoning", self._track(self.buf[:i + len(self.think_end)])))
+                    self.buf = self.buf[i + len(self.think_end):]
                     continue
                 if i:
                     out.append(Event("reasoning", self._track(self.buf[:i])))
-                self.buf = self.buf[i + len(THINK_END):]
+                self.buf = self.buf[i + len(self.think_end):]
                 self.state, self.lead, self.after_think = "content", True, True
                 self._reset_track()                               # the answer's own text starts here
             elif self.state == "content":
-                if self.lead:                                   # newlines right after </think> or a call
+                if self.lead:                                   # newlines right after </think> / <channel|> or a call
                     stripped = self.buf.lstrip("\n")
                     if not stripped:
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
                 i = self.buf.find(CALL_START)
+                g = self.buf.find(GEMMA_CALL_START)
+                first_call = i if g < 0 else (g if i < 0 else min(i, g))
                 stray = self._stray_think_at() if self.after_think else -1
-                if stray >= 0 and (i < 0 or stray < i):
-                    # #4077: the reasoning ended at a `</think>` the model wrote while thinking (quoting the format on a
-                    # line of its own), and this is the one that ends it.  What came between was reasoning, already sent
-                    # as the answer; the tag is dropped and the text after it starts over, so a call that follows is
-                    # not taken for a quote by the code fence or backtick the reasoning left open.
+                if stray >= 0 and (first_call < 0 or stray < first_call):
+                    # #4077: the reasoning ended at a `</think>` (or `<channel|>`) the model wrote while thinking
+                    # (quoting the format on a line of its own), and this is the one that ends it.  What came between
+                    # was reasoning, already sent as the answer; the tag is dropped and the text after it starts over,
+                    # so a call that follows is not taken for a quote by the code fence or backtick the reasoning left open.
                     if stray:
                         out.append(Event("content", self._track(self.buf[:stray])))
-                    self.buf = self.buf[stray + len(THINK_END):]
+                    self.buf = self.buf[stray + len(self.think_end):]
                     self._reset_track()
                     self.lead = True
                     self.stray_think += 1
                     continue
                 b, decided = self._bare_opener() if self.recover and self.allow_bare_function and self.schemas else (-1, False)
-                if b >= 0 and (i < 0 or b < i):
+                if b >= 0 and (first_call < 0 or b < first_call):
                     # recover: <function=NAME> alone at the start of a line - the call without its <tool_call>.
                     # Until the name has arrived it is held.
                     j = b
@@ -1941,10 +2380,12 @@ class OutputParser:
                     self.buf = self.buf[b:]
                     self.state, self.bare = "call", True
                     continue
-                if i < 0:
+                if first_call < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_END) if self.after_think else (CALL_START,))
+                    hold = ((CALL_START, GEMMA_CALL_START, self.think_end)
+                            if self.after_think else (CALL_START, GEMMA_CALL_START))
+                    j = len(self.buf) - self._hold(self.buf, hold)
                     if self.recover and self.allow_bare_function and self.schemas:            # a line that may be becoming a bare <function=
                         k = self.buf.rfind("\n") + 1
                         tail = self.buf[k:]
@@ -1956,6 +2397,60 @@ class OutputParser:
                         out.append(Event("content", self._track(self.buf[:j])))
                         self.buf = self.buf[j:]
                     return out
+                if g >= 0 and (i < 0 or g < i):
+                    snap = self._snap()
+                    self._track(self.buf[:g])
+                    in_code = self._in_code()
+                    self._restore(snap)
+                    if in_code:
+                        out.append(Event("content", self._track(self.buf[:g + len(GEMMA_CALL_START)])))
+                        self.buf = self.buf[g + len(GEMMA_CALL_START):]
+                        continue
+                    after = self.buf[g + len(GEMMA_CALL_START):].lstrip()
+                    if not after.startswith("call:"):
+                        if "call:".startswith(after):
+                            j = g
+                            while j > 0 and self.buf[j - 1] == "\n":
+                                j -= 1
+                            if j > 0:
+                                out.append(Event("content", self._track(self.buf[:j])))
+                                self.buf = self.buf[j:]
+                            return out
+                        out.append(Event("content", self._track(self.buf[:g + len(GEMMA_CALL_START)])))
+                        self.buf = self.buf[g + len(GEMMA_CALL_START):]
+                        continue
+                    brace = after.find("{")
+                    if brace < 0:
+                        rest_name = after[len("call:"):]
+                        if any(c in rest_name for c in "\r\n \t<>") or len(rest_name) > 128:
+                            out.append(Event("content", self._track(self.buf[:g + len(GEMMA_CALL_START)])))
+                            self.buf = self.buf[g + len(GEMMA_CALL_START):]
+                            continue
+                        j = g
+                        while j > 0 and self.buf[j - 1] == "\n":
+                            j -= 1
+                        if j > 0:
+                            out.append(Event("content", self._track(self.buf[:j])))
+                            self.buf = self.buf[j:]
+                        return out
+                    raw_name = after[len("call:"):brace]
+                    if not raw_name or any(c in raw_name for c in "\r\n \t<>"):
+                        out.append(Event("content", self._track(self.buf[:g + len(GEMMA_CALL_START)])))
+                        self.buf = self.buf[g + len(GEMMA_CALL_START):]
+                        continue
+                    name = self.aliases.get(raw_name, raw_name)
+                    if (self.schemas or self.declared_only) and not self._callable(name):
+                        self.unread += 1
+                        if len(self.unread_names) < 5:
+                            self.unread_names.append(raw_name[:80])
+                        out.append(Event("content", self._track(self.buf[:g + len(GEMMA_CALL_START)])))
+                        self.buf = self.buf[g + len(GEMMA_CALL_START):]
+                        continue
+                    if g and self.buf[:g].strip():
+                        out.append(Event("content", self._track(self.buf[:g].rstrip("\n"))))
+                    self.buf = self.buf[g + len(GEMMA_CALL_START):]
+                    self.state = "gemma_call"
+                    continue
                 # #1058: an opener inside a code fence or inline code is text (a quoted example), never a call.  The
                 # text before it decides, so streamed and whole outputs agree.  Mid-sentence openers still count.
                 snap = self._snap()
@@ -2043,6 +2538,13 @@ class OutputParser:
                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
                 self.buf = self.buf[i + len(CALL_START):]
                 self.state = "call"
+            elif self.state == "gemma_call":
+                end = gemma4_call_end(self.buf)
+                if end < 0:
+                    return out
+                body = self.buf[:end]
+                self.buf = self.buf[end + len(GEMMA_CALL_END):]
+                out += self._finish_gemma_call(body)
             elif self.state == "json":
                 # recover: `{"name": ..., "arguments": {...}}` inside the wrapper is the call once its </tool_call> has
                 # arrived and it names a declared tool; anything else is the text it is
@@ -2151,15 +2653,37 @@ class OutputParser:
             self.buf = ""
             self._reset_scan()
             return out
-        if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
+        if self.state == "gemma_open" and self.buf in (GEMMA_THINK_OPEN, GEMMA_THINK_OPEN + "\r", GEMMA_THINK_END):
+            self.buf, self.state = "", "content"
+        if self.state == "reasoning" and self.buf == self.think_end:   # the output ends on a held `</think>` / `<channel|>`: its end
             self.buf, self.state = "", "content"
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
-            text = CALL_START + self.buf if self.state in ("call", "json") and not self.bare else self.buf
+            if self.state == "gemma_call":
+                text = GEMMA_CALL_START + self.buf
+            elif self.state in ("call", "json") and not self.bare:
+                text = CALL_START + self.buf
+            else:
+                text = self.buf
             out.append(Event(kind, text))
             self.buf = ""
         return out
+
+    def _finish_gemma_call(self, body: str) -> list[Event]:
+        """A whole Gemma 4 `call:NAME{...}` body -> its tool_call event.  With recover, malformed calls stay text."""
+        try:
+            call = parse_gemma4_tool_call(body, notes=self.notes)
+            call.name = self.aliases.get(call.name, call.name)
+            if (self.schemas or self.declared_only) and not self._callable(call.name):
+                raise ValueError(f"undeclared tool {call.name!r}")
+        except ValueError:
+            if not self.recover:
+                raise
+            self.state = "content"
+            return [Event("content", self._track(GEMMA_CALL_START + body + GEMMA_CALL_END))]
+        self.state, self.lead = "content", True
+        return [Event("tool_call", call=call)]
 
     def _finish_call(self, body: str) -> list[Event]:
         """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not

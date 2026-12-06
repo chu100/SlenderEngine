@@ -60,8 +60,9 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages, anthropic_tools,  # noqa: E402
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
+from serve.frontend import (GEMMA_REASONING_CLOSE, GEMMA_REASONING_WRAP_UP, GEMMA_THINK_OPEN, THINK_END, ChatTemplate,  # noqa: E402
+                            Event, OutputParser, anthropic_to_messages, anthropic_tools, forced_call, images_of,
+                            literal_tags, mark_think_literals, openai_to_messages, require_messages, to_gemma4_force,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import inkling  # noqa: E402
@@ -4943,9 +4944,14 @@ class Service:
         self.family = None                              # the model family ("deepseek41"): set_family() below
         # #123 / #1053: what closes a thinking written past its budget or retried.  Inkling 2 closes its blocks with
         # `<|end_message|>` (serve/inkling.py), so set_family() swaps these for its markers.
-        self.reasoning_close = REASONING_CLOSE
-        self.reasoning_wrap_up = REASONING_WRAP_UP
+        self.reasoning_close = (GEMMA_REASONING_CLOSE if getattr(template, "thinking_style", None) == "gemma4"
+                                else REASONING_CLOSE)
+        self.reasoning_wrap_up = (GEMMA_REASONING_WRAP_UP if getattr(template, "thinking_style", None) == "gemma4"
+                                  else REASONING_WRAP_UP)
+        if getattr(template, "tool_format", None) == "gemma4":
+            self._force_text = to_gemma4_force
         self.parser_cls = OutputParser                  # reads the model's output (reasoning, content, tool calls)
+        self._prompt_state = threading.local()          # per-thread metadata from prepare() (e.g. think_prefilled)
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -4961,9 +4967,16 @@ class Service:
     def set_family(self, family: str | None) -> None:
         """A family whose text differs from the Qwen form this server was written for (DeepSeek-V4.1: its own end
         token, DSML tool calls, reasoning-effort words; Inkling 2: typed content blocks, its own end token, its own
-        tool-call JSON).  The others keep the defaults."""
+        tool-call JSON; Gemma 4: `<|channel>thought` / `<channel|>` reasoning and `<|tool_call>call:...<tool_call|>`).
+        The others keep the defaults."""
         self.family = family
-        self.reasoning_close, self.reasoning_wrap_up = REASONING_CLOSE, REASONING_WRAP_UP
+        is_gemma4 = (family == "gemma4" or getattr(self.template, "thinking_style", None) == "gemma4")
+        self.reasoning_close = GEMMA_REASONING_CLOSE if is_gemma4 else REASONING_CLOSE
+        self.reasoning_wrap_up = GEMMA_REASONING_WRAP_UP if is_gemma4 else REASONING_WRAP_UP
+        self.parser_cls = OutputParser
+        self._force_text = (to_gemma4_force
+                            if (family == "gemma4" or getattr(self.template, "tool_format", None) == "gemma4")
+                            else None)
         if family == "deepseek41":
             from serve import dsml
             eos = (getattr(self.tok, "special_ids", None) or {}).get("eos", 1)
@@ -4984,6 +4997,13 @@ class Service:
             self.reasoning_close, self.reasoning_wrap_up = inkling.REASONING_CLOSE, inkling.REASONING_WRAP_UP
         import serve.frontend as _frontend
         _frontend.use_family(family, template=self.template)
+
+    def _is_thinking(self, kwargs: dict) -> bool:
+        """Whether this request renders with thinking enabled, respecting the template's own default
+        (e.g. Gemma 4 defaults enable_thinking=false, while Qwen/DeepSeek/MiniCPM default true)."""
+        default = getattr(self.template, "default_thinking", True)
+        et = kwargs.get("enable_thinking")
+        return default if et is None else bool(et)
 
     _force_text = None
 
@@ -5971,9 +5991,10 @@ class Service:
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
-        is_qwen4_eff = getattr(self.template, "effort_profile", "qwen38") == "qwen4"
+        profile = getattr(self.template, "effort_profile", "qwen38")
+        is_qwen4_eff = profile == "qwen4"
         default_effs = (None, "", "high") if is_qwen4_eff else (None, "", "xhigh", "high")
-        if not self.effort_end or (not off and effort in default_effs):
+        if not self.effort_end or profile in ("gemma4", "boolean") or (not off and effort in default_effs):
             return self.template.render(messages, tools=tools, **kwargs)
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
@@ -5997,6 +6018,11 @@ class Service:
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
+        if store:
+            think_style = getattr(self.template, "thinking_style", "think")
+            self._prompt_state.think_prefilled = (
+                prompt.endswith(GEMMA_THINK_OPEN + "\n") if think_style == "gemma4" else True
+            )
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
@@ -6085,7 +6111,8 @@ class Service:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and kwargs.get("enable_thinking", True) is False:
+        thinking = self._is_thinking(kwargs)
+        if force and not thinking:
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -6199,7 +6226,7 @@ class Service:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images) or ds_pics)
         if req is not None:
             self.set_restore_points(req, ids, bool(images) or ds_pics)
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        return ids, thinking, max_new
 
     def deepseek_turn_ids(self):
         """(<｜User｜>'s id, <｜System｜>'s id) of the DeepSeek template, each None where the vocabulary has no such single token."""
@@ -6418,9 +6445,15 @@ class Service:
                 print(f"[server] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                       f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
+        think_style = getattr(self.template, "thinking_style", "think")
+        think_prefilled = getattr(self._prompt_state, "think_prefilled", None)
+        self._prompt_state.think_prefilled = None
+        if think_prefilled is None:
+            think_prefilled = (think_style != "gemma4")
         parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
-                                 deferred=deferred)
+                                 deferred=deferred, think_style=think_style, think_prefilled=think_prefilled)
+        think_end = getattr(parser, "think_end", THINK_END)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -6614,8 +6647,8 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
-                                    if force and parser.state == "reasoning" and parser.buf == THINK_END:
-                                        opens = True    # #537: the held </think> was the end: the call opens there
+                                    if force and parser.state == "reasoning" and parser.buf == think_end:
+                                        opens = True    # #537: the held </think> / <channel|> was the end: the call opens there
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
@@ -6754,7 +6787,7 @@ class Service:
                             continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
-                                and parser.buf != THINK_END         # #537: not after a held </think>, the end
+                                and parser.buf != think_end         # #537: not after a held </think> / <channel|>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
@@ -9646,8 +9679,8 @@ def clean_shared_defaults(d) -> dict:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
-            if value not in ("none", "low", "medium", "high", "xhigh", "max"):
-                raise ValueError("reasoning_effort: none, low, medium, high, xhigh or max")
+            if value not in ("none", "on", "low", "medium", "high", "xhigh", "max"):
+                raise ValueError("reasoning_effort: none, on, low, medium, high, xhigh or max")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
@@ -10039,7 +10072,7 @@ FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35
 
 #: The families whose text is not the Qwen form the server was written for: Service.set_family() gives each its own
 #: output parser and end tokens.
-FAMILY_PARSERS = ("deepseek41", "inkling2")
+FAMILY_PARSERS = ("deepseek41", "inkling2", "gemma4")
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the

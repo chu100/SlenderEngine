@@ -21,11 +21,12 @@ class FamilyName(unittest.TestCase):
         self.assertEqual(default_model_name({"arch": "qwen4exp"}), "qwen3.8-flash-next")
         self.assertEqual(default_model_name({"arch": "deepseek41"}), "deepseek-v4.1-flash")
         self.assertEqual(default_model_name({"arch": "inkling2"}), "inkling-2-mini")
+        self.assertEqual(default_model_name({"arch": "gemma4"}), "gemma-4-26b-a4b")
 
     def test_old_configs(self):
         self.assertEqual(default_model_name({}), "qwen3.8-flash-next")
         self.assertEqual(default_model_name({"arch": "something-else"}), "qwen3.8-flash-next")
-        self.assertEqual(set(FAMILY_MODEL_NAMES), {"qwen4exp", "qwen35moe", "deepseek41", "inkling2"})
+        self.assertEqual(set(FAMILY_MODEL_NAMES), {"qwen4exp", "qwen35moe", "deepseek41", "inkling2", "gemma4"})
 
 
 if __name__ == "__main__":
