@@ -891,15 +891,20 @@ void G4PrefillWorkspace::release() {
         mmq_ctx_ = nullptr;
     }
     if (arena_) {
-        (void) cudaFree(arena_);
+        if (!arena_borrowed_) (void) cudaFree(arena_);
         arena_ = nullptr;
     }
+    arena_borrowed_ = false;
     arena_bytes_ = 0;
     last_compute_stream_ = nullptr;
     last_copy_stream_ = nullptr;
 }
 
 bool G4PrefillWorkspace::warm_handles(void* compute_stream, void* copy_stream, std::string& err) {
+    // Warm K-quant MMQ library (strata_kq, when STRATA_MMQ_KQ=1) before G4Tier sizes its VRAM arena.
+    if (strata::prefill::mmq::built()) {
+        (void) strata::prefill::mmq::supported(12);   // GGML_TYPE_Q4_K
+    }
     return ensure_handles(compute_stream, copy_stream, nullptr, 0, nullptr, 0, false, err);
 }
 
@@ -999,7 +1004,8 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                              const int32_t* toks, int n_tok, int pos0,
                              float* out_x_last, size_t reserve_bytes,
                              void* compute_stream, void* copy_stream, std::string& err,
-                             const G4PrefillImageSpan* image_spans, int n_image_spans) {
+                             const G4PrefillImageSpan* image_spans, int n_image_spans,
+                             void* borrowed_arena, size_t borrowed_bytes) {
     if (n_tok <= 0) return true;
     if (mv.n_layers <= 0 || mv.N <= 0 || mv.n_head <= 0 || mv.n_expert <= 0 || mv.n_expert > kMaxExperts ||
         mv.top_k <= 0 || mv.top_k > kMaxTopK || mv.window <= 0 || !kv || !toks) {
@@ -1112,11 +1118,12 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
         }
     }
 
-    // 2. Dynamic VRAM-aware chunk_T selection (respects free VRAM & reserve_bytes).
-    size_t free_b = 0, tot_b = 0;
-    if (!ck_cuda(cudaMemGetInfo(&free_b, &tot_b), "cudaMemGetInfo", err)) return false;
+    // 2. Dynamic VRAM-aware chunk_T selection (respects Windows DXGI local VRAM budget & reserve_bytes,
+    //    and reuses G4Tier::slru_arena_ when borrowed so transient prefill adds 0 new WDDM allocation pressure).
+    size_t tot_b = 0;
+    const size_t free_b = g4_effective_vram_free(&tot_b, nullptr);
 
-    // G4Tier packs resident experts down to ~reserve_bytes (typically 1024 MiB) free. Keep a hard safety floor
+    // G4Tier packs resident experts down to ~reserve_bytes (typically 576-1024 MiB) free. Keep a hard safety floor
     // free *during* transient prefill so the driver never spills; full reserve_bytes is restored on release().
     const size_t floor_min = (size_t) (128ull << 20);
     const size_t floor_max = (size_t) (256ull << 20);
@@ -1158,11 +1165,20 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                 max_gu_bytes, max_d_bytes, has_keqv, fused_keqv, any_mmq, any_f16_moe,
                 any_qkv_f32, any_ffn_gu_f32, any_ffn_dn_f32, any_bf16_dense, ws_bytes, dq_elems,
                 (std::max)(1024, max_span_len));
+            if (borrowed_arena != nullptr && cand.total_bytes <= borrowed_bytes) {
+                arena_ = static_cast<uint8_t*>(borrowed_arena);
+                arena_bytes_ = cand.total_bytes;
+                arena_borrowed_ = true;
+                L = cand;
+                allocated = true;
+                break;
+            }
             if (cand.total_bytes > avail_b) continue;
             uint8_t* ptr = nullptr;
             if (cudaMalloc((void**) &ptr, cand.total_bytes) == cudaSuccess) {
                 arena_ = ptr;
                 arena_bytes_ = cand.total_bytes;
+                arena_borrowed_ = false;
                 L = cand;
                 allocated = true;
                 break;
@@ -1172,7 +1188,8 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
     }
     if (!allocated) {
         err = "g4_prefill: insufficient free VRAM for transient prefill scratch (" +
-              std::to_string(free_b >> 20) + " MiB free, need >= " +
+              std::to_string(free_b >> 20) + " MiB effective free, " +
+              std::to_string(borrowed_bytes >> 20) + " MiB borrowed SLRU, need >= " +
               std::to_string(safety_floor >> 20) + " MiB safety floor)";
         return false;
     }

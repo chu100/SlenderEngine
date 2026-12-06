@@ -133,6 +133,7 @@ void G4Tier::free_all() {
     slru_bytes_ = 0;
     slru_slots_ = 0;
     slru_free_count_ = 0;
+    slru_borrowed_ = false;
     slru_table_.clear();
     for (uint8_t* p : pinned_host_)
         if (p) cudaFreeHost(p);
@@ -351,8 +352,68 @@ void G4Tier::reset_cold_hits(void* stream) {
     TCK(cudaMemsetAsync(d_cold_hits_, 0, n_slots * sizeof(uint32_t), (cudaStream_t) stream));
 }
 
+bool G4Tier::borrow_slru_arena(void*& ptr, size_t& bytes, void* compute_stream, void* copy_stream) {
+    ptr = nullptr;
+    bytes = 0;
+    static const bool lend_on = [] {
+        const char* v = std::getenv("STRATA_G4_SLRU_LEND");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (!lend_on || !on_ || slru_borrowed_ || slru_arena_ == nullptr || slru_bytes_ == 0) return false;
+
+    // Wait for any in-flight decode / promotion work that could still be reading SLRU slots.
+    if (compute_stream) TCK(cudaStreamSynchronize((cudaStream_t) compute_stream));
+    else TCK(cudaDeviceSynchronize());
+    if (copy_stream && copy_stream != compute_stream) TCK(cudaStreamSynchronize((cudaStream_t) copy_stream));
+
+    // Evict every active SLRU occupant back to its pinned cold home (static core slots stay untouched).
+    bool evicted_any = false;
+    for (int s = 0; s < slru_slots_; ++s) {
+        SlruEntry& ent = slru_table_[(size_t) s];
+        if (ent.layer < 0) continue;
+        const size_t ev_idx = (size_t) ent.layer * (size_t) n_expert_ + (size_t) ent.expert;
+        slots_[ev_idx].dev = nullptr;
+        if (h_slot_ptrs_pin_) h_slot_ptrs_pin_[ev_idx] = (uint64_t) slots_[ev_idx].dev_mapped;
+        if (h_is_cold_pin_) h_is_cold_pin_[ev_idx] = 1u;
+        expert_slru_slot_[ev_idx] = -1;
+        ++layer_cold_count_[(size_t) ent.layer];
+        ++total_cold_;
+        ent.layer = -1;
+        ent.expert = -1;
+        ent.last_used_tick = 0;
+        evicted_any = true;
+    }
+    slru_free_count_ = slru_slots_;
+
+    // Sync updated device pointer/cold tables BEFORE prefill or subsequent decode graphs execute.
+    if (evicted_any) {
+        const size_t n_slots = (size_t) n_layers_ * (size_t) n_expert_;
+        const cudaStream_t cp = copy_stream ? (cudaStream_t) copy_stream : (cudaStream_t) compute_stream;
+        if (d_slot_ptrs_ && h_slot_ptrs_pin_) {
+            TCK(cudaMemcpyAsync(d_slot_ptrs_, h_slot_ptrs_pin_, n_slots * sizeof(uint64_t),
+                                cudaMemcpyHostToDevice, cp));
+        }
+        if (d_is_cold_ && h_is_cold_pin_) {
+            TCK(cudaMemcpyAsync(d_is_cold_, h_is_cold_pin_, n_slots * sizeof(uint8_t),
+                                cudaMemcpyHostToDevice, cp));
+        }
+        TCK(cudaStreamSynchronize(cp));
+    }
+
+    slru_borrowed_ = true;
+    ptr = slru_arena_;
+    bytes = slru_bytes_;
+    return true;
+}
+
+void G4Tier::return_slru_arena() {
+    if (!slru_borrowed_) return;
+    // SLRU metadata was cleanly evicted & reset before lending; decode will re-warm SLRU naturally.
+    slru_borrowed_ = false;
+}
+
 int G4Tier::maybe_promote(void* compute_stream, void* copy_stream, int max_promotions, long long* out_window_cold) {
-    if (!d_cold_hits_ || !h_cold_hits_pin_) {
+    if (slru_borrowed_ || !d_cold_hits_ || !h_cold_hits_pin_) {
         if (out_window_cold) *out_window_cold = 0;
         return 0;
     }

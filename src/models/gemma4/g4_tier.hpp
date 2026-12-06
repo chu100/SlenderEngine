@@ -135,6 +135,14 @@ public:
     /// Zeroes `d_cold_hits_` asynchronously on `stream` (e.g. on `g4_reset`).
     void reset_cold_hits(void* stream = nullptr);
 
+    /// Lends `slru_arena_` (~550-600 MiB) to transient prefill with zero new WDDM allocation pressure.
+    /// Synchronizes streams, evicts all active SLRU slots back to their pinned cold homes (updating device
+    /// pointer/cold tables in-place so captured decode graphs stay valid), and returns the raw device buffer.
+    /// Opt-out: `STRATA_G4_SLRU_LEND=0`.
+    bool borrow_slru_arena(void*& ptr, size_t& bytes, void* compute_stream = nullptr, void* copy_stream = nullptr);
+    /// Returns the previously borrowed SLRU arena after prefill streams have synchronized.
+    void return_slru_arena();
+
     /// Host stats combined with GPU device counters (synced on `stream` if non-null), without mutating host counters.
     G4TierStats combined_stats(void* stream = nullptr) const;
     double arena_gib() const { return arena_gib_; }
@@ -173,6 +181,7 @@ private:
     size_t slru_bytes_ = 0;
     int slru_slots_ = 0;
     int slru_free_count_ = 0;
+    bool slru_borrowed_ = false;
     uint64_t slru_tick_ = 0;
     long long slru_promotions_ = 0;
     std::vector<SlruEntry> slru_table_;

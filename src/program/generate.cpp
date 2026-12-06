@@ -4382,14 +4382,20 @@ int main(int argc, char** argv) {
     }
 #endif
     // FP16 idx_pooled: halves QSA pooled indexer VRAM (320 -> 160 MiB at 262K) and halves decode QSA indexer bandwidth.
-    // Default ON when total VRAM <= 6 GiB or (low_vram_profile && max_context >= 131072); STRATA_IDX_FP16=0 opts out.
+    // Default ON when total VRAM <= 6 GiB, or (total VRAM <= 12.5 GiB || low_vram_profile) at max_context >= 131072;
+    // STRATA_IDX_FP16=0 opts out. Keep RoPE in VRAM on > 6 GiB cards (only host-offload RoPE when <= 6 GiB / low_vram).
     {
         const char* idx_env = std::getenv("STRATA_IDX_FP16");
+        constexpr uint64_t kIdxFp16LongCtxMaxVram = (uint64_t) (12.5 * 1073741824.0);
         const bool idx_fp16 = (idx_env != nullptr && idx_env[0] != '\0')
                                   ? (std::atoi(idx_env) != 0)
                                   : ((init_vram_total > 0 && init_vram_total <= (6ull << 30)) ||
-                                     (low_vram_profile && o.max_context >= 131072));
+                                     (o.max_context >= 131072 &&
+                                      (low_vram_profile ||
+                                       (init_vram_total > 0 && init_vram_total <= kIdxFp16LongCtxMaxVram))));
         strata::core::qsa_set_idx_fp16(idx_fp16);
+        strata::core::qsa_set_rope_on_host(
+            low_vram_profile || (init_vram_total > 0 && init_vram_total <= (6ull << 30)));
         if (idx_fp16) {
             std::fprintf(stderr, "strata generate: QSA idx_pooled FP16 ON (-50%% indexer VRAM, -160 MiB at 262K; "
                                  "STRATA_IDX_FP16=0 opts out)\n");
@@ -11958,16 +11964,18 @@ int main(int argc, char** argv) {
                                                : "A smaller --prefill, or auto,");
         if (resident_ok) {
             // --adapt-async: twice the exchange buffers - the second half bounces the copies in whose source is not
-            // page-locked (an asynchronous copy instead of the driver's staged, synchronous one)
-            if (o.adapt_async && !src.reserve_exchanges(2 * std::min<int64_t>(o.adapt_swaps, 96), err,
-                                                        std::min<int64_t>(o.adapt_swaps, 96)))
+            // page-locked (an asynchronous copy instead of the driver's staged, synchronous one). Cap at 32 slots on
+            // <= 36 GiB RAM hosts (-260 MiB pinned RAM) vs 96 on larger hosts.
+            const uint64_t host_ram = strata::platform::total_physical_memory();
+            const int64_t exch_cap = (host_ram > 0 && host_ram <= (36ull << 30)) ? int64_t{32} : int64_t{96};
+            const int64_t exch_n = (std::min)((int64_t) o.adapt_swaps, exch_cap);
+            if (o.adapt_async && !src.reserve_exchanges(2 * exch_n, err, exch_n))
                 adapt_async_off(err.c_str());
             // pageable buffers would make every copy of a round synchronous (the driver stages them): that is the
             // blocking tier's cost, so the asynchronous tier is not worth running - said, and the blocking tier stays
             if (o.adapt_async && !src.exchange_pinned())
                 adapt_async_off("the exchange buffers could not be page-locked");
-            if (o.adapt_every > 0 && o.adapt_swaps > 0 &&
-                !src.reserve_exchanges(std::min<int64_t>(o.adapt_swaps, 96), err)) {
+            if (o.adapt_every > 0 && o.adapt_swaps > 0 && !src.reserve_exchanges(exch_n, err)) {
                 std::fprintf(stderr, "strata generate: CPU expert residency: %s\n", err.c_str());
                 return 1;
             }
@@ -12005,7 +12013,16 @@ int main(int argc, char** argv) {
         // the file cache keeps those, and every refill after a prompt read the drive instead).  Windows and Linux: the
         // unbuffered reads exist there
 #if defined(_WIN32) || defined(__linux__)
-        if (o.mmap_experts && (o.resident_budget > 0 || (o.resident_soft && resident_ok && !whole_err.empty())) && !startup_kept) {
+        const bool win_disk_experts =
+#if defined(_WIN32)
+            (!resident_ok || !src.complement_full() ||
+             (lend_from >= 0 && xcache.slots() > lend_from && src.resident_lent_slots() < xcache.slots() - lend_from));
+#else
+            false;
+#endif
+        if (o.mmap_experts &&
+            (o.resident_budget > 0 || (o.resident_soft && resident_ok && !whole_err.empty()) || win_disk_experts) &&
+            !startup_kept) {
             std::string why;
             const bool was = src.unbuffered();
             const bool ub = src.recheck_unbuffered(why);
@@ -12958,11 +12975,24 @@ int main(int argc, char** argv) {
 #else
                 constexpr bool pf_small_hip = false;
 #endif
+                int pf_small_cc = 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                {
+                    int maj = 0, min = 0;
+                    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, primary_device) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, primary_device) == cudaSuccess) {
+                        pf_small_cc = strata::cc_major_of(maj) * 10 + strata::cc_minor_of(min);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+#endif
+                const bool keep_fused_lm = !pf_small_hip && pf_small_cc >= 80 && g.n_embd == 2048 && g.n_ff == 512;
                 const char* fe = std::getenv("STRATA_PF_FUSED");
                 const char* le = std::getenv("STRATA_PREFILL_LAYER_MAJOR");
                 const strata::SmallCardPromptPath pp = strata::small_card_prompt_path(
                     chunk, pf_small_hip, 1, strata::kernels::cpu::expert_layout().native, strata::qwen_defaults_026(),
-                    fe != nullptr && fe[0] != '\0', le != nullptr && le[0] != '\0');
+                    fe != nullptr && fe[0] != '\0', le != nullptr && le[0] != '\0', keep_fused_lm);
                 if (pp.any()) {
                     const int64_t chunk_default = chunk;
                     if (pp.fused_off) strata::prefill::pf_fused_override().store(0);
@@ -12988,9 +13018,10 @@ int main(int argc, char** argv) {
                                      (long long) chunk);
                     } else
                     std::fprintf(stderr, "strata serve: small expert cache: the default prompt path would read in chunks of %lld tokens (under %lld), "
-                                         "so prompts read with the unfused experts%s (chunk %lld tokens); STRATA_PF_SMALL=0 keeps the default path, "
+                                         "so prompts read with the %s experts%s (chunk %lld tokens); STRATA_PF_SMALL=0 keeps the default path, "
                                          "STRATA_PF_FUSED / STRATA_PREFILL_LAYER_MAJOR set by hand win\n",
                                  (long long) chunk_default, (long long) strata::kSmallCardChunkBelow,
+                                 pp.fused_off ? "unfused" : "fused",
                                  pp.layer_major ? " and, from two chunks, the layer-major walk" : "", (long long) chunk);
                 }
             }
@@ -16056,7 +16087,9 @@ int main(int argc, char** argv) {
         // exchange buffers, no RAM moves (see a_arena below)
         const bool a_arena = srcp == &arena_src;
         // as the blocking tier's exchange buffers; the arena has none, so its rounds are as large as the blocking tier's
-        const int64_t a_cap = a_arena ? (int64_t) o.adapt_swaps : (std::min)((int64_t) o.adapt_swaps, int64_t{96});
+        const uint64_t a_host_ram = strata::platform::total_physical_memory();
+        const int64_t a_exch_cap = (a_host_ram > 0 && a_host_ram <= (36ull << 30)) ? int64_t{32} : int64_t{96};
+        const int64_t a_cap = a_arena ? (int64_t) o.adapt_swaps : (std::min)((int64_t) o.adapt_swaps, a_exch_cap);
         const auto a_env = [](const char* name, int def) {
             const char* v = std::getenv(name);
             return v != nullptr && *v != 0 ? std::atoi(v) : def;

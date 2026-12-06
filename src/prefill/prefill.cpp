@@ -26,8 +26,10 @@
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/expert_cache.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/fork_defaults.hpp"
+#include "strata/platform/memory.hpp"
 
 #include "strata/core/layout.hpp"
 #include "strata/core/shared_kv_pool.hpp"
@@ -859,9 +861,9 @@ struct Alloc {
 // j-th unpinned expert, in launch order - lands in host buffer j % kRing, which is free again once the DMA of job
 // j - kRing (recorded by the launching thread, `issued`) is done.
 struct Stager {
-    // D-5: the pinned ring's depth (STRATA_STAGER_RING, default 16) - how far the host copies can run ahead of the
-    // DMAs of the unpinned experts' blobs
-    int kRing = 16;
+    // D-5: the pinned ring's depth (STRATA_STAGER_RING, default 64 on >36 GiB RAM, 32 on <=36 GiB RAM) - how far the
+    // host copies can run ahead of the DMAs of the unpinned experts' blobs
+    int kRing = 32;
     // pp-opt: the jobs a thread claims at once (STRATA_STAGER_BATCH; set by init's caller, at most kMaxBatch and kRing)
     static constexpr int kMaxBatch = 32;
     int batch = 1;
@@ -2156,10 +2158,18 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                 std::fprintf(stderr, "prefill: the GGUF experts are %.0f%% in the page cache; the stager takes the RAM profile\n", warm * 100.0);
             }
         }
-        // fork default (an IQ pack on Windows, PF-STAGE): 3 copy threads, not 4 - with the in-place reads the drives stay in their fast mode
+        // RAM-mode staging defaults: 8 threads / 64-deep ring on > 36 GiB RAM, 6 threads / 32-deep ring on <= 36 GiB RAM
+        // (fast PCIe staging without bloating pinned host RAM); STRATA_STAGER_THREADS / STRATA_STAGER_RING override.
+        const uint64_t host_ram = strata::platform::total_physical_memory();
+        const bool big_ram = (host_ram == 0 || host_ram > (36ull << 30));
+        const int ram_threads_cap = big_ram ? 8 : 6;
+        const int ram_ring_def = big_ram ? 64 : 32;
+        const int hw_cap = hw > 0 ? (std::max)(2, hw) : ram_threads_cap;
         const int threads = stv ? std::clamp(std::atoi(stv), 1, 32) : files ? 32
-                          : std::max(2, std::min(strata::platform::g_fork_pack_defaults ? 3 : 4, hw / 4));
-        if (files && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 4 * threads;
+                          : (std::min)(ram_threads_cap, hw_cap);
+        if (std::getenv("STRATA_STAGER_RING") == nullptr) {
+            m.stager->kRing = files ? (4 * threads) : ram_ring_def;
+        }
         // pp-opt: with files, each thread claims runs of neighbouring blobs and reads them as one request (copy_blobs);
         // STRATA_STAGER_BATCH=1 is the A/B arm (one blob per request, as before)
         {
@@ -2396,7 +2406,11 @@ void carve_region_ptrs(ImplT& m, size_t T, uint8_t* base, uint64_t region, bool 
 bool kv_prefetch_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_KV_PREFETCH");
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
         return e ? std::atoi(e) != 0 : false;
+#else
+        return e ? std::atoi(e) != 0 : true;
+#endif
     }();
     return on;
 }
@@ -7550,14 +7564,20 @@ int lm_r_env() {            // 0 auto, 1 vram, 2 host
     }();
     return v;
 }
-// VRAM left free while a prompt runs (the verify windows, the driver): 96 MiB when explicit, 128 MiB when auto
+// VRAM left free while a prompt runs (the verify windows, the driver): 128/96 MiB on Linux, 320 MiB on Windows WDDM
 // (Prefill::lm_release frees the super-chunk buffer before verify graph capture or head repacking).
 int64_t lm_margin_bytes(bool by_default) {
     static const int64_t explicit_v = [] {
-        const char* e = std::getenv("STRATA_PREFILL_LM_MARGIN_MIB");
-        return e ? (int64_t) std::atoll(e) << 20 : (int64_t) -1;
+        const char* e = std::getenv("STRATA_LM_MARGIN_MIB");
+        if (e == nullptr || e[0] == '\0') e = std::getenv("STRATA_PREFILL_LM_MARGIN_MIB");
+        return (e != nullptr && e[0] != '\0') ? ((int64_t) std::atoll(e) << 20) : (int64_t) -1;
     }();
-    return explicit_v >= 0 ? explicit_v : (int64_t) (by_default ? 128 : 96) << 20;
+#if defined(_WIN32)
+    (void) by_default;
+    return explicit_v >= 0 ? explicit_v : ((int64_t) 320 << 20);
+#else
+    return explicit_v >= 0 ? explicit_v : ((int64_t) (by_default ? 128 : 96) << 20);
+#endif
 }
 // Default super-chunk targets: 32,768 when R is in pinned host, up to 50,000 when R fits in VRAM (r_dev=true).
 constexpr int64_t kLmDefaultTokens = 32768;
@@ -7715,11 +7735,36 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
 
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
+    free_b = (std::min)(free_b, (size_t) strata::core::device_free_bytes());
     const int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
     m.lm.free_mib = (int64_t) (free_b >> 20);
 
     const strata::kernels::QsaShapes s_qsa = core::qsa_shapes(g);
     const auto align256 = [](size_t b) -> size_t { return (b + 255u) & ~(size_t) 255u; };
+    const bool lm_omit_mixed_env = [] {
+        const char* v = std::getenv("STRATA_LM_OMIT_MIXED");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    const bool lm_cpu_rows_off = [] {
+        const char* v = std::getenv("STRATA_LM_CPU_ROWS");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) <= 0;
+    }();
+    const auto fused_bufs_ok_for = [&](int64_t tsub_c) -> bool {
+        const int64_t G_c = tsub_c * K;
+        const size_t gu_b = (tsub_c < m.T)
+                                ? (moe_bufs((size_t) tsub_c, m.g->n_expert, m.fused_bufs, m.layout_tail).gu * sizeof(float))
+                                : m.gu_bytes;
+        const size_t h_b = (tsub_c < m.T)
+                               ? (moe_bufs((size_t) tsub_c, m.g->n_expert, m.fused_bufs, m.layout_tail).h * sizeof(float))
+                               : m.h_bytes;
+        return m.GU != nullptr && m.H != nullptr &&
+               gu_b >= fused::group_bytes(G_c, MMQ_GROUP) &&
+               h_b >= fused::act_bytes(G_c, FF);
+    };
+    const auto can_omit_mixed = [&](int64_t tsub_c) -> bool {
+        return lm_omit_mixed_env && lm_cpu_rows_off && all_lm_fused && any_fused && !any_fp16 &&
+               fused_bufs_ok_for(tsub_c) && fused_bufs_ok_for(m.T);
+    };
 
     // 3-pool placement for r_dev == true (0 B FP32 R_host PCIe traffic):
     //   Pool 0: m.region tail above sub_reg (when tsub < m.T, single-stage only)
@@ -7741,12 +7786,13 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         const size_t xa_b = any_fp16 ? (size_t) s * (size_t) N * 2u
                           : any_fused ? fused::act_bytes(s, N) : (size_t) 0;
         const size_t idsw_b = align256((size_t) s * (size_t) K * 4u) + align256((size_t) s * (size_t) K * 4u);
+        const bool drop_mixed = can_omit_mixed(tsub);
         out = LmPlace{};
         out.tsub = tsub;
         out.s = s;
         out.sub_reg = sub_reg;
         out.sz[0] = align256((size_t) s * (size_t) D * 4u);         // R
-        out.sz[1] = align256((size_t) s * (size_t) N * 4u);         // mixed
+        out.sz[1] = drop_mixed ? (size_t) 0 : align256((size_t) s * (size_t) N * 4u); // mixed (omitted when 100% fused)
         out.sz[2] = align256((size_t) s * (size_t) N * 4u);         // acc
         out.sz[3] = xa_b > 0 ? align256(xa_b) : (size_t) 0;         // mixed_h / xa
         out.sz[4] = align256(tab_b);                                // tab
@@ -7872,8 +7918,9 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         }
         const int64_t G = m.T * K;
         const size_t xa_per = any_fp16 ? (size_t) N * 2u : any_fused ? fused::act_bytes(1, N) : (size_t) 0;
+        const bool drop_mixed_host = can_omit_mixed(m.T);
         const auto host_dev_bytes = [&](int64_t s) {
-            const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4ull + (uint64_t) xa_per;
+            const uint64_t per = (uint64_t) ((drop_mixed_host ? N : 2 * N) + HC + 2 * K) * 4ull + (uint64_t) xa_per;
             return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4ull + 4096ull + (uint64_t) m.T * D * 4ull + 256ull;
         };
         int64_t s = S;
@@ -7985,7 +8032,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         const size_t xa_b = any_fp16 ? (size_t) s_use * (size_t) N * 2u
                           : any_fused ? fused::act_bytes(s_use, N) : (size_t) 0;
         const size_t tab = (size_t) lm_table_ints(s_use * K, G);
-        const uint64_t bytes = align256((size_t) s_use * (size_t) N * 4u) * 2ull +
+        const bool drop_mixed_host = can_omit_mixed(m.T);
+        const uint64_t bytes = (drop_mixed_host ? 1ull : 2ull) * align256((size_t) s_use * (size_t) N * 4u) +
                                (xa_b > 0 ? align256(xa_b) : 0ull) +
                                align256((size_t) s_use * (size_t) HC * 4u) +
                                align256((size_t) s_use * (size_t) K * 4u) * 2ull +
@@ -8000,7 +8048,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         lb.dev = d;
         uint8_t* q = (uint8_t*) d;
         auto carve_b = [&](size_t b) { uint8_t* p = q; q += align256(b); return p; };
-        lb.mixed = (float*) carve_b((size_t) s_use * N * 4);
+        lb.mixed = drop_mixed_host ? nullptr : (float*) carve_b((size_t) s_use * N * 4);
         lb.acc = (float*) carve_b((size_t) s_use * N * 4);
         if (any_fp16) {
             lb.mixed_h = (uint16_t*) carve_b((size_t) s_use * N * 2);
@@ -8147,6 +8195,16 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
 
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
     err.clear();
+    {
+        int64_t max_end = 0;
+        for (const Seg& sg : segs) {
+            if (sg.pos0 + sg.n > max_end) max_end = sg.pos0 + sg.n;
+        }
+        if (max_end > 0 && !core::qsa_kv_host_ensure(max_end)) {
+            err = "prefill (layer-major): lazy host KV growth failed";
+            return false;
+        }
+    }
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
@@ -8368,6 +8426,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         ~Restore() { m.R = R; m.mixed = mixed; m.inj = inj; m.mixed_h = mixed_h; }
     } restore{m, m.R, m.mixed, m.inj, m.mixed_h};
     float* const R_chunk = m.R;
+    float* const mixed_chunk = m.mixed;
     uint16_t* const mixed_h_chunk = m.mixed_h;
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     // KV streaming: track which (session, qsa_ordinal, cells) prefix currently sits in m.stage so consecutive
@@ -8481,6 +8540,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         if (m.src == nullptr || !pf_on) return true;
         const bool do_pre_dma = lb.r_dev && Sn >= stream_all_min() && lm_cpu_rows == 0;
+        bool pre_dma_open = do_pre_dma;
         int n_pre = 0;
         std::vector<Stager::Job> js;
         const bool pdirect = false;   // (STRATA_PREFILL_DIRECT, #1670's other commit, is not ported)
@@ -8488,7 +8548,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (m.host_res && m.cache && m.host_res[(size_t) l * NE + e] >= 0) continue;
             const size_t bbytes = (size_t) lay.blob_bytes(l, e);
             if (m.src->pinned(l, e)) {
-                if (do_pre_dma && n_pre < lm_stage_n) {
+                if (pre_dma_open && n_pre < lm_stage_n) {
                     const uint8_t* b = m.src->blob_stable(l, e);
                     if (b) {
                         const auto tq = Clock::now();
@@ -8505,10 +8565,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ++stats_.experts_streamed;
                         ++lm_streamed;
                         lm_bytes += (uint64_t) bbytes;
+                    } else {
+                        pre_dma_open = false;
                     }
                 }
                 continue;
             }
+            // Stop pre-DMA on the first unpinned non-resident expert so `pre_slot` ONLY ever fills a contiguous
+            // prefix of `uniq` and can never starve an earlier unpinned expert when `lm_held == lm_stage_n`.
+            pre_dma_open = false;
             pf_job[(size_t) e] = (int) js.size();
             if (pdirect || m.src->transient(l, e)) {
                 js.push_back({nullptr, bbytes, m.src, (int32_t) l, e});
@@ -8541,7 +8606,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         core::progress_at("reading the prompt (layer-major): waiting for the GPU (attention, router) at layer", l, pos0);
         const cudaError_t sync_rc = (ids_copied && ev_ids != nullptr) ? cudaEventSynchronize(ev_ids) : cudaStreamSynchronize(cs);
         if (sync_rc != cudaSuccess) {
-            err = std::string("prefill (layer-major): ") + cudaGetErrorString(cudaGetLastError());
+            (void) cudaGetLastError();
+            err = std::string("prefill (layer-major): ") + cudaGetErrorString(sync_rc);
             return false;
         }
         core::progress_at("reading the prompt (layer-major): the experts of layer", l, pos0);
@@ -8574,7 +8640,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             bool held = false;
             ~PoolLayer() { if (held) g_cpu_pool_busy.store(false, std::memory_order_release); }
         } pool_layer;
-        if (lm_cpu_rows > 0 && cpu_pool_ != nullptr && m.src != nullptr && cpu_fmt != nullptr && !lay.mixed_experts &&
+        if (lm_cpu_rows > 0 && lb.mixed != nullptr && cpu_pool_ != nullptr && m.src != nullptr && cpu_fmt != nullptr && !lay.mixed_experts &&
             !strata::kernels::cpu::q2_native_kernels(cpu_fmt->gu_type)) {
             bool expect = false;
             pool_layer.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
@@ -8686,7 +8752,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (lm_fused) {
             const int64_t cap_e = (std::min)((int64_t) fused::kMaxBatch, (int64_t) NE);
             gp_max_ents = (m.gu_bytes >= fused::group_bytes(G, (int) cap_e)) ? cap_e : (int64_t) MMQ_GROUP;
-            gp_max_stream = (std::max)(lm_stage_n / 2, MMQ_GROUP);
+            gp_max_stream = (std::min)(lm_stage_n, (std::max)(lm_stage_n / 2, MMQ_GROUP));
         }
         struct Grp { size_t j0, j1; int32_t r0, nr, maxr; int64_t b_at, u_at, uo_at, nu; };
         std::vector<Grp> grps;
@@ -8818,7 +8884,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (j == 0 || ents[j - 1].e != ents[j].e) last_ent.push_back(j);
             else last_ent.back() = j;
         }
-        const size_t lm_lookahead = (size_t) (lm_fused ? lm_stage_n : (STAGE - 1));
+        const size_t lm_lookahead = (size_t) lm_stage_n;
         std::vector<uint8_t> slot_busy((size_t) lm_stage_n, 0);
         int lm_held = 0;
         for (int32_t e = 0; e < NE; ++e) {
@@ -8885,9 +8951,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const auto& f = lay.fmt[(size_t) l];
             fz_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, (int) N, (int) FF};
             if (!already_quantized) {
+                if (lb.mixed == nullptr) {
+                    err = "prefill (layer-major): missing mixed activations for fused quantization";
+                    return false;
+                }
                 pt.mark(kPfGather, cs);
                 fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
             }
+        } else if (!lm_fused && !fp16_l && n_gpu_ents > 0 && lb.mixed == nullptr) {
+            err = "prefill (layer-major): missing mixed activations for MMQ layer " + std::to_string(l);
+            return false;
         }
         size_t staged = 0, u = 0;
         const uint8_t* blob_dev = nullptr;
@@ -8904,7 +8977,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     ++staged;
                 }
                 if (stage_of[u] < 0) {
+                    if (!resident(e)) {
+                        err = "prefill (layer-major): non-resident expert " + std::to_string(e) + " at layer " +
+                              std::to_string(l) + " was not staged (held=" + std::to_string(lm_held) +
+                              ", stage_n=" + std::to_string(lm_stage_n) + ")";
+                        return false;
+                    }
                     blob_dev = m.cache->device_slot(m.host_res[(size_t) l * NE + e]);
+                    if (blob_dev == nullptr) {
+                        err = "prefill (layer-major): resident expert " + std::to_string(e) + " at layer " +
+                              std::to_string(l) + " has null device slot";
+                        return false;
+                    }
                     ++stats_.experts_resident;
                     ++lm_resident;
                 } else {
@@ -9133,7 +9217,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         cudaStreamWaitEvent(cs, lb.ev_out[c & 1], 0);   // its last download (sub-chunk c - 2) is done
                     }
                 }
-                m.mixed = lb.mixed + t0 * N;
+                m.mixed = lb.mixed != nullptr ? (lb.mixed + t0 * N) : mixed_chunk;
                 m.mixed_h = lb.mixed_h != nullptr ? (lb.mixed_h + t0 * N) : mixed_h_chunk;
                 m.inj = lb.inj + t0 * HC;
                 float* const acc = lb.acc + t0 * N;
@@ -9699,6 +9783,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                         if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
                         moe_shared_init(m.shared, m.sg, acc, T, cs);
+                        if (lb.mixed == nullptr && lb.xa != nullptr) {
+                            pt.mark(kPfGather, cs);
+                            fused::quantize_act_native(m.mixed, T, N, static_cast<uint8_t*>(lb.xa) + (size_t) t0 * fused::act_bytes(1, N), cs);
+                        }
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
                     // ---- the attention half's write, fused with the FFN half's norm (run_impl's F-2)
@@ -9730,8 +9818,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             ms_attn += ms_since(ta);
             if (l == LE) break;
             if (core::is_qsa_layer(g, l) && !lm_kv_prefetch_after(l + 1, qsa_index0 + 1, first_ss, first_p0)) return false;
-            const bool already_q = ids_copied && lm_layer_fused(l, Sn);
-            if (already_q) {
+            const bool sub_quantized = (lb.mixed == nullptr && lb.xa != nullptr);
+            const bool already_q = sub_quantized || (ids_copied && lm_layer_fused(l, Sn));
+            if (!sub_quantized && already_q) {
                 pt.mark(kPfGather, cs);
                 fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
             }
@@ -9905,6 +9994,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     constexpr bool lm_hip = false;
 #endif
     reset_prompt_counts_chain();
+    if (pos0 + n > 0 && !core::qsa_kv_host_ensure(pos0 + n)) {
+        err = "prefill: lazy host KV growth failed";
+        return false;
+    }
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, auto-enabled on single-card CUDA sm_80+ for
     // multi-chunk prompts (n > m.T) when residual rows fit in VRAM (r_dev=true, 0 B FP32 R_host PCIe traffic).
     int lm_cc = 0;

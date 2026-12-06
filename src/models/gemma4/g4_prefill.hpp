@@ -110,7 +110,8 @@ public:
              const int32_t* toks, int n_tok, int pos0,
              float* out_x_last, size_t reserve_bytes,
              void* compute_stream, void* copy_stream, std::string& err,
-             const G4PrefillImageSpan* image_spans = nullptr, int n_image_spans = 0);
+             const G4PrefillImageSpan* image_spans = nullptr, int n_image_spans = 0,
+             void* borrowed_arena = nullptr, size_t borrowed_bytes = 0);
 
     /// Synchronizes any active prefill streams and frees all transient VRAM buffers.
     void release();
@@ -136,9 +137,10 @@ private:
     size_t h_toks_cap_ = 0;
     size_t h_bounds_cap_ = 0;
 
-    // Single transient VRAM arena freed in release().
+    // Single transient VRAM arena freed in release() (or detached without freeing when borrowed from G4Tier::slru_arena_).
     uint8_t* arena_ = nullptr;
     size_t arena_bytes_ = 0;
+    bool arena_borrowed_ = false;
     void* last_compute_stream_ = nullptr;
     void* last_copy_stream_ = nullptr;
 

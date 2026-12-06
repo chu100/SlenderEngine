@@ -378,6 +378,15 @@ bool head_mmvq_il_on() {
     }();
     return on;
 }
+bool keep_room_host_copy() {
+    static const bool keep = [] {
+        if (const char* v = std::getenv("STRATA_KEEP_ROOM_HOST"); v != nullptr && v[0] != '\0')
+            return std::atoi(v) != 0;
+        const uint64_t ram = strata::platform::total_physical_memory();
+        return !(ram > 0 && ram <= (36ull << 30));
+    }();
+    return keep;
+}
 }  // namespace
 
 uint8_t* NativeHead::room_base() const {
@@ -435,6 +444,12 @@ bool NativeHead::room_reclaim(std::string& err) {
         if (cudaDeviceSynchronize() != cudaSuccess) {
             err = std::string("native head room: ") + cudaGetErrorString(cudaGetLastError());
             return false;
+        }
+        if (!keep_room_host_copy() && room_bp_host_ != nullptr) {
+            if (room_bp_pinned_) cudaFreeHost(room_bp_host_);
+            else std::free(room_bp_host_);
+            room_bp_host_ = nullptr;
+            room_bp_pinned_ = false;
         }
     } else {
         try {

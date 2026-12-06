@@ -592,6 +592,7 @@ namespace {
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
 bool g_idx_fp16 = false;
+int g_rope_on_host_override = -1;   // -1 = auto (<= 6 GiB VRAM), 0 = keep in VRAM, 1 = host-offload when idx_fp16 && >= 64K
 // Queue 6 Item 6.14: Unified Shared Paged INT8 KV Pool (kv_mode == 3, strictly --kv int8 floor).
 SharedKvPool* g_shared_kv_pool = nullptr;
 
@@ -608,6 +609,7 @@ struct LazyHostKv {
         uint64_t off = 0;
         uint64_t per_page = 0;
         uint64_t reg_end = 0;   // byte offset relative to `base + off` already committed & registered
+        std::vector<uint64_t> reg_offs;   // byte offsets relative to `base` of each registered slice
     };
     std::vector<Arr> arrs;
 };
@@ -632,7 +634,8 @@ bool lazy_host_kv_grow_one(LazyHostKv& lk, int64_t target_pages) {
         const uint64_t want_bytes = (uint64_t) target_pages * a.per_page;
         const uint64_t aligned_end = (want_bytes + kPageAlign - 1ull) & ~(kPageAlign - 1ull);
         if (aligned_end <= a.reg_end) continue;
-        uint8_t* ptr = lk.base + a.off + a.reg_end;
+        const uint64_t slice_off = a.off + a.reg_end;
+        uint8_t* ptr = lk.base + slice_off;
         const size_t len = (size_t) (aligned_end - a.reg_end);
 #ifdef _WIN32
         if (VirtualAlloc(ptr, len, MEM_COMMIT, PAGE_READWRITE) == nullptr) return false;
@@ -641,15 +644,14 @@ bool lazy_host_kv_grow_one(LazyHostKv& lk, int64_t target_pages) {
             (void) cudaGetLastError();
             return false;
         }
-        if (a.reg_end == 0) {
-            // Verify UVA 1:1 mapping (device pointer == host pointer) so fixed graph addresses stay valid.
-            void* dptr = nullptr;
-            if (cudaHostGetDevicePointer(&dptr, ptr, 0) != cudaSuccess || dptr != (void*) ptr) {
-                (void) cudaGetLastError();
-                (void) cudaHostUnregister(ptr);
-                return false;
-            }
+        // Verify UVA 1:1 mapping (device pointer == host pointer) on every slice so fixed graph addresses stay valid.
+        void* dptr = nullptr;
+        if (cudaHostGetDevicePointer(&dptr, ptr, 0) != cudaSuccess || dptr != (void*) ptr) {
+            (void) cudaGetLastError();
+            (void) cudaHostUnregister(ptr);
+            return false;
         }
+        a.reg_offs.push_back(slice_off);
         a.reg_end = aligned_end;
         g_kv_host_bytes += (uint64_t) len;
     }
@@ -659,12 +661,18 @@ bool lazy_host_kv_grow_one(LazyHostKv& lk, int64_t target_pages) {
 
 void lazy_host_kv_release_one(LazyHostKv& lk) {
     if (lk.base == nullptr) return;
-    for (const auto& a : lk.arrs) {
+    for (auto& a : lk.arrs) {
+        for (uint64_t off : a.reg_offs) {
+            (void) cudaHostUnregister(lk.base + off);
+        }
+        a.reg_offs.clear();
         if (a.reg_end > 0) {
-            (void) cudaHostUnregister(lk.base + a.off);
             if (g_kv_host_bytes >= a.reg_end) g_kv_host_bytes -= a.reg_end;
+            else g_kv_host_bytes = 0;
+            a.reg_end = 0;
         }
     }
+    (void) cudaGetLastError();
 #ifdef _WIN32
     VirtualFree(lk.base, 0, MEM_RELEASE);
 #else
@@ -898,6 +906,20 @@ uint64_t qsa_kv_host_bytes() {
     return total;
 }
 
+uint64_t qsa_kv_host_reserved_bytes() {
+    uint64_t total = qsa_kv_host_bytes();
+    constexpr uint64_t kPageAlign = 4096ull;
+    for (const auto& lk : g_lazy_host_kv) {
+        if (lk == nullptr || lk->base == nullptr) continue;
+        for (const auto& a : lk->arrs) {
+            const uint64_t full_bytes =
+                ((uint64_t) lk->total_pages * a.per_page + kPageAlign - 1ull) & ~(kPageAlign - 1ull);
+            if (full_bytes > a.reg_end) total += (full_bytes - a.reg_end);
+        }
+    }
+    return total;
+}
+
 bool qsa_kv_host_ensure(int64_t need_cells) {
     if (g_lazy_host_kv.empty() || need_cells <= g_lazy_host_min_cells) return true;
     constexpr int64_t kChunkCells = 16384;
@@ -923,10 +945,20 @@ bool qsa_kv_host_ensure(int64_t need_cells) {
 
 void qsa_set_idx_fp16(bool enabled) { g_idx_fp16 = enabled; }
 bool qsa_idx_fp16() { return g_idx_fp16; }
+void qsa_set_rope_on_host(bool enabled) { g_rope_on_host_override = enabled ? 1 : 0; }
 
 static bool qsa_rope_on_host(int64_t max_cells) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    return g_idx_fp16 && max_cells >= 65536;
+    if (!g_idx_fp16 || max_cells < 65536) return false;
+    if (const char* v = std::getenv("STRATA_ROPE_ON_HOST"); v != nullptr && v[0] != '\0')
+        return std::atoi(v) != 0;
+    if (g_rope_on_host_override >= 0) return g_rope_on_host_override != 0;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+        return total_b <= (6ull << 30);
+    }
+    (void) cudaGetLastError();
+    return false;
 #else
     (void) max_cells;
     return false;
@@ -1177,7 +1209,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             else per_page = {page_rows * (uint64_t) s.head_dim * 2ull, page_rows * (uint64_t) s.head_dim * 2ull};
             uint64_t at = 0;
             for (uint64_t pp : per_page) {
-                lk->arrs.push_back({at, pp, 0});
+                lk->arrs.push_back({at, pp, 0, {}});
                 const uint64_t span = (uint64_t) pages * pp;
                 at += (span + kArrAlign - 1ull) & ~(kArrAlign - 1ull);
             }

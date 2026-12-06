@@ -89,6 +89,33 @@ bool g4_bp_head_enabled() {
     return on;
 }
 
+/// Auto-enable STRATA_MMQ_KQ=1 on CUDA sm_75+ before G4PrefillWorkspace / strata_kq initializes
+/// (matching Qwen4 and Qwen3.6; STRATA_MMQ_KQ=0 opts out cleanly).
+void g4_enable_mmq_kq_default() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (std::getenv("STRATA_MMQ_KQ") != nullptr) return;
+    int dev = 0, maj = 0, min = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (maj * 10 + min < 75) return;
+#if defined(_WIN32)
+    _putenv_s("STRATA_MMQ_KQ", "1");
+#else
+    setenv("STRATA_MMQ_KQ", "1", 0);
+#endif
+    static bool noted = false;
+    if (!noted) {
+        noted = true;
+        std::fprintf(stderr, "g4: auto-enabled STRATA_MMQ_KQ=1 on CUDA sm_%d%d for K-quant MoE prefill "
+                             "(STRATA_MMQ_KQ=0 opts out)\n", maj, min);
+    }
+#endif
+}
+
 /// One dense projection in the lane the run chose: dp4a on `xq`, coalesced FP32-activation GEMV (`fp32_gemv`), or
 /// the exact oracle GEMV (`g4_glue.cu::k_gemv`).
 void proj(bool dense_dp4a, bool dense_fp32, const gpu::W& w, const float* x, const void* xq, float* y, float* act,
@@ -221,6 +248,7 @@ struct G4Model {
 
 bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G4State** out_state) {
     const auto t0 = std::chrono::steady_clock::now();
+    g4_enable_mmq_kq_default();
     std::fprintf(stderr, "g4: opening %s\n", path.c_str());
     file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     std::fprintf(stderr, "g4: metadata parsed\n");
@@ -1733,13 +1761,24 @@ void G4State::prefill(const int32_t* toks, int n) {
     mv.gate_up = mm.gate_up.data();
     mv.down = mm.down.data();
 
+    void* borrowed_slru = nullptr;
+    size_t borrowed_slru_bytes = 0;
+    struct SlruReturnGuard {
+        G4Tier* tier = nullptr;
+        ~SlruReturnGuard() { if (tier) tier->return_slru_arena(); }
+    } slru_guard;
+    if (mm.tier && mm.tier->borrow_slru_arena(borrowed_slru, borrowed_slru_bytes, stream, copy_stream)) {
+        slru_guard.tier = mm.tier.get();
+    }
+
     std::string err;
     const bool ok = prefill_ws.run(mv, kv.data(),
                                    rope_tab_swa.lo, rope_tab_swa.hi, rope_tab_swa.n_pairs,
                                    rope_tab_full.lo, rope_tab_full.hi, rope_tab_full.n_pairs,
                                    toks, n, pos, x, reserve_bytes, stream, copy_stream, err,
                                    has_active_images ? pending_images.data() : nullptr,
-                                   has_active_images ? (int) pending_images.size() : 0);
+                                   has_active_images ? (int) pending_images.size() : 0,
+                                   borrowed_slru, borrowed_slru_bytes);
     if (!ok) {
         if (has_active_images) {
             std::fprintf(stderr, "g4: vision prefill failed (%s)\n", err.c_str());

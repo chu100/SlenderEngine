@@ -15,6 +15,7 @@
 #include "strata/kernels/q80_bitplane_head.hpp"
 #include "strata/kernels/q80_screen.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/platform/memory.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -66,6 +67,16 @@ void free_host_copy(uint8_t*& ptr, bool& pinned) {
     else std::free(ptr);
     ptr = nullptr;
     pinned = false;
+}
+
+bool keep_room_host_copy() {
+    static const bool keep = [] {
+        if (const char* v = std::getenv("STRATA_KEEP_ROOM_HOST"); v != nullptr && v[0] != '\0')
+            return std::atoi(v) != 0;
+        const uint64_t ram = strata::platform::total_physical_memory();
+        return !(ram > 0 && ram <= (36ull << 30));
+    }();
+    return keep;
 }
 
 bool df2_dynamic_vocab_on() {
@@ -1739,6 +1750,15 @@ bool Dflash2Drafter::room_reclaim(std::string& err) {
         err = std::string("dflash2 room: the screen's copy back failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (!keep_room_host_copy()) {
+        // On <= 36 GiB RAM hosts, release temporary pinned backup copies after restoring VRAM so they don't sit
+        // permanently pinned; the next room_lend() cleanly re-allocates if needed (STRATA_KEEP_ROOM_HOST=1 opts out).
+        (void) cudaStreamSynchronize(nullptr);
+        free_host_copy(h_blob_, h_blob_pinned_);
+        free_host_copy(h_dhead_, h_dhead_pinned_);
+        free_host_copy(h_screen_, h_screen_pinned_);
+        h_screen_dirty_ = true;
+    }
     room_lent_ = false;
     ms_room_reclaim += ms_since(t0);
     return true;
@@ -1807,7 +1827,12 @@ void Dflash2Drafter::init_ring_log() {
     for (int64_t& t : slot_pos_) t = -1;
     const char* off = std::getenv("STRATA_DF2_RING_LOG");
     if (off && off[0] == '0') { log_on_ = false; return; }
-    if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0]) stash_budget_ = (uint64_t) std::max(0, std::atoi(e)) << 20;
+    if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0]) {
+        stash_budget_ = (uint64_t) (std::max)(0, std::atoi(e)) << 20;
+    } else {
+        const uint64_t ram = strata::platform::total_physical_memory();
+        if (ram > 0 && ram <= (36ull << 30)) stash_budget_ = 64ull << 20;
+    }
     if (h_logq_ == nullptr && cudaHostAlloc((void**) &h_logq_, (size_t) kRows * N_, cudaHostAllocDefault) != cudaSuccess) h_logq_ = nullptr;
     if (h_logd_ == nullptr && cudaHostAlloc((void**) &h_logd_, (size_t) kRows * (N_ / 32) * 4, cudaHostAllocDefault) != cudaSuccess) h_logd_ = nullptr;
     log_on_ = h_logq_ != nullptr && h_logd_ != nullptr;

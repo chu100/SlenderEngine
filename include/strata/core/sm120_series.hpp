@@ -168,11 +168,11 @@ struct SmallCardPromptPath {
 };
 inline constexpr long long kSmallCardChunkBelow = 8192;
 inline SmallCardPromptPath small_card_prompt_path(long long default_chunk, bool hip, int stages, bool native_pack, bool v026, bool fused_env_set,
-                                                  bool lm_env_set) {
+                                                  bool lm_env_set, bool keep_fused_lm = false) {
     SmallCardPromptPath r;
     if (hip || v026 || !native_pack || stages > 1 || default_chunk <= 0 || default_chunk >= kSmallCardChunkBelow) return r;
     if (fused_env_set) return r;
-    r.fused_off = true;
+    r.fused_off = !keep_fused_lm;
     r.layer_major = !lm_env_set;
     return r;
 }

@@ -329,12 +329,16 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies) plus any pooled host overflow in SharedKvPool.
 uint64_t qsa_kv_host_bytes();
+/// Full max_context host KV ceiling (currently committed/pinned bytes plus any uncommitted lazy host KV capacity).
+uint64_t qsa_kv_host_reserved_bytes();
 /// Ensure lazy/chunked streamed host KV buffers are committed and pinned up to at least `need_cells` tokens.
 /// O(1) fast-path when already covered; no-op when lazy host KV is inactive.
 bool qsa_kv_host_ensure(int64_t need_cells);
 /// Store QSA `idx_pooled` in FP16 (2 B/elem instead of 4 B/elem, saving 160 MiB VRAM at 262K).
 void qsa_set_idx_fp16(bool enabled);
 bool qsa_idx_fp16();
+/// Control whether QSA RoPE cos/sin tables may be placed in UVA-mapped pinned host memory (low-VRAM <= 6 GiB cards).
+void qsa_set_rope_on_host(bool enabled);
 /// Queue 6 Item 6.14: Unified Shared Paged INT8 KV Pool (`kv_mode == 3`, strictly `--kv int8` floor).
 /// Set before `qsa_state_bytes` / `qsa_state_init` to omit per-session contiguous KV arrays and bind to `pool`.
 /// Pass nullptr to restore standard per-session KV allocation (`kv_mode` 0/1/2).
