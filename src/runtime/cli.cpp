@@ -43,7 +43,7 @@ const ConfigFlag kConfigFlags[] = {
     {"profile", true},      {"serve-port", true},   {"seed", true},         {"temperature", true},
     {"top-k", true},        {"top-p", true},
     {"serve", false},       {"greedy", false},      {"no-graph", false},    {"no-token-graph", false},
-    {"no-warmup", false},   {"vision", false},      {"batch-mtp", false},   {"inkling-replay", false},
+    {"no-warmup", false},   {"no-mtp", false},      {"vision", false},      {"batch-mtp", false},   {"inkling-replay", false},
     {"inkling-cpu", false}, {"inkling-sparse-kv", false}, {"inkling-no-flash-attn", false},
     {"sparse-kv", false},   {"sparse-topk", true},  {"fast", false},        {"fast-experts", false},
     {"exact", false},       {"exact-dense", false}, {"tier", false},        {"no-tier", false},
@@ -258,6 +258,9 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
         else if (a == "--kv" && i + 1 < argc) o.kv = kv_name_for(argv[++i]);
         else if (a == "--sparse-kv") o.inkling_sparse_kv = true;
         else if (a == "--sparse-topk" && i + 1 < argc) o.inkling_sparse_topk = argv[++i];
+        else if (a == "--spec" && i + 1 < argc) o.spec_max = std::atoi(argv[++i]);
+        else if (a == "--no-mtp") { o.mtp_d = 0; o.drafter = "none"; o.drafter_path.clear(); }
+        else if (a == "--exact") { o.drafter = "none"; o.drafter_path.clear(); }
         else if (a == "--drafter" && i + 1 < argc) {
             const std::string v = argv[++i];
             if (v == "auto") { o.drafter = "auto"; o.drafter_path.clear(); }

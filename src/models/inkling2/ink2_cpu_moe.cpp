@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 
+#include <strata/kernels/cpu/pool.hpp>
 #include <strata/kernels/f16_bits.hpp>
 
 namespace strata::ink2gpu {
@@ -188,6 +189,32 @@ float dot_nvfp4(const uint8_t* row, const float* x, int n_in) {
         acc.fma32(w0, w1, w2, w3, x + (size_t) g * 32);
     }
     return acc.reduce();
+}
+
+/// Dual-token NVFP4 row dot: decodes each 32-value weight group once in AVX2 registers and FMAs against two
+/// activation vectors (`x0`, `x1`), cutting DDR5 reads and dequant work in half for grouped `m > 1` DSpark verify
+/// windows while staying 0-ULP bit-exact to `dot_nvfp4`.
+inline void dot_nvfp4_2(const uint8_t* row, const float* x0, const float* x1, int n_in, float& o0, float& o1) {
+    const int ng = n_in >> 5;
+    Acc4 a0, a1;
+    a0.zero();
+    a1.zero();
+    for (int g = 0; g < ng; ++g) {
+        const uint8_t* blk = row + (size_t) (g >> 1) * 36;
+        const int h = (g & 1) * 2;
+        const __m128i s0 = e2m1_16(blk + 4 + h * 8), s1 = e2m1_16(blk + 4 + (h + 1) * 8);
+        const __m256 d0 = _mm256_set1_ps(kUe4m3.v[blk[h]]), d1 = _mm256_set1_ps(kUe4m3.v[blk[h + 1]]);
+        __m256 w0, w1, w2, w3;
+        f32x4(_mm256_set_m128i(s1, s0), w0, w1, w2, w3);
+        w0 = _mm256_mul_ps(w0, d0);
+        w1 = _mm256_mul_ps(w1, d0);
+        w2 = _mm256_mul_ps(w2, d1);
+        w3 = _mm256_mul_ps(w3, d1);
+        a0.fma32(w0, w1, w2, w3, x0 + (size_t) g * 32);
+        a1.fma32(w0, w1, w2, w3, x1 + (size_t) g * 32);
+    }
+    o0 = a0.reduce();
+    o1 = a1.reduce();
 }
 
 /// Q5_0 (6): 22 bytes a 32-value block, `[f16 d][4 bytes qh][16 bytes qs]`.  Element i's 5th bit is bit i of the
@@ -388,7 +415,41 @@ bool CpuMoe::open(CpuMoeIo* io, std::vector<CpuMoeLayer> layers, int nthreads, s
     }
     io_ = io;
     layers_ = std::move(layers);
-    nthreads_ = std::max(2, std::min(nthreads, 32));
+
+    // Plan thread count + P-core affinity using shared topology detection (PoolAffinity::Auto pins hybrid Intel
+    // CPUs like i7-14700KF strictly to physical P-cores, eliminating E-core barrier stragglers).
+    namespace cpu = strata::kernels::cpu;
+    const cpu::CpuTopology topo = cpu::detect_cpu_topology(/*skip_first=*/true, cpu::PoolAffinity::Auto);
+    const cpu::PoolPlan plan = cpu::plan_pool_workers(cpu::pool_plan_input(topo));
+    if (nthreads <= 0) {
+        const int planned = plan.workers + 1;   // thread 0 = doorbell + compute on host_core, rest on worker_cores
+        nthreads_ = (std::max)(2, (std::min)(planned, 32));
+    } else {
+        nthreads_ = (std::max)(2, (std::min)(nthreads, 32));
+    }
+
+    core_for_.assign((size_t) nthreads_, -1);
+    int pinned_count = 0;
+    if (topo.host_core >= 0) {
+        core_for_[0] = topo.host_core;
+        ++pinned_count;
+    }
+    for (int t = 1; t < nthreads_; ++t) {
+        const size_t wi = (size_t) (t - 1);
+        if (wi < topo.worker_cores.size() && topo.worker_cores[wi] >= 0) {
+            core_for_[(size_t) t] = topo.worker_cores[wi];
+            ++pinned_count;
+        }
+    }
+    if (topo.is_hybrid && topo.p_cores > 0 && pinned_count > 0) {
+        affinity_note_ = std::to_string(pinned_count) + " P-core(s) (" + std::to_string(topo.p_cores) + "P+" +
+                         std::to_string(topo.e_cores) + "E hybrid)";
+    } else if (pinned_count > 0) {
+        affinity_note_ = std::to_string(pinned_count) + " pinned physical core(s)";
+    } else {
+        affinity_note_ = "OS-scheduled";
+    }
+
     const size_t nj = (size_t) kCpuMoeCols * TOPK;
     parts_.assign(nj * NE, 0.0f);
     g_.assign(nj * 2 * NFF, 0.0f);
@@ -397,6 +458,7 @@ bool CpuMoe::open(CpuMoeIo* io, std::vector<CpuMoeLayer> layers, int nthreads, s
     std::atomic_ref<uint32_t>(io_->done_seq).store(0, std::memory_order_relaxed);
     stop_.store(false);
     current_.store(0);
+    napping_workers_.store(0);
     requests_.store(0);
     micros_.store(0);
     phase_ = std::make_unique<Barrier>(nthreads_);
@@ -419,48 +481,78 @@ void CpuMoe::close() {
     for (std::thread& t : threads_)
         if (t.joinable()) t.join();
     threads_.clear();
+    core_for_.clear();
+    affinity_note_.clear();
     phase_.reset();
     done_.reset();
     io_ = nullptr;
 }
 
 // The pool's protocol, one rule: a request is identified by the number the leader reads from the block, EVERY
-// thread takes its turn on that same number, and done_seq is published only after the last barrier.  Workers therefore
-// track the NUMBER, not a generation counter of their own - a counter the leader also bumped is exactly how a worker
-// can miss a request and then wait forever in the barrier.
+// thread takes its turn on that same number, and done_seq is published only after the last barrier.
+//
+// Adaptive spin-then-nap (matching g4_cpu_experts.cpp): both leader and workers spin for 20 ms after the last
+// request so consecutive pinned layers inside a decode/verify step dispatch with 0 us OS wakeup latency and zero
+// mutex traffic; after 20 ms idle they nap on 1 ms `cv_.wait_for` so idle CPU burn drops to 0%.
 void CpuMoe::request_thread(int tid) {
+    namespace cpu = strata::kernels::cpu;
+    cpu::ThreadAffinity prev{};
+    if (tid >= 0 && (size_t) tid < core_for_.size() && core_for_[(size_t) tid] >= 0) {
+        prev = cpu::pin_current_thread(core_for_[(size_t) tid]);
+    }
+
+    constexpr std::chrono::milliseconds kSpin{20};
+    constexpr std::chrono::milliseconds kNap{1};
+    auto busy = std::chrono::steady_clock::now();
+    uint32_t spins = 0;
     uint32_t handled = 0;
+
     while (!stop_.load(std::memory_order_acquire)) {
         if (tid == 0) {
-            // the doorbell: one core spins on the mapped request word, so the answer's latency is the compute's alone.
-            // This thread is also a compute thread - the request it wakes is the one it takes part in.
             const uint32_t req = std::atomic_ref<uint32_t>(io_->req_seq).load(std::memory_order_acquire);
             if (req == 0 || req == handled) {
                 cpu_pause();
+                if ((++spins & 63u) != 0u) continue;
+                if (std::chrono::steady_clock::now() - busy < kSpin) continue;
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait_for(lk, kNap, [&] {
+                    return stop_.load(std::memory_order_acquire) ||
+                           std::atomic_ref<uint32_t>(io_->req_seq).load(std::memory_order_acquire) != handled;
+                });
                 continue;
             }
             handled = req;
-            current_.store(req, std::memory_order_release);   // what the workers take their turn on
-            {
+            current_.store(req, std::memory_order_seq_cst);
+            if (napping_workers_.load(std::memory_order_seq_cst) > 0) {
                 std::lock_guard<std::mutex> lk(mu_);
                 cv_.notify_all();
             }
             run_request(0, req);
+            busy = std::chrono::steady_clock::now();
+            spins = 0;
             continue;
         }
         const uint32_t cur = current_.load(std::memory_order_acquire);
         if (cur == handled) {
-            // between requests: sleep briefly (a decode step's requests are ~50 ms apart, so a wake-up a request costs
-            // nothing) rather than spin 12 cores through the model's whole run
+            cpu_pause();
+            if ((++spins & 63u) != 0u) continue;
+            if (std::chrono::steady_clock::now() - busy < kSpin) continue;
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait_for(lk, std::chrono::milliseconds(1), [&] {
-                return stop_.load(std::memory_order_acquire) || current_.load(std::memory_order_acquire) != handled;
+            napping_workers_.fetch_add(1, std::memory_order_seq_cst);
+            cv_.wait_for(lk, kNap, [&] {
+                return stop_.load(std::memory_order_acquire) ||
+                       current_.load(std::memory_order_seq_cst) != handled;
             });
+            napping_workers_.fetch_sub(1, std::memory_order_relaxed);
             continue;
         }
         handled = cur;
         run_request(tid, cur);
+        busy = std::chrono::steady_clock::now();
+        spins = 0;
     }
+
+    if (prev.valid) cpu::restore_thread_affinity(prev);
 }
 
 void CpuMoe::run_request(int tid, uint32_t seq) {
@@ -499,21 +591,42 @@ void CpuMoe::compute(int tid) {
     const RowDot dn_dot = row_dot_for(L->dn_type);
     if (gu_dot == nullptr || dn_dot == nullptr) return;
 
-    // the per-job expert and its two scales (the CUDA kernels read the same two floats on the device)
-    int expert[kCpuMoeCols * TOPK];
-    float sg[kCpuMoeCols * TOPK], sd[kCpuMoeCols * TOPK];
+    // Group unique experts across the `m` tokens so when `m > 1` (DSpark verify!) multiple tokens select the same
+    // expert, its 4.27 MiB weight blob is streamed ONCE from DDR5 instead of `m` times!
+    struct ExpertGroup {
+        int expert = 0;
+        int count = 0;
+        int jobs[kCpuMoeCols];
+        int toks[kCpuMoeCols];
+        float sg = 1.0f;
+        float sd = 1.0f;
+    };
+    ExpertGroup groups[kCpuMoeCols * TOPK];
+    int group_of[NEXP];
+    for (int i = 0; i < NEXP; ++i) group_of[i] = -1;
+    int n_groups = 0;
     for (int j = 0; j < nj; ++j) {
         const int t = j / TOPK, r = j % TOPK;
-        const int e = io->ids[t][r];
-        expert[j] = (e >= 0 && e < NEXP) ? e : 0;
-        sg[j] = L->s_gu.empty() ? 1.0f : L->s_gu[(size_t) expert[j]];
-        sd[j] = L->s_dn.empty() ? 1.0f : L->s_dn[(size_t) expert[j]];
+        const int e_raw = io->ids[t][r];
+        const int e = (e_raw >= 0 && e_raw < NEXP) ? e_raw : 0;
+        int gi = group_of[e];
+        if (gi < 0 || groups[gi].count >= kCpuMoeCols) {
+            gi = n_groups++;
+            groups[gi].expert = e;
+            groups[gi].count = 0;
+            groups[gi].sg = L->s_gu.empty() ? 1.0f : L->s_gu[(size_t) e];
+            groups[gi].sd = L->s_dn.empty() ? 1.0f : L->s_dn[(size_t) e];
+            group_of[e] = gi;
+        }
+        const int k = groups[gi].count++;
+        groups[gi].jobs[k] = j;
+        groups[gi].toks[k] = t;
     }
 
     // Every phase below hands each thread ONE CONTIGUOUS RANGE of tasks rather than a strided interleave.  The rows of
     // one expert's tensor are contiguous in the arena, so a contiguous range is a forward stream the hardware prefetcher
-    // can follow; a strided one (thread t taking rows t, t + n, ...) jumps tens of KB a row and both wastes the DRAM
-    // burst and defeats the prefetcher.  Measured on this box: 3.95 ms a request strided, ~1.0 ms contiguous.
+    // can follow.  For grouped matrix-vector phases, work is weighted by `grp.count` so threads stay balanced even when
+    // different experts have different token multiplicities (1..8), with exact gapless/overlap-free row boundaries.
     auto span = [&](int64_t total, int64_t& lo, int64_t& hi) {
         const int64_t per = total / nthreads_, rem = total % nthreads_;
         lo = (int64_t) tid * per + (std::min)((int64_t) tid, rem);
@@ -522,21 +635,65 @@ void CpuMoe::compute(int tid) {
 
     if (tid == 0) ph_t0_ = ph_t_ = std::chrono::steady_clock::now();
 
-    // ---- 1. gate/up rows: a flat (job, row) space, one forward stream a thread ----
+    // ---- 1. gate/up rows: grouped by unique expert, weighted-balanced forward stream per thread ----
     const int gu_rows = L->gu_rows;
+    const bool has_sgu = !L->s_gu.empty();
+    const bool gu_nvfp4 = (L->gu_type == 40);
     {
         int64_t lo = 0, hi = 0;
         span((int64_t) nj * gu_rows, lo, hi);
-        int j = (int) (lo / gu_rows), row = (int) (lo % gu_rows);
-        for (int64_t task = lo; task < hi; ++task) {
-            const uint8_t* w = L->gu + (size_t) expert[j] * L->gu_expert_bytes + (size_t) row * L->gu_row;
-            float v = gu_dot(w, io->x[j / TOPK], NE);
-            if (!L->s_gu.empty()) v *= sg[j];
-            g_[(size_t) j * 2 * NFF + (size_t) row] = v;
-            if (++row == gu_rows) {
-                row = 0;
-                ++j;
+        int64_t base_w = 0;
+        for (int gi = 0; gi < n_groups; ++gi) {
+            const ExpertGroup& grp = groups[gi];
+            const int64_t grp_w = (int64_t) grp.count * gu_rows;
+            const int64_t end_w = base_w + grp_w;
+            if (hi > base_w && lo < end_w) {
+                const int r0 = (lo <= base_w) ? 0 : (int) ((lo - base_w) / grp.count);
+                const int r1 = (hi >= end_w) ? gu_rows : (int) ((hi - base_w) / grp.count);
+                const uint8_t* wbase = L->gu + (size_t) grp.expert * L->gu_expert_bytes;
+                const int cnt = grp.count;
+                const float scale = grp.sg;
+                if (cnt == 1) {
+                    const int job0 = grp.jobs[0];
+                    const float* x0 = io->x[grp.toks[0]];
+                    float* dst0 = g_.data() + (size_t) job0 * 2 * NFF;
+                    for (int row = r0; row < r1; ++row) {
+                        float v = gu_dot(wbase + (size_t) row * L->gu_row, x0, NE);
+                        if (has_sgu) v *= scale;
+                        dst0[(size_t) row] = v;
+                    }
+                } else if (gu_nvfp4) {
+                    for (int row = r0; row < r1; ++row) {
+                        const uint8_t* w = wbase + (size_t) row * L->gu_row;
+                        int k = 0;
+                        for (; k + 1 < cnt; k += 2) {
+                            float v0 = 0.0f, v1 = 0.0f;
+                            dot_nvfp4_2(w, io->x[grp.toks[k]], io->x[grp.toks[k + 1]], NE, v0, v1);
+                            if (has_sgu) {
+                                v0 *= scale;
+                                v1 *= scale;
+                            }
+                            g_[(size_t) grp.jobs[k] * 2 * NFF + (size_t) row] = v0;
+                            g_[(size_t) grp.jobs[k + 1] * 2 * NFF + (size_t) row] = v1;
+                        }
+                        if (k < cnt) {
+                            float v = dot_nvfp4(w, io->x[grp.toks[k]], NE);
+                            if (has_sgu) v *= scale;
+                            g_[(size_t) grp.jobs[k] * 2 * NFF + (size_t) row] = v;
+                        }
+                    }
+                } else {
+                    for (int row = r0; row < r1; ++row) {
+                        const uint8_t* w = wbase + (size_t) row * L->gu_row;
+                        for (int k = 0; k < cnt; ++k) {
+                            float v = gu_dot(w, io->x[grp.toks[k]], NE);
+                            if (has_sgu) v *= scale;
+                            g_[(size_t) grp.jobs[k] * 2 * NFF + (size_t) row] = v;
+                        }
+                    }
+                }
             }
+            base_w = end_w;
         }
     }
     phase_->wait();
@@ -565,21 +722,66 @@ void CpuMoe::compute(int tid) {
         ph_t_ = std::chrono::steady_clock::now();
     }
 
-    // ---- 3. the down rows: again one forward stream a thread over (job, row) ----
+    // ---- 3. the down rows: grouped by unique expert, weighted-balanced forward stream per thread ----
     const int dn_rows = L->dn_rows;
+    const bool has_sdn = !L->s_dn.empty();
+    const bool dn_nvfp4 = (L->dn_type == 40);
     {
         int64_t lo = 0, hi = 0;
         span((int64_t) nj * dn_rows, lo, hi);
-        int j = (int) (lo / dn_rows), row = (int) (lo % dn_rows);
-        for (int64_t task = lo; task < hi; ++task) {
-            const uint8_t* w = L->dn + (size_t) expert[j] * L->dn_expert_bytes + (size_t) row * L->dn_row;
-            float v = dn_dot(w, act_.data() + (size_t) j * NFF, NFF);
-            if (!L->s_dn.empty()) v *= sd[j];
-            parts_[(size_t) j * NE + (size_t) row] = v;
-            if (++row == dn_rows) {
-                row = 0;
-                ++j;
+        int64_t base_w = 0;
+        for (int gi = 0; gi < n_groups; ++gi) {
+            const ExpertGroup& grp = groups[gi];
+            const int64_t grp_w = (int64_t) grp.count * dn_rows;
+            const int64_t end_w = base_w + grp_w;
+            if (hi > base_w && lo < end_w) {
+                const int r0 = (lo <= base_w) ? 0 : (int) ((lo - base_w) / grp.count);
+                const int r1 = (hi >= end_w) ? dn_rows : (int) ((hi - base_w) / grp.count);
+                const uint8_t* wbase = L->dn + (size_t) grp.expert * L->dn_expert_bytes;
+                const int cnt = grp.count;
+                const float scale = grp.sd;
+                if (cnt == 1) {
+                    const int job0 = grp.jobs[0];
+                    const float* a0 = act_.data() + (size_t) job0 * NFF;
+                    float* dst0 = parts_.data() + (size_t) job0 * NE;
+                    for (int row = r0; row < r1; ++row) {
+                        float v = dn_dot(wbase + (size_t) row * L->dn_row, a0, NFF);
+                        if (has_sdn) v *= scale;
+                        dst0[(size_t) row] = v;
+                    }
+                } else if (dn_nvfp4) {
+                    for (int row = r0; row < r1; ++row) {
+                        const uint8_t* w = wbase + (size_t) row * L->dn_row;
+                        int k = 0;
+                        for (; k + 1 < cnt; k += 2) {
+                            float v0 = 0.0f, v1 = 0.0f;
+                            dot_nvfp4_2(w, act_.data() + (size_t) grp.jobs[k] * NFF,
+                                        act_.data() + (size_t) grp.jobs[k + 1] * NFF, NFF, v0, v1);
+                            if (has_sdn) {
+                                v0 *= scale;
+                                v1 *= scale;
+                            }
+                            parts_[(size_t) grp.jobs[k] * NE + (size_t) row] = v0;
+                            parts_[(size_t) grp.jobs[k + 1] * NE + (size_t) row] = v1;
+                        }
+                        if (k < cnt) {
+                            float v = dot_nvfp4(w, act_.data() + (size_t) grp.jobs[k] * NFF, NFF);
+                            if (has_sdn) v *= scale;
+                            parts_[(size_t) grp.jobs[k] * NE + (size_t) row] = v;
+                        }
+                    }
+                } else {
+                    for (int row = r0; row < r1; ++row) {
+                        const uint8_t* w = wbase + (size_t) row * L->dn_row;
+                        for (int k = 0; k < cnt; ++k) {
+                            float v = dn_dot(w, act_.data() + (size_t) grp.jobs[k] * NFF, NFF);
+                            if (has_sdn) v *= scale;
+                            parts_[(size_t) grp.jobs[k] * NE + (size_t) row] = v;
+                        }
+                    }
+                }
             }
+            base_w = end_w;
         }
     }
     phase_->wait();

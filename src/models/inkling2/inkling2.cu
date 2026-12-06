@@ -6,6 +6,7 @@
 //   * InkBackend / InkSession: the runtime contract over that forward (MR-4), whose Session re-runs the whole
 //     sequence per call.  MR-6 gives it per-application state; this path then stays as --inkling-replay.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <map>
@@ -37,6 +39,8 @@
 #include "strata/runtime/backend.hpp"
 #include "strata/runtime/cli.hpp"         // runtime::model_path
 #include "strata/runtime/driver.hpp"      // runtime::has_flag
+#include "strata/runtime/gguf_eos.hpp"    // runtime::read_gguf_eos_ids
+#include "strata/runtime/serve.hpp"       // runtime::ProposalHooks
 #include "memory/detail.hpp"              // CK
 #include "models/inkling2/ink2_native_load_api.hpp"
 #include "models/inkling2/inkling2.hpp"
@@ -2169,7 +2173,8 @@ public:
         for (int k = 0; k < rows[0].n; ++k) ids_.push_back((int) rows[0].tok[k]);
         if (replay_) return run();
         if (gpu_) {
-            if (gpu_->spec_enabled() && rows[0].n == 1) {
+            if (gpu_->spec_enabled() && !proposals_active_ && rows[0].n == 1 &&
+                gpu_->position() + gpu_->spec_max() <= ctx_) {
                 const int tok = (int) rows[0].tok[0];
                 if (spec_idx_ + 1 < spec_buf_.size() && tok == spec_buf_[spec_idx_]) {
                     ++spec_idx_;
@@ -2184,6 +2189,9 @@ public:
                 spec_pick_ = (int32_t) spec_buf_[0];
                 return true;
             }
+            spec_buf_.clear();
+            spec_idx_ = 0;
+            spec_pick_ = -1;
             for (int k = 0; k < rows[0].n; ++k)
                 if (!gpu_->step((int) rows[0].tok[k], logits_)) return false;
             return true;
@@ -2204,10 +2212,67 @@ public:
         return best;
     }
 
-    bool logits(int, float* dst, int64_t n) const override {
+    bool logits(int row, float* dst, int64_t n) const override {
+        if (gpu_ && in_verify_) {
+            return gpu_->verify_logits(row, dst, n);
+        }
         const int64_t m = (std::min)(n, (int64_t) logits_.size());
-        std::memcpy(dst, logits_.data(), (size_t) m * sizeof(float));
+        if (m > 0) std::memcpy(dst, logits_.data(), (size_t) m * sizeof(float));
         return m == n;
+    }
+
+    void set_proposals_active(bool v) { proposals_active_ = v; }
+
+    bool step_single_raw(int32_t tok) {
+        spec_buf_.clear();
+        spec_idx_ = 0;
+        spec_pick_ = -1;
+        in_verify_ = false;
+        if (!strata::core::ctx_fits(ctx_, (int64_t) ids_.size(), 1)) return false;
+        ids_.push_back((int) tok);
+        if (gpu_) return gpu_->step((int) tok, logits_);
+        return token((int) tok);
+    }
+
+    int speculate_step(int32_t x, std::vector<int32_t>& drafts, int32_t* picks, const std::atomic<bool>* cancel,
+                       const std::function<int(int)>* sample_row, int& out_n_drafted) {
+        spec_buf_.clear();
+        spec_idx_ = 0;
+        spec_pick_ = -1;
+        out_n_drafted = 0;
+        if (!gpu_ || !gpu_->spec_enabled() || (cancel && cancel->load())) {
+            step_single_raw(x);
+            picks[0] = sample_row ? (int32_t) (*sample_row)(0) : pick(0);
+            drafts.clear();
+            return 0;
+        }
+        struct VerifyGuard {
+            bool& flag;
+            explicit VerifyGuard(bool& f) : flag(f) { flag = true; }
+            ~VerifyGuard() { flag = false; }
+        } guard(in_verify_);
+
+        std::vector<int> out_toks;
+        int n_drafted = 0;
+        auto on_drafts = [&](const int32_t* dt, int nd) {
+            drafts.assign(dt, dt + nd);
+        };
+        if (!gpu_->spec_step_sampled((int) x, out_toks, &n_drafted, on_drafts, sample_row) || out_toks.empty()) {
+            drafts.clear();
+            return 0;
+        }
+        const int n_acc = (std::max)(0, (int) out_toks.size() - 1);
+        ids_.push_back((int) x);
+        drafts.resize((size_t) n_acc);
+        for (int i = 0; i < n_acc; ++i) {
+            const int32_t tk = (int32_t) out_toks[(size_t) i];
+            drafts[(size_t) i] = tk;
+            picks[i] = tk;
+            ids_.push_back((int) tk);
+        }
+        picks[n_acc] = (int32_t) out_toks[(size_t) n_acc];
+        out_n_drafted = n_drafted;
+        return n_acc;
     }
 
     void reset() override {
@@ -2218,6 +2283,7 @@ public:
         spec_buf_.clear();
         spec_idx_ = 0;
         spec_pick_ = -1;
+        in_verify_ = false;
         if (gpu_) gpu_->reset();
         if (!replay_ && cpu_ && st_) st_->reset_seq();
     }
@@ -2227,6 +2293,8 @@ private:
     std::vector<int> spec_buf_;
     size_t spec_idx_ = 0;
     int32_t spec_pick_ = -1;
+    bool proposals_active_ = false;
+    bool in_verify_ = false;
     int64_t ctx_ = kMaxTokens;   ///< the cells this run serves (--max-context); the sequence may not pass it
     int tau_floor_ = ink2::TAU_FLOOR;  ///< MR-7b.2 P1a: from the GGUF (or the loader's default), see inkling2.cu's log line
     float tau_alpha_ = ink2::TAU_ALPHA;
@@ -2348,24 +2416,85 @@ public:
     strata::ink2gpu::GpuModel* gpu_model() const { return gpu_.get(); }
 };
 
+class InkProposals final : public strata::runtime::ProposalHooks {
+public:
+    explicit InkProposals(InkSession* s) : s_(s) {
+        if (s_ && s_->gpu_model() && s_->gpu_model()->spec_enabled()) {
+            draft_n_ = (std::max)(1, s_->gpu_model()->spec_max() - 1);
+            s_->set_proposals_active(true);
+        }
+    }
+
+    int max_rows() const override { return draft_n_ + 1; }
+    int drafts() const override { return draft_n_; }
+
+    int speculate(int, int32_t x, const std::vector<int32_t>&, std::vector<int32_t>& drafts,
+                  int32_t* picks, const std::atomic<bool>* cancel,
+                  const std::function<int(int)>* sample_row) override {
+        int n_drafted = 0;
+        const int n_acc = s_->speculate_step(x, drafts, picks, cancel, sample_row, n_drafted);
+        skipped_ = (std::max)(0, draft_n_ - n_drafted);
+        return n_acc;
+    }
+
+    int verify_drafts(int, int32_t x, std::vector<int32_t>& drafts, int32_t* picks,
+                      const std::atomic<bool>*, const std::function<int(int)>* sample_row) override {
+        s_->step_single_raw(x);
+        picks[0] = sample_row ? (int32_t) (*sample_row)(0) : s_->pick(0);
+        drafts.clear();
+        skipped_ = 0;
+        return 0;
+    }
+
+    bool window(const strata::runtime::Row*, int, int32_t*) override { return false; }
+    void commit(const strata::runtime::Row*, const int*, int) override {}
+    void drafts_for(const Seed*, int) override {}
+    int32_t draft_pick(int) const override { return 0; }
+    const float* seed_at(int, int) const override { return nullptr; }
+    void keep_seed(int, int) override {}
+    int skipped() const override { return skipped_; }
+    float draft_pmin() const override { return 0.0f; }
+
+private:
+    InkSession* s_ = nullptr;
+    int draft_n_ = 0;
+    int skipped_ = 0;
+};
+
 class InkBackend final : public strata::runtime::ModelBackend {
 public:
     InkBackend(std::shared_ptr<const strata::GgufModel> gm,
                std::shared_ptr<strata::inkling2native::NativeSource> native_src,
                std::string native_path, bool dense_bf16,
                bool replay, bool cpu, int64_t ctx, int tau_floor,
-               float tau_alpha, const strata::ink2gpu::GpuModel::SparseCfg& sparse = {})
+               float tau_alpha, const strata::ink2gpu::GpuModel::SparseCfg& sparse = {},
+               std::vector<int32_t> eos_ids = {})
         : gm_(std::move(gm)), native_src_(std::move(native_src)), native_path_(std::move(native_path)),
           dense_bf16_(dense_bf16), replay_(replay), cpu_(cpu), ctx_(ctx), tau_floor_(tau_floor), tau_alpha_(tau_alpha),
-          sparse_(sparse) {}
+          sparse_(sparse), eos_ids_(std::move(eos_ids)) {}
 
     const strata::runtime::BackendInfo& info() const override {
         static const strata::runtime::BackendInfo i{"inkling2", "Inkling 2 Mini"};
         return i;
     }
-    strata::runtime::BackendCaps caps() const override { return strata::runtime::BackendCaps{}; }
+    strata::runtime::BackendCaps caps() const override {
+        strata::runtime::BackendCaps c;
+        c.max_slots = 1;
+        c.speculative = s_
+            ? (s_->gpu_model() != nullptr && s_->gpu_model()->spec_enabled())
+            : (!replay_ && !cpu_ && !sparse_.sparse_kv && sparse_.spec_max >= 2 && !sparse_.mtp_path.empty());
+        return c;
+    }
     int64_t vocab() const override { return (int64_t) ink2::N_VOCAB_UNPADDED; }
     int slots() const override { return 1; }
+    std::vector<int32_t> default_eos_ids() const override { return eos_ids_; }
+
+    strata::runtime::ProposalHooks* proposals() override {
+        session(0);
+        if (!s_ || !s_->gpu_model() || !s_->gpu_model()->spec_enabled()) return nullptr;
+        if (!proposals_) proposals_ = std::make_unique<InkProposals>(s_.get());
+        return proposals_.get();
+    }
 
     strata::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
@@ -2405,7 +2534,9 @@ private:
     int tau_floor_ = ink2::TAU_FLOOR;   ///< MR-7b.2 P1a: the GGUF's log_scale_floor / log_scale_alpha (or their defaults)
     float tau_alpha_ = ink2::TAU_ALPHA;
     strata::ink2gpu::GpuModel::SparseCfg sparse_;   ///< MR-7c P5
+    std::vector<int32_t> eos_ids_;
     std::unique_ptr<InkSession> s_;
+    std::unique_ptr<InkProposals> proposals_;
 
 public:
     /// M2: the session's device model (the profile prints the step ledger from the owner that holds it).
@@ -2617,36 +2748,72 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                              sparse_cfg.sparse_topk > 0 ? std::to_string(sparse_cfg.sparse_topk).c_str() : "all",
                              fmt.c_str(), sparse_cfg.hot_mib, (long long) sparse_cfg.prefill_threshold);
         }
-        // MR-7c P7b: DSpark speculative drafting (`--spec N` or `STRATA_INK2_SPEC=N`, N=2..8; `--mtp <path>` optional).
-        // U1: `--drafter auto|dspark|<path>` asks for the same thing in the model-agnostic spelling, and is read only
-        // when `--spec` named no depth (so an existing command line is unchanged).
+        // MR-7c P7b + Fix 3: DSpark speculative drafting (`--spec N` or `STRATA_INK2_SPEC=N`, N=2..8; `--mtp <path>`).
+        // Auto-discover sibling `mtp.safetensors` by default with `sm = 6` (up to 5 draft tokens) unless explicitly
+        // disabled (`--drafter off|none`, `--no-mtp`, `--exact`, `--spec 0|1`, `STRATA_INK2_SPEC=0|1`, `--mtp 0`).
         {
+            auto is_plain_int = [](const std::string& s) {
+                if (s.empty()) return false;
+                size_t i = (s[0] == '-' || s[0] == '+') ? 1 : 0;
+                if (i == s.size()) return false;
+                for (; i < s.size(); ++i) {
+                    if (s[i] < '0' || s[i] > '9') return false;
+                }
+                return true;
+            };
             const std::string drafter = arg_of("--drafter");
             const std::string sp = arg_of("--spec");
+            const std::string mtp_arg = arg_of("--mtp");
             const char* spe = std::getenv("STRATA_INK2_SPEC");
+            const bool explicit_off =
+                (drafter == "none" || drafter == "off") ||
+                strata::runtime::has_flag(req.argc, req.argv, "--no-mtp") ||
+                strata::runtime::has_flag(req.argc, req.argv, "--exact") ||
+                (!sp.empty() && std::atoi(sp.c_str()) < 2) ||
+                (sp.empty() && spe != nullptr && *spe && std::atoi(spe) < 2) ||
+                (mtp_arg == "0" || mtp_arg == "off" || mtp_arg == "none");
+
+            std::string mtp;
+            if (!mtp_arg.empty() && !is_plain_int(mtp_arg) && mtp_arg != "off" && mtp_arg != "none") {
+                mtp = mtp_arg;
+            }
+            if (mtp.empty() && !drafter.empty() && drafter != "auto" && drafter != "dspark" && drafter != "none" &&
+                drafter != "off" && drafter != "mtp") {
+                mtp = drafter;   // the drafter pack a --drafter <path> named
+            }
+            if (mtp.empty() && !explicit_off) {
+                std::error_code ec;
+                std::filesystem::path mp(path);
+                std::filesystem::path cand = std::filesystem::is_directory(mp, ec)
+                                                 ? (mp / "mtp.safetensors")
+                                                 : (mp.parent_path() / "mtp.safetensors");
+                if (std::filesystem::exists(cand, ec)) mtp = cand.string();
+            }
+
             int sm = !sp.empty() ? std::atoi(sp.c_str()) : (spe != nullptr ? std::atoi(spe) : 0);
-            if (sm < 2 && (drafter == "auto" || drafter == "dspark")) sm = 2;   // DSpark's minimum window
-            if (sm >= 2) {
-                sparse_cfg.spec_max = std::min(8, sm);
-                std::string mtp = arg_of("--mtp");
-                if (mtp.empty() && !drafter.empty() && drafter != "auto" && drafter != "dspark" && drafter != "none" &&
-                    drafter != "off" && drafter != "mtp")
-                    mtp = drafter;   // the drafter pack a --drafter <path> named
-                if (mtp.empty() && drafter != "none" && drafter != "off") {
-                    std::error_code ec;
-                    std::filesystem::path mp(path);
-                    std::filesystem::path cand = std::filesystem::is_directory(mp, ec)
-                                                     ? (mp / "mtp.safetensors")
-                                                     : (mp.parent_path() / "mtp.safetensors");
-                    if (std::filesystem::exists(cand, ec)) mtp = cand.string();
+            if (!explicit_off && !replay && !cpu && !sparse_cfg.sparse_kv) {
+                if (sm < 2 && (!mtp.empty() || drafter == "dspark")) {
+                    sm = 6;   // default window M=6 (up to 5 draft tokens; adaptive DraftPolicy tunes K=2..5)
                 }
+            }
+            if (!explicit_off && sm >= 2) {
+                sparse_cfg.spec_max = (std::min)(8, sm);
                 sparse_cfg.mtp_path = mtp;
             }
+        }
+        // Fix 4: Resolve model-aware EOS token IDs (native safetensors config/tokenizer or GGUF metadata, fallback 200006).
+        std::vector<int32_t> eos_ids;
+        if (!native_path.empty()) {
+            eos_ids = strata::inkling2native::read_native_eos_ids(native_path, (int64_t) ink2::N_VOCAB_UNPADDED);
+        } else {
+            eos_ids = strata::runtime::read_gguf_eos_ids(
+                path, {"<|content_model_end_sampling|>", "<|end_of_text|>"}, (int64_t) ink2::N_VOCAB_UNPADDED);
+            if (eos_ids.empty()) eos_ids.push_back(200006);
         }
         return std::make_unique<InkBackend>(std::move(gm), std::move(native_src), std::move(native_path), dense_bf16,
                                             replay, cpu,
                                             strata::runtime::context_from_args(req.argc, req.argv, kInkDefaultContext),
-                                            tau.floor, tau.alpha, sparse_cfg);
+                                            tau.floor, tau.alpha, sparse_cfg, std::move(eos_ids));
     } catch (const std::exception& e) {
         err = e.what();
         return nullptr;

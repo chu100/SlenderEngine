@@ -1326,6 +1326,25 @@ struct GpuModel::Impl {
     std::vector<CpuMoeLayer> cpu_layers;     ///< indexed by physical layer; `ok` says the pool can take it
     std::unique_ptr<CpuMoe> cpu_pool;
     bool cpu_on = false;
+    bool cpu_handles_layer(int phys) const {
+        return cpu_on && phys >= 0 && (size_t) phys < cpu_layers.size() &&
+               blocks[(size_t) phys].ex.where == Residency::Pinned && cpu_layers[(size_t) phys].ok;
+    }
+    bool cpu_covers_all_pinned() const {
+        if (!cpu_on || res.pinned_layers().empty()) return false;
+        for (int phys : res.pinned_layers()) {
+            if (!cpu_handles_layer(phys)) return false;
+        }
+        return true;
+    }
+    bool all_pinned_covered_for_graph() const {
+        for (int phys : res.pinned_layers()) {
+            if (cpu_handles_layer(phys)) continue;
+            if (fused_decode && expert_cache.has_layer(phys)) continue;
+            return false;
+        }
+        return true;
+    }
 
     // -------------------------------------------------------------------------------------------------------------
     // MR-7c P7b: DSpark speculative drafter (`mtp.safetensors`) + row-invariant batched M=1..8 verify + rollback.
@@ -1354,6 +1373,7 @@ struct GpuModel::Impl {
     }
     float* d_verify_logits = nullptr;
     int32_t* d_verify_argmax = nullptr;
+    int last_verify_m = 0;
     VerifyExpertGroup* d_vgroups = nullptr;
     int32_t* d_vn_unique = nullptr;
     float* d_vparts = nullptr;
@@ -2519,6 +2539,7 @@ void GpuModel::Impl::reset_state() {
     graphs_invalidate("reset_state");
     pos = 0;
     msg_on = false;
+    last_verify_m = 0;
     // MR-7c P5: the store is cleared too (its host pool, index, tiers and counters all go back to a fresh sequence)
     if (store) {
         store->reset(stream);
@@ -2546,11 +2567,17 @@ void GpuModel::Impl::reset_state() {
 void GpuModel::Impl::ensure_work(int ncols) {
     if (work_cols == ncols) return;
     const size_t n = work_floats(ncols, work_cfg);
+    if (n * sizeof(float) > d_work.n && expert_cache.arena_loan_cap() > 0) {
+        // Defensive: `d_work` is about to reallocate, so reclaim and detach any lent prompt arenas first.
+        expert_cache.begin_prefill(stream);
+        expert_cache.clear_prompt_arenas(stream);
+        res.set_prompt_arena(nullptr, 0);
+    }
     float* base = d_work.f(n, "d_work");
     CK(cudaMemsetAsync(base, 0, n * sizeof(float), stream));
     work = split_work(base, ncols, work_cfg);
     work_cols = ncols;
-    workspace_bytes = std::max(workspace_bytes, n * sizeof(float));
+    workspace_bytes = (std::max)(workspace_bytes, n * sizeof(float));
 }
 
 void GpuModel::Impl::ensure_bank(int ncols) {
@@ -3286,11 +3313,21 @@ bool GpuModel::Impl::moe_grouped_alloc() {
 bool GpuModel::Impl::cpu_moe_open() {
     if (res.pinned_layers().empty()) return false;
     const char* en = std::getenv("STRATA_INK2_CPU_MOE");
-    if (en == nullptr || en[0] != '1') {
-        return false;
+    const char* no = std::getenv("STRATA_INK2_NO_CPU_MOE");
+    const bool explicit_off = (en != nullptr && en[0] == '0') || (no != nullptr && no[0] == '1');
+    const bool explicit_on = (en != nullptr && en[0] == '1');
+    if (explicit_off) return false;
+    if (!explicit_on) {
+        // When fused NVFP4 ExpertCache covers all pinned layers (including 12 GB with 548 MiB staging + multi-region
+        // arena lending -> >99% outer hit rate in VRAM at GPU bandwidth), stay on GPU ExpertCache by default;
+        // auto-enable CpuMoe only when ExpertCache cannot cover the pinned layers (e.g. mixed-quant GGUFs) or when
+        // explicitly requested via STRATA_INK2_CPU_MOE=1.
+        if (fused_decode && expert_cache.covers_all_pinned(res)) {
+            return false;
+        }
     }
     if (!cpu_moe_have_avx2()) {
-        std::fprintf(stderr, "ink2gpu: this CPU has no AVX2/FMA; the pinned layers keep PCIe staging\n");
+        std::fprintf(stderr, "ink2gpu: this CPU has no AVX2/FMA; the pinned layers keep PCIe/ExpertCache\n");
         return false;
     }
     void* host = nullptr;
@@ -3370,8 +3407,8 @@ bool GpuModel::Impl::cpu_moe_open() {
     }
     CK(cudaStreamSynchronize(stream));   // the two scale copies above
 
-    cpu_threads = env_int("STRATA_INK2_CPU_THREADS", kDefaultThreads);
-    if (cpu_threads < 2) cpu_threads = 2;
+    const char* thr_env = std::getenv("STRATA_INK2_CPU_THREADS");
+    cpu_threads = (thr_env != nullptr && thr_env[0] != '\0') ? std::atoi(thr_env) : 0;   // 0 = auto P-core topology
     cpu_pool = std::make_unique<CpuMoe>();
     std::string err;
     if (!cpu_pool->open(cpu_io, cpu_layers, cpu_threads, err)) {
@@ -3384,9 +3421,10 @@ bool GpuModel::Impl::cpu_moe_open() {
         return false;
     }
     cpu_on = true;
-    std::fprintf(stderr, "ink2gpu: pinned-layer CPU AVX2/FMA MoE on: %d of %d pinned layer(s), %d thread(s) "
-                         "(STRATA_INK2_NO_CPU_MOE=1 keeps the PCIe oracle)\n",
-                 supported, (int) res.pinned_layers().size(), cpu_pool->threads());
+    std::fprintf(stderr, "ink2gpu: pinned-layer CPU AVX2/FMA MoE on: %d of %d pinned layer(s), %d thread(s) [%s] "
+                         "(STRATA_INK2_CPU_MOE=0 disables)\n",
+                 supported, (int) res.pinned_layers().size(), cpu_pool->threads(),
+                 cpu_pool->affinity_note().c_str());
     return true;
 }
 
@@ -3401,6 +3439,13 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base, int il) {
     if (L.where == Residency::Missing) {
         std::fprintf(stderr, "ink2gpu: layer %d has no expert weights\n", b.phys);
         std::exit(1);
+    }
+    // Route low-coverage pinned outer layers to CPU AVX2/FMA MoE BEFORE ExpertCache UVA fallback during decode/verify!
+    if (ncols >= 1 && ncols <= kCpuMoeCols && cpu_handles_layer(b.phys)) {
+        ProfZone zc(PC_PIN_COMP);
+        cpu_moe_apply(cpu_io_dev, work.cur2, work.ids, work.weights, work.moe, b.phys, ncols, ncols, stream);
+        if (graph_pos_top < 0) ++cpu_steps;
+        return;
     }
     // MR-7c P8 Step 4: a pinned NVFP4 outer layer managed by ExpertCache runs via device pointer tables (VRAM pool +
     // Prompt Loan + UVA cold fallback) even on non-fused-trunk models (e.g. mixed-quant GGUFs) with zero host syncs!
@@ -3437,17 +3482,6 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base, int il) {
         moe_gu_situ_q8_fused(gu, gu_e, nullptr, s_gu_d, d_jobs, nj, d_moe_xq, d_moe_hq, ncols, stream);
         moe_down_finish_q8_fused(dn, dn_e, nullptr, s_dn_d, d_jobs, d_moe_hq, nullptr,
                                  nullptr, nullptr, nullptr, work.moe, 0, ncols, stream);
-        return;
-    }
-
-    // MR-7b.2 P3b: a pinned layer the CPU pool can take runs over the mapped doorbell - ONE kernel, no host read-back,
-    // no H2D staging, and nothing that a CUDA graph cannot record.  Only a DECODE-shaped call (ncols <= kCpuMoeCols)
-    // takes it: a prompt chunk's routed experts are a bucket-GEMM problem (P1b) and stay on the GPU path below.
-    if (cpu_on && ncols >= 1 && ncols <= kCpuMoeCols && b.ex.where == Residency::Pinned &&
-        (size_t) b.phys < cpu_layers.size() && cpu_layers[(size_t) b.phys].ok) {
-        ProfZone zc(PC_PIN_COMP);   // the CPU computes while the GPU waits: the zone is the step's pinned-layer time
-        cpu_moe_apply(cpu_io_dev, work.cur2, work.ids, work.weights, work.moe, b.phys, ncols, ncols, stream);
-        if (graph_pos_top < 0) ++cpu_steps;   // count real (eager) requests only: a capture issues no work
         return;
     }
     const int n_jobs = ncols * TOPK;
@@ -3843,7 +3877,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         // (7) Fused vectorized router + top-8 + ExpertJob build (+ hit counter for P8 Step 4 expert cache)
         {
             ProfZone zr(PC_DENSE);
-            uint32_t* hits_d = defer_hist ? nullptr : expert_cache.hits_dev(ip);
+            uint32_t* hits_d = (defer_hist || cpu_handles_layer(ip)) ? nullptr : expert_cache.hits_dev(ip);
             if (b.router.type == 0) {
                 router_select_plan(b.router.f(), b.bias.f(), w.cur2, w.router, w.ids, w.weights, d_jobs, hits_d,
                                    NE, NEXP, TOPK, c, stream);
@@ -3852,7 +3886,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
                 router_topk(w.router, b.bias.f(), w.ids, w.weights, c, NEXP, TOPK, stream);
                 moe_build_jobs(w.ids, w.weights, c, TOPK, d_jobs, stream);
             }
-            if (defer_hist && expert_cache.has_layer(ip) && d_vhist_jobs != nullptr) {
+            if (defer_hist && !cpu_handles_layer(ip) && expert_cache.has_layer(ip) && d_vhist_jobs != nullptr) {
                 CK(cudaMemcpyAsync(d_vhist_jobs + (size_t) il * kVerifyMax * TOPK, d_jobs,
                                    sizeof(ExpertJob) * (size_t) c * TOPK, cudaMemcpyDeviceToDevice, stream));
             }
@@ -3892,7 +3926,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
             }
             return;
         }
-        if (expert_cache.has_layer(ip)) {
+        if (!cpu_handles_layer(ip) && expert_cache.has_layer(ip)) {
             ProfZone zmoe(PC_PIN_COMP);
             const float* s_gu_d = b.gu_scale.present() ? b.gu_scale.f() : nullptr;
             const float* s_dn_d = b.dn_scale.present() ? b.dn_scale.f() : nullptr;
@@ -4688,6 +4722,7 @@ void GpuModel::Impl::head_body(int ncols) {
                 CK(cudaMemcpyAsync(d_taps[3], w.cur2, sizeof(float) * (size_t) ncols * NE, cudaMemcpyDeviceToDevice, stream));
             gemv_f32(head.type, head.p, w.cur2, d_verify_logits, NE, N_VOCAB_UNPADDED, ncols, stream);
         }
+        softcap(d_verify_logits, ncols * N_VOCAB_UNPADDED, SOFTCAP, stream);
         argmax_rows(d_verify_logits, d_verify_argmax, N_VOCAB_UNPADDED, ncols, stream);
         return;
     }
@@ -4713,6 +4748,7 @@ void GpuModel::Impl::head_body(int ncols) {
 
 void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     const int base = (int) pos;
+    last_verify_m = 0;
     // Queue 3 Task 3.2: ensure any overlapped side-stream DSpark commit has finished before touching `d_taps` or DSpark KV.
     sync_dspark_commit();
     // Queue 3 Task 3.3: reclaim BOTH stage loan and prompt-arena loan BEFORE `ensure_work(n)` memsets `d_work`!
@@ -4741,15 +4777,13 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     // MR-7c P8 Step 4: Prompt Loan lifecycle (reclaim staging before prefill above, lend staging/arena during decode).
     if (n == 1) {
         invalidate_staged_layer();
-        expert_cache.begin_decode(stream);
+        if (!cpu_covers_all_pinned()) expert_cache.begin_decode(stream);
     }
 
     const bool graph_step = graph_on && n == 1;
-    // MR-7b.2 P3b + P8 Step 4: when every pinned layer is covered by the P8 hot/cold expert cache (or CPU doorbell),
+    // MR-7b.2 P3b + P8 Step 4: when every pinned layer is covered by CPU doorbell or the P8 hot/cold expert cache,
     // the entire 48-layer decode step + head captures into ONE single CUDA graph (~1.00 launch/step!).
-    const bool full_graph = graph_step &&
-                            (res.pinned_layers().empty() || cpu_on ||
-                             (fused_decode && expert_cache.covers_all_pinned(res)));
+    const bool full_graph = graph_step && all_pinned_covered_for_graph();
 
     // The prelude's bank depth: `apply` pushes a bank entry on every application with `ip % 6 == 0`, and a decode's
     // prelude is applications 0..CORE0-1, so this is a constant of the model (one at CORE0 = 6).  It is needed BEFORE
@@ -4849,7 +4883,7 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
         // MR-7c P5: the step's own key into the store, outside the graph (a store append is host bookkeeping around
         // kernels, and the attention already read the key from the scratch row).  A prefill appended its chunk itself.
         if (n == 1) flush_sparse(base);
-        if (n == 1) expert_cache.on_committed_tokens(1, stream);
+        if (n == 1 && !cpu_covers_all_pinned()) expert_cache.on_committed_tokens(1, stream);
         return;
     }
 
@@ -4956,7 +4990,7 @@ void GpuModel::Impl::forward(const int32_t* ids, int n, float* logits_host) {
     pos += n;
     // MR-7c P5: a decode's own key into the store, after the step and outside any captured body
     if (n == 1) flush_sparse(base);
-    if (n == 1) expert_cache.on_committed_tokens(1, stream);
+    if (n == 1 && !cpu_covers_all_pinned()) expert_cache.on_committed_tokens(1, stream);
 }
 
 /// MR-7b.2 P3a: the maximal run of consecutive VRAM-resident applications from `il` on.  A pinned (or missing) layer
@@ -5066,7 +5100,7 @@ void GpuModel::Impl::forward_verify(const int32_t* ids, int M, int32_t* out_argm
     ensure_work(M);
     ensure_bank(M);
     Work& w = work;
-    expert_cache.begin_decode(stream);
+    if (!cpu_covers_all_pinned()) expert_cache.begin_decode(stream);
 
     constexpr int prev_max = 1;
     const size_t nke = (size_t) M * NE;
@@ -5084,8 +5118,7 @@ void GpuModel::Impl::forward_verify(const int32_t* ids, int M, int32_t* out_argm
     }
     ++step_calls;
 
-    const bool full_graph = graph_on && fused_decode &&
-                            (res.pinned_layers().empty() || cpu_on || expert_cache.covers_all_pinned(res));
+    const bool full_graph = graph_on && fused_decode && all_pinned_covered_for_graph();
     CK(cudaMemcpyAsync(d_tok, ids, sizeof(int32_t) * (size_t) M, cudaMemcpyHostToDevice, stream));
 
     verify_mode = true;
@@ -5123,6 +5156,7 @@ void GpuModel::Impl::forward_verify(const int32_t* ids, int M, int32_t* out_argm
     verify_mode = false;
 
     read_back(out_argmax_host, d_verify_argmax, sizeof(int32_t) * (size_t) M, stream);
+    last_verify_m = M;
 }
 
 void GpuModel::Impl::print_spec_stats() const {
@@ -5273,28 +5307,50 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
                                      "counted launches and drains)\n", Prof::kMaxZones);
         }
     }
-    // Stage 2 Prefill + Queue 3 Task 3.9: adaptive default chunk width —
-    //   2048 on >=14 GiB GPUs (or simulated expert VRAM > 11.0 GiB),
-    //   1024 on >10 GiB GPUs (12 GB class, or simulated expert VRAM > 7.5 GiB),
+    // Stage 2 Prefill + 12 GB unlock: adaptive default chunk width —
+    //   2048 on >=14 GiB GPUs, or 12 GB class (>10 GiB total) when free VRAM keeps clean headroom
+    //     above dense + state + workspace(2048) + reserve + context + optional DSpark + 7,800 MiB whole-layer staging
+    //     floor (plus 200 MiB WDDM safety margin);
+    //   1024 on tighter 12 GB class (>10 GiB total, or simulated expert VRAM > 7.5 GiB);
     //   256  on <=10 GiB GPUs (8-10 GB cards or simulated expert VRAM <= 7.5 GiB).
     {
         int def_cols = 256;
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            if (total_b >= (14ULL << 30)) def_cols = 2048;
-            else if (total_b > (10ULL << 30)) def_cols = 1024;
-            else def_cols = 256;
+            if (total_b >= (14ULL << 30)) {
+                def_cols = 2048;
+            } else if (total_b > (10ULL << 30)) {
+#if defined(_WIN32)
+                const int64_t res_mib = env_int("STRATA_INK2_VRAM_RESERVE_MIB", 256);
+#else
+                const int64_t res_mib = env_int("STRATA_INK2_VRAM_RESERVE_MIB", 128);
+#endif
+                int64_t ctx_mib = 64;
+                if (!impl->sparse.sparse_kv && impl->ctx > kFullCapFloor) {
+                    const int64_t growth =
+                        8LL * 2LL * (impl->ctx - kFullCapFloor) * (int64_t) kv_row_bytes(impl->kv_mode, KVROW);
+                    const int64_t need_mib = (growth >> 20) + 112;
+                    if (need_mib > ctx_mib) ctx_mib = need_mib;
+                }
+                ctx_mib = env_int("STRATA_INK2_CONTEXT_MIB", (int) ctx_mib);
+                const int64_t dspark_mib = (impl->sparse.spec_max >= 2 && !impl->sparse.sparse_kv) ? 420 : 0;
+                const uint64_t need_2048_bytes =
+                    (uint64_t) (2050 + 160 + 370 + dspark_mib + res_mib + ctx_mib + 8000) << 20;
+                def_cols = (free_b >= need_2048_bytes) ? 2048 : 1024;
+            } else {
+                def_cols = 256;
+            }
         }
         if (const char* cap_gib = std::getenv("STRATA_INK2_EXPERT_VRAM_GIB")) {
             const double gib = std::atof(cap_gib);
             if (gib > 0.0) {
                 int sim_cols = 256;
-                if (gib > 11.0) sim_cols = 2048;
+                if (gib >= 8.2) sim_cols = 2048;
                 else if (gib > 7.5) sim_cols = 1024;
                 if (sim_cols < def_cols) def_cols = sim_cols;
             }
         }
-        impl->max_cols = std::max(1, std::min(kMaxColsCeiling, env_int("STRATA_INK2_COLS", def_cols)));
+        impl->max_cols = (std::max)(1, (std::min)(kMaxColsCeiling, env_int("STRATA_INK2_COLS", def_cols)));
     }
     // MR-7b.2 P1a: STRATA_INK2_GEMV_PREFILL=1 keeps today's exact gemv_f32 prefill for every width - the parity oracle
     // the batched BF16 GEMM path is gated against.  Read once, here, so a chunk's choice cannot change inside a run.
@@ -5450,7 +5506,8 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
         }
     }
 
-    // MR-7c P8 Step 4 + Queue 3 Tasks 3.3 & 3.6: per-expert hot/cold VRAM cache + Prompt Loan + Prompt-Arena Lending.
+    // MR-7c P8 Step 4 + Queue 3 Tasks 3.3 & 3.6 + Fix 5: per-expert hot/cold VRAM cache + Prompt Loan + multi-region
+    // Prompt-Arena Lending (both `d_work` decode-idle tail AND `pf_arena`, both cleanly reclaimed in `begin_prefill()`).
     if (impl->fused_decode && !impl->res.pinned_layers().empty()) {
         open_trace("open_impl:expert_cache");
         impl->expert_cache.open(impl->res, impl->stream);
@@ -5466,35 +5523,55 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
             void* d_work_tail_ptr =
                 (d_work_tail_bytes > 0) ? (static_cast<uint8_t*>(impl->d_work.p) + decode_work_bytes) : nullptr;
 
-            void* arena_ptr = nullptr;
-            size_t arena_bytes = 0;
-            if (d_work_tail_bytes >= impl->pf_arena_bytes) {
-                arena_ptr = d_work_tail_ptr;
-                arena_bytes = d_work_tail_bytes;
-            } else {
-                arena_ptr = impl->pf_arena;
-                arena_bytes = impl->pf_arena_bytes;
+            // Attach the larger decode-idle prefill buffer first, then cleanly lend the second disjoint buffer too.
+            void* first_ptr = d_work_tail_bytes >= impl->pf_arena_bytes ? d_work_tail_ptr : impl->pf_arena;
+            size_t first_bytes = d_work_tail_bytes >= impl->pf_arena_bytes ? d_work_tail_bytes : impl->pf_arena_bytes;
+            void* second_ptr = d_work_tail_bytes >= impl->pf_arena_bytes ? impl->pf_arena : d_work_tail_ptr;
+            size_t second_bytes = d_work_tail_bytes >= impl->pf_arena_bytes ? impl->pf_arena_bytes : d_work_tail_bytes;
+            if (first_ptr != nullptr && first_bytes > 0) {
+                impl->res.set_prompt_arena(first_ptr, first_bytes);
+                impl->expert_cache.attach_prompt_arena(first_ptr, first_bytes);
             }
-            if (arena_ptr != nullptr && arena_bytes > 0) {
-                impl->res.set_prompt_arena(arena_ptr, arena_bytes);
-                impl->expert_cache.attach_prompt_arena(arena_ptr, arena_bytes);
+            if (second_ptr != nullptr && second_bytes > 0) {
+                impl->expert_cache.add_prompt_arena(second_ptr, second_bytes);
             }
-        }
-        if (impl->spec_on && impl->expert_cache.managed_count() > 0) {
-            std::vector<int32_t> slot_midx((size_t) NLOG, -1);
-            for (int il = 0; il < NLOG; ++il) {
-                slot_midx[(size_t) il] = impl->expert_cache.managed_index(impl->slots[(size_t) il].phys);
-            }
-            CK(cudaMalloc((void**) &impl->d_slot_managed_idx, sizeof(int32_t) * (size_t) NLOG));
-            CK(cudaMemcpyAsync(impl->d_slot_managed_idx, slot_midx.data(), sizeof(int32_t) * (size_t) NLOG,
-                               cudaMemcpyHostToDevice, impl->stream));
         }
     }
 
-    // MR-7b.2 P3b: the pinned layers' CPU doorbell + AVX2 pool (only when P8 expert cache does not cover them).
-    if (!(impl->fused_decode && impl->expert_cache.covers_all_pinned(impl->res))) {
+    // MR-7b.2 P3b + Fix 2: pinned-layer CPU AVX2/FMA MoE doorbell (default-ON when ExpertCache coverage < 50%
+    // on low-VRAM cards like 12 GB, or when ExpertCache doesn't cover all pinned layers; STRATA_INK2_CPU_MOE=0 opts out).
+    if (!impl->res.pinned_layers().empty()) {
         open_trace("open_impl:cpu_moe");
         impl->cpu_moe_open();
+    }
+
+    // When CpuMoe covers all pinned layers AND prefill can stage every pinned layer whole (`can_stage_whole`),
+    // close ExpertCache cleanly so decode/prefill pay zero cache-loan, hit-tally, or rebalance overhead!
+    if (impl->cpu_covers_all_pinned() && impl->expert_cache.managed_count() > 0) {
+        bool all_stage_whole = impl->res.staging_contiguous();
+        if (all_stage_whole) {
+            for (int phys : impl->res.pinned_layers()) {
+                const LayerExperts& L = impl->res.layer(phys);
+                if (L.host == nullptr || (L.gu_bytes + L.dn_bytes > impl->res.staging_bytes())) {
+                    all_stage_whole = false;
+                    break;
+                }
+            }
+        }
+        if (all_stage_whole) {
+            impl->expert_cache.close();
+            impl->res.set_prompt_arena(nullptr, 0);
+        }
+    }
+
+    if (impl->spec_on && impl->expert_cache.managed_count() > 0 && !impl->cpu_covers_all_pinned()) {
+        std::vector<int32_t> slot_midx((size_t) NLOG, -1);
+        for (int il = 0; il < NLOG; ++il) {
+            slot_midx[(size_t) il] = impl->expert_cache.managed_index(impl->slots[(size_t) il].phys);
+        }
+        CK(cudaMalloc((void**) &impl->d_slot_managed_idx, sizeof(int32_t) * (size_t) NLOG));
+        CK(cudaMemcpyAsync(impl->d_slot_managed_idx, slot_midx.data(), sizeof(int32_t) * (size_t) NLOG,
+                           cudaMemcpyHostToDevice, impl->stream));
     }
 
     // MR-7c P5 + Queue 3 Task 3.1: the Split-K partials for the widest key range this run can take (and at least
@@ -5589,25 +5666,41 @@ bool GpuModel::step(int token, std::vector<float>& logits) {
 bool GpuModel::spec_enabled() const { return impl_->spec_on; }
 int GpuModel::spec_max() const { return impl_->spec_max_m; }
 
+bool GpuModel::verify_logits(int row, float* dst, int64_t n) const {
+    if (!impl_->spec_on || impl_->d_verify_logits == nullptr || dst == nullptr || n <= 0) return false;
+    if (row < 0 || row >= impl_->last_verify_m) return false;
+    const int64_t m = (std::min)(n, (int64_t) N_VOCAB_UNPADDED);
+    CK(cudaMemcpy(dst, impl_->d_verify_logits + (size_t) row * (size_t) N_VOCAB_UNPADDED,
+                  (size_t) m * sizeof(float), cudaMemcpyDeviceToHost));
+    return m == n;
+}
+
 bool GpuModel::spec_step(int anchor_token, std::vector<int>& out_tokens) {
+    return spec_step_sampled(anchor_token, out_tokens, nullptr, {}, nullptr);
+}
+
+bool GpuModel::spec_step_sampled(int anchor_token, std::vector<int>& out_tokens, int* out_n_drafted,
+                                 const std::function<void(const int32_t*, int)>& on_drafts,
+                                 const std::function<int(int)>* sample_row) {
     out_tokens.clear();
+    if (out_n_drafted != nullptr) *out_n_drafted = 0;
     if (!impl_->spec_on) return false;
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
 
-    // Respect expert cache window_limit (e.g., on 12 GB cards) and adaptive DraftPolicy.
+    // Respect expert cache window_limit (when ExpertCache drives decode) and adaptive DraftPolicy.
     int max_m = impl_->spec_max_m;
-    const int wlim = impl_->expert_cache.window_limit();
-    if (wlim > 0 && wlim < max_m) max_m = wlim;
-    const int max_k = std::max(1, max_m - 1);
+    if (!impl_->cpu_covers_all_pinned()) {
+        const int wlim = impl_->expert_cache.window_limit();
+        if (wlim > 0 && wlim < max_m) max_m = wlim;
+    }
+    const int max_k = (std::max)(1, max_m - 1);
     static const bool fixed_k = std::getenv("STRATA_INK2_SPEC_FIXED") != nullptr;
     int K = max_k;
     if (!fixed_k && max_k >= 3) {
         // Adaptive DraftPolicy: pick K = clamp(round(ema_match) + 1, 2, max_k) to maximize tok/ms!
-        // On thinking (~1.5-2.0 matches) this settles at K=3 (~23 ms/step -> >105 tok/s);
-        // on structured code (~5-7 matches) it expands automatically to K=6..7 (>160 tok/s)!
         const int adapt_k = (int) std::lround(impl_->spec_ema_match) + 1;
-        K = std::max(2, std::min(max_k, adapt_k));
+        K = (std::max)(2, (std::min)(max_k, adapt_k));
     }
     const int pos0 = (int) impl_->pos;
 
@@ -5636,6 +5729,8 @@ bool GpuModel::spec_step(int anchor_token, std::vector<int>& out_tokens) {
         K_ver = keep;
     }
     const int M_ver = K_ver + 1;
+    if (out_n_drafted != nullptr) *out_n_drafted = K_ver;
+    if (on_drafts) on_drafts(drafts, K_ver);
 
     int32_t verify_ids[Impl::kVerifyMax] = {};
     verify_ids[0] = (int32_t) anchor_token;
@@ -5645,16 +5740,35 @@ bool GpuModel::spec_step(int anchor_token, std::vector<int>& out_tokens) {
     impl_->forward_verify(verify_ids, M_ver, target_argmax);
     const auto t2 = Clock::now();
 
-    // Greedy exact verification: accept consecutive matching drafts + 1 bonus token from target!
     int m_match = 0;
-    while (m_match < K_ver && drafts[m_match] == target_argmax[m_match]) ++m_match;
+    if (sample_row != nullptr) {
+        // Lossless sampled verification: draw row r from softcapped `d_verify_logits[r]`, accept while matching draft.
+        out_tokens.reserve((size_t) M_ver);
+        for (int r = 0; r < K_ver; ++r) {
+            const int32_t tk = (int32_t) (*sample_row)(r);
+            out_tokens.push_back((int) tk);
+            if (tk != drafts[r]) {
+                break;
+            }
+            ++m_match;
+        }
+        if (m_match == K_ver) {
+            const int32_t bonus = (int32_t) (*sample_row)(K_ver);
+            out_tokens.push_back((int) bonus);
+        }
+    } else {
+        // Greedy exact verification: accept consecutive matching drafts + 1 bonus token from target!
+        while (m_match < K_ver && drafts[m_match] == target_argmax[m_match]) ++m_match;
+        out_tokens.resize((size_t) (m_match + 1));
+        for (int i = 0; i < m_match + 1; ++i) out_tokens[(size_t) i] = (int) target_argmax[i];
+    }
     const int a = m_match + 1;  // 1 <= a <= M_ver
     if (std::getenv("STRATA_INK2_DSPARK_DEBUG") != nullptr && impl_->spec_steps < 6) {
         std::fprintf(stderr, "DSPARK_DBG step=%llu pos=%d anchor=%d match=%d/%d | draft=[",
-                     (unsigned long long) impl_->spec_steps, pos0, anchor_token, m_match, K);
-        for (int i = 0; i < K; ++i) std::fprintf(stderr, "%d%s", drafts[i], i + 1 < K ? "," : "");
+                     (unsigned long long) impl_->spec_steps, pos0, anchor_token, m_match, K_ver);
+        for (int i = 0; i < K_ver; ++i) std::fprintf(stderr, "%d%s", drafts[i], i + 1 < K_ver ? "," : "");
         std::fprintf(stderr, "] target=[");
-        for (int i = 0; i < K; ++i) std::fprintf(stderr, "%d%s", target_argmax[i], i + 1 < K ? "," : "");
+        for (int i = 0; i < a; ++i) std::fprintf(stderr, "%d%s", out_tokens[(size_t) i], i + 1 < a ? "," : "");
         std::fprintf(stderr, "]\n");
     }
 
@@ -5667,17 +5781,14 @@ bool GpuModel::spec_step(int anchor_token, std::vector<int>& out_tokens) {
     impl_->dspark_commit_pending = true;
     verify_hist_commit(impl_->d_vhist_slots, NLOG, impl_->d_vhist_xk, impl_->d_vhist_xv,
                        impl_->d_vhist_wo, impl_->d_vhist_moe, Impl::kVerifyMax, a, impl_->stream);
-    if (impl_->d_vhist_jobs != nullptr && impl_->d_slot_managed_idx != nullptr &&
+    if (!impl_->cpu_covers_all_pinned() && impl_->d_vhist_jobs != nullptr && impl_->d_slot_managed_idx != nullptr &&
         impl_->expert_cache.hits_ptrs_dev() != nullptr) {
         verify_commit_expert_hits(impl_->d_vhist_jobs, impl_->d_slot_managed_idx,
                                   impl_->expert_cache.hits_ptrs_dev(), NLOG, Impl::kVerifyMax, TOPK, a, impl_->stream);
     }
     impl_->pos += a;
-    impl_->expert_cache.on_committed_tokens(a, impl_->stream);
+    if (!impl_->cpu_covers_all_pinned()) impl_->expert_cache.on_committed_tokens(a, impl_->stream);
     const auto t3 = Clock::now();
-
-    out_tokens.resize((size_t) a);
-    for (int i = 0; i < a; ++i) out_tokens[(size_t) i] = (int) target_argmax[i];
 
     ++impl_->spec_steps;
     impl_->spec_drafted += (uint64_t) K_ver;

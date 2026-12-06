@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -88,6 +89,14 @@ public:
     /// Feeds `anchor_token` at `position()`, commits `a` (`1..M`) accepted positions, and writes the `a` newly
     /// predicted greedy target tokens into `out_tokens`.
     bool spec_step(int anchor_token, std::vector<int>& out_tokens);
+    /// Sampled or greedy DSpark speculative step (for `ProposalHooks::speculate()`): populates `on_drafts(drafts, K)`
+    /// before verifying; when `sample_row != nullptr`, draws each verification row via `(*sample_row)(row)` against
+    /// softcapped `verify_logits(row, ...)`, preserving 100% lossless target distribution at any temperature.
+    bool spec_step_sampled(int anchor_token, std::vector<int>& out_tokens, int* out_n_drafted,
+                           const std::function<void(const int32_t*, int)>& on_drafts,
+                           const std::function<int(int)>* sample_row);
+    /// Copy softcapped logits of row `row` (`0 <= row < last_verify_m`) from the most recent speculative verify.
+    bool verify_logits(int row, float* dst, int64_t n) const;
     bool spec_enabled() const;
     int spec_max() const;
     /// The next free position.

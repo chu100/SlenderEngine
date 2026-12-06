@@ -1,7 +1,7 @@
 // src/models/inkling2/ink2_residency.cu - the placement MR-7b / Queue 3 describes, as code.
 //
 // The rules are in ink2_residency.hpp.  What matters here is the ordering, the accounting, and host RAM safety:
-//   * adaptive staging is sized first (0 when all 24 layers fit whole, 576 MiB for >= 8,500 MiB, 256 MiB for
+//   * adaptive staging is sized first (0 when all 24 layers fit whole, 548 MiB for >= 7,800 MiB, 256 MiB for
 //     >= 6,500 MiB, 128 MiB for < 6,500 MiB) so contiguous staging is never starved or fragmented;
 //   * the loop core (L6..L17) is placed next; on 8 GB cards where not all 12 core layers fit whole, the loop breaks
 //     cleanly and the remaining core layers spill to the pinned mapped host arena (managed by `ExpertCache`);
@@ -281,17 +281,17 @@ bool ResidencyMap::open_planned(size_t room, std::string& why) {
         used += vram_staging_;
     };
 
-    constexpr size_t kRoomLargeBytes = 8500ULL << 20;  // 12-16 GB: 576 MiB (2 x 288 MiB, 1-DMA whole-layer prefill)
+    constexpr size_t kRoomLargeBytes = 7800ULL << 20;  // 12-16 GB: 548 MiB (2 x 274 MiB, 1-DMA whole-layer prefill)
     constexpr size_t kRoomMidBytes = 6500ULL << 20;    // 10 GB:    256 MiB (2 x 128 MiB, 59 Prompt-Loan slots)
     size_t staging_pair_bytes = 0;
     if (total_all <= room) {
         staging_pair_bytes = 0;                        // all 24 layers fit whole -> 0 staging needed
     } else if (room >= kRoomLargeBytes) {
-        staging_pair_bytes = kStageMiB << 20;          // 288 MiB x 2 = 576 MiB (134 Prompt-Loan slots)
+        staging_pair_bytes = kStageMiB << 20;          // 274 MiB x 2 = 548 MiB (128 Prompt-Loan slots, fits 546.75 MiB)
     } else if (room >= kRoomMidBytes) {
         staging_pair_bytes = 128ULL << 20;             // 128 MiB x 2 = 256 MiB (59 Prompt-Loan slots)
     } else {
-        staging_pair_bytes = 64ULL << 20;              // 64 MiB x 2  = 128 MiB (saves 448 MiB on 8 GB cards!)
+        staging_pair_bytes = 64ULL << 20;              // 64 MiB x 2  = 128 MiB (saves 420 MiB on 8 GB cards!)
     }
     if (2 * staging_pair_bytes > room) {
         if ((256ULL << 20) <= room) staging_pair_bytes = 128ULL << 20;

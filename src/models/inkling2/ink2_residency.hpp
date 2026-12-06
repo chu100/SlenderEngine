@@ -15,8 +15,8 @@
 //     A spilled expert is read from there: via `ExpertCache` / UVA (decode) or streaming copies (prefill).
 //   * **The staging buffer is permanent and adaptively sized:**
 //       - 0 MiB when all 24 layers fit whole in VRAM;
-//       - 576 MiB (2 x 288 MiB contiguous `stage_base_`, 134 Prompt-Loan slots, 1-DMA whole-layer prefill) when
-//         `room >= 8,500 MiB` (12-16 GB);
+//       - 548 MiB (2 x 274 MiB contiguous `stage_base_`, 128 Prompt-Loan slots, 1-DMA whole-layer prefill for 546.75 MiB
+//         NVFP4 layers) when `room >= 7,800 MiB` (12-16 GB);
 //       - 256 MiB (2 x 128 MiB contiguous `stage_base_`, 59 Prompt-Loan slots) when `room >= 6,500 MiB` (10 GB);
 //       - 128 MiB (2 x 64 MiB contiguous `stage_base_`, 29 Prompt-Loan slots) when `room < 6,500 MiB` (8 GB).
 //     Nothing in a prefill or a decode frees a resident layer, so there is no release/re-upload churn and no
@@ -69,10 +69,9 @@ struct LayerExperts {
     bool s_dev = false;           ///< the scales above are device pointers
 };
 
-/// The staging buffers' size: two buffers of `kStageMiB` each, for a sub-batch of experts (the plan's 2 x 280-300 MiB
-/// for 64-expert sub-batches).  A whole layer pair (546-668 MiB) is *not* staged: a prefill copies the experts it needs
-/// into these in sub-batches, which is what keeps the buffer small enough to reserve permanently.
-constexpr size_t kStageMiB = 288;
+/// The staging buffers' size: two buffers of `kStageMiB` each (2 x 274 MiB = 548 MiB contiguous, fitting one whole
+/// 546.75 MiB NVFP4 layer in a single `cudaMemcpyAsync` DMA without starving 12 GB resident layers).
+constexpr size_t kStageMiB = 274;
 
 /// The placement, and the buffers it needs.
 class ResidencyMap {

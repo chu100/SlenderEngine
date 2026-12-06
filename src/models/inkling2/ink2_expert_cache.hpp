@@ -34,9 +34,11 @@ public:
     bool open(const ResidencyMap& res, void* stream);
     void close();
 
-    /// Task 3.3: Attach the decode-idle prefill workspace as an additional decode-only loan region
+    /// Task 3.3 + Fix 5: Attach one or more decode-idle prefill workspaces as decode-only loan regions
     /// alongside `res.stage(0..1)`. Enabled in `begin_decode()` and cleanly reclaimed in `begin_prefill()`.
     void attach_prompt_arena(void* dev, size_t bytes);
+    void add_prompt_arena(void* dev, size_t bytes);
+    void clear_prompt_arenas(void* stream);
 
     /// True if `phys` is a pinned NVFP4 layer managed by this cache (has device `gu_ptrs`/`dn_ptrs`).
     bool has_layer(int phys) const {
@@ -96,6 +98,7 @@ public:
     void reset_stats(void* stream);
 
     int managed_experts_total() const { return total_managed_experts_; }
+    int pool_cap() const { return pool_cap_; }
     int active_vram_slots() const { return active_vram_slots_; }
     int active_loan_slots() const { return active_loan_slots_; }
     int active_pool_slots() const { return active_pool_slots_; }
@@ -159,8 +162,13 @@ private:
     bool h_hits_pinned_ = false;
     uint32_t** d_hits_ptrs_ = nullptr;
 
-    // Task 3.3: Decode-idle prefill workspace attached for Prompt-Arena Lending.
-    uint8_t* arena_dev_ = nullptr;
+    // Task 3.3 + Fix 5: Decode-idle prefill workspaces attached for Prompt-Arena Lending (non-owning).
+    struct ArenaRegion {
+        uint8_t* ptr = nullptr;
+        size_t bytes = 0;
+        int slots = 0;
+    };
+    std::vector<ArenaRegion> arenas_;
     size_t arena_bytes_ = 0;
 
     // Task 3.8: Cross-stream synchronization events for ExactMoE wave DMA (`cudaEvent_t`).

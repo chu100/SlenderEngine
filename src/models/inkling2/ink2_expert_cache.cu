@@ -181,7 +181,7 @@ void ExpertCache::close() {
     managed_phys_.clear();
     slots_.clear();
     res_ = nullptr;
-    arena_dev_ = nullptr;
+    arenas_.clear();
     arena_bytes_ = 0;
     pool_cap_ = stage_loan_cap_ = arena_loan_cap_ = loan_cap_ = 0;
     expert_bytes_ = 0;
@@ -194,19 +194,7 @@ void ExpertCache::close() {
     total_lookups_ = vram_hits_ = total_promotions_ = total_wave_dma_staged_ = 0;
 }
 
-void ExpertCache::attach_prompt_arena(void* dev, size_t bytes) {
-    uint8_t* ptr = static_cast<uint8_t*>(dev);
-    if (managed_phys_.empty() || expert_bytes_ == 0) {
-        arena_dev_ = ptr;
-        arena_bytes_ = bytes;
-        arena_loan_cap_ = 0;
-        return;
-    }
-    if (ptr == arena_dev_ && bytes == arena_bytes_) {
-        return;
-    }
-
-    // Defensive: if re-attaching while loan is already active, detach any experts mapped into old arena slots.
+void ExpertCache::clear_prompt_arenas(void* stream) {
     if (loan_active_ && arena_loan_cap_ > 0) {
         const int arena_base = pool_cap_ + stage_loan_cap_;
         for (int i = arena_base; i < arena_base + arena_loan_cap_; ++i) {
@@ -222,19 +210,43 @@ void ExpertCache::attach_prompt_arena(void* dev, size_t bytes) {
                 so.last_used_step = 0;
             }
         }
+        if (stream != nullptr) sync_ptrs(stream);
     }
-
-    arena_dev_ = ptr;
-    arena_bytes_ = bytes;
-
-    int new_arena_cap = 0;
-    if (loan_allowed_ && arena_dev_ != nullptr && arena_bytes_ >= expert_bytes_) {
-        const size_t raw_slots = arena_bytes_ / expert_bytes_;
-        const int rem = (std::max)(0, total_managed_experts_ - pool_cap_ - stage_loan_cap_);
-        new_arena_cap = (int) (std::min)(raw_slots, (size_t) rem);
+    arenas_.clear();
+    arena_bytes_ = 0;
+    arena_loan_cap_ = 0;
+    loan_cap_ = stage_loan_cap_;
+    all_fit_on_loan_ = (pool_cap_ + loan_cap_ >= total_managed_experts_);
+    slots_.resize((size_t) (pool_cap_ + loan_cap_), SlotOwner{});
+    for (int i = 0; i < loan_cap_; ++i) {
+        slots_[(size_t) (pool_cap_ + i)].is_loan = true;
     }
+    recount_active_slots();
+}
 
-    arena_loan_cap_ = new_arena_cap;
+void ExpertCache::attach_prompt_arena(void* dev, size_t bytes) {
+    clear_prompt_arenas(nullptr);
+    add_prompt_arena(dev, bytes);
+}
+
+void ExpertCache::add_prompt_arena(void* dev, size_t bytes) {
+    uint8_t* ptr = static_cast<uint8_t*>(dev);
+    if (!loan_allowed_ || managed_phys_.empty() || expert_bytes_ == 0 || ptr == nullptr || bytes < expert_bytes_) {
+        return;
+    }
+    // Defensive: reject duplicate or overlapping ranges.
+    for (const ArenaRegion& r : arenas_) {
+        if (ptr < r.ptr + r.bytes && r.ptr < ptr + bytes) return;
+    }
+    const int rem = (std::max)(0, total_managed_experts_ - pool_cap_ - stage_loan_cap_ - arena_loan_cap_);
+    if (rem <= 0) return;
+    const size_t raw_slots = bytes / expert_bytes_;
+    const int add_slots = (int) (std::min)(raw_slots, (size_t) rem);
+    if (add_slots <= 0) return;
+
+    arenas_.push_back(ArenaRegion{ptr, bytes, add_slots});
+    arena_bytes_ += bytes;
+    arena_loan_cap_ += add_slots;
     loan_cap_ = stage_loan_cap_ + arena_loan_cap_;
     all_fit_on_loan_ = (pool_cap_ + loan_cap_ >= total_managed_experts_);
 
@@ -244,14 +256,14 @@ void ExpertCache::attach_prompt_arena(void* dev, size_t bytes) {
     }
     recount_active_slots();
 
-    if (arena_loan_cap_ > 0 && res_ != nullptr) {
+    if (res_ != nullptr) {
         const int whole_vram_exp = (int) res_->vram_layers().size() * NEXP;
         const int decode_vram_exp = whole_vram_exp + pool_cap_ + loan_cap_;
         const int decode_cold_exp = NPHYS * NEXP - decode_vram_exp;
         std::fprintf(stderr,
-                     "ink2gpu: P8 prompt-arena loan: +%d slots (%.1f MiB) -> %d/%d experts in VRAM during decode "
-                     "(whole=%d, pool=%d, stage_loan=%d, arena_loan=%d, cold_uva=%d; window_limit=%d)\n",
-                     arena_loan_cap_, (double) arena_bytes_ / (1024.0 * 1024.0),
+                     "ink2gpu: P8 prompt-arena loan: +%d slots (%.1f MiB, total arena=%d slots) -> %d/%d experts in "
+                     "VRAM during decode (whole=%d, pool=%d, stage_loan=%d, arena_loan=%d, cold_uva=%d; window_limit=%d)\n",
+                     add_slots, (double) bytes / (1024.0 * 1024.0), arena_loan_cap_,
                      decode_vram_exp, NPHYS * NEXP, whole_vram_exp, pool_cap_,
                      stage_loan_cap_, arena_loan_cap_, decode_cold_exp,
                      all_fit_on_loan_ ? 1024 : kRebalancePeriod);
@@ -276,8 +288,12 @@ uint8_t* ExpertCache::slot_addr(int slot_idx) const {
         return res_->loan_slot_ptr(loan_idx);
     }
     const int arena_idx = loan_idx - stage_loan_cap_;
-    if (arena_idx < arena_loan_cap_ && arena_dev_ != nullptr) {
-        return arena_dev_ + (size_t) arena_idx * expert_bytes_;
+    if (arena_idx >= 0 && arena_idx < arena_loan_cap_) {
+        int off = arena_idx;
+        for (const ArenaRegion& r : arenas_) {
+            if (off < r.slots) return r.ptr + (size_t) off * expert_bytes_;
+            off -= r.slots;
+        }
     }
     return nullptr;
 }

@@ -1139,6 +1139,13 @@ size_t gs_h_count(int n_jobs) {
     return (size_t) ((n_jobs + kTileTokens - 1) / kTileTokens + NEXP) * (size_t) kTileTokens;
 }
 
+size_t payload_bytes_for(int ncols) {
+    const size_t x_f16 = (size_t) ncols * (size_t) NE * sizeof(uint16_t);
+    if (!fp4_tc_available()) return x_f16;
+    const int n_jobs = ncols * TOPK;
+    return (std::max)(x_f16, (std::max)(a4_x_bytes(ncols), a4_h_bytes(n_jobs)));
+}
+
 }  // namespace
 
 bool fp4_tc_available() {
@@ -1192,10 +1199,13 @@ size_t scratch_bytes(int max_ncols) {
     off = align256(off + (size_t) n_jobs * sizeof(int32_t));       // tok_idx
     off = align256(off + (size_t) n_jobs * sizeof(int32_t));       // dst_ids
     off = align256(off + (size_t) max_ncols * sizeof(float));      // gs_x
-    off = align256(off + gs_h_count(n_jobs) * sizeof(float));      // gs_h
-    // `a4_x` (live during Gate/Up) and `a4_h` (live during quantize_h + Down) share the same payload slab.
-    // `h_f16` (live during Gate/Up + quantize_h) reuses `parts_buf` (idle until Down writes `parts_f16`).
-    off = align256(off + std::max(a4_x_bytes(max_ncols), a4_h_bytes(n_jobs)));
+    if (fp4_tc_available()) {
+        off = align256(off + gs_h_count(n_jobs) * sizeof(float));  // gs_h (Blackwell sm_120a only)
+    }
+    // On Blackwell (`fp4_tc_available()`), `a4_x` (Gate/Up) and `a4_h` (quantize_h + Down) share the payload slab.
+    // On Ada/Ampere (`!fp4_tc_available()`), only `x_f16` (`ncols * NE * 2`, ~9 MiB at 2048) is stored here,
+    // avoiding 31.85 MiB of unused Blackwell `a4_h_bytes` that would otherwise halve `slice` from 2048 -> 1024!
+    off = align256(off + payload_bytes_for(max_ncols));
     return off;
 }
 
@@ -1241,8 +1251,8 @@ void moe_2term_grouped(const void* gu_w, size_t gu_stride, const uint8_t* const*
     int32_t* tok_idx  = (int32_t*) take((size_t) n_jobs * sizeof(int32_t));
     int32_t* dst_ids  = (int32_t*) take((size_t) n_jobs * sizeof(int32_t));
     float* gs_x       = (float*)   take((size_t) ncols * sizeof(float));
-    float* gs_h       = (float*)   take(gs_h_count(n_jobs) * sizeof(float));
-    uint8_t* payload  = (uint8_t*) take(std::max(a4_x_bytes(ncols), a4_h_bytes(n_jobs)));
+    float* gs_h       = fp4_tc_available() ? (float*) take(gs_h_count(n_jobs) * sizeof(float)) : nullptr;
+    uint8_t* payload  = (uint8_t*) take(payload_bytes_for(ncols));
 
     // `h_f16` [n_jobs][NFF] and `parts_f16` [n_jobs][NE] have non-overlapping lifetimes inside `parts_buf`.
     uint16_t* h_f16     = reinterpret_cast<uint16_t*>(parts_buf);

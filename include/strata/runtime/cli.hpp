@@ -24,7 +24,8 @@ namespace strata::runtime {
 
 struct EngineOpts {
     std::string model, tokens, force, dump_full, emb_file;
-    int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
+    int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, spec_max = 0, cpu_threads = 0,
+        hybrid_rows = 128;
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;

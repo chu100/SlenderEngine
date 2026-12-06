@@ -40,12 +40,11 @@
 
 namespace strata::ink2gpu {
 
-/// The most tokens one doorbell request carries (P3b: M = 1..5).  A decode step is 1; the block and the path are sized
-/// for the batch widths P7 will use and already run at any width up to this.
-constexpr int kCpuMoeCols = 5;
+/// The most tokens one doorbell request carries (M = 1..8, matching DSpark's kVerifyMax = 8).
+constexpr int kCpuMoeCols = 8;
 
-/// The pool's default width (tuned on the i7-14700KF: 20 logical CPUs, with room for the driver's own host threads).
-constexpr int kDefaultThreads = 12;
+/// Fallback pool width when OS CPU topology is unavailable (auto-planned from P-core topology when nthreads <= 0).
+constexpr int kDefaultThreads = 8;
 
 /// The mapped doorbell and I/O block: ONE of these, shared by the GPU and the pool for the life of the model.
 ///
@@ -99,15 +98,16 @@ public:
     CpuMoe(const CpuMoe&) = delete;
     CpuMoe& operator=(const CpuMoe&) = delete;
 
-    /// Start `nthreads` (clamped to 2..32) workers over `layers` (indexed by physical layer).  `io` is the HOST
-    /// mapping of the mapped block.  Returns false with a sentence in `err` when the CPU, the types or an allocation
-    /// refuse.  Closes first, so a second open re-uses the object.
+    /// Start `nthreads` (<= 0: auto-plan from P-core topology via PoolAffinity::Auto; > 0: clamped to 2..32) workers
+    /// over `layers` (indexed by physical layer).  `io` is the HOST mapping of the mapped block.
     bool open(CpuMoeIo* io, std::vector<CpuMoeLayer> layers, int nthreads, std::string& err);
     /// Stop the pool and join every thread.  Idempotent; safe from the destructor.
     void close();
 
     bool ok() const { return running_.load(std::memory_order_acquire); }
     int threads() const { return nthreads_; }
+    /// Human-readable thread placement summary (e.g. "8 P-cores" on hybrid CPUs).
+    const std::string& affinity_note() const { return affinity_note_; }
     /// How many of the layers this build and this CPU can compute.
     int supported_layers() const;
     /// The mean wall time of one request, in microseconds (0 before the first request).
@@ -143,6 +143,9 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_{false};
     std::atomic<uint32_t> current_{0};   ///< the request number every thread takes its turn on
+    std::atomic<int> napping_workers_{0};
+    std::vector<int> core_for_;          ///< logical CPU ID pinned per thread (-1: unpinned)
+    std::string affinity_note_;
 
     std::mutex mu_;
     std::condition_variable cv_;

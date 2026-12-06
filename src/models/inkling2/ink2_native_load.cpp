@@ -10,6 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -986,6 +989,112 @@ bool NativeSource::pack_layer_experts(int phys, uint8_t* dst_gu, size_t gu_bytes
     if (dst_gu != nullptr && !pack_layer_experts_gu(phys, dst_gu, gu_bytes, err)) return false;
     if (dst_dn != nullptr && !pack_layer_experts_dn(phys, dst_dn, dn_bytes, err)) return false;
     return true;
+}
+
+std::vector<int32_t> read_native_eos_ids(const std::string& path, int64_t vocab) {
+    std::vector<int32_t> out;
+    auto push_id = [&](int64_t id) {
+        if (id < 0 || (vocab > 0 && id >= vocab)) return;
+        const int32_t v = (int32_t) id;
+        for (int32_t existing : out) {
+            if (existing == v) return;
+        }
+        out.push_back(v);
+    };
+    auto extract_eos_field = [&](const strata::json::Value& obj) {
+        if (!obj.is_obj()) return;
+        const strata::json::Value* v = obj.get("eos_token_id");
+        if (!v) return;
+        int64_t id = 0;
+        if (v->integer(id)) {
+            push_id(id);
+        } else if (v->is_arr()) {
+            for (const auto& item : v->array) {
+                if (item.integer(id)) push_id(id);
+            }
+        }
+    };
+    auto read_json = [](const std::filesystem::path& f, strata::json::Value& doc) -> bool {
+        std::error_code ec;
+        if (!std::filesystem::exists(f, ec)) return false;
+        std::ifstream in(f, std::ios::binary);
+        if (!in) return false;
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (text.empty()) return false;
+        try {
+            doc = strata::json::parse(text.data(), text.size(), f.string().c_str());
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+
+    std::error_code ec;
+    std::filesystem::path p(path);
+    std::filesystem::path dir = std::filesystem::is_directory(p, ec) ? p : p.parent_path();
+
+    // 1. config.json (root and text_config)
+    {
+        strata::json::Value doc;
+        if (read_json(dir / "config.json", doc)) {
+            extract_eos_field(doc);
+            if (const strata::json::Value* tc = doc.get("text_config")) extract_eos_field(*tc);
+        }
+    }
+    // 2. generation_config.json
+    {
+        strata::json::Value doc;
+        if (read_json(dir / "generation_config.json", doc)) {
+            extract_eos_field(doc);
+        }
+    }
+    // 3. tokenizer_config.json (`added_tokens_decoder` maps id string -> {content: ...})
+    {
+        strata::json::Value doc;
+        if (read_json(dir / "tokenizer_config.json", doc)) {
+            if (const strata::json::Value* dec = doc.get("added_tokens_decoder"); dec && dec->is_obj()) {
+                for (const auto& kv : dec->object) {
+                    if (!kv.second.is_obj()) continue;
+                    const strata::json::Value* c = kv.second.get("content");
+                    if (!c || !c->is_str()) continue;
+                    if (c->string == "<|content_model_end_sampling|>" || c->string == "<|end_of_text|>") {
+                        char* end = nullptr;
+                        const long long id = std::strtoll(kv.first.c_str(), &end, 10);
+                        if (end != kv.first.c_str() && *end == '\0') push_id((int64_t) id);
+                    }
+                }
+            }
+        }
+    }
+    // 4. Fast targeted scan of tokenizer.json `added_tokens` (avoids parsing a 15 MB full vocab JSON).
+    if (out.empty()) {
+        std::filesystem::path tf = dir / "tokenizer.json";
+        if (std::filesystem::exists(tf, ec)) {
+            std::ifstream in(tf, std::ios::binary);
+            if (in) {
+                std::string head(262144, '\0');
+                in.read(&head[0], (std::streamsize) head.size());
+                head.resize((size_t) in.gcount());
+                for (const char* tok : {"\"<|content_model_end_sampling|>\"", "\"<|end_of_text|>\""}) {
+                    const size_t pos = head.find(tok);
+                    if (pos == std::string::npos) continue;
+                    const size_t obj_lo = head.rfind('{', pos);
+                    const size_t obj_hi = head.find('}', pos);
+                    if (obj_lo == std::string::npos || obj_hi == std::string::npos || obj_lo >= obj_hi) continue;
+                    const std::string sub = head.substr(obj_lo, obj_hi - obj_lo + 1);
+                    try {
+                        const strata::json::Value obj = strata::json::parse(sub.data(), sub.size(), "tokenizer.json");
+                        int64_t id = 0;
+                        if (const strata::json::Value* iv = obj.get("id"); iv && iv->integer(id)) push_id(id);
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+    }
+    // 5. Safe fallback for native Inkling-2 (`<|content_model_end_sampling|>` = 200006).
+    if (out.empty()) push_id(200006);
+    return out;
 }
 
 /// Legacy full in-memory conversion (for `--inkling-cpu` / `--inkling-replay` orals).

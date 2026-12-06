@@ -4277,11 +4277,11 @@ __global__ void cpu_moe_doorbell_kernel(CpuMoeIo* io, const float* __restrict__ 
                                         int ncols) {
     const int tid = threadIdx.x;
     const int nthr = blockDim.x;
-    // ---- pack: x is [NE][ncols] column-per-token, the block's x is [m][NE] token-major ----
+    // ---- pack: work.cur2 (`x`) is token-major [ncols][NE], matching io->x [m][NE] ----
     const int nt = m < kCpuMoeCols ? m : kCpuMoeCols;
     for (int i = tid; i < nt * NE; i += nthr) {
         const int t = i / NE, k = i % NE;
-        io->x[t][k] = x[(size_t) k * ncols + t];
+        io->x[t][k] = x[(size_t) t * NE + k];
     }
     // the router's picks are rank-major (`ids[r*ncols + t]`, what router_topk writes); the block's are token-major
     for (int i = tid; i < nt * TOPK; i += nthr) {
@@ -4308,10 +4308,10 @@ __global__ void cpu_moe_doorbell_kernel(CpuMoeIo* io, const float* __restrict__ 
         __threadfence_system();
     }
     __syncthreads();
-    // ---- unpack: the block's out is [m][NE] token-major, work.moe is [NE][ncols] column-per-token ----
+    // ---- unpack: io->out is [m][NE] token-major, work.moe (`out`) is [ncols][NE] token-major ----
     for (int i = tid; i < nt * NE; i += nthr) {
         const int t = i / NE, k = i % NE;
-        out[(size_t) k * ncols + t] = io->out[t][k];
+        out[(size_t) t * NE + k] = io->out[t][k];
     }
 }
 

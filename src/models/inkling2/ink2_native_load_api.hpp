@@ -21,6 +21,11 @@ namespace strata::inkling2native {
 /// default Q8_0.  nullptr with `err` on any failure; every refusal names the tensor and the reason.
 std::shared_ptr<const strata::GgufModel> open(const std::string& dir, bool dense_bf16, std::string& err);
 
+/// Read EOS / end-of-turn token IDs for a native Inkling-2 checkpoint (`dir` or shard path inside it) from
+/// `config.json` (`eos_token_id` scalar or array), `generation_config.json`, `tokenizer_config.json`, or
+/// `tokenizer.json` (`<|content_model_end_sampling|>` / `<|end_of_text|>`), with safe fallback `{200006}`.
+std::vector<int32_t> read_native_eos_ids(const std::string& path, int64_t vocab);
+
 /// Streaming, zero-duplication native checkpoint source for the GPU path.
 ///
 /// Unlike `open()` above — which materializes all 742 converted tensors (~15.25 GiB) into heap vectors at once before
