@@ -134,24 +134,9 @@ int G4Profile::resident_in_layer(int layer, int h) const {
     return n;
 }
 
-double g4_compute_auto_host_cap_gib(double total_gib, double avail_gib) {
-    if (avail_gib <= 0.0) return 7.5;
-    if (total_gib > 0.0 && total_gib <= 36.0) {
-        // On <= 36 GiB RAM systems (e.g. 32 GB Windows/Linux PCs), size pinned RAM from actual
-        // available physical memory instead of a flat 7.5 GiB cliff: keep at least 7 GiB unpinned
-        // for OS/WDDM/app working set, never pin more than 55% of available RAM, and cap at 12 GiB.
-        const double safe_margin = (std::max)(0.0, avail_gib - 7.0);
-        const double frac_cap = 0.55 * avail_gib;
-        const double cap = (std::min)((std::min)(safe_margin, frac_cap), 12.0);
-        return (std::max)(cap, (std::min)(0.40 * avail_gib, 7.5));
-    }
-    return (std::min)(0.45 * avail_gib, 24.0);
-}
-
-double g4_resolve_host_cap_gib(double requested_gib) {
-    if (requested_gib > 0.0) return requested_gib;
-    double total_gib = 0.0;
-    double avail_gib = 0.0;
+bool g4_query_host_memory_gib(double& total_gib, double& avail_gib) {
+    total_gib = 0.0;
+    avail_gib = 0.0;
 #if defined(_WIN32)
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
@@ -173,12 +158,45 @@ double g4_resolve_host_cap_gib(double requested_gib) {
         std::fclose(f);
     }
 #endif
+    return avail_gib > 0.0;
+}
+
+double g4_compute_auto_host_cap_gib(double total_gib, double avail_gib) {
+    if (avail_gib <= 0.0) return 7.5;
+    if (total_gib > 0.0 && total_gib <= 36.0) {
+        // On <= 36 GiB RAM systems (e.g. 16-32 GB Windows/Linux PCs), size pinned RAM from actual
+        // available physical memory: keep at least 5 GiB unpinned for OS/WDDM/app working set,
+        // never pin more than 60% of available RAM, and cap at 12 GiB (with a conservative 40% floor
+        // up to 7.5 GiB when available RAM is very tight).
+        const double safe_margin = (std::max)(0.0, avail_gib - 5.0);
+        const double frac_cap = 0.60 * avail_gib;
+        const double cap = (std::min)((std::min)(safe_margin, frac_cap), 12.0);
+        return (std::max)(cap, (std::min)(0.40 * avail_gib, 7.5));
+    }
+    return (std::min)(0.45 * avail_gib, 24.0);
+}
+
+double g4_compute_auto_host_cap_ceiling_gib(double total_gib, double avail_gib) {
+    const double base = g4_compute_auto_host_cap_gib(total_gib, avail_gib);
+    if (avail_gib <= 0.0) return base;
+    const double hard_max = (total_gib > 0.0 && total_gib <= 36.0) ? 14.0 : 24.0;
+    const double safe_margin = (std::max)(0.0, avail_gib - 3.0);
+    const double frac_cap = 0.75 * avail_gib;
+    const double emergency = (std::min)((std::min)(safe_margin, frac_cap), hard_max);
+    return (std::max)(base, emergency);
+}
+
+double g4_resolve_host_cap_gib(double requested_gib) {
+    if (requested_gib > 0.0) return requested_gib;
+    double total_gib = 0.0;
+    double avail_gib = 0.0;
+    g4_query_host_memory_gib(total_gib, avail_gib);
     return g4_compute_auto_host_cap_gib(total_gib, avail_gib);
 }
 
 G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& per_layer, const std::vector<int32_t>& rank,
                         size_t vram_free, size_t reserve_bytes, size_t staging_bytes, double host_cap_gib, int want_h,
-                        int want_slots, double recency_frac) {
+                        int want_slots, double recency_frac, double host_total_gib, double host_avail_gib) {
     (void) staging_bytes;
     (void) want_slots;
     G4TierPlan p;
@@ -186,8 +204,8 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
     size_t mn = (size_t) -1, mx = 0;
     for (size_t b : per_layer) {
         if (b == 0) continue;
-        mn = std::min(mn, b);
-        mx = std::max(mx, b);
+        mn = (std::min)(mn, b);
+        mx = (std::max)(mx, b);
     }
     if (per_layer.empty() || mx == 0) {
         p.why = "no expert tensors to size a tier from";
@@ -200,14 +218,36 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
     size_t widest = 0;
     for (int l = 0; l < n_layers; ++l) {
         slot[(size_t) l] = align_up(per_layer[(size_t) l], kAlign);
-        widest = std::max(widest, slot[(size_t) l]);
+        widest = (std::max)(widest, slot[(size_t) l]);
     }
     const size_t stg_fixed = align_up(widest * (size_t) kStageSlabs, 4096);
 
     const size_t kAllocFloor = (size_t) 32 << 20;
     const double kAllocFrac = 0.005;
     auto overhead_for = [&](double arena_bytes) { return (size_t) (arena_bytes * kAllocFrac) + kAllocFloor; };
-    const double host_cap = g4_resolve_host_cap_gib(host_cap_gib);
+
+    const bool is_auto_cap = (host_cap_gib <= 0.0);
+    double total_ram_gib = 0.0;
+    double avail_ram_gib = 0.0;
+    double host_cap = host_cap_gib;
+    double host_cap_base = host_cap_gib;
+    double host_cap_ceiling = host_cap_gib;
+    if (is_auto_cap) {
+        if (host_total_gib >= 0.0 || host_avail_gib >= 0.0) {
+            total_ram_gib = (std::max)(0.0, host_total_gib);
+            avail_ram_gib = (std::max)(0.0, host_avail_gib);
+        } else {
+            g4_query_host_memory_gib(total_ram_gib, avail_ram_gib);
+        }
+        host_cap_base = g4_compute_auto_host_cap_gib(total_ram_gib, avail_ram_gib);
+        host_cap_ceiling = g4_compute_auto_host_cap_ceiling_gib(total_ram_gib, avail_ram_gib);
+        host_cap = host_cap_base;
+    }
+    p.host_cap_auto = is_auto_cap;
+    p.host_cap_base_gib = host_cap_base;
+    p.host_cap_gib = host_cap;
+    p.host_avail_gib = avail_ram_gib;
+
     const int h_max = n_layers * n_expert;
 
     // Prefix sums over rank order so every budget evaluation is O(1).
@@ -247,38 +287,60 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
         return (double) (total_all_bytes - pref_bytes[(size_t) hh]) / (double) (1 << 30);
     };
 
-    const int h_start = std::min(h_max, want_h > 0 ? want_h : h_max);
+    const int h_start = (std::min)(h_max, want_h > 0 ? want_h : h_max);
     int h_full = h_start;
-    for (; h_full >= 0; --h_full) {
+    for (; h_full >= 1; --h_full) {
         if (vram_fits(h_full, 0) && cold_gib_of(h_full) <= host_cap) break;
     }
-    if (h_full < 0) {
+    if (h_full < 1) {
         int h_vram = h_start;
-        for (; h_vram >= 0; --h_vram) {
+        for (; h_vram >= 1; --h_vram) {
             if (vram_fits(h_vram, 0)) break;
         }
-        const size_t need0 = reserve_bytes + stg_fixed + overhead_for(0.0);
-        const size_t room0 = vram_free > need0 ? vram_free - need0 : 0;
-        const double c_vram = h_vram >= 0 ? cold_gib_of(h_vram) : cold_gib_of(0);
-        char b[512];
-        if (h_vram > 0) {
-            std::snprintf(b, sizeof b,
-                          "no expert fits both budgets: VRAM free %.2f GiB, reserve %zu MiB, cold-set staging %.2f GiB "
-                          "-> arena room %.2f GiB (fits up to h = %d), where the cold set is %.2f GiB against a "
-                          "%.2f GiB pinned cap (try --host-cap %.1f or smaller --max-context)",
-                          (double) vram_free / (double) (1 << 30), reserve_bytes >> 20,
-                          (double) stg_fixed / (double) (1 << 30), (double) room0 / (double) (1 << 30), h_vram, c_vram,
-                          host_cap, c_vram + 0.5);
-        } else {
-            std::snprintf(b, sizeof b,
-                          "no expert fits: VRAM free %.2f GiB, reserve %zu MiB, cold-set staging %.2f GiB -> arena room "
-                          "%.2f GiB, and the cold set at h = 0 would be %.2f GiB against a %.2f GiB pinned cap",
-                          (double) vram_free / (double) (1 << 30), reserve_bytes >> 20,
-                          (double) stg_fixed / (double) (1 << 30), (double) room0 / (double) (1 << 30), c_vram,
-                          host_cap);
+        if (is_auto_cap && h_vram >= 1) {
+            const double c_vram = cold_gib_of(h_vram);
+            if (c_vram > host_cap && c_vram <= host_cap_ceiling + 1e-6) {
+                host_cap = (std::max)(c_vram, (std::min)(host_cap_ceiling, c_vram + 0.15));
+                p.host_cap_gib = host_cap;
+                p.host_cap_relaxed = true;
+                h_full = h_vram;
+            }
         }
-        p.why = b;
-        return p;
+        if (h_full < 1) {
+            const size_t need0 = reserve_bytes + stg_fixed + overhead_for(0.0);
+            const size_t room0 = vram_free > need0 ? vram_free - need0 : 0;
+            const double c_vram = h_vram >= 1 ? cold_gib_of(h_vram) : cold_gib_of(0);
+            char b[640];
+            if (h_vram >= 1) {
+                if (is_auto_cap && avail_ram_gib > 0.0) {
+                    std::snprintf(b, sizeof b,
+                                  "no expert fits both budgets: VRAM free %.2f GiB, reserve %zu MiB, cold-set staging "
+                                  "%.2f GiB -> arena room %.2f GiB (fits up to h = %d), where the cold set is %.2f GiB "
+                                  "against auto %.2f GiB pinned cap (emergency ceiling %.2f GiB from %.2f GiB available "
+                                  "RAM; try --host-cap %.1f, free system RAM, or smaller --max-context)",
+                                  (double) vram_free / (double) (1 << 30), reserve_bytes >> 20,
+                                  (double) stg_fixed / (double) (1 << 30), (double) room0 / (double) (1 << 30), h_vram,
+                                  c_vram, host_cap_base, host_cap_ceiling, avail_ram_gib, c_vram + 0.5);
+                } else {
+                    std::snprintf(b, sizeof b,
+                                  "no expert fits both budgets: VRAM free %.2f GiB, reserve %zu MiB, cold-set staging "
+                                  "%.2f GiB -> arena room %.2f GiB (fits up to h = %d), where the cold set is %.2f GiB "
+                                  "against a %.2f GiB pinned cap (try --host-cap %.1f or smaller --max-context)",
+                                  (double) vram_free / (double) (1 << 30), reserve_bytes >> 20,
+                                  (double) stg_fixed / (double) (1 << 30), (double) room0 / (double) (1 << 30), h_vram,
+                                  c_vram, host_cap, c_vram + 0.5);
+                }
+            } else {
+                std::snprintf(b, sizeof b,
+                              "no expert fits: VRAM free %.2f GiB, reserve %zu MiB, cold-set staging %.2f GiB -> arena "
+                              "room %.2f GiB, and the cold set at h = 0 would be %.2f GiB against a %.2f GiB pinned cap",
+                              (double) vram_free / (double) (1 << 30), reserve_bytes >> 20,
+                              (double) stg_fixed / (double) (1 << 30), (double) room0 / (double) (1 << 30), c_vram,
+                              host_cap);
+            }
+            p.why = b;
+            return p;
+        }
     }
 
     int core_h = h_full;
@@ -288,7 +350,7 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
     if (recency_frac > 0.0 && cold_full > 0 && res_full >= 64 && widest > 0) {
         const size_t full_arena_b = align_up(pref_bytes[(size_t) h_full], 4096);
         int target_slru = (int) std::floor((double) full_arena_b * recency_frac / (double) widest);
-        target_slru = std::min(target_slru, std::max(0, h_max - 64));
+        target_slru = (std::min)(target_slru, (std::max)(0, h_max - 64));
         auto find_core_for_slru = [&](int s, int& out_ch) -> bool {
             // Find largest ch in [1, h_full] that fits VRAM with `s` SLRU slots.
             int lo = 1, hi = h_full, best = -1;
@@ -344,31 +406,35 @@ G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& p
     p.arena_gib = a;
     p.cold_gib = c;
 
-    const int h_up = std::min(h_max, h_full + 1);
+    const int h_up = (std::min)(h_max, h_full + 1);
     const bool vram_bound = (h_full < h_max) && !vram_fits(h_up, 0);
     const bool host_bound = (h_full < h_max) && (cold_gib_of(h_up) > host_cap);
     const size_t tot_a = core_b + slru_b;
     const size_t need_at_h = reserve_bytes + stg_fixed + overhead_for((double) tot_a);
     const size_t room_at_h = vram_free > need_at_h ? vram_free - need_at_h : 0;
-    char b[440];
+    char relax_note[96] = "";
+    if (p.host_cap_relaxed) {
+        std::snprintf(relax_note, sizeof relax_note, " [auto relaxed from %.2f GiB]", host_cap_base);
+    }
+    char b[512];
     if (slru_slots > 0) {
         std::snprintf(b, sizeof b,
                       "h %d core + %d SLRU of %d (%s; arena %.2f+%.2f of %.2f GiB, cold-set staging %.1f MiB, %zu MiB "
-                      "reserve; cold %.2f of %.2f GiB pinned; slot %.2f-%.2f MiB)",
+                      "reserve; cold %.2f of %.2f GiB pinned%s; slot %.2f-%.2f MiB)",
                       core_h, slru_slots, h_max,
                       vram_bound ? (host_bound ? "bound by VRAM and pinned RAM" : "bound by VRAM")
                                  : (host_bound ? "bound by pinned RAM" : "fits both budgets"),
                       a, slru_g, (double) room_at_h / (double) (1 << 30), (double) stg_fixed / 1048576.0,
-                      reserve_bytes >> 20, c, host_cap, (double) mn / 1048576.0, (double) mx / 1048576.0);
+                      reserve_bytes >> 20, c, host_cap, relax_note, (double) mn / 1048576.0, (double) mx / 1048576.0);
     } else {
         std::snprintf(b, sizeof b,
                       "h %d of %d (%s; arena %.2f of %.2f GiB, cold-set staging %.1f MiB, %zu MiB reserve; cold %.2f of "
-                      "%.2f GiB pinned; slot %.2f-%.2f MiB)",
+                      "%.2f GiB pinned%s; slot %.2f-%.2f MiB)",
                       core_h, h_max,
                       vram_bound ? (host_bound ? "bound by VRAM and pinned RAM" : "bound by VRAM")
                                  : (host_bound ? "bound by pinned RAM" : "fits both budgets"),
                       a, (double) room_at_h / (double) (1 << 30), (double) stg_fixed / 1048576.0, reserve_bytes >> 20, c,
-                      host_cap, (double) mn / 1048576.0, (double) mx / 1048576.0);
+                      host_cap, relax_note, (double) mn / 1048576.0, (double) mx / 1048576.0);
     }
     p.why = b;
     return p;

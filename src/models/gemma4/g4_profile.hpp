@@ -85,18 +85,31 @@ struct G4TierPlan {
     double arena_gib = 0;      // VRAM the static-core slots take
     double cold_gib = 0;       // pinned host RAM the cold copies take
     double vram_free_gib = 0;  // cudaMemGetInfo before the arena was sized
+    double host_cap_gib = 0;       // effective pinned host RAM cap used by this plan
+    double host_cap_base_gib = 0;  // initial (pre-relaxation) pinned host RAM cap
+    double host_avail_gib = 0;     // available physical host RAM observed in auto mode (0 if explicit/unknown)
+    bool host_cap_auto = false;    // true when auto --host-cap (<= 0.0) was requested
+    bool host_cap_relaxed = false; // true when auto --host-cap was relaxed above base cap to fit cold set
     size_t slot_bytes_min = 0, slot_bytes_max = 0;
     size_t stage_bytes = 0;    // the cold-staging buffer the plan's h implies (a dedicated allocation, never the arena)
     std::vector<int> lay_h;    // static-core resident experts, per layer, for the ranking this plan was made for
     std::string why;           // the one line that says which budget bound it
 };
 
+/// Queries OS total and currently available physical RAM in GiB (returns true when `avail_gib > 0`).
+bool g4_query_host_memory_gib(double& total_gib, double& avail_gib);
+
 /// Pure sizing rule behind `g4_resolve_host_cap_gib`, exposed for deterministic unit tests:
 ///   - `avail_gib <= 0`             -> `7.5 GiB` fallback
-///   - `<= 36 GiB` total system RAM -> `max(min(avail - 7.0, 0.55 * avail, 12.0), min(0.40 * avail, 7.5))` GiB
-///     (leaves >= 7 GiB unpinned for OS/WDDM while giving 32 GB PCs ~10-12 GiB so 12 GB VRAM GPUs open cleanly)
+///   - `<= 36 GiB` total system RAM -> `max(min(avail - 5.0, 0.60 * avail, 12.0), min(0.40 * avail, 7.5))` GiB
+///     (leaves >= 5 GiB unpinned for OS/WDDM/app working set while giving 32 GB PCs ~8.4-12 GiB at 14-20 GiB free)
 ///   - `> 36 GiB` total system RAM  -> `min(0.45 * avail_gib, 24.0)` GiB
 double g4_compute_auto_host_cap_gib(double total_gib, double avail_gib);
+
+/// Safe emergency relaxation ceiling when auto `--host-cap` cannot fit the VRAM-maximizing cold expert set under the
+/// base auto cap: `max(base, min(avail - 3.0, 0.75 * avail, hard_max))` where `hard_max` is `14.0 GiB` on `<= 36 GiB`
+/// RAM and `24.0 GiB` on `> 36 GiB` RAM (never relaxes when `avail_gib <= 0`).
+double g4_compute_auto_host_cap_ceiling_gib(double total_gib, double avail_gib);
 
 /// Resolves `--host-cap` when `requested_gib <= 0.0` ("auto") by querying OS physical RAM and applying
 /// `g4_compute_auto_host_cap_gib`.  When `requested_gib > 0.0`, honors `requested_gib` strictly.
@@ -106,11 +119,16 @@ double g4_resolve_host_cap_gib(double requested_gib);
 /// down type, so layer 29 is larger).  `rank` is the profile's per-(layer, expert) rank, -1 for an expert it does not
 /// rank; `h` is how many of those ranks are resident, so the per-layer counts follow from the ranking and are NOT
 /// uniform - a routing profile concentrates experts in the layers that use them, which is exactly the freedom the
-/// whole-layer placement does not have.  When `recency_frac > 0` and there are cold experts (`cold > 0`, `resident >= 64`),
-/// carves up to `recency_frac` of the arena bytes into uniform `slot_bytes_max`-stride SLRU slots while strictly respecting
-/// both VRAM (`reserve_bytes`) and pinned host RAM (`host_cap_gib`) budgets.
+/// whole-layer placement does not have.  When `host_cap_gib <= 0.0` (auto), uses `g4_compute_auto_host_cap_gib` and, if
+/// the VRAM-fitting cold set exceeds that base cap, gracefully relaxes up to `g4_compute_auto_host_cap_ceiling_gib`
+/// (taking at most `cold_gib_of(h_vram) + 0.15` GiB) instead of refusing to start; explicit `host_cap_gib > 0.0` is
+/// always strictly enforced.  When `recency_frac > 0` and there are cold experts (`cold > 0`, `resident >= 64`), carves
+/// up to `recency_frac` of the arena bytes into uniform `slot_bytes_max`-stride SLRU slots while strictly respecting
+/// both VRAM (`reserve_bytes`) and pinned host RAM (`host_cap_gib`) budgets.  Optional `host_total_gib` /
+/// `host_avail_gib` override OS RAM queries for deterministic unit tests when `>= 0.0`.
 G4TierPlan g4_plan_tier(int n_layers, int n_expert, const std::vector<size_t>& per_layer, const std::vector<int32_t>& rank,
                         size_t vram_free, size_t reserve_bytes, size_t staging_bytes, double host_cap_gib, int want_h = -1,
-                        int want_slots = -1, double recency_frac = 0.0);
+                        int want_slots = -1, double recency_frac = 0.0,
+                        double host_total_gib = -1.0, double host_avail_gib = -1.0);
 
 }  // namespace strata::models::gemma4

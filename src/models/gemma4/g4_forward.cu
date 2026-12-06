@@ -443,10 +443,23 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
             exp_bytes[(size_t) l] = st;
         }
     }
-    // Resolve auto --host-cap once so tier and non-tier paths use the exact same cap.
-    const double host_cap_gib = g4_resolve_host_cap_gib(o.host_cap_gib);
+    // Resolve auto --host-cap (base + emergency ceiling) for logging and the non-tier path; the tier path receives
+    // `o.host_cap_gib` directly so `g4_plan_tier` distinguishes auto (<= 0.0, relaxable up to ceiling) from explicit.
+    double host_cap_gib = o.host_cap_gib;
+    double host_cap_ceiling_gib = o.host_cap_gib;
+    double host_avail_gib = 0.0;
+    bool host_cap_relaxed_nontier = false;
     if (o.host_cap_gib <= 0.0) {
-        std::fprintf(stderr, "g4: auto --host-cap %.2f GiB\n", host_cap_gib);
+        double host_total_gib = 0.0;
+        g4_query_host_memory_gib(host_total_gib, host_avail_gib);
+        host_cap_gib = g4_compute_auto_host_cap_gib(host_total_gib, host_avail_gib);
+        host_cap_ceiling_gib = g4_compute_auto_host_cap_ceiling_gib(host_total_gib, host_avail_gib);
+        if (host_avail_gib > 0.0) {
+            std::fprintf(stderr, "g4: auto --host-cap %.2f GiB (ceiling %.2f GiB; %.2f GiB RAM available)\n",
+                         host_cap_gib, host_cap_ceiling_gib, host_avail_gib);
+        } else {
+            std::fprintf(stderr, "g4: auto --host-cap %.2f GiB\n", host_cap_gib);
+        }
     }
     // The plan's `h`, from VRAM free right now (dense set + state + cache + MTP are already allocated) and the pinned cap.
     // On Windows WDDM, clamp against DXGI local VRAM headroom and use a lean post-DXGI reserve unless --reserve-mib was
@@ -489,7 +502,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         for (int attempt = 0; attempt < 8; ++attempt) {
             auto t = std::make_unique<G4Tier>();
             if (!t->open(n_layers, n_expert, n_ff_exp, gu_type, d_type, exp_bytes, vram_budget, eff_reserve,
-                         staging, host_cap_gib, want_h, resolved_profile, err, o.slru)) {
+                         staging, o.host_cap_gib, want_h, resolved_profile, err, o.slru)) {
                 err = "g4: the expert tier did not open: " + err;
                 return false;
             }
@@ -596,13 +609,26 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         const size_t fr_eff = g4_effective_vram_free(nullptr, nullptr);
         const bool on_card = o.gpu_exp_layers >= 0 ? l < o.gpu_exp_layers
                                                    : fr_eff > total + eff_reserve && fr_eff - total > eff_reserve;
-        if (!on_card && host_gib + (double) total / (1 << 30) > host_cap_gib) {
-            char b[256];
-            std::snprintf(b, sizeof b,
-                          "layer %d's experts would take the pinned host copy past --host-cap %.1f GiB (%.2f GiB used)",
-                          l, host_cap_gib, host_gib);
-            err = b;
-            return false;
+        const double next_host_gib = host_gib + (double) total / (double) (1 << 30);
+        if (!on_card && next_host_gib > host_cap_gib) {
+            if (o.host_cap_gib <= 0.0 && next_host_gib <= host_cap_ceiling_gib) {
+                if (!host_cap_relaxed_nontier) {
+                    host_cap_relaxed_nontier = true;
+                    const double unpinned_gib = (std::max)(0.0, host_avail_gib - next_host_gib);
+                    std::fprintf(stderr,
+                                 "g4: warning: relaxed auto --host-cap from %.2f GiB up to %.2f GiB ceiling "
+                                 "(~%.2f GiB of %.2f GiB available RAM stays unpinned; pass --host-cap to override)\n",
+                                 host_cap_gib, host_cap_ceiling_gib, unpinned_gib, host_avail_gib);
+                }
+                host_cap_gib = host_cap_ceiling_gib;
+            } else {
+                char b[256];
+                std::snprintf(b, sizeof b,
+                              "layer %d's experts would take the pinned host copy past --host-cap %.1f GiB (%.2f GiB used)",
+                              l, host_cap_gib, host_gib);
+                err = b;
+                return false;
+            }
         }
         std::vector<uint8_t> b(total, 0);
         for (int e = 0; e < n_expert; ++e) {

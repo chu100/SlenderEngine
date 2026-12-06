@@ -171,7 +171,7 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
     stage_stride_ = 0;
     for (int l = 0; l < n_layers; ++l) {
         blob_[(size_t) l] = align_up(per_layer[(size_t) l], kAlign);
-        stage_stride_ = std::max(stage_stride_, blob_[(size_t) l]);
+        stage_stride_ = (std::max)(stage_stride_, blob_[(size_t) l]);
     }
     slot_bytes_max_ = stage_stride_;
 
@@ -199,6 +199,13 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
     if (plan_.h <= 0) {
         err = "g4: the tier has no room for a single expert\n  " + plan_.why;
         return false;
+    }
+    if (plan_.host_cap_relaxed) {
+        const double unpinned_gib = (std::max)(0.0, plan_.host_avail_gib - plan_.cold_gib);
+        std::fprintf(stderr,
+                     "g4: warning: relaxed auto --host-cap from %.2f GiB to %.2f GiB so cold expert set (%.2f GiB) "
+                     "fits (~%.2f GiB of %.2f GiB available RAM stays unpinned; pass --host-cap to override)\n",
+                     plan_.host_cap_base_gib, plan_.host_cap_gib, plan_.cold_gib, unpinned_gib, plan_.host_avail_gib);
     }
 
     // ---- the VRAM static-core arena: one slot per core resident expert, per layer's own exact size

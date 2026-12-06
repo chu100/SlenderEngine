@@ -1066,6 +1066,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # a box without the checkpoint must skip it rather than fail.  g4_test_parity --model <gemma4.gguf> is the gate.
   add_test(NAME g4_test_parity_usage COMMAND g4_test_parity)
   set_tests_properties(g4_test_parity_usage PROPERTIES WILL_FAIL TRUE TIMEOUT 60)
+  # Pure CPU unit test for Gemma 4 auto --host-cap sizing, graceful relaxation, and strict explicit cap enforcement.
+  add_executable(g4_host_cap_test tests/models/g4_host_cap_test.cpp src/models/gemma4/g4_profile.cpp)
+  target_include_directories(g4_host_cap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME g4_host_cap_test COMMAND g4_host_cap_test)
   # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/models/qwen36/, a
   # library that `strata` switches to for a qwen35moe model (the family switch at the top of its main) and that
   # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does

@@ -46,7 +46,7 @@ struct Cli {
     std::string kv = "q8_0";
     std::string attn = "flash";
     int gpu_exp_layers = -1;
-    double host_cap = 0.0;     // <= 0: auto (avail-aware up to 12 GiB on <=36 GiB RAM; min(0.45*avail, 24) GiB on >36 GiB)
+    double host_cap = 0.0;     // <= 0: auto (avail-aware up to 12 GiB, relaxable up to 14 GiB on <=36 GiB RAM; up to 24 GiB on >36 GiB)
     int reserve_mib = 1024;
     bool reserve_explicit = false;
     bool kv_derive = true;
