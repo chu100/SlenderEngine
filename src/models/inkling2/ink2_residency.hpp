@@ -34,9 +34,16 @@
 
 namespace strata {
 class GgufModel;
+namespace inkling2native {
+class NativeSource;
+}
 }
 
 namespace strata::ink2gpu {
+
+/// Query available & total host physical RAM (Windows: GlobalMemoryStatusEx min(ullAvailPhys, ullAvailPageFile);
+/// Linux: /proc/meminfo MemAvailable/MemTotal). Returns false if unavailable.
+bool query_host_ram(size_t& avail_bytes, size_t& total_bytes);
 
 /// Where one physical layer's expert pair lives.
 enum class Residency : int {
@@ -72,8 +79,10 @@ class ResidencyMap {
 public:
     /// Plan and allocate.  `gm` is the loaded file; `room` is the VRAM budget this module may use for experts and the
     /// staging buffers together (already net of the dense weights, the 48 slots' state, the workspace and the reserve).
-    /// Returns false with `why` when the pinned arena cannot be taken; the caller then runs host-only.
+    /// Returns false with `why` when neither pinned nor pageable host storage can be taken; the caller then runs host-only.
     bool open(const strata::GgufModel& gm, size_t room, std::string& why);
+    /// Streaming native checkpoint overload: reads expert geometry from `ns` without materializing any expert bytes first.
+    bool open(const strata::inkling2native::NativeSource& ns, size_t room, std::string& why);
     void close();
 
     /// The layers (indexed by physical layer 0..23).
@@ -105,6 +114,8 @@ public:
     const std::string& describe() const { return note_; }
     /// True when one or more loop-core layers (`L6..L17`) spilled to the pinned mapped host arena.
     bool has_pinned_core() const { return has_pinned_core_; }
+    /// True when one or more spilled layers fell back to pageable host RAM (`L.devmap == nullptr`).
+    bool has_pageable_layers() const { return has_pageable_layers_; }
 
     /// MR-7c P8 Step 4 + Queue 3 Task 3.9: permanent per-expert VRAM cache pool (allocated from sub-layer VRAM slack)
     /// and Prompt Loan capacity inside `stage_base_` / `stage_[0..1]` during decode.
@@ -161,6 +172,7 @@ public:
     }
 
 private:
+    bool open_planned(size_t room, std::string& why);
     void* pin(size_t bytes);
     void unpin(void* p, size_t bytes);
 
@@ -168,15 +180,18 @@ private:
     uint8_t* stage_base_ = nullptr;
     uint8_t* stage_[2] = {nullptr, nullptr};
     size_t vram_staging_ = 0;
-    size_t vram_experts_ = 0, pinned_experts_ = 0, pinned_arena_ = 0;
+    size_t vram_experts_ = 0, pinned_experts_ = 0, pinned_arena_ = 0, pageable_experts_ = 0;
     uint8_t* pool_dev_ = nullptr;
     int pool_slots_ = 0;
     size_t pool_bytes_ = 0;
     size_t nvfp4_expert_bytes_ = 0;
     bool has_pinned_core_ = false;
+    bool has_pageable_layers_ = false;
     void* prompt_arena_dev_ = nullptr;
     size_t prompt_arena_bytes_ = 0;
     const uint8_t* arena_base_ = nullptr;
+    std::vector<void*> pinned_allocs_;
+    std::vector<uint8_t*> pageable_allocs_;
     std::vector<int> vram_layers_, pinned_layers_;
     std::string note_;
 };

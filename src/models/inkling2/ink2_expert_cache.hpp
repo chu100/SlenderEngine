@@ -104,7 +104,7 @@ public:
     int total_loan_cap() const { return loan_cap_; }
     int spilled_experts() const {
         const int avail = pool_cap_ + (loan_active_ ? loan_cap_ : 0);
-        return std::max(0, total_managed_experts_ - avail);
+        return (std::max)(0, total_managed_experts_ - avail);
     }
     bool loan_active() const { return loan_active_; }
 
@@ -156,6 +156,7 @@ private:
     // Task 3.6b: Single contiguous GPU/pinned-host hit buffers + device pointer table.
     uint32_t* d_hits_all_ = nullptr;
     uint32_t* h_hits_all_ = nullptr;
+    bool h_hits_pinned_ = false;
     uint32_t** d_hits_ptrs_ = nullptr;
 
     // Task 3.3: Decode-idle prefill workspace attached for Prompt-Arena Lending.

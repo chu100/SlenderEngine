@@ -260,28 +260,28 @@ inline float e2m1(unsigned c) {
     return t[c & 15];
 }
 
-void dequant_nvfp4(const uint8_t* src, float* out, long n) {
-    for (long b = 0; b < n / 64; ++b) {
-        const uint8_t* q = src + b * 36;
+void dequant_nvfp4(const uint8_t* src, float* out, int64_t n) {
+    for (int64_t b = 0; b < n / 64; ++b) {
+        const uint8_t* q = src + (size_t) b * 36;
         for (int s = 0; s < 4; ++s) {
             const float d = ue4m3(q[s]);
             const uint8_t* codes = q + 4 + s * 8;
-            for (int j = 0; j < 8; ++j) out[b * 64 + s * 16 + j] = d * e2m1(codes[j] & 0x0F);
-            for (int j = 0; j < 8; ++j) out[b * 64 + s * 16 + 8 + j] = d * e2m1(codes[j] >> 4);
+            for (int j = 0; j < 8; ++j) out[(size_t) b * 64 + s * 16 + j] = d * e2m1(codes[j] & 0x0F);
+            for (int j = 0; j < 8; ++j) out[(size_t) b * 64 + s * 16 + 8 + j] = d * e2m1(codes[j] >> 4);
         }
     }
 }
 
 /// dequantize `n` contiguous values of `type` (`n` a whole number of blocks)
-void dequant(uint32_t type, const uint8_t* src, float* out, long n) {
+void dequant(uint32_t type, const uint8_t* src, float* out, int64_t n) {
     if (type == 40) { dequant_nvfp4(src, out, n); return; }
     int el = 0, by = 0;
     if (!blk_geom(type, el, by)) {
         std::fprintf(stderr, "ink2: unsupported tensor type %u (%s)\n", type, strata::ggml_type_name(type));
         std::exit(1);
     }
-    for (long i = 0; i < n; i += el) {
-        const uint8_t* b = src + (i / el) * by;
+    for (int64_t i = 0; i < n; i += el) {
+        const uint8_t* b = src + (size_t) (i / el) * (size_t) by;
         switch (type) {
         case 0:  strata::dequantize_f32(b, out + i, (int) el); break;
         case 1:  strata::dequantize_f16(b, out + i, (int) el); break;
@@ -635,10 +635,15 @@ struct Src {
         if (it != w.end()) return it->second;
         size_t sh = 0;
         const auto& t = info(n, &sh);
-        const long elems = (long) t.elements();
+        const int64_t elems = (int64_t) t.elements();
         const int cols = (int) t.shape[0];
         M m((int) (elems / cols), cols);
-        dequant(t.type, gm.shard(sh).tensor_data(t), m.a.data(), elems);
+        const uint8_t* ptr = gm.shard(sh).tensor_data(t);
+        if (!ptr) {
+            std::fprintf(stderr, "ink2: null tensor payload for %s\n", n.c_str());
+            std::exit(1);
+        }
+        dequant(t.type, ptr, m.a.data(), elems);
         return w.emplace(n, std::move(m)).first->second;
     }
 
@@ -779,6 +784,8 @@ struct Ctx {
         tok_norm = src.W("token_embd_norm.weight");
         path_emb = "token_embd.weight";
         path_head = "output.weight";
+        // Every dense matrix has been copied into `blocks` / members above; drop the duplicate cache (~3 GiB FP32).
+        src.w.clear();
     }
 
     /// the four message queries of a core layer: [res_q[2i], res_kv[2i], res_kv[2i+1], res_q[2i+1]]
@@ -1851,15 +1858,20 @@ public:
     /// `replay`: the whole-sequence forward per call (the oracle, `--inkling-replay`).  `cpu`: the stateful host path
     /// (MR-6) instead of the GPU one - the oracle for MR-7a's gates, `--inkling-cpu` or STRATA_INK2_CPU=1.  `ctx`: the
     /// cells this run serves (`--max-context`, read by inkling2_open); 0 keeps the model's own ceiling.
-    InkSession(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu, int64_t ctx, int tau_floor,
+    InkSession(std::shared_ptr<const strata::GgufModel> gm,
+               std::shared_ptr<strata::inkling2native::NativeSource> native_src,
+               std::string native_path, bool dense_bf16,
+               bool replay, bool cpu, int64_t ctx, int tau_floor,
                float tau_alpha, const strata::ink2gpu::GpuModel::SparseCfg& sparse = {})
-        : gm_(std::move(gm)), c_(*gm_), replay_(replay), cpu_(cpu), ctx_(ctx > 0 ? ctx : kMaxTokens),
+        : gm_(std::move(gm)), native_src_(std::move(native_src)), native_path_(std::move(native_path)),
+          dense_bf16_(dense_bf16), replay_(replay), cpu_(cpu), ctx_(ctx > 0 ? ctx : kMaxTokens),
           tau_floor_(tau_floor), tau_alpha_(tau_alpha), sparse_(sparse) {
-        c_.tau_floor = tau_floor_;
-        c_.tau_alpha = tau_alpha_;
-        c_.load();
-        if (!replay_ && cpu_) st_.init();
-        if (!replay_ && !cpu_) open_gpu();
+        if (!replay_ && !cpu_) {
+            open_gpu();
+        } else {
+            ensure_cpu_ctx();
+            if (!replay_ && cpu_) st_.init();
+        }
     }
 
     int slot() const override { return 0; }
@@ -1896,7 +1908,8 @@ public:
         }
         // one batched forward for the whole prompt that also fills the decode state (MR-6), so a prompt costs what the
         // replay costs while the session comes out ready to step token by token
-        ink2::forward_prompt(c_, st_, ids_, logits_);
+        if (!ensure_cpu_ctx()) return false;
+        ink2::forward_prompt(*c_, st_, ids_, logits_);
         return sink.on_chunk(n);
     }
 
@@ -1944,7 +1957,7 @@ public:
     }
 
     bool logits(int, float* dst, int64_t n) const override {
-        const int64_t m = std::min<int64_t>(n, (int64_t) logits_.size());
+        const int64_t m = (std::min)(n, (int64_t) logits_.size());
         std::memcpy(dst, logits_.data(), (size_t) m * sizeof(float));
         return m == n;
     }
@@ -1970,6 +1983,25 @@ private:
     int tau_floor_ = ink2::TAU_FLOOR;  ///< MR-7b.2 P1a: from the GGUF (or the loader's default), see inkling2.cu's log line
     float tau_alpha_ = ink2::TAU_ALPHA;
 
+    bool ensure_cpu_ctx() {
+        if (c_) return true;
+        if (!gm_ && !native_path_.empty()) {
+            native_src_.reset();
+            std::string nerr;
+            gm_ = strata::inkling2native::open(native_path_, dense_bf16_, nerr);
+            if (!gm_) {
+                std::fprintf(stderr, "strata-q36: inkling2: CPU fallback open failed: %s\n", nerr.c_str());
+                return false;
+            }
+        }
+        if (!gm_) return false;
+        c_ = std::make_unique<ink2::Ctx>(*gm_);
+        c_->tau_floor = tau_floor_;
+        c_->tau_alpha = tau_alpha_;
+        c_->load();
+        return true;
+    }
+
     /// MR-7a: the device model.  A failure here is not fatal: the session falls back to the host forward, which is the
     /// oracle anyway, with a line saying so (a GPU-less box then runs, slowly, instead of refusing).
     void open_gpu() {
@@ -1979,14 +2011,24 @@ private:
         strata::ink2gpu::TauParams tp;
         tp.floor = tau_floor_;
         tp.alpha = tau_alpha_;
-        gpu_ = strata::ink2gpu::GpuModel::open(*gm_, ctx_, tp, sparse_, err);
+        if (native_src_) {
+            gpu_ = strata::ink2gpu::GpuModel::open_native(*native_src_, ctx_, tp, sparse_, err);
+        } else if (gm_) {
+            gpu_ = strata::ink2gpu::GpuModel::open(*gm_, ctx_, tp, sparse_, err);
+        } else {
+            err = "no model source";
+        }
         if (!gpu_) {
             std::fprintf(stderr, "strata-q36: inkling2: the GPU path is unavailable (%s); using the host forward\n",
                          err.c_str());
             cpu_ = true;
-            st_.init();
+            if (ensure_cpu_ctx()) st_.init();
             return;
         }
+        // `GpuModel` has already uploaded/pinned everything it needs and holds zero pointers into `native_src_` / `gm_`.
+        // Drop both references immediately so any safetensors mmap or synthetic heap buffers are reclaimed at once!
+        native_src_.reset();
+        gm_.reset();
         size_t dense = 0, experts = 0, state = 0, staging = 0;
         gpu_->vram(dense, experts, state, staging);
         std::string note;
@@ -2010,18 +2052,23 @@ private:
     }
 
     bool run() {
-        logits_ = ink2::forward_ctx(c_, ids_);
+        if (!ensure_cpu_ctx()) return false;
+        logits_ = ink2::forward_ctx(*c_, ids_);
         return !logits_.empty();
     }
 
     /// one stateful token: the whole model for this token only, state carried in st_
     bool token(int tok) {
-        ink2::forward_one_token(c_, st_, tok, logits_);
+        if (!ensure_cpu_ctx()) return false;
+        ink2::forward_one_token(*c_, st_, tok, logits_);
         return !logits_.empty();
     }
 
     std::shared_ptr<const strata::GgufModel> gm_;
-    ink2::Ctx c_;
+    std::shared_ptr<strata::inkling2native::NativeSource> native_src_;
+    std::string native_path_;
+    bool dense_bf16_ = false;
+    std::unique_ptr<ink2::Ctx> c_;
     ink2::State st_;
     std::unique_ptr<strata::ink2gpu::GpuModel> gpu_;   ///< MR-7a: the device path (null: host, or replay)
     bool replay_ = false;
@@ -2040,9 +2087,13 @@ public:
 
 class InkBackend final : public strata::runtime::ModelBackend {
 public:
-    InkBackend(std::shared_ptr<const strata::GgufModel> gm, bool replay, bool cpu, int64_t ctx, int tau_floor,
+    InkBackend(std::shared_ptr<const strata::GgufModel> gm,
+               std::shared_ptr<strata::inkling2native::NativeSource> native_src,
+               std::string native_path, bool dense_bf16,
+               bool replay, bool cpu, int64_t ctx, int tau_floor,
                float tau_alpha, const strata::ink2gpu::GpuModel::SparseCfg& sparse = {})
-        : gm_(std::move(gm)), replay_(replay), cpu_(cpu), ctx_(ctx), tau_floor_(tau_floor), tau_alpha_(tau_alpha),
+        : gm_(std::move(gm)), native_src_(std::move(native_src)), native_path_(std::move(native_path)),
+          dense_bf16_(dense_bf16), replay_(replay), cpu_(cpu), ctx_(ctx), tau_floor_(tau_floor), tau_alpha_(tau_alpha),
           sparse_(sparse) {}
 
     const strata::runtime::BackendInfo& info() const override {
@@ -2055,7 +2106,15 @@ public:
 
     strata::runtime::Session* session(int slot) override {
         if (slot != 0) return nullptr;
-        if (!s_) s_ = std::make_unique<InkSession>(gm_, replay_, cpu_, ctx_, tau_floor_, tau_alpha_, sparse_);
+        if (!s_) {
+            s_ = std::make_unique<InkSession>(gm_, native_src_, native_path_, dense_bf16_, replay_, cpu_, ctx_,
+                                              tau_floor_, tau_alpha_, sparse_);
+            if (s_->gpu_model() != nullptr) {
+                // Single-slot backend: once `s_` holds the live GPU model, release backend references to the file/mmap.
+                native_src_.reset();
+                gm_.reset();
+            }
+        }
         return s_.get();
     }
     void reset_all() override {
@@ -2069,6 +2128,9 @@ public:
 
 private:
     std::shared_ptr<const strata::GgufModel> gm_;
+    std::shared_ptr<strata::inkling2native::NativeSource> native_src_;
+    std::string native_path_;
+    bool dense_bf16_ = false;
     bool replay_ = false;
     bool cpu_ = false;
     int64_t ctx_ = 0;
@@ -2095,34 +2157,72 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
         return nullptr;
     }
     try {
-        // MR-7c P8: a native NVFP4 safetensors checkpoint (`--model <dir>` or one `*.safetensors` file) is converted
-        // into the same tensors a GGUF pack carries and assembled in memory, so everything below this line - the
-        // device model, the residency planner, the host forward - is the one code path for both artifacts.
+        const bool replay = strata::runtime::has_flag(req.argc, req.argv, "--inkling-replay");
+        const char* cpu_env = std::getenv("STRATA_INK2_CPU");
+        const bool cpu = strata::runtime::has_flag(req.argc, req.argv, "--inkling-cpu") ||
+                         (cpu_env && *cpu_env && std::strcmp(cpu_env, "0") != 0);
+        const bool dense_bf16 = std::getenv("STRATA_INK2_DENSE_BF16") != nullptr;
+
         std::shared_ptr<strata::GgufModel> gm;
+        std::shared_ptr<strata::inkling2native::NativeSource> native_src;
+        std::string native_path;
+        const strata::MetaValue* tf = nullptr;
+        const strata::MetaValue* ta = nullptr;
+
         if (strata::NativeCheckpoint::looks_native(path)) {
-            const bool dense_bf16 = std::getenv("STRATA_INK2_DENSE_BF16") != nullptr;
-            std::string nerr;
-            gm = std::const_pointer_cast<strata::GgufModel>(strata::inkling2native::open(path, dense_bf16, nerr));
-            if (!gm) {
-                err = nerr.empty() ? "native checkpoint: the load failed" : nerr;
-                return nullptr;
+            native_path = path;
+            if (!replay && !cpu) {
+                // Streaming GPU path: open lightweight metadata + read-only mmap (< 2 MiB host RAM) and convert
+                // directly into VRAM / pinned arena inside `GpuModel::open_native()` — eliminating ~15.25 GiB of
+                // redundant host heap buffers!
+                std::string nerr;
+                native_src = strata::inkling2native::NativeSource::open(path, dense_bf16, nerr);
+                if (!native_src) {
+                    err = nerr.empty() ? "native checkpoint: the load failed" : nerr;
+                    return nullptr;
+                }
+                if (!native_src->mx_layers().empty()) {
+                    std::fprintf(stderr,
+                                 "inkling2: native checkpoint: layers %s carried MXFP8 experts, requantized once at "
+                                 "load to the same NVFP4 blocks as the rest (one expert path for every layer)\n",
+                                 native_src->mx_layers().c_str());
+                }
+                std::fprintf(stderr, "inkling2: native checkpoint %s: %zu tensors (%s trunk, NVFP4 experts)\n",
+                             path.c_str(), native_src->tensors().size(), dense_bf16 ? "BF16" : "Q8_0");
+                const strata::MetaValue* a = native_src->get_meta("general.architecture");
+                if (!a || a->s != "inkling2") {
+                    err = "not an inkling2 file";
+                    return nullptr;
+                }
+                tf = native_src->get_meta("inkling2.attention.log_scale_floor");
+                ta = native_src->get_meta("inkling2.attention.log_scale_alpha");
+            } else {
+                std::string nerr;
+                gm = std::const_pointer_cast<strata::GgufModel>(strata::inkling2native::open(path, dense_bf16, nerr));
+                if (!gm) {
+                    err = nerr.empty() ? "native checkpoint: the load failed" : nerr;
+                    return nullptr;
+                }
+                std::fprintf(stderr, "inkling2: native checkpoint %s: %zu tensors (%s trunk, NVFP4 experts)\n",
+                             path.c_str(), gm->meta().tensors().size(), dense_bf16 ? "BF16" : "Q8_0");
+                const strata::MetaValue* a = gm->meta().get("general.architecture");
+                if (!a || a->s != "inkling2") {
+                    err = "not an inkling2 file";
+                    return nullptr;
+                }
+                tf = gm->meta().get("inkling2.attention.log_scale_floor");
+                ta = gm->meta().get("inkling2.attention.log_scale_alpha");
             }
-            std::fprintf(stderr, "inkling2: native checkpoint %s: %zu tensors (%s trunk, NVFP4 experts)\n", path.c_str(),
-                         gm->meta().tensors().size(), dense_bf16 ? "BF16" : "Q8_0");
         } else {
             gm = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
+            const strata::MetaValue* a = gm->meta().get("general.architecture");
+            if (!a || a->s != "inkling2") {
+                err = "not an inkling2 file";
+                return nullptr;
+            }
+            tf = gm->meta().get("inkling2.attention.log_scale_floor");
+            ta = gm->meta().get("inkling2.attention.log_scale_alpha");
         }
-        const strata::MetaValue* a = gm->meta().get("general.architecture");
-        if (!a || a->s != "inkling2") {
-            err = "not an inkling2 file";
-            return nullptr;
-        }
-        const bool replay = strata::runtime::has_flag(req.argc, req.argv, "--inkling-replay");
-        // MR-7b.2 P1a: the full-attention layers' tau, from the file's own metadata.  Read here (this is the one place
-        // that has the GgufModel before a Model exists) with the same keys and the same defaults as load_inkling2, so
-        // the host forward and the device path scale positions identically; an absent key is said out loud.
-        const strata::MetaValue* tf = gm->meta().get("inkling2.attention.log_scale_floor");
-        const strata::MetaValue* ta = gm->meta().get("inkling2.attention.log_scale_alpha");
         strata::ink2gpu::TauParams tau;
         if (tf && tf->is_num() && tf->num() >= 1.0) tau.floor = (int) tf->num();
         if (ta && ta->is_num() && ta->num() >= 0.0) tau.alpha = (float) ta->num();
@@ -2131,10 +2231,6 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                      (tf && tf->is_num()) ? "read from GGUF" : "DEFAULT 8192: the file has no such key",
                      (double) tau.alpha,
                      (ta && ta->is_num()) ? "read from GGUF" : "DEFAULT 0.1: the file has no such key");
-        // MR-7a: the host forward as the oracle, from the flag or from the environment (a gate script's switch).
-        const char* cpu_env = std::getenv("STRATA_INK2_CPU");
-        const bool cpu = strata::runtime::has_flag(req.argc, req.argv, "--inkling-cpu") ||
-                         (cpu_env && *cpu_env && std::strcmp(cpu_env, "0") != 0);
         // MR-7b: --inkling-kv / --inkling-acc, with the environment as the fallback.  The device model reads the same
         // two variables at open, so a flag is applied by putting it where that one read looks - one decision site.
         auto arg_of = [&](const char* name) -> std::string {
@@ -2278,7 +2374,8 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                 sparse_cfg.mtp_path = mtp;
             }
         }
-        return std::make_unique<InkBackend>(std::move(gm), replay, cpu,
+        return std::make_unique<InkBackend>(std::move(gm), std::move(native_src), std::move(native_path), dense_bf16,
+                                            replay, cpu,
                                             strata::runtime::context_from_args(req.argc, req.argv, kInkDefaultContext),
                                             tau.floor, tau.alpha, sparse_cfg);
     } catch (const std::exception& e) {

@@ -17,6 +17,9 @@
 
 namespace strata {
 class GgufModel;
+namespace inkling2native {
+class NativeSource;
+}
 }
 
 namespace strata::ink2gpu {
@@ -67,6 +70,10 @@ public:
     /// MR-7c P5: the same, with the full-attention KV placement and the flash/paged switches named explicitly.
     static std::unique_ptr<GpuModel> open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
                                           const SparseCfg& sparse, std::string& err);
+    /// Streaming native checkpoint open: converts dense tensors and repacks/requantizes experts directly into VRAM or
+    /// the pinned host arena without materializing a ~15 GiB intermediate heap copy.
+    static std::unique_ptr<GpuModel> open_native(const strata::inkling2native::NativeSource& ns, int64_t context,
+                                                 const TauParams& tau, const SparseCfg& sparse, std::string& err);
 
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
@@ -105,6 +112,10 @@ public:
 
 private:
     struct Impl;
+    static std::unique_ptr<GpuModel> open_impl(const strata::GgufModel* gm,
+                                               const strata::inkling2native::NativeSource* ns,
+                                               int64_t context, const TauParams& tau,
+                                               const SparseCfg& sparse, std::string& err);
     explicit GpuModel(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 

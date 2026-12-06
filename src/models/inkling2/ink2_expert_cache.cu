@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 namespace strata::ink2gpu {
 
@@ -26,7 +27,9 @@ bool ExpertCache::open(const ResidencyMap& res, void* stream) {
         const char* e = std::getenv("STRATA_INK2_NO_PROMPT_LOAN");
         return !(e != nullptr && e[0] == '1');
     }();
-    stage_loan_cap_ = loan_allowed_ ? res.loan_slots_cap() : 0;
+    // If any spilled layer fell back to pageable host RAM (`L.devmap == nullptr`), keep `res.stage(0)` reserved for
+    // `moe_apply` H2D staging copies instead of lending it to Prompt Loan during decode.
+    stage_loan_cap_ = (loan_allowed_ && !res.has_pageable_layers()) ? res.loan_slots_cap() : 0;
     arena_loan_cap_ = 0;
     loan_cap_ = stage_loan_cap_;
 
@@ -79,7 +82,18 @@ bool ExpertCache::open(const ResidencyMap& res, void* stream) {
     const size_t total_hit_bytes = total_hit_elems * sizeof(uint32_t);
     CK(cudaMalloc((void**) &d_hits_all_, total_hit_bytes));
     CK(cudaMemsetAsync(d_hits_all_, 0, total_hit_bytes, s));
-    CK(cudaHostAlloc((void**) &h_hits_all_, total_hit_bytes, cudaHostAllocDefault));
+    if (cudaHostAlloc((void**) &h_hits_all_, total_hit_bytes, cudaHostAllocDefault) == cudaSuccess &&
+        h_hits_all_ != nullptr) {
+        h_hits_pinned_ = true;
+    } else {
+        (void) cudaGetLastError();
+        h_hits_all_ = new (std::nothrow) uint32_t[total_hit_elems];
+        h_hits_pinned_ = false;
+        if (h_hits_all_ == nullptr) {
+            close();
+            return false;
+        }
+    }
     std::memset(h_hits_all_, 0, total_hit_bytes);
     CK(cudaMalloc((void**) &d_hits_ptrs_, n_managed * sizeof(uint32_t*)));
 
@@ -105,7 +119,7 @@ bool ExpertCache::open(const ResidencyMap& res, void* stream) {
     // Clamp slot counts to the actual number of managed cold experts (no wasted slots).
     if (pool_cap_ > total_managed_experts_) pool_cap_ = total_managed_experts_;
     if (pool_cap_ + stage_loan_cap_ > total_managed_experts_) {
-        stage_loan_cap_ = std::max(0, total_managed_experts_ - pool_cap_);
+        stage_loan_cap_ = (std::max)(0, total_managed_experts_ - pool_cap_);
     }
     loan_cap_ = stage_loan_cap_ + arena_loan_cap_;
     all_fit_on_loan_ = (pool_cap_ + loan_cap_ >= total_managed_experts_);
@@ -138,7 +152,11 @@ void ExpertCache::close() {
     }
     if (d_hits_all_) cudaFree(d_hits_all_);
     if (d_hits_ptrs_) cudaFree(d_hits_ptrs_);
-    if (h_hits_all_) cudaFreeHost(h_hits_all_);
+    if (h_hits_all_) {
+        if (h_hits_pinned_) cudaFreeHost(h_hits_all_);
+        else delete[] h_hits_all_;
+    }
+    h_hits_pinned_ = false;
     if (dma_ready_event_) cudaEventDestroy((cudaEvent_t) dma_ready_event_);
     if (dma_done_event_) cudaEventDestroy((cudaEvent_t) dma_done_event_);
     d_hits_all_ = nullptr;
@@ -200,8 +218,8 @@ void ExpertCache::attach_prompt_arena(void* dev, size_t bytes) {
     int new_arena_cap = 0;
     if (loan_allowed_ && arena_dev_ != nullptr && arena_bytes_ >= expert_bytes_) {
         const size_t raw_slots = arena_bytes_ / expert_bytes_;
-        const int rem = std::max(0, total_managed_experts_ - pool_cap_ - stage_loan_cap_);
-        new_arena_cap = (int) std::min<size_t>(raw_slots, (size_t) rem);
+        const int rem = (std::max)(0, total_managed_experts_ - pool_cap_ - stage_loan_cap_);
+        new_arena_cap = (int) (std::min)(raw_slots, (size_t) rem);
     }
 
     arena_loan_cap_ = new_arena_cap;
@@ -238,7 +256,8 @@ bool ExpertCache::covers_all_pinned(const ResidencyMap& res) const {
 uint8_t* ExpertCache::slot_addr(int slot_idx) const {
     if (slot_idx < 0 || res_ == nullptr || expert_bytes_ == 0) return nullptr;
     if (slot_idx < pool_cap_) {
-        return res_->pool_dev() + (size_t) slot_idx * expert_bytes_;
+        uint8_t* base = res_->pool_dev();
+        return base != nullptr ? (base + (size_t) slot_idx * expert_bytes_) : nullptr;
     }
     const int loan_idx = slot_idx - pool_cap_;
     if (loan_idx < stage_loan_cap_) {
@@ -363,6 +382,7 @@ void ExpertCache::fill_or_rebalance(void* stream, int max_promotions) {
 
         ManagedLayer& M = layers_[(size_t) c.phys];
         uint8_t* dst = slot_addr(slot);
+        if (dst == nullptr || M.host_gu == nullptr || M.host_dn == nullptr) continue;
         CK(cudaMemcpyAsync(dst, M.host_gu + (size_t) c.expert * M.gu_e, M.gu_e, cudaMemcpyHostToDevice, s));
         CK(cudaMemcpyAsync(dst + M.gu_e, M.host_dn + (size_t) c.expert * M.dn_e, M.dn_e, cudaMemcpyHostToDevice, s));
         M.h_gu_ptrs[(size_t) c.expert] = dst;
@@ -420,6 +440,7 @@ void ExpertCache::fill_or_rebalance(void* stream, int max_promotions) {
 
             // Promote hot candidate into vic_slot.
             uint8_t* dst = slot_addr(vic_slot);
+            if (dst == nullptr || M.host_gu == nullptr || M.host_dn == nullptr) continue;
             CK(cudaMemcpyAsync(dst, M.host_gu + (size_t) c.expert * M.gu_e, M.gu_e, cudaMemcpyHostToDevice, s));
             CK(cudaMemcpyAsync(dst + M.gu_e, M.host_dn + (size_t) c.expert * M.dn_e, M.dn_e, cudaMemcpyHostToDevice, s));
             M.h_gu_ptrs[(size_t) c.expert] = dst;
@@ -510,7 +531,7 @@ void ExpertCache::on_committed_tokens(int n_committed, void* stream) {
 
     // Rebalance at window boundary (strictly between committed windows -> placement invariant preserved!).
     harvest_hits(stream, /*update_heat=*/true, /*count_stats=*/true);
-    const int spilled = std::max(0, total_managed_experts_ - avail_slots);
+    const int spilled = (std::max)(0, total_managed_experts_ - avail_slots);
     const int max_prom = (spilled > 0) ? 24 : 8;
     fill_or_rebalance(stream, max_prom);
 }
@@ -558,11 +579,11 @@ int ExpertCache::resolve_wave_dma(int phys, const int32_t* h_unique_experts, int
     }
 
     const int n_free = (int) free_slots.size();
-    const int can_stage = std::min(n_misses, n_free + (int) evictable.size());
+    const int can_stage = (std::min)(n_misses, n_free + (int) evictable.size());
     if (can_stage <= 0) return 0;
 
     // 3. ExactMoE Sec. 3.3 LRU eviction: oldest `last_used_step` first, heat as tie-breaker.
-    const int need_evict = std::max(0, can_stage - n_free);
+    const int need_evict = (std::max)(0, can_stage - n_free);
     if (need_evict > 0) {
         auto evict_less = [&](int a, int b) {
             const SlotOwner& sa = slots_[(size_t) a];
@@ -610,6 +631,7 @@ int ExpertCache::resolve_wave_dma(int phys, const int32_t* h_unique_experts, int
 
         const int e = misses[m];
         uint8_t* dst = slot_addr(slot);
+        if (dst == nullptr || M.host_gu == nullptr || M.host_dn == nullptr) continue;
         CK(cudaMemcpyAsync(dst, M.host_gu + (size_t) e * M.gu_e, M.gu_e, cudaMemcpyHostToDevice, copy_s));
         CK(cudaMemcpyAsync(dst + M.gu_e, M.host_dn + (size_t) e * M.dn_e, M.dn_e, cudaMemcpyHostToDevice, copy_s));
         M.h_gu_ptrs[(size_t) e] = dst;
@@ -666,11 +688,11 @@ void ExpertCache::print_stats(const ResidencyMap& res, void* stream) {
     // Overall 48-slot decode hit rate: resident visits (48 - managed_visits) are 100% VRAM hits.
     double managed_visits = 0.0;
     for (int phys : managed_phys_) managed_visits += (double) layers_[(size_t) phys].visits;
-    const double resident_visits = std::max(0.0, (double) NLOG - managed_visits);
+    const double resident_visits = (std::max)(0.0, (double) NLOG - managed_visits);
     const double overall_hit_pct =
         total_lookups_ > 0
-            ? (100.0 * (resident_visits * (double) total_lookups_ / std::max(managed_visits, 1.0) + (double) vram_hits_) /
-               ((double) NLOG * (double) total_lookups_ / std::max(managed_visits, 1.0)))
+            ? (100.0 * (resident_visits * (double) total_lookups_ / (std::max)(managed_visits, 1.0) + (double) vram_hits_) /
+               ((double) NLOG * (double) total_lookups_ / (std::max)(managed_visits, 1.0)))
             : 100.0;
     std::fprintf(stderr,
                  "ink2gpu CACHE: resident=%d (whole=%d pool=%d loan=%d [stage=%d arena=%d]) spilled=%d | "

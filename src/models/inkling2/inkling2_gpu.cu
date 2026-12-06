@@ -47,6 +47,7 @@
 #include "ink2_dump.hpp"
 #include "ink2_expert_cache.hpp"
 #include "ink2_kernels.hpp"
+#include "ink2_native_load_api.hpp"
 #include "ink2_nvfp4_prefill.hpp"
 #include "ink2_q8_gemm.hpp"
 #include "ink2_residency.hpp"
@@ -114,8 +115,8 @@ int64_t prefill_tile_bytes(int max_cols, const TileLayoutCfg& cfg) {
 int64_t mmq_scratch_bytes(int max_cols, bool dense) {
     const int64_t c = std::max(1, max_cols);
     const int64_t rows = c * TOPK + c;                                   // + the tile slack
-    const int64_t xq = std::max<int64_t>((int64_t) strata::prefill::mmq::q8_bytes(rows, NE),
-                                         (int64_t) strata::prefill::mmq::q8_bytes(c, kPfMaxK));
+    const int64_t xq = (std::max)((int64_t) strata::prefill::mmq::q8_bytes(rows, NE),
+                                  (int64_t) strata::prefill::mmq::q8_bytes(c, kPfMaxK));
     return xq
            + rows * 2 * NFF * 4                     // mmq_gu
            + rows * NFF * 4                         // mmq_h
@@ -322,7 +323,7 @@ size_t parts_floats(int c, const WorkLayoutCfg& cfg) {
     if (cfg.parts_mode == 1) {
         // sm_120a: fp4pf writes non-overlapping h_f16 [n_jobs][NFF] and parts_f16 [n_jobs][NE] uint16 = 4*NE*c floats.
         // Also >= 8 * TOPK * NE for c >= 16 (and >= 4*NE*c for cat/gain/forget if ever touched).
-        return std::max<size_t>((size_t) 8 * TOPK * NE, (size_t) (TOPK / 2) * (size_t) NE * (size_t) c);
+        return (std::max)((size_t) 8 * TOPK * NE, (size_t) (TOPK / 2) * (size_t) NE * (size_t) c);
     }
     // sm_89 (parts_mode == 2): parts_f16 [n_jobs][NE] + h_f16_hi [n_jobs][NFF] uint16 = 6*NE*c floats.
     return (size_t) (TOPK / 2) * (size_t) (NE + NFF) * (size_t) c;
@@ -773,6 +774,8 @@ int g_dump_base = 0;
 // =================================================================================================================
 struct GpuModel::Impl {
     const strata::GgufModel* gm = nullptr;
+    const strata::inkling2native::NativeSource* ns = nullptr;
+    std::vector<uint8_t> load_scratch;  ///< reusable single-tensor buffer for streaming NativeSource loads (freed after open)
     std::vector<Block> blocks;
     W emb, head, tok_norm, out_res_q, out_norm, res_q, res_kv;
     void* emb_host = nullptr;        ///< P8: page-locked host embedding (`emb.p` is its mapped device alias: 0 MiB VRAM)
@@ -916,12 +919,15 @@ struct GpuModel::Impl {
     ~Impl() { release_all(); }
 
     void release_all();
-    W upload(const std::string& name);
-    W upload_bf16(const std::string& name);
-    W upload_opt(const std::string& name, bool* ok);
-    W upload_padded_relbias(const std::string& name);
-    void load_dense();
-    void place_experts();
+    const strata::TensorInfo* find_tensor(const std::string& name, size_t* out_sh = nullptr) const;
+    const uint8_t* read_tensor_host(const std::string& name, const strata::TensorInfo*& out_t, bool& need_sync,
+                                    std::string& err);
+    W upload(const std::string& name, std::string& err);
+    W upload_bf16(const std::string& name, std::string& err);
+    W upload_opt(const std::string& name, bool* ok, std::string& err);
+    W upload_padded_relbias(const std::string& name, std::string& err);
+    bool load_dense(std::string& err);
+    bool place_experts(std::string& err);
     void init_slots();
     void ensure_work(int ncols);
     void ensure_bank(int ncols);
@@ -1458,8 +1464,8 @@ bool GpuModel::Impl::mmq_open() {
     const int64_t rows_pad = rows + max_cols;
     // `mmq_xq` holds EITHER the routed path's `rows` rows of NE values, OR a dense projection's `max_cols` rows of up to
     // `kPfMaxK` values (the control block's `cat` is 2 * NE = 4,608 wide), whichever needs more bytes.
-    const int64_t xq = std::max<int64_t>((int64_t) strata::prefill::mmq::q8_bytes(rows_pad, NE),
-                                        (int64_t) strata::prefill::mmq::q8_bytes(max_cols, kPfMaxK));
+    const int64_t xq = (std::max)((int64_t) strata::prefill::mmq::q8_bytes(rows_pad, NE),
+                                  (int64_t) strata::prefill::mmq::q8_bytes(max_cols, kPfMaxK));
     const int64_t gu = rows_pad * 2 * NFF * 4;
     const int64_t h = rows_pad * NFF * 4;
     const int64_t hq = (int64_t) strata::prefill::mmq::q8_bytes(rows_pad, NFF);
@@ -1483,7 +1489,7 @@ bool GpuModel::Impl::mmq_open() {
     // at the 2,048-column ceiling that is 151 MiB against 18.9 MiB, so the tile is too small and a slice of `pf_y` is
     // used instead, `pf_y` being the FP32 product tile the dense path also only writes).  The two are never live
     // together: `mmq_rows` (dense on MMQ) and `gemm_rows` (dense on BF16) cannot both run for one chunk.
-    const int64_t src = std::max<int64_t>((int64_t) rows * NE, (int64_t) max_cols * kPfMaxK) * 4;
+    const int64_t src = (std::max)((int64_t) rows * NE, (int64_t) max_cols * kPfMaxK) * 4;
     (void) src;
     // the dense path's own weights/activations stay in `pf_w`/`pf_x`; the routed path's packing is its own allocation,
     // sized for the widest job set (a (token, expert) job a row), which is what `mmq_rows_cap` guards.
@@ -1498,7 +1504,7 @@ bool GpuModel::Impl::mmq_open() {
         return false;
     }
     mmq_rows_cap = rows;
-    mmq_src_cap = std::max<int64_t>((int64_t) rows * NE, (int64_t) max_cols * kPfMaxK);
+    mmq_src_cap = (std::max)((int64_t) rows * NE, (int64_t) max_cols * kPfMaxK);
     mmq_ctx = std::make_unique<strata::prefill::mmq::Context>();
     strata::prefill::mmq::iota(mmq_ids, rows, stream);
     std::fprintf(stderr, "ink2gpu: MMQ prefill on: W4A8 (int8 tensor cores + q8_1 activations), one run across all active "
@@ -1682,38 +1688,82 @@ void GpuModel::Impl::release_all() {
     stream = nullptr;
 }
 
-W GpuModel::Impl::upload(const std::string& name) {
-    size_t sh = 0;
-    const strata::TensorInfo* t = gm->find(name, &sh);
-    if (!t) {
-        std::fprintf(stderr, "ink2gpu: missing tensor %s\n", name.c_str());
-        std::exit(1);
+const strata::TensorInfo* GpuModel::Impl::find_tensor(const std::string& name, size_t* out_sh) const {
+    if (out_sh) *out_sh = 0;
+    if (ns != nullptr) return ns->find(name);
+    return gm != nullptr ? gm->find(name, out_sh) : nullptr;
+}
+
+const uint8_t* GpuModel::Impl::read_tensor_host(const std::string& name, const strata::TensorInfo*& out_t,
+                                                bool& need_sync, std::string& err) {
+    out_t = nullptr;
+    need_sync = false;
+    if (ns != nullptr) {
+        out_t = ns->find(name);
+        if (!out_t) {
+            err = "ink2gpu: missing tensor " + name;
+            return nullptr;
+        }
+        if (!ns->read_tensor(name, load_scratch, nullptr, err)) return nullptr;
+        need_sync = true;
+        return load_scratch.data();
     }
+    if (gm == nullptr) {
+        err = "ink2gpu: no model source for " + name;
+        return nullptr;
+    }
+    size_t sh = 0;
+    out_t = gm->find(name, &sh);
+    if (!out_t) {
+        err = "ink2gpu: missing tensor " + name;
+        return nullptr;
+    }
+    const uint8_t* p = gm->shard(sh).tensor_data(*out_t);
+    if (!p) {
+        err = "ink2gpu: null payload pointer for tensor " + name;
+        return nullptr;
+    }
+    return p;
+}
+
+W GpuModel::Impl::upload(const std::string& name, std::string& err) {
+    const strata::TensorInfo* t = nullptr;
+    bool need_sync = false;
+    const uint8_t* data = read_tensor_host(name, t, need_sync, err);
+    if (!data || !t) return W{};
     W w;
     w.type = (int) t->type;
     w.n_in = (int) t->shape[0];
     w.n_out = t->shape.size() > 1 ? (int) t->shape[1] : 1;
     const size_t rb = row_bytes(w.type, w.n_in);
     if (!rb) {
-        std::fprintf(stderr, "ink2gpu: %s has type %u, which the kernels do not decode\n", name.c_str(), t->type);
-        std::exit(1);
+        err = "ink2gpu: " + name + " has type " + std::to_string(t->type) + ", which the kernels do not decode";
+        return W{};
     }
     w.bytes = rb * (size_t) (t->elements() / (uint64_t) w.n_in);
-    CK(cudaMalloc(&w.p, w.bytes));
-    CK(cudaMemcpyAsync(w.p, gm->shard(sh).tensor_data(*t), w.bytes, cudaMemcpyHostToDevice, stream));
+    if (cudaMalloc(&w.p, w.bytes) != cudaSuccess || w.p == nullptr) {
+        (void) cudaGetLastError();
+        err = "ink2gpu: cudaMalloc failed for " + name + " (" + std::to_string(w.bytes >> 20) + " MiB)";
+        w.p = nullptr;
+        w.bytes = 0;
+        return W{};
+    }
+    CK(cudaMemcpyAsync(w.p, data, w.bytes, cudaMemcpyHostToDevice, stream));
+    if (need_sync) CK(cudaStreamSynchronize(stream));
     dense_bytes += w.bytes;
     return w;
 }
 
-W GpuModel::Impl::upload_bf16(const std::string& name) {
-    size_t sh = 0;
-    const strata::TensorInfo* t = gm->find(name, &sh);
+W GpuModel::Impl::upload_bf16(const std::string& name, std::string& err) {
+    const strata::TensorInfo* t = find_tensor(name);
     if (!t) {
-        std::fprintf(stderr, "ink2gpu: missing tensor %s\n", name.c_str());
-        std::exit(1);
+        err = "ink2gpu: missing tensor " + name;
+        return W{};
     }
-    if (t->type == 30) return upload(name);
-    if (t->type != 0) return upload(name);   // only convert F32 -> BF16
+    if (t->type == 30 || t->type != 0) return upload(name, err);   // only convert F32 -> BF16
+    bool need_sync = false;
+    const uint8_t* raw = read_tensor_host(name, t, need_sync, err);
+    if (!raw || !t) return W{};
     W w;
     w.type = 30;
     w.n_in = (int) t->shape[0];
@@ -1721,28 +1771,35 @@ W GpuModel::Impl::upload_bf16(const std::string& name) {
     const size_t n = (size_t) t->elements();
     w.bytes = n * sizeof(uint16_t);
     std::vector<uint16_t> bf(n);
-    const float* src = (const float*) gm->shard(sh).tensor_data(*t);
+    const float* src = (const float*) raw;
     for (size_t i = 0; i < n; ++i) {
         uint32_t u;
         std::memcpy(&u, &src[i], 4);
         const uint32_t lsb = (u >> 16) & 1u;
         bf[i] = (uint16_t) ((u + 0x7FFFu + lsb) >> 16);
     }
-    CK(cudaMalloc(&w.p, w.bytes));
+    if (cudaMalloc(&w.p, w.bytes) != cudaSuccess || w.p == nullptr) {
+        (void) cudaGetLastError();
+        err = "ink2gpu: cudaMalloc failed for " + name;
+        w.p = nullptr;
+        w.bytes = 0;
+        return W{};
+    }
     CK(cudaMemcpyAsync(w.p, bf.data(), w.bytes, cudaMemcpyHostToDevice, stream));
     CK(cudaStreamSynchronize(stream));
     dense_bytes += w.bytes;
     return w;
 }
 
-W GpuModel::Impl::upload_opt(const std::string& name, bool* ok) {
-    *ok = gm->find(name, nullptr) != nullptr;
+W GpuModel::Impl::upload_opt(const std::string& name, bool* ok, std::string& err) {
+    *ok = find_tensor(name) != nullptr;
     if (!*ok) return W{};
-    return upload(name);
+    return upload(name, err);
 }
 
-W GpuModel::Impl::upload_padded_relbias(const std::string& name) {
-    W w = upload(name);
+W GpuModel::Impl::upload_padded_relbias(const std::string& name, std::string& err) {
+    W w = upload(name, err);
+    if (!w.present()) return W{};
     std::vector<float> host((size_t) (RELEXT + 1) * RELLEN, 0.0f);
     CK(cudaMemcpyAsync(host.data(), w.p, w.bytes, cudaMemcpyDeviceToHost, stream));
     CK(cudaStreamSynchronize(stream));
@@ -1751,7 +1808,12 @@ W GpuModel::Impl::upload_padded_relbias(const std::string& name) {
     p.n_in = RELLEN;
     p.n_out = RELEXT + 1;
     p.bytes = host.size() * sizeof(float);
-    CK(cudaMalloc(&p.p, p.bytes));
+    if (cudaMalloc(&p.p, p.bytes) != cudaSuccess || p.p == nullptr) {
+        (void) cudaGetLastError();
+        w.free_dev();
+        err = "ink2gpu: cudaMalloc failed for padded " + name;
+        return W{};
+    }
     CK(cudaMemcpyAsync(p.p, host.data(), p.bytes, cudaMemcpyHostToDevice, stream));
     CK(cudaStreamSynchronize(stream));
     w.free_dev();
@@ -1759,16 +1821,23 @@ W GpuModel::Impl::upload_padded_relbias(const std::string& name) {
     return p;
 }
 
-void GpuModel::Impl::load_dense() {
+bool GpuModel::Impl::load_dense(std::string& err) {
     blocks.resize((size_t) NPHYS);
     int n_fused_trunk = 0;
     const bool allow_fuse = std::getenv("STRATA_INK2_NO_FUSED_TRUNK") == nullptr;
     auto is_q8_ne = [&](const std::string& name, int want_out) -> const strata::TensorInfo* {
-        size_t sh = 0;
-        const strata::TensorInfo* t = gm->find(name, &sh);
+        const strata::TensorInfo* t = find_tensor(name);
         if (!t || t->type != 8 || t->shape.size() < 2) return nullptr;
         if ((int) t->shape[0] != NE || (int) t->shape[1] != want_out) return nullptr;
         return t;
+    };
+    auto must = [&](W& dst, const std::string& name) -> bool {
+        dst = upload(name, err);
+        return dst.present();
+    };
+    auto must_bf16 = [&](W& dst, const std::string& name) -> bool {
+        dst = upload_bf16(name, err);
+        return dst.present();
     };
     for (int i = 0; i < NPHYS; ++i) {
         Block& b = blocks[(size_t) i];
@@ -1790,84 +1859,91 @@ void GpuModel::Impl::load_dense() {
             b.proj.n_in = NE;
             b.proj.n_out = total_rows;
             b.proj.bytes = rb * (size_t) total_rows;
-            CK(cudaMalloc(&b.proj.p, b.proj.bytes));
+            if (cudaMalloc(&b.proj.p, b.proj.bytes) != cudaSuccess || b.proj.p == nullptr) {
+                (void) cudaGetLastError();
+                err = "ink2gpu: cudaMalloc failed for fused trunk of layer " + std::to_string(i);
+                return false;
+            }
             dense_bytes += b.proj.bytes;
             b.proj_fused = true;
             ++n_fused_trunk;
-            auto place = [&](W& dst, const std::string& name, int row0, int rows) {
-                size_t sh = 0;
-                const strata::TensorInfo* t = gm->find(name, &sh);
+            auto place = [&](W& dst, const std::string& name, int row0, int rows) -> bool {
+                const strata::TensorInfo* t = nullptr;
+                bool need_sync = false;
+                const uint8_t* data = read_tensor_host(name, t, need_sync, err);
+                if (!data || !t) return false;
                 dst.type = 8;
                 dst.n_in = NE;
                 dst.n_out = rows;
                 dst.bytes = rb * (size_t) rows;
                 dst.p = (uint8_t*) b.proj.p + (size_t) row0 * rb;
-                CK(cudaMemcpyAsync(dst.p, gm->shard(sh).tensor_data(*t), dst.bytes, cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(dst.p, data, dst.bytes, cudaMemcpyHostToDevice, stream));
+                if (need_sync) CK(cudaStreamSynchronize(stream));
+                return true;
             };
-            place(b.q, p + "attn_q.weight", kTrunkOffQ, 3072);
-            place(b.rel, p + "attn_rel.weight", kTrunkOffR, 384);
-            place(b.gate, p + "attn_gate.weight", kTrunkOffGate, 3072);
-            place(b.sink, p + "attn_sink_proj.weight", kTrunkOffSink, 24);
+            if (!place(b.q, p + "attn_q.weight", kTrunkOffQ, 3072)) return false;
+            if (!place(b.rel, p + "attn_rel.weight", kTrunkOffR, 384)) return false;
+            if (!place(b.gate, p + "attn_gate.weight", kTrunkOffGate, 3072)) return false;
+            if (!place(b.sink, p + "attn_sink_proj.weight", kTrunkOffSink, 24)) return false;
             if (b.swa) {
-                place(b.k, p + "attn_k.weight", kTrunkOffKSwa, 1024);
-                place(b.v, p + "attn_v.weight", kTrunkOffVSwa, 1024);
+                if (!place(b.k, p + "attn_k.weight", kTrunkOffKSwa, 1024)) return false;
+                if (!place(b.v, p + "attn_v.weight", kTrunkOffVSwa, 1024)) return false;
             } else {
-                place(b.k, p + "attn_k.weight", kTrunkOffKFull, 1024);
-                place(b.kconvp, p + "attn_k_conv_proj.weight", kTrunkOffKTaps, 32);
-                place(b.v, p + "attn_v.weight", kTrunkOffVFull, 1024);
-                place(b.vconvp, p + "attn_v_conv_proj.weight", kTrunkOffVTaps, 32);
+                if (!place(b.k, p + "attn_k.weight", kTrunkOffKFull, 1024)) return false;
+                if (!place(b.kconvp, p + "attn_k_conv_proj.weight", kTrunkOffKTaps, 32)) return false;
+                if (!place(b.v, p + "attn_v.weight", kTrunkOffVFull, 1024)) return false;
+                if (!place(b.vconvp, p + "attn_v_conv_proj.weight", kTrunkOffVTaps, 32)) return false;
             }
         } else {
-            b.q = upload(p + "attn_q.weight");
-            b.k = upload(p + "attn_k.weight");
-            b.v = upload(p + "attn_v.weight");
-            b.gate = upload(p + "attn_gate.weight");
-            b.sink = upload(p + "attn_sink_proj.weight");
-            b.rel = upload(p + "attn_rel.weight");
+            if (!must(b.q, p + "attn_q.weight") || !must(b.k, p + "attn_k.weight") ||
+                !must(b.v, p + "attn_v.weight") || !must(b.gate, p + "attn_gate.weight") ||
+                !must(b.sink, p + "attn_sink_proj.weight") || !must(b.rel, p + "attn_rel.weight"))
+                return false;
             if (!b.swa) {
-                b.kconvp = upload(p + "attn_k_conv_proj.weight");
-                b.vconvp = upload(p + "attn_v_conv_proj.weight");
+                if (!must(b.kconvp, p + "attn_k_conv_proj.weight") || !must(b.vconvp, p + "attn_v_conv_proj.weight"))
+                    return false;
             }
         }
-        b.out = upload(p + "attn_output.weight");
-        b.qclip = upload(p + "attn_q_clip.weight");
-        b.relbias = upload_padded_relbias(p + "attn_rel_bias.weight");
-        b.relclip = upload(p + "attn_rel_clip.weight");
-        b.kconv = upload(p + "attn_k_conv.weight");
-        b.vconv = upload(p + "attn_v_conv.weight");
-        b.postconv = upload(p + "attn_post_conv.weight");
-        b.ffnpostconv = upload(p + "ffn_post_conv.weight");
-        b.ffnnorm = upload(p + "ffn_norm.weight");
-        b.router = upload(p + "ffn_gate_inp.weight");
-        b.bias = upload(p + "exp_probs_b.bias");
-        b.ffnresq = upload(p + "ffn_res_query.weight");
+        if (!must(b.out, p + "attn_output.weight") || !must(b.qclip, p + "attn_q_clip.weight")) return false;
+        b.relbias = upload_padded_relbias(p + "attn_rel_bias.weight", err);
+        if (!b.relbias.present()) return false;
+        if (!must(b.relclip, p + "attn_rel_clip.weight") || !must(b.kconv, p + "attn_k_conv.weight") ||
+            !must(b.vconv, p + "attn_v_conv.weight") || !must(b.postconv, p + "attn_post_conv.weight") ||
+            !must(b.ffnpostconv, p + "ffn_post_conv.weight") || !must(b.ffnnorm, p + "ffn_norm.weight") ||
+            !must(b.router, p + "ffn_gate_inp.weight") || !must(b.bias, p + "exp_probs_b.bias") ||
+            !must(b.ffnresq, p + "ffn_res_query.weight"))
+            return false;
         if (b.swa) {
-            b.attn_norm = upload(p + "attn_norm.weight");
+            if (!must(b.attn_norm, p + "attn_norm.weight")) return false;
         } else {
-            b.qn = upload(p + "attn_q_inp_norm.weight");
-            b.kn = upload(p + "attn_k_inp_norm.weight");
-            b.vn = upload(p + "attn_v_inp_norm.weight");
+            if (!must(b.qn, p + "attn_q_inp_norm.weight") || !must(b.kn, p + "attn_k_inp_norm.weight") ||
+                !must(b.vn, p + "attn_v_inp_norm.weight"))
+                return false;
         }
-        if (i > 0) b.resq = upload(p + "attn_res_query.weight");
+        if (i > 0 && !must(b.resq, p + "attn_res_query.weight")) return false;
         if (i >= CORE0 && i < CORE1) {
             b.has_ctrl = true;
             static const char* names[4] = {"attn_", "k_", "v_", "mlp_"};
             for (int c = 0; c < 4; ++c) {
                 const std::string pre = p + "loop_" + names[c];
                 if (fused_decode) {
-                    b.ctrl_down[c] = upload_bf16(pre + "down.weight");
-                    b.ctrl_gain[c] = upload_bf16(pre + "gain.weight");
-                    b.ctrl_forget[c] = upload_bf16(pre + "forget.weight");
+                    if (!must_bf16(b.ctrl_down[c], pre + "down.weight") ||
+                        !must_bf16(b.ctrl_gain[c], pre + "gain.weight") ||
+                        !must_bf16(b.ctrl_forget[c], pre + "forget.weight"))
+                        return false;
                 } else {
-                    b.ctrl_down[c] = upload(pre + "down.weight");
-                    b.ctrl_gain[c] = upload(pre + "gain.weight");
-                    b.ctrl_forget[c] = upload(pre + "forget.weight");
+                    if (!must(b.ctrl_down[c], pre + "down.weight") ||
+                        !must(b.ctrl_gain[c], pre + "gain.weight") ||
+                        !must(b.ctrl_forget[c], pre + "forget.weight"))
+                        return false;
                 }
             }
         }
         bool ok = false;
-        b.gu_scale = upload_opt(p + "ffn_gate_up_exps.scale", &ok);
-        b.dn_scale = upload_opt(p + "ffn_down_exps.scale", &ok);
+        b.gu_scale = upload_opt(p + "ffn_gate_up_exps.scale", &ok, err);
+        if (ok && !b.gu_scale.present()) return false;
+        b.dn_scale = upload_opt(p + "ffn_down_exps.scale", &ok, err);
+        if (ok && !b.dn_scale.present()) return false;
     }
     if (n_fused_trunk > 0) {
         CK(cudaMalloc(&d_trunk_out, sizeof(float) * (size_t) kTrunkProjFull * (size_t) kVerifyMax));
@@ -1881,47 +1957,71 @@ void GpuModel::Impl::load_dense() {
     // A decode step gathers only 1 row (4.6 KiB BF16) over PCIe; STRATA_INK2_EMBED_VRAM=1 forces VRAM.
     {
         size_t sh = 0;
-        const strata::TensorInfo* te = gm->find("token_embd.weight", &sh);
+        const strata::TensorInfo* te = find_tensor("token_embd.weight", &sh);
         if (!te) {
-            std::fprintf(stderr, "ink2gpu: missing tensor token_embd.weight\n");
-            std::exit(1);
+            err = "ink2gpu: missing tensor token_embd.weight";
+            return false;
         }
         const bool force_vram = std::getenv("STRATA_INK2_EMBED_VRAM") != nullptr;
         const size_t rb = row_bytes((int) te->type, (int) te->shape[0]);
         const size_t eb = rb * (size_t) (te->elements() / te->shape[0]);
         bool mapped_ok = false;
         if (!force_vram) {
-            void* hp = nullptr;
-            void* dp = nullptr;
-            if (cudaHostAlloc(&hp, eb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-                cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess && dp != nullptr) {
-                std::memcpy(hp, gm->shard(sh).tensor_data(*te), eb);
-                emb_host = hp;
-                emb.p = dp;
-                emb.bytes = eb;
-                emb.type = (int) te->type;
-                emb.n_in = (int) te->shape[0];
-                emb.n_out = te->shape.size() > 1 ? (int) te->shape[1] : 1;
-                mapped_ok = true;
-                std::fprintf(stderr, "ink2gpu: token_embd.weight in pinned host RAM (%.1f MiB host, 0 MiB VRAM)\n",
-                             (double) eb / 1048576.0);
-            } else {
-                if (hp) cudaFreeHost(hp);
-                (void) cudaGetLastError();
+            size_t avail_ram = 0, total_ram = 0;
+            (void) query_host_ram(avail_ram, total_ram);
+            const bool ram_allows_pin = (avail_ram == 0 || avail_ram > eb + (2048ULL << 20));
+            if (ram_allows_pin) {
+                (void) cudaSetDeviceFlags(cudaDeviceMapHost);
+                void* hp = nullptr;
+                void* dp = nullptr;
+                if (cudaHostAlloc(&hp, eb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    hp != nullptr && cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess && dp != nullptr) {
+                    bool copied = false;
+                    if (ns != nullptr) {
+                        // Stream directly from safetensors mmap into pinned `hp` — zero intermediate 879 MiB copy!
+                        copied = ns->read_tensor_into("token_embd.weight", hp, eb, nullptr, err);
+                    } else {
+                        const uint8_t* src = gm->shard(sh).tensor_data(*te);
+                        if (src != nullptr) {
+                            std::memcpy(hp, src, eb);
+                            copied = true;
+                        } else {
+                            err = "ink2gpu: null payload for token_embd.weight";
+                        }
+                    }
+                    if (copied) {
+                        emb_host = hp;
+                        emb.p = dp;
+                        emb.bytes = eb;
+                        emb.type = (int) te->type;
+                        emb.n_in = (int) te->shape[0];
+                        emb.n_out = te->shape.size() > 1 ? (int) te->shape[1] : 1;
+                        mapped_ok = true;
+                        std::fprintf(stderr, "ink2gpu: token_embd.weight in pinned host RAM (%.1f MiB host, 0 MiB VRAM)\n",
+                                     (double) eb / 1048576.0);
+                    } else {
+                        cudaFreeHost(hp);
+                        return false;
+                    }
+                } else {
+                    if (hp) cudaFreeHost(hp);
+                    (void) cudaGetLastError();
+                }
             }
         }
-        if (!mapped_ok) emb = upload("token_embd.weight");
+        if (!mapped_ok && !must(emb, "token_embd.weight")) return false;
     }
-    head = upload("output.weight");
-    tok_norm = upload("token_embd_norm.weight");
-    out_res_q = upload("output_res_query.weight");
-    out_norm = upload("output_norm.weight");
-    res_q = upload("loop_res_query.weight");
-    res_kv = upload("loop_kv_res_query.weight");
+    if (!must(head, "output.weight") || !must(tok_norm, "token_embd_norm.weight") ||
+        !must(out_res_q, "output_res_query.weight") || !must(out_norm, "output_norm.weight") ||
+        !must(res_q, "loop_res_query.weight") || !must(res_kv, "loop_kv_res_query.weight"))
+        return false;
     CK(cudaStreamSynchronize(stream));
+    // Release reusable single-tensor scratch immediately (e.g. 467 MiB output.weight buffer) before expert placement!
+    std::vector<uint8_t>().swap(load_scratch);
+    return true;
 }
 
-void GpuModel::Impl::place_experts() {
+bool GpuModel::Impl::place_experts(std::string& err) {
     size_t free_now = 0, total = 0;
     CK(cudaMemGetInfo(&free_now, &total));
     const int64_t def_res = 128;
@@ -1940,7 +2040,7 @@ void GpuModel::Impl::place_experts() {
         const int phys = il < NPHYS ? il : CORE0 + (il - NPHYS) % (CORE1 - CORE0);
         const bool swa = !(phys == 5 || phys == 11 || phys == 17 || phys == 23);
         int cap = kSwaRing;
-        if (!swa) cap = std::max(kFullCapFloor, env_int("STRATA_INK2_FULL_CAP", kFullCapFloor));
+        if (!swa) cap = (std::max)(kFullCapFloor, env_int("STRATA_INK2_FULL_CAP", kFullCapFloor));
         // MR-7c P5: under the paged store a full-attention slot allocates no cache (its KV lives in the pinned pool),
         // so the context reservation is the store's bounded tiers and not `--max-context` x the cache.
         if (!swa && sparse.sparse_kv) cap = 0;
@@ -1949,11 +2049,11 @@ void GpuModel::Impl::place_experts() {
         state += 2 * (int64_t) (NCONV - 1) * NE * sizeof(float);
         state += 4 * (int64_t) sizeof(int);
     }
-    // Inspect GGUF expert & dense quant types so workspace/tile compaction is exact before VRAM placement.
+    // Inspect expert & dense quant types so workspace/tile compaction is exact before VRAM placement.
     all_exps_nvfp4 = true;
     for (int phys = 0; phys < NPHYS; ++phys) {
-        const strata::TensorInfo* tgu = gm->find("blk." + std::to_string(phys) + ".ffn_gate_up_exps.weight", nullptr);
-        const strata::TensorInfo* tdn = gm->find("blk." + std::to_string(phys) + ".ffn_down_exps.weight", nullptr);
+        const strata::TensorInfo* tgu = find_tensor("blk." + std::to_string(phys) + ".ffn_gate_up_exps.weight");
+        const strata::TensorInfo* tdn = find_tensor("blk." + std::to_string(phys) + ".ffn_down_exps.weight");
         if (tgu && tdn && (tgu->type != 40 || tdn->type != 40)) {
             all_exps_nvfp4 = false;
             break;
@@ -1979,12 +2079,12 @@ void GpuModel::Impl::place_experts() {
     const bool need_bf16_dense = !q8_gemm_on || !all_dense_q8 || !fused_decode || ink2::dump_enabled() || no_alias;
     tile_cfg.w_elems = (need_bf16_moe || need_bf16_dense)
                            ? kPfWElems
-                           : std::max<int64_t>((int64_t) NEXP * NE, (int64_t) 128 * 128);
+                           : (std::max)((int64_t) NEXP * NE, (int64_t) 128 * 128);
     {
-        const size_t c = (size_t) std::max(1, max_cols);
+        const size_t c = (size_t) (std::max)(1, max_cols);
         const size_t q8_act_b = q8pf::act_bytes((int) c, NHEADS * HD);
         const size_t bf16_b = c * (size_t) (need_bf16_dense ? kPfMaxK : NE) * 2;
-        tile_cfg.x_elems = (int64_t) ((std::max(q8_act_b, bf16_b) + 1) / 2);
+        tile_cfg.x_elems = (int64_t) (((std::max)(q8_act_b, bf16_b) + 1) / 2);
     }
     tile_cfg.alloc_yh = need_bf16_moe;
 
@@ -2000,10 +2100,10 @@ void GpuModel::Impl::place_experts() {
     const int64_t workspace = work + bank + keep + tiles + mmq_scratch;
     const int64_t budget = (int64_t) free_now - reserve - ctx - state - workspace;
     if (budget < 0) {
-        std::fprintf(stderr, "ink2gpu: no VRAM budget left (%lld MiB free, %lld MiB of reserve + context + state + "
-                             "workspace)\n", (long long) (free_now >> 20),
-                     (long long) ((reserve + ctx + state + workspace) >> 20));
-        std::exit(1);
+        err = "ink2gpu: no VRAM budget left (" + std::to_string(free_now >> 20) + " MiB free, " +
+              std::to_string((reserve + ctx + state + workspace) >> 20) + " MiB of reserve + context + state + workspace)";
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return false;
     }
     std::fprintf(stderr, "ink2gpu: VRAM %lld MiB free; holding back reserve %lld + context %lld + state %lld + "
                          "workspace %lld (of it prefill tiles %lld) MiB; %lld MiB for experts and staging\n",
@@ -2012,9 +2112,11 @@ void GpuModel::Impl::place_experts() {
                  (long long) (budget >> 20));
 
     std::string why;
-    if (!res.open(*gm, (size_t) budget, why)) {
-        std::fprintf(stderr, "ink2gpu: expert placement failed: %s\n", why.c_str());
-        std::exit(1);
+    const bool res_ok = (ns != nullptr) ? res.open(*ns, (size_t) budget, why) : res.open(*gm, (size_t) budget, why);
+    if (!res_ok) {
+        err = "ink2gpu: expert placement failed: " + why;
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return false;
     }
     // Defense-in-depth: verify fp4pf can run on every pinned layer (either via whole-layer contiguous staging
     // or directly via UVA `L.devmap` / `ExpertCache` pointer table on 8-10 GB cards). Only fall back to full
@@ -2042,28 +2144,93 @@ void GpuModel::Impl::place_experts() {
                  (long long) (free_now >> 20), (long long) (budget >> 20), (long long) (reserve >> 20),
                  (long long) (ctx >> 20));
     std::fprintf(stderr, "ink2gpu: %s\n", res.note().c_str());
-    // The load: a resident layer's pair goes to its device buffer, a pinned layer's to the host arena (a plain
-    // memcpy - the arena IS host memory, and this is the one pass over the file for the whole run).
-    for (int phys = 0; phys < NPHYS; ++phys) {
-        Block& b = blocks[(size_t) phys];
-        b.ex = res.layer(phys);
-        if (b.ex.where == Residency::Missing) continue;
-        size_t sh_gu = 0, sh_dn = 0;
-        const strata::TensorInfo* tgu = gm->find("blk." + std::to_string(phys) + ".ffn_gate_up_exps.weight", &sh_gu);
-        const strata::TensorInfo* tdn = gm->find("blk." + std::to_string(phys) + ".ffn_down_exps.weight", &sh_dn);
-        if (!tgu || !tdn) continue;
-        const uint8_t* src_gu = gm->shard(sh_gu).tensor_data(*tgu);
-        const uint8_t* src_dn = gm->shard(sh_dn).tensor_data(*tdn);
-        if (b.ex.where == Residency::Vram) {
-            uint8_t* dst = (uint8_t*) b.ex.dev;
-            CK(cudaMemcpyAsync(dst, src_gu, b.ex.gu_bytes, cudaMemcpyHostToDevice, stream));
-            CK(cudaMemcpyAsync(dst + b.ex.gu_bytes, src_dn, b.ex.dn_bytes, cudaMemcpyHostToDevice, stream));
-        } else {
-            std::memcpy(const_cast<uint8_t*>(b.ex.host), src_gu, b.ex.gu_bytes);
-            std::memcpy(const_cast<uint8_t*>(b.ex.host) + b.ex.gu_bytes, src_dn, b.ex.dn_bytes);
+
+    // The load:
+    //   * Streaming native source (`ns != nullptr`):
+    //       1) VRAM-resident layers reuse ONE temporary half-layer buffer (~364.5 MiB for gu, reused for dn) and
+    //          immediately free it after all VRAM layers are uploaded (0 MiB steady-state host RAM for VRAM layers!).
+    //       2) Spilled host layers are repacked/requantized DIRECTLY in-place into `b.ex.host` inside the arena
+    //          (zero intermediate heap copy!).
+    //   * GGUF source (`gm != nullptr`): copy directly from the mmapped GGUF shards with null-pointer checks.
+    if (ns != nullptr) {
+        size_t max_vram_half = 0;
+        for (int phys = 0; phys < NPHYS; ++phys) {
+            Block& b = blocks[(size_t) phys];
+            b.ex = res.layer(phys);
+            if (b.ex.where == Residency::Vram) {
+                max_vram_half = (std::max)(max_vram_half, (std::max)(b.ex.gu_bytes, b.ex.dn_bytes));
+            }
         }
+        if (max_vram_half > 0) {
+            std::vector<uint8_t> tmp;
+            try {
+                tmp.resize(max_vram_half);
+            } catch (const std::exception& e) {
+                err = std::string("ink2gpu: host staging allocation failed for VRAM expert upload: ") + e.what();
+                return false;
+            }
+            for (int phys = 0; phys < NPHYS; ++phys) {
+                const Block& b = blocks[(size_t) phys];
+                if (b.ex.where != Residency::Vram) continue;
+                if (b.ex.dev == nullptr) {
+                    err = "ink2gpu: null VRAM buffer for layer " + std::to_string(phys);
+                    return false;
+                }
+                uint8_t* dst = static_cast<uint8_t*>(b.ex.dev);
+                if (!ns->pack_layer_experts_gu(phys, tmp.data(), b.ex.gu_bytes, err)) return false;
+                CK(cudaMemcpyAsync(dst, tmp.data(), b.ex.gu_bytes, cudaMemcpyHostToDevice, stream));
+                CK(cudaStreamSynchronize(stream));
+                if (!ns->pack_layer_experts_dn(phys, tmp.data(), b.ex.dn_bytes, err)) return false;
+                CK(cudaMemcpyAsync(dst + b.ex.gu_bytes, tmp.data(), b.ex.dn_bytes, cudaMemcpyHostToDevice, stream));
+                CK(cudaStreamSynchronize(stream));
+            }
+            std::vector<uint8_t>().swap(tmp);
+        }
+        for (int phys = 0; phys < NPHYS; ++phys) {
+            const Block& b = blocks[(size_t) phys];
+            if (b.ex.where != Residency::Pinned) continue;
+            if (b.ex.host == nullptr) {
+                err = "ink2gpu: null host arena pointer for spilled layer " + std::to_string(phys);
+                return false;
+            }
+            uint8_t* dst_gu = const_cast<uint8_t*>(b.ex.host);
+            uint8_t* dst_dn = dst_gu + b.ex.gu_bytes;
+            if (!ns->pack_layer_experts(phys, dst_gu, b.ex.gu_bytes, dst_dn, b.ex.dn_bytes, err)) return false;
+        }
+    } else {
+        for (int phys = 0; phys < NPHYS; ++phys) {
+            Block& b = blocks[(size_t) phys];
+            b.ex = res.layer(phys);
+            if (b.ex.where == Residency::Missing) continue;
+            size_t sh_gu = 0, sh_dn = 0;
+            const strata::TensorInfo* tgu = gm->find("blk." + std::to_string(phys) + ".ffn_gate_up_exps.weight", &sh_gu);
+            const strata::TensorInfo* tdn = gm->find("blk." + std::to_string(phys) + ".ffn_down_exps.weight", &sh_dn);
+            if (!tgu || !tdn) continue;
+            const uint8_t* src_gu = gm->shard(sh_gu).tensor_data(*tgu);
+            const uint8_t* src_dn = gm->shard(sh_dn).tensor_data(*tdn);
+            if (!src_gu || !src_dn) {
+                err = "ink2gpu: null expert payload pointer for layer " + std::to_string(phys);
+                return false;
+            }
+            if (b.ex.where == Residency::Vram) {
+                if (!b.ex.dev) {
+                    err = "ink2gpu: null VRAM expert buffer for layer " + std::to_string(phys);
+                    return false;
+                }
+                uint8_t* dst = (uint8_t*) b.ex.dev;
+                CK(cudaMemcpyAsync(dst, src_gu, b.ex.gu_bytes, cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(dst + b.ex.gu_bytes, src_dn, b.ex.dn_bytes, cudaMemcpyHostToDevice, stream));
+            } else {
+                if (!b.ex.host) {
+                    err = "ink2gpu: null host arena pointer for spilled layer " + std::to_string(phys);
+                    return false;
+                }
+                std::memcpy(const_cast<uint8_t*>(b.ex.host), src_gu, b.ex.gu_bytes);
+                std::memcpy(const_cast<uint8_t*>(b.ex.host) + b.ex.gu_bytes, src_dn, b.ex.dn_bytes);
+            }
+        }
+        CK(cudaStreamSynchronize(stream));
     }
-    CK(cudaStreamSynchronize(stream));
     // the widest job set the step or a chunk can produce
     const int njobs = TOPK * max_cols;
     stage_jobs = njobs;
@@ -2094,7 +2261,7 @@ void GpuModel::Impl::place_experts() {
         const size_t one = res.staging_bytes() / 2;
         // the largest whole-token sub-batch whose gu and dn halves both fit one buffer
         const size_t fits = one / ((gu_max + dn_max) * (size_t) TOPK);
-        stage_tokens = (int) std::max<size_t>(1, std::min<size_t>((size_t) max_cols, fits));
+        stage_tokens = (int) (std::max)((size_t) 1, (std::min)((size_t) max_cols, fits));
     }
     stage_gu_cap = gu_max * (size_t) TOPK * (size_t) stage_tokens;
     stage_dn_cap = dn_max * (size_t) TOPK * (size_t) stage_tokens;
@@ -2130,6 +2297,7 @@ void GpuModel::Impl::place_experts() {
     CK(cudaMalloc(&d_q8.p, q8_bytes_cap));
     d_q8.n = q8_bytes_cap;
     d_q8.stream = stream;
+    return true;
 }
 
 /// MR-7b.2 P1a: the prompt path's persistent tiles and cuBLAS handle.  Allocated at open, after the experts are placed
@@ -2327,7 +2495,7 @@ bool GpuModel::Impl::sparse_open() {
     c.n_q_heads = NHEADS;
     c.head_dim = HD;
     c.page_size = sparse.page_size > 0 ? sparse.page_size : 64;
-    c.max_tokens = (int) std::max<int64_t>(ctx, (int64_t) NLOG * 1024);
+    c.max_tokens = (int) (std::max)(ctx, (int64_t) NLOG * 1024);
     c.kv_fmt_k = (strata::memory::KvFmt) sparse.kv_k;
     c.kv_fmt_v = (strata::memory::KvFmt) sparse.kv_v;
     c.sink_tokens = sparse.sink_tokens;
@@ -2342,7 +2510,7 @@ bool GpuModel::Impl::sparse_open() {
     // sparse threshold can see: the threshold is what bounds that list, so `prefill_threshold / page_size` pages is the
     // worst case (`--inkling-sparse-prefill-threshold` is the user's knob, and the store's VRAM price follows it).
     const int tier_pages = strata::memory::paged_kv_sink_pages(c) + strata::memory::paged_kv_tail_pages(c);
-    const int prefill_all_pages = (int) std::max<int64_t>(1, (sparse.prefill_threshold + c.page_size - 1) / c.page_size);
+    const int prefill_all_pages = (int) (std::max)((int64_t) 1, (sparse.prefill_threshold + c.page_size - 1) / c.page_size);
     // `--inkling-sparse-topk` names TOKENS (default 16,384 = 256 pages of P=64), so the page count is that over the page
     // size; 0 means "all pages" (the exact-parity gate's form).
     const int ranked = sparse.sparse_topk > 0 ? std::max(1, sparse.sparse_topk / c.page_size) : paged_kv_pages(c);
@@ -2352,8 +2520,8 @@ bool GpuModel::Impl::sparse_open() {
     // covers an 8-16K all-pages prefill exactly and leaves the hot cache and the index the rest of the budget.
     constexpr int kPrefillUnionCap = 256;
     const int64_t union_pages = (int64_t) std::max(ranked, std::min(prefill_all_pages, kPrefillUnionCap)) + tier_pages;
-    const int64_t capped = std::min<int64_t>(union_pages, paged_kv_pages(c));
-    c.top_k_pages = (int) std::max<int64_t>(1, capped);
+    const int64_t capped = (std::min)(union_pages, (int64_t) paged_kv_pages(c));
+    c.top_k_pages = (int) (std::max)((int64_t) 1, capped);
     c.union_rows = 1;   // a decode is one row; the union and its scratch slots are priced for one
     store_page_size = c.page_size;
     store_channels = (int) strata::memory::paged_kv_channels(c);
@@ -2485,8 +2653,8 @@ void GpuModel::Impl::sparse_prefill_attention(int il, int ncols, int base, float
     if (!sparse_full_slot(il)) return;
     const int layer = full_layer_of[il];
     const int64_t seq = (int64_t) base + ncols;   // keys visible after this chunk has been appended
-    const int used_pages = (int) std::min<int64_t>((seq + store_page_size - 1) / store_page_size,
-                                                   store->pages_per_layer());
+    const int used_pages = (int) (std::min)((seq + store_page_size - 1) / store_page_size,
+                                            (int64_t) store->pages_per_layer());
     const bool block_sparse = sparse.sparse_topk > 0 && seq > sparse.prefill_threshold;
     const strata::memory::KvFmt fk = store->cfg().kv_fmt_k, fv = store->cfg().kv_fmt_v;
     const int mk = fk == strata::memory::KvFmt::Q8_0  ? KV_MODE_Q8
@@ -2525,7 +2693,7 @@ void GpuModel::Impl::sparse_prefill_attention(int il, int ncols, int base, float
     // (`prefill_threshold` pages below the threshold, the block hook's top-K above it), so a chunk never walks the list
     // in windows - which is what keeps the numbers the dense path's and the code one gather plus one kernel.
     if (!pages.empty()) {
-        const size_t take = std::min<size_t>((size_t) sel.max_selected, pages.size());
+        const size_t take = (std::min)((size_t) sel.max_selected, pages.size());
         if (block_sparse && pages.size() > take)
             std::fprintf(stderr, "ink2gpu: prefill page list %zu is above the union's %zu; attending to the first %zu\n",
                          pages.size(), take, take);
@@ -2551,7 +2719,7 @@ void GpuModel::Impl::flush_sparse(int pos) {
         const float* vs = ks + KVROW;
         sparse_append(il, ks, vs, pos, stream);
     }
-    store_keys = std::max<int64_t>(store_keys, (int64_t) pos + 1);
+    store_keys = (std::max)(store_keys, (int64_t) pos + 1);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2896,7 +3064,7 @@ bool GpuModel::Impl::moe_grouped(const Block& b, int ncols) {
     // ---- pinned: stage the active experts into two buffers on a second stream, ping-ponged, while the compute
     // stream runs the batch before.  One H2D an expert a batch (not per job), and the copy of batch b+1 overlaps the
     // compute of batch b.
-    const int by_cap = (int) std::min<size_t>((size_t) kPfMaxBatch,
+    const int by_cap = (int) (std::min)((size_t) kPfMaxBatch,
                                              res.staging_pair_bytes() / (gu_e + dn_e));
     if (by_cap <= 0) return false;
     const int n_active = (int) pf_active.size();
@@ -3245,7 +3413,11 @@ void GpuModel::Impl::moe_apply(const Block& b, int ncols, int base, int il) {
                            stream);
         return;
     } else {
-        const int sub = std::max(1, std::min(ncols, stage_tokens));
+        if (L.host == nullptr || st_gu == nullptr || st_dn == nullptr) {
+            std::fprintf(stderr, "ink2gpu: layer %d spilled without staging buffer or host weights\n", b.phys);
+            std::exit(1);
+        }
+        const int sub = (std::max)(1, (std::min)(ncols, stage_tokens));
         std::vector<ExpertJob> hj((size_t) sub * TOPK), cj((size_t) sub * TOPK);
         std::vector<float> sg((size_t) sub * TOPK), sd((size_t) sub * TOPK);
         // the down region's base in the arena: the pair is stored gate/up first, then down
@@ -3879,7 +4051,7 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
         if (c > 1) {
             for (int cc = 0; cc < c; ++cc)
                 sparse_append(il, w.k + (size_t) cc * KVROW, w.v + (size_t) cc * KVROW, base + cc, stream);
-            store_keys = std::max<int64_t>(store_keys, (int64_t) base + c);
+            store_keys = (std::max)(store_keys, (int64_t) base + c);
             sparse_prefill_attention(il, c, base, q_ptr, r_ptr, sink_ptr, w.attn);
         } else {
             // The step's own K/V is the LIVE key the attention needs (the store holds 0..pos-1), so it goes into the
@@ -4124,7 +4296,7 @@ int GpuModel::Impl::attn_bucket(int64_t pos) {
     const int64_t need = pos + 1;
     const int64_t step = need > kAttnSinglePass ? 1024 : 256;
     const int64_t b = (need + step - 1) / step * step;
-    return (int) std::max<int64_t>(step, b);
+    return (int) (std::max)((int64_t) step, (int64_t) b);
 }
 
 /// The pointer table a captured `mix_states` body reads.  Eagerly it is an H2D copy of a host array; inside a capture
@@ -4618,7 +4790,7 @@ int GpuModel::Impl::resident_run(int il) const {
 /// and the core graph's node count (what those launches used to be).
 void GpuModel::Impl::print_graph_stats() const {
     if (step_calls == 0) return;
-    const double steps = (double) std::max<uint64_t>(1, step_calls);
+    const double steps = (double) (std::max)((uint64_t) 1, step_calls);
     // steady-state decode launches a step.  Both sides are counted the same way: the always-on launcher counter's
     // delta from the first decode step's start to the end of the run, so a capture's own (never-executed) launches are
     // taken out and the prompt chunk and the model load are outside the window.  A graph side additionally reports the
@@ -4663,7 +4835,7 @@ bool GpuModel::Impl::open_dspark(std::string& err) {
         err = "DSpark: --spec >= 2 requires mtp.safetensors (not found next to checkpoint)";
         return false;
     }
-    const int ds_ctx = (int) std::max<int64_t>(ctx, kFullCapFloor);
+    const int ds_ctx = (int) (std::max)(ctx, (int64_t) kFullCapFloor);
     const size_t emb_rb = emb.bytes / (size_t) std::max(1, emb.n_out);
     if (!dspark.open(sparse.mtp_path, head.p, head.type, emb.p, emb.type, emb_rb, tok_norm.f(), ds_ctx, stream, err)) {
         return false;
@@ -4823,10 +4995,13 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
     return open(gm, context, tau, SparseCfg{}, err);
 }
 
-std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
-                                         const SparseCfg& sparse_cfg, std::string& err) {
+std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
+                                              const strata::inkling2native::NativeSource* ns,
+                                              int64_t context, const TauParams& tau,
+                                              const SparseCfg& sparse_cfg, std::string& err) {
     auto impl = std::make_unique<Impl>();
-    impl->gm = &gm;
+    impl->gm = gm;
+    impl->ns = ns;
     impl->ctx = context > 0 ? context : kDefaultContext;
     impl->tau_floor = tau.floor >= 1 ? tau.floor : 8192;
     impl->tau_alpha = tau.alpha >= 0.0f ? tau.alpha : 0.1f;
@@ -4955,7 +5130,7 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
         const char* e = std::getenv("STRATA_INK2_MMQ_DENSE");
         return e != nullptr && e[0] == '1';
     }();
-    impl->load_dense();
+    if (!impl->load_dense(err)) return nullptr;
     // MR-7c P7b: open DSpark BEFORE place_experts() so its exact VRAM footprint (~330 MiB) is deducted automatically.
     if (impl->sparse.spec_max >= 2) {
         if (!impl->open_dspark(err)) return nullptr;
@@ -4970,7 +5145,7 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
             return nullptr;
         }
     }
-    impl->place_experts();
+    if (!impl->place_experts(err)) return nullptr;
     impl->init_slots();
     impl->init_verify_tables();
     impl->ensure_work(impl->max_cols);
@@ -5102,7 +5277,7 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
     // MR-7c P5 + Queue 3 Task 3.1: the Split-K partials for the widest key range this run can take (and at least
     // `kSwaSplits` when `swa_gqa3_on`), sized once at open so no step or captured body ever grows the buffer.
     if (impl->flash_attn || impl->swa_gqa3_on) {
-        int need_splits = impl->flash_attn ? attention_splits(std::max<int64_t>(impl->ctx, kFullCapFloor)) : 0;
+        int need_splits = impl->flash_attn ? attention_splits((std::max)(impl->ctx, (int64_t) kFullCapFloor)) : 0;
         if (impl->swa_gqa3_on && need_splits < kSwaSplits) need_splits = kSwaSplits;
         if (need_splits > 0) impl->ensure_flash_partial(need_splits);
     }
@@ -5123,6 +5298,12 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
         }
     }
 
+    // Release references to the model source: `GpuModel` never reads `gm` or `ns` after `open` completes, so the
+    // caller can immediately drop any file mapping or synthetic buffers.
+    impl->gm = nullptr;
+    impl->ns = nullptr;
+    std::vector<uint8_t>().swap(impl->load_scratch);
+
     const cudaError_t sync = cudaDeviceSynchronize();
     if (sync != cudaSuccess) {
         err = std::string("ink2gpu: CUDA setup failed: ") + cudaGetErrorString(sync);
@@ -5130,6 +5311,16 @@ std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t co
         return nullptr;
     }
     return std::unique_ptr<GpuModel>(new GpuModel(std::move(impl)));
+}
+
+std::unique_ptr<GpuModel> GpuModel::open(const strata::GgufModel& gm, int64_t context, const TauParams& tau,
+                                         const SparseCfg& sparse_cfg, std::string& err) {
+    return open_impl(&gm, nullptr, context, tau, sparse_cfg, err);
+}
+
+std::unique_ptr<GpuModel> GpuModel::open_native(const strata::inkling2native::NativeSource& ns, int64_t context,
+                                                const TauParams& tau, const SparseCfg& sparse_cfg, std::string& err) {
+    return open_impl(nullptr, &ns, context, tau, sparse_cfg, err);
 }
 
 bool GpuModel::prefill(const std::vector<int>& ids, std::vector<float>& logits) {
@@ -5145,7 +5336,7 @@ bool GpuModel::prefill(const std::vector<int>& ids, std::vector<float>& logits) 
     const int width = std::max(1, impl_->max_cols);
     std::vector<int32_t> buf;
     for (size_t at = 0; at < ids.size();) {
-        const int n = (int) std::min<size_t>((size_t) width, ids.size() - at);
+        const int n = (int) (std::min)((size_t) width, ids.size() - at);
         const bool want_logits = dump || (at + (size_t) n >= ids.size());
         buf.assign(ids.begin() + (long) at, ids.begin() + (long) (at + (size_t) n));
         impl_->forward(buf.data(), n, want_logits ? logits.data() : nullptr);

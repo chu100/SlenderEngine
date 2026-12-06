@@ -1296,7 +1296,7 @@ NvFp4Mat upload_bf16_as_nvfp4(const uint16_t* src_bf16, int n_out, int n_in, siz
     const size_t rb = (size_t) nb64 * 36;
     std::vector<uint8_t> packed((size_t) n_out * rb);
 
-    const unsigned nthr = std::min<unsigned>(16, std::max<unsigned>(1, std::thread::hardware_concurrency()));
+    const unsigned nthr = (std::min)(16u, (std::max)(1u, std::thread::hardware_concurrency()));
     std::vector<std::thread> threads;
     threads.reserve(nthr);
     for (unsigned t = 0; t < nthr; ++t) {
@@ -1550,14 +1550,31 @@ bool DsparkDrafter::open(const std::string& mtp_path,
         impl_->d_w_f  = upload_bf16_raw(wf.data(), wf.size(), vram_bytes_);
     }
 
-    // markov_w1 [200058, 256] BF16 in pinned mapped host RAM (0 MiB VRAM!)
+    // markov_w1 [200058, 256] BF16 in pinned mapped host RAM (0 MiB VRAM!), with safe VRAM fallback if WDDM refuses pin
     {
         const size_t w1_bytes = (size_t) N_VOCAB_UNPADDED * kDsRank * sizeof(uint16_t);
         (void) cudaSetDeviceFlags(cudaDeviceMapHost);
-        CK(cudaHostAlloc((void**) &impl_->h_markov_w1, w1_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
-        std::memcpy(impl_->h_markov_w1, p_w1, w1_bytes);
-        CK(cudaHostGetDevicePointer((void**) &impl_->d_markov_w1, impl_->h_markov_w1, 0));
-        host_bytes_ += w1_bytes;
+        void* hp = nullptr;
+        void* dp = nullptr;
+        if (cudaHostAlloc(&hp, w1_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            hp != nullptr && cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess && dp != nullptr) {
+            impl_->h_markov_w1 = static_cast<uint16_t*>(hp);
+            impl_->d_markov_w1 = static_cast<uint16_t*>(dp);
+            std::memcpy(impl_->h_markov_w1, p_w1, w1_bytes);
+            host_bytes_ += w1_bytes;
+        } else {
+            if (hp) cudaFreeHost(hp);
+            (void) cudaGetLastError();
+            if (cudaMalloc((void**) &impl_->d_markov_w1, w1_bytes) != cudaSuccess || impl_->d_markov_w1 == nullptr) {
+                (void) cudaGetLastError();
+                err = "DSpark: failed to allocate markov_w1 (" + std::to_string(w1_bytes >> 20) +
+                      " MiB) in pinned host RAM or VRAM";
+                close();
+                return false;
+            }
+            CK(cudaMemcpy(impl_->d_markov_w1, p_w1, w1_bytes, cudaMemcpyHostToDevice));
+            vram_bytes_ += w1_bytes;
+        }
     }
 
     // 3. 3 DFlare layers (`local_layer_ids = [0, 2]` window 1024, layer 1 full)
@@ -1566,7 +1583,7 @@ bool DsparkDrafter::open(const std::string& mtp_path,
     const bool tight_vram = (vram_total_init > 0 && vram_total_init <= (size_t) 9ULL * 1024 * 1024 * 1024);
 
     static constexpr bool kLocal[kDsLayers] = {true, false, true};
-    int kv_win = std::max<int>(max_ctx, 512);
+    int kv_win = (std::max)(max_ctx, 512);
     if (const char* ev = std::getenv("STRATA_INK2_DSPARK_KV_CAP")) {
         const int req = std::atoi(ev);
         if (req >= 256) kv_win = req;
@@ -1720,6 +1737,7 @@ void DsparkDrafter::close() {
     cf(impl_->d_fold_proxy_d2); cf(impl_->d_fold_proxy_codes); cf(impl_->d_fold_b);
     cf(impl_->d_base_approx); cf(impl_->d_lat_q);
     if (impl_->h_markov_w1) cudaFreeHost(impl_->h_markov_w1);
+    else if (impl_->d_markov_w1) cudaFree(impl_->d_markov_w1);
     for (int l = 0; l < kDsLayers; ++l) {
         Impl::Layer& L = impl_->layers[l];
         cf(L.attn_norm); cf(L.post_norm); cf(L.dflare_norm);
@@ -1757,7 +1775,7 @@ void DsparkDrafter::commit_context(const float* const taps[kDsTargets], int pos0
     cudaStream_t s = (cudaStream_t) stream;
     // Process in chunks of up to `kDsBlock` (8) tokens so `d_xq`/`d_k`/`d_v` scratch fits any prefill width!
     for (int off = 0; off < n_tokens; off += kDsBlock) {
-        const int m = std::min(kDsBlock, n_tokens - off);
+        const int m = (std::min)(kDsBlock, n_tokens - off);
         const float* t0 = taps[0] + (size_t) off * NE;
         const float* t1 = taps[1] + (size_t) off * NE;
         const float* t2 = taps[2] + (size_t) off * NE;
