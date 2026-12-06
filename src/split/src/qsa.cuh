@@ -216,7 +216,7 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ 
 constexpr int QSA_SEL_THREADS = 1024;
 __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __restrict__ scores, int* __restrict__ cells,
                                                                 int* __restrict__ n_cells, int max_pools, const int* pos0p,
-                                                                int card, LaneRows lr) {
+                                                                int card, int hshard, LaneRows lr) {
     const int t = blockIdx.x, tid = threadIdx.x, p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL, n_tail = (p + 1) % QSA_POOL;
     if (nv <= QSA_TOP) {
         if (tid == 0) n_cells[t] = -1;
@@ -309,7 +309,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
             const unsigned k = key[j];
             bool take = k > thr;
             if (k == thr) take = eq_before++ < (int) want;
-            own += take && kv_card(j) == card;
+            own += take && (hshard || kv_card(j) == card);
         }
     }
     __syncthreads();
@@ -329,9 +329,10 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
             const unsigned k = key[j];
             bool take = k > thr;
             if (k == thr) take = eq_before++ < (int) want;
-            if (take && kv_card(j) == card) {
+            if (take && (hshard || kv_card(j) == card)) {
+                const int lblk = hshard ? j : kv_local_block(j);
 #pragma unroll
-                for (int m = 0; m < QSA_POOL; ++m) row[out * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                for (int m = 0; m < QSA_POOL; ++m) row[out * QSA_POOL + m] = lblk * QSA_POOL + m;
                 ++out;
             }
         }
@@ -339,8 +340,10 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
     if (tid == QSA_SEL_THREADS - 1) {   // the last chunk's thread: `out` is the card's selected-block count
         int n = out * QSA_POOL;
         const int jt = p / QSA_POOL;   // the tail's block (incomplete)
-        if (kv_card(jt) == card)
-            for (int m = 0; m < n_tail; ++m) row[n++] = kv_local_block(jt) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
+        if (hshard || kv_card(jt) == card) {
+            const int ljt = hshard ? jt : kv_local_block(jt);
+            for (int m = 0; m < n_tail; ++m) row[n++] = ljt * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
+        }
         n_cells[t] = n;
     }
 }

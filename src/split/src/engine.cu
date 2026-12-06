@@ -255,7 +255,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qkvz = dalloc<float>((size_t) MAXT * (w.conv_ch() + w.nv() * HS));
         b->ab = dalloc<float>((size_t) MAXT * 2 * w.nv());
         b->gdn_scratch = dalloc<float>(gdn_scratch_floats(w.nv()));
-        b->qg = dalloc<float>((size_t) MAXT * NQH * 2 * HD);
+        b->qg = dalloc<float>((size_t) MAXT * (qsa_hshard() ? m.cards[c].nq : NQH) * 2 * HD);
         b->k = dalloc<float>((size_t) MAXT * NKVH * HD);
         b->v = dalloc<float>((size_t) MAXT * NKVH * HD);
         b->att = dalloc<float>((size_t) MAXT * w.nq * HD);
@@ -538,6 +538,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->pg.page = kvp_page(c);
         b->pg.rows = kvp_rows(c);
         b->pg.q8 = kv_q8();
+        b->pg.hshard = qsa_hshard() ? 1 : 0;
         const size_t kv_halves = kvp_rows_halves(c, kv_q8());
         for (int l = 0, slot = 0; l < NL; ++l)
             if (is_attn(l)) {
@@ -573,6 +574,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         }
         std::fprintf(stderr, "fnx: arena: the K/V pool's own %d pages (%d positions), up to %d (%d positions) by lending the slots of %s\n",
                      arena_base_, arena_base_ * KVP_POS, arena_cap_, arena_cap_ * KVP_POS, per.c_str());
+    }
+    if (qsa_hshard()) {
+        std::fprintf(stderr, "fnx: QSA Q-head sharding active (FNX_QSA_HSHARD=1: %d Q heads/card, replicated KV, 0 attention P2P merges)\n",
+                     m.cards[0].nq);
     }
     if (std::getenv("FNX_RING_TAG_START")) {
         const long long v = env_int("FNX_RING_TAG_START", 0);
@@ -1046,7 +1051,7 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
             b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
     }
     if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
-        L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
+        L.wq.n_out + L.wk.n_out + L.wv.n_out >= (FNX_QWEN4 ? 1 : 8192)) {   // q, k and v in one launch
         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
         const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
         float* const outs[3] = {b.qg, b.k, b.v};
@@ -1251,7 +1256,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                     else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
                 }
                 if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
-                    L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {
+                    L.wq.n_out + L.wk.n_out + L.wv.n_out >= (FNX_QWEN4 ? 1 : 8192)) {
                     const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
                     const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
                     float* const outs[3] = {b.qg, b.k, b.v};
@@ -1262,6 +1267,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                     dense(L.wv, b.xq, b.v, b, T);
                 }
                 const int mp = max_ctx_ / 4;
+                const int nq_run = b.pg.hshard ? w.nq : NQH;
                 for (int r = 0; r < T; ++r) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[r]];
                     KvPages pg = b.pg;   // the card's page size and rows, the lane's table
@@ -1269,7 +1275,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                     if (use_qsa)
                         qsa_index(b.qsa_y + (size_t) r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + (size_t) r * 512,
                                   LD.ctl, 1, eps, rope_of(LD.mrope), b.st);
-                    attn_prep_append(b.qg + (size_t) r * NQH * 2 * HD, b.k + (size_t) r * NKVH * HD, b.v + (size_t) r * NKVH * HD,
+                    attn_prep_append(b.qg + (size_t) r * nq_run * 2 * HD, b.k + (size_t) r * NKVH * HD, b.v + (size_t) r * NKVH * HD,
                                      L.q_norm, L.k_norm, b.kc[l], b.vc[l], pg, b.att_ring.card, 1, LD.ctl, eps, rope_of(LD.mrope), b.st);
                 }
                 // every row's selection and attention partials at once, each on its lane's position and pages
@@ -1354,7 +1360,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
                 }
                 if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
-                    L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {
+                    L.wq.n_out + L.wk.n_out + L.wv.n_out >= (FNX_QWEN4 ? 1 : 8192)) {
                     const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
                     const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
                     float* const outs[3] = {b.qg, b.k, b.v};
@@ -1365,6 +1371,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     dense(L.wv, b.xq, b.v, b, T);
                 }
                 const int mp = max_ctx_ / 4;
+                const int nq_run = b.pg.hshard ? w.nq : NQH;
                 for (int i = 0; i < nl; ++i) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
                     KvPages pg = b.pg;   // the card's page size and rows, the lane's table
@@ -1374,7 +1381,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     if (use_qsa)
                         qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + r * 512, LD.ctl, k, eps,
                                   rope_of(LD.mrope), b.st);
-                    attn_prep_append(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, b.v + r * NKVH * HD, L.q_norm, L.k_norm,
+                    attn_prep_append(b.qg + r * nq_run * 2 * HD, b.k + r * NKVH * HD, b.v + r * NKVH * HD, L.q_norm, L.k_norm,
                                      b.kc[l], b.vc[l], pg, b.att_ring.card, k, LD.ctl, eps, rope_of(LD.mrope), b.st);
                 }
                 const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
@@ -1575,7 +1582,7 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
             else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
         }
         if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
-            L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {
+            L.wq.n_out + L.wk.n_out + L.wv.n_out >= (FNX_QWEN4 ? 1 : 8192)) {
             const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
             const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
             float* const outs[3] = {b.qg, b.k, b.v};
@@ -1585,6 +1592,7 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
             dense(L.wk, b.xq, b.k, b, T);
             dense(L.wv, b.xq, b.v, b, T);
         }
+        const int nq_run = b.pg.hshard ? w.nq : NQH;
         for (int i = 0; i < nl; ++i) {
             const LaneDev& LD = b.lanes[(size_t) reqs[(size_t) i].lane];
             KvPages pg = b.pg;
@@ -1593,7 +1601,7 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
             const int k = reqs[(size_t) i].T;
             const int* lc = b.mtp_lctl + 2 * i;
             if (use_qsa) qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.mtp_ring, b.mtp_qsa_pooled, pg, b.qsa_q + r * 512, lc, k, eps, rope_of(LD.mrope), b.st);
-            attn_prep_append(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, b.v + r * NKVH * HD, L.q_norm, L.k_norm,
+            attn_prep_append(b.qg + r * nq_run * 2 * HD, b.k + r * NKVH * HD, b.v + r * NKVH * HD, L.q_norm, L.k_norm,
                              b.mtp_kc, b.mtp_vc, pg, b.att_ring.card, k, lc, eps, rope_of(LD.mrope), b.st);
         }
         const LaneRows lr{b.mtp_lane_rows, b.mtp_lane_rows + MAXT};

@@ -74,18 +74,26 @@ struct AiSmem {
     float mrow[16];
 };
 
+template <bool HSHARD = false>
 __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __restrict__ qg, const __half* __restrict__ kc, const __half* __restrict__ vc,
                                                               KvPages g, const int* __restrict__ pos0p, const int* __restrict__ cells,
                                                               const int* __restrict__ n_cells, int card, int C, int r0, float* __restrict__ part) {
     extern __shared__ __align__(16) unsigned char ai_raw[];
     AiSmem& S = *reinterpret_cast<AiSmem*>(ai_raw);
-    const int tq = r0 + blockIdx.x, kvh = blockIdx.y;
+    const int tq = r0 + blockIdx.x;
+    const int q0 = HSHARD ? card * ATT_OWN : 0;
+    const int nq_in = HSHARD ? ATT_OWN : NQH;
+    const int kv0 = HSHARD ? (q0 / ATT_QPK) : 0;
+    const int kvh = kv0 + blockIdx.y;
+    const int g0 = HSHARD ? max(q0, kvh * ATT_QPK) : (kvh * ATT_QPK);
+    const int g1 = HSHARD ? min(q0 + ATT_OWN, (kvh + 1) * ATT_QPK) : ((kvh + 1) * ATT_QPK);
+    const int h0 = g0 - q0, nh = g1 - g0;
     const int* list = cells && n_cells[tq] >= 0 ? cells + (size_t) tq * QSA_MAXSEL : nullptr;
-    const int n = list ? n_cells[tq] : kv_owned(*pos0p + tq, card);
+    const int n = list ? n_cells[tq] : (HSHARD ? (*pos0p + tq + 1) : kv_owned(*pos0p + tq, card));
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int gid = lane >> 2, tig = lane & 3;
     const int dim0 = warp * 64;
-    const float* q = qg + ((size_t) tq * NQH + (size_t) kvh * AI_G) * 2 * HD;
+    const float* q = qg + ((size_t) tq * nq_in + (size_t) h0) * 2 * HD;
     if (t < 16) {
         S.mrow[t] = -INFINITY;
         S.lsum[t] = 0.0f;
@@ -107,7 +115,7 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
 #pragma unroll
                 for (int kh = 0; kh < 2; ++kh) {
                     float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                    if (row < AI_G) v = *reinterpret_cast<const float4*>(q + (size_t) row * 2 * HD + dim0 + ks * 32 + kh * 16 + tig * 4);
+                    if (row < nh) v = *reinterpret_cast<const float4*>(q + (size_t) row * 2 * HD + dim0 + ks * 32 + kh * 16 + tig * 4);
                     x[rh][ks][kh][0] = v.x; x[rh][ks][kh][1] = v.y; x[rh][ks][kh][2] = v.z; x[rh][ks][kh][3] = v.w;
                     mx[rh] = fmaxf(mx[rh], fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
                 }
@@ -205,9 +213,11 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
                 sa[2] += ai_join3(ch[2], cl[2], cm[2]) * s0;
                 sa[3] += ai_join3(ch[3], cl[3], cm[3]) * s1;
             }
-            S.part[warp][gid][c] = sa[0] * qinv[0];
-            S.part[warp][gid][c + 1] = sa[1] * qinv[0];
-            if (gid + 8 < AI_G) {
+            if (gid < nh) {
+                S.part[warp][gid][c] = sa[0] * qinv[0];
+                S.part[warp][gid][c + 1] = sa[1] * qinv[0];
+            }
+            if (gid + 8 < nh) {
                 S.part[warp][gid + 8][c] = sa[2] * qinv[1];
                 S.part[warp][gid + 8][c + 1] = sa[3] * qinv[1];
             }
@@ -216,8 +226,8 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
         if (more) issue(rb_nxt, rs_nxt, 0);
         ai_commit();
         __syncthreads();
-        // online softmax over the four warps' sums (fixed order): rows 0..11, 8 threads a row
-        if (t < AI_G * 8) {
+        // online softmax over the four warps' sums (fixed order): rows 0..nh-1, 8 threads a row
+        if (t < nh * 8) {
             const int r = t >> 3, sub = t & 7;
             float x[4], mx = -INFINITY;
 #pragma unroll
@@ -263,7 +273,7 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
                     const int row = gid + (r & 1) * 8, cb = (r >> 1) * 16 + tig * 4;
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        a[r][e] = row < AI_G ? S.p[row][cb + e] * S.sc[warp][1][cb + e][gq] : 0.0f;
+                        a[r][e] = row < nh ? S.p[row][cb + e] * S.sc[warp][1][cb + e][gq] : 0.0f;
                         mx[r & 1] = fmaxf(mx[r & 1], a[r][e]);
                     }
                 }
@@ -331,35 +341,57 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
         cell_nn = cell_of((ci + 3) * AI_CH + lane);
     }
     __syncthreads();
-    // this card's partial for the heads of the KV head: acc, then the running max (natural log) and sum
+    if constexpr (HSHARD) {
+        // Q-head-sharded mode: write normalized, gated output directly into out ([C][ATT_OWN][HD])
+        const float inv0 = gid < nh ? (1.0f / S.lsum[gid]) : 0.0f;
+        const float inv1 = gid + 8 < nh ? (1.0f / S.lsum[gid + 8]) : 0.0f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {   // column 2 * tig is dimension 16 * tig + j, column 2 * tig + 1 dimension 16 * tig + 8 + j
-        const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
-        {
-            const int h = kvh * AI_G + gid, k = h / ATT_OWN, hl = h % ATT_OWN;
-            float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
-            dst[d0] = acc[j][0];
-            dst[d1] = acc[j][1];
+        for (int j = 0; j < 8; ++j) {
+            const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+            if (gid < nh) {
+                float* dst = part + ((size_t) tq * ATT_OWN + h0 + gid) * HD;
+                const float* gate = q + (size_t) gid * 2 * HD + HD;
+                dst[d0] = (acc[j][0] * inv0) * sigm(gate[d0]);
+                dst[d1] = (acc[j][1] * inv0) * sigm(gate[d1]);
+            }
+            if (gid + 8 < nh) {
+                float* dst = part + ((size_t) tq * ATT_OWN + h0 + gid + 8) * HD;
+                const float* gate = q + (size_t) (gid + 8) * 2 * HD + HD;
+                dst[d0] = (acc[j][2] * inv1) * sigm(gate[d0]);
+                dst[d1] = (acc[j][3] * inv1) * sigm(gate[d1]);
+            }
         }
-        if (gid + 8 < AI_G) {
-            const int h = kvh * AI_G + gid + 8, k = h / ATT_OWN, hl = h % ATT_OWN;
-            float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
-            dst[d0] = acc[j][2];
-            dst[d1] = acc[j][3];
+    } else {
+        // this card's partial for the heads of the KV head: acc, then the running max (natural log) and sum
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {   // column 2 * tig is dimension 16 * tig + j, column 2 * tig + 1 dimension 16 * tig + 8 + j
+            const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+            {
+                const int h = kvh * AI_G + gid, k = h / ATT_OWN, hl = h % ATT_OWN;
+                float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
+                dst[d0] = acc[j][0];
+                dst[d1] = acc[j][1];
+            }
+            if (gid + 8 < AI_G) {
+                const int h = kvh * AI_G + gid + 8, k = h / ATT_OWN, hl = h % ATT_OWN;
+                float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
+                dst[d0] = acc[j][2];
+                dst[d1] = acc[j][3];
+            }
         }
-    }
-    if (warp == 0 && tig == 0) {
-        {
-            const int h = kvh * AI_G + gid, k = h / ATT_OWN, hl = h % ATT_OWN;
-            float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
-            dst[HD] = S.mrow[gid] * 0.6931471805599453f;   // the running max is in log2 units; the merge takes natural logs
-            dst[HD + 1] = S.lsum[gid];
-        }
-        if (gid + 8 < AI_G) {
-            const int h = kvh * AI_G + gid + 8, k = h / ATT_OWN, hl = h % ATT_OWN;
-            float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
-            dst[HD] = S.mrow[gid + 8] * 0.6931471805599453f;
-            dst[HD + 1] = S.lsum[gid + 8];
+        if (warp == 0 && tig == 0) {
+            {
+                const int h = kvh * AI_G + gid, k = h / ATT_OWN, hl = h % ATT_OWN;
+                float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
+                dst[HD] = S.mrow[gid] * 0.6931471805599453f;   // the running max is in log2 units; the merge takes natural logs
+                dst[HD + 1] = S.lsum[gid];
+            }
+            if (gid + 8 < AI_G) {
+                const int h = kvh * AI_G + gid + 8, k = h / ATT_OWN, hl = h % ATT_OWN;
+                float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
+                dst[HD] = S.mrow[gid + 8] * 0.6931471805599453f;
+                dst[HD + 1] = S.lsum[gid + 8];
+            }
         }
     }
 }

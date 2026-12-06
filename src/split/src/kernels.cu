@@ -543,9 +543,10 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
     g = row_pages(g, lr, t);
     // the attended positions (local indices on this card): the selection's list, or every owned one up to the row's
     const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * QSA_MAXSEL : nullptr;
-    const int ctx = list ? n_cells[t] : kv_owned(row_pos(lr, pos0p, t), card);
+    const int ctx = list ? n_cells[t] : (g.hshard ? (row_pos(lr, pos0p, t) + 1) : kv_owned(row_pos(lr, pos0p, t), card));
     // the local q heads of KV head kv0 + kvl: global heads [(kv0 + kvl) * QPK, + QPK) within [q0, q0 + nq)
-    const int g0 = max(q0, (kv0 + kvl) * ATT_QPK), g1 = min(q0 + nq, (kv0 + kvl + 1) * ATT_QPK);
+    const int kvh = kv0 + kvl;
+    const int g0 = max(q0, kvh * ATT_QPK), g1 = min(q0 + nq, (kvh + 1) * ATT_QPK);
     const int h0 = g0 - q0, nh = g1 - g0;
     const int len = ((ctx + ATT_SPLITS - 1) / ATT_SPLITS + ATT_CH - 1) / ATT_CH * ATT_CH;
     const int p0 = s * len, p1 = min(ctx, p0 + len);
@@ -572,12 +573,12 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
         for (int pp = 0; pp < ATT_CH; ++pp) {
             const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
             if (g.q8) {
-                const size_t r = kvq_row(g, pos) + (size_t) kvl * HD + i, sc = kvq_scale(g, pos) + ((size_t) kvl * HD + i) / KV8_GROUP;
+                const size_t r = kvq_row(g, pos) + (size_t) kvh * HD + i, sc = kvq_scale(g, pos) + ((size_t) kvh * HD + i) / KV8_GROUP;
                 kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
                 vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
                 continue;
             }
-            const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + i;   // nkv == NKVH: a row holds both heads
+            const size_t r = kvp_row(g, pos) + (size_t) kvh * HD + i;   // nkv == NKVH: a row holds both heads
             kk[pp][i] = pp < np ? __half2float(kc[r]) : 0.f;
             vr[pp] = pp < np ? __half2float(vc[r]) : 0.f;
         }
@@ -644,6 +645,26 @@ __global__ void __launch_bounds__(HD) k_attn_local(const float* acc_in, const At
         o[HD] = mx;
         o[HD + 1] = z;
     }
+}
+
+// Q-head-sharded local split combine + sigmoid gate (FNX_QSA_HSHARD=1): combines ATT_SPLITS directly into
+// out[t][hl][i] for this card's ATT_OWN query heads with ZERO cross-card attention P2P exchange.
+__global__ void __launch_bounds__(HD) k_attn_local_gate(const float* acc_in, const AttPart* mz_in, const float* qg, float* out) {
+    const int hl = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const size_t base = ((size_t) t * ATT_OWN + hl) * ATT_SPLITS;
+    float mx = -INFINITY;
+#pragma unroll
+    for (int s = 0; s < ATT_SPLITS; ++s) mx = fmaxf(mx, mz_in[base + s].m);
+    float z = 0.f, acc = 0.f;
+#pragma unroll
+    for (int s = 0; s < ATT_SPLITS; ++s) {
+        const AttPart p = mz_in[base + s];
+        if (p.m == -INFINITY) continue;
+        const float w = __expf(p.m - mx);
+        z = fmaf(w, p.z, z);
+        acc = fmaf(w, acc_in[(base + s) * HD + i], acc);
+    }
+    out[((size_t) t * ATT_OWN + hl) * HD + i] = (acc / z) * sigm(qg[((size_t) t * ATT_OWN + hl) * 2 * HD + HD + i]);
 }
 
 // (m, z, a) merged with (m2, z2, a2): the softmax of the union of their positions
@@ -783,12 +804,21 @@ __device__ __forceinline__ unsigned peer_ld_acquire_u32(const unsigned* p) {
 #endif
 }
 
+inline int peer_hotspin_iters() {
+    static const int n = [] {
+        const long long v = env_int("FNX_PEER_HOTSPIN", FNX_QWEN4 ? 64 : 4);
+        if (v < 0) throw std::runtime_error("FNX_PEER_HOTSPIN: want >= 0, got " + std::to_string(v));
+        return (int) v;
+    }();
+    return n;
+}
+
 // One-hop attention merge v2 (CUDA PLX P2P): packs all ATT_OWN heads of row `t` into ONE block (<<<T, HD>>>),
 // pushing raw FP32 uint4 chunks at 100% thread utilization (on TP4 ATT_OWN=4: 4*64=256 threads = HD!) with
-// ONE __threadfence_system() + ONE st.release.sys doorbell per peer per row (4x fewer fences/doorbells).
+// parallel per-peer __threadfence_system() + st.release.sys doorbells and round-robin hot-spin bitmask wait.
 // 0-ULP bit-exact with k_att_merge_a2a.
 __global__ void __launch_bounds__(HD) k_att_merge_a2a_v2(AttRing r, const float* qg, const float* part, float* out, int T,
-                                                         const unsigned* tagp, int call) {
+                                                         const unsigned* tagp, int call, int hotspin) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int g = r.card, i = threadIdx.x, t = blockIdx.x;
     const int set = (int) (tag & 1u);
@@ -839,30 +869,32 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a_v2(AttRing r, const float*
         }
     }
 
-    // 2. Single block fence + release doorbell per peer, then wait for all NCARD-1 peers.
+    // 2. Single block fence + release doorbell per peer, then round-robin hot-spin bitmask wait for all NCARD-1 peers.
     __syncthreads();
     if (i == 0) {
         __threadfence_system();
 #pragma unroll
         for (int c = 0; c < NCARD; ++c) {
-            if (c == g) continue;
-            peer_st_release_u32(flag_ptr(r.peer_in[c], slot_of(g, c)), tag);
+            if (c != g) peer_st_release_u32(flag_ptr(r.peer_in[c], slot_of(g, c)), tag);
         }
         const long long t0 = clock64();
+        unsigned pending = ((1u << NCARD) - 1u) & ~(1u << g);
+        int spin = 0;
+        while (pending) {
 #pragma unroll
-        for (int src = 0; src < NCARD; ++src) {
-            if (src == g) continue;
-            const unsigned* fp = flag_ptr(r.in, slot_of(src, g));
-            int spin = 0;
-            while (peer_ld_acquire_u32(fp) != tag) {
-                if (clock64() - t0 > 4000000000LL) {
-                    atomicOr(r.err, 1u);
-                    break;
+            for (int src = 0; src < NCARD; ++src) {
+                if ((pending & (1u << src)) && peer_ld_acquire_u32(flag_ptr(r.in, slot_of(src, g))) == tag) {
+                    pending &= ~(1u << src);
                 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                if (++spin > 4) __nanosleep(32);
-#endif
             }
+            if (!pending) break;
+            if (clock64() - t0 > 4000000000LL) {
+                atomicOr(r.err, 1u);
+                break;
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            if (++spin > hotspin) __nanosleep(32);
+#endif
         }
     }
     __syncthreads();
@@ -1242,7 +1274,7 @@ __global__ void k_ring_a2a_push(Ring r, float* x, int T, const unsigned* tagp, i
 // + single per-row block __threadfence_system() + st.release.sys doorbell + ld.acquire.sys with __nanosleep(64).
 // Cuts wire traffic 2x (eliminates 32-bit per-pair tags), removes per-element system fences, and stays 0-ULP bit-exact.
 __global__ void __launch_bounds__(256)
-k_ring_a2a_push_v2(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
+k_ring_a2a_push_v2(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int g = r.card;
     const int t = blockIdx.x;
@@ -1300,7 +1332,7 @@ k_ring_a2a_push_v2(Ring r, float* x, int T, const unsigned* tagp, int call, Ring
         }
     }
 
-    // 2. Single block fence + release doorbell per peer, then wait on all peers' doorbells with backoff.
+    // 2. Single block fence + release doorbell per peer, then round-robin hot-spin bitmask wait on all peers' doorbells.
     __syncthreads();
     if (tid == 0) {
         __threadfence_system();
@@ -1309,19 +1341,23 @@ k_ring_a2a_push_v2(Ring r, float* x, int T, const unsigned* tagp, int call, Ring
             if (d != g) peer_st_release_u32(flag_ptr(r.peer_pk[d], g), tag);
         }
         const long long t0 = clock64();
+        unsigned pending = ((1u << NCARD) - 1u) & ~(1u << g);
+        int spin = 0;
+        while (pending) {
 #pragma unroll
-        for (int src = 0; src < NCARD; ++src) {
-            if (src == g) continue;
-            const unsigned* fp = flag_ptr(r.pk, src);
-            while (peer_ld_acquire_u32(fp) != tag) {
-                if (clock64() - t0 > 4000000000LL) {
-                    atomicOr(r.err, 1u);
-                    break;
+            for (int src = 0; src < NCARD; ++src) {
+                if ((pending & (1u << src)) && peer_ld_acquire_u32(flag_ptr(r.pk, src)) == tag) {
+                    pending &= ~(1u << src);
                 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                __nanosleep(64);
-#endif
             }
+            if (!pending) break;
+            if (clock64() - t0 > 4000000000LL) {
+                atomicOr(r.err, 1u);
+                break;
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            if (++spin > hotspin) __nanosleep(32);
+#endif
         }
     }
     __syncthreads();
@@ -1355,7 +1391,7 @@ k_ring_a2a_push_v2(Ring r, float* x, int T, const unsigned* tagp, int call, Ring
 // ONE __threadfence_system() + (NCARD-1) st.release.sys doorbells (3 instead of 15..24 on TP4!).
 // 0-ULP bit-exact with k_ring_a2a_push_v2.
 __global__ void __launch_bounds__(1024)
-k_ring_a2a_push_v2_1b(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
+k_ring_a2a_push_v2_1b(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int g = r.card;
     const int tid = threadIdx.x;
@@ -1414,7 +1450,7 @@ k_ring_a2a_push_v2_1b(Ring r, float* x, int T, const unsigned* tagp, int call, R
         }
     }
 
-    // Single __threadfence_system() + 1 release doorbell per peer for ALL T rows.
+    // Single __threadfence_system() + 1 release doorbell per peer for ALL T rows, then round-robin hot-spin bitmask wait.
     __syncthreads();
     if (tid == 0) {
         __threadfence_system();
@@ -1423,20 +1459,23 @@ k_ring_a2a_push_v2_1b(Ring r, float* x, int T, const unsigned* tagp, int call, R
             if (d != g) peer_st_release_u32(flag_ptr(r.peer_pk[d], g), tag);
         }
         const long long t0 = clock64();
+        unsigned pending = ((1u << NCARD) - 1u) & ~(1u << g);
+        int spin = 0;
+        while (pending) {
 #pragma unroll
-        for (int src = 0; src < NCARD; ++src) {
-            if (src == g) continue;
-            const unsigned* fp = flag_ptr(r.pk, src);
-            int spin = 0;
-            while (peer_ld_acquire_u32(fp) != tag) {
-                if (clock64() - t0 > 4000000000LL) {
-                    atomicOr(r.err, 1u);
-                    break;
+            for (int src = 0; src < NCARD; ++src) {
+                if ((pending & (1u << src)) && peer_ld_acquire_u32(flag_ptr(r.pk, src)) == tag) {
+                    pending &= ~(1u << src);
                 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                if (++spin > 4) __nanosleep(32);
-#endif
             }
+            if (!pending) break;
+            if (clock64() - t0 > 4000000000LL) {
+                atomicOr(r.err, 1u);
+                break;
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            if (++spin > hotspin) __nanosleep(32);
+#endif
         }
     }
     __syncthreads();
@@ -1603,18 +1642,34 @@ void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, 
 #if FNX_KPART == 3
 size_t hc_scratch_floats(int T) { return (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + (size_t) T * LR / 4 + (size_t) T * LR / 32 + 1; }
 
-// FNX_HC1=R: windows of up to R rows (at most 8) take k_hc's one-barrier form (default 3: kbench 1-2 us faster a read at
-// 1-3 rows, the same at 4-5, slower at 8). Read once; the engine reads it when made, so a bad value fails at start
+// FNX_HC_V2=1 (default on Qwen4 CUDA): 64-block 256-thread coalesced 128B uint4 Q8S hyper-connection kernel.
+// FNX_HC_V2=0 reverts to the legacy 32-block k_hc kernel for A/B parity testing.
+bool hc_v2_on() {
+#if FNX_QWEN4 && !FNX_HIP
+    static const bool on = env_int("FNX_HC_V2", 1) != 0;
+    return on;
+#else
+    return false;
+#endif
+}
+
+// FNX_HC1=R: windows of up to R rows (at most 8) take k_hc's one-barrier form (default 3 on Flash-Next; on Qwen4:
+// 2 with k_hc_v2 where 64 blocks make 2 hot-spin barriers cheaper past T=2, or 8 with legacy k_hc).
 int hc1_rows() {
     static const int rows = [] {
-        const long long r = env_int("FNX_HC1", FNX_QWEN4 ? 8 : 3);
+        const long long r = env_int("FNX_HC1", FNX_QWEN4 ? (hc_v2_on() ? 2 : 8) : 3);
         if (r < 0 || r > 8) throw std::runtime_error("FNX_HC1: 0 (off) .. 8 rows, got " + std::to_string(r));
         return (int) r;
     }();
     return rows;
 }
 
-int hc_blocks() { return H_BLOCKS; }
+int hc_blocks() {
+#if FNX_QWEN4 && !FNX_HIP
+    if (hc_v2_on()) return H2_BLOCKS;
+#endif
+    return H_BLOCKS;
+}
 
 // the read's grid on each card (0: hc_prepare not run there)
 constexpr int HC_MAXDEV = 64;
@@ -1640,8 +1695,22 @@ int hc_prepare(float* scratch, int cap) {
     const cudaError_t e = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     if (e != cudaSuccess) throw std::runtime_error(std::string("hc_prepare: SM count: ") + cudaGetErrorString(e));
     if (sms <= 0) throw std::runtime_error("hc_prepare: card " + std::to_string(dev) + " reports " + std::to_string(sms) + " SMs");
-    if (cap < 0 || cap > H_BLOCKS) throw std::runtime_error("hc_prepare: cap 1.." + std::to_string(H_BLOCKS) + " (0: none), got " + std::to_string(cap));
-    hc_grid_[dev] = std::min(sms, cap ? cap : H_BLOCKS);
+    const int max_blocks = hc_blocks();
+    if (cap < 0 || cap > max_blocks) throw std::runtime_error("hc_prepare: cap 1.." + std::to_string(max_blocks) + " (0: none), got " + std::to_string(cap));
+#if FNX_QWEN4 && !FNX_HIP
+    if (hc_v2_on()) {
+        int b0 = 1, b1 = 1, b2 = 1, b3 = 1;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b0, k_hc_v2<MAXT, false, false>, H2_DT, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b1, k_hc_v2<MAXT, false, true>, H2_DT, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b2, k_hc_v2<8, true, false>, H2_DT, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b3, k_hc_v2<8, true, true>, H2_DT, 0);
+        const int bpsm = std::max(1, std::min({b0, b1, b2, b3}));
+        hc_grid_[dev] = std::min(sms * bpsm, cap ? cap : H2_BLOCKS);
+    } else
+#endif
+    {
+        hc_grid_[dev] = std::min(sms, cap ? cap : H_BLOCKS);
+    }
 #if FNX_HIP
     // FNX_HC_GRID=n (screen): n blocks of the read resident at once instead of one per multiprocessor. An R9700 reports 32 (one per WGP of two CUs), so the 80 blocks of work
     // ran in 2-3 turns each; several blocks fit one WGP, and a barrier that waits too long sets err bit 4 rather than hang
@@ -1669,6 +1738,31 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
     cudaStream_t s = (cudaStream_t) st;
     const bool one = T <= hc1_rows();
     const int grid = hc_grid();
+#if FNX_QWEN4 && !FNX_HIP
+    if (hc_v2_on()) {
+        switch (T) {
+            case 1: hc_v2_launch<1>(a, s, one, grid); break;
+            case 2: hc_v2_launch<2>(a, s, one, grid); break;
+            case 3: hc_v2_launch<3>(a, s, one, grid); break;
+            case 4: hc_v2_launch<4>(a, s, one, grid); break;
+            case 5: hc_v2_launch<5>(a, s, one, grid); break;
+            case 6: hc_v2_launch<6>(a, s, one, grid); break;
+            case 7: hc_v2_launch<7>(a, s, one, grid); break;
+            case 8: hc_v2_launch<8>(a, s, one, grid); break;
+            case 9: hc_v2_launch<9>(a, s, one, grid); break;
+            case 10: hc_v2_launch<10>(a, s, one, grid); break;
+            case 11: hc_v2_launch<11>(a, s, one, grid); break;
+            case 12: hc_v2_launch<12>(a, s, one, grid); break;
+            case 13: hc_v2_launch<13>(a, s, one, grid); break;
+            case 14: hc_v2_launch<14>(a, s, one, grid); break;
+            case 15: hc_v2_launch<15>(a, s, one, grid); break;
+            case 16: hc_v2_launch<16>(a, s, one, grid); break;
+            default: throw std::runtime_error("hc_read: T out of range");
+        }
+        ck_launch("hc_read_v2");
+        return;
+    }
+#endif
     switch (T) {
         case 1: hc_launch<1>(a, s, one, grid); break;
         case 2: hc_launch<2>(a, s, one, grid); break;
@@ -1772,7 +1866,7 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float*
     const __half* pl = reinterpret_cast<const __half*>(pooled);
     k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
                                                                                                          pos0, T);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, g.hshard, LaneRows{});
     ck_launch("qsa_select");
 }
 
@@ -1788,7 +1882,7 @@ void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, 
     }
     const __half* pl = reinterpret_cast<const __half*>(pooled);
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, nullptr, lr);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr);
+    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, g.hshard, lr);
     ck_launch("qsa_select_lanes");
 }
 int qsa_rows() { return QSA_ROWS; }
@@ -1837,14 +1931,14 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
         return;
     }
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, g.hshard, LaneRows{});
     ck_launch("qsa");
 }
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
 size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
 int attn_rows() { return ATT_ROWS; }
-int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
+int kv_rows_per_card(int n_ctx) { return qsa_hshard() ? (n_ctx + 4) : ((n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4); }
 
 void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag,
           int call, const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells) {
@@ -1856,12 +1950,20 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     const __half* kc = reinterpret_cast<const __half*>(kc16);
     const __half* vc = reinterpret_cast<const __half*>(vc16);
     cudaStream_t s = (cudaStream_t) st;
+    if (g.hshard) {
+        const int q0 = ar.card * ATT_OWN, kv0 = q0 / ATT_QPK, nkv = ((q0 + ATT_OWN - 1) / ATT_QPK) - kv0 + 1;
+        k_attn_part<<<dim3(ATT_SPLITS, T, nkv), HD, 0, s>>>(qg, kc, vc, g, acc, mz, ATT_OWN, q0, nkv, kv0, pos0, cells, n_cells, ar.card,
+                                                            LaneRows{});
+        k_attn_local_gate<<<dim3(ATT_OWN, T), HD, 0, s>>>(acc, mz, qg, out);
+        ck_launch("attn (hshard)");
+        return;
+    }
     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
     if (ar.onehop) {
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
         static const bool peer_v2 = env_int("FNX_PEER_V2", 1) != 0;
-        if (ar.peer && peer_v2) k_att_merge_a2a_v2<<<T, HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+        if (ar.peer && peer_v2) k_att_merge_a2a_v2<<<T, HD, 0, s>>>(ar, qg, part, out, T, tag, call, peer_hotspin_iters());
         else k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
 #else
         k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
@@ -1875,6 +1977,14 @@ void attn_part_lanes(const float* qg, const uint16_t* kc16, const uint16_t* vc16
     if (T > ATT_ROWS) throw std::runtime_error("attn: more rows than its buffers hold");
     if (!lr.pos || !lr.pt) throw std::runtime_error("attn_part_lanes: no lane rows");
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
+    if (g.hshard) {
+        const int q0 = card * ATT_OWN, kv0 = q0 / ATT_QPK, nkv = ((q0 + ATT_OWN - 1) / ATT_QPK) - kv0 + 1;
+        k_attn_part<<<dim3(ATT_SPLITS, T, nkv), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
+                                                                           reinterpret_cast<const __half*>(vc16), g, scratch, mz, ATT_OWN, q0,
+                                                                           nkv, kv0, nullptr, cells, n_cells, card, lr);
+        ck_launch("attn lanes (hshard)");
+        return;
+    }
     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
                                                                        reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
                                                                        NKVH, 0, nullptr, cells, n_cells, card, lr);
@@ -1886,11 +1996,16 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
+    if (qsa_hshard()) {
+        k_attn_local_gate<<<dim3(ATT_OWN, T), HD, 0, s>>>(scratch, mz, qg, out);
+        ck_launch("attn finish (hshard)");
+        return;
+    }
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
     if (ar.onehop) {
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
         static const bool peer_v2 = env_int("FNX_PEER_V2", 1) != 0;
-        if (ar.peer && peer_v2) k_att_merge_a2a_v2<<<T, HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+        if (ar.peer && peer_v2) k_att_merge_a2a_v2<<<T, HD, 0, s>>>(ar, qg, part, out, T, tag, call, peer_hotspin_iters());
         else k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
 #else
         k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
@@ -1913,20 +2028,48 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
         int dev = 0;
         cudaGetDevice(&dev);
         if (dev >= 0 && dev < 64 && !attr[dev]) {
-            cudaFuncSetAttribute(k_pf_attn_i8, cudaFuncAttributePreferredSharedMemoryCarveout, 100);   // three blocks an SM
+            cudaFuncSetAttribute(k_pf_attn_i8<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);   // three blocks an SM
             cudaGetLastError();
             attr[dev] = true;
         }
-        k_pf_attn_i8<<<dim3(T, NKVH), AI_THREADS, sizeof(AiSmem), (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0,
-                                                                                       cells, n_cells, card, C, r0, part);
+        k_pf_attn_i8<false><<<dim3(T, NKVH), AI_THREADS, sizeof(AiSmem), (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0,
+                                                                                              cells, n_cells, card, C, r0, part);
         ck_launch("attn_prompt (int8)");
         return;
     }
 #endif
-    k_pf_attn<<<dim3(T, NKVH), AP_THREADS, AP_SMEM, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
-                                                                         reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,
-                                                                         card, C, r0, part);
+    k_pf_attn<false><<<dim3(T, NKVH), AP_THREADS, AP_SMEM, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
+                                                                                reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,
+                                                                                card, C, r0, part);
     ck_launch("attn_prompt");
+}
+
+void attn_prompt_local(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
+                       const int* n_cells, int card, int C, int r0, int T, float* out, void* st) {
+    if (T == 0) return;
+    const int q0 = card * ATT_OWN, kv0 = q0 / ATT_QPK, nkv = ((q0 + ATT_OWN - 1) / ATT_QPK) - kv0 + 1;
+#if !FNX_HIP && FNX_ARCH >= 80
+    static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
+    const bool i8 = i8_env >= 0 ? i8_env != 0 : attn_i8_default();
+    if (i8 && g.q8) {
+        static bool attr_l[64] = {};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 64 && !attr_l[dev]) {
+            cudaFuncSetAttribute(k_pf_attn_i8<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaGetLastError();
+            attr_l[dev] = true;
+        }
+        k_pf_attn_i8<true><<<dim3(T, nkv), AI_THREADS, sizeof(AiSmem), (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0,
+                                                                                            cells, n_cells, card, C, r0, out);
+        ck_launch("attn_prompt_local (int8)");
+        return;
+    }
+#endif
+    k_pf_attn<true><<<dim3(T, nkv), AP_THREADS, AP_SMEM, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
+                                                                              reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,
+                                                                              card, C, r0, out);
+    ck_launch("attn_prompt_local");
 }
 
 void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st) {
@@ -2081,11 +2224,12 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
         static const bool peer_v2 = env_int("FNX_PEER_V2", 1) != 0;
         if (peer_v2) {
+            const int hs = peer_hotspin_iters();
             if (T <= 8) {
                 const int nth = std::min(1024, T * 256);
-                k_ring_a2a_push_v2_1b<<<1, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+                k_ring_a2a_push_v2_1b<<<1, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
             } else {
-                k_ring_a2a_push_v2<<<T, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+                k_ring_a2a_push_v2<<<T, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
             }
             ck_launch("ring_sum (one hop, peer push v2)");
             return;
@@ -2178,8 +2322,8 @@ namespace {
 // row t (block y) of the window, if its position's block is this card's: both KV heads to the local index
 __global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* vc, KvPages g, int card, const int* pos0p) {
     const int t = blockIdx.y, p = *pos0p + t, j = p / 4;
-    if (kv_card(j) != card) return;
-    const int r = kv_local_block(j) * 4 + p % 4;
+    if (!g.hshard && kv_card(j) != card) return;
+    const int r = g.hshard ? p : (kv_local_block(j) * 4 + p % 4);
     if (g.q8) {
         // a warp's 32 elements are one group: d = max |x| / 127, q = round(x / d) (llama.cpp's q8_0)
         static_assert(KV8_GROUP == 32, "a group per warp");
@@ -2209,13 +2353,14 @@ __global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* 
 __global__ void __launch_bounds__(HD) k_attn_prep_append(float* qg, float* k, const float* v, const float* qn, const float* kn, __half* kc,
                                                          __half* vc, KvPages g, int card, const int* pos0p, float eps, Rope base) {
     const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x, p = *pos0p + t, j = p / 4;
+    const int nq = g.hshard ? ATT_OWN : NQH;
     __shared__ float sh[32];
-    if (h < NQH) {
-        norm_rope(qg + ((size_t) t * NQH + h) * 2 * HD, qn, p, eps, base, sh);
+    if (h < nq) {
+        norm_rope(qg + ((size_t) t * nq + h) * 2 * HD, qn, p, eps, base, sh);
         return;
     }
-    const bool is_k = h < NQH + NKVH;
-    const int kh = h - NQH - (is_k ? 0 : NKVH), e = kh * HD + i;
+    const bool is_k = h < nq + NKVH;
+    const int kh = h - nq - (is_k ? 0 : NKVH), e = kh * HD + i;
     float x;
     if (is_k) {
         float* kr = k + ((size_t) t * NKVH + kh) * HD;
@@ -2225,8 +2370,8 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append(float* qg, float* k, co
     } else {
         x = v[(size_t) t * NKVH * HD + e];
     }
-    if (kv_card(j) != card) return;
-    const int r = kv_local_block(j) * 4 + p % 4;
+    if (!g.hshard && kv_card(j) != card) return;
+    const int r = g.hshard ? p : (kv_local_block(j) * 4 + p % 4);
     __half* cache = is_k ? kc : vc;
     if (g.q8) {
         static_assert(KV8_GROUP == 32 && HD % 32 == 0, "a group per warp");
@@ -2388,6 +2533,18 @@ bool kv_q8() {
     }();
     return q8;
 }
+bool qsa_hshard() {
+    static const bool on = [] {
+        // Opt-in (FNX_QSA_HSHARD=1) on Qwen4 TP4: wins on short context (<= 8K, -0.66 ms/rd) by sharding wq 4x and
+        // removing attention P2P merges, but replicates all KV positions (+1.1 GiB/card at 163K) and doubles per-card
+        // QSA attention reads past 2K (NKVH=2 < NCARD=4). Default-OFF keeps 50K-163K prefill, decode, and VRAM optimal.
+        const long long v = env_int("FNX_QSA_HSHARD", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_QSA_HSHARD: 0 or 1, got " + std::to_string(v));
+        if (v && (NQH % NCARD != 0)) throw std::runtime_error("FNX_QSA_HSHARD requires NQH divisible by NCARD");
+        return v != 0;
+    }();
+    return on;
+}
 void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st) {
     k_kv_append<<<dim3(1, T), 256, 0, (cudaStream_t) st>>>(k, v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card,
                                                            pos0);
@@ -2395,8 +2552,9 @@ void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const
 }
 void attn_prep_append(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
                       const KvPages& g, int card, int T, const int* pos0, float eps, Rope base, void* st) {
-    k_attn_prep_append<<<dim3(NQH + 2 * NKVH, T), HD, 0, (cudaStream_t) st>>>(qg, k, v, q_norm, k_norm, reinterpret_cast<__half*>(kc),
-                                                                          reinterpret_cast<__half*>(vc), g, card, pos0, eps, base);
+    const int nq = g.hshard ? ATT_OWN : NQH;
+    k_attn_prep_append<<<dim3(nq + 2 * NKVH, T), HD, 0, (cudaStream_t) st>>>(qg, k, v, q_norm, k_norm, reinterpret_cast<__half*>(kc),
+                                                                             reinterpret_cast<__half*>(vc), g, card, pos0, eps, base);
     ck_launch("attn_prep_append");
 }
 }  // namespace fnx
@@ -2863,8 +3021,13 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     // rows per warp: four for big matrices (activation loads shared by more rows), one when that leaves few blocks. The
     // segmented variant only for its one use, q/k/v (8192 rows and more): fewer kernels to compile
     if constexpr (SEG) {
+#if FNX_QWEN4
+        if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        else q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+#else
         if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
         q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+#endif
     } else {
 #if FNX_27B
         // up to 4 rows by the window (the 27B's windows, bin/s27_run S27_BENCH=1: 1 row 19.4 -> 18.3 ms, 4 rows

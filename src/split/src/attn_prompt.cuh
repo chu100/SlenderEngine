@@ -18,6 +18,7 @@ static_assert(ATT_QPK <= 16, "a KV head's query heads in one 16-row tile");
 static_assert(AP_THREADS / 32 * 2 * 16 == HD, "eight warps of two 16-column O tiles");
 static_assert(AP_THREADS / 32 * APC <= AP_LDF && APC % 16 == 0, "the S partials of a tile side by side in st");
 
+template <bool HSHARD = false>
 __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict__ qg, const __half* __restrict__ kc,
                                                         const __half* __restrict__ vc, KvPages g, const int* __restrict__ pos0p,
                                                         const int* __restrict__ cells, const int* __restrict__ n_cells, int card,
@@ -31,13 +32,20 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
     float* sm = st + 16 * AP_LDF;                               // [16]: running max
     float* sz = sm + 16;                                        // [16]: running sum
     float* ssc = sz + 16;                                       // [16]: this tile's rescale
-    const int t = r0 + blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, warp = tid >> 5;
+    const int t = r0 + blockIdx.x, tid = threadIdx.x, warp = tid >> 5;
+    const int q0 = HSHARD ? card * ATT_OWN : 0;
+    const int nq_in = HSHARD ? ATT_OWN : NQH;
+    const int kv0 = HSHARD ? (q0 / ATT_QPK) : 0;
+    const int kvh = kv0 + blockIdx.y;
+    const int g0 = HSHARD ? max(q0, kvh * ATT_QPK) : (kvh * ATT_QPK);
+    const int g1 = HSHARD ? min(q0 + ATT_OWN, (kvh + 1) * ATT_QPK) : ((kvh + 1) * ATT_QPK);
+    const int h0 = g0 - q0, nh = g1 - g0;
     const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * QSA_MAXSEL : nullptr;
-    const int ctx = list ? n_cells[t] : kv_owned(*pos0p + t, card);
-    // q rows (heads kvh * QPK + j) as f16; rows past QPK are zero
+    const int ctx = list ? n_cells[t] : (HSHARD ? (*pos0p + t + 1) : kv_owned(*pos0p + t, card));
+    // q rows (local heads h0 .. h0 + nh - 1 of this KV head) as f16; rows past nh are zero
     for (int e = tid; e < 16 * HD; e += AP_THREADS) {
         const int r = e / HD, d = e % HD;
-        const float x = r < ATT_QPK ? qg[((size_t) t * NQH + kvh * ATT_QPK + r) * 2 * HD + d] : 0.f;
+        const float x = r < nh ? qg[((size_t) t * nq_in + h0 + r) * 2 * HD + d] : 0.f;
         qh[r * AP_LD + d] = __float2half_rn(x);
     }
     if (tid < 16) {
@@ -174,14 +182,25 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
         for (int j = 0; j < 16; ++j) o[j] = fmaf(o[j], sc, st[orow * AP_LDF + ocol + 16 * j]);
     }
     __syncthreads();
-    if (orow < ATT_QPK) {
-        const int h = kvh * ATT_QPK + orow, k = h / ATT_OWN, hl = h % ATT_OWN;
-        float* dst = part + (((size_t) k * C + t) * ATT_OWN + hl) * AP_W;
+    if (orow < nh) {
+        if constexpr (HSHARD) {
+            const float inv_z = 1.0f / sz[orow];
+            const float* gate = qg + ((size_t) t * ATT_OWN + h0 + orow) * 2 * HD + HD;
+            float* dst = part + ((size_t) t * ATT_OWN + h0 + orow) * HD;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) dst[ocol + 16 * j] = o[j];
-        if (ocol == 0) {
-            dst[HD] = sm[orow];
-            dst[HD + 1] = sz[orow];
+            for (int j = 0; j < 16; ++j) {
+                const int d = ocol + 16 * j;
+                dst[d] = (o[j] * inv_z) * sigm(gate[d]);
+            }
+        } else {
+            const int h = kvh * ATT_QPK + orow, k = h / ATT_OWN, hl = h % ATT_OWN;
+            float* dst = part + (((size_t) k * C + t) * ATT_OWN + hl) * AP_W;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) dst[ocol + 16 * j] = o[j];
+            if (ocol == 0) {
+                dst[HD] = sm[orow];
+                dst[HD + 1] = sz[orow];
+            }
         }
     }
 }

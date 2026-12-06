@@ -351,6 +351,14 @@ void Engine::warm_graphs() {
     }
     if (mtp_)
         for (int T = 1; T <= MAXT; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
+#if FNX_DF2
+    if (df2_) {
+        std::string err;
+        std::fprintf(stderr, "fnx: warm: dflash2 graphs ...\n");
+        if (!df2_->prepare(err)) throw std::runtime_error("warm_graphs: dflash2 prepare: " + err);
+        std::fprintf(stderr, "fnx: warm: dflash2 graphs done\n");
+    }
+#endif
     for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes

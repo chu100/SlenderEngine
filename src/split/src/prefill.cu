@@ -841,7 +841,8 @@ void Engine::pf_seq_reset(unsigned start) {
 #if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
         if (p.a2a_flag) ckc(cudaMemset(p.a2a_flag, 0, NCARD * sizeof(unsigned)), "small-chunk sum flags");
 #endif
-        for (unsigned* f : p.aflags) ckc(cudaMemset(f, 0, ATT_FLAG_ROWS * ATT_PIECES_MAX * sizeof(unsigned)), "attention exchange flags");
+        for (unsigned* f : p.aflags)
+            if (f) ckc(cudaMemset(f, 0, ATT_FLAG_ROWS * ATT_PIECES_MAX * sizeof(unsigned)), "attention exchange flags");
         if (p.hcs) {
             for (unsigned* f : p.hg_flags) std::memset(f, 0, 8 * sizeof(unsigned));
             std::memset(p.rg_flags, 0, 16 * sizeof(unsigned));
@@ -894,8 +895,10 @@ void Engine::prefill_alloc() {
             p->shh = a.take<__half>((size_t) pf_c_ * ffs);
             p->h16 = a.take<uint16_t>((size_t) pf_c_ * TOPK * ffs);
         };
+        const bool hshard = qsa_hshard();
+        const int nq_run = hshard ? w.nq : NQH;
         auto attn_set = [&](Arena& a) {
-            p->qg = a.take<float>((size_t) pf_c_ * NQH * 2 * HD);
+            p->qg = a.take<float>((size_t) pf_c_ * nq_run * 2 * HD);
             p->k = a.take<float>((size_t) pf_c_ * NKVH * HD);
             p->v = a.take<float>((size_t) pf_c_ * NKVH * HD);
             p->att = a.take<float>((size_t) pf_c_ * w.nq * HD);
@@ -911,7 +914,7 @@ void Engine::prefill_alloc() {
                 p->qsa_pf_rows = (int) v;
             }
             p->scores = a.take<float>((size_t) std::max(attn_rows(), p->qsa_pf_rows) * (max_ctx_ / 4));
-            p->apart[0] = a.take<float>(NCARD * attn_prompt_block_floats(pf_c_));
+            if (!hshard) p->apart[0] = a.take<float>(NCARD * attn_prompt_block_floats(pf_c_));
         };
         auto rec_set = [&](Arena& a) {
             p->qkvz = a.take<float>((size_t) pf_c_ * rs_qkvz);
@@ -945,7 +948,7 @@ void Engine::prefill_alloc() {
             else ple_set(a);
         }
         auto from_big = [&](size_t floats) { return big.fits(floats * sizeof(float)) ? big.take<float>(floats) : palloc<float>(floats); };
-        p->up32 = from_big(std::max<size_t>((size_t) pf_c_ * D, (size_t) pf_c_ * NQH * 2 * HD / 2 + 16));
+        p->up32 = from_big(std::max<size_t>((size_t) pf_c_ * D, (size_t) pf_c_ * nq_run * 2 * HD / 2 + 16));
         p->xf = pf_compact ? reinterpret_cast<float*>(region) : from_big((size_t) pf_c_ * D);
         p->bo_a = from_big((size_t) pf_c_ * N);
         p->widx = from_big((size_t) qsa_rows() * N);
@@ -1034,10 +1037,12 @@ void Engine::prefill_alloc() {
         }
 #endif
         p->attn_dec = env_flag("FNX_PF_ATTN_DEC");
-        p->apart[1] = palloc<float>(NCARD * attn_prompt_block_floats(pf_c_));   // set 0 is in the attention phase's region
-        for (int s = 0; s < 2; ++s) {
-            p->arecv[s] = hpalloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
-            p->aflags[s] = hpalloc<unsigned>(ATT_FLAG_ROWS * ATT_PIECES_MAX);   // [slot][piece]
+        if (!hshard) {
+            p->apart[1] = palloc<float>(NCARD * attn_prompt_block_floats(pf_c_));   // set 0 is in the attention phase's region
+            for (int s = 0; s < 2; ++s) {
+                p->arecv[s] = hpalloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
+                p->aflags[s] = hpalloc<unsigned>(ATT_FLAG_ROWS * ATT_PIECES_MAX);   // [slot][piece]
+            }
         }
         if (const char* ap = std::getenv("FNX_PF_ATT_PIECES")) {
             char* end = nullptr;
@@ -1057,9 +1062,9 @@ void Engine::prefill_alloc() {
 #if FNX_HIP
         // HIP: the copy-engine receive is opt-in (FNX_PF_DMA=1, see r.dma above: a DMA read of a peer's host stores was not always complete on gfx1201), so the attention
         // partials' copy is opt-in too: FNX_PFX_ATTN_DMA=1 turns it on
-        p->attn_dma = env_int("FNX_PFX_ATTN_DMA", 0) != 0;
+        p->attn_dma = !hshard && env_int("FNX_PFX_ATTN_DMA", 0) != 0;
 #else
-        p->attn_dma = env_int("FNX_PFX_ATTN_DMA", 1) != 0;   // on by default (3.3-5.6% on 32K and 62.9K IQ3_S prompts, bit-identical logits); FNX_PFX_ATTN_DMA=0 turns it off
+        p->attn_dma = !hshard && env_int("FNX_PFX_ATTN_DMA", 1) != 0;   // on by default (3.3-5.6% on 32K and 62.9K IQ3_S prompts, bit-identical logits); FNX_PFX_ATTN_DMA=0 turns it off
 #endif
         if (p->attn_dma) {
             for (int s2 = 0; s2 < 2; ++s2) {
@@ -1513,7 +1518,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     }
                     wg(rs_qkvz, N, p.qkvz, rs_qkvz);
                     wg(N, w.nv() * HS, p.bo_a, N);
-                    wg(NQH * 2 * HD, N, p.qg, NQH * 2 * HD);
+                    const int nq_run = b.pg.hshard ? w.nq : NQH;
+                    wg(nq_run * 2 * HD, N, p.qg, nq_run * 2 * HD);
                     wg(NKVH * HD, N, p.k, NKVH * HD);
                     wg(N, w.nq * HD, p.bo_a, N);
                     wg(2 * ffs, N, p.shg, 2 * ffs);
@@ -1749,10 +1755,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 } else {
                     finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
-                    pf_dense(p, L.wq.s, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s);
+                    const int nq_run = b.pg.hshard ? w.nq : NQH;
+                    pf_dense(p, L.wq.s, nq_run * 2 * HD, N, p.mixed, C, p.qg, nq_run * 2 * HD, s);
                     pf_dense_xh(p, L.wk.s, NKVH * HD, N, C, p.k, NKVH * HD, s);
                     pf_dense_xh(p, L.wv.s, NKVH * HD, N, C, p.v, NKVH * HD, s);
-                    attn_prep(p.qg, p.k, L.q_norm, L.k_norm, NQH, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
+                    attn_prep(p.qg, p.k, L.q_norm, L.k_norm, nq_run, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
                     kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
                     // the indexer: bf16 projections as f32 (llama.cpp's choice past 8 rows on a V100)
                     k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
@@ -1768,15 +1775,18 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
                                    p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
                         if (!p.attn_dec) continue;
-                        attn(p.qg + (size_t) r0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
+                        attn(p.qg + (size_t) r0 * nq_run * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
                              (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
                              p.ncells + r0);
                     }
-                    if (!p.attn_dec && p.overlap) {
+                    if (!p.attn_dec && p.overlap && !b.pg.hshard) {
                         pf_attn_start(p, b, b.kc[l], b.vc[l], c, C, j & 1, s);   // merged by finish_att
                         p.att_pend = j, p.att_pend_rows = C;
                     } else {
-                        if (!p.attn_dec) pf_attention(p, b, b.kc[l], b.vc[l], c, C, s);
+                        if (!p.attn_dec) {
+                            if (b.pg.hshard) attn_prompt_local(p.qg, b.kc[l], b.vc[l], b.pg, p.ctl, p.cells, p.ncells, c, C, 0, C, p.att, s);
+                            else pf_attention(p, b, b.kc[l], b.vc[l], c, C, s);
+                        }
                         pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s);
                     }
                 }
@@ -1785,7 +1795,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
                 if (p.ring_sm) ring_sum(p.ring, p.bo_a, C, (const unsigned*) (p.ctl + 1), 2 * l, b.st);
                 else if (p.overlap) {
-                    if (!is_attn(l) || p.attn_dec) ring_async(c, b, p, p.bo_a, nullptr, j, p.ev_ra[j], C, hs && l >= PLE_LAYER);   // else finish_att's
+                    if (!is_attn(l) || p.attn_dec || b.pg.hshard) ring_async(c, b, p, p.bo_a, nullptr, j, p.ev_ra[j], C, hs && l >= PLE_LAYER);   // else finish_att's
                 } else pf_ring(p, c, p.bo_a, C, nullptr, b.ring.err, b.st);
             });
         }

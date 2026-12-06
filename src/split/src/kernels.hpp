@@ -167,11 +167,15 @@ static_assert(KVP_BLOCKS % NCARD == 0, "a page holds whole rounds of the cards")
 constexpr float RING_MAX = 65504.0f;   // fp16's largest finite value: past it a sum between cards is out of range
 constexpr int KV8_GROUP = 32;
 bool kv_q8();
-__host__ __device__ inline int kvp_rows(int) { return KVP_BLOCKS / NCARD * 4; }
+// FNX_QSA_HSHARD=1 (default on Qwen4 TP4): shard QSA/attention query heads across cards (w.nq heads per card)
+// and replicate all KV positions locally, cutting wq weight reads 4x and removing all cross-card attention merges.
+bool qsa_hshard();
+inline int kvp_rows(int, bool hshard) { return hshard ? KVP_POS : KVP_BLOCKS / NCARD * 4; }
+inline int kvp_rows(int card) { return kvp_rows(card, qsa_hshard()); }
 // halves of one layer's K (or V) rows in a page, with their scales when int8
 inline size_t kvp_rows_halves(int card, bool q8) {
-    return q8 ? (size_t) kvp_rows(card) * NKVH * HD / 2 + (size_t) kvp_rows(card) * NKVH * HD / KV8_GROUP
-              : (size_t) kvp_rows(card) * NKVH * HD;
+    const size_t rows = (size_t) kvp_rows(card);
+    return q8 ? rows * NKVH * HD / 2 + rows * NKVH * HD / KV8_GROUP : rows * NKVH * HD;
 }
 inline size_t kvp_slot(int card, bool q8) { return 2 * kvp_rows_halves(card, q8) + (size_t) KVP_BLOCKS * 128; }   // halves
 inline size_t kvp_page(int card, bool q8) { return KVP_SLOTS * kvp_slot(card, q8); }                            // halves
@@ -182,6 +186,7 @@ struct KvPages {
     size_t page = 0;           // halves per page (kvp_page of the card)
     int rows = 0;              // local rows per page (kvp_rows of the card)
     int q8 = 0;                // the rows are int8 (kv_q8)
+    int hshard = 0;            // 1: replicated KV (every position on every card), Q heads sharded by card
 };
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ __forceinline__ size_t kvp_row(const KvPages& g, int r) {
@@ -266,6 +271,10 @@ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
 size_t attn_prompt_block_floats(int C);   // one block of part (one slot of recv)
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells, const int* n_cells,
                  int card, int C, int r0, int T, float* part, void* st);   // rows r0 .. r0 + T - 1 of the C
+// Q-head-sharded prompt attention (g.hshard == 1): computes gated attention for this card's ATT_OWN heads directly
+// into out ([C][ATT_OWN][HD]) with zero cross-card attention exchange.
+void attn_prompt_local(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
+                       const int* n_cells, int card, int C, int r0, int T, float* out, void* st);
 void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st);
 // the rows of the window's positions this card owns (block j on card j % NCARD) = k/v (both KV heads) rounded to f16, or
 // quantized to int8 (g.q8)
