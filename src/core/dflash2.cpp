@@ -1305,7 +1305,7 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const 
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, cs, xq, xd);
             stamp("gemm:kp");
-            df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs, tag_, d_meta_ + 18, HD_, kv_fp16_);
+            df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs, l == 0 ? tag_ : nullptr, d_meta_ + 18, HD_, kv_fp16_);
             stamp("df2_kv_ring");
             if (fork_) cudaEventRecord(ev_ctx_[l], cs);   // layer l's keys and values are in the ring
         }
@@ -1979,9 +1979,9 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         while (l < lim && h[(size_t) l] == ids[l]) ++l;
         return l;
     };
-    if (!log_on_) {   // the pre-log rule: a history that does not cover the resumed prefix starts the ring over
+    if (!log_on_) {   // the pre-log rule: a history that does not cover the resumed prefix (or a fresh resume==0 request) starts the ring over
         const int64_t lcp = lcp_of(cur_.hist);
-        const bool stale = ring_hi_ > lcp && lcp < resume;
+        const bool stale = ring_hi_ > lcp && (lcp < resume || resume == 0);
         if (stale) { ++epoch_; ring_hi_ = 0; }
         if (cold) *cold = stale;
         cur_.hist.assign(ids, ids + resume);
@@ -2015,6 +2015,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         stash_push(std::move(copy));
     }
     if ((int64_t) cur_.hist.size() > resume) { cur_.hist.resize((size_t) resume); cur_.truncate(resume); }
+    if (resume == 0 && ring_hi_ > 0) invalidate_ring();
     if (!covered) cur_.hist.assign(ids, ids + resume);
     // the window the first draft reads, below `resume` (the prompt's own taps cover [resume, n)): every slot that does not hold its row is rebuilt from the log
     int64_t rebuilt = 0, missing = 0;
@@ -2122,7 +2123,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                         const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
                         gemm({kp.c_str(), vp.c_str()}, {cb->kc, cb->vc}, m, cs_, cb->xqc, cb->xdc);
                         kernels::df2_kv_ring(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), cb->pos, cb->rt,
-                                             kring_[l], vring_[l], kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18, HD_, kv_fp16_);
+                                             kring_[l], vring_[l], kRing, m, NKV_, eps_, cs_, l == 0 ? tag_ : nullptr, d_meta_ + 18, HD_, kv_fp16_);
                     }
                     for (int i = 0; i < m; ++i)
                         slot_pos_[(size_t) ((pos0 + r0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + r0 + i);

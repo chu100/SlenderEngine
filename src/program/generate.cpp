@@ -751,6 +751,7 @@ struct Options {
     int64_t bench_tg = 0;             // --bench-tg N: synthetic generation benchmark length
     bool mtp_max_t_given = false;     // tracks explicit --mtp-max-t for missing-`--mtp` warning
     bool greedy = true;
+    bool deterministic = false;       // --deterministic: disable async/adaptive/split-K nondeterminism for bit-exact repeatability
     uint64_t seed = 0;
     int top_k = 20;
     float top_p = 0.95f;
@@ -1282,6 +1283,7 @@ void usage() {
                  "  --yarn-ext-factor F --yarn-attn-factor F --yarn-beta-fast F --yarn-beta-slow F\n"
                  "                       YaRN's knobs; defaults: -1 (auto: 1 for yarn), 1, 32, 1\n"
                  "  --greedy             argmax (the default)\n"
+                 "  --deterministic      disable async/adaptive heuristics and split-K atomics for bit-exact repeatability\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
@@ -3816,6 +3818,7 @@ int main(int argc, char** argv) {
         else if (a == "--yarn-beta-fast") o.yarn_beta_fast = std::atof(next("--yarn-beta-fast"));
         else if (a == "--yarn-beta-slow") o.yarn_beta_slow = std::atof(next("--yarn-beta-slow"));
         else if (a == "--greedy") o.greedy = true;
+        else if (a == "--deterministic") o.deterministic = true;
         else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
@@ -4323,6 +4326,33 @@ int main(int argc, char** argv) {
         return n > 0 ? n : 0;
     }();
     strata::core::set_primary_device(primary_device);
+    if (!o.deterministic) {
+        if (const char* d = std::getenv("STRATA_DETERMINISTIC"); d != nullptr && d[0] != '\0' && std::atoi(d) != 0)
+            o.deterministic = true;
+    }
+    if (o.deterministic) {
+        auto force_env = [](const char* name, const char* val) {
+#if defined(_WIN32)
+            _putenv_s(name, val);
+#else
+            setenv(name, val, 1);
+#endif
+        };
+        force_env("STRATA_DETERMINISTIC", "1");
+        force_env("STRATA_ADAPT_ASYNC", "0");
+        force_env("STRATA_ADAPT_FETCH", "0");
+        force_env("STRATA_PCIE_BALANCE", "0");
+        force_env("STRATA_Q8TC_SPLITK", "0");
+        force_env("STRATA_PREFILL_CPU_SHARE", "0");
+        force_env("STRATA_IQ_MT_MIN", "1");
+        o.adapt_async = 0;
+        o.adapt_async_given = 0;
+        if (!o.adapt_every_given) { o.adapt_every = 0; o.adapt_every_given = true; }
+        if (o.pcie_frac < 0.0) o.pcie_frac = 0.0;
+        std::fprintf(stderr, "strata: --deterministic active (adapt_every=%d, adapt_async=0, adapt_fetch=0, "
+                             "pcie_frac=%.2f, pcie_balance=0, pcie_auto=off, prefill_cpu=0, q8tc_splitk=0)\n",
+                     o.adapt_every, o.pcie_frac);
+    }
     auto set_env_if_unset = [](const char* name, const char* val) {
         const char* cur = std::getenv(name);
         if (cur != nullptr && cur[0] != '\0') return;
@@ -5588,7 +5618,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s); the canonical pack "
                                  "starts at pcie_frac %.2f and refines it from the CPU pool's speed\n", bw, bursts.c_str(), base);
 #if !defined(STRATA_USE_HIP)
-            o.pcie_frac_auto = o.layer_split.empty();
+            o.pcie_frac_auto = !o.deterministic && o.layer_split.empty();
             o.pcie_probe_gbps = bw;
 #endif
         } else if (bw > 0.0) {
@@ -5598,7 +5628,7 @@ int main(int argc, char** argv) {
             // 0.1.43: split opt-in + gfx12 default-on (decode_defaults_arch_ok).  Other HIP parts: STRATA_PCIE_FRAC_DEFAULT=auto
             // turns the refinement on (pcie_auto_fork_arch_ok); the pool timings and miss counts it reads are engine-generic.
             // STRATA_PCIE_FRAC_DEFAULT=old keeps the start-up rule everywhere.
-            o.pcie_frac_auto = (o.layer_split.empty() || pcie_auto_split_ok()) && !pf_old &&
+            o.pcie_frac_auto = !o.deterministic && (o.layer_split.empty() || pcie_auto_split_ok()) && !pf_old &&
                                (decode_defaults_arch_ok() || pcie_auto_fork_arch_ok());
             o.pcie_probe_gbps = bw;
         } else {

@@ -108,6 +108,8 @@ inline bool single_stage_enabled() {
 
 inline bool splitk_enabled() {
     static const bool on = [] {
+        if (const char* d = std::getenv("STRATA_DETERMINISTIC"); d != nullptr && d[0] != '\0' && std::atoi(d) != 0)
+            return false;
         const char* v = std::getenv("STRATA_Q8TC_SPLITK");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
