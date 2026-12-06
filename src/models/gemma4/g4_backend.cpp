@@ -93,9 +93,8 @@ std::string find_sibling_mmproj(const std::string& model_path) {
 }
 
 std::string arg(int argc, char** argv, const char* name) {
-    for (int i = 1; i + 1 < argc; ++i)
-        if (std::strcmp(argv[i], name) == 0) return argv[i + 1];
-    return {};
+    // Last-wins so CLI overrides --config (merged before CLI flags by merge_config_argv).
+    return strata::runtime::flag_value(argc, argv, name);
 }
 
 Cli parse(int argc, char** argv) {
@@ -116,7 +115,7 @@ Cli parse(int argc, char** argv) {
         c.reserve_mib = std::atoi(rm.c_str());
         c.reserve_explicit = true;
     }
-    c.kv_derive = arg(argc, argv, "--kv-keys").empty();
+    c.kv_derive = !strata::runtime::has_flag(argc, argv, "--kv-keys");
     // ---- G1b-2: the tier, the profile and the two fast lanes.  Same names g4_run and g4_test_parity take, so a run
     // that was measured on the tool is reproduced through `strata` without a translation table.  These are switches
     // (no value), read with has_flag: `arg()` would need a following argument and would miss one at the end of a line.
@@ -155,9 +154,20 @@ Cli parse(int argc, char** argv) {
         } else if (a == "--attn" && i + 1 < argc) {
             c.attn = argv[++i];
         } else if (a == "--fast") {
-            c.fast = true;
-            c.fast_experts_only = false;
-            c.fast_dense_fp32 = false;
+            const char* legacy = std::getenv("STRATA_G4_LEGACY_DP4A_DENSE");
+            if (legacy != nullptr && legacy[0] != '\0' && std::strcmp(legacy, "0") != 0) {
+                std::fprintf(stderr,
+                             "g4: warning: --fast with STRATA_G4_LEGACY_DP4A_DENSE=1 enables legacy dp4a dense path "
+                             "(disables CUDA Graphs, TC prefill, bp_head, and MTP).\n");
+                c.fast = true;
+                c.fast_experts_only = false;
+                c.fast_dense_fp32 = false;
+            } else {
+                std::fprintf(stderr,
+                             "g4: warning: --fast is deprecated and ignored (full speed — CUDA Graphs, TC prefill, "
+                             "bit-plane head, and MTP — is already ON by default; legacy --fast disabled those paths "
+                             "and degraded quality). Set STRATA_G4_LEGACY_DP4A_DENSE=1 only for legacy debugging.\n");
+            }
         } else if (a == "--fast-experts") {
             c.fast = false;
             c.fast_experts_only = true;

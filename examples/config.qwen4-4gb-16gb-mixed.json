@@ -1,0 +1,28 @@
+{
+  "//": "SlenderEngine Qwen4-35B-A3B 4 GB VRAM / 16 GB RAM preset (Mixed 40% Hot UD-Q4_K_M + 60% Cold GSQ-RCO IQ2_S + DFlash2 Q4_0, lazy 16K-chunked 262K int8 KV).",
+  "//hardware": "Targets 4 GB GPUs (GTX 1650 sm_75, RTX 3050 4 GB sm_86) with 16 GB system RAM. Delivers 3.7x lower KL vs pure IQ2_S at ~2.21-2.23 GiB engine VRAM and ~9.5 GiB RAM.",
+  "//pack": "python3 tools/iq_pack.py --gguf models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --cold-gguf models/Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf --hot-profile data/expert-profile-qwen4-40x256.bin --hot-frac 0.40 --out pack/qwen4-4gb-mixed --compat-bf16",
+  "//dflash2": "python3 tools/dflash2_pack.py models/RadixArk/Qwen4-35B-A3B-Dflash2 pack/qwen4-dflash2-q4_0.pack --q4_0 --q4_0-selector",
+  "//usage": "slenderengine --config examples/config.qwen4-4gb-16gb-mixed.json --bench-pp 512 --bench-tg 128",
+  "//webui": "To serve the Web UI & OpenAI API on port 8095, use serve/server.py (slenderengine --serve is only the stdin/stdout engine worker; see docs/SERVING_AND_WEBUI.md).",
+
+  "pack": "pack/qwen4-4gb-mixed",
+  "native": "models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "expert-cache": "auto",
+  "expert-profile": "data/expert-profile-qwen4-40x256.bin",
+  "resident-experts": true,
+  "ram-keep-gib": 3,
+  "ple-io": "direct",
+  "max-context": 262144,
+  "kv": "int8",
+  "kv-resident": 4096,
+  "gdn-state": "bf16",
+  "prefill": "256",
+  "no-prefill-borrow": true,
+  "draft": "dflash2",
+  "draft-pack": "pack/qwen4-dflash2-q4_0.pack",
+  "draft-fallback": "none",
+  "spec": 4,
+  "draft-conf": 0.5,
+  "gpu": "0"
+}

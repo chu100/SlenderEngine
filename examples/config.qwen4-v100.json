@@ -1,0 +1,25 @@
+{
+  "//": "SlenderEngine Qwen4-35B-A3B Tesla V100 (sm_70 Volta, 16 GB or 32 GB HBM2) preset.",
+  "//build": "REQUIRES CUDA Toolkit 12.8 (CUDA 13 dropped sm_70): cmake --preset cuda-sm70-volta && cmake --build --preset cuda-sm70-volta --target strata",
+  "//pack": "python3 tools/iq_pack.py --gguf models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --out pack/qwen4-ud-q4km --compat-bf16",
+  "//usage": "slenderengine --config examples/config.qwen4-v100.json --bench-pp 512 --bench-tg 128",
+  "//notes": "All 19 Volta sm_70 optimizations (WMMA grouped MoE, WMMA chunked GDN, m8n8k4 prompt attention, SIMT select, q80_screen, LFUSE, ADAPT_FETCH=2 on 16 GB V100) are default-ON with zero env vars required. On 32 GB V100 you can switch to Q8_0 or enable --batch 4 --batch-mtp.",
+
+  "pack": "pack/qwen4-ud-q4km",
+  "native": "models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "expert-cache": "auto",
+  "expert-profile": "data/expert-profile-qwen4-40x256.bin",
+  "resident-experts": true,
+  "ram-keep-gib": 4,
+  "ple-io": "direct",
+  "max-context": 262144,
+  "kv": "int8",
+  "gdn-state": "auto",
+  "prefill": "auto",
+  "mtp": "models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "mtp-q4": "head",
+  "mtp-draft-vocab": "en",
+  "spec": 4,
+  "spec-min-p": 0.5,
+  "gpu": "0"
+}

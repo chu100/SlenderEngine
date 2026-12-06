@@ -23,9 +23,9 @@ endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
-if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
-  add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+if(MSVC)
+  add_compile_options($<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Zi>)
+  add_link_options($<$<CONFIG:Release>:/DEBUG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 endif()
 
 # The prebuilt release (setup.py downloads it, so users need no compiler): ggml's CPU backend for any AVX2 CPU
@@ -249,9 +249,9 @@ elseif(STRATA_ENABLE_CUDA)
   option(STRATA_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
   if(_strata_cuda_arch_defaulted)
     # a recommendation, not a refusal: the release engine is built for 75;86;89;120, a hand build names its card
-    message(WARNING "Strata: CMAKE_CUDA_ARCHITECTURES was not set, so this build is for ${CMAKE_CUDA_ARCHITECTURES} only (sm_120 = RTX 50). For another "
-                    "card pass it: -DCMAKE_CUDA_ARCHITECTURES=native (the GPUs in this PC), 75 (RTX 20), 86 (RTX 30), "
-                    "89 (RTX 40), or a list like \"86;120\".")
+    message(WARNING "Strata: CMAKE_CUDA_ARCHITECTURES was not set, so this build defaults to ${CMAKE_CUDA_ARCHITECTURES} (sm_120 = RTX 50). "
+                    "For your GPU, use a CMake preset (e.g. `cmake --preset cuda-native`, `cuda-sm75`, `cuda-sm86`, `cuda-sm89`, `cuda-sm120`, `cuda-sm70-volta`) "
+                    "or pass -DCMAKE_CUDA_ARCHITECTURES=native | 70 (V100, CUDA 12.8) | 75 (RTX 20 / GTX 16) | 86 (RTX 30) | 89 (RTX 40) | 120a (RTX 50).")
   endif()
   set(_strata_has_sm70 OFF)
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
@@ -310,6 +310,11 @@ elseif(STRATA_ENABLE_HIP)
   set(_strata_gpu_runtime_target strata_hip_runtime)
   set(_strata_gpu_blas_target ${STRATA_HIP_BLAS_TARGETS})
   set(_strata_gpu_include_directories ${STRATA_HIP_COMPAT_INCLUDE_DIR})
+else()
+  message(WARNING
+    "Strata: configuring CPU/artifact-only build (STRATA_ENABLE_CUDA=OFF and STRATA_ENABLE_HIP=OFF) — "
+    "the GPU `slenderengine` binary will NOT be built. To build with CUDA, run `cmake --preset cuda-native` "
+    "(or pass -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native); for AMD ROCm/HIP pass -DSTRATA_ENABLE_HIP=ON.")
 endif()
 
 # Warnings live on an INTERFACE target the project's own code links, NOT in add_compile_options: applied
@@ -1157,10 +1162,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # MR-7b.2 P3b: the pinned layers' CPU AVX2/FMA expert pool.  AVX2 + FMA + F16C are what ink2_cpu_moe.cpp's row dots
   # use, and the pool is behind cpu_moe_have_avx2() so an older CPU takes the PCIe staging path instead.  No
   # --use_fast_math here either: its tanhf/expf are the ones the CUDA kernels' are compared against.
-  if(MSVC)
-    set_source_files_properties(src/models/inkling2/ink2_cpu_moe.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-  else()
-    set_source_files_properties(src/models/inkling2/ink2_cpu_moe.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  if(STRATA_CPU_X86 AND NOT STRATA_ISA_FLOOR)
+    if(MSVC)
+      set_source_files_properties(src/models/inkling2/ink2_cpu_moe.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+      set_source_files_properties(src/models/inkling2/ink2_cpu_moe.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    endif()
   endif()
   # MR-7b: how a spilled (pinned-arena) routed expert is served - PCIe staging vs UVA in-place vs the same bytes'
   # H2D rate - on the real card, at one token and eight experts.  A benchmark, not a test: it allocates its own arena

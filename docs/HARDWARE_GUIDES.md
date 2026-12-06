@@ -1,0 +1,248 @@
+# SlenderEngine Hardware Guides
+
+Complete copy-paste build, pack, and run recipes for every supported NVIDIA hardware tier (plus AMD ROCm/HIP pointers).
+
+All example configs referenced below are validated against `src/runtime/cli.cpp` and live in [`examples/`](../examples/). For Web UI & OpenAI API serving on port `8095`, see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md).
+
+---
+
+## 4 GB VRAM / 16 GB RAM (GTX 1650 / RTX 3050 4 GB)
+
+SlenderEngine includes a dedicated **automatic low-VRAM profile** (`low_vram_profile`) that activates automatically whenever total VRAM is `<= 4.5 GiB` (or free VRAM is `<= 3.0 GiB` at start — opt out with `STRATA_LOW_VRAM_PROFILE=0`):
+
+- Automatically sets `STRATA_DEQUANT_SIDE=0`, `STRATA_KV_STAGE=0`, `STRATA_PREFILL_LAYER_MAJOR=0`, `--gdn-state bf16`, `--prefill 256` with `--no-prefill-borrow`, and `--kv-resident 4096`.
+- Uses **lazy 16K-chunked host KV allocation** (`0.63 GiB` RAM at 50K / `1.10 GiB` at 100K vs `2.58 GiB` upfront) and **FP16 `idx_pooled`** (`-160 MiB` VRAM at 262K) + UVA host RoPE (`-64 MiB`), keeping `output.weight` resident in VRAM.
+- Scales Windows RAM safety headroom smoothly to `clamp(total_ram * 0.20, 2.0 GiB, 8.0 GiB)` (`~3.2 GiB` on 16 GB RAM instead of `8 GiB`).
+- Pair with **DFlash2 Q4_0** (`~380 MiB` VRAM total) instead of the larger MTP layer!
+
+### 1. Build for GTX 1650 (`sm_75`) or RTX 3050 4 GB (`sm_86`)
+
+```bash
+# GTX 1650 4 GB (sm_75, Linux)
+cmake --preset cuda-sm75 && cmake --build --preset cuda-sm75 --target strata
+
+# GTX 1650 4 GB (sm_75, Windows — inside "x64 Native Tools Command Prompt for VS 2022")
+cmake --preset win-msvc-cuda-sm75 && cmake --build --preset win-msvc-cuda-sm75 --target strata
+
+# RTX 3050 4 GB (sm_86, Linux or Windows)
+cmake --preset cuda-sm86 && cmake --build --preset cuda-sm86 --target strata
+```
+
+### 2. Option A — Qwen4-35B-A3B GSQ-RCO `IQ2_S` + DFlash2 Q4_0 (`~2.21 GiB` engine VRAM, `~9.39 GiB` RAM, 0% NVMe)
+
+```bash
+# Pack Qwen4 IQ2_S metadata/tokenizer (experts remain in-place in the GGUF)
+python3 tools/iq_pack.py \
+  --gguf models/Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf \
+  --out pack/qwen4-iq2s --compat-bf16
+
+# Pack compact DFlash2 Q4_0 (~380 MiB VRAM)
+python3 tools/dflash2_pack.py \
+  models/RadixArk/Qwen4-35B-A3B-Dflash2 \
+  pack/qwen4-dflash2-q4_0.pack \
+  --q4_0 --q4_0-selector
+
+# Run using the 4 GB / 16 GB IQ2_S preset (262K lazy --kv int8)
+slenderengine --config examples/config.qwen4-4gb-16gb-iq2s.json \
+  --bench-pp 512 --bench-tg 128
+```
+
+### 3. Option B — Qwen4-35B-A3B Mixed 40% Hot `UD-Q4_K_M` + 60% Cold `IQ2_S` (v6) + DFlash2 Q4_0
+
+Delivers **3.7× lower KL** vs pure `IQ2_S` (`0.0150` vs `0.0556`, TF Top-1 `95.8%`, Top-5 `100%`) at `2.21–2.23 GiB` engine VRAM and `~9.5 GiB` RAM:
+
+```bash
+# Build single-pack per-expert mixed quant v6
+python3 tools/iq_pack.py \
+  --gguf models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --cold-gguf models/Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf \
+  --hot-profile data/expert-profile-qwen4-40x256.bin \
+  --hot-frac 0.40 \
+  --out pack/qwen4-4gb-mixed --compat-bf16
+
+# Run using the 4 GB / 16 GB Mixed preset
+slenderengine --config examples/config.qwen4-4gb-16gb-mixed.json \
+  --bench-pp 512 --bench-tg 128
+```
+
+### 4. Option C — MiniCPM5-15B-A2.5B (`Q4_K_M` / `IQ4_XS`) on 4 GB GTX 1650
+
+MiniCPM-5 supports all 25 GGML quant types and has a dedicated GTX 1650 `sm_75` non-Tensor-Core SIMT path:
+
+```bash
+slenderengine --model models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
+  --ctx 16384 --vram-budget 3.0 --drafter auto --spec 4 \
+  --bench-pp 512 --bench-tg 128
+```
+
+> **Windows 16 GB RAM tip:** Close heavy browsers/games and run `powershell -ExecutionPolicy Bypass -File tools\windows\prep_ram.ps1` before launch to reclaim standby RAM.
+
+---
+
+## 8–10 GB VRAM (RTX 4060 / RTX 3080 10 GB / RTX 20-Series)
+
+### 1. Build
+
+```bash
+cmake --preset cuda-sm89 && cmake --build --preset cuda-sm89 --target strata   # RTX 4060 / 4060 Ti 8 GB
+cmake --preset cuda-sm86 && cmake --build --preset cuda-sm86 --target strata   # RTX 3060 Ti / 3070 / 3080 10 GB
+cmake --preset cuda-sm75 && cmake --build --preset cuda-sm75 --target strata   # RTX 2060 / 2070 / 2080 8 GB
+```
+
+### 2. Qwen4-35B-A3B (`UD-Q4_K_M`, 128K `--kv int8` w/ 20K VRAM window)
+
+```bash
+python3 tools/iq_pack.py \
+  --gguf models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --out pack/qwen4-ud-q4km --compat-bf16
+
+slenderengine --config examples/config.qwen4-8gb-128k.json \
+  --pack pack/qwen4-ud-q4km \
+  --native models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --mtp models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --bench-pp 512 --bench-tg 128
+```
+
+### 3. Inkling-2-Mini & MiniCPM5-15B on 8–10 GB
+
+```bash
+# Inkling-2-Mini (use --vram-budget 5.0 on 8 GB, 7.0 on 10 GB)
+slenderengine --model models/inkling2-mini-native \
+  --ctx 32768 --kv q8_0 --sparse-kv --sparse-topk 16384 \
+  --vram-budget 5.0 --drafter auto --spec 8 --bench-pp 512 --bench-tg 128
+
+# MiniCPM5-15B (Q4_K_M or Q6_K fits comfortably)
+slenderengine --model models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
+  --ctx 32768 --vram-budget auto --drafter auto --spec 8 --bench-pp 512 --bench-tg 128
+```
+
+---
+
+## 12–16 GB VRAM (RTX 4070 Ti / RTX 5060 Ti / RTX 3060 12 GB)
+
+### 1. Build
+
+```bash
+cmake --preset cuda-sm120 && cmake --build --preset cuda-sm120 --target strata  # RTX 5060 Ti 16 GB / 5080 (CUDA 13.0+)
+cmake --preset cuda-sm89  && cmake --build --preset cuda-sm89  --target strata  # RTX 4070 Ti 12 GB / 4080 16 GB
+cmake --preset cuda-sm86  && cmake --build --preset cuda-sm86  --target strata  # RTX 3060 12 GB / 3090
+```
+
+### 2. Copy-Paste Recipes Across All 5 Models
+
+```bash
+# Qwen4-35B-A3B (12–16 GB preset; add --ple-gguf if using separate Unsloth engram shard)
+slenderengine --config examples/config.qwen4-12gb-16gb.json \
+  --pack pack/qwen4-ud-q4km \
+  --model models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --mtp models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --bench-pp 512 --bench-tg 128
+
+# Gemma 4 26B-A4B (64K ctx + Q8_0 Assistant MTP + 0-MiB-at-rest Vision)
+slenderengine --model models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf \
+  --mtp models/mtp-gemma-4-26B-A4B-it-Q8_0.gguf \
+  --mmproj models/mmproj-F16.gguf \
+  --ctx 65536 --kv q8_0 --reserve-mib 1024 --bench-pp 512 --bench-tg 128
+
+# Qwen3.6-35B-A3B (262K on 12 GB GPU + 32 GB RAM — set STRATA_Q36_KV_RAM=1!)
+STRATA_Q36_KV_RAM=1 slenderengine --model models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
+  --ctx 262144 --kv q8_0 --mtp 2 --vram-budget auto --bench-pp 512 --bench-tg 128
+
+# Inkling-2-Mini (NVFP4 dir or GGUF; use --vram-budget 9.0 on 12 GB, auto on 16 GB)
+slenderengine --model models/inkling2-mini-native \
+  --ctx 262144 --kv q8_0 --sparse-kv --sparse-topk 16384 \
+  --vram-budget auto --drafter auto --spec 8 --bench-pp 512 --bench-tg 128
+
+# MiniCPM5-15B-A2.5B (Pure Q8_0 + DSpark)
+slenderengine --model models/MiniCPM5-15B-A2.5B-Q8_0.gguf \
+  --ctx 32768 --vram-budget auto --drafter auto --spec 8 --bench-pp 512 --bench-tg 128
+```
+
+---
+
+## RTX 20-Series & GTX 16xx (`sm_75` Turing)
+
+SlenderEngine provides first-class `sm_75` Turing support across all 5 model families:
+
+- **RTX 20-series** (RTX 2060/2070/2080/2080 Ti, T4): Automatically enables Turing FP16 Tensor-Core GEMM, GDN chunking, QSA prompt attention, and Gemma 4 / Qwen4 fast paths.
+- **GTX 16xx** (GTX 1650 / 1660 / 1660 Ti — Turing without Tensor Cores): Runtime device detection automatically guards Tensor-Core kernels and routes safely to SIMT fast paths with zero crashes or illegal-instruction errors.
+
+```bash
+# Build
+cmake --preset cuda-sm75 && cmake --build --preset cuda-sm75 --target strata
+# (Windows: cmake --preset win-msvc-cuda-sm75 && cmake --build --preset win-msvc-cuda-sm75 --target strata)
+
+# Run Qwen4 on RTX 2060/2070/2080 (8 GB) or RTX 2080 Ti (11 GB)
+slenderengine --config examples/config.qwen4-rtx20.json \
+  --pack pack/qwen4-ud-q4km \
+  --native models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --mtp models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --bench-pp 512 --bench-tg 128
+```
+
+For **GTX 1650 4 GB**, follow the [4 GB VRAM / 16 GB RAM](#4-gb-vram--16-gb-ram-gtx-1650--rtx-3050-4-gb) section above.
+
+---
+
+## Tesla V100 (`sm_70` Volta — CUDA 12.8 Required)
+
+> [!IMPORTANT]
+> **CUDA Toolkit 12.8 is REQUIRED for Tesla V100 (`sm_70`).**
+> NVIDIA CUDA 13.0+ dropped `sm_70` code generation (configuring with CUDA 13 fails with `compute_70` unsupported). Install CUDA 12.8 and put `/usr/local/cuda-12.8/bin` first on `PATH` (or pass `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc`).
+
+Volta (`sm_70`) is **first-class** in SlenderEngine (`STRATA_SM70_BUILT=1` is set automatically — you do **NOT** need `-DSTRATA_EXPERIMENTAL_SM60=ON`!). All 19 verified Volta optimizations are **default-ON** with zero manual environment variables:
+
+- Volta FP16→FP32 WMMA grouped MoE (`STRATA_PF_WMMA=1`)
+- Volta WMMA chunked GDN (`HV=32` CH=32 and `HV=48` CH=64)
+- Volta `mma.m8n8k4` QSA prompt attention + `STRATA_SELECT_SIMT=2`
+- `q80_screen` 2-bit LM-head screener, `LFUSE`, `FUSE_HEAD_GR`, `QFUSE_HC`, and `STRATA_ADAPT_FETCH=2` on `<= 17 GiB` V100 16 GB
+
+```bash
+# Build with CUDA 12.8
+export PATH=/usr/local/cuda-12.8/bin:$PATH
+cmake --preset cuda-sm70-volta && cmake --build --preset cuda-sm70-volta --target strata
+
+# Or manual CMake:
+# cmake -S . -B build/sm70 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+#       -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 \
+#       -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc
+
+# Run Qwen4 on V100 16 GB or 32 GB
+slenderengine --config examples/config.qwen4-v100.json \
+  --pack pack/qwen4-ud-q4km \
+  --native models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --mtp models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --bench-pp 512 --bench-tg 128
+```
+
+On **V100 32 GB**, you can run `Q8_0` directly and add `--batch 4 --batch-mtp` for concurrent serving.
+
+---
+
+## Multi-GPU (2× / 4×)
+
+Pass `--gpu 0,1` (2× GPUs) or `--gpu 0,1,2,3` (4× GPUs) — SlenderEngine sets `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER=PCI_BUS_ID` internally before CUDA init, auto-detects P2P vs non-P2P (falling back seamlessly to pinned-host staging on consumer boards without P2P), and rebalances Stage 3 (`lm_head` + MTP) automatically on 4-GPU splits (`10/10/11/9`).
+
+```bash
+# 2x GPUs (128K --kv int8, 4 concurrent batch slots with pipelined MTP)
+slenderengine --config examples/config.qwen4-2gpu.json --gpu 0,1 \
+  --pack pack/qwen4-q8 \
+  --native models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --mtp models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --bench-pp 4080 --bench-tg 128
+
+# 4x GPUs (256K 100% VRAM residency, 12 concurrent batch slots with pipelined MTP)
+slenderengine --config examples/config.qwen4-4gpu.json --gpu 0,1,2,3 \
+  --pack pack/qwen4-q8 \
+  --native models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --mtp models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --bench-pp 4080 --bench-tg 128
+```
+
+For deeper multi-GPU options (`--layer-split`, `--peer-device`, `--batch-groups`, `--pipeline-windows`, `--trim-stage-weights`), see [MULTI_GPU.md](MULTI_GPU.md) and [SPLIT_ENGINE.md](SPLIT_ENGINE.md).
+
+---
+
+## AMD Radeon (ROCm / HIP)
+
+For AMD RDNA2 (`gfx1030/1031/1032` incl. RX 6600), RDNA3 (`gfx1100/1101/1102`), RDNA4 (`gfx1200/1201`), Strix Halo (`gfx1151`), and Instinct MI50 (`gfx906`), build with `-DSTRATA_ENABLE_HIP=ON` (or `-DSTRATA_HIP_GFX906=ON` for MI50) and follow [AMD_HIP.md](AMD_HIP.md) and [STRIX_HALO.md](STRIX_HALO.md).

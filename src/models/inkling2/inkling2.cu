@@ -2633,12 +2633,11 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
         std::fflush(stderr);
         // MR-7b: --inkling-kv / --inkling-acc, with the environment as the fallback.  The device model reads the same
         // two variables at open, so a flag is applied by putting it where that one read looks - one decision site.
-        auto arg_of = [&](const char* name) -> std::string {
-            for (int i = 1; i + 1 < req.argc; ++i)
-                if (std::strcmp(req.argv[i], name) == 0) return req.argv[i + 1];
-            return {};
+        // Last-wins via flag_value so CLI always overrides --config.
+        auto arg_of = [&](const char* name, const char* alt = nullptr) -> std::string {
+            return strata::runtime::flag_value(req.argc, req.argv, name, alt);
         };
-        const std::string evram = arg_of("--expert-vram").empty() ? arg_of("--vram-budget") : arg_of("--expert-vram");
+        const std::string evram = arg_of("--expert-vram", "--vram-budget");
         if (!evram.empty() && evram != "auto") {
 #if defined(_WIN32)
             _putenv_s("STRATA_INK2_EXPERT_VRAM_GIB", evram.c_str());
@@ -2646,9 +2645,8 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
             setenv("STRATA_INK2_EXPERT_VRAM_GIB", evram.c_str(), 1);
 #endif
         }
-        const std::string kv = arg_of("--inkling-kv").empty()
-                                   ? strata::runtime::kv_name_for(arg_of("--kv"))
-                                   : arg_of("--inkling-kv");
+        const std::string kv_raw = arg_of("--inkling-kv", "--kv");
+        const std::string kv = strata::runtime::kv_name_for(kv_raw);
         if (!kv.empty()) {
             if (kv != "q8_0" && kv != "q4_0" && kv != "f32") {
                 err = "--inkling-kv takes q8_0, q4_0 or f32 (got " + kv + ")";
@@ -2690,19 +2688,27 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
                                strata::runtime::has_flag(req.argc, req.argv, "--sparse-kv") ||
                                (skv_env != nullptr && *skv_env && std::strcmp(skv_env, "0") != 0);
         {
-            const std::string v = arg_of("--inkling-sparse-topk").empty() ? arg_of("--sparse-topk")
-                                                                         : arg_of("--inkling-sparse-topk");
+            // --sparse-topk / --inkling-sparse-topk takes a token budget (matching --help 16384; converted to
+            // 64-token pages via ceil(tokens/64)). Small values < 64 are treated as an explicit page count.
+            auto parse_sparse_topk_pages = [](const std::string& s) -> int {
+                if (s == "all" || s == "0") return 0;
+                const long val = std::strtol(s.c_str(), nullptr, 10);
+                if (val <= 0) return -1;
+                return (val >= 64) ? (int) ((val + 63) / 64) : (int) val;
+            };
+            const std::string v = arg_of("--inkling-sparse-topk", "--sparse-topk");
             if (!v.empty()) {
-                if (v != "all" && v != "0" && std::strtol(v.c_str(), nullptr, 10) <= 0) {
-                    err = "--inkling-sparse-topk takes a page count, all or 0 (got " + v + ")";
+                const int pages = parse_sparse_topk_pages(v);
+                if (pages < 0) {
+                    err = "--sparse-topk / --inkling-sparse-topk takes a token count (e.g. 16384), all or 0 (got " + v + ")";
                     return nullptr;
                 }
-                sparse_cfg.sparse_topk = (v == "all" || v == "0") ? 0 : std::atoi(v.c_str());
+                sparse_cfg.sparse_topk = pages;
             } else if (const char* e = std::getenv("STRATA_INK2_SPARSE_TOPK")) {
-                const std::string t(e);
-                sparse_cfg.sparse_topk = (t == "all" || t == "0") ? 0 : std::atoi(e);
+                const int pages = parse_sparse_topk_pages(std::string(e));
+                sparse_cfg.sparse_topk = (pages >= 0) ? pages : (16384 / 64);
             } else {
-                sparse_cfg.sparse_topk = 16384 / 64;   // 256 pages of P=64, the flag's documented default
+                sparse_cfg.sparse_topk = 16384 / 64;   // 256 pages of P=64 (16384 tokens), the flag's documented default
             }
             const std::string f = arg_of("--inkling-sparse-kv-fmt");
             const std::string fmt = !f.empty() ? f : (std::getenv("STRATA_INK2_SPARSE_KV_FMT") != nullptr
@@ -2741,12 +2747,18 @@ std::unique_ptr<strata::runtime::ModelBackend> inkling2_open(const strata::runti
             if (sparse_cfg.sparse_kv && !sparse_cfg.sparse_topk)
                 std::fprintf(stderr, "inkling2: --inkling-sparse-kv with top-K all: every used page is attended to "
                                      "(the exact-parity form)\n");
-            if (sparse_cfg.sparse_kv)
+            if (sparse_cfg.sparse_kv) {
+                const std::string topk_desc =
+                    sparse_cfg.sparse_topk > 0
+                        ? (std::to_string(sparse_cfg.sparse_topk * 64) + " tokens (" +
+                           std::to_string(sparse_cfg.sparse_topk) + " pages)")
+                        : std::string("all pages");
                 std::fprintf(stderr,
-                             "inkling2: paged-sparse KV on (topk %s pages, %s, hot %zu MiB, prefill sparse > %lld "
+                             "inkling2: paged-sparse KV on (topk %s, %s, hot %zu MiB, prefill sparse > %lld "
                              "tokens)\n",
-                             sparse_cfg.sparse_topk > 0 ? std::to_string(sparse_cfg.sparse_topk).c_str() : "all",
+                             topk_desc.c_str(),
                              fmt.c_str(), sparse_cfg.hot_mib, (long long) sparse_cfg.prefill_threshold);
+            }
         }
         // MR-7c P7b + Fix 3: DSpark speculative drafting (`--spec N` or `STRATA_INK2_SPEC=N`, N=2..8; `--mtp <path>`).
         // Auto-discover sibling `mtp.safetensors` by default with `sm = 6` (up to 5 draft tokens) unless explicitly

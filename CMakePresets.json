@@ -9,7 +9,7 @@
     {
       "name": "base",
       "hidden": true,
-      "description": "Shared settings: Ninja, Release, the CUDA targets on, the test suite on.",
+      "description": "Shared settings: Ninja, Release, CUDA targets enabled, test suite enabled.",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
@@ -20,9 +20,91 @@
       }
     },
     {
-      "name": "win-sm89",
-      "displayName": "Windows, sm_89 (RTX 40 / Ada)",
-      "description": "Windows Ninja Release for Ada cards: CMAKE_CUDA_ARCHITECTURES=89. Run it from an x64 Native Tools shell (vcvars64.bat) with CUDA on PATH.",
+      "name": "cuda-native",
+      "displayName": "CUDA Native (auto-detect local GPU)",
+      "description": "Ninja Release for the NVIDIA GPU installed in this PC (CMAKE_CUDA_ARCHITECTURES=native).",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "native"
+      }
+    },
+    {
+      "name": "cuda-sm70-volta",
+      "displayName": "CUDA sm_70 (Tesla V100 / Titan V — requires CUDA 12.8)",
+      "description": "Ninja Release for Volta GPUs (CMAKE_CUDA_ARCHITECTURES=70). Requires CUDA Toolkit 12.8 (CUDA 13 dropped sm_70).",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "70"
+      }
+    },
+    {
+      "name": "cuda-sm75",
+      "displayName": "CUDA sm_75 (RTX 20-series / GTX 16xx Turing)",
+      "description": "Ninja Release for Turing GPUs (RTX 2060/2070/2080/2080 Ti, GTX 1650/1660, T4): CMAKE_CUDA_ARCHITECTURES=75.",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "75"
+      }
+    },
+    {
+      "name": "cuda-sm86",
+      "displayName": "CUDA sm_86 (RTX 30-series Ampere)",
+      "description": "Ninja Release for Ampere consumer GPUs (RTX 3050/3060/3070/3080/3090): CMAKE_CUDA_ARCHITECTURES=86.",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "86"
+      }
+    },
+    {
+      "name": "cuda-sm89",
+      "displayName": "CUDA sm_89 (RTX 40-series Ada)",
+      "description": "Ninja Release for Ada Lovelace GPUs (RTX 4060/4070/4070 Ti/4080/4090): CMAKE_CUDA_ARCHITECTURES=89.",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "89"
+      }
+    },
+    {
+      "name": "cuda-sm120",
+      "displayName": "CUDA sm_120a (RTX 50-series Blackwell — CUDA 13.0+)",
+      "description": "Ninja Release for Blackwell GPUs (RTX 5060 Ti/5070/5080/5090): CMAKE_CUDA_ARCHITECTURES=120a (native NVFP4 Tensor Cores; requires CUDA 13.0+).",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "120a"
+      }
+    },
+    {
+      "name": "win-msvc-cuda-native",
+      "displayName": "Windows MSVC + CUDA Native (auto-detect local GPU)",
+      "description": "Windows Ninja Release using MSVC for the GPU in this PC (CMAKE_CUDA_ARCHITECTURES=native). Run from an x64 Native Tools Command Prompt for VS 2022.",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "native"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "win-msvc-cuda-sm75",
+      "displayName": "Windows MSVC + CUDA sm_75 (RTX 20 / GTX 16xx)",
+      "description": "Windows Ninja Release for Turing GPUs (RTX 20-series / GTX 1650 4 GB): CMAKE_CUDA_ARCHITECTURES=75. Run from an x64 Native Tools Command Prompt for VS 2022.",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "75"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "win-msvc-cuda-sm89",
+      "displayName": "Windows MSVC + CUDA sm_89 (RTX 40 / Ada)",
+      "description": "Windows Ninja Release for Ada GPUs: CMAKE_CUDA_ARCHITECTURES=89. Run from an x64 Native Tools Command Prompt for VS 2022.",
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_CUDA_ARCHITECTURES": "89"
@@ -34,13 +116,16 @@
       }
     },
     {
+      "name": "win-sm89",
+      "displayName": "Windows, sm_89 (RTX 40 / Ada — legacy alias)",
+      "description": "Backwards-compatible alias for win-msvc-cuda-sm89 (CMAKE_CUDA_ARCHITECTURES=89).",
+      "inherits": "win-msvc-cuda-sm89"
+    },
+    {
       "name": "linux-sm120",
-      "displayName": "Linux, sm_120a (RTX 50 / Blackwell)",
-      "description": "Linux Ninja Release for Blackwell cards: CMAKE_CUDA_ARCHITECTURES=120a, which is what the NVFP4 tensor-core path compiles for. Needs CUDA 13.0 or newer.",
-      "inherits": "base",
-      "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "120a"
-      },
+      "displayName": "Linux, sm_120a (RTX 50 / Blackwell — legacy alias)",
+      "description": "Backwards-compatible alias for cuda-sm120 on Linux (CMAKE_CUDA_ARCHITECTURES=120a, CUDA 13.0+).",
+      "inherits": "cuda-sm120",
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
@@ -49,8 +134,8 @@
     },
     {
       "name": "multi-arch",
-      "displayName": "One engine for Ada and Blackwell (89 + 120a)",
-      "description": "Ninja Release with CMAKE_CUDA_ARCHITECTURES=89;120a: one binary that runs on an RTX 40 and an RTX 50 card. Roughly twice the device code and the build time of either single-architecture preset.",
+      "displayName": "Multi-Arch Ada + Blackwell (89 + 120a)",
+      "description": "Ninja Release with CMAKE_CUDA_ARCHITECTURES=89;120a: one binary for RTX 40 and RTX 50 GPUs (requires CUDA 13.0+).",
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_CUDA_ARCHITECTURES": "89;120a"
@@ -58,40 +143,31 @@
     }
   ],
   "buildPresets": [
-    {
-      "name": "win-sm89",
-      "configurePreset": "win-sm89"
-    },
-    {
-      "name": "linux-sm120",
-      "configurePreset": "linux-sm120"
-    },
-    {
-      "name": "multi-arch",
-      "configurePreset": "multi-arch"
-    }
+    { "name": "cuda-native", "configurePreset": "cuda-native" },
+    { "name": "cuda-sm70-volta", "configurePreset": "cuda-sm70-volta" },
+    { "name": "cuda-sm75", "configurePreset": "cuda-sm75" },
+    { "name": "cuda-sm86", "configurePreset": "cuda-sm86" },
+    { "name": "cuda-sm89", "configurePreset": "cuda-sm89" },
+    { "name": "cuda-sm120", "configurePreset": "cuda-sm120" },
+    { "name": "win-msvc-cuda-native", "configurePreset": "win-msvc-cuda-native" },
+    { "name": "win-msvc-cuda-sm75", "configurePreset": "win-msvc-cuda-sm75" },
+    { "name": "win-msvc-cuda-sm89", "configurePreset": "win-msvc-cuda-sm89" },
+    { "name": "win-sm89", "configurePreset": "win-sm89" },
+    { "name": "linux-sm120", "configurePreset": "linux-sm120" },
+    { "name": "multi-arch", "configurePreset": "multi-arch" }
   ],
   "testPresets": [
-    {
-      "name": "win-sm89",
-      "configurePreset": "win-sm89",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "linux-sm120",
-      "configurePreset": "linux-sm120",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "multi-arch",
-      "configurePreset": "multi-arch",
-      "output": {
-        "outputOnFailure": true
-      }
-    }
+    { "name": "cuda-native", "configurePreset": "cuda-native", "output": { "outputOnFailure": true } },
+    { "name": "cuda-sm70-volta", "configurePreset": "cuda-sm70-volta", "output": { "outputOnFailure": true } },
+    { "name": "cuda-sm75", "configurePreset": "cuda-sm75", "output": { "outputOnFailure": true } },
+    { "name": "cuda-sm86", "configurePreset": "cuda-sm86", "output": { "outputOnFailure": true } },
+    { "name": "cuda-sm89", "configurePreset": "cuda-sm89", "output": { "outputOnFailure": true } },
+    { "name": "cuda-sm120", "configurePreset": "cuda-sm120", "output": { "outputOnFailure": true } },
+    { "name": "win-msvc-cuda-native", "configurePreset": "win-msvc-cuda-native", "output": { "outputOnFailure": true } },
+    { "name": "win-msvc-cuda-sm75", "configurePreset": "win-msvc-cuda-sm75", "output": { "outputOnFailure": true } },
+    { "name": "win-msvc-cuda-sm89", "configurePreset": "win-msvc-cuda-sm89", "output": { "outputOnFailure": true } },
+    { "name": "win-sm89", "configurePreset": "win-sm89", "output": { "outputOnFailure": true } },
+    { "name": "linux-sm120", "configurePreset": "linux-sm120", "output": { "outputOnFailure": true } },
+    { "name": "multi-arch", "configurePreset": "multi-arch", "output": { "outputOnFailure": true } }
   ]
 }

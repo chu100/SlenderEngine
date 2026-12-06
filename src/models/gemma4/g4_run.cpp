@@ -114,7 +114,21 @@ int main(int argc, char** argv) {
         else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
         else if (a == "--repeat") repeat = std::atoi(next().c_str());
         // ---- G1b-2 / M1: the tier, the fast lanes and the router
-        else if (a == "--fast") { fast = true; fast_dense = false; }
+        else if (a == "--fast") {
+            const char* legacy = std::getenv("STRATA_G4_LEGACY_DP4A_DENSE");
+            if (legacy != nullptr && legacy[0] != '\0' && std::strcmp(legacy, "0") != 0) {
+                std::fprintf(stderr,
+                             "g4_run: warning: --fast with STRATA_G4_LEGACY_DP4A_DENSE=1 enables legacy dp4a dense path "
+                             "(disables CUDA Graphs, TC prefill, bp_head, and MTP).\n");
+                fast = true;
+                fast_dense = false;
+            } else {
+                std::fprintf(stderr,
+                             "g4_run: warning: --fast is deprecated and ignored (full speed — CUDA Graphs, TC prefill, "
+                             "bit-plane head, and MTP — is already ON by default). Set STRATA_G4_LEGACY_DP4A_DENSE=1 "
+                             "only for legacy debugging.\n");
+            }
+        }
         else if (a == "--exact" || a == "--exact-dense") { fast = false; fast_exp = false; fast_dense = false; graph = false; batch_prefill = false; slru = false; attn = "exact"; mtp_path.clear(); }   // the oracle lane
         else if (a == "--fast-experts") { fast_exp = true; fast = false; fast_dense = false; }   // G1b-2 baseline: dp4a experts, exact dense GEMV
         else if (a == "--fast-dense") { fast = false; fast_dense = true; }   // M1: coalesced FP32-activation GEMV for dense, router, head

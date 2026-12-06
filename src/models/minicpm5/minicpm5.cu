@@ -1248,10 +1248,8 @@ std::unique_ptr<strata::runtime::ModelBackend> minicpm5_open(const strata::runti
         }
 
         auto arg_of = [&](const char* name) -> std::string {
-            for (int i = 1; i + 1 < req.argc; ++i) {
-                if (std::strcmp(req.argv[i], name) == 0) return req.argv[i + 1];
-            }
-            return {};
+            // Last-wins so CLI overrides --config (merged before CLI flags by merge_config_argv).
+            return strata::runtime::flag_value(req.argc, req.argv, name);
         };
 
         const char* host_env = std::getenv("STRATA_MCPM5_HOST");
