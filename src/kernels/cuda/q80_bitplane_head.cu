@@ -41,9 +41,17 @@ namespace {
 
 constexpr int WARP = 32;
 constexpr int WPB_FULL = 8;        // 256 threads/CTA for full exact mmvq
-constexpr int kFullChunkCols = 4;  // max columns per full-mmvq launch (keeps smem <= 20 KB, 0 spills)
+constexpr int kFullChunkCols = 4;  // legacy opt-out chunk size (STRATA_Q80_BP_WIDE_FULL=0)
 constexpr int kMaxNb = 80;         // NB=64 (N=2048) or NB=80 (N=2560)
 constexpr std::size_t kMaxStageBytes = std::size_t(16u) << 20;  // <= 16 MiB transient repack staging
+
+#if defined(__HIPCC__)
+template <typename T>
+__device__ __forceinline__ T ld_stream(const T* p) { return *p; }
+#else
+template <typename T>
+__device__ __forceinline__ T ld_stream(const T* p) { return __ldcs(p); }
+#endif
 
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
 #define STRATA_Q80_BP_SM80 1
@@ -778,14 +786,14 @@ __global__ void __launch_bounds__(128) q80_bp_screen_tc_kernel(
                 uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
                 float dw0 = 0.0f, dw1 = 0.0f;
                 if (is_full) {
-                    const uint2 pk = __ldcs(hi2_base + std::size_t(kb) * 32u);
+                    const uint2 pk = ld_stream(hi2_base + std::size_t(kb) * 32u);
                     a0 = unpack_s4x4(static_cast<uint16_t>(pk.x & 0xFFFFu));
                     a1 = unpack_s4x4(static_cast<uint16_t>(pk.x >> 16));
                     a2 = unpack_s4x4(static_cast<uint16_t>(pk.y & 0xFFFFu));
                     a3 = unpack_s4x4(static_cast<uint16_t>(pk.y >> 16));
                     const uint16_t* db = dt_base + std::size_t(kb) * 16u;
-                    dw0 = __half2float(__ushort_as_half(__ldcs(db + g)));
-                    dw1 = __half2float(__ushort_as_half(__ldcs(db + 8 + g)));
+                    dw0 = __half2float(__ushort_as_half(ld_stream(db + g)));
+                    dw1 = __half2float(__ushort_as_half(ld_stream(db + 8 + g)));
                 } else {
                     if (v0) {
                         const std::size_t idx = std::size_t(g) * std::size_t(NB) + std::size_t(kb);
@@ -1015,7 +1023,7 @@ __global__ void __launch_bounds__(128) q80_bp_refine_tc_kernel(
                 uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
                 float dw0 = 0.0f, dw1 = 0.0f;
                 if (is_full) {
-                    const uint32_t mp = __ldcs(mid2_base + std::size_t(kb) * 32u);
+                    const uint32_t mp = ld_stream(mid2_base + std::size_t(kb) * 32u);
                     a0 = unpack_u2x4(static_cast<uint8_t>(mp & 0xFFu));
                     a1 = unpack_u2x4(static_cast<uint8_t>((mp >> 8) & 0xFFu));
                     a2 = unpack_u2x4(static_cast<uint8_t>((mp >> 16) & 0xFFu));
@@ -1226,14 +1234,14 @@ __global__ void __launch_bounds__(128) q80_bp_screen_dp4a_kernel(
                 uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
                 float dw0 = 0.0f, dw1 = 0.0f;
                 if (is_full) {
-                    const uint2 pk = __ldcs(hi2_base + std::size_t(kb) * 32u);
+                    const uint2 pk = ld_stream(hi2_base + std::size_t(kb) * 32u);
                     a0 = unpack_s4x4(static_cast<uint16_t>(pk.x & 0xFFFFu));
                     a1 = unpack_s4x4(static_cast<uint16_t>(pk.x >> 16));
                     a2 = unpack_s4x4(static_cast<uint16_t>(pk.y & 0xFFFFu));
                     a3 = unpack_s4x4(static_cast<uint16_t>(pk.y >> 16));
                     const uint16_t* db = dt_base + std::size_t(kb) * 16u;
-                    dw0 = __half2float(__ushort_as_half(__ldcs(db + g)));
-                    dw1 = __half2float(__ushort_as_half(__ldcs(db + 8 + g)));
+                    dw0 = __half2float(__ushort_as_half(ld_stream(db + g)));
+                    dw1 = __half2float(__ushort_as_half(ld_stream(db + 8 + g)));
                 } else {
                     if (v0) {
                         const std::size_t idx = std::size_t(g) * std::size_t(NB) + std::size_t(kb);
@@ -1445,7 +1453,7 @@ __global__ void __launch_bounds__(128) q80_bp_refine_dp4a_kernel(
                 uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
                 float dw0 = 0.0f, dw1 = 0.0f;
                 if (is_full) {
-                    const uint32_t mp = __ldcs(mid2_base + std::size_t(kb) * 32u);
+                    const uint32_t mp = ld_stream(mid2_base + std::size_t(kb) * 32u);
                     a0 = unpack_u2x4(static_cast<uint8_t>(mp & 0xFFu));
                     a1 = unpack_u2x4(static_cast<uint8_t>((mp >> 8) & 0xFFu));
                     a2 = unpack_u2x4(static_cast<uint8_t>((mp >> 16) & 0xFFu));
@@ -1841,32 +1849,38 @@ __global__ void __launch_bounds__(128, 2) q80_bp_exact_argmax_kernel(
 
 // ---- Full-Logits Exact MMVQ from Contiguous 4+2+2 Bit-Planes (0-ULP Bitwise native_q8_0_mmvq) ----
 
-template <int NB, int NC>
-__device__ __forceinline__ void load_xe_shared_multi(const Q81Block* __restrict__ x, int col0,
-                                                     int4 (*__restrict__ xe)[NB * 4]) {
+template <int NB, int MAX_NC>
+__device__ __forceinline__ void load_xe_shared_multi(const Q81Block* __restrict__ x, int col0, int nc,
+                                                     int2 (*__restrict__ xq)[NB * 4],
+                                                     float (*__restrict__ xdx)[NB]) {
     const int tid = int(threadIdx.x);
-    for (int i = tid; i < NC * NB * 4; i += WPB_FULL * WARP) {
+    for (int i = tid; i < nc * NB * 4; i += WPB_FULL * WARP) {
         const int c = i / (NB * 4);
         const int rem = i - c * (NB * 4);
         const int b = rem >> 2;
         const int p = rem & 3;
         const Q81Block* blk = x + std::size_t(col0 + c) * std::size_t(NB) + std::size_t(b);
         const int* q8 = reinterpret_cast<const int*>(blk->qs) + 2 * p;
-        const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
-        const float dx = __low2float(*reinterpret_cast<const half2*>(&dsb));
-        xe[c][rem] = make_int4(__ldg(q8), __ldg(q8 + 1), __float_as_int(dx), 0);
+        xq[c][rem] = make_int2(__ldg(q8), __ldg(q8 + 1));
+        if (p == 0) {
+            const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+            xdx[c][b] = __low2float(*reinterpret_cast<const half2*>(&dsb));
+        }
     }
 }
 
-template <int NB, int NC>
-__global__ void __launch_bounds__(WPB_FULL * WARP, 2) q80_bp_mmvq_full_kernel(
+template <int NB, int MAX_NC, bool EXACT>
+__global__ void __launch_bounds__(WPB_FULL * WARP, MAX_NC <= 8 ? 2 : 1) q80_bp_mmvq_full_kernel(
     const uint8_t* __restrict__ hi_base,
     const uint8_t* __restrict__ lo_base,
     const Q81Block* __restrict__ x, float* __restrict__ y,
-    int n_out, int col0) {
+    int n_out, int col0, int nc) {
 
     constexpr int NP = (NB + 31) / 32;  // 2 for NB=64, 3 for NB=80
-    __shared__ __align__(16) int4 xe[NC][NB * 4];
+    // Compact Q8_1 shared-memory layout: 2880 B/col (NB=80) or 2304 B/col (NB=64) ->
+    // 23.0 KB at MAX_NC=8 (2 CTAs/SM) and 46.1 KB at MAX_NC=16 (1 CTA/SM, fits static 48 KB on all archs).
+    __shared__ __align__(16) int2 xq[MAX_NC][NB * 4];
+    __shared__ float xdx[MAX_NC][NB];
 
     const int tid = int(threadIdx.x);
     const int lane = tid & 31;
@@ -1877,7 +1891,7 @@ __global__ void __launch_bounds__(WPB_FULL * WARP, 2) q80_bp_mmvq_full_kernel(
     const int tig1 = tig0 + 1;
     const int use_y = p >> 1;
 
-    load_xe_shared_multi<NB, NC>(x, col0, xe);
+    load_xe_shared_multi<NB, MAX_NC>(x, col0, EXACT ? MAX_NC : nc, xq, xdx);
     __syncthreads();
 
     const int n_full_tiles = n_out >> 4;
@@ -1909,26 +1923,26 @@ __global__ void __launch_bounds__(WPB_FULL * WARP, 2) q80_bp_mmvq_full_kernel(
             const uint32_t* mid2_tile = mid2_tiled_all + std::size_t(tile) * std::size_t(NB) * 32u;
             const uint32_t* lo2_tile = lo2_tiled_all + std::size_t(tile) * std::size_t(NB) * 32u;
 
-            float out0[NC], out1[NC];
+            float out0[MAX_NC], out1[MAX_NC];
 #pragma unroll
-            for (int c = 0; c < NC; ++c) { out0[c] = 0.0f; out1[c] = 0.0f; }
+            for (int c = 0; c < MAX_NC; ++c) { out0[c] = 0.0f; out1[c] = 0.0f; }
 
 #pragma unroll
             for (int v = 0; v < 4; ++v) {
-                float sv0[NC], sv1[NC];
+                float sv0[MAX_NC], sv1[MAX_NC];
 #pragma unroll
-                for (int c = 0; c < NC; ++c) { sv0[c] = 0.0f; sv1[c] = 0.0f; }
+                for (int c = 0; c < MAX_NC; ++c) { sv0[c] = 0.0f; sv1[c] = 0.0f; }
 #pragma unroll
                 for (int iter = 0; iter < NP; ++iter) {
                     const int kbx = 8 * v + b0 + 32 * iter;
                     if (kbx < NB) {
                         const std::size_t base_l = std::size_t(kbx) * 32u + std::size_t(warp * 4);
-                        const uint2 hpk0 = __ldcs(hi4_tile + base_l + std::size_t(tig0));
-                        const uint2 hpk1 = __ldcs(hi4_tile + base_l + std::size_t(tig1));
-                        const uint32_t mpk0 = __ldcs(mid2_tile + base_l + std::size_t(tig0));
-                        const uint32_t mpk1 = __ldcs(mid2_tile + base_l + std::size_t(tig1));
-                        const uint32_t lpk0 = __ldcs(lo2_tile + base_l + std::size_t(tig0));
-                        const uint32_t lpk1 = __ldcs(lo2_tile + base_l + std::size_t(tig1));
+                        const uint2 hpk0 = ld_stream(hi4_tile + base_l + std::size_t(tig0));
+                        const uint2 hpk1 = ld_stream(hi4_tile + base_l + std::size_t(tig1));
+                        const uint32_t mpk0 = ld_stream(mid2_tile + base_l + std::size_t(tig0));
+                        const uint32_t mpk1 = ld_stream(mid2_tile + base_l + std::size_t(tig1));
+                        const uint32_t lpk0 = ld_stream(lo2_tile + base_l + std::size_t(tig0));
+                        const uint32_t lpk1 = ld_stream(lo2_tile + base_l + std::size_t(tig1));
                         const uint32_t hw0 = use_y ? hpk0.y : hpk0.x;
                         const uint32_t hw1 = use_y ? hpk1.y : hpk1.x;
 
@@ -1945,39 +1959,45 @@ __global__ void __launch_bounds__(WPB_FULL * WARP, 2) q80_bp_mmvq_full_kernel(
                                                              static_cast<uint8_t>((mpk1 >> sh_r1) & 0xFFu),
                                                              static_cast<uint8_t>((lpk1 >> sh_r1) & 0xFFu));
                         const uint16_t* db = d_tile + std::size_t(kbx) * 16u;
-                        const float d0 = __half2float(__ushort_as_half(__ldcs(db + warp)));
-                        const float d1 = __half2float(__ushort_as_half(__ldcs(db + 8 + warp)));
+                        const float d0 = __half2float(__ushort_as_half(ld_stream(db + warp)));
+                        const float d1 = __half2float(__ushort_as_half(ld_stream(db + 8 + warp)));
 
 #pragma unroll
-                        for (int c = 0; c < NC; ++c) {
-                            const int4 e = xe[c][kbx * 4 + p];
-                            const float dx = __int_as_float(e.z);
-                            int sumi0 = STRATA_DP4A(r0_v0, e.x, 0);
-                            sumi0 = STRATA_DP4A(r0_v1, e.y, sumi0);
-                            sv0[c] += d0 * dx * float(sumi0);
-                            int sumi1 = STRATA_DP4A(r1_v0, e.x, 0);
-                            sumi1 = STRATA_DP4A(r1_v1, e.y, sumi1);
-                            sv1[c] += d1 * dx * float(sumi1);
+                        for (int c = 0; c < MAX_NC; ++c) {
+                            if (EXACT || c < nc) {
+                                const int2 e = xq[c][kbx * 4 + p];
+                                const float dx = xdx[c][kbx];
+                                int sumi0 = STRATA_DP4A(r0_v0, e.x, 0);
+                                sumi0 = STRATA_DP4A(r0_v1, e.y, sumi0);
+                                sv0[c] += d0 * dx * float(sumi0);
+                                int sumi1 = STRATA_DP4A(r1_v0, e.x, 0);
+                                sumi1 = STRATA_DP4A(r1_v1, e.y, sumi1);
+                                sv1[c] += d1 * dx * float(sumi1);
+                            }
                         }
                     }
                 }
 #pragma unroll
-                for (int c = 0; c < NC; ++c) {
-                    out0[c] = (v == 0) ? sv0[c] : (out0[c] + sv0[c]);
-                    out1[c] = (v == 0) ? sv1[c] : (out1[c] + sv1[c]);
+                for (int c = 0; c < MAX_NC; ++c) {
+                    if (EXACT || c < nc) {
+                        out0[c] = (v == 0) ? sv0[c] : (out0[c] + sv0[c]);
+                        out1[c] = (v == 0) ? sv1[c] : (out1[c] + sv1[c]);
+                    }
                 }
             }
 
             const int row0 = tile * 16 + warp;
             const int row1 = row0 + 8;
 #pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                const float val0 = warp_sum(out0[c]);
-                const float val1 = warp_sum(out1[c]);
-                if (lane == 0) {
-                    const std::size_t col_off = std::size_t(col0 + c) * std::size_t(n_out);
-                    y[col_off + std::size_t(row0)] = val0;
-                    y[col_off + std::size_t(row1)] = val1;
+            for (int c = 0; c < MAX_NC; ++c) {
+                if (EXACT || c < nc) {
+                    const float val0 = warp_sum(out0[c]);
+                    const float val1 = warp_sum(out1[c]);
+                    if (lane == 0) {
+                        const std::size_t col_off = std::size_t(col0 + c) * std::size_t(n_out);
+                        y[col_off + std::size_t(row0)] = val0;
+                        y[col_off + std::size_t(row1)] = val1;
+                    }
                 }
             }
         } else {
@@ -1985,14 +2005,14 @@ __global__ void __launch_bounds__(WPB_FULL * WARP, 2) q80_bp_mmvq_full_kernel(
             for (int half_idx = 0; half_idx < 2; ++half_idx) {
                 const int i = half_idx * 8 + warp;
                 if (i >= rem) continue;
-                float out[NC];
+                float out[MAX_NC];
 #pragma unroll
-                for (int c = 0; c < NC; ++c) out[c] = 0.0f;
+                for (int c = 0; c < MAX_NC; ++c) out[c] = 0.0f;
 #pragma unroll
                 for (int v = 0; v < 4; ++v) {
-                    float sv[NC];
+                    float sv[MAX_NC];
 #pragma unroll
-                    for (int c = 0; c < NC; ++c) sv[c] = 0.0f;
+                    for (int c = 0; c < MAX_NC; ++c) sv[c] = 0.0f;
 #pragma unroll
                     for (int iter = 0; iter < NP; ++iter) {
                         const int kbx = 8 * v + b0 + 32 * iter;
@@ -2014,25 +2034,32 @@ __global__ void __launch_bounds__(WPB_FULL * WARP, 2) q80_bp_mmvq_full_kernel(
                             const int v1 = recombine_q8x4_422(hp1, mp1, lp1);
                             const float d0 = __half2float(__ushort_as_half(__ldg(tail_d + idx)));
 #pragma unroll
-                            for (int c = 0; c < NC; ++c) {
-                                const int4 e = xe[c][kbx * 4 + p];
-                                int sumi = STRATA_DP4A(v0, e.x, 0);
-                                sumi = STRATA_DP4A(v1, e.y, sumi);
-                                sv[c] += d0 * __int_as_float(e.z) * float(sumi);
+                            for (int c = 0; c < MAX_NC; ++c) {
+                                if (EXACT || c < nc) {
+                                    const int2 e = xq[c][kbx * 4 + p];
+                                    const float dx = xdx[c][kbx];
+                                    int sumi = STRATA_DP4A(v0, e.x, 0);
+                                    sumi = STRATA_DP4A(v1, e.y, sumi);
+                                    sv[c] += d0 * dx * float(sumi);
+                                }
                             }
                         }
                     }
 #pragma unroll
-                    for (int c = 0; c < NC; ++c) {
-                        out[c] = (v == 0) ? sv[c] : (out[c] + sv[c]);
+                    for (int c = 0; c < MAX_NC; ++c) {
+                        if (EXACT || c < nc) {
+                            out[c] = (v == 0) ? sv[c] : (out[c] + sv[c]);
+                        }
                     }
                 }
                 const int row = n_full_tiles * 16 + i;
 #pragma unroll
-                for (int c = 0; c < NC; ++c) {
-                    const float val = warp_sum(out[c]);
-                    if (lane == 0) {
-                        y[std::size_t(col0 + c) * std::size_t(n_out) + std::size_t(row)] = val;
+                for (int c = 0; c < MAX_NC; ++c) {
+                    if (EXACT || c < nc) {
+                        const float val = warp_sum(out[c]);
+                        if (lane == 0) {
+                            y[std::size_t(col0 + c) * std::size_t(n_out) + std::size_t(row)] = val;
+                        }
                     }
                 }
             }
@@ -2363,30 +2390,40 @@ void dispatch_argmax_nb(const uint8_t* hi_base, const uint8_t* lo_base,
         out_ids, out_logits, out_nonfinite, nonfinite_stride);
 }
 
+bool wide_full_mmvq_on() {
+    static const bool on = []() -> bool {
+        const char* v = std::getenv("STRATA_Q80_BP_WIDE_FULL");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 template <int NB>
 void dispatch_mmvq_nb(const uint8_t* hi_base, const uint8_t* lo_base,
                       const Q81Block* x, float* y, int n_out, int ncols, cudaStream_t s) {
     const int n_tiles = (n_out + 15) >> 4;
     const int grid = full_mmvq_grid_for(n_tiles);
-    for (int col0 = 0; col0 < ncols; col0 += kFullChunkCols) {
-        const int nc = std::min(kFullChunkCols, ncols - col0);
-        switch (nc) {
-            case 1:
-                q80_bp_mmvq_full_kernel<NB, 1><<<unsigned(grid), WPB_FULL * WARP, 0, s>>>(
-                    hi_base, lo_base, x, y, n_out, col0);
-                break;
-            case 2:
-                q80_bp_mmvq_full_kernel<NB, 2><<<unsigned(grid), WPB_FULL * WARP, 0, s>>>(
-                    hi_base, lo_base, x, y, n_out, col0);
-                break;
-            case 3:
-                q80_bp_mmvq_full_kernel<NB, 3><<<unsigned(grid), WPB_FULL * WARP, 0, s>>>(
-                    hi_base, lo_base, x, y, n_out, col0);
-                break;
-            default:
-                q80_bp_mmvq_full_kernel<NB, 4><<<unsigned(grid), WPB_FULL * WARP, 0, s>>>(
-                    hi_base, lo_base, x, y, n_out, col0);
-                break;
+    const int chunk_cap = wide_full_mmvq_on() ? kQ80BpMaxCols : kFullChunkCols;
+    for (int col0 = 0; col0 < ncols; col0 += chunk_cap) {
+        const int nc = (std::min)(chunk_cap, ncols - col0);
+        if (nc == 1) {
+            q80_bp_mmvq_full_kernel<NB, 1, true><<<unsigned(grid), WPB_FULL * WARP, 0, s>>>(
+                hi_base, lo_base, x, y, n_out, col0, 1);
+        } else if (nc == 2) {
+            q80_bp_mmvq_full_kernel<NB, 2, true><<<unsigned(grid), WPB_FULL * WARP, 0, s>>>(
+                hi_base, lo_base, x, y, n_out, col0, 2);
+        } else if (nc == 3) {
+            q80_bp_mmvq_full_kernel<NB, 3, true><<<unsigned(grid), WPB_FULL * WARP, 0, s>>>(
+                hi_base, lo_base, x, y, n_out, col0, 3);
+        } else if (nc == 4) {
+            q80_bp_mmvq_full_kernel<NB, 4, true><<<unsigned(grid), WPB_FULL * WARP, 0, s>>>(
+                hi_base, lo_base, x, y, n_out, col0, 4);
+        } else if (nc <= 8) {
+            q80_bp_mmvq_full_kernel<NB, 8, false><<<unsigned(grid), WPB_FULL * WARP, 0, s>>>(
+                hi_base, lo_base, x, y, n_out, col0, nc);
+        } else {
+            q80_bp_mmvq_full_kernel<NB, 16, false><<<unsigned(grid), WPB_FULL * WARP, 0, s>>>(
+                hi_base, lo_base, x, y, n_out, col0, nc);
         }
     }
 }

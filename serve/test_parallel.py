@@ -1016,9 +1016,25 @@ class ParallelStackDefaults(unittest.TestCase):
             self.assertNotIn(k, hip)           # HIP: nothing (no measurement without replicas)
         self.assertEqual(self.env_for({"args": ["--batch", "4"]}).get("STRATA_BATCH_SELF_COMMIT"), "1")
 
-    def test_off_on_windows_and_mac(self):
+    def test_on_windows_cuda_and_off_on_mac(self):
+        import os, sys
+        from unittest import mock
         self.assertNotIn("STRATA_CKPT_POOL", self.env_for({"parallel": 8, "args": []}, linux=False))
         self.assertTrue(server.parallel_stack_platform.__doc__)
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(os, "name", "nt"):
+            self.assertTrue(server.parallel_stack_platform())
+            env = {}
+            server.parallel_stack_env(env, {"parallel": 8, "args": []})
+            for k, v in server.PARALLEL_STACK_ENV.items():
+                self.assertEqual(env.get(k), v, k)
+            hip = {}
+            server.parallel_stack_env(hip, {"parallel": 8, "args": [], "backend": "hip"})
+            self.assertEqual(hip, {})
+            opt_out = {"STRATA_PARALLEL_STACK": "0"}
+            server.parallel_stack_env(opt_out, {"parallel": 8, "args": []})
+            self.assertNotIn("STRATA_CKPT_POOL", opt_out)
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(os, "name", "posix"):
+            self.assertFalse(server.parallel_stack_platform())
 
     def test_off_without_slots(self):
         self.assertNotIn("STRATA_CKPT_POOL", self.env_for({"args": []}))

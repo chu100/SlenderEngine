@@ -6857,8 +6857,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             ++d.pcie_experts;
         }
-        if (d.fetch_admit > 0 && P.dst2 != nullptr)
-            for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
+        if (P.dst2 != nullptr)
+            for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging (always clear even when fetch_admit is paused)
         if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
         if (fetch_on && fetches > 0) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert

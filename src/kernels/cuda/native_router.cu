@@ -663,15 +663,16 @@ __global__ void route_topk_doorbell_hitplan_kernel(
 #if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
     static_assert(NE % 32 == 0 && NE >= 32 && NE <= 512, "experts in whole warps up to 512");
     static_assert(K >= 1 && K <= 16, "top-k in 1..16");
-    static_assert(MAX_WARPS == 4 || MAX_WARPS == 8, "MAX_WARPS must be 4 or 8");
+    static_assert(MAX_WARPS == 4 || MAX_WARPS == 8 || MAX_WARPS == 16, "MAX_WARPS must be 4, 8, or 16");
     constexpr int V = NE / 32;
     constexpr int THREADS = MAX_WARPS * 32;
-    constexpr int PLAN_MAX = (MAX_WARPS == 4) ? 32 : 64;
+    constexpr int PLAN_MAX = (MAX_WARPS == 4) ? 32 : (MAX_WARPS == 8) ? 80 : 160;
+    constexpr int PLAN_WARPS = (PLAN_MAX + 31) / 32;
 
     __shared__ int32_t s_ids[PLAN_MAX];
     __shared__ int32_t s_hit_eid[PLAN_MAX];
     __shared__ int32_t s_excl[PLAN_MAX];
-    __shared__ int32_t s_wsum[2];
+    __shared__ int32_t s_wsum[PLAN_WARPS];
     __shared__ int s_any_miss;
 
     const int tid = (int) threadIdx.x;
@@ -753,7 +754,7 @@ __global__ void route_topk_doorbell_hitplan_kernel(
             if (lane == 0) s_any_miss = (miss_mask != 0u) ? 1 : 0;
         }
     } else {
-        if (warp < 2) {
+        if (warp < PLAN_WARPS) {
             int is_miss = 0;
             if (tid < n) {
                 const int32_t raw_e = s_ids[tid];
@@ -766,7 +767,7 @@ __global__ void route_topk_doorbell_hitplan_kernel(
                     is_miss = 1;
                 }
             }
-            s_hit_eid[tid] = eid;
+            if (tid < PLAN_MAX) s_hit_eid[tid] = eid;
             const unsigned miss_mask = __ballot_sync(0xffffffffu, is_miss != 0);
             if (lane == 0 && miss_mask != 0u) atomicOr(&s_any_miss, 1);
         }
@@ -842,7 +843,7 @@ __global__ void route_topk_doorbell_hitplan_kernel(
             counts[2] = 0;
         }
     } else {
-        // Phase 3 (n <= 64): Exact 2-warp resident_hits_plan into hit_pl (all 8 warps hit the single __syncthreads).
+        // Phase 3 (n <= PLAN_MAX): Exact PLAN_WARPS resident_hits_plan into hit_pl (all warps hit the single __syncthreads).
         const bool is_hit = (tid < n && slot >= 0);
         int first_j = tid;
         int rank_in_group = 0;
@@ -857,7 +858,7 @@ __global__ void route_topk_doorbell_hitplan_kernel(
             }
         }
         const bool is_first = is_hit && (first_j == tid);
-        if (warp < 2) {
+        if (warp < PLAN_WARPS) {
             const int my_cnt = is_first ? count_same : 0;
             const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
             int pref = my_pack;
@@ -866,27 +867,40 @@ __global__ void route_topk_doorbell_hitplan_kernel(
                 const int up = __shfl_up_sync(0xffffffffu, pref, d);
                 if (lane >= d) pref += up;
             }
-            s_excl[tid] = pref - my_pack;
+            if (tid < PLAN_MAX) s_excl[tid] = pref - my_pack;
             if (lane == 31) s_wsum[warp] = pref;
         }
         __syncthreads();
-        if (warp >= 2) return;
+        if (warp >= PLAN_WARPS) return;
 
         if (is_first) {
-            const int tot = s_excl[tid] + (warp == 1 ? s_wsum[0] : 0);
+            int w_off = 0;
+#pragma unroll
+            for (int w = 0; w < PLAN_WARPS; ++w) {
+                if (w < warp) w_off += s_wsum[w];
+            }
+            const int tot = s_excl[tid] + w_off;
             const int grp_idx = tot & 0xffff;
             const int ent_start = tot >> 16;
             ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
             start[grp_idx] = ent_start;
         }
         if (is_hit) {
-            const int fj_tot = s_excl[first_j] + ((first_j >= 32) ? s_wsum[0] : 0);
+            const int fj_warp = first_j >> 5;
+            int fj_off = 0;
+#pragma unroll
+            for (int w = 0; w < PLAN_WARPS; ++w) {
+                if (w < fj_warp) fj_off += s_wsum[w];
+            }
+            const int fj_tot = s_excl[first_j] + fj_off;
             const int out_idx = (fj_tot >> 16) + rank_in_group;
             dst[out_idx] = tid;
             tok[out_idx] = tid / K;
         }
         if (tid == 0) {
-            const int total_pack = s_wsum[0] + s_wsum[1];
+            int total_pack = 0;
+#pragma unroll
+            for (int w = 0; w < PLAN_WARPS; ++w) total_pack += s_wsum[w];
             const int groups = total_pack & 0xffff;
             const int entries = total_pack >> 16;
             start[groups] = entries;
@@ -1022,7 +1036,7 @@ bool native_router_topk_doorbell_hitplan_supported(int n_expert, int k, int n_to
     (void) n_expert; (void) k; (void) n_tok;
     return false;
 #else
-    if (n_tok < 1 || n_tok > 8 || n_tok * k > 64) return false;
+    if (n_tok < 1 || n_tok > 16 || n_tok * k > 160) return false;
     if (!((n_expert == 256 && k == 8) || (n_expert == 128 && k == 8) || (n_expert == 512 && k == 10))) return false;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -1068,7 +1082,7 @@ void native_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, floa
         } else {
             throw std::invalid_argument("native_router_topk_doorbell_hitplan: unsupported (n_expert, k)");
         }
-    } else {
+    } else if (n_tok <= 8 && n_tok * k <= 80) {
         if (n_expert == 256 && k == 8) {
             route_topk_doorbell_hitplan_kernel<256, 8, 8><<<1, 256, 0, s>>>(
                 logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
@@ -1079,6 +1093,22 @@ void native_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, floa
                 res_layer, cache_base, slot_off, blob, hit_pl, capx);
         } else if (n_expert == 512 && k == 10) {
             route_topk_doorbell_hitplan_kernel<512, 10, 8><<<1, 256, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        } else {
+            throw std::invalid_argument("native_router_topk_doorbell_hitplan: unsupported (n_expert, k)");
+        }
+    } else {
+        if (n_expert == 256 && k == 8) {
+            route_topk_doorbell_hitplan_kernel<256, 8, 16><<<1, 512, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        } else if (n_expert == 128 && k == 8) {
+            route_topk_doorbell_hitplan_kernel<128, 8, 16><<<1, 512, 0, s>>>(
+                logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
+                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+        } else if (n_expert == 512 && k == 10) {
+            route_topk_doorbell_hitplan_kernel<512, 10, 16><<<1, 512, 0, s>>>(
                 logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
                 res_layer, cache_base, slot_off, blob, hit_pl, capx);
         } else {

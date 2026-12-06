@@ -15319,11 +15319,12 @@ int main(int argc, char** argv) {
                              gs.link_gbps, gs.pcie_frac);
             }
         };
-        // the serial windows of one GPU, where the pool can admit (expert_pool_dispatch_multi's fetch_on)
+        // the serial windows of one GPU (including single-GPU --batch), where the pool can admit (expert_pool_dispatch_multi's fetch_on)
         const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : multi_gpu || !stages.empty() ? "a layer split" : peer.valid() ? "--peer-device"
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
-                              : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch"
+                              : o.pipeline_windows > 0 ? "--pipeline-windows"
+                              : (o.batch > 0 && o.batch_groups > 1) ? "--batch-groups"
                               : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; default 2 on <= 16 GiB sm_120 and <= 13 GiB sm_86/sm_89)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
@@ -17541,6 +17542,15 @@ int main(int argc, char** argv) {
             }
             const Clock::time_point w0 = Clock::now();
             drive.d.defer_usage = false;
+            // Pause STRATA_ADAPT_FETCH while a prompt read is active (interleaved loan or concurrent reader thread)
+            // so batch_step never mutates host_res or overwrites cache slots beside Prefill; P.dst2 is still cleared.
+            const int saved_fetch_admit = drive.d.fetch_admit;
+            if (in_prompt_read) drive.d.fetch_admit = 0;
+            struct RestoreFetchAdmit {
+                int& target;
+                int saved;
+                ~RestoreFetchAdmit() { target = saved; }
+            } restore_fetch_admit{drive.d.fetch_admit, saved_fetch_admit};
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
@@ -20553,6 +20563,10 @@ int main(int argc, char** argv) {
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
+                    if (!conc_read && drive.d.res_dirty) {
+                        if (!res_sync(false, e)) return false;
+                        cudaStreamSynchronize(ver.stream());
+                    }
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
@@ -20645,6 +20659,10 @@ int main(int argc, char** argv) {
                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
                         !req_imgs.empty() || kvg.on)
                         return run(q, r);
+                    if (drive.d.res_dirty) {
+                        if (!res_sync(false, e)) return false;
+                        cudaStreamSynchronize(ver.stream());
+                    }
                     std::atomic<bool> done{false};
                     bool read_ok = false;
                     in_prompt_read = true;

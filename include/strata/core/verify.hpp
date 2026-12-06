@@ -448,6 +448,7 @@ private:
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
+    bool batch_bp_rec_ = false;            ///< active batch window uses 2-stage 0-ULP bit-plane greedy head
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
@@ -456,9 +457,26 @@ private:
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
+    bool batch_slots_greedy(const int* rows, int S) const {
+        if (slot_sp_.empty()) return true;
+        for (int t = 0; t < S; ++t) {
+            const int r = rows[t];
+            if (r < 0 || (size_t) r >= slot_sp_.size()) return false;
+            const auto& sp = slot_sp_[(size_t) r];
+            const bool pen = sp.penalty_last_n > 0 &&
+                             (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+            if ((!sp.greedy && sp.temperature > 0.0f) || pen || sp.logit_bias != nullptr) return false;
+        }
+        return true;
+    }
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
+        return k;
+    }
+    std::vector<int> exec_bkey(const int* rows, int S, int hbase) const {
+        std::vector<int> k = bkey(rows, S, hbase);
+        k.push_back(batch_bp_rec_ ? 1 : 0);
         return k;
     }
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
@@ -768,8 +786,10 @@ private:
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses
-    static constexpr int64_t kStagingBlobs = 8;
-    static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (of <= 8)
+    static constexpr int64_t kStagingBlobsBase = 8;
+    static constexpr int64_t kStagingBlobsWide = 16;
+    int64_t staging_blobs_ = kStagingBlobsBase;                   // 16 when max_t > 8 and VRAM > 6 GiB (STRATA_STAGING_BLOBS=0 -> 8)
+    static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (strides over all PCIe groups)
     uint8_t* hit_xq_ = nullptr;
     uint8_t* nat_xq_ = nullptr;   // plan v0.3 P6: q8_1 activations for a native pack's grouped experts
     float* nat_xr_ = nullptr;     // APR: the Hadamard-rotated expert input (the shared expert and the CPU keep xm); nullptr

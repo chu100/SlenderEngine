@@ -4306,8 +4306,9 @@ PARALLEL_STACK_ENV = {
 # 0.2.10: the two parts that need the card's free VRAM are the ENGINE's own, never an environment variable of ours: the FP16 weight
 # cache (bit-exact; takes only VRAM beyond 3 GiB kept free) and no loan of cache slots (only when every expert is resident and the
 # prompt path's own buffers fit beside 3 GiB; KL 0.006, QUAL-PAR2).  STRATA_PF_W16_CACHE_MIB=0 and STRATA_AUTO_NOBORROW=0 turn them off.
-# Only where the stack was run alone: Linux CUDA, all nine.  HIP got no measurement without replicas (its only run was inside the
-# replica config), Windows none at all (its host-arena / pinned-memory path differs): nothing there.
+# Enabled on Linux CUDA and Windows CUDA (all nine vars use pure std::vector/std::thread + CUDA APIs with no
+# Linux-only syscalls).  HIP got no measurement without replicas (its only run was inside the replica config) and
+# macOS has no CUDA backend: nothing there.  STRATA_PARALLEL_STACK=0 turns the whole bundle off.
 
 
 def parallel_slots(cfg: dict) -> int:
@@ -4324,18 +4325,21 @@ def parallel_slots(cfg: dict) -> int:
 
 
 def parallel_stack_platform() -> bool:
-    """Linux only: the stack was run on Linux CUDA; Windows (own host-arena path) and macOS were not."""
-    return sys.platform.startswith("linux")
+    """Linux and Windows CUDA: all nine parallel-stack features are portable C++/CUDA; macOS has no CUDA backend."""
+    return sys.platform.startswith("linux") or os.name == "nt"
 
 
 def parallel_stack_env(env: dict, cfg: dict) -> None:
     """Switch the exact parallel stack on (setdefault: a value the user or the config set stays) when the config runs batch
-    slots on a CUDA or HIP Qwen engine.  Other engines (DeepSeek, SYCL, Metal) do not read these."""
+    slots on a Linux or Windows CUDA Qwen engine.  Other engines (DeepSeek, SYCL, Metal, Vulkan, HIP) do not set these.
+    Set STRATA_PARALLEL_STACK=0 to disable the bundle."""
     if parallel_slots(cfg) < 2 or (cfg.get("arch") or "") == "deepseek41" or cfg.get("backend") in ("sycl", "metal", "vulkan"):
         return
     if not parallel_stack_platform():
         return
     if cfg.get("backend") == "hip":
+        return
+    if env.get("STRATA_PARALLEL_STACK") == "0":
         return
     for k, v in PARALLEL_STACK_ENV.items():
         env.setdefault(k, v)
@@ -4355,7 +4359,7 @@ GDN_STACK_GFX12 = {"STRATA_GDN_CHUNKED": "1"}
 
 
 def gdn_stack_env(env: dict, cfg: dict, archs: dict | None = None) -> None:
-    if not parallel_stack_platform():                                   # Linux only (same rule as the parallel stack)
+    if not (parallel_stack_platform() and sys.platform.startswith("linux")):   # Linux only
         return
     if (cfg.get("arch") or "qwen4exp") != "qwen4exp" or cfg.get("backend") in ("sycl", "metal", "vulkan"):
         return                                                          # only the model the numbers are from
