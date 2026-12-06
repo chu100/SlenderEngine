@@ -97,7 +97,7 @@ Args parse_args(int argc, char** argv) {
             }
         }
         else if (k == "--draft") a.draft = val();
-        else if (k == "--draft-model") a.draft_model = val();
+        else if (k == "--draft-model" || k == "--draft-pack") a.draft_model = val();
         else if (k == "--max-context") a.max_ctx = std::stoi(val());
         else if (k == "--spec") a.K = std::stoi(val());
         else if (k == "--lookup") a.lookup = std::stoi(val());
@@ -117,9 +117,15 @@ Args parse_args(int argc, char** argv) {
     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
     if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
     if (a.draft == "dflash2") {
-        if (a.gguf.empty() || a.draft_model.empty() || (a.draft_vocab.empty() && a.mtp_dir.empty()))
-            throw std::runtime_error("--draft dflash2 needs --native, --draft-model PACK and --draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin)");
-        if (a.draft_vocab.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
+        if (a.gguf.empty() || a.draft_model.empty())
+            throw std::runtime_error("--draft dflash2 needs --native and --draft-model/--draft-pack PACK");
+        if (a.draft_vocab.empty() && !a.mtp_dir.empty()) {
+            const std::string p = a.mtp_dir + "/draft_vocab.bin";
+            if (std::FILE* f = std::fopen(p.c_str(), "rb")) {
+                std::fclose(f);
+                a.draft_vocab = p;
+            }
+        }
     } else if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
@@ -1083,7 +1089,7 @@ float half_bits_to_float(uint16_t h) {
 // Engine::embed_token does) handed to the bridge, which puts them on the first card
 void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     std::vector<int32_t> vocab;
-    {
+    if (!a.draft_vocab.empty()) {
         std::FILE* f = std::fopen(a.draft_vocab.c_str(), "rb");
         if (!f) throw std::runtime_error("dflash2: cannot open the draft vocabulary " + a.draft_vocab);
         int32_t id;
@@ -1094,10 +1100,21 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
             if (t < 0 || t >= m.vocab) throw std::runtime_error("dflash2: " + a.draft_vocab + " holds a token outside the vocabulary");
     }
     const fnx::Tensor* out = m.g.find("output.weight");
-    if (!out || out->type != fnx::T_Q8_0) throw std::runtime_error("dflash2: output.weight is not Q8_0");
+    if (!out || (out->type != fnx::T_Q8_0 && out->type != fnx::T_Q6_K))
+        throw std::runtime_error("dflash2: output.weight must be Q8_0 or Q6_K");
     const size_t rb = out->row_bytes();
-    std::vector<uint8_t> rows(vocab.size() * rb);
-    for (size_t i = 0; i < vocab.size(); ++i) std::memcpy(rows.data() + i * rb, out->data + (size_t) vocab[i] * rb, rb);
+    std::vector<uint8_t> rows;
+    const void* head_ptr = nullptr;
+    int64_t head_n_rows = 0;
+    if (vocab.empty()) {
+        head_ptr = out->data;
+        head_n_rows = m.vocab;
+    } else {
+        rows.resize(vocab.size() * rb);
+        for (size_t i = 0; i < vocab.size(); ++i) std::memcpy(rows.data() + i * rb, out->data + (size_t) vocab[i] * rb, rb);
+        head_ptr = rows.data();
+        head_n_rows = (int64_t) vocab.size();
+    }
     const fnx::Tensor* te = m.tok_embd;
     auto embed = [te, &m](int tok, float* o) {
         if (tok < 0 || tok >= m.vocab) throw std::runtime_error("dflash2: embedding of token " + std::to_string(tok));
@@ -1110,8 +1127,11 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
         }
     };
     std::string err;
-    if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, 8, embed, err)) throw std::runtime_error(err);
-    std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
+    if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, head_ptr, rb, (int) out->type, embed, err, head_n_rows))
+        throw std::runtime_error(err);
+    std::fprintf(stderr, "sfnx: DFlash2 on card 0: N=%d, %lld draft tokens%s, %d drafter(s), %.0f MiB of VRAM\n",
+                 br.n_embd(), (long long) br.n_draft_vocab(), br.head_screened() ? " (2-bit proxy screen)" : "",
+                 br.lanes(), (double) br.vram_bytes() / 1048576.0);
 }
 
 // the engine state after a failure part way is unknown: say why and _exit at once (the front end starts it again). No

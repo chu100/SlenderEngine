@@ -28,22 +28,27 @@ public:
     Bridge& operator=(const Bridge&) = delete;
 
     // pack: tools/dflash2_pack.py's file (Q8_0 or Q4_0 matrices); device: the card; lanes: drafters (one per engine lane);
-    // vocab: the draft vocabulary's token ids, head_rows: those tokens' rows of output.weight (Q8_0 blocks, vocab.size() * row_bytes, host);
+    // vocab: the draft vocabulary's token ids (empty: full output.weight with head_n_rows rows);
+    // head_rows: those tokens' rows of output.weight (row_bytes each, host);
     // embed(tok, out): the token's embedding row (N floats), host side. Everything is allocated here, before the engine sizes its K/V pool
     bool load(const std::string& pack, int device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
-              int head_type, std::function<void(int, float*)> embed, std::string& err);
+              int head_type, std::function<void(int, float*)> embed, std::string& err, int64_t head_n_rows = 0);
     int device() const;
     int lanes() const;
-    const std::vector<int>& tap_layers() const;   // {5, 15, 25, 35, 45}
+    int n_embd() const;
+    int n_taps() const;
+    int64_t n_draft_vocab() const;
+    bool head_screened() const;
+    const std::vector<int>& tap_layers() const;   // {5, 15, 25, 35, 45} (Flash-Next) or {1, 10, 19, 28, 37} (Qwen4)
     uint64_t vram_bytes() const;                  // everything it holds on its card
 
-    // window taps: R (stride D = 4 N), bo (stride N) and inj (stride 4) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)
+    // window taps: R (stride D = 4 * n_embd), bo (stride n_embd) and inj (stride 4) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)
     // for tap slot `slot`. Enqueued on `stream`, so it can be captured into a graph
-    static void tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, void* stream);
+    static void tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, int n_embd, void* stream);
 
-    float* landing(int lane) const;   // [kRows][kTaps][kNEmbd] on the drafter's card: the rows a draft() reads (its graphs are captured on it)
+    float* landing(int lane) const;   // [kRows][kTaps][n_embd] on the drafter's card: the rows a draft() reads (its graphs are captured on it)
     void* stream(int lane) const;
-    // the committed rows' taps (device, [n][kTaps * kNEmbd]) for positions pos0 ... into lane's ring; waits
+    // the committed rows' taps (device, [n][kTaps * n_embd]) for positions pos0 ... into lane's ring; waits
     bool context(int lane, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     // one round: rows 0..n_new-1 of landing(lane) are the committed rows at pos0 ..., anchor the last committed token (at pos0 + n_new)
     bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err);

@@ -70,7 +70,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
     // of the cards': every card has the same pages)
     int ctx_pages = max_ctx / KVP_POS + 2;
-    if (kv_q8()) {
+    const bool kv_exact = env_int("FNX_KV_EXACT", FNX_QWEN4 ? 1 : 0) != 0;
+    if (kv_q8() && !kv_exact) {
         double ratio = 1e9;
         for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_page(cc, false) / kvp_page(cc, true));
         ctx_pages = (int) (ctx_pages * ratio);
@@ -102,17 +103,28 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             const size_t margin = kv_max + (PF_MARGIN_MIB << 20);
             struct Cfg { int rows, pass; size_t mib; };
 #if FNX_QWEN4
-            const Cfg cfgs[] = {{8192, 4, 3400}, {8192, 2, 2500}, {4096, 4, 1400}, {4096, 2, 900}, {2048, 2, 450}, {1024, 2, 250}};
-            Cfg pick = cfgs[5];
+            const bool pf_compact = env_int("FNX_PF_COMPACT", 1) != 0;
+            const bool has_ec = m.cards[0].ec.n_slots > 0;
+            const Cfg cfgs_compact[] = {{4096, 2, 1250}, {2048, 2, 650}, {1024, 2, 350}};
+            const Cfg cfgs_compact_ec[] = {{4096, 4, 1700}, {4096, 2, 1250}, {2048, 2, 650}, {1024, 2, 350}};
+            const Cfg cfgs_full[] = {{8192, 4, 3400}, {8192, 2, 2500}, {4096, 4, 1400}, {4096, 2, 900}, {2048, 2, 450}, {1024, 2, 250}};
+            const Cfg* cfgs_ptr = pf_compact ? (has_ec ? cfgs_compact_ec : cfgs_compact) : cfgs_full;
+            const size_t cfgs_n = pf_compact ? (has_ec ? std::size(cfgs_compact_ec) : std::size(cfgs_compact)) : std::size(cfgs_full);
+            Cfg pick = cfgs_ptr[cfgs_n - 1];
+            for (size_t ci = 0; ci < cfgs_n; ++ci)
+                if ((cfgs_ptr[ci].mib << 20) + margin <= free_min) {
+                    pick = cfgs_ptr[ci];
+                    break;
+                }
 #else
             const Cfg cfgs[] = {{8192, 4, 4148}, {8192, 2, 3028}, {4096, 4, 1673}, {4096, 2, 1112}};
             Cfg pick = cfgs[3];
-#endif
             for (const Cfg& cf : cfgs)
                 if ((cf.mib << 20) + margin <= free_min) {
                     pick = cf;
                     break;
                 }
+#endif
             rows = pick.rows;
             pf_pass_pick_ = pick.pass;
             if (pick.rows != 8192 || pick.pass != 4)
@@ -205,7 +217,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                              "(use strata::kernels::P2pAllReduceContext for CUDA PLX P2P)\n");
 #endif
     recover_ssm_ = env_int("FNX_RECOVER_SSM", FNX_QWEN4 ? 1 : 0) != 0;
-    const bool recover_skip_snap = recover_ssm_ && env_flag("FNX_RECOVER_SSM_NO_SNAP");
+    const bool recover_skip_snap = recover_ssm_ && env_int("FNX_RECOVER_SSM_NO_SNAP", (FNX_QWEN4 && lanes <= 1) ? 1 : 0) != 0;
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[c];
         CardBuf* b = new CardBuf();
@@ -1092,9 +1104,11 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
         if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
     }
-    if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
-    else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
-    moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
+    static const bool moe_fuse_act = env_int("FNX_MOE_FUSE_ACT", FNX_QWEN4 ? 1 : 0) != 0;
+    const bool fuse_act = moe_fuse_act && (ffs % 32 == 0) && (ffs <= FF_CARD_MAX) && (P <= MAXT * TOPK);
+    if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N, fuse_act);
+    else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, fuse_act);
+    moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, fuse_act);
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     RingMoe m;
     m.part = b.part;
@@ -1396,11 +1410,12 @@ void Engine::df2_tap_window(int l, int T) {
     if (!df2_ || df2_slot_[(size_t) l] < 0) return;
     CardBuf& b = *cb_[0];
     ck(cudaSetDevice(b.dev), "set");
-    df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * df2::kNEmbd, b.st);
+    df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * N, N, b.st);
 }
 
 void Engine::df2_attach(df2::Bridge& br) {
-    if (N != df2::kNEmbd) throw std::runtime_error("df2_attach: DFlash2 bridge is sized for N=2560; use --mtp nextn for Qwen4");
+    if (br.n_embd() != N)
+        throw std::runtime_error("df2_attach: DFlash2 pack n_embd=" + std::to_string(br.n_embd()) + " does not match engine N=" + std::to_string(N));
     if (br.device() != cb_[0]->dev) throw std::runtime_error("df2_attach: the drafter is not on the first card");
     if (br.lanes() < (int) lanes_.size()) throw std::runtime_error("df2_attach: fewer drafters than lanes");
     if (br.tap_layers().size() != (size_t) df2::kTaps) throw std::runtime_error("df2_attach: the pack taps " + std::to_string(br.tap_layers().size()) + " layers, the engine expects " + std::to_string(df2::kTaps));
@@ -1411,7 +1426,7 @@ void Engine::df2_attach(df2::Bridge& br) {
         df2_slot_[(size_t) l] = (int) i;
     }
     ck(cudaSetDevice(cb_[0]->dev), "set");
-    df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+    df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * N);
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
     df2_ = &br;
 }

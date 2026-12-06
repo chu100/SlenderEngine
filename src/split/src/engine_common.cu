@@ -355,7 +355,7 @@ void Engine::warm_graphs() {
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
     // as there are, up to the rows, dealt out evenly
-    if (batch_drafts() != BatchDrafts::off && precap()) {
+    if (lanes.size() > 1 && batch_drafts() != BatchDrafts::off && precap()) {
         // FNX_PRECAP: every uniform layout (k rows a lane) of the first n lanes, n = 1 .. lanes, kept as graphs: a window of the lanes
         // in order with the same drafts each (or none) then never captures. The mean capture is what the planner is charged
         const auto t0 = std::chrono::steady_clock::now();
@@ -375,7 +375,7 @@ void Engine::warm_graphs() {
         for (const auto& v : cb_[0]->batch_cache) total += (long) v.size();
         std::fprintf(stderr, "fnx: warm: precapture done: %lu captures, %.1f ms each, %ld graphs held, %.1f s\n", n_cap, warm_capture_ms, total,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    } else if (batch_drafts() != BatchDrafts::off)
+    } else if (lanes.size() > 1 && batch_drafts() != BatchDrafts::off)
         for (int T = 2; T <= MAXT; ++T) {
             const int n = std::min((int) lanes.size(), T);
             std::vector<int> counts((size_t) n, T / n);
@@ -1681,7 +1681,7 @@ void Engine::df2_catch_up(int lane, int pos0) {
     long from = std::max({L.lo, have, (long) pos0 - df2::kRing + 1});
     const long to = std::min<long>(L.hi, pos0);
     if (from >= to) return;
-    constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
+    constexpr size_t rowf = (size_t) df2::kTaps * N;
     std::string err;
     while (from < to) {   // (the ring wraps at kRing positions: at most two runs)
         const long slot = from % df2::kRing, n = std::min<long>(to - from, df2::kRing - slot);
@@ -1696,10 +1696,10 @@ void Engine::df2_defer(const Df2Req& r) {
     Df2Lane& L = df2_lane_[(size_t) r.lane];
     if (!L.ring) {
         ck(cudaSetDevice(cb_[0]->dev), "set");
-        ck(cudaHostAlloc((void**) &L.ring, (size_t) df2::kRing * df2::kTaps * df2::kNEmbd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "df2 tap ring");
+        ck(cudaHostAlloc((void**) &L.ring, (size_t) df2::kRing * df2::kTaps * N * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "df2 tap ring");
         own_pinned(L.ring);
     }
-    constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
+    constexpr size_t rowf = (size_t) df2::kTaps * N;
     ck(cudaSetDevice(cb_[0]->dev), "set");
     long pos = r.pos0;
     for (int done = 0; done < r.used;) {
@@ -1718,7 +1718,7 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
     const auto t0 = std::chrono::steady_clock::now();
     df2::Bridge& B = *df2_;
     ck(cudaSetDevice(cb_[0]->dev), "set");
-    constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
+    constexpr size_t rowf = (size_t) df2::kTaps * N;
     std::string err;
     for (Df2Req& r : reqs) {
         if (r.used < 1 || r.row0 < 0 || r.row0 + r.used > MAXT) throw std::runtime_error("df2_draft: rows outside the window");

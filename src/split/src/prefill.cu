@@ -299,9 +299,9 @@ __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half
 // a receive slot per reduce hop, flags [2 sets][PF_RING_STEPS] set by the previous card's stream; n*: the next card's;
 // plan: this card's steps (pf_ring_plan.hpp)
 struct Engine::PfRing {
-    __half *send, *in[NCARD - 1][2], *ag[2];   // in, ag: host memory, written by the previous card
-    __half *din[NCARD - 1][2], *dag[2];        // this card's own copies in device memory (the add and the output read these)
-    __half *nin[NCARD - 1][2], *nag[2];
+    __half *send = nullptr, *in[NCARD - 1][2] = {}, *ag[2] = {};   // in, ag: host memory, written by the previous card
+    __half *din[NCARD - 1][2] = {}, *dag[2] = {};                  // this card's own copies in device memory (the add and the output read these)
+    __half *nin[NCARD - 1][2] = {}, *nag[2] = {};
     unsigned *flags, *nflags;
     __half* pag[NCARD][2];   // every card's gathered rows and flags (the direct gather writes to all of them)
     unsigned* pflags[NCARD];
@@ -854,6 +854,15 @@ void Engine::pf_seq_reset(unsigned start) {
 
 void Engine::prefill_alloc() {
     if (!pf_.empty()) throw std::runtime_error("prefill_alloc: the prompt path's buffers exist already");
+    const bool pf_compact = env_int("FNX_PF_COMPACT", FNX_QWEN4 ? 1 : 0) != 0;
+#if FNX_HIP
+    const bool pf_ring_dma = env_int("FNX_PF_DMA", 0) != 0;
+#elif defined(FNX_CUDA_PEER) && FNX_CUDA_PEER
+    // CUDA PLX P2P: r.in/r.ag already live in local device VRAM, so DMA host->device is unnecessary and peer stores go via kernel + __threadfence_system().
+    const bool pf_ring_dma = pf_peer_ ? false : (env_int("FNX_PF_DMA", 1) != 0);
+#else
+    const bool pf_ring_dma = env_int("FNX_PF_DMA", 1) != 0;
+#endif
     pf_.resize(NCARD);
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -916,6 +925,7 @@ void Engine::prefill_alloc() {
             p->ple_key = a.take<float>((size_t) pf_c_ * D);
             p->ple_val = a.take<float>((size_t) pf_c_ * N);
             p->ple_tmp = a.take<float>((size_t) 2 * MAXT * D);
+            if (pf_compact) p->ple_emb = a.take<float>((size_t) pf_c_ * N);
         };
         size_t phase = 0;
         {
@@ -924,6 +934,7 @@ void Engine::prefill_alloc() {
             attn_set(dry), phase = std::max(phase, dry.off), dry.off = 0;
             rec_set(dry), phase = std::max(phase, dry.off), dry.off = 0;
             ple_set(dry), phase = std::max(phase, dry.off);
+            if (pf_compact) phase = std::max(phase, (size_t) pf_c_ * D * sizeof(float));
         }
         char* region = big.fits(phase) ? big.take<char>(phase) : palloc<char>(phase);
         for (auto set : {0, 1, 2, 3}) {
@@ -935,7 +946,7 @@ void Engine::prefill_alloc() {
         }
         auto from_big = [&](size_t floats) { return big.fits(floats * sizeof(float)) ? big.take<float>(floats) : palloc<float>(floats); };
         p->up32 = from_big(std::max<size_t>((size_t) pf_c_ * D, (size_t) pf_c_ * NQH * 2 * HD / 2 + 16));
-        p->xf = from_big((size_t) pf_c_ * D);
+        p->xf = pf_compact ? reinterpret_cast<float*>(region) : from_big((size_t) pf_c_ * D);
         p->bo_a = from_big((size_t) pf_c_ * N);
         p->widx = from_big((size_t) qsa_rows() * N);
         p->wh = palloc<__half>(PF_WH);
@@ -963,7 +974,7 @@ void Engine::prefill_alloc() {
         p->njobs = palloc<int>(2);
         p->jobs_gu = palloc<BigJob>(pf_jobs_);
         p->jobs_dn = palloc<BigJob>(pf_jobs_);
-        p->ple_emb = palloc<float>((size_t) pf_c_ * N);
+        if (!pf_compact) p->ple_emb = palloc<float>((size_t) pf_c_ * N);
         p->ctl = palloc<int>((size_t) (1 + (pf_c_ / MAXT)) * 2);
         p->ring_sm = env_int("FNX_PF_RING_SM", 0) != 0;   // strata-split: the chunk sums go through host memory on the copy engines; FNX_PF_RING_SM=1 is the GPU-thread ring (slower, kept as the fallback path)
         p->ring = b.ring;
@@ -989,8 +1000,10 @@ void Engine::prefill_alloc() {
                     for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = hpalloc<__half>(share);   // a slot per reduce hop
                     r.ag[k] = hpalloc<__half>((size_t) pf_c_ * N);
                 }
-                for (int h = 0; h < NCARD - 1; ++h) r.din[h][k] = palloc<__half>(share);
-                r.dag[k] = palloc<__half>((size_t) pf_c_ * N);
+                if (!pf_compact || pf_ring_dma || rccl_on_) {
+                    for (int h = 0; h < NCARD - 1; ++h) r.din[h][k] = palloc<__half>(share);
+                    r.dag[k] = palloc<__half>((size_t) pf_c_ * N);
+                }
             }
 #if FNX_HIP
             if (pf_peer_) r.flags = ppalloc<unsigned>(2 * PF_RING_STEPS);
@@ -1211,14 +1224,7 @@ void Engine::prefill_alloc() {
 #endif
         // HIP: the copy-engine receive/gather is opt-in (FNX_PF_DMA=1). On gfx1201 a DMA read of a peer's host stores was not always complete when the flag
         // said so (FNX_PF_DMA_CHECK=1 finds it; answers varied from start to start), and it was not faster; the kernel reads are repeatable
-#if FNX_HIP
-        r.dma = env_int("FNX_PF_DMA", 0) != 0;
-#elif defined(FNX_CUDA_PEER) && FNX_CUDA_PEER
-        // CUDA PLX P2P: r.in/r.ag already live in local device VRAM, so DMA host->device is unnecessary and peer stores go via kernel + __threadfence_system().
-        r.dma = pf_peer_ ? false : (env_int("FNX_PF_DMA", 1) != 0);
-#else
-        r.dma = env_int("FNX_PF_DMA", 1) != 0;   // (FNX_HIP is defined only by the HIP build: an expression use of it does not compile on NVIDIA)
-#endif
+        r.dma = pf_ring_dma;
         r.dma_check = env_int("FNX_PF_DMA_CHECK", 0) != 0;
         if (env_int("FNX_PF_DMA_BARRIER", 0) != 0) {
             ckc(cudaSetDevice(p.dev), "set");
@@ -1345,7 +1351,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (df2_) {   // DFlash2: this read's last kRing positions are tapped into the lane's host ring (the drafter takes them at its first round)
         Df2Lane& L = df2_lane_[(size_t) cur_];
         if (!L.ring) {
-            ckc(cudaHostAlloc((void**) &L.ring, (size_t) df2::kRing * df2::kTaps * df2::kNEmbd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "df2 tap ring");
+            ckc(cudaHostAlloc((void**) &L.ring, (size_t) df2::kRing * df2::kTaps * N * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "df2 tap ring");
             own_pinned(L.ring);
         }
         df2_seg_end_ = h0 + (int) nt;
@@ -1393,10 +1399,10 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
 // the lane's host ring slots (position % kRing; a run that wraps is two launches)
 void Engine::df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj) {
     Df2Lane& L = df2_lane_[(size_t) cur_];
-    constexpr int64_t rowf = (int64_t) df2::kTaps * df2::kNEmbd;
+    constexpr int64_t rowf = (int64_t) df2::kTaps * N;
     for (int done = 0; done < n;) {
         const int pos = pos_first + done, at = pos % df2::kRing, k = std::min(n - done, df2::kRing - at);
-        df2::Bridge::tap(R + (size_t) (row + done) * D, bo + (size_t) (row + done) * N, inj + (size_t) (row + done) * HC, k, slot, L.ring + (size_t) at * rowf, rowf, b.st);
+        df2::Bridge::tap(R + (size_t) (row + done) * D, bo + (size_t) (row + done) * N, inj + (size_t) (row + done) * HC, k, slot, L.ring + (size_t) at * rowf, rowf, N, b.st);
         done += k;
     }
 }

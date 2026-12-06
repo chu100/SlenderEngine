@@ -86,8 +86,10 @@ __device__ __forceinline__ void q4k_row(const char* wrow, int lane8, int n, cons
 }
 
 // sd.rows: the launch's first sd_rows rows of blocks make the shared expert's swiglu and down, a q8s block or two each
-// (one row of 14 blocks doing ~23 each took the launch 34 -> 61 us); first, so they start first (TT: the window's rows)
-template <int TT>
+// (one row of 14 blocks doing ~23 each took the launch 34 -> 61 us); first, so they start first (TT: the window's rows).
+// FUSE_ACT: each CTA computes 32 paired gate+up rows (Q8_1 block b = blockIdx.x), applies silu(gate)*up, and writes
+// pre-quantized block_q8_1 directly into g_moe_hq[jb.out[j]][b] (0-ULP bit-exact, eliminates 32x redundant down work).
+template <int TT, bool FUSE_ACT = false>
 __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_q4k(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
                                                           const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd,
                                                           int sd_rows) {
@@ -101,6 +103,39 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_q4k(MoeW w, const Job* _
     __shared__ Job jb;
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();
+    if constexpr (FUSE_ACT) {
+        static_assert(Q4K_ROWS == 32, "fused q4k gu expects 32 rows per block");
+        __shared__ float h_sh[TT][32];
+        const int ffs = w.nrows >> 1;
+        const int b = blockIdx.x;
+        const int r32 = threadIdx.x / Q4K_LPR, lane8 = threadIdx.x % Q4K_LPR;
+        const char* exp_base = moe_expert(w, jb.w);
+#pragma unroll 1
+        for (int pass = 0; pass < 2; ++pass) {
+            const int row = pass * ffs + b * Q4K_ROWS + r32;
+            float tmp[TT] = {};
+            q4k_row<TT>(exp_base + (size_t) row * w.row_a, lane8, jb.n, y, jb.y, N / 32, tmp);
+#pragma unroll
+            for (int j = 0; j < TT; ++j) {
+                if (j >= jb.n) break;
+                float v = tmp[j];
+#pragma unroll
+                for (int o = Q4K_LPR / 2; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (lane8 == 0) h_sh[j][r32] = pass == 0 ? v : (silu_(h_sh[j][r32]) * v);
+            }
+        }
+        __syncthreads();
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        for (int j = warp; j < jb.n; j += Q4K_THREADS / 32) {
+            const float xi = h_sh[j][lane];
+            const float amax = wmax(fabsf(xi)), sm = wsum(xi);
+            const float d = amax / 127.0f;
+            block_q8_1& h = g_moe_hq[jb.out[j]][b];
+            h.qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+            if (lane == 0) h.ds = make_half2(__float2half(d), __float2half(sm));
+        }
+        return;
+    }
     const int row = blockIdx.x * Q4K_ROWS + threadIdx.x / Q4K_LPR, lane8 = threadIdx.x % Q4K_LPR;
     const bool live = row < w.nrows;
     float tmp[TT] = {};
@@ -127,29 +162,46 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_q4k_big(MoeW w, const Bi
 }
 
 void gu_q4k_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out,
-                   cudaStream_t s, const ShexpDown& sd = ShexpDown{}) {
+                   cudaStream_t s, const ShexpDown& sd = ShexpDown{}, bool fuse_act = false) {
     if (w.ncols != N || w.row_a != (size_t) N / 256 * 144) throw std::runtime_error("moe gate|up q4_K: row layout");
     const int sd_rpb = sd.ffs == 128 ? (Q8S_THREADS / 8) : (Q8S_THREADS / 32);
-    const int gx = (w.nrows + Q4K_ROWS - 1) / Q4K_ROWS, sd_blocks = (sd.rows + sd_rpb - 1) / sd_rpb;
+    const int sd_blocks = sd.rows ? (sd.rows + sd_rpb - 1) / sd_rpb : 0;
+    if (fuse_act) {
+        const int ffs = w.nrows / 2;
+        if (w.nrows % 64 != 0 || ffs / 32 > DN_MAXB || njobs_max > MAXT * TOPK)
+            throw std::runtime_error("moe gate|up q4_K (fused): shape does not fit g_moe_hq");
+        const int gx = ffs / Q4K_ROWS;
+        const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
+        const dim3 grid(gx, njobs_max + sd_rows);
+#define FNX_Q4KF(t) case t: k_moe_gu_q4k<t, true><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        switch (T) {
+            FNX_Q4KF(1) FNX_Q4KF(2) FNX_Q4KF(3) FNX_Q4KF(4) FNX_Q4KF(5) FNX_Q4KF(6) FNX_Q4KF(7) FNX_Q4KF(8)
+            FNX_Q4KF(9) FNX_Q4KF(10) FNX_Q4KF(11) FNX_Q4KF(12) FNX_Q4KF(13) FNX_Q4KF(14) FNX_Q4KF(15) FNX_Q4KF(16)
+            default: throw std::runtime_error("moe gate|up q4_K (fused): T out of range");
+        }
+#undef FNX_Q4KF
+        return;
+    }
+    const int gx = (w.nrows + Q4K_ROWS - 1) / Q4K_ROWS;
     const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
     const dim3 grid(gx, njobs_max + sd_rows);
     switch (T) {
-        case 1: k_moe_gu_q4k<1><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 2: k_moe_gu_q4k<2><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 3: k_moe_gu_q4k<3><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 4: k_moe_gu_q4k<4><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 5: k_moe_gu_q4k<5><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 6: k_moe_gu_q4k<6><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 7: k_moe_gu_q4k<7><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 8: k_moe_gu_q4k<8><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 9: k_moe_gu_q4k<9><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 10: k_moe_gu_q4k<10><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 11: k_moe_gu_q4k<11><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 12: k_moe_gu_q4k<12><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 13: k_moe_gu_q4k<13><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 14: k_moe_gu_q4k<14><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 15: k_moe_gu_q4k<15><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
-        case 16: k_moe_gu_q4k<16><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 1: k_moe_gu_q4k<1, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 2: k_moe_gu_q4k<2, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 3: k_moe_gu_q4k<3, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 4: k_moe_gu_q4k<4, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 5: k_moe_gu_q4k<5, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 6: k_moe_gu_q4k<6, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 7: k_moe_gu_q4k<7, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 8: k_moe_gu_q4k<8, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 9: k_moe_gu_q4k<9, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 10: k_moe_gu_q4k<10, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 11: k_moe_gu_q4k<11, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 12: k_moe_gu_q4k<12, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 13: k_moe_gu_q4k<13, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 14: k_moe_gu_q4k<14, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 15: k_moe_gu_q4k<15, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+        case 16: k_moe_gu_q4k<16, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
         default: throw std::runtime_error("moe gate|up q4_K: T out of range");
     }
 }

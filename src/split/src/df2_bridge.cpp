@@ -42,7 +42,7 @@ Bridge::~Bridge() {
 }
 
 bool Bridge::load(const std::string& pack, int device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes, int head_type,
-                  std::function<void(int, float*)> embed, std::string& err) {
+                  std::function<void(int, float*)> embed, std::string& err, int64_t head_n_rows) {
     Impl& I = *p_;
     I.device = device;
     I.embed = std::move(embed);
@@ -56,7 +56,9 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         I.d.emplace_back(new Dflash2Drafter);
         if (!I.d.back()->clone_alloc(parent, err)) return false;
     }
-    const size_t bytes = vocab.size() * row_bytes;
+    const int64_t n_rows = vocab.empty() ? head_n_rows : (int64_t) vocab.size();
+    if (n_rows <= 0) { err = "dflash2: empty draft head"; return false; }
+    const size_t bytes = (size_t) n_rows * row_bytes;
     if (cudaMalloc((void**) &I.head, bytes) != cudaSuccess) { err = "dflash2: the draft head's rows do not fit"; return false; }
     if (cudaMemcpy(I.head, head_rows, bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: the draft head's upload"; return false; }
     I.extra += bytes;
@@ -79,7 +81,7 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         I.stage.push_back(s);
         I.anchor.emplace_back((size_t) N, 0.f);
     }
-    if (!parent.bind_raw(fn, I.head, head_type, (int64_t) vocab.size(), vocab, err)) return false;
+    if (!parent.bind_raw(fn, I.head, head_type, n_rows, vocab, err)) return false;
     for (int i = 1; i < lanes; ++i)
         if (!I.d[(size_t) i]->clone_bind(parent, err)) return false;
     for (auto& dr : I.d) dr->set_max_drafts(kDrafts);
@@ -89,6 +91,10 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
 
 int Bridge::device() const { return p_->device; }
 int Bridge::lanes() const { return (int) p_->d.size(); }
+int Bridge::n_embd() const { return p_->d.empty() ? 0 : p_->d[0]->n_embd(); }
+int Bridge::n_taps() const { return (int) p_->taps.size(); }
+int64_t Bridge::n_draft_vocab() const { return p_->d.empty() ? 0 : p_->d[0]->n_draft_vocab(); }
+bool Bridge::head_screened() const { return !p_->d.empty() && p_->d[0]->head_screened(); }
 const std::vector<int>& Bridge::tap_layers() const { return p_->taps; }
 
 uint64_t Bridge::vram_bytes() const {
@@ -97,8 +103,8 @@ uint64_t Bridge::vram_bytes() const {
     return v;
 }
 
-void Bridge::tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, void* stream) {
-    strata::kernels::df2_tap_gr(R, 4 * kNEmbd, bo, kNEmbd, inj, 4, out + (size_t) slot * kNEmbd, out_stride, rows, kNEmbd, 4, stream);
+void Bridge::tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, int n_embd, void* stream) {
+    strata::kernels::df2_tap_gr(R, (int64_t) 4 * n_embd, bo, n_embd, inj, 4, out + (size_t) slot * n_embd, out_stride, rows, n_embd, 4, stream);
 }
 
 float* Bridge::landing(int lane) const { return p_->d[(size_t) lane]->landing(); }
