@@ -3,6 +3,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/sm75_series.hpp"
+#include "strata/core/tc_sm75.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 #include <cstdlib>
@@ -3675,8 +3676,12 @@ bool prompt_attn_batch_g(const float* q, const QsaAttnPools& pools, const int32_
         if constexpr (!GATE) {
             if (volta) return launch70<G, 1>(q, pools, ids, steps, cap, s, attn, n_q, st);
         }
-        // Turing: v2 with register staging instead of cp.async, opt-in (STRATA_PA_V2T=1) until measured
-        static const bool v2t = [] { const char* e = std::getenv("STRATA_PA_V2T"); return e != nullptr && e[0] == '1'; }();
+        // Turing: v2 with register staging instead of cp.async — default ON on sm_75 (STRATA_PA_V2T=0 or STRATA_SM75_PERF=0 opts out).
+        static const bool v2t = [] {
+            const char* e = std::getenv("STRATA_PA_V2T");
+            if (e != nullptr && e[0] != '\0') return e[0] != '0';
+            return strata::sm75_series();
+        }();
         if (v1 || (turing && !v2t)) {
             // #1821 (xrip): v1 with the next chunk's rows prefetched in registers and K/V sharing one buffer (two blocks an
             // SM), the same bits.  STRATA_PA_V1_PREFETCH=0 / 1 forces it off / on; unset: a Turing card with
@@ -3722,7 +3727,18 @@ bool prompt_attn_cuda_cc(bool& volta, bool& turing, bool& t75) {
         }
         const char* w = std::getenv("STRATA_QSA_WARP");
         const int real_cc = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);
-        cc[dev] = w && (!std::strcmp(w, "1") || !std::strcmp(w, "attn")) && real_cc >= 75 ? 75 : real_cc;
+        int eff_cc = w && (!std::strcmp(w, "1") || !std::strcmp(w, "attn")) && real_cc >= 75 ? 75 : real_cc;
+        if (eff_cc >= 75 && strata::core::tc_disabled_by_env()) {
+            eff_cc = 60;
+        } else if (eff_cc == 75) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && strata::core::is_turing_non_tc_name(prop.name)) {
+                eff_cc = 60;   // GTX 16xx / T400..T2000 lack Tensor Cores; fall back to portable FP32 attention
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        cc[dev] = eff_cc;
     }
     if (cc[dev] < 70) return false;
     volta = cc[dev] < 75;
@@ -3757,7 +3773,7 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
-        cc[dev] = 10 * major + minor;
+        cc[dev] = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);
     }
     if (cc[dev] < 80) return false;
     cudaStream_t st = (cudaStream_t) stream;

@@ -26,6 +26,9 @@ void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bf
 /// y[i] = bf16(x[i]) for i < count.
 void launch_to_bf16(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t s);
 
+/// y[i] = fp16(clamp(bf16_to_f32(x[i]), -65504, 65504)) for i < count (pre-sm_80 FP16 TC GEMM path).
+void launch_bf16_to_fp16(const __nv_bfloat16* x, __half* y, size_t count, cudaStream_t s);
+
 // ---- GPU 2-Pass Separable Bicubic Resize (Pillow-exact 22-bit fixed-point taps) -------------------------------------
 
 /// Number of filter taps along one axis for bicubic resampling from `in_n` to `out_n`.

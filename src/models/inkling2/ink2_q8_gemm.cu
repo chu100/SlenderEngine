@@ -9,6 +9,7 @@
 
 #include "ink2_q8_gemm.hpp"
 #include "ink2_kernels.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -647,8 +648,13 @@ void warmup() {
     cudaFuncAttributes attr{};
     (void) cudaFuncGetAttributes(&attr, quantize_q8_act_kernel);
     (void) cudaFuncGetAttributes(&attr, rmsnorm_quantize_q8_act_kernel);
-    (void) cudaFuncGetAttributes(&attr, q8_0_gemm_tc_kernel);
-    (void) cudaFuncSetAttribute(q8_0_gemm_128x128_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes128);
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        strata::cc_major_of(major) >= 8) {
+        (void) cudaFuncGetAttributes(&attr, q8_0_gemm_tc_kernel);
+        (void) cudaFuncSetAttribute(q8_0_gemm_128x128_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes128);
+    }
     (void) cudaGetLastError();
 }
 

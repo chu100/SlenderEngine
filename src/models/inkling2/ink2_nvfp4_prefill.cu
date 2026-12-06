@@ -12,6 +12,7 @@
 
 #include "ink2_nvfp4_prefill.hpp"
 #include "ink2_kernels.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -75,6 +76,7 @@ __device__ __forceinline__ uint32_t smem_addr(const void* p) {
     return (uint32_t) __cvta_generic_to_shared(p);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 [[maybe_unused]] __device__ __forceinline__ void cp_async8(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_addr(dst)), "l"(src));
 }
@@ -92,7 +94,6 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
@@ -636,6 +637,7 @@ __device__ __forceinline__ int b_tile_row(int warp_n, int r) {
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 template <bool GATHER, bool SITU, int ROWS>
 __device__ __forceinline__ void load_stage_2term(int stage, int kt, uint8_t* smem, const uint8_t* a_src,
                                                  size_t tile_stride, int ntiles,
@@ -675,6 +677,7 @@ __device__ __forceinline__ void load_stage_2term(int stage, int kt, uint8_t* sme
         }
     }
 }
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------
 // Kernel 4a: Blackwell sm_120a 256-row x 128-token x K=128 2-stage cp.async16 mxf4nvf4 GEMM (92 KiB SMEM)
@@ -1141,6 +1144,10 @@ size_t gs_h_count(int n_jobs) {
 bool fp4_tc_available() {
     static int cached = -1;
     if (cached >= 0) return cached == 1;
+    if (strata::emulated_cc() > 0 && strata::emulated_cc() < 120) {
+        cached = 0;
+        return false;
+    }
     int* d = nullptr;
     int h = 0;
     if (cudaMalloc(&d, sizeof(int)) != cudaSuccess) {

@@ -1,6 +1,9 @@
 // src/vision/vision_kernels.cu - see src/vision/vision_kernels.cuh.
 #include "vision_kernels.cuh"
 
+#include "strata/core/emulate.hpp"
+#include "strata/core/tc_sm75.hpp"
+
 #include <cmath>
 #include <cstdint>
 
@@ -25,12 +28,24 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-// ---- FlashAttention (m16n8k16 FP16 Tensor Cores, FP32 softmax state) ------------------------------------------------
+// ---- FlashAttention (m16n8k16 on sm_80+, m16n8k8 x2 on sm_75, portable SIMT fallback for non-TC / < sm_75) ----------
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
+#else
+    (void) c; (void) a; (void) b0; (void) b1;
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
@@ -140,11 +155,15 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
             a[3] = pack_half2(s[2 * kt + 1][2], s[2 * kt + 1][3]);
 #pragma unroll
             for (int dt = 0; dt < NT; ++dt) {
-                uint32_t b0, b1;
+                uint32_t b0 = 0, b1 = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
                 const uint32_t addr = (uint32_t) __cvta_generic_to_shared(&sV[(kt * 16 + (lane & 15)) * DS + dt * 8]);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
                              : "=r"(b0), "=r"(b1)
                              : "r"(addr));
+#else
+                __trap();
+#endif
                 mma16816(o[dt], a, b0, b1);
             }
         }
@@ -170,9 +189,134 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
     }
 }
 
+// Portable SIMT FlashAttention fallback (0 MMA / 0 ldmatrix, ~10 KiB SMEM) for GTX 16xx non-TC Turing or < sm_75.
+template <int HD, int HDP>
+__global__ void __launch_bounds__(128) attention_simt_k(const __half* __restrict__ Q, const __half* __restrict__ K,
+                                                        const __half* __restrict__ V, __nv_bfloat16* __restrict__ O,
+                                                        int n, int q_begin, int q_end, float scale_log2) {
+    constexpr int kTile = 32;
+    constexpr int kStride = HDP + 8;
+    constexpr int kRegs = (HD + 31) / 32;   // 2 for HD=64, 3 for HD=72
+    constexpr int OW = H * HD;
+    __shared__ __align__(16) __half sK[kTile * kStride];
+    __shared__ __align__(16) __half sV[kTile * kStride];
+
+    const int h = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int q_idx = q_begin + (int) blockIdx.x * 4 + warp;
+    const bool q_ok = (q_idx < q_end);
+
+    const __half* Qh = Q + (size_t) h * (size_t) n * HDP;
+    const __half* Kh = K + (size_t) h * (size_t) n * HDP;
+    const __half* Vh = V + (size_t) h * (size_t) n * HDP;
+
+    float qv[kRegs], ov[kRegs];
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+        const int d = lane + i * 32;
+        qv[i] = (q_ok && d < HD) ? __half2float(Qh[(size_t) q_idx * HDP + d]) : 0.0f;
+        ov[i] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    constexpr int CH = HDP / 8;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    for (int k0 = 0; k0 < n; k0 += kTile) {
+        for (int i = tid; i < kTile * CH; i += 128) {
+            const int r = i / CH, c = i % CH;
+            const bool ok = (k0 + r) < n;
+            *reinterpret_cast<uint4*>(&sK[r * kStride + c * 8]) =
+                ok ? *reinterpret_cast<const uint4*>(Kh + (size_t) (k0 + r) * HDP + c * 8) : zero4;
+            *reinterpret_cast<uint4*>(&sV[r * kStride + c * 8]) =
+                ok ? *reinterpret_cast<const uint4*>(Vh + (size_t) (k0 + r) * HDP + c * 8) : zero4;
+        }
+        __syncthreads();
+
+        if (q_ok) {
+            const int nt = (n - k0 < kTile) ? (n - k0) : kTile;
+            float scores[kTile];
+            float mx = -INFINITY;
+            for (int j = 0; j < nt; ++j) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < kRegs; ++i) {
+                    const int d = lane + i * 32;
+                    if (d < HD) dot = fmaf(qv[i], __half2float(sK[j * kStride + d]), dot);
+                }
+                dot = warp_sum(dot) * scale_log2;
+                scores[j] = dot;
+                mx = fmaxf(mx, dot);
+            }
+            const float mn = fmaxf(m, mx);
+            const float corr = (m == -INFINITY) ? 0.0f : exp2f(m - mn);
+            l *= corr;
+#pragma unroll
+            for (int i = 0; i < kRegs; ++i) ov[i] *= corr;
+            m = mn;
+
+            for (int j = 0; j < nt; ++j) {
+                const float p = exp2f(scores[j] - mn);
+                l += p;
+#pragma unroll
+                for (int i = 0; i < kRegs; ++i) {
+                    const int d = lane + i * 32;
+                    if (d < HD) ov[i] = fmaf(p, __half2float(sV[j * kStride + d]), ov[i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_ok) {
+        const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        __nv_bfloat16* out_row = O + (size_t) (q_idx - q_begin) * OW + h * HD;
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i) {
+            const int d = lane + i * 32;
+            if (d < HD) out_row[d] = __float2bfloat16_rn(ov[i] * inv);
+        }
+    }
+}
+
+bool vision_device_has_tc() {
+    static int cached[64] = {};   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (cached[dev] == 0) {
+        bool ok = false;
+        if (!strata::core::tc_disabled_by_env()) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                const int cc = strata::cc_major_of(prop.major) * 10 + strata::cc_minor_of(prop.minor);
+                ok = (cc >= 80) || (cc == 75 && !strata::core::is_turing_non_tc_name(prop.name));
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        cached[dev] = ok ? 2 : 1;
+    }
+    return cached[dev] == 2;
+}
+
 __global__ void to_bf16_k(const float* x, __nv_bfloat16* y, size_t count) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) y[i] = __float2bfloat16_rn(x[i]);
+}
+
+__global__ void bf16_to_fp16_k(const __nv_bfloat16* __restrict__ x, __half* __restrict__ y, size_t count) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        float f = __bfloat162float(x[i]);
+        if (f > 65504.0f && !isinf(f)) f = 65504.0f;
+        else if (f < -65504.0f && !isinf(f)) f = -65504.0f;
+        y[i] = __float2half_rn(f);
+    }
 }
 
 // ---- GPU 2-Pass Separable Bicubic Resize (Pillow-exact 22-bit fixed-point taps) -------------------------------------
@@ -640,13 +784,23 @@ __global__ void pool_finish_k(const float* x, const float* bias, const float* sc
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin,
                       int q_end, int head_dim, float scale_log2, cudaStream_t s) {
     if (q_end <= q_begin || n <= 0) return;
-    const dim3 grid(grid_blocks((size_t) (q_end - q_begin), BQ), H);
-    if (head_dim == 64) attention_k<64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
-    else attention_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+    if (vision_device_has_tc()) {
+        const dim3 grid(grid_blocks((size_t) (q_end - q_begin), BQ), H);
+        if (head_dim == 64) attention_k<64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+        else attention_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+    } else {
+        const dim3 grid(grid_blocks((size_t) (q_end - q_begin), 4), H);
+        if (head_dim == 64) attention_simt_k<64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+        else attention_simt_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+    }
 }
 
 void launch_to_bf16(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t s) {
     if (count > 0) to_bf16_k<<<grid_blocks(count, 256), 256, 0, s>>>(x, y, count);
+}
+
+void launch_bf16_to_fp16(const __nv_bfloat16* x, __half* y, size_t count, cudaStream_t s) {
+    if (count > 0) bf16_to_fp16_k<<<grid_blocks(count, 256), 256, 0, s>>>(x, y, count);
 }
 
 int bicubic_ksize(int in_n, int out_n) {

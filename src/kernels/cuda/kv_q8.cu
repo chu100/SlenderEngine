@@ -1,4 +1,5 @@
 // src/kernels/cuda/kv_q8.cu - see include/strata/kernels/kv_q8.hpp.
+#include "strata/core/emulate.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
@@ -171,7 +172,7 @@ bool pre75_q8_gather() {
             cudaGetLastError();
             return false;
         }
-        cc[dev] = 10 * major + minor;
+        cc[dev] = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);
     }
     return cc[dev] < 75;
 }

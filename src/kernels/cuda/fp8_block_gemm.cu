@@ -3,6 +3,7 @@
 //
 // Zero DeepGEMM dependency, zero SM100-only tcgen05 instructions.
 
+#include "strata/core/emulate.hpp"
 #include "strata/kernels/fp8_block_gemm.hpp"
 
 #include <cstddef>
@@ -379,7 +380,7 @@ bool available(int dev) {
         (void) cudaGetLastError();
         return false;
     }
-    const bool ok = (10 * major + minor) >= 75;
+    const bool ok = (10 * strata::cc_major_of(major) + strata::cc_minor_of(minor)) >= 75;
     cached[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
     return ok;
 }

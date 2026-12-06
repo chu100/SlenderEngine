@@ -1103,7 +1103,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   list(TRANSFORM _strata_ink2_fp4_archs REPLACE "^(12[0-9])-(real|virtual)$" "\\1a-\\2")
   add_library(strata_ink2_fp4 STATIC src/models/inkling2/ink2_nvfp4_prefill.cu)
   set_target_properties(strata_ink2_fp4 PROPERTIES CUDA_ARCHITECTURES "${_strata_ink2_fp4_archs}")
-  target_include_directories(strata_ink2_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
+  target_include_directories(strata_ink2_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_ink2_fp4 PUBLIC ${_strata_gpu_runtime_target})
 
   add_library(strata_inkling2 STATIC src/models/inkling2/inkling2.cu src/models/inkling2/ink2_kernels.cu

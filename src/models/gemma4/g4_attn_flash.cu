@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "g4_fast.hpp"
+#include "strata/core/emulate.hpp"
 
 namespace strata::models::gemma4::gpu {
 
@@ -1770,11 +1771,25 @@ int choose_global_splits_8h(int n_bucket, int grid_x) {
 }
 
 bool use_global_keqv_8h() {
-    static const bool enabled = []() {
+    static const bool env_ok = []() {
         const char* v = std::getenv("STRATA_G4_ATTN_8H");
         return !(v && v[0] == '0' && v[1] == '\0');
     }();
-    return enabled;
+    if (!env_ok) return false;
+    static int dev_ok[64] = {};   // 0 unknown, 1 no (< sm_80), 2 yes (sm_80+)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev_ok[dev] == 0) {
+        int major = 0;
+        const bool ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) &&
+                        (strata::cc_major_of(major) >= 8);
+        if (!ok) (void) cudaGetLastError();
+        dev_ok[dev] = ok ? 2 : 1;
+    }
+    return dev_ok[dev] == 2;
 }
 
 }  // namespace

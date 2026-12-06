@@ -20,6 +20,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "strata/core/emulate.hpp"
 #include "strata/kernels/native_router.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -1030,7 +1031,7 @@ bool native_router_topk_doorbell_hitplan_supported(int n_expert, int k, int n_to
         int maj = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = (ok && maj >= 7) ? 2 : 1;
+        per_dev[dev] = (ok && strata::cc_major_of(maj) >= 7) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #endif

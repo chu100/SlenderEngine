@@ -1,3 +1,4 @@
+#include "strata/core/emulate.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -265,9 +266,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 strata::kernels::q80_bp_supported(n_in_, 1)) {
                 cudaDeviceProp prop{};
                 int dev = device_ >= 0 ? device_ : 0;
-                const bool sm80_plus = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 8);
-                if (!sm80_plus) (void) cudaGetLastError();
-                if (sm80_plus) {
+                const bool sm75_plus = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                                        (strata::cc_major_of(prop.major) * 10 + strata::cc_minor_of(prop.minor)) >= 75);
+                if (!sm75_plus) (void) cudaGetLastError();
+                if (sm75_plus) {
                     const size_t hi_b = strata::kernels::q80_bp_hi_bytes(n_in_, n_out_);
                     const size_t sc_b = strata::kernels::q80_bp_scratch_bytes(n_out_, strata::kernels::kQ80BpMaxCols);
                     const size_t xq_b = strata::kernels::native_q8_1_bytes(n_in_, strata::kernels::kQ80BpMaxCols);

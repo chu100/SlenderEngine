@@ -424,6 +424,8 @@ bool dequant_wide_on() {
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        major = strata::cc_major_of(major);
+        minor = strata::cc_minor_of(minor);
         // sm_80 is the 0.2.7 addition (#3779): STRATA_DEFAULTS=026 gives it the per-group kernels again, as 0.2.6 had.
         // Every other sm_80+ family (Ampere 8.6/8.7, Ada 8.9, Hopper 9.0, Blackwell 10.x/12.x+) gets dequant_wide by default.
         per_dev[dev] = (major == 6 && minor == 1) ||

@@ -1,5 +1,6 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include "strata/core/emulate.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/json.hpp"
@@ -83,8 +84,10 @@ bool df2_screen_env_allowed(int device, bool& forced) {
     return forced;
 #else
     if (!forced) {
-        int cc_major = 0;
-        if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess || cc_major < 8) {
+        int cc_major = 0, cc_minor = 0;
+        if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+            strata::cc_major_of(cc_major) * 10 + strata::cc_minor_of(cc_minor) < 75) {
             (void) cudaGetLastError();
             return false;
         }

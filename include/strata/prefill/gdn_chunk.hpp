@@ -57,12 +57,15 @@
 
 namespace strata::prefill {
 
-/// Is the chunked recurrence worth dispatching to on this device?  Volta (cc 7.0) only - that is where the
-/// token chain hurts and where this was measured; every other architecture keeps the existing recurrence.
+/// Is the chunked recurrence worth dispatching to on this device?  Volta (cc 7.0) or Turing (cc 7.5 with TC).
 bool gdn_chunk_available();
 
-/// The chunked recurrence over `T` tokens (T a multiple of 64 - the caller keeps `T % 64` for the recurrent
-/// kernel; `gdn_recurrence` does this itself).  Same buffers and conventions as `gdn_recurrence`, minus the
+/// True when the Turing (sm_75, CH=32, <= 50 KiB SMEM) WMMA chunked GDN path is active on the current device
+/// (default ON on sm_75 GPUs with Tensor Cores; STRATA_GDN_CHUNK=0 or STRATA_SM75_PERF=0 opts out; false on GTX 16xx).
+bool gdn_chunk_turing_enabled();
+
+/// The chunked recurrence over `T` tokens (T a multiple of 64 for Volta CH=64 - the caller keeps `T % 64` for the
+/// recurrent kernel; `gdn_recurrence` does this itself).  Same buffers and conventions as `gdn_recurrence`, minus the
 /// output norm, which the caller runs over the whole chunk as before:
 ///
 ///   state (S, h_v, S) f32, j fastest, updated in place
@@ -74,5 +77,10 @@ bool gdn_chunk_available();
 /// Scratch (A, P and the cumsum) is a grow-only static workspace, segmented so a 32k prompt does not size it.
 void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
                           int64_t T, void* stream);
+
+/// Turing (sm_75) CH=32 WMMA chunked GDN recurrence supporting both (HV=32, C=8192) and (HV=48, C=10240)
+/// within 50.0 KiB SMEM. `T` must be a multiple of 32. Returns true if launched, false if unsupported.
+bool gdn_chunk32_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
+                            int64_t T, int hv, int c_dim, void* stream, bool state_bf16 = false);
 
 }  // namespace strata::prefill

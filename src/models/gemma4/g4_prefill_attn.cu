@@ -26,6 +26,8 @@
 
 #include "g4_common.hpp"
 #include "g4_kv.hpp"
+#include "strata/core/emulate.hpp"
+#include "strata/core/tc_sm75.hpp"
 
 namespace strata::models::gemma4::gpu {
 
@@ -542,6 +544,23 @@ struct Fa2Cfg {
 static_assert(Fa2Cfg<256, 4, 2>::kSmemBytes <= 96u * 1024u, "HD=256 FA2 SMEM must fit <= 96 KiB");
 static_assert(Fa2Cfg<512, 4, 4>::kSmemBytes <= 96u * 1024u, "HD=512 FA2 SMEM must fit <= 96 KiB");
 
+// Single-buffered Turing (sm_75) FA2 config: fits <= 60 KiB SMEM for both HD=256 (26.5 KiB) and HD=512 (52.5 KiB).
+template <int HD, int RG, int NS>
+struct Fa2CfgSm75 {
+    static constexpr int DS = NS;
+    static constexpr int SW = HD / DS;
+    static constexpr int kThreads = RG * DS * 32;
+    static constexpr int kRows = 16 * RG;
+    static constexpr int kLd = HD + 8;
+    static constexpr int kSLd = kKeys + 4;
+    static constexpr size_t kTileBytes = 2u * (size_t) kKeys * (size_t) kLd * sizeof(__half);   // 1 stage x (K + V)
+    static constexpr size_t kScoreBytes = (DS > 1) ? ((size_t) RG * (size_t) DS * 16u * (size_t) kSLd * sizeof(float)) : 0u;
+    static constexpr size_t kSmemBytes = kTileBytes + kScoreBytes;
+};
+
+static_assert(Fa2CfgSm75<256, 4, 2>::kSmemBytes <= 48u * 1024u, "HD=256 sm_75 FA2 SMEM must fit <= 48 KiB");
+static_assert(Fa2CfgSm75<512, 4, 4>::kSmemBytes <= 60u * 1024u, "HD=512 sm_75 FA2 SMEM must fit <= 60 KiB");
+
 struct Fa2Args {
     G4KvLayer kv;
     const __half* q16;
@@ -562,7 +581,7 @@ struct Fa2Args {
     int span_end[kMaxFa2ImageSpans];
 };
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 
 __device__ __forceinline__ unsigned smem_u32(const void* p) {
     return (unsigned) __cvta_generic_to_shared(p);
@@ -579,6 +598,454 @@ __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& 
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(smem_u32(p)));
 }
+
+__device__ __forceinline__ void mma16816_sm75(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[2]), "r"(a[3]), "r"(b1));
+}
+
+__device__ __forceinline__ void bar_sync(int id, int threads) {
+    asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(threads) : "memory");
+}
+
+__device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+
+__device__ __forceinline__ float quad_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+}
+
+__device__ __forceinline__ float quad_sum(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v + __shfl_xor_sync(0xffffffffu, v, 2);
+}
+
+// Turing (sm_75) single-buffered FP16 Tensor-Core FlashAttention-2 (m16n8k8 x2, no cp.async, <= 52.5 KiB SMEM).
+template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false, bool HAS_SPANS = false>
+__global__ void __launch_bounds__(Fa2CfgSm75<HD, RG, NS>::kThreads, (HD == 256 ? 2 : 1))
+k_prefill_attn_fa2_sm75(const Fa2Args a) {
+    using C = Fa2CfgSm75<HD, RG, NS>;
+    constexpr int KS = C::SW / 16;
+    constexpr int NT = C::SW / 8;
+    constexpr int kChunksPerRow = HD / 8;
+
+    extern __shared__ __align__(16) uint8_t sm[];
+    __half* Kt = reinterpret_cast<__half*>(sm);
+    __half* Vt = Kt + (size_t) kKeys * (size_t) C::kLd;
+    float* Sx = reinterpret_cast<float*>(sm + C::kTileBytes);
+
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int rg = warp / C::DS;
+    const int ds = warp % C::DS;
+    const int g = lane >> 2;
+    const int tq = lane & 3;
+
+    const int n_kv = a.kv.n_kv;
+    const int G = a.H / n_kv;
+    const int P = C::kRows / G;
+
+    const int cta = (int) blockIdx.y * (int) gridDim.x + (int) blockIdx.x;
+    const int pos_blk = (int) gridDim.x - 1 - (cta / n_kv);
+    const int h = cta % n_kv;
+
+    const int first = pos_blk * P;
+    const int last = min(first + P, a.n_tok) - 1;
+    int kmax = a.pos0 + last;
+    if constexpr (HAS_SPANS) {
+        const int q_lo = a.pos0 + first;
+        const int q_hi = a.pos0 + last;
+        for (int sp = 0; sp < a.n_spans; ++sp) {
+            const int ss = a.span_start[sp];
+            const int se = a.span_end[sp];
+            if (q_lo < se && q_hi >= ss) {
+                kmax = max(kmax, se - 1);
+            }
+        }
+        kmax = min(kmax, a.pos0 + a.n_tok - 1);
+    }
+    const int kmin = (a.swa && a.window > 0) ? max(0, a.pos0 + first - a.window + 1) : 0;
+
+    unsigned qf[KS][4];
+    int rpos[2];
+    int rhi[2];
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const int rr = rg * 16 + g + 8 * e;
+        const int row = first + rr % P;
+        const int rrow_e = (row <= last) ? row : last;
+        const int rhead_e = h * G + rr / P;
+        const int p_e = a.pos0 + rrow_e;
+        rpos[e] = p_e;
+        int hi_e = p_e;
+        if constexpr (HAS_SPANS) {
+            for (int sp = 0; sp < a.n_spans; ++sp) {
+                if (p_e >= a.span_start[sp] && p_e < a.span_end[sp]) {
+                    hi_e = min(a.span_end[sp] - 1, a.pos0 + a.n_tok - 1);
+                    break;
+                }
+            }
+        }
+        rhi[e] = hi_e;
+        const __half* q_ptr = a.q16 + ((size_t) rrow_e * (size_t) a.H + (size_t) rhead_e) * (size_t) HD +
+                              (size_t) (ds * C::SW + 2 * tq);
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+            qf[ks][e]     = *reinterpret_cast<const unsigned*>(q_ptr + ks * 16);
+            qf[ks][e + 2] = *reinterpret_cast<const unsigned*>(q_ptr + ks * 16 + 8);
+        }
+    }
+
+    const int t0 = kmin / kKeys;
+    const int t1 = kmax / kKeys;
+    const int n_total = a.pos0 + a.n_tok;
+    const size_t kv_row_b = kv_row_bytes_dev<T>(HD);
+
+    float o[NT][4];
+#pragma unroll
+    for (int dt = 0; dt < NT; ++dt) o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.0f;
+    float m[2] = {-INFINITY, -INFINITY};
+    float l[2] = {0.0f, 0.0f};
+
+    for (int tile = t0; tile <= t1; ++tile) {
+        constexpr int kPerMat = kKeys * kChunksPerRow;
+        if constexpr (FUSED_KEQV && KEQV && HD == 512) {
+            const int j = tid >> 5;
+            const int ln = tid & 31;
+            const int key = tile * kKeys + j;
+            const bool ok = (key >= kmin && key <= kmax);
+            const int d0 = ln * 8;
+            __half* vt_lo = Vt + (size_t) j * (size_t) C::kLd + d0;
+            __half* vt_hi = vt_lo + 256;
+            __half* kt_lo = Kt + (size_t) j * (size_t) C::kLd + d0;
+            __half* kt_hi = kt_lo + 256;
+            if (ok) {
+                const int cell = a.kv.ring ? (key % a.kv.cap) : key;
+                const size_t row_idx = (size_t) h * (size_t) a.kv.cap + (size_t) cell;
+                constexpr size_t kHalfBytes = kv_slice256_bytes<T>();
+                const uint8_t* row_ptr = reinterpret_cast<const uint8_t*>(a.kv.v) + row_idx * (2u * kHalfBytes);
+
+                const bool do_rope = (a.rope_lo != nullptr && a.rope_hi != nullptr && d0 < a.rope_pairs);
+                __half2* vt_lo2 = reinterpret_cast<__half2*>(vt_lo);
+                __half2* vt_hi2 = reinterpret_cast<__half2*>(vt_hi);
+                __half2* kt_lo2 = reinterpret_cast<__half2*>(kt_lo);
+                __half2* kt_hi2 = reinterpret_cast<__half2*>(kt_hi);
+#pragma unroll 1
+                for (int q = 0; q < 4; ++q) {
+                    const int d = d0 + q * 2;
+                    const float2 f_lo = kv_load_2_f32<T>(row_ptr, d);
+                    const float2 f_hi = kv_load_2_f32<T>(row_ptr + kHalfBytes, d);
+                    vt_lo2[q] = __floats2half2_rn(f_lo.x, f_lo.y);
+                    vt_hi2[q] = __floats2half2_rn(f_hi.x, f_hi.y);
+                    const float2 kn_lo = *reinterpret_cast<const float2*>(a.k_norm + d);
+                    const float2 kn_hi = *reinterpret_cast<const float2*>(a.k_norm + 256 + d);
+                    float a0 = f_lo.x * kn_lo.x;
+                    float a1 = f_lo.y * kn_lo.y;
+                    float b0 = f_hi.x * kn_hi.x;
+                    float b1 = f_hi.y * kn_hi.y;
+                    if (do_rope) {
+                        if (d < a.rope_pairs) {
+                            float cs, sn;
+                            rope_cs(a.rope_lo, a.rope_hi, a.rope_pairs, key, d, cs, sn);
+                            const float ka = fmaf(a0, cs, -b0 * sn);
+                            const float kb = fmaf(a0, sn,  b0 * cs);
+                            a0 = ka;
+                            b0 = kb;
+                        }
+                        if (d + 1 < a.rope_pairs) {
+                            float cs, sn;
+                            rope_cs(a.rope_lo, a.rope_hi, a.rope_pairs, key, d + 1, cs, sn);
+                            const float ka = fmaf(a1, cs, -b1 * sn);
+                            const float kb = fmaf(a1, sn,  b1 * cs);
+                            a1 = ka;
+                            b1 = kb;
+                        }
+                    }
+                    kt_lo2[q] = __floats2half2_rn(a0, a1);
+                    kt_hi2[q] = __floats2half2_rn(b0, b1);
+                }
+            } else {
+                const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(vt_lo) = z4;
+                *reinterpret_cast<uint4*>(vt_hi) = z4;
+                *reinterpret_cast<uint4*>(kt_lo) = z4;
+                *reinterpret_cast<uint4*>(kt_hi) = z4;
+            }
+        } else if constexpr (KEQV) {
+#pragma unroll 1
+            for (int i = tid; i < kPerMat; i += C::kThreads) {
+                const int j = i / kChunksPerRow;
+                const int c = i - j * kChunksPerRow;
+                const int key = tile * kKeys + j;
+                const bool ok = (key >= kmin && key <= kmax);
+                uint4 kpack = make_uint4(0u, 0u, 0u, 0u);
+                uint4 vpack = make_uint4(0u, 0u, 0u, 0u);
+                if (ok) {
+                    kpack = *reinterpret_cast<const uint4*>(
+                        a.k16 + ((size_t) h * (size_t) n_total + (size_t) key) * (size_t) HD + 8 * c);
+                    const int cell = a.kv.ring ? (key % a.kv.cap) : key;
+                    const uint8_t* vrow = reinterpret_cast<const uint8_t*>(a.kv.v) +
+                                          ((size_t) h * (size_t) a.kv.cap + (size_t) cell) * kv_row_b;
+                    vpack = kv_load_8_as_f16<T>(vrow, c);
+                }
+                *reinterpret_cast<uint4*>(Kt + (size_t) j * (size_t) C::kLd + 8 * c) = kpack;
+                *reinterpret_cast<uint4*>(Vt + (size_t) j * (size_t) C::kLd + 8 * c) = vpack;
+            }
+        } else {
+#pragma unroll 1
+            for (int i = tid; i < 2 * kPerMat; i += C::kThreads) {
+                const bool isv = (i >= kPerMat);
+                const int rem = isv ? (i - kPerMat) : i;
+                const int j = rem / kChunksPerRow;
+                const int c = rem - j * kChunksPerRow;
+                const int key = tile * kKeys + j;
+                const bool ok = (key >= kmin && key <= kmax);
+                uint4 pack = make_uint4(0u, 0u, 0u, 0u);
+                if (ok) {
+                    const bool from_chunk = (key >= a.pos0) && (isv ? (a.v16 != nullptr) : (a.k16 != nullptr));
+                    if (from_chunk) {
+                        const __half* base = isv ? a.v16 : a.k16;
+                        pack = *reinterpret_cast<const uint4*>(
+                            base + ((size_t) h * (size_t) a.n_tok + (size_t) (key - a.pos0)) * (size_t) HD + 8 * c);
+                    } else {
+                        const int cell = a.kv.ring ? (key % a.kv.cap) : key;
+                        const void* base = isv ? a.kv.v : a.kv.k;
+                        const uint8_t* row_ptr = reinterpret_cast<const uint8_t*>(base) +
+                                                 ((size_t) h * (size_t) a.kv.cap + (size_t) cell) * kv_row_b;
+                        pack = kv_load_8_as_f16<T>(row_ptr, c);
+                    }
+                }
+                *reinterpret_cast<uint4*>((isv ? Vt : Kt) + (size_t) j * (size_t) C::kLd + 8 * c) = pack;
+            }
+        }
+        __syncthreads();
+
+        float s[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+            unsigned b0, b1, b2, b3;
+            ldsm_x4(b0, b1, b2, b3,
+                    Kt + (size_t) ((lane & 7) + ((lane >> 4) << 3)) * (size_t) C::kLd +
+                        (size_t) (ds * C::SW + ks * 16 + ((lane >> 3) & 1) * 8));
+            mma16816_sm75(s[0], qf[ks], b0, b1);
+            mma16816_sm75(s[1], qf[ks], b2, b3);
+        }
+
+        if constexpr (C::DS > 1) {
+            float* sx_own = Sx + (size_t) (rg * C::DS + ds) * 16u * (size_t) C::kSLd;
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                *reinterpret_cast<float2*>(sx_own + (size_t) g * (size_t) C::kSLd + nt * 8 + 2 * tq) =
+                    make_float2(s[nt][0], s[nt][1]);
+                *reinterpret_cast<float2*>(sx_own + (size_t) (g + 8) * (size_t) C::kSLd + nt * 8 + 2 * tq) =
+                    make_float2(s[nt][2], s[nt][3]);
+            }
+            bar_sync(1 + rg, C::DS * 32);
+        }
+
+        unsigned pa[4];
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int rlo_e = (a.swa && a.window > 0) ? max(0, rpos[e] - a.window + 1) : 0;
+            float v[2][2];
+            float mx = -INFINITY;
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    float x = s[nt][2 * e + c];
+                    if constexpr (C::DS > 1) {
+                        const float* sx_grp = Sx + (size_t) rg * (size_t) C::DS * 16u * (size_t) C::kSLd;
+                        const size_t off = (size_t) (g + 8 * e) * (size_t) C::kSLd + (size_t) (nt * 8 + 2 * tq + c);
+                        x = sx_grp[off];
+#pragma unroll
+                        for (int d = 1; d < C::DS; ++d) x += sx_grp[(size_t) d * 16u * (size_t) C::kSLd + off];
+                    }
+                    const int key = tile * kKeys + nt * 8 + 2 * tq + c;
+                    const bool ok = (key >= rlo_e && key <= rhi[e]);
+                    v[nt][c] = ok ? (x * kLog2e) : -INFINITY;
+                    mx = fmaxf(mx, v[nt][c]);
+                }
+            }
+            mx = quad_max(mx);
+            const float mn = fmaxf(m[e], mx);
+            const float corr = (m[e] == -INFINITY || mn == -INFINITY) ? 1.0f : exp2f(m[e] - mn);
+            const float p00 = (v[0][0] == -INFINITY) ? 0.0f : exp2f(v[0][0] - mn);
+            const float p01 = (v[0][1] == -INFINITY) ? 0.0f : exp2f(v[0][1] - mn);
+            const float p10 = (v[1][0] == -INFINITY) ? 0.0f : exp2f(v[1][0] - mn);
+            const float p11 = (v[1][1] == -INFINITY) ? 0.0f : exp2f(v[1][1] - mn);
+            pa[e]     = pack_h2(p00, p01);
+            pa[e + 2] = pack_h2(p10, p11);
+            l[e] = l[e] * corr + (p00 + p01 + p10 + p11);
+            m[e] = mn;
+#pragma unroll
+            for (int dt = 0; dt < NT; ++dt) {
+                o[dt][2 * e] *= corr;
+                o[dt][2 * e + 1] *= corr;
+            }
+        }
+
+#pragma unroll
+        for (int dt = 0; dt < NT; dt += 2) {
+            unsigned b0, b1, b2, b3;
+            ldsm_x4_t(b0, b1, b2, b3,
+                      Vt + (size_t) (lane & 15) * (size_t) C::kLd +
+                          (size_t) (ds * C::SW + dt * 8 + (lane >> 4) * 8));
+            mma16816_sm75(o[dt], pa, b0, b1);
+            mma16816_sm75(o[dt + 1], pa, b2, b3);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const float L = quad_sum(l[e]);
+        const int rr = rg * 16 + g + 8 * e;
+        const int row = first + rr % P;
+        if (row > last) continue;
+        const int rhead_e = h * G + rr / P;
+        const float inv = (L > 0.0f) ? (1.0f / L) : 0.0f;
+        float* out = a.att_out + ((size_t) row * (size_t) a.H + (size_t) rhead_e) * (size_t) HD +
+                     (size_t) (ds * C::SW + 2 * tq);
+#pragma unroll
+        for (int dt = 0; dt < NT; ++dt) {
+            *reinterpret_cast<float2*>(out + dt * 8) = make_float2(o[dt][2 * e] * inv, o[dt][2 * e + 1] * inv);
+        }
+    }
+}
+
+#else
+
+template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false, bool HAS_SPANS = false>
+__global__ void k_prefill_attn_fa2_sm75(const Fa2Args) {}
+
+#endif
+
+// Portable SIMT fallback for GTX 16xx (sm_75 without Tensor Cores), < sm_75, or STRATA_NO_TC=1 (zero MMA, ~2 KiB SMEM).
+template <int HD, KvType T, bool KEQV, bool FUSED_KEQV = false, bool HAS_SPANS = false>
+__global__ void __launch_bounds__(128) k_prefill_attn_fa2_simt(const Fa2Args a) {
+    constexpr int kElems = HD / 128;   // 2 for HD=256, 4 for HD=512
+    constexpr int kHalf = HD / 2;
+    __shared__ float s_red[4];
+
+    const int row = (int) blockIdx.x;
+    const int qh = (int) blockIdx.y;
+    if (row >= a.n_tok || qh >= a.H) return;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int G = a.H / a.kv.n_kv;
+    const int h = qh / G;
+    const int pos = a.pos0 + row;
+    const int n_total = a.pos0 + a.n_tok;
+
+    int rhi = pos;
+    if constexpr (HAS_SPANS) {
+        for (int sp = 0; sp < a.n_spans; ++sp) {
+            if (pos >= a.span_start[sp] && pos < a.span_end[sp]) {
+                rhi = min(a.span_end[sp] - 1, n_total - 1);
+                break;
+            }
+        }
+    }
+    const int rlo = (a.swa && a.window > 0) ? max(0, pos - a.window + 1) : 0;
+
+    const __half* q_ptr = a.q16 + ((size_t) row * (size_t) a.H + (size_t) qh) * (size_t) HD;
+    float qv[kElems], ov[kElems];
+#pragma unroll
+    for (int i = 0; i < kElems; ++i) {
+        qv[i] = __half2float(q_ptr[tid + i * 128]);
+        ov[i] = 0.0f;
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    for (int key = rlo; key <= rhi; ++key) {
+        const int cell = a.kv.ring ? (key % a.kv.cap) : key;
+        const size_t kv_base = ((size_t) h * (size_t) a.kv.cap + (size_t) cell) * (size_t) HD;
+        float kv_v[kElems], kv_k[kElems];
+
+        if constexpr (FUSED_KEQV && KEQV) {
+            constexpr int kPairs = kHalf / 128;   // 1 for HD=256, 2 for HD=512
+#pragma unroll
+            for (int p = 0; p < kPairs; ++p) {
+                const int d = tid + p * 128;
+                const float v0 = kv_get(T, a.kv.v, kv_base + (size_t) d);
+                const float v1 = kv_get(T, a.kv.v, kv_base + (size_t) (d + kHalf));
+                kv_v[p] = v0;
+                kv_v[p + kPairs] = v1;
+                float a0 = v0 * a.k_norm[d];
+                float b0 = v1 * a.k_norm[d + kHalf];
+                if (a.rope_lo != nullptr && a.rope_hi != nullptr && d < a.rope_pairs) {
+                    float cs, sn;
+                    rope_cs(a.rope_lo, a.rope_hi, a.rope_pairs, key, d, cs, sn);
+                    const float ka = fmaf(a0, cs, -b0 * sn);
+                    const float kb = fmaf(a0, sn,  b0 * cs);
+                    a0 = ka;
+                    b0 = kb;
+                }
+                kv_k[p] = a0;
+                kv_k[p + kPairs] = b0;
+            }
+        } else if constexpr (KEQV) {
+            const __half* k_ptr = a.k16 + ((size_t) h * (size_t) n_total + (size_t) key) * (size_t) HD;
+#pragma unroll
+            for (int i = 0; i < kElems; ++i) {
+                const int d = tid + i * 128;
+                kv_k[i] = __half2float(k_ptr[d]);
+                kv_v[i] = kv_get(T, a.kv.v, kv_base + (size_t) d);
+            }
+        } else {
+            const bool k_from_chunk = (key >= a.pos0) && (a.k16 != nullptr);
+            const bool v_from_chunk = (key >= a.pos0) && (a.v16 != nullptr);
+            const __half* kc_ptr = k_from_chunk ? (a.k16 + ((size_t) h * (size_t) a.n_tok + (size_t) (key - a.pos0)) * (size_t) HD) : nullptr;
+            const __half* vc_ptr = v_from_chunk ? (a.v16 + ((size_t) h * (size_t) a.n_tok + (size_t) (key - a.pos0)) * (size_t) HD) : nullptr;
+#pragma unroll
+            for (int i = 0; i < kElems; ++i) {
+                const int d = tid + i * 128;
+                kv_k[i] = k_from_chunk ? __half2float(kc_ptr[d]) : kv_get(T, a.kv.k, kv_base + (size_t) d);
+                kv_v[i] = v_from_chunk ? __half2float(vc_ptr[d]) : kv_get(T, a.kv.v, kv_base + (size_t) d);
+            }
+        }
+
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kElems; ++i) dot = fmaf(qv[i], kv_k[i], dot);
+        dot = warp_sum_f32(dot);
+        if (lane == 0) s_red[warp] = dot;
+        __syncthreads();
+        const float sc = ((s_red[0] + s_red[1]) + (s_red[2] + s_red[3])) * kLog2e;
+        const float mn = fmaxf(m, sc);
+        const float corr = (m == -INFINITY) ? 0.0f : exp2f(m - mn);
+        const float p = exp2f(sc - mn);
+        l = l * corr + p;
+        m = mn;
+#pragma unroll
+        for (int i = 0; i < kElems; ++i) ov[i] = fmaf(p, kv_v[i], ov[i] * corr);
+        __syncthreads();
+    }
+
+    const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float* out = a.att_out + ((size_t) row * (size_t) a.H + (size_t) qh) * (size_t) HD;
+#pragma unroll
+    for (int i = 0; i < kElems; ++i) out[tid + i * 128] = ov[i] * inv;
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
 __device__ __forceinline__ void mma16816(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
     asm volatile(
@@ -599,25 +1066,6 @@ __device__ __forceinline__ void cp_commit() {
 
 __device__ __forceinline__ void cp_wait_0() {
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-}
-
-__device__ __forceinline__ void bar_sync(int id, int threads) {
-    asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(threads) : "memory");
-}
-
-__device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
-    const __half2 h = __floats2half2_rn(lo, hi);
-    return *reinterpret_cast<const unsigned*>(&h);
-}
-
-__device__ __forceinline__ float quad_max(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-}
-
-__device__ __forceinline__ float quad_sum(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
 template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false, bool HAS_SPANS = false>
@@ -1002,24 +1450,79 @@ __global__ void k_prefill_attn_fa2(const Fa2Args) {}
 
 #endif
 
+// Per-device FA2 path: 3 = sm_80+ double-buffered cp.async+m16n8k16, 2 = sm_75 single-buffered m16n8k8 x2, 1 = portable SIMT.
+int fa2_arch_tier(int dev, size_t sm80_smem) {
+    static int tier_cc[64] = {};   // 0 unknown, 1 SIMT, 2 sm_75 TC, 3 sm_80+ TC
+    static int optin_smem[64] = {};
+    if (dev < 0 || dev >= 64) return 1;
+    if (tier_cc[dev] == 0) {
+        int t = 1;
+        int smem = 49152;
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            const int maj = strata::cc_major_of(prop.major);
+            const int minr = strata::cc_minor_of(prop.minor);
+            const int cc = maj * 10 + minr;
+            int raw_smem = 0;
+            if (cudaDeviceGetAttribute(&raw_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && raw_smem > 0) {
+                smem = strata::smem_optin_of(raw_smem);
+            } else {
+                (void) cudaGetLastError();
+                smem = strata::smem_optin_of(49152);
+            }
+            if (!strata::core::tc_disabled_by_env()) {
+                if (maj >= 8) t = 3;
+                else if (cc == 75 && !strata::core::is_turing_non_tc_name(prop.name)) t = 2;
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+        optin_smem[dev] = smem;
+        tier_cc[dev] = t;
+    }
+    if (tier_cc[dev] == 3 && (size_t) optin_smem[dev] >= sm80_smem) return 3;
+    if (tier_cc[dev] >= 2) return 2;
+    return 1;
+}
+
 template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false, bool HAS_SPANS = false>
 void launch_fa2_typed(const Fa2Args& a, cudaStream_t st) {
-    using C = Fa2Cfg<HD, RG, NS>;
-    const int G = a.H / a.kv.n_kv;
-    const int P = C::kRows / G;
-    const dim3 grid((unsigned) ((a.n_tok + P - 1) / P), (unsigned) a.kv.n_kv);
-
-    static int sized_dev = -1;
     int dev = 0;
     G4PF_CK(cudaGetDevice(&dev));
-    if (sized_dev != dev) {
-        if constexpr (C::kSmemBytes > 48u * 1024u) {
-            G4PF_CK(cudaFuncSetAttribute(k_prefill_attn_fa2<HD, RG, NS, T, KEQV, FUSED_KEQV, HAS_SPANS>,
-                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::kSmemBytes));
+    const int tier = fa2_arch_tier(dev, Fa2Cfg<HD, RG, NS>::kSmemBytes);
+
+    if (tier == 3) {
+        using C = Fa2Cfg<HD, RG, NS>;
+        const int G = a.H / a.kv.n_kv;
+        const int P = C::kRows / G;
+        const dim3 grid((unsigned) ((a.n_tok + P - 1) / P), (unsigned) a.kv.n_kv);
+        static bool sized80[64] = {};
+        if (dev >= 0 && dev < 64 && !sized80[dev]) {
+            if constexpr (C::kSmemBytes > 48u * 1024u) {
+                G4PF_CK(cudaFuncSetAttribute(k_prefill_attn_fa2<HD, RG, NS, T, KEQV, FUSED_KEQV, HAS_SPANS>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::kSmemBytes));
+            }
+            sized80[dev] = true;
         }
-        sized_dev = dev;
+        k_prefill_attn_fa2<HD, RG, NS, T, KEQV, FUSED_KEQV, HAS_SPANS><<<grid, C::kThreads, C::kSmemBytes, st>>>(a);
+    } else if (tier == 2) {
+        using C75 = Fa2CfgSm75<HD, RG, NS>;
+        const int G = a.H / a.kv.n_kv;
+        const int P = C75::kRows / G;
+        const dim3 grid((unsigned) ((a.n_tok + P - 1) / P), (unsigned) a.kv.n_kv);
+        static bool sized75[64] = {};
+        if (dev >= 0 && dev < 64 && !sized75[dev]) {
+            if constexpr (C75::kSmemBytes > 48u * 1024u) {
+                G4PF_CK(cudaFuncSetAttribute(k_prefill_attn_fa2_sm75<HD, RG, NS, T, KEQV, FUSED_KEQV, HAS_SPANS>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C75::kSmemBytes));
+            }
+            sized75[dev] = true;
+        }
+        k_prefill_attn_fa2_sm75<HD, RG, NS, T, KEQV, FUSED_KEQV, HAS_SPANS><<<grid, C75::kThreads, C75::kSmemBytes, st>>>(a);
+    } else {
+        const dim3 grid((unsigned) a.n_tok, (unsigned) a.H);
+        k_prefill_attn_fa2_simt<HD, T, KEQV, FUSED_KEQV, HAS_SPANS><<<grid, 128, 0, st>>>(a);
     }
-    k_prefill_attn_fa2<HD, RG, NS, T, KEQV, FUSED_KEQV, HAS_SPANS><<<grid, C::kThreads, C::kSmemBytes, st>>>(a);
     G4PF_CK(cudaGetLastError());
 }
 

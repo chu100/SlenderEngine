@@ -5572,7 +5572,8 @@ int main(int argc, char** argv) {
         if (env && std::strcmp(env, "f32") == 0) return strata::core::GdnStateDtype::F32;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, primary_device) == cudaSuccess && major >= 8) {
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, primary_device) == cudaSuccess &&
+            strata::cc_major_of(major) >= 8) {
             if (o.batch >= 2) return strata::core::GdnStateDtype::BF16;
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, primary_device) == cudaSuccess &&
@@ -8371,7 +8372,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
                         const int cc_major = 0;
 #else
-                        const int cc_major = dp.major;
+                        const int cc_major = strata::cc_major_of(dp.major);
 #endif
                         const int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major);
                         if (cap > 0 && o.spec > cap) {

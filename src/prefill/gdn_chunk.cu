@@ -10,6 +10,9 @@
 // registers - the chunk-serial scan of the reference's fwd kernel).  The per-chunk 64x64 matrices A and P are
 // computed once per (chunk, head) by the kkt kernel and read by the four column slices.
 #include "strata/prefill/gdn_chunk.hpp"
+#include "strata/core/emulate.hpp"
+#include "strata/core/sm75_series.hpp"
+#include "strata/core/tc_sm75.hpp"
 #include "strata/kernels/gdn_bf16_ops.cuh"
 
 #include <cuda_runtime.h>
@@ -476,6 +479,253 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
     }
 #endif
 }
+
+// ---- Turing (sm_75) CH=32 WMMA chunked GDN (50.0 KiB SMEM <= 60 KiB, supports HV=32/C=8192 & HV=48/C=10240) ----
+constexpr int CH32 = 32;
+constexpr int WMMA32_SMEM = (2 * CH32 * S + S * NS) * (int) sizeof(__half) + S * NS * (int) sizeof(float) +
+                            2 * CH32 * CH32 * (int) sizeof(__half) + CH32 * NS * (int) sizeof(float) +
+                            CH32 * NS * (int) sizeof(__half);
+static_assert(WMMA32_SMEM <= 60 * 1024, "Turing CH=32 GDN WMMA SMEM must fit <= 60 KiB");
+
+template <int HV_T>
+__global__ void __launch_bounds__(CH32) gdn_chunk32_cumsum_kernel(float* __restrict__ gcum,
+                                                                  const float* __restrict__ gate, int ntok) {
+    const int h = (int) blockIdx.y;
+    const int lt = (int) blockIdx.x * CH32 + (int) threadIdx.x;
+    float v = lt < ntok ? gate[(size_t) lt * HV_T + h] : 0.0f;
+#pragma unroll
+    for (int off = 1; off < CH32; off <<= 1) {
+        const float add = __shfl_up_sync(0xffffffffu, v, off);
+        if ((int) threadIdx.x >= off) v += add;
+    }
+    if (lt < ntok) gcum[(size_t) lt * HV_T + h] = v;
+}
+
+template <int HV_T, int C_T>
+__global__ void __launch_bounds__(128) gdn_chunk32_wmma_kernel(float* __restrict__ state, float* __restrict__ oc,
+                                                               const float* __restrict__ h,
+                                                               const float* __restrict__ beta,
+                                                               const float* __restrict__ gcum, int nchunks,
+                                                               bool state_bf16 = false) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+    namespace wmma = ::nvcuda::wmma;
+    extern __shared__ __align__(1024) unsigned char smem[];
+    __half* Ks = (__half*) smem;                                   // [32][128] = 8 KiB
+    __half* Qs = Ks + CH32 * S;                                    // [32][128] = 8 KiB
+    __half* W16 = Qs + CH32 * S;                                   // [128][32] = 8 KiB
+    float* Ug = (float*) (W16 + S * NS);                           // [128][32] = 16 KiB (W / Gram / U)
+    __half* As = (__half*) (Ug + S * NS);                          // [32][32]  = 2 KiB
+    __half* Ps = As + CH32 * CH32;                                 // [32][32]  = 2 KiB
+    float* dlt = (float*) (Ps + CH32 * CH32);                      // [32][32]  = 4 KiB (delta, then o_intra)
+    __half* dlt16 = (__half*) (dlt + CH32 * NS);                   // [32][32]  = 2 KiB
+
+    const int hh = (int) blockIdx.y, sl = (int) blockIdx.x, j0 = sl * NS, qh = hh % HK;
+    const int tid = (int) threadIdx.x;
+    const int w = tid >> 5, c = tid & 31, col = j0 + c;
+
+    if (state_bf16) {
+        const uint16_t* state16 = reinterpret_cast<const uint16_t*>(state);
+        for (int i = tid; i < S * NS; i += 128) {
+            const int r = i / NS, j = i % NS;
+            Ug[i] = strata::kernels::gdn_bf16_to_f32(state16[(size_t) r * HV_T * S + (size_t) hh * S + j0 + j]);
+        }
+    } else {
+        for (int i = tid; i < S * NS; i += 128) {
+            const int r = i / NS, j = i % NS;
+            Ug[i] = state[(size_t) r * HV_T * S + (size_t) hh * S + j0 + j];
+        }
+    }
+    __syncthreads();
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> wF[2][2];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int nj = 0; nj < 2; ++nj)
+            wmma::load_matrix_sync(wF[mi][nj], Ug + (size_t) (w * 32 + 16 * mi) * NS + 16 * nj, NS,
+                                   wmma::mem_row_major);
+    const float rsqrt_S = rsqrtf((float) S);
+
+    for (int ch = 0; ch < nchunks; ++ch) {
+        const int64_t base = (int64_t) ch * CH32;
+        const float sg = gcum[(base + CH32 - 1) * HV_T + hh];
+
+        // 1. Stage K and Q rows as FP16 (float4 coalesced loads)
+        for (int i4 = tid; i4 < CH32 * S / 4; i4 += 128) {
+            const int t = (i4 * 4) / S, j4 = (i4 * 4) % S;
+            const float4 k4 = *reinterpret_cast<const float4*>(h + (base + t) * C_T + (size_t) HK * S + (size_t) qh * S + j4);
+            const float4 q4 = *reinterpret_cast<const float4*>(h + (base + t) * C_T + (size_t) qh * S + j4);
+            Ks[t * S + j4 + 0] = __float2half_rn(k4.x);
+            Ks[t * S + j4 + 1] = __float2half_rn(k4.y);
+            Ks[t * S + j4 + 2] = __float2half_rn(k4.z);
+            Ks[t * S + j4 + 3] = __float2half_rn(k4.w);
+            Qs[t * S + j4 + 0] = __float2half_rn(q4.x);
+            Qs[t * S + j4 + 1] = __float2half_rn(q4.y);
+            Qs[t * S + j4 + 2] = __float2half_rn(q4.z);
+            Qs[t * S + j4 + 3] = __float2half_rn(q4.w);
+        }
+
+        // 2. State W -> Ug -> W16
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int nj = 0; nj < 2; ++nj)
+                wmma::store_matrix_sync(Ug + (size_t) (w * 32 + 16 * mi) * NS + 16 * nj, wF[mi][nj], NS,
+                                        wmma::mem_row_major);
+        __syncthreads();
+        for (int i = tid; i < S * NS; i += 128) W16[i] = __float2half_rn(Ug[i]);
+        __syncthreads();
+
+        // 3. Gram matrices (32x32 = 2x2 tiles -> 1 tile per warp): pass 0 = K K^T -> As, pass 1 = Q K^T -> Ps
+        {
+            const int gmi = w >> 1;
+            const int gnj = w & 1;
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bF;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> gF;
+            for (int pass = 0; pass < 2; ++pass) {
+                wmma::fill_fragment(gF, 0.0f);
+                for (int kk = 0; kk < S / 16; ++kk) {
+                    wmma::load_matrix_sync(aF, (pass ? Qs : Ks) + (size_t) (gmi * 16) * S + kk * 16, S);
+                    wmma::load_matrix_sync(bF, Ks + kk * 16 + (size_t) (gnj * 16) * S, S);
+                    wmma::mma_sync(gF, aF, bF, gF);
+                }
+                wmma::store_matrix_sync(Ug + (size_t) (gmi * 16) * CH32 + gnj * 16, gF, CH32, wmma::mem_row_major);
+                __syncthreads();
+                for (int p = tid; p < CH32 * CH32; p += 128) {
+                    const int t = p / CH32, s = p % CH32;
+                    const float dec = expf(gcum[(base + t) * HV_T + hh] - gcum[(base + s) * HV_T + hh]);
+                    if (pass)
+                        Ps[p] = s <= t ? __float2half_rn(Ug[p] * dec) : __float2half_rn(0.0f);
+                    else if (s < t)
+                        As[p] = __float2half_rn(Ug[p] * dec * beta[(base + t) * HV_T + hh]);
+                }
+                __syncthreads();
+            }
+        }
+
+        // 4. U = [K; Q] W16 (64 x 32 -> warps 0..1 K half, warps 2..3 Q half, 16 rows x 32 cols per warp)
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF[2];
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> uF[2];
+            const __half* src = (w < 2) ? Ks : Qs;
+            const int row0 = (w & 1) * 16;
+            wmma::fill_fragment(uF[0], 0.0f);
+            wmma::fill_fragment(uF[1], 0.0f);
+            for (int kk = 0; kk < S / 16; ++kk) {
+                wmma::load_matrix_sync(bF[0], W16 + kk * 16 * NS, NS);
+                wmma::load_matrix_sync(bF[1], W16 + kk * 16 * NS + 16, NS);
+                wmma::load_matrix_sync(aF, src + (size_t) row0 * S + kk * 16, S);
+                wmma::mma_sync(uF[0], aF, bF[0], uF[0]);
+                wmma::mma_sync(uF[1], aF, bF[1], uF[1]);
+            }
+            wmma::store_matrix_sync(Ug + (size_t) (w * 16) * NS, uF[0], NS, wmma::mem_row_major);
+            wmma::store_matrix_sync(Ug + (size_t) (w * 16) * NS + 16, uF[1], NS, wmma::mem_row_major);
+            __syncthreads();
+        }
+
+        // 5. Lower-triangular solve (32 tokens, warp 0, 8 independent accumulator chains)
+        for (int t = 0; t < CH32; ++t) {
+            if (w == 0) {
+                const float gc = gcum[(base + t) * HV_T + hh];
+                const float ex0 = expf(gc);
+                const float b = beta[(base + t) * HV_T + hh];
+                const float v_t = h[(base + t) * C_T + (size_t) 2 * HK * S + (size_t) hh * S + col];
+                float d[8];
+                d[0] = b * (v_t - ex0 * Ug[t * NS + c]);
+#pragma unroll
+                for (int q = 1; q < 8; ++q) d[q] = 0.0f;
+                int s0 = 0;
+#pragma unroll 1
+                for (; s0 + 8 <= t; s0 += 8) {
+#pragma unroll
+                    for (int q = 0; q < 8; ++q)
+                        d[q] = fmaf(-__half2float(As[t * CH32 + s0 + q]), dlt[(s0 + q) * NS + c], d[q]);
+                }
+#pragma unroll 1
+                for (; s0 < t; ++s0) d[0] = fmaf(-__half2float(As[t * CH32 + s0]), dlt[s0 * NS + c], d[0]);
+                dlt[t * NS + c] = (d[0] + d[1] + d[2] + d[3]) + (d[4] + d[5] + d[6] + d[7]);
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < CH32 * NS; i += 128) dlt16[i] = __float2half_rn(dlt[i]);
+        __syncthreads();
+
+        // 6. o_intra = Ps * dlt16 (32 x 32 -> 1 tile per warp), stored into `dlt` (dead after dlt16 copy)
+        {
+            const int omi = w >> 1;
+            const int onj = w & 1;
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> oF;
+            wmma::fill_fragment(oF, 0.0f);
+            for (int kk = 0; kk < CH32 / 16; ++kk) {
+                wmma::load_matrix_sync(aF, Ps + (size_t) (omi * 16) * CH32 + kk * 16, CH32);
+                wmma::load_matrix_sync(bF, dlt16 + (size_t) (kk * 16) * NS + onj * 16, NS);
+                wmma::mma_sync(oF, aF, bF, oF);
+            }
+            wmma::store_matrix_sync(dlt + (size_t) (omi * 16) * NS + onj * 16, oF, NS, wmma::mem_row_major);
+        }
+        __syncthreads();
+        for (int i = tid; i < CH32 * NS; i += 128) {
+            const int t = i / NS;
+            oc[((base + t) * HV_T + hh) * S + j0 + (i % NS)] =
+                (dlt[i] + expf(gcum[(base + t) * HV_T + hh]) * Ug[(CH32 + t) * NS + (i % NS)]) * rsqrt_S;
+        }
+        __syncthreads();
+
+        // 7. Decay delta and update W = exp(sg) * W + Ks^T * (delta * exp(sg - gc))
+        for (int i = tid; i < CH32 * NS; i += 128) {
+            const int s = i / NS;
+            dlt16[i] = __float2half_rn(__half2float(dlt16[i]) * expf(sg - gcum[(base + s) * HV_T + hh]));
+        }
+        const float sg_exp = expf(sg);
+        __syncthreads();
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int nj = 0; nj < 2; ++nj)
+#pragma unroll
+                for (int q = 0; q < 8; ++q) wF[mi][nj].x[q] *= sg_exp;
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> aF;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF[2];
+            for (int kk = 0; kk < CH32 / 16; ++kk) {
+                wmma::load_matrix_sync(bF[0], dlt16 + (size_t) (kk * 16) * NS, NS);
+                wmma::load_matrix_sync(bF[1], dlt16 + (size_t) (kk * 16) * NS + 16, NS);
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    wmma::load_matrix_sync(aF, Ks + (w * 32 + 16 * mi) + (size_t) (kk * 16) * S, S);
+                    wmma::mma_sync(wF[mi][0], aF, bF[0], wF[mi][0]);
+                    wmma::mma_sync(wF[mi][1], aF, bF[1], wF[mi][1]);
+                }
+            }
+        }
+        __syncthreads();   // finish reading Ks before next chunk overwrites Ks / Ug
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int nj = 0; nj < 2; ++nj)
+            wmma::store_matrix_sync(Ug + (size_t) (w * 32 + 16 * mi) * NS + 16 * nj, wF[mi][nj], NS,
+                                    wmma::mem_row_major);
+    __syncthreads();
+    if (state_bf16) {
+        uint16_t* state16 = reinterpret_cast<uint16_t*>(state);
+        for (int i = tid; i < S * NS; i += 128) {
+            const int r = i / NS, j = i % NS;
+            state16[(size_t) r * HV_T * S + (size_t) hh * S + j0 + j] = strata::kernels::gdn_f32_to_bf16(Ug[i]);
+        }
+    } else {
+        for (int i = tid; i < S * NS; i += 128) {
+            const int r = i / NS, j = i % NS;
+            state[(size_t) r * HV_T * S + (size_t) hh * S + j0 + j] = Ug[i];
+        }
+    }
+#endif
+}
 #endif  // !HIPCC
 
 // The grow-only workspace, one per (thread, device): a layer split runs the chunked recurrence on more than
@@ -538,12 +788,31 @@ int gdn_chunk_cc_of(int dev) {
             cudaGetLastError();
             return 0;
         }
-        cc[dev] = p.major * 10 + p.minor;
+        cc[dev] = strata::cc_major_of(p.major) * 10 + strata::cc_minor_of(p.minor);
     }
     return cc[dev];
 }
 
-int gdn_chunk_cc() {
+bool gdn_chunk_has_tc_of(int dev) {
+    static int tc[64] = {};   // 0 unknown, 1 no, 2 yes
+    if (dev < 0 || dev >= 64) return false;
+    if (tc[dev] == 0) {
+        bool ok = false;
+        if (!strata::core::tc_disabled_by_env()) {
+            cudaDeviceProp p{};
+            if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+                const int cc = strata::cc_major_of(p.major) * 10 + strata::cc_minor_of(p.minor);
+                ok = (cc >= 80) || (cc == 70) || (cc == 75 && !strata::core::is_turing_non_tc_name(p.name));
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        tc[dev] = ok ? 2 : 1;
+    }
+    return tc[dev] == 2;
+}
+
+[[maybe_unused]] int gdn_chunk_cc() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         cudaGetLastError();
@@ -552,13 +821,69 @@ int gdn_chunk_cc() {
     return gdn_chunk_cc_of(dev);
 }
 
+// Grow-only cumsum-only workspace for Turing CH=32 WMMA (tiny: <= 48 * 2048 * 4 = 384 KiB per device).
+struct Ws32 {
+    float* gcum = nullptr;
+    size_t cap_floats = 0;
+    bool ensure(size_t floats) {
+        if (floats <= cap_floats) return true;
+        if (gcum) cudaFree(gcum);
+        (void) cudaGetLastError();
+        gcum = nullptr;
+        cap_floats = 0;
+        if (cudaMalloc((void**) &gcum, floats * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        cap_floats = floats;
+        return true;
+    }
+    ~Ws32() {
+        if (gcum) cudaFree(gcum);
+    }
+};
+
+Ws32& ws32() {
+    static thread_local Ws32 w[8];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        dev = 0;
+    }
+    if (dev < 0 || dev >= 8) dev = 0;
+    return w[dev];
+}
+
 }  // namespace
 
 bool gdn_chunk_available() {
-#if defined(__HIPCC__) || !defined(STRATA_EXPERIMENTAL_SM60)
-    return false;  // the chunked path is compiled and dispatched only in the Volta experimental build
+#if defined(__HIPCC__)
+    return false;
+#elif defined(STRATA_EXPERIMENTAL_SM60)
+    const int cc = gdn_chunk_cc();
+    return cc == 70 || (cc == 75 && gdn_chunk_turing_enabled());
 #else
-    return gdn_chunk_cc() == 70;
+    return gdn_chunk_turing_enabled();
+#endif
+}
+
+bool gdn_chunk_turing_enabled() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    const char* env = std::getenv("STRATA_GDN_CHUNK");
+    if (env != nullptr && env[0] != '\0') {
+        const int v = std::atoi(env);
+        if (v == 0 || v == 2) return false;   // 0 = off, 2 = FP32 FMA parity oracle
+    } else if (!strata::sm75_series()) {
+        return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return gdn_chunk_cc_of(dev) == 75 && gdn_chunk_has_tc_of(dev);
 #endif
 }
 
@@ -677,6 +1002,75 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
 void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
                           int64_t T, void* stream, bool state_bf16) {
     gdn_chunk_recurrence_impl(state, h, gate, beta, oc, T, stream, state_bf16);
+}
+
+bool gdn_chunk32_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
+                            int64_t T, int hv, int c_dim, void* stream, bool state_bf16) {
+#if defined(__HIPCC__)
+    (void) state; (void) h; (void) gate; (void) beta; (void) oc; (void) T; (void) hv; (void) c_dim; (void) stream; (void) state_bf16;
+    return false;
+#else
+    if (T < CH32 || (T % CH32) != 0) return false;
+    const bool is48 = (hv == 48 && c_dim == 10240);
+    const bool is32 = (hv == 32 && c_dim == 8192);
+    if (!is48 && !is32) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (!gdn_chunk_has_tc_of(dev)) return false;
+
+    static std::mutex attr32_mu;
+    static bool attr32_done[64] = {};
+    static bool attr32_ok[64] = {};
+    {
+        std::lock_guard<std::mutex> lk(attr32_mu);
+        if (!attr32_done[dev]) {
+            int raw_smem = 0;
+            bool smem_ok = true;
+            if (cudaDeviceGetAttribute(&raw_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess) {
+                smem_ok = strata::smem_optin_of(raw_smem) >= WMMA32_SMEM;
+            } else {
+                (void) cudaGetLastError();
+            }
+            const cudaError_t e48 = smem_ok ? cudaFuncSetAttribute(gdn_chunk32_wmma_kernel<48, 10240>,
+                                                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                                   WMMA32_SMEM)
+                                            : cudaErrorNotSupported;
+            const cudaError_t e32 = smem_ok ? cudaFuncSetAttribute(gdn_chunk32_wmma_kernel<32, 8192>,
+                                                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                                   WMMA32_SMEM)
+                                            : cudaErrorNotSupported;
+            (void) cudaGetLastError();
+            attr32_ok[dev] = (e48 == cudaSuccess && e32 == cudaSuccess);
+            attr32_done[dev] = true;
+        }
+    }
+    if (!attr32_ok[dev]) return false;
+
+    constexpr int64_t kSegChunks = 64;   // 2048 tokens per segment
+    Ws32& w = ws32();
+    const size_t seg_tok = (size_t) ((T < kSegChunks * CH32) ? T : (kSegChunks * CH32));
+    if (!w.ensure(seg_tok * (size_t) hv)) return false;
+
+    cudaStream_t cs = (cudaStream_t) stream;
+    for (int64_t t0 = 0; t0 < T; t0 += kSegChunks * CH32) {
+        const int ntok = (int) ((T - t0 < kSegChunks * CH32) ? (T - t0) : (kSegChunks * CH32));
+        const int nch = ntok / CH32;
+        if (is48) {
+            gdn_chunk32_cumsum_kernel<48><<<dim3((unsigned) nch, 48u), CH32, 0, cs>>>(w.gcum, gate + t0 * 48, ntok);
+            gdn_chunk32_wmma_kernel<48, 10240><<<dim3(NSE, 48u), 128, WMMA32_SMEM, cs>>>(
+                state, oc + t0 * 48 * S, h + t0 * 10240, beta + t0 * 48, w.gcum, nch, state_bf16);
+        } else {
+            gdn_chunk32_cumsum_kernel<32><<<dim3((unsigned) nch, 32u), CH32, 0, cs>>>(w.gcum, gate + t0 * 32, ntok);
+            gdn_chunk32_wmma_kernel<32, 8192><<<dim3(NSE, 32u), 128, WMMA32_SMEM, cs>>>(
+                state, oc + t0 * 32 * S, h + t0 * 8192, beta + t0 * 32, w.gcum, nch, state_bf16);
+        }
+        check("gdn_chunk32");
+    }
+    return true;
+#endif
 }
 
 }  // namespace strata::prefill

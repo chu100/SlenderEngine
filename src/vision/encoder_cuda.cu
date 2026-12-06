@@ -1,6 +1,7 @@
 // src/vision/encoder_cuda.cu - see include/strata/vision/encoder_cuda.hpp.
 #include "strata/vision/encoder_cuda.hpp"
 
+#include "strata/core/emulate.hpp"
 #include "strata/core/on_device.hpp"
 #include "vision_kernels.cuh"
 
@@ -228,6 +229,10 @@ struct CudaEncoder::Impl {
     float *d_patches = nullptr, *x = nullptr, *g = nullptr, *rope = nullptr, *d_out = nullptr;
     __nv_bfloat16* act = nullptr;
     __half *qh = nullptr, *kh = nullptr, *vh = nullptr;
+    __half *fp16_x = nullptr, *fp16_w = nullptr;
+    size_t fp16_x_cap = 0, fp16_w_cap = 0;
+    size_t fp16_w_max_elems = 0;
+    bool use_fp16_gemm = false;
     uint8_t* blas_ws = nullptr;
     size_t idle_resize_bytes = 0;   // contiguous [x .. rope) scratch available before patchify
 
@@ -316,37 +321,44 @@ struct CudaEncoder::Impl {
 
     struct Work {
         size_t patches = 0, x = 0, g = 0, act = 0, rope = 0, q = 0, k = 0, v = 0, out = 0, blas = 0;
-        size_t total() const { return patches + x + g + act + rope + q + k + v + out + blas; }
+        size_t fp16_x = 0, fp16_w = 0;
+        size_t total() const { return patches + x + g + act + rope + q + k + v + out + blas + fp16_x + fp16_w; }
     };
 
     Work work(size_t N) const {
         if (kind == ProjectorKind::Gemma4V) {
             const size_t gcols = (std::max)((size_t) (3 * E), (size_t) (2 * F));
             const size_t acols = (std::max)((size_t) E, (std::max)((size_t) F, (size_t) PV));
+            const size_t act_b = align_up(N * acols * 2);
             return {align_up(N * (size_t) PV),
                     align_up(N * (size_t) E * 4),
                     align_up(N * gcols * 4),
-                    align_up(N * acols * 2),
+                    act_b,
                     align_up(N * 36 * 2 * 4),
                     align_up((size_t) kHeads * N * (size_t) DP * 2),
                     align_up((size_t) kHeads * N * (size_t) DP * 2),
                     align_up((size_t) kHeads * N * (size_t) DP * 2),
                     align_up((N / ((size_t) K * (size_t) K)) * (size_t) proj * 4),
-                    kBlasWorkspace};
+                    kBlasWorkspace,
+                    use_fp16_gemm ? act_b : 0,
+                    use_fp16_gemm ? align_up(fp16_w_max_elems * 2) : 0};
         }
         // Qwen3VL / Qwen4: d_patches accommodates both uint8 RGB (N * 768) and legacy float32 patches (N * 768 * 4).
         const size_t gcols = (std::max)((size_t) (3 * E), (size_t) F);
         const size_t acols = (std::max)((size_t) E, (std::max)((size_t) F, (size_t) PV));
+        const size_t act_b = align_up(N * acols * 2);
         return {align_up(N * (size_t) PV * 4),
                 align_up(N * (size_t) E * 4),
                 align_up(N * gcols * 4),
-                align_up(N * acols * 2),
+                act_b,
                 align_up(N * 36 * 2 * 4),
                 align_up((size_t) kHeads * N * (size_t) DP * 2),
                 align_up((size_t) kHeads * N * (size_t) DP * 2),
                 align_up((size_t) kHeads * N * (size_t) DP * 2),
                 align_up((N / 4) * (size_t) proj * 4),
-                kBlasWorkspace};
+                kBlasWorkspace,
+                use_fp16_gemm ? act_b : 0,
+                use_fp16_gemm ? align_up(fp16_w_max_elems * 2) : 0};
     }
 
     size_t work_bytes(int tokens) const {
@@ -389,6 +401,15 @@ struct CudaEncoder::Impl {
 
     bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int Kdim) {
         const float one = 1.f, zero = 0.f;
+        const size_t x_elems = (size_t) M * (size_t) Kdim;
+        const size_t w_elems = (size_t) N * (size_t) Kdim;
+        if (use_fp16_gemm && fp16_x != nullptr && fp16_w != nullptr && x_elems <= fp16_x_cap && w_elems <= fp16_w_cap) {
+            launch_bf16_to_fp16(X, fp16_x, x_elems, stream);
+            launch_bf16_to_fp16(W, fp16_w, w_elems, stream);
+            CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, Kdim, &one, fp16_w, CUDA_R_16F, Kdim, fp16_x,
+                            CUDA_R_16F, Kdim, &zero, Y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            return true;
+        }
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, Kdim, &one, W, CUDA_R_16BF, Kdim, X, CUDA_R_16BF, Kdim,
                         &zero, Y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
@@ -496,6 +517,26 @@ struct CudaEncoder::Impl {
                 e = "invalid Gemma 4 vision hyper-parameters";
                 return false;
             }
+            fp16_w_max_elems = (std::max)((size_t) (2 * F) * (size_t) E, (size_t) h.proj * (size_t) E);
+        } else {
+            fp16_w_max_elems = (std::max)((size_t) (4 * E) * (size_t) (4 * E), (size_t) h.proj * (size_t) (4 * E));
+        }
+        {
+            const char* env = std::getenv("STRATA_VISION_FP16");
+            if (env != nullptr && env[0] != '\0') {
+                use_fp16_gemm = (std::atoi(env) != 0);
+            } else {
+                int dev = device >= 0 ? device : 0, major = 8;
+                if (device < 0) (void) cudaGetDevice(&dev);
+                if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+                    use_fp16_gemm = (strata::cc_major_of(major) < 8);
+                } else {
+                    (void) cudaGetLastError();
+                    use_fp16_gemm = false;
+                }
+            }
+        }
+        if (kind == ProjectorKind::Gemma4V) {
             return stage_gemma4(m, prefer_pinned, e);
         }
         return stage_qwen(m, prefer_pinned, e);
@@ -844,6 +885,10 @@ struct CudaEncoder::Impl {
         vh = (__half*) next(w.v);
         d_out = (float*) next(w.out);
         blas_ws = next(w.blas);
+        fp16_x = w.fp16_x ? (__half*) next(w.fp16_x) : nullptr;
+        fp16_w = w.fp16_w ? (__half*) next(w.fp16_w) : nullptr;
+        fp16_x_cap = w.fp16_x / sizeof(__half);
+        fp16_w_cap = w.fp16_w / sizeof(__half);
 
         if (!owns_blas) {
             prev_blas_stream = nullptr;
@@ -881,6 +926,10 @@ struct CudaEncoder::Impl {
         nmax = 0;
         max_tok = 0;
         idle_resize_bytes = 0;
+        fp16_x = nullptr;
+        fp16_w = nullptr;
+        fp16_x_cap = 0;
+        fp16_w_cap = 0;
         L.clear();
     }
 

@@ -34,6 +34,7 @@
 #include "strata/runtime/serve.hpp"
 #include <unordered_map>
 #include <thread>
+#include "strata/core/emulate.hpp"
 #include "strata/core/family_layout.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -5805,6 +5806,16 @@ struct Engine {
         static const bool on = [] {
             const char* v = std::getenv("STRATA_Q36_FA2");
             if (!(v && v[0] == '1')) return false;
+            int dev = 0, major = 0, smem = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            if (strata::cc_major_of(major) < 8 || (size_t) strata::smem_optin_of(smem) < fa2::kSmem) {
+                return false;
+            }
             CK(cudaFuncSetAttribute(k_fa2_prompt<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) fa2::kSmem));
             CK(cudaFuncSetAttribute(k_fa2_prompt<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) fa2::kSmem));
             CK(cudaFuncSetAttribute(k_fa2p_prompt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) fa2p::kSmem));
@@ -5816,8 +5827,22 @@ struct Engine {
     }
     /// R3, STRATA_Q36_FA2P=1 (with FA2): k_fa2p_prompt, 32-cell tiles with K / V staged by cp.async during the products
     static bool fa2q_on() {
-        static const bool on = [] { const char* v = std::getenv("STRATA_Q36_FA2Q"); return v && v[0] == '1'; }();
+#if defined(STRATA_USE_HIP)
+        return false;
+#else
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_Q36_FA2Q");
+            if (!(v && v[0] == '1')) return false;
+            int dev = 0, major = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            return strata::cc_major_of(major) >= 8;
+        }();
         return on;
+#endif
     }
     bool fa2p_on() const {
 #if defined(STRATA_USE_HIP)

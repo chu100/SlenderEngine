@@ -25,6 +25,7 @@
 //
 // What this file is NOT: no 1M paged-sparse KV, no DSpark, no Qwen 27B (MR-7c), and no Q-STD panel (INK-8's row).
 #include "inkling2_gpu.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -5308,7 +5309,16 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
         return !(e != nullptr && e[0] == '1');
     }();
     // Read Stage 2 Prefill switches BEFORE `place_experts()` so workspace & tile compaction match exact runtime usage!
-    impl->fp4_prefill_on = [] {
+    const bool dev_sm80_plus = [] {
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return strata::cc_major_of(major) >= 8;
+    }();
+    impl->fp4_prefill_on = dev_sm80_plus && [] {
         const char* e = std::getenv("STRATA_INK2_NO_FP4_PREFILL");
         return !(e != nullptr && e[0] == '1');
     }();
@@ -5316,7 +5326,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
         const char* e = std::getenv("STRATA_INK2_FP4_PREFILL_F16");
         return e != nullptr && e[0] == '1';
     }();
-    impl->q8_gemm_on = (std::getenv("STRATA_INK2_NO_Q8_GEMM") == nullptr) && !acc_double() && !ink2::dump_enabled();
+    impl->q8_gemm_on = dev_sm80_plus && (std::getenv("STRATA_INK2_NO_Q8_GEMM") == nullptr) && !acc_double() && !ink2::dump_enabled();
     // MR-7c P7a Part 2b: the fused MMQ prefill.  **OPT-IN AND EXPERIMENTAL, and NOT for quality work.**
     //
     // Measured on 5060Ti-Linux-sm120 at a 2,048-column chunk on a 1K prompt: 1.15x the BF16 path's tok/s, and the
@@ -5500,7 +5510,7 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     if (!impl->gemv_prefill) {
         open_trace("open_impl:warmup");
         if (impl->fp4_prefill_on) fp4pf::warmup();
-        q8pf::warmup();
+        if (impl->q8_gemm_on) q8pf::warmup();
         if (impl->kv_mode == KV_MODE_Q8 && attn_prompt_tc_available()) attn_prompt_warmup();
         if (impl->prefill_tiles_ok() && impl->max_cols >= kPfGemmCols) {
             float* warm_y = impl->pf_y != nullptr ? impl->pf_y : impl->work.proj;

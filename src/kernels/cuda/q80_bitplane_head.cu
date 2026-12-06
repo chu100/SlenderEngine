@@ -18,6 +18,8 @@
 //       [lo2_tiled : n_full_tiles * NB * 128 B]  (uint32_t[n_full_tiles * NB * 32], matching mid2_tiled)
 //       [tail_lo2  : rem          * NB *   8 B]  (uint16_t[rem * NB * 4])
 //   Total = 18 + 8 + 8 = 34 B/block == exact GGUF Q8_0 allocation for EVERY n_out > 0.
+#include "strata/core/emulate.hpp"
+#include "strata/core/tc_sm75.hpp"
 #include "strata/kernels/q80_bitplane_head.hpp"
 #include "strata/kernels/dp4a.hpp"
 
@@ -43,7 +45,7 @@ constexpr int kFullChunkCols = 4;  // max columns per full-mmvq launch (keeps sm
 constexpr int kMaxNb = 80;         // NB=64 (N=2048) or NB=80 (N=2560)
 constexpr std::size_t kMaxStageBytes = std::size_t(16u) << 20;  // <= 16 MiB transient repack staging
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
 #define STRATA_Q80_BP_SM80 1
 #else
 #define STRATA_Q80_BP_SM80 0
@@ -278,11 +280,22 @@ __device__ __forceinline__ int recombine_q8x4_422(uint16_t hp, uint8_t mp, uint8
 #if STRATA_Q80_BP_SM80
 __device__ __forceinline__ void mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                 uint32_t b0, uint32_t b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a0), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a2), "r"(b1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a1), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a3), "r"(b1));
+#endif
 }
 #endif
 
@@ -2064,7 +2077,7 @@ int current_cc() {
         (void) cudaGetLastError();
         return 0;
     }
-    return mj * 10 + mn;
+    return strata::cc_major_of(mj) * 10 + strata::cc_minor_of(mn);
 #endif
 }
 
@@ -2074,7 +2087,18 @@ bool use_tc_screen() {
         if (v == nullptr || v[0] == '\0') return 1;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
-    return env != 0 && current_cc() >= 80;
+    if (env == 0 || strata::core::tc_disabled_by_env()) return false;
+    const int cc = current_cc();
+    if (cc >= 80) return true;
+    if (cc == 75) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            return !strata::core::is_turing_non_tc_name(prop.name);
+        }
+        (void) cudaGetLastError();
+    }
+    return false;
 }
 
 int full_mmvq_grid_for(int n_tiles) {

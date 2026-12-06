@@ -700,8 +700,8 @@ inline bool run(float* S, const float* hc, int C, const float* gate, const float
     if (ok < 0) {
         int dev = 0, major = 0, smem = 0;
         ok = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-             cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && major >= 8 &&
-             (size_t) smem >= kTcScanSmemSplit;
+             cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+             strata::cc_major_of(major) >= 8 && (size_t) strata::smem_optin_of(smem) >= kTcScanSmemSplit;
         if (ok) {
             cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
             cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);

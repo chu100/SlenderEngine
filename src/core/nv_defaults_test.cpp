@@ -131,9 +131,34 @@ int main() {
         CHECK(nv_default_env(mj, mn, false).empty());
         unset("STRATA_NV_DEFAULTS");
     }
-    // Pre-sm_80 tables (sm_75 Turing, sm_70 Volta, sm_61 Pascal): 7 safe switches, no sm_80+-only GDN_TC
+    // Turing (sm_75): 16 verified 0-ULP / bitwise / portable speed switches (no sm_80+-only GDN_TC)
+    {
+        const auto t = nv_default_env(7, 5, false);
+        CHECK(t.size() == 16);
+        CHECK(find(t, "STRATA_SIDE_MIXER") && *find(t, "STRATA_SIDE_MIXER") == "2");
+        CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
+        CHECK(find(t, "STRATA_GR_UP75") && *find(t, "STRATA_GR_UP75") == "1");
+        CHECK(find(t, "STRATA_GU_SWIGLU") && *find(t, "STRATA_GU_SWIGLU") == "1");
+        CHECK(find(t, "STRATA_QSA_ROWS") && *find(t, "STRATA_QSA_ROWS") == "1");
+        CHECK(find(t, "STRATA_B6_MMVQ_ROWS") && *find(t, "STRATA_B6_MMVQ_ROWS") == "1");
+        CHECK(find(t, "STRATA_SPEC_COST") && *find(t, "STRATA_SPEC_COST") == "1");
+        CHECK(find(t, "STRATA_GDN_SPLIT") && *find(t, "STRATA_GDN_SPLIT") == "1");
+        CHECK(find(t, "STRATA_FUSE_CONVAB") && *find(t, "STRATA_FUSE_CONVAB") == "1");
+        CHECK(find(t, "STRATA_FUSE_WAIT") && *find(t, "STRATA_FUSE_WAIT") == "2");
+        CHECK(find(t, "STRATA_DF_PLE") && *find(t, "STRATA_DF_PLE") == "1");
+        CHECK(find(t, "STRATA_QFUSE") && *find(t, "STRATA_QFUSE") == "1");
+        CHECK(find(t, "STRATA_GDN_CONVL2") && *find(t, "STRATA_GDN_CONVL2") == "1");
+        CHECK(find(t, "STRATA_DEQUANT_SIDE") && *find(t, "STRATA_DEQUANT_SIDE") == "1");
+        CHECK(find(t, "STRATA_PLE_COPY_STREAM") && *find(t, "STRATA_PLE_COPY_STREAM") == "1");
+        CHECK(find(t, "STRATA_LFUSE") && *find(t, "STRATA_LFUSE") == "1");
+        CHECK(!find(t, "STRATA_GDN_TC"));
+        put("STRATA_SM75_PERF", "0");
+        CHECK(nv_default_env(7, 5, false).empty());
+        unset("STRATA_SM75_PERF");
+    }
+    // Pre-sm_75 tables (sm_70 Volta, sm_61 Pascal): 7 safe switches, no sm_80+-only GDN_TC
     for (const auto& [mj, mn, off_env] : std::vector<std::tuple<int, int, const char*>>{
-             {7, 5, "STRATA_SM75_PERF"}, {7, 0, "STRATA_SM70_PERF"}, {6, 1, "STRATA_SM61_PERF"}}) {
+             {7, 0, "STRATA_SM70_PERF"}, {6, 1, "STRATA_SM61_PERF"}}) {
         const auto t = nv_default_env(mj, mn, false);
         CHECK(t.size() == 7);
         CHECK(find(t, "STRATA_SPEC_COST") && *find(t, "STRATA_SPEC_COST") == "1");
@@ -164,7 +189,8 @@ int main() {
         const auto k = nv_kq_default_env(major, 0, false);
         CHECK(k.size() == 1 && find(k, "STRATA_MMQ_KQ") && *find(k, "STRATA_MMQ_KQ") == "1");
     }
-    CHECK(nv_kq_default_env(7, 5, false).empty());     // Turing / Volta / Pascal keep the FP16 prompt path
+    CHECK(nv_kq_default_env(7, 5, false).size() == 1);   // Turing (sm_75): K-quant MMQ prompt path on by default
+    CHECK(nv_kq_default_env(7, 0, false).empty());       // Volta / Pascal keep the FP16 prompt path
     CHECK(nv_kq_default_env(6, 0, false).empty());
     CHECK(nv_kq_default_env(12, 0, true).empty());     // STRATA_DEFAULTS=026
     put("STRATA_NV_KQ_DEFAULT", "0");
@@ -214,7 +240,10 @@ int main() {
         CHECK(!adapt_fetch_default_card(8, 0, 12ull << 30));
         CHECK(!adapt_fetch_default_card(9, 0, 12ull << 30));
         CHECK(!adapt_fetch_default_card(10, 0, 12ull << 30));
-        CHECK(!adapt_fetch_default_card(7, 5, 12ull << 30));
+        CHECK(adapt_fetch_default_card(7, 5, 8ull << 30));
+        CHECK(adapt_fetch_default_card(7, 5, 11ull << 30));
+        CHECK(adapt_fetch_default_card(7, 5, 13ull << 30));
+        CHECK(!adapt_fetch_default_card(7, 5, 16ull << 30));
         CHECK(!adapt_fetch_default_card(6, 0, 12ull << 30));
 
         const auto b16 = nv_default_env(12, 0, false, 16ull << 30);

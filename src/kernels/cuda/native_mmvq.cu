@@ -1475,6 +1475,8 @@ int dev_class() {   // 1 = gfx12, 2 = sm_80+ (non-89/120), 3 = sm_89 / sm_120, 0
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            major = strata::cc_major_of(major);
+            minor = strata::cc_minor_of(minor);
             if ((major == 8 && minor == 9) || (major == 12 && minor == 0)) c = 3;
             else if (major >= 8) c = 2;
         }
@@ -5030,7 +5032,7 @@ int il_cc() {
         int maj = 0, mnr = 0;
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { cudaGetLastError(); return 0; }
-        cc[dev] = maj * 10 + mnr;
+        cc[dev] = strata::cc_major_of(maj) * 10 + strata::cc_minor_of(mnr);
         // 147-verify: a 12.0 card with 80+ SMs (RTX PRO 5000 / 6000, RTX 5080 / 5090) answers 1201 (kIlRows_120);
         // a smaller one (RTX 5060 Ti 36 SMs / RTX 5070 48 SMs) answers 120 (kIlRows_120s)
         int sms = 0;
@@ -5102,9 +5104,11 @@ bool il_arch_ok() {
         int major = 0;
         int minor = 0;
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                   (major >= 8 || (major == 7 && minor == 0 && sm70_opt_in()) || (major == 7 && minor == 5 && sm75_il_on(major, minor)) ||
-                    (major == 6 && minor == 0 && sm60_table_on()) || (major == 6 && minor == 1 && sm61_table_on()))) ? 1 : -1;
+        const bool got = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+        const int emaj = strata::cc_major_of(major), emin = strata::cc_minor_of(minor);
+        ok[dev] = (got &&
+                   (emaj >= 8 || (emaj == 7 && emin == 0 && sm70_opt_in()) || (emaj == 7 && emin == 5 && sm75_il_on(major, minor)) ||
+                    (emaj == 6 && emin == 0 && sm60_table_on()) || (emaj == 6 && emin == 1 && sm61_table_on()))) ? 1 : -1;
     }
     return ok[dev] > 0;
 }

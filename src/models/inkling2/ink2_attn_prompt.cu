@@ -6,6 +6,7 @@
 
 #include "models/inkling2/ink2_attn_prompt.hpp"
 #include "models/inkling2/ink2_kernels.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -719,7 +720,8 @@ bool attn_prompt_tc_available() {
     }
     int dev = 0, major = 0;
     if (cudaGetDevice(&dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8) {
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        strata::cc_major_of(major) >= 8) {
         cached = 1;
     } else {
         cached = 0;
@@ -730,7 +732,9 @@ bool attn_prompt_tc_available() {
 void attn_prompt_warmup() {
     cudaFuncAttributes attr{};
     (void) cudaFuncGetAttributes(&attr, kv_stage_to_ring_q8_kernel);
-    (void) cudaFuncSetAttribute(attn_prompt_q8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemQ8));
+    if (attn_prompt_tc_available()) {
+        (void) cudaFuncSetAttribute(attn_prompt_q8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemQ8));
+    }
     (void) cudaGetLastError();
 }
 

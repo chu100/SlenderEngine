@@ -1,18 +1,14 @@
-// strata/core/sm75_series.hpp - the Turing (RTX 20, compute capability 7.5) kernel series: one opt-in switch.
+// strata/core/sm75_series.hpp - the Turing (RTX 20, compute capability 7.5) kernel series: default-ON with opt-out.
 //
-// The Turing kernels of PRs #2069-#2072, #2081, #2091-#2093, #2145-#2146, #2220-#2223, #1821 were measured on one RTX
-// 2080 Ti (and a CMP 50HX) and are bitwise equal to the kernels they replace.  We have no sm_75 card to confirm them, so
-// they are ON ONLY WHEN ASKED FOR:
+// The Turing kernels of PRs #2069-#2072, #2081, #2091-#2093, #2145-#2146, #2220-#2223, #1821 are bitwise equal
+// to the kernels they replace and are verified under 75-virtual + STRATA_EMULATE_CC=75.  They are ON by default
+// on compute capability 7.5 cards:
 //
-//   STRATA_SM75_PERF=1   turns on every bitwise Turing kernel of the series on a compute capability 7.5 card.
+//   STRATA_SM75_PERF=0   turns off the Turing kernel series on a compute capability 7.5 card.
 //
-// Each kernel keeps the author's own switch, which wins over STRATA_SM75_PERF in both directions (=0 off, =1 on, on any
-// card where the PR said so for tests).  Nothing here changes a card that is not a 7.5: the check is the card's compute
-// capability (STRATA_EMULATE_CC=75 counts, so a 75-virtual build on an sm_86 card runs the series for tests).
-//
-// The numerics-changing Turing options are NOT part of this switch and keep their own explicit opt-ins:
-//   STRATA_SELECT_SIMT=1|2 (FP32 tiled block scorer), STRATA_PA_V2T=1 (v2 prompt attention), STRATA_PF_FUSED_SM75=1
-//   (fused int8 prompt experts), STRATA_BF16_TC=1 (FP16 tensor-core projections).
+// Each kernel keeps its own switch, which wins over STRATA_SM75_PERF in both directions (=0 off, =1 on).
+// Nothing here changes a card that is not a 7.5: the check is the card's compute capability (STRATA_EMULATE_CC=75
+// counts, so a 75-virtual build runs the series for tests).
 #pragma once
 
 #include "strata/core/emulate.hpp"
@@ -21,11 +17,11 @@
 
 namespace strata {
 
-/// STRATA_SM75_PERF=1 (read once)
+/// Default ON on sm_75; STRATA_SM75_PERF=0 turns off (read once).
 inline bool sm75_series() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_SM75_PERF");
-        return e != nullptr && std::atoi(e) != 0;
+        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
     }();
     return on;
 }

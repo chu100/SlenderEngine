@@ -1,4 +1,5 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
+#include "strata/core/emulate.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/fp8_block_gemm.hpp"
@@ -803,7 +804,7 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            major >= 8) {
+            strata::cc_major_of(major) >= 8) {
             const float one = 1.0f, zero = 0.0f;
             (void) cudaMemsetAsync(scratch_, 0, (size_t) (3 * 64 * 64) * 2, (cudaStream_t) stream_);
             (void) cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &one, scratch_, CUDA_R_16BF, 64,
@@ -870,7 +871,7 @@ int current_cc() {
             cudaGetLastError();
             return 0;
         }
-        v = 10 * major + minor;
+        v = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);
         cc[dev].store(v, std::memory_order_relaxed);
     }
     return v;
@@ -886,7 +887,7 @@ int bf16_path() {
     if (cc <= 0 || cc >= 80) return 0;
     if (cc < 70) return 2;
     if (forced >= 0) return forced != 0 ? 1 : 0;
-    return cc < 75 ? 1 : 0;
+    return cc <= 75 ? 1 : 0;
 }
 bool grow(uint16_t*& p, int64_t& have, int64_t want) {   // `have`, `want`: 2-byte elements
     if (have >= want) return true;

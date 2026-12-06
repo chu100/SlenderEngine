@@ -156,7 +156,7 @@ bool mtp_screen_head_on(int dev) {
         (void) cudaGetLastError();
         return false;
     }
-    return cc_major >= 8;
+    return strata::cc_major_of(cc_major) >= 8;
 #endif
 #endif
 }

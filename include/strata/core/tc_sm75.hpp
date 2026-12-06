@@ -10,16 +10,44 @@
 // with.  A machine that is not a 2080 Ti cannot be moved onto them by an environment variable.
 // The kernels themselves are gated a second time, at compile time, by `__CUDA_ARCH__ == 750`.
 //
-// 0.1.45: the Turing paths are opt-in (nobody here has an sm_75 card to confirm them): STRATA_SM75_PERF=1
-// (sm75_series.hpp) turns them on, STRATA_TC_SM75=0 / 1 forces this one off / on (still only on a 7.5 card).
+// 0.1.45+: the Turing paths are ON by default on sm_75 (STRATA_SM75_PERF=0 or STRATA_TC_SM75=0 turns them off).
+// Non-TC Turing SKUs (TU116/TU117: GTX 16xx, Quadro T400..T2000, MX450/MX550) report cc 7.5 but physically lack
+// Tensor Cores; `is_turing_non_tc_name` / `device_has_tensor_cores` guard raw `mma.sync` PTX paths so they fall
+// back to portable SIMT instead of trapping.
 #pragma once
 
 #include "strata/core/sm75_series.hpp"
+
+#include <cstdlib>
+#include <cstring>
 
 namespace strata::core {
 
 inline bool tc_sm75_enabled(int cc_major, int cc_minor) {
     return strata::sm75_switch("STRATA_TC_SM75", cc_major, cc_minor);   // 7.5 and only 7.5 - never another SM model
+}
+
+/// True if the CUDA device name identifies a Turing (sm_75) GPU without hardware Tensor Cores (TU116/TU117).
+inline bool is_turing_non_tc_name(const char* name) {
+    if (name == nullptr) return false;
+    return std::strstr(name, "GTX 16") != nullptr ||
+           std::strstr(name, "T400") != nullptr ||
+           std::strstr(name, "T500") != nullptr ||
+           std::strstr(name, "T550") != nullptr ||
+           std::strstr(name, "T600") != nullptr ||
+           std::strstr(name, "T1000") != nullptr ||
+           std::strstr(name, "T2000") != nullptr ||
+           std::strstr(name, "MX450") != nullptr ||
+           std::strstr(name, "MX550") != nullptr;
+}
+
+/// Global opt-out for raw Tensor-Core `mma.sync` paths (useful for testing GTX 16xx fallback on RTX hardware).
+inline bool tc_disabled_by_env() {
+    static const bool off = [] {
+        const char* e = std::getenv("STRATA_NO_TC");
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+    }();
+    return off;
 }
 
 }  // namespace strata::core

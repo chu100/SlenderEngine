@@ -20,7 +20,7 @@ bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
     const int mj = strata::cc_major_of(major), mn = strata::cc_minor_of(minor);
     if (vram_bytes == 0) return false;
     if (mj == 12) return vram_bytes <= kAdaptFetchMaxVramBytes;
-    if (mj == 8 && (mn == 6 || mn == 9)) return vram_bytes <= kAdaptFetchLowVramBytes;
+    if ((mj == 8 && (mn == 6 || mn == 9)) || (mj == 7 && mn == 5)) return vram_bytes <= kAdaptFetchLowVramBytes;
     return false;
 }
 
@@ -125,12 +125,33 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_LFUSE", "1"},
         };
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
-    } else if ((mj == 7 && (mn == 0 || mn == 5)) || (mj == 6 && mn == 1)) {
-        // Pre-sm_80 (Volta sm_70 V100, Turing sm_75 RTX 20/T4, Pascal sm_61 P40/1080 Ti):
+    } else if (mj == 7 && mn == 5) {
+        // Turing (sm_75: RTX 20 series / T4 / GTX 16xx):
+        // 16 verified 0-ULP / bitwise / portable Turing speed switches (no sm_80+-only GDN_TC, all <= 64 KiB SMEM).
+        if (off("STRATA_SM75_PERF")) return t;
+        t = {
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_ATTN_DAILY", "1"},
+            {"STRATA_GR_UP75", "1"},
+            {"STRATA_GU_SWIGLU", "1"},
+            {"STRATA_QSA_ROWS", "1"},
+            {"STRATA_B6_MMVQ_ROWS", "1"},
+            {"STRATA_SPEC_COST", "1"},
+            {"STRATA_GDN_SPLIT", "1"},
+            {"STRATA_FUSE_CONVAB", "1"},
+            {"STRATA_FUSE_WAIT", "2"},
+            {"STRATA_DF_PLE", "1"},
+            {"STRATA_QFUSE", "1"},
+            {"STRATA_GDN_CONVL2", "1"},
+            {"STRATA_DEQUANT_SIDE", "1"},
+            {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_LFUSE", "1"},
+        };
+        if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
+    } else if ((mj == 7 && mn == 0) || (mj == 6 && mn == 1)) {
+        // Pre-sm_75 (Volta sm_70 V100, Pascal sm_61 P40/1080 Ti):
         // safe 0-ULP / fork-verified speed switches (no sm_80+-only GDN_TC).
-        const char* perf_env = (mj == 7 && mn == 5) ? "STRATA_SM75_PERF"
-                             : (mj == 7 && mn == 0) ? "STRATA_SM70_PERF"
-                                                    : "STRATA_SM61_PERF";
+        const char* perf_env = (mj == 7 && mn == 0) ? "STRATA_SM70_PERF" : "STRATA_SM61_PERF";
         if (off(perf_env)) return t;
         t = {
             {"STRATA_SPEC_COST", "1"},
@@ -223,12 +244,12 @@ std::vector<std::pair<std::string, std::string>> nv_kq_default_env(int min_major
 std::vector<std::pair<std::string, std::string>> nv_kq_default_env(int min_major, int min_minor, bool defaults026) {
     std::vector<std::pair<std::string, std::string>> t;
     if (defaults026) return t;
-    if (strata::cc_major_of(min_major) < 8) return t;   // Volta / Turing / Pascal: not measured, keep the FP16 prompt path
+    const int cc = strata::cc_major_of(min_major) * 10 + strata::cc_minor_of(min_minor);
+    if (cc < 75) return t;   // Volta / Pascal: keep the FP16 prompt path
     const char* sw = std::getenv("STRATA_NV_KQ_DEFAULT");
     if (sw != nullptr && sw[0] == '0') return t;
     if (!kNvKqDefaultOn && !(sw != nullptr && sw[0] == '1')) return t;
     t.push_back({"STRATA_MMQ_KQ", "1"});
-    (void) min_minor;
     return t;
 }
 

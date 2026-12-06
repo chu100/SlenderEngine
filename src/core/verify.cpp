@@ -1897,7 +1897,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (l2_pin_on() && ext_stream_ == nullptr && ss.gdn_state != nullptr && ss.gdn_alloc > 0) {
         cudaDeviceProp l2p{};
         if (cudaGetDeviceProperties(&l2p, device_) == cudaSuccess &&
-            l2p.major >= 8 && l2p.persistingL2CacheMaxSize > 0 && l2p.l2CacheSize > 0 &&
+            strata::cc_major_of(l2p.major) >= 8 && l2p.persistingL2CacheMaxSize > 0 && l2p.l2CacheSize > 0 &&
             l2p.accessPolicyMaxWindowSize > 0) {
             const size_t state_bytes = (size_t) ss.gdn_alloc * (size_t) ss.gdn_layer_stride_bytes(g);
             size_t pin_bytes = std::min(state_bytes, (size_t) l2p.persistingL2CacheMaxSize);

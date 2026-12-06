@@ -1732,7 +1732,8 @@ bool pf_wmma() {
         if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return false;
         for (int d = 0; d < n; ++d) {
             int major = 0;
-            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess || major < 7) return false;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+                strata::cc_major_of(major) < 7) return false;
         }
         return true;
     }();

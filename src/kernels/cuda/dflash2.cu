@@ -1,4 +1,6 @@
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter.  See include/strata/kernels/dflash2.hpp.
+#include "strata/core/emulate.hpp"
+#include "strata/core/tc_sm75.hpp"
 #include "strata/kernels/dflash2.hpp"
 
 #include "strata/kernels/dp4a.hpp"
@@ -70,7 +72,32 @@ bool df2_device_sm80_plus() {
         (void) cudaGetLastError();
         return false;
     }
-    const bool ok = major >= 8;
+    const bool ok = strata::cc_major_of(major) >= 8;
+    if (dev >= 0 && dev < 16) cache[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
+}
+
+bool df2_device_int8_tc() {
+    static std::atomic<int> cache[16];   // 0 = unknown, 1 = no, 2 = yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev >= 0 && dev < 16) {
+        const int v = cache[dev].load(std::memory_order_relaxed);
+        if (v != 0) return v == 2;
+    }
+    bool ok = false;
+    if (!strata::core::tc_disabled_by_env()) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            const int cc = strata::cc_major_of(prop.major) * 10 + strata::cc_minor_of(prop.minor);
+            ok = (cc >= 80) || (cc == 75 && !strata::core::is_turing_non_tc_name(prop.name));
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     if (dev >= 0 && dev < 16) cache[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
     return ok;
 }
@@ -1121,14 +1148,31 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
 // each 128-thread CTA owns 16 output rows (two 8-row tiled groups), stages the 512-K activation step in smem (4.5 KB),
 // and splits the 16 K-blocks across 4 warps with 16-byte coalesced uint4 loads on Q4_0 weights (exact signed q - 8,
 // zero xsum overhead, zero weight smem, zero spills).
-#if STRATA_DF2_TC_SM80
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
+#define STRATA_DF2_TC_INT8 1
+#else
+#define STRATA_DF2_TC_INT8 0
+#endif
+
+#if STRATA_DF2_TC_INT8
 __device__ __forceinline__ void df2_mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                     uint32_t b0, uint32_t b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a0), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a2), "r"(b1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a1), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a3), "r"(b1));
+#endif
 }
 
 // Exact bit-parallel conversion of four 4-bit unsigned nibbles q in [0..15] (in bytes 0..3) to signed int8 (q - 8) in [-8..7].
@@ -1140,7 +1184,7 @@ __device__ __forceinline__ uint32_t df2_u4x4_to_s8x4(uint32_t q) {
 template <bool Q4>
 __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
                                                       const float* __restrict__ xd, int n_in, int ncols) {
-#if STRATA_DF2_TC_SM80
+#if STRATA_DF2_TC_INT8
     __shared__ alignas(16) int8_t s_xq[8][512];   // 4,096 B
     __shared__ float s_xd[8][16];                 //   512 B
     __shared__ float s_out[4][16][8];             // 2,048 B (total 6,656 B -> max occupancy)
@@ -1249,7 +1293,7 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
 template <bool Q4>
 __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
                                                             const float* __restrict__ xd, int n_in, int ncols) {
-#if STRATA_DF2_TC_SM80
+#if STRATA_DF2_TC_INT8
     __shared__ alignas(16) int8_t s_xq[64][128];  // 8,192 B (64 cols x 4 blocks of 32)
     __shared__ float s_xd[64][4];                 // 1,024 B
     __shared__ float s_out[4][16][8];             // 2,048 B (total 11.2 KB)
@@ -1978,7 +2022,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             const char* e = std::getenv("STRATA_DF2_GEMM_TC");
             return !(e != nullptr && e[0] == '0');
         }();
-        if (batch_tc_env && df2_device_sm80_plus() && (rows & 15) == 0) {
+        if (batch_tc_env && df2_device_int8_tc() && (rows & 15) == 0) {
             const dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 63) / 64));
             if (mats[0].q4) {
                 gemm_batch_tc_kernel<true><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
@@ -2008,7 +2052,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         if (e == nullptr || e[0] == '\0') return -1;   // default: ON for sm_80+ when ncols >= 2 && rows >= 1024
         return e[0] == '0' ? 0 : 1;
     }();
-    if (tc_gemm_env != 0 && g_gemm_variant == 0 && df2_device_sm80_plus() && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
+    if (tc_gemm_env != 0 && g_gemm_variant == 0 && df2_device_int8_tc() && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
         if (mats[0].q4) {
             gemm_tc_kernel<true><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
             check("gemm4_tc");

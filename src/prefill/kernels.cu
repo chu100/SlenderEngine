@@ -4214,6 +4214,17 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
                 if (e == cudaSuccess) sel = kGdnChunked;
                 else if (pr && wanted == kGdnChunked) why = gdn_chunk_why(false, e, false);
             }
+            if (sel == kGdnNone && T >= 32 && gdn_chunk_turing_enabled()) {
+                const int64_t T32 = T - (T % 32);
+                if (gdn_chunk32_recurrence(state, h, gate, beta, y, T32, HV_T, C_T, cs, state_bf16)) {
+                    if (T > T32) {
+                        gdn_rec_cols_pipe_kernel<HV_T, C_T><<<HV_T * NCB, dim3(CB, RG), 0, cs>>>(
+                            state, h + T32 * C_T, gate + T32 * HV_T, beta + T32 * HV_T, y + T32 * (size_t) HV_T * S,
+                            T - T32, state_bf16);
+                    }
+                    sel = kGdnChunked;
+                }
+            }
             if (sel == kGdnNone) {
                 if (pipe && gdn_keyhead_ok_t<HV_T, C_T>()) {   // the value heads of a key head in one thread (same bits)
                     gdn_rec_kh_kernel<HV_T, C_T><<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T, state_bf16);

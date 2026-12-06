@@ -15,6 +15,7 @@
 //      staged to SMEM + branchless `__byte_perm` E2M1->FP16 decode (0-ULP exact normal FP16 product), and
 //      `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` (160 TFLOPS on Ada) promoted to FP32 per K-tile.
 
+#include "strata/core/emulate.hpp"
 #include "strata/prefill/moe_nvfp4_tc.hpp"
 
 #include <cuda_fp16.h>
@@ -1153,7 +1154,7 @@ bool available() {
         (void) cudaGetLastError();
         return false;
     }
-    return major >= 8;
+    return strata::cc_major_of(major) >= 8;
 }
 
 bool sm120_fp4_active() {

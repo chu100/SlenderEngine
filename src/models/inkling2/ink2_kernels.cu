@@ -17,6 +17,7 @@
 // The activation quantization (Q8_1) is llama.cpp's block layout, so an integer GEMV can be added later without moving
 // the interface; MR-7a's gated path is `gemv_f32`, which is what the parity gates compare.
 #include "ink2_kernels.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -5648,7 +5649,22 @@ void control_bf16_fused(float* dst, const float* cur, const float* msg,
                         const uint16_t* ctrl_down_bf16, const uint16_t* ctrl_gain_bf16,
                         const uint16_t* ctrl_forget_bf16, float* g64_scratch,
                         const float* norm_w, void* out_q8, int e, int ncols, void* stream) {
-    if (ncols >= 16 && e == NE && out_q8 == nullptr) {
+    static int sm80_ok[64] = {};   // 0 unknown, 1 no (< sm_80), 2 yes (sm_80+)
+    int dev = 0;
+    bool use_tc = false;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        if (sm80_ok[dev] == 0) {
+            int major = 0;
+            const bool ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) &&
+                            (strata::cc_major_of(major) >= 8);
+            if (!ok) (void) cudaGetLastError();
+            sm80_ok[dev] = ok ? 2 : 1;
+        }
+        use_tc = (sm80_ok[dev] == 2);
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (use_tc && ncols >= 16 && e == NE && out_q8 == nullptr) {
         ink2_launch();
         ctrl_down_prompt_kernel<<<(unsigned) ((ncols + kCdT - 1) / kCdT), 32 * kCdW, 0, (cudaStream_t) stream>>>(
             cur, msg, ctrl_down_bf16, g64_scratch, ncols);
