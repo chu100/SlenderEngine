@@ -84,6 +84,12 @@ int main() {
         const uint64_t none = std::numeric_limits<uint64_t>::max();
         const uint64_t win = fallback_safety_headroom(true), lin = fallback_safety_headroom(false);
         check(win == 8 * GiB && lin == 4 * GiB, "safety headroom: 8 GiB Windows, 4 GiB elsewhere");
+        check(fallback_safety_headroom(true, 16ull * GiB) == (16ull * GiB) / 5, "16 GB Windows scales headroom to 3.2 GiB");
+        check(fallback_safety_headroom(true, 8ull * GiB) == 2ull * GiB, "8 GB Windows clamps headroom at 2 GiB floor");
+        check(fallback_safety_headroom(true, 32ull * GiB) == (32ull * GiB) / 5, "32 GB Windows scales headroom to 6.4 GiB");
+        check(fallback_safety_headroom(true, 40ull * GiB) == 8ull * GiB, "40 GB Windows caps headroom at 8 GiB");
+        check(fallback_safety_headroom(true, 64ull * GiB) == 8ull * GiB, "64 GB Windows keeps 8 GiB headroom");
+        check(fallback_safety_headroom(false, 16ull * GiB) == 4ull * GiB, "non-Windows keeps 4 GiB headroom");
         check(ram_keep_from_gib(0.0) == 0 && ram_keep_from_gib(-3.0) == 0 && ram_keep_from_gib(8.0) == 8 * GiB, "W in GiB");
         check(ram_keep_from_gib(1e9) == kRamKeepMax, "a typo cannot ask for more than 1 TiB");
         check(arena_need_with_keep(need, 0) == need && arena_need_with_keep(need, 8 * GiB) == need + 8 * GiB, "need plus W");

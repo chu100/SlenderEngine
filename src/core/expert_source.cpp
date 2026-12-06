@@ -1098,7 +1098,7 @@ int FileExpertSource::spans(int64_t layer, int64_t expert, Span* out) const {
     const size_t f = (!layer_file_.empty() && (size_t) layer < layer_file_.size())
                          ? (size_t) layer_file_[(size_t) layer]
                          : 0;
-    out[0] = {b, layer_blob_bytes_[(size_t) layer], f < io_fds_.size() ? io_fds_[f] : -1, (uint64_t) (b - base_), 0};
+    out[0] = {b, expert_blob_bytes(layer, expert), f < io_fds_.size() ? io_fds_[f] : -1, (uint64_t) (b - base_), 0};
     return 1;
 }
 
@@ -1510,13 +1510,12 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
         uint64_t at = 0;
         for (int64_t layer = 0; layer < n_layers; ++layer) {
             const size_t i = (size_t) layer;
-            const uint64_t bytes = (uint64_t) layout.fmt[i].bytes;
-            if (layout.offset[i] != at || bytes == 0 || layout.bytes[i] != bytes ||
-                bytes > std::numeric_limits<uint64_t>::max() / (uint64_t) n_expert) {
+            const uint64_t bytes = layout.blob_bytes(layer);
+            const uint64_t layer_bytes = layout.layer_total_bytes(layer);
+            if (layout.offset[i] != at || bytes == 0 || layer_bytes == 0) {
                 err = "FileExpertSource: the native expert layout is invalid at layer " + std::to_string(layer);
                 return false;
             }
-            const uint64_t layer_bytes = bytes * (uint64_t) n_expert;
             if (at > want || layer_bytes > want - at) {
                 err = "FileExpertSource: the native expert layout exceeds its declared size at layer " +
                       std::to_string(layer);
@@ -1806,7 +1805,7 @@ void FileExpertSource::close() {
 bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const uint8_t* b = blob(layer, expert);
     if (b == nullptr || dst == nullptr) return false;
-    std::memcpy(dst, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer));
+    std::memcpy(dst, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer, expert));
     return true;
 }
 
@@ -1997,7 +1996,7 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
     }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return false;
-    std::memcpy(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
+    std::memcpy(dst, b, (size_t) expert_blob_bytes(layer, expert));
     return true;
 }
 
@@ -2139,7 +2138,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
     stage_in_place_[v] = 0;
     if (stage_buf_[v].get_deleter().aligned && role_ptr_.empty() && !direct_.empty()) {
         const int64_t l = key / n_expert_;
-        const uint64_t off = layer_offsets_[(size_t) l] + (uint64_t) (key % n_expert_) * layer_blob_bytes_[(size_t) l];
+        const uint64_t off = expert_file_offset(l, key % n_expert_);
         stage_skip_[v] = (uint32_t) (off % 4096);
         stage_in_place_[v] = 1;
     }
@@ -3257,8 +3256,8 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         const Fill& f = fills[k];
         if (f.dst == nullptr || f.layer < 0 || f.e < 0 || f.layer >= n_layers_ || f.e >= n_expert_) return false;
         if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
-            const uint64_t per = layer_blob_bytes_[(size_t) f.layer];
-            const uint64_t off = layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per;
+            const uint64_t per = expert_blob_bytes(f.layer, f.e);
+            const uint64_t off = expert_file_offset(f.layer, f.e);
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
             const bool in_place = f.in_place && ((uintptr_t) f.dst - (uintptr_t) (off - a0)) % kSector == 0;
             const int file_idx = (!layer_file_.empty() && (size_t) f.layer < layer_file_.size())
@@ -3502,8 +3501,8 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         const Fill& f = fills[k];
         if (f.dst == nullptr || f.layer < 0 || f.e < 0 || f.layer >= n_layers_ || f.e >= n_expert_) return false;
         if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
-            const uint64_t per = layer_blob_bytes_[(size_t) f.layer];
-            const uint64_t off = layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per;
+            const uint64_t per = expert_blob_bytes(f.layer, f.e);
+            const uint64_t off = expert_file_offset(f.layer, f.e);
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
             const int file_idx = (!layer_file_.empty() && (size_t) f.layer < layer_file_.size())
                                      ? layer_file_[(size_t) f.layer]
@@ -4181,11 +4180,22 @@ double FileExpertSource::cached_share(int64_t samples) const {
 #endif
 }
 
+uint64_t FileExpertSource::expert_blob_bytes(int64_t layer, int64_t expert) const {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    return lay.mixed_experts ? lay.blob_bytes(layer, expert) : layer_blob_bytes_[(size_t) layer];
+}
+
+uint64_t FileExpertSource::expert_file_offset(int64_t layer, int64_t expert) const {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    return lay.mixed_experts ? lay.blob_offset(layer, expert)
+                             : layer_offsets_[(size_t) layer] + (uint64_t) expert * layer_blob_bytes_[(size_t) layer];
+}
+
 bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     if (base_ == nullptr || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
         return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-    const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
+    const uint64_t bytes = expert_blob_bytes(layer, expert);
     if (complement_ready_) {
         const uint8_t* held =
             resident_blob(index);
@@ -4245,8 +4255,8 @@ int64_t FileExpertSource::copy_blob_aligned(int64_t layer, int64_t expert, uint8
                       (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr));
     if (held || direct_.empty() || !role_ptr_.empty() || (uintptr_t) buf % 4096 != 0)
         return copy_blob(layer, expert, buf) ? 0 : -1;
-    const uint64_t per = layer_blob_bytes_[(size_t) layer];
-    const uint64_t skip = (layer_offsets_[(size_t) layer] + (uint64_t) expert * per) % 4096;
+    const uint64_t per = expert_blob_bytes(layer, expert);
+    const uint64_t skip = expert_file_offset(layer, expert) % 4096;
     const Fill f{0, layer, expert, buf + skip, true};
     const auto t0 = std::chrono::steady_clock::now();
     if (!read_direct(&f, 1)) return copy_blob(layer, expert, buf) ? 0 : -1;
@@ -4262,13 +4272,10 @@ const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) cons
     if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t i = (size_t) layer;
     if (i >= layer_offsets_.size() || i >= layer_blob_bytes_.size()) return nullptr;
-    const uint64_t blob_bytes = layer_blob_bytes_[i];
-    if (blob_bytes == 0 || (uint64_t) expert > std::numeric_limits<uint64_t>::max() / blob_bytes) return nullptr;
-    const uint64_t expert_offset = (uint64_t) expert * blob_bytes;
-    const uint64_t layer_offset = layer_offsets_[i];
-    if (layer_offset > mapped_bytes_ || expert_offset > mapped_bytes_ - layer_offset) return nullptr;
-    const uint64_t offset = layer_offset + expert_offset;
-    if (blob_bytes > mapped_bytes_ - offset) return nullptr;
+    const uint64_t blob_bytes = expert_blob_bytes(layer, expert);
+    if (blob_bytes == 0) return nullptr;
+    const uint64_t offset = expert_file_offset(layer, expert);
+    if (offset > mapped_bytes_ || blob_bytes > mapped_bytes_ - offset) return nullptr;
     return base_ + (size_t) offset;
 }
 
@@ -4332,8 +4339,8 @@ bool FileExpertSource::pin_cache_complement(
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
-    if (!cache.valid()) { err = "FileExpertSource: the GPU expert cache is not open"; return false; }
-    if (cache.fills() != cache.resident()) {
+    const bool cache_open = cache.valid();
+    if (cache_open && cache.fills() != cache.resident()) {
         err = "FileExpertSource: the GPU expert cache is not fully filled";
         return false;
     }
@@ -4345,25 +4352,39 @@ bool FileExpertSource::pin_cache_complement(
     }
 
     // The GPU cache's experts, and the bytes each slot's expert takes here (for the lend region below).
-    const int64_t n_slots = cache.slots();
+    const int64_t n_slots = cache_open ? cache.slots() : 0;
     std::vector<std::pair<int32_t, int32_t>> primary_gpu_pairs;
     std::vector<int32_t> pair_slot;
-    std::vector<uint64_t> slot_bytes((size_t) std::max<int64_t>(n_slots, 0), 0);
-    primary_gpu_pairs.reserve((size_t) cache.resident());
-    pair_slot.reserve((size_t) cache.resident());
-    for (int64_t layer = 0; layer < n_layers_; ++layer) {
-        for (int64_t expert = 0; expert < n_expert_; ++expert) {
-            const int32_t slot = cache.slot_of(layer, expert);
-            if (slot == kNotResident) continue;
-            primary_gpu_pairs.emplace_back((int32_t) layer, (int32_t) expert);
-            pair_slot.push_back(slot);
-            if (slot >= 0 && slot < n_slots) slot_bytes[(size_t) slot] = layer_blob_bytes_[(size_t) layer];
+    std::vector<uint64_t> slot_bytes((size_t) (std::max)(n_slots, (int64_t) 0), 0);
+    if (cache_open) {
+        primary_gpu_pairs.reserve((size_t) cache.resident());
+        pair_slot.reserve((size_t) cache.resident());
+        for (int64_t layer = 0; layer < n_layers_; ++layer) {
+            for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                const int32_t slot = cache.slot_of(layer, expert);
+                if (slot == kNotResident) continue;
+                primary_gpu_pairs.emplace_back((int32_t) layer, (int32_t) expert);
+                pair_slot.push_back(slot);
+                if (slot >= 0 && slot < n_slots) slot_bytes[(size_t) slot] = layer_blob_bytes_[(size_t) layer];
+            }
         }
     }
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_blob_bytes_, primary_gpu_pairs,
                                             additional_gpu_pairs, offsets, bytes, err)) return false;
+    if (strata::kernels::cpu::expert_layout().mixed_experts) {
+        uint64_t mb = 0;
+        for (int64_t layer = 0; layer < n_layers_; ++layer) {
+            for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                if (offsets[idx] == kNoComplement) continue;
+                offsets[idx] = mb;
+                mb += expert_blob_bytes(layer, expert);
+            }
+        }
+        bytes = mb;
+    }
 #if defined(_WIN32)
     // #467: the GPU cache's pre-fill touched its experts through the mapping (~19 GiB on a 24 GB card), and Windows
     // counts those file pages in this process's working set, not as available: a 32 GB PC read 0.44 GiB here
@@ -4433,8 +4454,8 @@ bool FileExpertSource::pin_cache_complement(
         // STRATA_RAM_THROUGH: each place 4 KiB aligned with the sectors around its blob, so a read can land in it; the blob sits at its file offset's remainder
         const bool through_pad = ram_through_env() && role_ptr_.empty();
         const auto place_bytes = [&](uint64_t b) { return through_pad ? (b + 8192 + 4095) / 4096 * 4096 : b; };
-        const auto place_at = [&](int64_t layer, int64_t expert, uint64_t b, uint64_t a) {
-            return through_pad ? a + (layer_offsets_[(size_t) layer] + (uint64_t) expert * b) % 4096 : a;
+        const auto place_at = [&](int64_t layer, int64_t expert, uint64_t /*b*/, uint64_t a) {
+            return through_pad ? a + expert_file_offset(layer, expert) % 4096 : a;
         };
         // Lend-region priority under a RAM budget: reserve the prompt path's lendable tail slots BEFORE the coldest
         // tail of the ranked complement so lent slots stay in RAM instead of hitting SSD twice on every prompt.
@@ -4449,7 +4470,7 @@ bool FileExpertSource::pin_cache_complement(
                 if (pair_slot[i] >= lend_from_slot && pair_slot[i] < n_slots) order.push_back(i);
             std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pair_slot[a] > pair_slot[b]; });
             for (size_t i : order) {
-                const uint64_t b = layer_blob_bytes_[(size_t) primary_gpu_pairs[i].first];
+                const uint64_t b = expert_blob_bytes(primary_gpu_pairs[i].first, primary_gpu_pairs[i].second);
                 const uint64_t pb = place_bytes(b);
                 if (pb > budget_bytes - lend_reserve) break;   // contiguous tail of the region
                 lend_chosen.push_back(i);
@@ -4462,7 +4483,7 @@ bool FileExpertSource::pin_cache_complement(
                 if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
                 const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
                 if (offsets[i] == kNoComplement || ranked[i] != kNoComplement) continue;   // on a GPU, or twice
-                const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
+                const uint64_t b = expert_blob_bytes(pr.first, pr.second);
                 if (place_bytes(b) > rank_budget - at) continue;
                 ranked[i] = place_at(pr.first, pr.second, b, at);
                 at += place_bytes(b);
@@ -4480,7 +4501,7 @@ bool FileExpertSource::pin_cache_complement(
             for (size_t i : lend_chosen) {
                 const auto& pr = primary_gpu_pairs[i];
                 const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
-                const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
+                const uint64_t b = expert_blob_bytes(pr.first, pr.second);
                 if (place_bytes(b) > budget_bytes - at) break;
                 if (ranked[idx] != kNoComplement) continue;
                 ranked[idx] = place_at(pr.first, pr.second, b, at);
@@ -5051,14 +5072,15 @@ bool FileExpertSource::pin_cache_complement(
         for (;;) {
             const int64_t layer = next_layer.fetch_add(1);
             if (layer >= n_layers_ || failed.load()) return;
-            const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
             std::vector<Fill> batch;   // #286, unbuffered: 32 blobs' reads in flight at once, merged where near
             auto flush = [&]() {
                 if (batch.empty()) return true;
                 bool ok = read_direct(batch.data(), batch.size());
                 for (size_t i = 0; !ok && i < batch.size(); ++i)
                     if (!copy_from_files(batch[i].layer, batch[i].e, batch[i].dst)) return false;
-                copied.fetch_add(blob_bytes * (uint64_t) batch.size());
+                uint64_t bsum = 0;
+                for (const Fill& bf : batch) bsum += expert_blob_bytes(bf.layer, bf.e);
+                copied.fetch_add(bsum);
                 batch.clear();
                 return true;
             };
@@ -5073,6 +5095,7 @@ bool FileExpertSource::pin_cache_complement(
                 const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
                 const uint64_t offset = offsets[index];
                 if (offset == kNoComplement) continue;
+                const uint64_t blob_bytes = expert_blob_bytes(layer, expert);
                 if (offset > bytes || blob_bytes > bytes - offset) {
                     fail("FileExpertSource: invalid blob bounds while building the cache complement");
                     return;
@@ -5099,7 +5122,7 @@ bool FileExpertSource::pin_cache_complement(
 #if !defined(_WIN32)
             if (role_ptr_.empty()) {   // experts.bin; the GGUF in place leaves its pages to the OS
             const uint64_t layer_offset = layer_offsets_[(size_t) layer];
-            const uint64_t layer_bytes = blob_bytes * (uint64_t) n_expert_;
+            const uint64_t layer_bytes = strata::kernels::cpu::expert_layout().layer_total_bytes(layer);
             const uint64_t layer_end = layer_offset + layer_bytes;
             const uint64_t page = (uint64_t) page_size;
             const uint64_t advice_start = layer_offset - layer_offset % page;
@@ -5607,8 +5630,8 @@ bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) 
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
     if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
-    const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
-    if (complement_offsets_[i_in] != kNoComplement || !place_fits(at, bytes)) return false;
+    const uint64_t at = complement_offsets_[i_out], bytes = expert_blob_bytes(layer, in);
+    if (bytes != expert_blob_bytes(layer, out) || complement_offsets_[i_in] != kNoComplement || !place_fits(at, bytes)) return false;
     // read beside the copy first: a failed read leaves `out` where it was
     if (ram_adapt_buf_.size() < (size_t) bytes) ram_adapt_buf_.resize((size_t) bytes);
     const auto t0 = std::chrono::steady_clock::now();
@@ -5692,8 +5715,8 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
     if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
-    const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
-    if (complement_offsets_[i_in] != kNoComplement || !place_fits(at, bytes) || bytes > stage_blob_) return false;
+    const uint64_t at = complement_offsets_[i_out], bytes = expert_blob_bytes(layer, in);
+    if (bytes != expert_blob_bytes(layer, out) || complement_offsets_[i_in] != kNoComplement || !place_fits(at, bytes) || bytes > stage_blob_) return false;
     ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
     bool moved = false;
     {
@@ -5731,8 +5754,8 @@ void FileExpertSource::replace_resident_staged_many(const RamMove* m, int n, uin
         const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
         if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) continue;
         if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) continue;
-        const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
-        if (complement_offsets_[i_in] != kNoComplement || !place_fits(at, bytes) || bytes > stage_blob_) continue;
+        const uint64_t at = complement_offsets_[i_out], bytes = expert_blob_bytes(layer, in);
+        if (bytes != expert_blob_bytes(layer, out) || complement_offsets_[i_in] != kNoComplement || !place_fits(at, bytes) || bytes > stage_blob_) continue;
         const auto it = stage_of_.find((int64_t) i_in);
         if (it == stage_of_.end() || stage_busy_[it->second] || stage_key_[it->second] != (int64_t) i_in) continue;
         c.push_back({place_host(at), stage_ptr(it->second), (size_t) bytes, i_in, i_out, i});
@@ -5765,8 +5788,8 @@ bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, 
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
     if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
-    const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
-    if (complement_offsets_[i_in] != kNoComplement || !place_fits(at, bytes)) return false;
+    const uint64_t at = complement_offsets_[i_out], bytes = expert_blob_bytes(layer, in);
+    if (bytes != expert_blob_bytes(layer, out) || complement_offsets_[i_in] != kNoComplement || !place_fits(at, bytes)) return false;
     // #2134: a Foresight slot may be copying out of `out`'s place right now; it is dropped (never served) before the place is rewritten
     ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
     if (fs != nullptr) fs->hold(layer, (int32_t) out);
@@ -6022,7 +6045,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (complement_offsets_[at_index] >= kLendBase) return place_dev(complement_offsets_[at_index]) != nullptr;
     // a partial pin (CS-T): only the registered prefix
     return !complement_partial_ ||
-           complement_offsets_[at_index] + layer_blob_bytes_[(size_t) layer] <= complement_pin_limit_;
+           complement_offsets_[at_index] + expert_blob_bytes(layer, expert) <= complement_pin_limit_;
 }
 
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {
@@ -6771,6 +6794,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     const int q = miss_q[mi];
                     const int64_t i0 = distinct[q];
                     const int32_t e = ids[i0];
+                    if (lay.is_cold(d.layers, e)) continue;   // mixed quant: cold experts run on CPU (zero CUDA kernel changes)
                     if (!d.src->pinned(d.layers, e)) continue;
                     if (P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr) continue;
                     cand_q[n_cand++] = q;
@@ -6798,6 +6822,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     const int q = miss_q[mi];
                     const int64_t i0 = distinct[q];
                     const int32_t e = ids[i0];
+                    if (lay.is_cold(d.layers, e)) continue;   // mixed quant: cold experts run on CPU (zero CUDA kernel changes)
                     if (!d.src->pinned(d.layers, e)) continue;
                     if (P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr) continue;
                     cand[n_cand++] = {q, nt_of[q], mi};
@@ -6956,6 +6981,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 act_quant_q8_1(x_f + (size_t) t * (size_t) h_dim, (int) h_dim, d.act_multi[(size_t) t]);
         }
     }
+    static thread_local std::vector<uint8_t> cold_act;
+    const bool cold_diff_act = native && lay.mixed_experts &&
+                               lay.cold_fmt[(size_t) d.layers].gu_act != lay.fmt[(size_t) d.layers].gu_act;
+    if (any_cpu && cold_diff_act) {
+        if (cold_act.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
+            cold_act.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
+        for (int64_t t = 0; t < n_tok; ++t) {
+            if (t < 64 && ((tok_used >> t) & 1ull) == 0) continue;
+            native_quant_act(lay.cold_fmt[(size_t) d.layers], x_f + (size_t) t * (size_t) h_dim,
+                             cold_act.data() + (size_t) t * kNativeActBytes);
+        }
+    }
     static thread_local std::vector<uint8_t> alt_act;   // STRATA_TAIL_ALT: the activations in the alternate layer's format
     if (n_alt > 0) {
         if (alt_act.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
@@ -7098,18 +7135,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
                 nj.nt = 0;
-                nj.fmt = nullptr;
+                nj.fmt = (native && lay.mixed_experts) ? &lay.expert_fmt(d.layers, e) : nullptr;
                 if (zc) {   // 149-cold mode 3: the gate rows are the blob; up and down at their distance in the mapping
                     if (d.zc_fmt.size() < d.jobs_multi.size()) d.zc_fmt.resize(d.jobs_multi.size());
                     strata::kernels::cpu::NativeFmt& f = d.zc_fmt[(size_t) jo];
-                    f = lay.fmt[(size_t) d.layers];
+                    f = lay.expert_fmt(d.layers, e);
                     f.up_off = (size_t) ((uintptr_t) zp[1] - (uintptr_t) zp[0]);     // modular: the tensors' order
                     f.down_off = (size_t) ((uintptr_t) zp[2] - (uintptr_t) zp[0]);   // in the file does not matter
                     nj.fmt = &f;
                     ++d.cold_zc;
                 }
             }
-            const int job_max_t = cpu_job_max_t(native, native ? &lay.fmt[(size_t) d.layers] : nullptr);
+            const int job_max_t = cpu_job_max_t(native, native ? &lay.expert_fmt(d.layers, e) : nullptr);
             if (d.jobs_multi[(size_t) jo].nt == job_max_t) {
                 // a window of 9..16 rows routes more than job_max_t tokens to this expert: the kernels and the pool's scratch
                 // take job_max_t tokens a job, so the rest are a further job over the same blob (each token's rows are its own,
@@ -7123,7 +7160,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
             jb.act[jb.nt] = &d.act_multi[(size_t) t];
-            jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
+            jb.nact[jb.nt] = native
+                                 ? ((cold_diff_act && lay.is_cold(d.layers, e))
+                                        ? cold_act.data() + (size_t) t * kNativeActBytes
+                                        : d.nact_multi.data() + (size_t) t * kNativeActBytes)
+                                 : nullptr;
             jb.out[jb.nt] = row;
             ++jb.nt;
             ++d.multi_entries;
@@ -8255,7 +8296,7 @@ void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
     const uint64_t off = lay.blob_offset(layer, expert) & ~(uint64_t) 4095;
-    const uint64_t end = lay.blob_offset(layer, expert) + lay.blob_bytes(layer);
+    const uint64_t end = lay.blob_offset(layer, expert) + lay.blob_bytes(layer, expert);
     madvise((uint8_t*) map_ + off, (size_t) (end - off), MADV_WILLNEED);
 #endif
 }
@@ -8274,7 +8315,7 @@ uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return 0;
     const auto& lay = strata::kernels::cpu::expert_layout();
     const uint64_t off = (lay.blob_offset(layer, expert) + 4095) & ~(uint64_t) 4095;
-    const uint64_t end = (lay.blob_offset(layer, expert) + lay.blob_bytes(layer)) & ~(uint64_t) 4095;
+    const uint64_t end = (lay.blob_offset(layer, expert) + lay.blob_bytes(layer, expert)) & ~(uint64_t) 4095;
     if (end <= off) return 0;
     if (madvise((uint8_t*) map_ + off, (size_t) (end - off), MADV_DONTNEED) != 0) return 0;
     return end - off;
@@ -8302,8 +8343,8 @@ bool ArenaExpertSource::pcie_layer(int64_t layer) const {
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    if (ranges_) return pin_range_of(arena_off(layer, expert), lay.blob_bytes(layer)) >= 0;   // the whole blob inside ONE registered range
-    return lay.blob_offset(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
+    if (ranges_) return pin_range_of(arena_off(layer, expert), lay.blob_bytes(layer, expert)) >= 0;   // the whole blob inside ONE registered range
+    return lay.blob_offset(layer, expert) + lay.blob_bytes(layer, expert) <= pinned_bytes_;
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
@@ -8311,7 +8352,7 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
         if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
         const auto& rl = strata::kernels::cpu::expert_layout();
         const uint64_t off = arena_off(layer, expert);
-        const int64_t i = pin_range_of(off, rl.blob_bytes(layer));
+        const int64_t i = pin_range_of(off, rl.blob_bytes(layer, expert));
         return i < 0 ? nullptr : pin_dev_[(size_t) i] + (off - pin_start_[(size_t) i]);
     }
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
@@ -8319,7 +8360,7 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
     // one registration slice per layer
     if ((size_t) layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t) layer] + (uint64_t) expert * lay.blob_bytes(layer);
+    return dev_slice_[(size_t) layer] + (lay.blob_offset(layer, expert) - lay.layer_offset(layer));
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {

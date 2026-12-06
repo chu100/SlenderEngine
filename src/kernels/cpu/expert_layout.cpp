@@ -491,6 +491,29 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                   " B but its formats make " + std::to_string(f.bytes);
             return false;
         }
+        if (L.version == 6) {
+            long long cgt = -1, cdt = -1;
+            unsigned long long cblob = 0;
+            if (!(ss >> cgt >> cdt >> cblob)) {
+                err = "native_experts.txt v6: missing cold format columns: " + line;
+                return false;
+            }
+            NativeFmt cf;
+            if (!native_fmt((int) cgt, (int) cdt, n_embd, n_ff, cf, err)) return false;
+            if (cf.bytes != cblob) {
+                err = "native_experts.txt v6: layer " + std::to_string(l) + " cold blob is " + std::to_string(cblob) +
+                      " B but its formats make " + std::to_string(cf.bytes);
+                return false;
+            }
+            if (L.cold_fmt.empty()) L.cold_fmt.resize((size_t) n_layers);
+            L.cold_fmt[(size_t) l] = cf;
+            L.mixed_experts = true;
+            L.fmt[(size_t) l] = f;
+            L.offset[(size_t) l] = off;
+            L.bytes[(size_t) l] = blob > cblob ? blob : cblob;
+            if (L.bytes[(size_t) l] > L.max_blob) L.max_blob = L.bytes[(size_t) l];
+            continue;
+        }
         if (ss >> go >> uo >> dox) {   // v2 lines: the GGUF offsets
             if (L.gguf_off.empty()) L.gguf_off.assign((size_t) (3 * n_layers), 0);
             L.gguf_off[(size_t) (3 * l)] = go;
@@ -527,6 +550,54 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         L.offset[(size_t) l] = off;
         L.bytes[(size_t) l] = blob;
         if (blob > L.max_blob) L.max_blob = blob;
+    }
+    if (L.version == 6) {
+        if (!L.mixed_experts || L.cold_fmt.size() != (size_t) n_layers) {
+            err = "native_experts.txt v6: incomplete cold format table";
+            return false;
+        }
+        const std::string qpath = pack_dir + "/expert_quants.bin";
+        std::ifstream qf(qpath, std::ios::binary);
+        if (!qf) {
+            err = "native_experts.txt v6 declares mixed per-expert quant, but " + qpath + " is missing";
+            return false;
+        }
+        const size_t total_exps = (size_t) n_layers * (size_t) L.n_expert;
+        L.expert_class.resize(total_exps);
+        qf.read(reinterpret_cast<char*>(L.expert_class.data()), (std::streamsize) total_exps);
+        if ((size_t) qf.gcount() != total_exps) {
+            err = qpath + ": truncated (expected " + std::to_string(total_exps) + " bytes)";
+            return false;
+        }
+        L.expert_off.resize(total_exps);
+        L.layer_bytes_total.assign((size_t) n_layers, 0);
+        uint64_t at = 0;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            if (L.offset[(size_t) l] != at) {
+                err = "native_experts.txt v6: layer " + std::to_string(l) + " offset mismatch (expected " +
+                      std::to_string(at) + ", got " + std::to_string(L.offset[(size_t) l]) + ")";
+                return false;
+            }
+            const uint64_t lstart = at;
+            for (int64_t e = 0; e < L.n_expert; ++e) {
+                const size_t idx = (size_t) l * (size_t) L.n_expert + (size_t) e;
+                const uint8_t cls = L.expert_class[idx];
+                if (cls > 1) {
+                    err = qpath + ": invalid class " + std::to_string(cls) + " at (" + std::to_string(l) + "," +
+                          std::to_string(e) + ")";
+                    return false;
+                }
+                L.expert_off[idx] = at;
+                at += cls ? (uint64_t) L.cold_fmt[(size_t) l].bytes : (uint64_t) L.fmt[(size_t) l].bytes;
+            }
+            L.layer_bytes_total[(size_t) l] = at - lstart;
+            L.fmt[(size_t) l].layer = (int) l;
+            L.cold_fmt[(size_t) l].layer = (int) l;
+        }
+        L.total = at;
+        hadamard_set({});
+        g_layout = L;
+        return true;
     }
     uint64_t at = 0;
     for (int64_t l = 0; l < n_layers; ++l) {

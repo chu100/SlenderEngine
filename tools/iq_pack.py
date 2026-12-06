@@ -46,6 +46,7 @@ import os
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -772,9 +773,23 @@ def main() -> int:
                          "(rounds weights; leaves experts and the PLE table unchanged)")
     ap.add_argument("--experts-bin", action="store_true",
                     help="also write experts.bin (the engine otherwise reads the experts from the GGUF itself)")
+    ap.add_argument("--cold-gguf", help="optional: second GGUF supplying cold-class routed experts (mixed per-expert quant)")
+    ap.add_argument("--hot-profile", help="STRP v1 expert profile ranking (layer, expert) pairs for --cold-gguf")
+    ap.add_argument("--hot-frac", type=float, default=0.40,
+                    help="fraction of ranked (layer, expert) pairs taken from --gguf (hot); rest from --cold-gguf (default 0.40)")
+    ap.add_argument("--dense-from-cold", action="store_true",
+                    help="with --cold-gguf: source dense weights, output.weight, and tokenizer from --cold-gguf instead of --gguf")
     a = ap.parse_args()
     if a.compat_bf16 and a.base:
         ap.error("--compat-bf16 cannot reuse --base dense weights")
+    if a.cold_gguf and a.base:
+        ap.error("--cold-gguf cannot be combined with --base")
+    if a.cold_gguf and not a.hot_profile:
+        ap.error("--cold-gguf requires --hot-profile")
+    if a.dense_from_cold and not a.cold_gguf:
+        ap.error("--dense-from-cold requires --cold-gguf")
+    if not (0.0 <= a.hot_frac <= 1.0):
+        ap.error("--hot-frac must be in [0.0, 1.0]")
     # HF snapshot files are symlinks to hash-named blobs. Keep the shard filename for discovery: .absolute(), not
     # .resolve(), which would follow the link to the blob and lose the -0000N-of-0000M name.
     src = pathlib.Path(a.gguf).absolute()
@@ -787,6 +802,104 @@ def main() -> int:
     model = Model(src)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
+
+    # ---- Per-expert mixed quant path (--cold-gguf + --hot-profile + --hot-frac) ----
+    if a.cold_gguf:
+        cold_src = pathlib.Path(a.cold_gguf).absolute()
+        cold_model = Model(cold_src)
+        got_hot = expert_layout(model, src)
+        if isinstance(got_hot, str):
+            print("hot GGUF: " + got_hot)
+            return 1
+        got_cold = expert_layout(cold_model, cold_src)
+        if isinstance(got_cold, str):
+            print("cold GGUF: " + got_cold)
+            return 1
+        hot_layout, _, n_expert, _ = got_hot
+        cold_layout, _, n_expert_cold, _ = got_cold
+        n_layers = len(hot_layout)
+        if n_layers != len(cold_layout) or n_expert != n_expert_cold:
+            print("hot (%dx%d) and cold (%dx%d) GGUFs differ in expert geometry" % (
+                n_layers, n_expert, len(cold_layout), n_expert_cold))
+            return 1
+        # Read STRP v1 profile (magic "STRP" + <5I header + n_ranked * <HH pairs)
+        pblob = pathlib.Path(a.hot_profile).read_bytes()
+        if len(pblob) < 24 or pblob[:4] != b"STRP":
+            print("%s: expected STRP v1 profile" % a.hot_profile)
+            return 1
+        pver, pnl, pne, _pslots, pn_ranked = struct.unpack_from("<5I", pblob, 4)
+        if pver != 1 or pnl != n_layers or pne != n_expert or len(pblob) < 24 + 4 * pn_ranked:
+            print("%s: profile geometry %dx%d (v%d) does not match model %dx%d" % (
+                a.hot_profile, pnl, pne, pver, n_layers, n_expert))
+            return 1
+        total_exps = n_layers * n_expert
+        n_hot_target = int(round(a.hot_frac * total_exps))
+        cls = np.ones((n_layers, n_expert), dtype=np.uint8)   # 1 = cold by default
+        hot_assigned = 0
+        for i in range(min(n_hot_target, pn_ranked)):
+            pl, pe = struct.unpack_from("<HH", pblob, 24 + 4 * i)
+            if 0 <= pl < n_layers and 0 <= pe < n_expert and cls[pl, pe] == 1:
+                cls[pl, pe] = 0   # 0 = hot
+                hot_assigned += 1
+        # Build dense.bin / index.txt / tokenizer from dense_model (cold_model if --dense-from-cold else hot model)
+        dense_src = cold_src if a.dense_from_cold else src
+        dense_model = cold_model if a.dense_from_cold else model
+        rc = index_standalone(dense_src, out, dense_model, a.compat_bf16)
+        if rc:
+            return rc
+        if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():
+            subprocess.run([sys.executable, str(HERE / "strata_tokenizer.py"), "--gguf", str(dense_src), "--out", str(out)],
+                           check=True)
+        # Compute exact per-layer offsets and write experts.bin + expert_quants.bin + native_experts.txt v6
+        lines = []
+        off = 0
+        hot_bytes_tot = 0
+        cold_bytes_tot = 0
+        part = out / "experts.bin.tmp"
+        with open(part, "wb") as fo:
+            for l in range(n_layers):
+                _, h_gt, h_dt, _, h_blob, h_ts = hot_layout[l]
+                _, c_gt, c_dt, _, c_blob, c_ts = cold_layout[l]
+                lines.append("%d %d %d %d %d %d %d %d" % (l, h_gt, h_dt, off, h_blob, c_gt, c_dt, c_blob))
+                h_parts = [model.bytes(t.name).reshape(n_expert, -1) for t in h_ts]
+                c_parts = [cold_model.bytes(t.name).reshape(n_expert, -1) for t in c_ts]
+                l_start = off
+                for e in range(n_expert):
+                    if cls[l, e] == 0:
+                        b = b"".join(p[e].tobytes() for p in h_parts)
+                        assert len(b) == h_blob
+                        fo.write(b)
+                        off += h_blob
+                        hot_bytes_tot += h_blob
+                    else:
+                        b = b"".join(p[e].tobytes() for p in c_parts)
+                        assert len(b) == c_blob
+                        fo.write(b)
+                        off += c_blob
+                        cold_bytes_tot += c_blob
+                if l % 8 == 0:
+                    nh_l = int(np.sum(cls[l] == 0))
+                    print("  layer %2d  hot(%d) %-7s/%-7s %d B | cold(%d) %-7s/%-7s %d B  at %.2f GiB" % (
+                        l, nh_l, h_ts[0].type_name, h_ts[2].type_name, h_blob,
+                        n_expert - nh_l, c_ts[0].type_name, c_ts[2].type_name, c_blob, l_start / 2**30), flush=True)
+            fo.flush()
+            os.fsync(fo.fileno())
+        part.replace(out / "experts.bin")
+        qtmp = out / "expert_quants.bin.tmp"
+        qtmp.write_bytes(cls.tobytes())
+        qtmp.replace(out / "expert_quants.bin")
+        (out / "hadamard.txt").unlink(missing_ok=True)
+        head = ("# strata native experts v6: layer gu_type d_type offset blob_bytes cold_gu_type cold_d_type cold_blob_bytes "
+                "(n_expert %d, total %d; mixed per-expert quant: hot=%s cold=%s hot_frac=%.3f dense=%s)\n" % (
+                    n_expert, off, src.name, cold_src.name, hot_assigned / float(total_exps), dense_src.name))
+        ntmp = out / "native_experts.txt.tmp"
+        ntmp.write_text(head + "".join(ln + "\n" for ln in lines), encoding="utf-8", newline="\n")
+        ntmp.replace(out / "native_experts.txt")
+        print("mixed pack complete: %d hot (%.1f%%, %.2f GiB) + %d cold (%.1f%%, %.2f GiB) = %.2f GiB total experts" % (
+            hot_assigned, 100.0 * hot_assigned / total_exps, hot_bytes_tot / 2**30,
+            total_exps - hot_assigned, 100.0 * (total_exps - hot_assigned) / total_exps, cold_bytes_tot / 2**30,
+            off / 2**30))
+        return 0
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
     got = expert_layout(model, src)
     if isinstance(got, str):

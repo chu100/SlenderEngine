@@ -248,6 +248,8 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+    /// Lazy/chunked host KV allocation (for streamed mode 1 at long max_context): index in layer.cpp's registry; -1 = upfront.
+    int32_t kv_host_lazy = -1;
     strata::kernels::KvHostPools host;
     /// The host copy's allocation as the host sees it (`host_h`) and as the device sees it (`host_d`, the base the
     /// `host` pointers are carved from): DEC-KV-TAIL (STRATA_KV_LEND=1) lends the copy's unused tail to the RAM tier.
@@ -255,6 +257,7 @@ struct QsaState {
     const uint8_t* host_d = nullptr;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
+    bool idx_fp16 = false;           ///< true when `idx_pooled` stores FP16 (2 B/elem, halves 262K indexer VRAM)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
@@ -263,6 +266,7 @@ struct QsaState {
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
+    bool rope_on_host = false;       ///< true when cos_tab/sin_tab sit in UVA-mapped pinned host memory (-64 MiB VRAM at 262K)
     float* sin_tab = nullptr;
 
     /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
@@ -325,6 +329,12 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies) plus any pooled host overflow in SharedKvPool.
 uint64_t qsa_kv_host_bytes();
+/// Ensure lazy/chunked streamed host KV buffers are committed and pinned up to at least `need_cells` tokens.
+/// O(1) fast-path when already covered; no-op when lazy host KV is inactive.
+bool qsa_kv_host_ensure(int64_t need_cells);
+/// Store QSA `idx_pooled` in FP16 (2 B/elem instead of 4 B/elem, saving 160 MiB VRAM at 262K).
+void qsa_set_idx_fp16(bool enabled);
+bool qsa_idx_fp16();
 /// Queue 6 Item 6.14: Unified Shared Paged INT8 KV Pool (`kv_mode == 3`, strictly `--kv int8` floor).
 /// Set before `qsa_state_bytes` / `qsa_state_init` to omit per-session contiguous KV arrays and bind to `pool`.
 /// Pass nullptr to restore standard per-session KV allocation (`kv_mode` 0/1/2).

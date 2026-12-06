@@ -1302,6 +1302,8 @@ public:
     IoCounters io_counters() const;
 
 private:
+    uint64_t expert_blob_bytes(int64_t layer, int64_t expert) const;
+    uint64_t expert_file_offset(int64_t layer, int64_t expert) const;
     const uint8_t* resident_blob(size_t index) const;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.

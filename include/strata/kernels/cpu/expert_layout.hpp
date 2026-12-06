@@ -32,11 +32,34 @@ struct ExpertLayout {
     uint64_t max_blob = BLOB;
     uint64_t total = 0;                   ///< experts.bin size
 
+    /// v6: per-expert mixed quant (hot class 0 = fmt[l], cold class 1 = cold_fmt[l], packed in experts.bin).
+    bool mixed_experts = false;
+    std::vector<NativeFmt> cold_fmt;          ///< per layer (size n_layers when mixed_experts)
+    std::vector<uint8_t> expert_class;        ///< [n_layers * n_expert]: 0 = hot, 1 = cold
+    std::vector<uint64_t> expert_off;         ///< [n_layers * n_expert]: exact byte offset in experts.bin
+    std::vector<uint64_t> layer_bytes_total;  ///< per layer: exact total bytes across all n_expert blobs
+
+    bool is_cold(int64_t layer, int64_t expert) const {
+        return mixed_experts && expert_class[(size_t) layer * (size_t) n_expert + (size_t) expert] != 0;
+    }
+    const NativeFmt& expert_fmt(int64_t layer, int64_t expert) const {
+        return is_cold(layer, expert) ? cold_fmt[(size_t) layer] : fmt[(size_t) layer];
+    }
     uint64_t blob_bytes(int64_t layer) const { return native ? bytes[(size_t) layer] : (uint64_t) BLOB; }
+    uint64_t blob_bytes(int64_t layer, int64_t expert) const {
+        if (!native) return (uint64_t) BLOB;
+        return is_cold(layer, expert) ? (uint64_t) cold_fmt[(size_t) layer].bytes : (uint64_t) fmt[(size_t) layer].bytes;
+    }
+    uint64_t layer_total_bytes(int64_t layer) const {
+        if (!native) return (uint64_t) n_expert * (uint64_t) BLOB;
+        if (mixed_experts) return layer_bytes_total[(size_t) layer];
+        return (uint64_t) n_expert * bytes[(size_t) layer];
+    }
     uint64_t layer_offset(int64_t layer) const {
         return native ? offset[(size_t) layer] : (uint64_t) layer * (uint64_t) n_expert * (uint64_t) BLOB;
     }
     uint64_t blob_offset(int64_t layer, int64_t expert) const {
+        if (mixed_experts) return expert_off[(size_t) layer * (size_t) n_expert + (size_t) expert];
         return layer_offset(layer) + (uint64_t) expert * blob_bytes(layer);
     }
 };
@@ -99,6 +122,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 /// written only when some layer's roles are in different shards (every other pack stays v3, byte for byte).
 /// v5 = v4 plus `hadamard.txt` beside it: Hadamard-folded experts (hadamard.hpp), written only for such models,
 /// so an engine that cannot rotate the activations refuses the pack instead of running it wrong.
-inline constexpr int kExpertLayoutVersion = 5;
+/// v6 = per-expert mixed quant (`expert_quants.bin` beside it, hot+cold formats per layer in `experts.bin`).
+inline constexpr int kExpertLayoutVersion = 6;
 
 }  // namespace strata::kernels::cpu

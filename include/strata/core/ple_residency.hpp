@@ -88,7 +88,17 @@ inline uint64_t ram_keep_from_gib(double gib) {
     return (uint64_t) (gib * (double) kGiB);
 }
 
-inline uint64_t fallback_safety_headroom(bool windows) { return windows ? 8ull * kGiB : 4ull * kGiB; }
+/// Scale Windows fallback headroom by total physical RAM (20% clamped to [2 GiB, 8 GiB]):
+/// 16 GB Win11 reserves ~3.2 GiB (giving ~8.5-9.5 GiB auto RAM tier instead of ~3 GiB), while >= 40 GB keeps 8 GiB.
+/// `total_ram == 0` preserves the legacy 8 GiB Windows / 4 GiB non-Windows default.
+inline uint64_t fallback_safety_headroom(bool windows, uint64_t total_ram = 0) {
+    if (!windows) return 4ull * kGiB;
+    if (total_ram == 0) return 8ull * kGiB;
+    const uint64_t scaled = total_ram / 5;
+    if (scaled < 2ull * kGiB) return 2ull * kGiB;
+    if (scaled > 8ull * kGiB) return 8ull * kGiB;
+    return scaled;
+}
 
 /// The RAM the arena (plus its spare blob) must find available: its need and the RAM to keep free, no overflow.
 inline uint64_t arena_need_with_keep(uint64_t need, uint64_t keep) {

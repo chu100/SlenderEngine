@@ -498,7 +498,24 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            if (st.idx_fp16) {
+                std::vector<uint16_t> dead16((size_t) g.idx_key_dim);
+                const float* src_f = reinterpret_cast<const float*>(c.dead.data() + j * z.dead);
+                for (int64_t d = 0; d < g.idx_key_dim; ++d) {
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, src_f + d, 4);
+                    const uint32_t sign = (bits >> 16) & 0x8000u;
+                    const int32_t exp = (int32_t) ((bits >> 23) & 0xFFu) - 127 + 15;
+                    const uint32_t frac = bits & 0x7FFFFFu;
+                    if (exp <= 0) dead16[(size_t) d] = (uint16_t) sign;
+                    else if (exp >= 31) dead16[(size_t) d] = (uint16_t) (sign | 0x7C00u);
+                    else dead16[(size_t) d] = (uint16_t) (sign | ((uint32_t) exp << 10) | ((frac + 0x1000u) >> 13));
+                }
+                if (!copy(reinterpret_cast<uint16_t*>(st.idx_pooled) + row * (size_t) g.idx_key_dim,
+                          dead16.data(), dead16.size() * sizeof(uint16_t), error)) return false;
+            } else {
+                if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            }
         }
     }
     const size_t tokens = c.ids.size();
@@ -537,7 +554,25 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            if (b.idx_fp16) {
+                std::vector<float> dead_f((size_t) g.idx_key_dim);
+                if (!copy(dead_f.data(), a.idx_dead, zf.dead, error, false)) return false;
+                std::vector<uint16_t> dead16((size_t) g.idx_key_dim);
+                for (int64_t d = 0; d < g.idx_key_dim; ++d) {
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, dead_f.data() + d, 4);
+                    const uint32_t sign = (bits >> 16) & 0x8000u;
+                    const int32_t exp = (int32_t) ((bits >> 23) & 0xFFu) - 127 + 15;
+                    const uint32_t frac = bits & 0x7FFFFFu;
+                    if (exp <= 0) dead16[(size_t) d] = (uint16_t) sign;
+                    else if (exp >= 31) dead16[(size_t) d] = (uint16_t) (sign | 0x7C00u);
+                    else dead16[(size_t) d] = (uint16_t) (sign | ((uint32_t) exp << 10) | ((frac + 0x1000u) >> 13));
+                }
+                if (!copy(reinterpret_cast<uint16_t*>(b.idx_pooled) + row * (size_t) g.idx_key_dim,
+                          dead16.data(), dead16.size() * sizeof(uint16_t), error, false)) return false;
+            } else {
+                if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            }
         }
     }
     const size_t tokens = ids.size();

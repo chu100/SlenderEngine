@@ -1511,10 +1511,18 @@ namespace {
 // streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
+bool kv_stage_off() {
+    static const bool off = [] {
+        const char* e = std::getenv("STRATA_KV_STAGE");
+        return e != nullptr && e[0] == '0';
+    }();
+    return off;
+}
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
+    if (kv_stage_off()) return;
     if (stage_own() && o_borrowed.count_only) return;
     Alloc own;
     own.owned = o_borrowed.owned;
@@ -1757,6 +1765,7 @@ const MmqPlan& mmq_plan() {
     static MmqPlan plan;
     static bool built = false;
     static bool cached_native = false;
+    static bool cached_mixed = false;
     static int64_t cached_layers = -1, cached_n = -1, cached_ff = -1;
     static size_t cached_fmt_sz = 0;
     const auto& lay = strata::kernels::cpu::expert_layout();
@@ -1765,12 +1774,12 @@ const MmqPlan& mmq_plan() {
     const int64_t n_ff2 = 2 * n_ff;
     const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
     std::lock_guard<std::mutex> lk(mu);
-    if (built && cached_native == lay.native && cached_layers == layers && cached_fmt_sz == lay.fmt.size() &&
-        cached_n == n_embd && cached_ff == n_ff)
+    if (built && cached_native == lay.native && cached_mixed == lay.mixed_experts && cached_layers == layers &&
+        cached_fmt_sz == lay.fmt.size() && cached_n == n_embd && cached_ff == n_ff)
         return plan;
     MmqPlan p;
     const char* env = std::getenv("STRATA_PREFILL_MMQ");
-    const bool on = mmq::built() && (env == nullptr || std::atoi(env) != 0);
+    const bool on = mmq::built() && !lay.mixed_experts && (env == nullptr || std::atoi(env) != 0);
     p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
     p.fo.assign(p.layer.size(), 0);
     p.wmma_only.assign(p.layer.size(), 0);
@@ -1840,6 +1849,7 @@ const MmqPlan& mmq_plan() {
     plan = std::move(p);
     built = true;
     cached_native = lay.native;
+    cached_mixed = lay.mixed_experts;
     cached_layers = layers;
     cached_fmt_sz = lay.fmt.size();
     cached_n = n_embd;
@@ -2283,12 +2293,13 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     o.spill = m.borrow_spill;
     o.owned = &m.owned;
     {
+        const size_t gemm_ws = kv_stage_off() ? (size_t) (8u << 20) : GEMM_WS;
         uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
-        void* ws = o.take<uint8_t>(GEMM_WS, ok);
+        void* ws = o.take<uint8_t>(gemm_ws, ok);
         // STRATA_DEQUANT_SIDE: the second dequant scratch (counted by bytes_needed_impl, retaken by relayout)
         uint16_t* gs2 = gemm_dequant_side() ? o.take<uint16_t>((size_t) GEMM_SCRATCH, ok) : nullptr;
         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
-        if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
+        if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, gemm_ws, err)) return false;
         m.gemm.set_act_cache_enabled(true);
         { std::string side_err; if (!m.gemm.set_dequant_side(gs2, side_err)) std::fprintf(stderr, "prefill: STRATA_DEQUANT_SIDE=1 not taken (%s): the dense weights are dequantized in front of their GEMMs\n", side_err.c_str()); }
         // this stage's device decides, once, here (init runs on the stage's own device): its gr_* kernels write the
@@ -2418,6 +2429,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    if (kv_stage_off()) m.sel_batch = 32;
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
@@ -3741,6 +3753,10 @@ struct KvaTap {
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
+    if (!core::qsa_kv_host_ensure(pos0 + n)) {
+        err = "prefill: lazy host KV growth failed";
+        return false;
+    }
     // force_chunk is for this run only: taken before any early return can leave it to the next one
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
     const bool forced_single = force_single_, forced_planned = force_planned_;
@@ -3930,6 +3946,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         tap_local_ = strata::core::tap_plan::stage_layers(tap_layers_, style, (int) stage_lb_, le_lim, (int) g.n_layers);
     }
     if (!tap_local_.empty()) {
+        if (tap_dev_ == nullptr && tap_cap_ > C) tap_cap_ = C;
         if (tap_dev_ == nullptr &&
             cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_local_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -4217,7 +4234,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         int64_t kv_pending = -1;
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
-            if (!kv_prefetch || p0 <= 0) return true;
+            if (!kv_prefetch || !m.stage.present() || p0 <= 0) return true;
             if (kv_pending >= 0) return true;   // one staging pool: the pending prefetch has not been consumed yet
             for (int64_t l = layer; l < LE; ++l) {
                 if (!core::is_qsa_layer(g, l)) continue;
@@ -4318,7 +4335,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const uint8_t* b = nullptr;
                     if (m.src->transient(l, e)) {   // CS-T: copied by the source into the stager's buffer
                         job = (int) js.size();
-                        js.push_back({nullptr, (size_t) lay0.blob_bytes(l), m.src, (int32_t) l, e});
+                        js.push_back({nullptr, (size_t) lay0.blob_bytes(l, e), m.src, (int32_t) l, e});
                     } else {
                         b = m.src->blob_stable(l, e);
                         if (!b) { err = "prefill: expert source has no blob"; return false; }
@@ -4333,7 +4350,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         if (!m.src->pinned(l, e)) {
                             job = (int) js.size();
-                            js.push_back({b, (size_t) lay0.blob_bytes(l)});
+                            js.push_back({b, (size_t) lay0.blob_bytes(l, e)});
                         }
                     }
                     seq.push_back({(int32_t) l, e, b, job});
@@ -4355,7 +4372,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const StreamEntry& en = seq[issued];
                 const int sl = (int) (issued % (size_t) m.ring);
                 const auto th = Clock::now();
-                const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+                const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                 if (en.job < 0) {
                     cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
@@ -4465,7 +4482,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         [&](size_t idx, int sl) {   // the copy of the loop below, unchanged
                             const StreamEntry& en = seq[idx];
                             const auto th = Clock::now();
-                            const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+                            const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
                             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                             if (en.job < 0) {
                                 cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
@@ -4503,7 +4520,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
                     const auto th = Clock::now();
-                    const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+                    const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
                     if (m.stage_live[sl]) {
                         // Both this slot and the previous one must have been released in THIS walk (idx - 1 >= ring: the
                         // previous slot's event of an earlier walk could be re-recorded by this walk's first flush), and
@@ -4942,7 +4959,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-                    const bool staged = st.kv_mode == 1;
+                    const bool staged = st.kv_mode == 1 && m.stage.present();
                     if (st.kv_mode == 3 && st.shared_kv_pool != nullptr && st.shared_kv_slot >= 0) {
                         if (!st.shared_kv_pool->reserve_tokens(st.shared_kv_slot, p0 + T, m.cs)) {
                             err = "prefill: SharedKvPool::reserve_tokens failed (out of pooled KV blocks)";
@@ -5020,7 +5037,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
-                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_fp16};
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
                     // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
@@ -5055,7 +5072,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
                                                              strata::kernels::kStepNBid)];
                         const uint64_t tp_bytes = (uint64_t) T * (uint64_t) ZV * 4ull;
-                        const bool want_tp = strata::kernels::qsa_two_pass_on() &&
+                        const bool want_tp = !st.idx_fp16 && strata::kernels::qsa_two_pass_on() &&
                                              chunk_last_blk + 1 >= strata::kernels::qsa_two_pass_min_blocks();
                         const auto sw = strata::kernels::qsa_select_window(
                             T, m.sel_batch, m.max_blocks, chunk_last_blk, want_tp ? tp_bytes : 0);
@@ -5085,9 +5102,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (!tp_ok && (old_sel || !strata::kernels::qsa_block_scores_tc(
                                                               st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                               steps0, nb, sw.stride, s, m.sel_scores,
-                                                              m.cs, active)))
+                                                              m.cs, active, st.idx_fp16)))
                                     strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
-                                                                      sw.stride, s, m.sel_scores, m.cs, active);
+                                                                      sw.stride, s, m.sel_scores, m.cs, active, st.idx_fp16);
                             }
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sw.stride, m.cap, s,
                                                             m.sel_ids + t0 * m.cap, m.cs, active);
@@ -5186,8 +5203,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
-                                                                       : core::qsa_attn_pools(st);
+                    const strata::kernels::QsaAttnPools pools =
+                        staged ? pools_of(m.stage, m.ident_table)
+                               : (st.kv_mode == 1 ? pools_of(st.host, m.ident_table) : core::qsa_attn_pools(st));
                     pt.mark(kPfQsaAttn, cs);
                     // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
                     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or STRATA_PROMPT_ATTN_OLD=1: the
@@ -5512,7 +5530,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
-                                         lay.native && !m.pp && !lay.fmt.empty();
+                                         lay.native && !lay.mixed_experts && !m.pp && !lay.fmt.empty();
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
@@ -6400,12 +6418,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (m.src->pinned(l, e)) continue;
                                 job_of[j] = (int) js.size();
                                 if (m.src->transient(l, e)) {   // CS-T: copied by the source
-                                    js.push_back({nullptr, (size_t) lay.blob_bytes(l), m.src, (int32_t) l, e});
+                                    js.push_back({nullptr, (size_t) lay.blob_bytes(l, e), m.src, (int32_t) l, e});
                                     continue;
                                 }
                                 const uint8_t* b = m.src->blob_stable(l, e);
                                 if (!b) { err = "prefill: expert source has no blob"; return false; }
-                                js.push_back({b, (size_t) lay.blob_bytes(l)});
+                                js.push_back({b, (size_t) lay.blob_bytes(l, e)});
                             }
                             if (m.warmer) {
                                 std::vector<int64_t> cur;
@@ -6440,13 +6458,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (pinned) {
                                 // DMA straight from the page-locked arena: the copy stream only waits for the slot
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                                cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+                                cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l, e), cudaMemcpyHostToDevice, m.copy);
                                 ++stats_.experts_dma;
                             } else {
                                 // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
                                 const uint8_t* hb = m.stager->wait(job_of[j]);
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                                cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+                                cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l, e), cudaMemcpyHostToDevice, m.copy);
                                 m.stager->issued_one(job_of[j], m.copy);
                             }
                             cudaEventRecord(m.copied[sl], m.copy);
@@ -6825,7 +6843,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int q = (int) (j % DQ);
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
-                                const auto& f = lay.fmt[(size_t) l];
+                                const auto& f = lay.expert_fmt(l, e);
                                 strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
                                                                    m.dq_gu[q], m.cs,
                                                                    f.tail_off ? (const float*) (blob_dev + f.tail_off) : nullptr);
@@ -8097,6 +8115,14 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
 bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     err.clear();
     if (segs.empty()) { err = "prefill: no prompt"; return false; }
+    {
+        int64_t max_end = 0;
+        for (const Seg& sg : segs) if (sg.pos0 + sg.n > max_end) max_end = sg.pos0 + sg.n;
+        if (max_end > 0 && !core::qsa_kv_host_ensure(max_end)) {
+            err = "prefill: lazy host KV growth failed";
+            return false;
+        }
+    }
     int64_t total = 0;
     for (const Seg& sg : segs) total += sg.n;
     std::string why;
@@ -8368,7 +8394,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     int64_t kv_prefetches = 0;
     auto lm_kv_prefetch_after = [&](int64_t start_layer, int64_t start_qsa, core::SessionState* first_ss,
                                     int64_t first_p0) -> bool {
-        if (!kv_prefetch || first_ss == nullptr || first_p0 <= 0) return true;
+        if (!kv_prefetch || !m.stage.present() || first_ss == nullptr || first_p0 <= 0) return true;
         if (kv_pend_qsa >= 0) return true;
         int64_t ord = start_qsa;
         for (int64_t l2 = start_layer; l2 < LE; ++l2) {
@@ -8455,12 +8481,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         if (m.src == nullptr || !pf_on) return true;
         const bool do_pre_dma = lb.r_dev && Sn >= stream_all_min() && lm_cpu_rows == 0;
-        const size_t bbytes = (size_t) lay.blob_bytes(l);
         int n_pre = 0;
         std::vector<Stager::Job> js;
         const bool pdirect = false;   // (STRATA_PREFILL_DIRECT, #1670's other commit, is not ported)
         for (int32_t e = 0; e < NE; ++e) {
             if (m.host_res && m.cache && m.host_res[(size_t) l * NE + e] >= 0) continue;
+            const size_t bbytes = (size_t) lay.blob_bytes(l, e);
             if (m.src->pinned(l, e)) {
                 if (do_pre_dma && n_pre < lm_stage_n) {
                     const uint8_t* b = m.src->blob_stable(l, e);
@@ -8548,7 +8574,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             bool held = false;
             ~PoolLayer() { if (held) g_cpu_pool_busy.store(false, std::memory_order_release); }
         } pool_layer;
-        if (lm_cpu_rows > 0 && cpu_pool_ != nullptr && m.src != nullptr && cpu_fmt != nullptr &&
+        if (lm_cpu_rows > 0 && cpu_pool_ != nullptr && m.src != nullptr && cpu_fmt != nullptr && !lay.mixed_experts &&
             !strata::kernels::cpu::q2_native_kernels(cpu_fmt->gu_type)) {
             bool expect = false;
             pool_layer.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
@@ -8610,15 +8636,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 if (resident(e) || m.src->pinned(l, e)) continue;
                 job_of[u] = (int) js.size();
                 if (pdirect || m.src->transient(l, e)) {
-                    js.push_back({nullptr, (size_t) lay.blob_bytes(l), m.src, (int32_t) l, e});
+                    js.push_back({nullptr, (size_t) lay.blob_bytes(l, e), m.src, (int32_t) l, e});
                     continue;
                 }
                 const uint8_t* b = m.src->blob_stable(l, e);
                 if (!b) {   // #4695: as in lm_prefetch
-                    js.push_back({nullptr, (size_t) lay.blob_bytes(l), m.src, (int32_t) l, e});
+                    js.push_back({nullptr, (size_t) lay.blob_bytes(l, e), m.src, (int32_t) l, e});
                     continue;
                 }
-                js.push_back({b, (size_t) lay.blob_bytes(l)});
+                js.push_back({b, (size_t) lay.blob_bytes(l, e)});
             }
             m.stager->start(std::move(js));
         }
@@ -8826,13 +8852,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
             if (pinned && !b) { err = "prefill (layer-major): expert source has no blob"; return false; }
             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+            const size_t bbytes = (size_t) lay.blob_bytes(l, e);
             if (pinned) {
-                cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+                cudaMemcpyAsync(m.stage_dev[sl], b, bbytes, cudaMemcpyHostToDevice, m.copy);
                 ++stats_.experts_dma;
             } else {
                 m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
                 const uint8_t* hb = m.stager->wait(job_of[u]);
-                cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+                cudaMemcpyAsync(m.stage_dev[sl], hb, bbytes, cudaMemcpyHostToDevice, m.copy);
                 m.stager->issued_one(job_of[u], m.copy);
             }
             cudaEventRecord(m.copied[sl], m.copy);
@@ -8842,7 +8869,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             stats_.ms_experts_host += ms_since(tq);
             ++stats_.experts_streamed;
             ++lm_streamed;
-            lm_bytes += (uint64_t) lay.blob_bytes(l);
+            lm_bytes += (uint64_t) bbytes;
             return true;
         };
         // a layer MMQ does not take runs run_impl's FP16 path (port, 2026-10-24): each expert dequantized to FP16 once
@@ -8923,7 +8950,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 if (j == 0 || ents[j - 1].e != e) {   // the expert's FP16 matrices, once (run_impl's dequant)
                     dq = (dq + 1) % DQ;
                     if (lay.native) {
-                        const auto& f = lay.fmt[(size_t) l];
+                        const auto& f = lay.expert_fmt(l, e);
                         strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
                                                            m.dq_gu[dq], cs, nullptr);
                         strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
@@ -9465,7 +9492,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, cs);
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
-                        const bool staged = st.kv_mode == 1;
+                        const bool staged = st.kv_mode == 1 && m.stage.present();
                         if (st.kv_mode == 3 && st.shared_kv_pool != nullptr && st.shared_kv_slot >= 0) {
                             if (!st.shared_kv_pool->reserve_tokens(st.shared_kv_slot, p0 + T, cs)) {
                                 err = "prefill: SharedKvPool::reserve_tokens failed (out of pooled KV blocks)";
@@ -9560,7 +9587,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), cs);
                             }
                         }
-                        const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_fp16};
                         pt.mark(kPfQsaIdx, cs);
                         try {
                             static const bool per_token = std::getenv("STRATA_INDEXER_PER_TOKEN") != nullptr;
@@ -9582,7 +9609,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
                                                                  strata::kernels::kStepNBid)];
                             const uint64_t tp_bytes = (uint64_t) T * (uint64_t) ZV * 4ull;
-                            const bool want_tp = strata::kernels::qsa_two_pass_on() &&
+                            const bool want_tp = !st.idx_fp16 && strata::kernels::qsa_two_pass_on() &&
                                                  chunk_last_blk + 1 >= strata::kernels::qsa_two_pass_min_blocks();
                             const auto sw = strata::kernels::qsa_select_window(
                                 T, m.sel_batch, m.max_blocks, chunk_last_blk, want_tp ? tp_bytes : 0);
@@ -9611,16 +9638,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                     if (!tp_ok && (old_sel || !strata::kernels::qsa_block_scores_tc(
                                                                   st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
                                                                   steps0, nb, sw.stride, s, m.sel_scores,
-                                                                  cs, active)))
+                                                                  cs, active, st.idx_fp16)))
                                         strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
-                                                                          sw.stride, s, m.sel_scores, cs, active);
+                                                                          sw.stride, s, m.sel_scores, cs, active, st.idx_fp16);
                                 }
                                 strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sw.stride, m.cap, s,
                                                                 m.sel_ids + q0 * m.cap, cs, active);
                             }
                         }
-                        const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
-                                                                           : core::qsa_attn_pools(st);
+                        const strata::kernels::QsaAttnPools pools =
+                            staged ? pools_of(m.stage, m.ident_table)
+                                   : (st.kv_mode == 1 ? pools_of(st.host, m.ident_table) : core::qsa_attn_pools(st));
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&

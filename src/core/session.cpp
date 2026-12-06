@@ -193,6 +193,13 @@ void session_release(SessionState& s) {
         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
         if (q.owns_rope) {
             strata::kernels::rope_table_release(q.cos_tab);
+            if (q.rope_on_host) {
+                if (q.cos_tab) cudaFreeHost(q.cos_tab);
+                if (q.sin_tab) cudaFreeHost(q.sin_tab);
+                q.cos_tab = nullptr;
+                q.sin_tab = nullptr;
+                q.rope_on_host = false;
+            }
             q.owns_rope = false;
         }
     }
