@@ -43,22 +43,24 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 size_t df2_attention_part_floats(int q_heads, int kv_heads, int head_dim);
 
 /// Attention of the block's 8 query rows (q: [8][q_heads][head_dim], already normed and rotated) over the context ring (kring, vring:
-/// head-major [kv_heads][ring_slots][head_dim]) and the block's own keys (kblk, vblk: [8][kv_heads][head_dim]).  Row i at position s + i sees context
+/// head-major [kv_heads][ring_slots][head_dim], bf16 when `kv_bf16` else fp32) and the block's own keys (kblk, vblk: [8][kv_heads][head_dim]).  Row i at position s + i sees context
 /// position j when s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and the block keys (all 8 when !causal, or 0..i when
 /// causal).  `s` is read from *anchor_pos on the device.  Partials in `part` (df2_attention_part_floats floats) are combined and the 8 output rows
 /// (q_heads * head_dim wide) written planar-quantized to xq / xd.
-void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+void df2_attention(const float* q, const void* kring, const void* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
-                   int q_heads = kDf2Kv * kDf2Gqa, int kv_heads = kDf2Kv, int head_dim = kDf2Hd, bool causal = false);
+                   int q_heads = kDf2Kv * kDf2Gqa, int kv_heads = kDf2Kv, int head_dim = kDf2Hd, bool causal = false, bool kv_bf16 = false);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
-/// xq is int8 [col][n_in] (8 columns of n_in bytes), xd float [col][n_in / 32].  Up to 3 matrices that share the input run in one launch; y (matrix i)
-/// is [ncols][n_out].  n_in a multiple of 512, n_out of 16, ncols 1..8 (the other columns of xq are read and dropped).
+/// xq is int8 [col][n_in] (ncols columns of n_in bytes), xd float [col][n_in / 32].  Up to 3 matrices that share the input run in one launch; y (matrix i)
+/// is [ncols][n_out].  n_in a multiple of 512, n_out of 16, ncols >= 1 (ncols > 8 uses the 64-col INT8 TC batched kernel on sm_80+).
 /// Bench only: pick a GEMM kernel variant (0 = the default).
 /// df2_rope_table with the inverse frequencies computed once (df2_rope_inv: the same double-precision pow per i), so a round pays no pow: the same table, bitwise.
 void df2_rope_inv(float theta, double* inv, void* stream, int head_dim = kDf2Hd);
 void df2_rope_table_inv(const int32_t* pos, int rows, const double* inv, float* table, void* stream, int head_dim = kDf2Hd);
+/// Fill pos[i] = pos0 + i for i in 0..rows-1 on the device (async batched context updates without host sync).
+void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream);
 /// The same table computed on the host (double precision, bitwise the CUDA kernel up to sincosf): table [rows][2][64].  The SYCL port uses this one: a kernel with FP64 operations on an Arc Alchemist (IGC DP emulation) slows every later kernel of the process by 2x or more, so the drafter has no device FP64.
 void df2_rope_table_cpu(const int32_t* pos, int rows, float theta, float* table);
 void df2_gemm_variant(int v);
@@ -89,10 +91,10 @@ void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const 
 /// The block's q (q_heads x head_dim) and k (k_heads x head_dim) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream, int head_dim = kDf2Hd);
-/// The context update's write: K (norm + rope) and V of `rows` rows into the head-major rings at slot pos[r] % slots.  With `tag` (int64 per slot) the slot is
-/// stamped (*epoch << 32 | pos) and the attention (same tag / epoch) ignores a slot whose stamp is not the position it expects.
-void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
-                 int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr, int head_dim = kDf2Hd);
+/// The context update's write: K (norm + rope) and V of `rows` rows into the head-major rings (bf16 when `kv_bf16` else fp32) at slot pos[r] % slots.
+/// With `tag` (int64 per slot) the slot is stamped (*epoch << 32 | pos) and the attention (same tag / epoch) ignores a slot whose stamp is not the position it expects.
+void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, void* kring, void* vring, int slots, int rows,
+                 int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr, int head_dim = kDf2Hd, bool kv_bf16 = false);
 
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.

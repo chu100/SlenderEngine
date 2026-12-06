@@ -92,25 +92,93 @@ __device__ __forceinline__ int q2_level(float w, float sh) {
     return min(3, max(0, (int) floorf(w / sh + 2.0f)));
 }
 
+// Bit-exact 4+2+2 in-place bit-plane recombine (matches q80_bitplane_head.cu:recombine_q8x4_422).
+__device__ __forceinline__ int q80_recombine_422(uint16_t hp, uint8_t mp, uint8_t lp) {
+    const uint32_t h = ((uint32_t) (hp & 0x000Fu) << 4) |
+                       ((uint32_t) (hp & 0x00F0u) << 8) |
+                       ((uint32_t) (hp & 0x0F00u) << 12) |
+                       ((uint32_t) (hp & 0xF000u) << 16);
+    const uint32_t m = ((uint32_t) (mp & 0x03u) << 2) |
+                       ((uint32_t) (mp & 0x0Cu) << 8) |
+                       ((uint32_t) (mp & 0x30u) << 14) |
+                       ((uint32_t) (mp & 0xC0u) << 20);
+    const uint32_t l = (uint32_t) (lp & 0x03u) |
+                       ((uint32_t) (lp & 0x0Cu) << 6) |
+                       ((uint32_t) (lp & 0x30u) << 12) |
+                       ((uint32_t) (lp & 0xC0u) << 18);
+    return (int) (h | m | l);
+}
+
+template <int NB>
+__device__ __forceinline__ float q80_bp_load_d(const uint8_t* __restrict__ bp, int64_t n_vocab, int wr, int b) {
+    const int n_full = (int) (n_vocab >> 4);
+    const int tile = wr >> 4;
+    const int rit = wr & 15;
+    const uint16_t* d_base = reinterpret_cast<const uint16_t*>(bp + (size_t) n_vocab * NB * 16u);
+    uint16_t db;
+    if (tile < n_full) {
+        const size_t tb = (size_t) tile * NB + b;
+        db = d_base[tb * 16u + (size_t) rit];
+    } else {
+        const uint16_t* tail_d = d_base + (size_t) n_full * NB * 16u;
+        db = tail_d[(size_t) rit * NB + b];
+    }
+    return __half2float(__ushort_as_half(db));
+}
+
+template <int NB>
+__device__ __forceinline__ int q80_bp_load_word(const uint8_t* __restrict__ bp, int64_t n_vocab, int wr, int b,
+                                                int widx) {
+    const int n_full = (int) (n_vocab >> 4);
+    const int tile = wr >> 4;
+    const int rit = wr & 15;
+    const int tig = widx & 3;
+    const int hi_half = widx >> 2;
+    const uint8_t* mid2_base = bp + (size_t) n_vocab * NB * 18u;
+    const uint8_t* lo2_base = bp + (size_t) n_vocab * NB * 26u;
+    if (tile < n_full) {
+        const size_t tb = (size_t) tile * NB + b;
+        const int g = rit & 7;
+        const int is_r1 = (rit >> 3) & 1;
+        const int lane_bp = (g << 2) | tig;
+        const uint2 hp_u2 = reinterpret_cast<const uint2*>(bp)[tb * 32u + (size_t) lane_bp];
+        const uint32_t hw = hi_half ? hp_u2.y : hp_u2.x;
+        const uint16_t hp = (uint16_t) (is_r1 ? (hw >> 16) : (hw & 0xffffu));
+        const int shift = 8 * (2 * hi_half + is_r1);
+        const uint32_t mw = reinterpret_cast<const uint32_t*>(mid2_base)[tb * 32u + (size_t) lane_bp];
+        const uint32_t lw = reinterpret_cast<const uint32_t*>(lo2_base)[tb * 32u + (size_t) lane_bp];
+        return q80_recombine_422(hp, (uint8_t) ((mw >> shift) & 0xffu), (uint8_t) ((lw >> shift) & 0xffu));
+    }
+    const size_t idx = (size_t) rit * NB + b;
+    const uint32_t* tail_hi4 = reinterpret_cast<const uint32_t*>(bp + (size_t) n_full * NB * 256u);
+    const uint16_t* tail_mid2 = reinterpret_cast<const uint16_t*>(mid2_base + (size_t) n_full * NB * 128u);
+    const uint16_t* tail_lo2 = reinterpret_cast<const uint16_t*>(lo2_base + (size_t) n_full * NB * 128u);
+    const uint32_t hw = tail_hi4[idx * 4u + (size_t) tig];
+    const uint16_t mw = tail_mid2[idx * 4u + (size_t) tig];
+    const uint16_t lw = tail_lo2[idx * 4u + (size_t) tig];
+    const uint16_t hp = (uint16_t) (hi_half ? (hw >> 16) : (hw & 0xffffu));
+    const uint8_t mp = (uint8_t) (hi_half ? (mw >> 8) : (mw & 0xffu));
+    const uint8_t lp = (uint8_t) (hi_half ? (lw >> 8) : (lw & 0xffu));
+    return q80_recombine_422(hp, mp, lp);
+}
+
 // ---- Pack kernel: 1 warp (32 lanes) per 32-weight Q8_0 block, 4 warps (128 threads) per CTA.
+// Supports both standard GGML Q8_0 and 4+2+2 in-place bit-plane heads, plus optional idx_map & partial row range.
 // Each lane holds 1 scalar weight in registers -> 0 local arrays, 0 B stack, 0 spills on all sm_*.
-template <int N_IN>
-__global__ void __launch_bounds__(128) q80_screen_pack_kernel(const Q80B* __restrict__ head, int64_t n_rows,
-                                                              uint4* __restrict__ wq, uint16_t* __restrict__ sc) {
+template <int N_IN, bool BP_INPLACE>
+__global__ void __launch_bounds__(128) q80_screen_pack_kernel(const uint8_t* __restrict__ head_bytes,
+                                                              const int32_t* __restrict__ idx_map, int64_t row0,
+                                                              int64_t n_pack, int64_t n_vocab, uint4* __restrict__ wq,
+                                                              uint16_t* __restrict__ sc) {
     constexpr int NB = N_IN / 32;
     constexpr int kNw4 = screen_nw4(N_IN);
     const int warp_in_blk = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int64_t blk_id = (int64_t) blockIdx.x * 4 + warp_in_blk;
-    if (blk_id >= n_rows * NB) return;
+    if (blk_id >= n_pack * NB) return;
 
-    const int64_t row = blk_id / NB;
+    const int64_t row = row0 + blk_id / NB;
     const int g = (int) (blk_id % NB);
-    const Q80B* b = head + (size_t) row * NB + g;
-    const float d = __half2float(b->d);
-    const float w = d * (float) b->qs[lane];
-
-    const float amax_raw = warp_max(fabsf(w));
     const int tile = (int) (row >> 5);
     const int rlane = (int) (row & 31);
     const int w4 = g >> 1;
@@ -118,6 +186,28 @@ __global__ void __launch_bounds__(128) q80_screen_pack_kernel(const Q80B* __rest
     uint32_t* wd = reinterpret_cast<uint32_t*>(wq) + (((size_t) tile * kNw4 + w4) * 32 + rlane) * 4 + 2 * h;
     uint16_t* sd = sc + (((size_t) tile * kNw4 + w4) * 32 + rlane) * 2 + h;
 
+    const int32_t wr = idx_map != nullptr ? idx_map[row] : (int32_t) row;
+    if (wr < 0 || (int64_t) wr >= n_vocab) {
+        if (lane == 0) {
+            wd[0] = 0u;
+            wd[1] = 0u;
+            *sd = __half_as_ushort(__float2half(0.0f));
+        }
+        return;
+    }
+
+    float w;
+    if constexpr (BP_INPLACE) {
+        const float d = q80_bp_load_d<NB>(head_bytes, n_vocab, wr, g);
+        const int q4 = q80_bp_load_word<NB>(head_bytes, n_vocab, wr, g, lane >> 2);
+        const int8_t qi = (int8_t) ((q4 >> (8 * (lane & 3))) & 0xff);
+        w = d * (float) qi;
+    } else {
+        const Q80B* b = reinterpret_cast<const Q80B*>(head_bytes) + (size_t) wr * NB + g;
+        w = __half2float(b->d) * (float) b->qs[lane];
+    }
+
+    const float amax_raw = warp_max(fabsf(w));
     if (amax_raw == 0.0f) {
         if (lane == 0) {
             wd[0] = 0u;
@@ -147,8 +237,8 @@ __global__ void __launch_bounds__(128) q80_screen_pack_kernel(const Q80B* __rest
     const int lv = q2_level(w, sh);
     const float recon = ((float) lv - 1.5f) * sh;
     const float ww = warp_sum(w * w);
-    const float wr = warp_sum(w * recon);
-    if (wr > 0.0f) hs = __float2half(sh * sqrtf(ww / wr));
+    const float wr_dot = warp_sum(w * recon);
+    if (wr_dot > 0.0f) hs = __float2half(sh * sqrtf(ww / wr_dot));
 
     // Pack 32 two-bit levels into 2 uint32 words (lanes 0..15 -> wd[0], lanes 16..31 -> wd[1]).
     // Within each 16-weight half: lane l1 = 4 * ii + bb goes to bit (8 * bb + 2 * ii).
@@ -173,7 +263,8 @@ template <int N_IN, int NC_MAX>
 __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4* __restrict__ wq,
                                                                     const uint32_t* __restrict__ sc,
                                                                     const Q81B* x_, int nc, int n_rows,
-                                                                    int64_t n_tiles, float2* cand_) {
+                                                                    int64_t n_tiles, const int32_t* __restrict__ idx_map,
+                                                                    float2* cand_) {
     constexpr int kNw4 = screen_nw4(N_IN);
     constexpr int NW = kNw4 / 4;
     constexpr int NB = N_IN / 32;
@@ -264,10 +355,11 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     __syncthreads();
 
     const int row = tile * 32 + lane;
+    const bool row_valid = row < n_rows && (idx_map == nullptr || idx_map[row] >= 0);
     const float ninf = __int_as_float(0xff800000);
     for (int c = warp; c < nc; c += 4) {
         float v = red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane];
-        if (row >= n_rows) v = ninf;
+        if (!row_valid) v = ninf;
         float2* out = cand + ((size_t) c * n_tiles + tile) * kTopPer;
 #pragma unroll
         for (int k = 0; k < kTopPer; ++k) {
@@ -290,46 +382,41 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
 }
 
 // ---- Exact Q8_0 row dot product matching native_mmvq.cu (native_small_mmvq_kernel<Q80Block, 8, false>) bit-for-bit.
-// In native_mmvq.cu: 4 warps x 32 lanes (tid = 32*v + lane) iterate kbx = 8*v + (lane/4) + 32*p at kqs = 2*(lane%4),
-// accumulate per-warp float s[v] in p order, add warp 0..3 in order ((s0+s1)+s2)+s3, then warp_sum (xor 16,8,4,2,1).
+// Supports both standard GGML Q8_0 and 4+2+2 in-place bit-plane layouts (0-ULP bitwise identical).
 // Evaluated directly in 4 scalar accumulators -> zero local arrays, zero spills on sm_86, sm_89, sm_120.
-template <int NB>
-__device__ __forceinline__ float q80_row_dot_exact(const Q80B* __restrict__ w, const int4* __restrict__ xe, int lane) {
+template <int NB, bool BP_INPLACE>
+__device__ __forceinline__ float q80_row_dot_exact(const uint8_t* __restrict__ head_bytes, int64_t n_vocab, int wr,
+                                                   const int4* __restrict__ xe, int lane) {
     constexpr int NP = (NB + 31) / 32;
     const int kqs = 2 * (lane & 3);
     const int ldiv = lane >> 2;
     const int lmod = lane & 3;
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    auto block_dot = [&](int b, float& acc) {
+        if (b >= NB) return;
+        const int4 e = xe[b * 4 + lmod];
+        int w0, w1;
+        float d;
+        if constexpr (BP_INPLACE) {
+            d = q80_bp_load_d<NB>(head_bytes, n_vocab, wr, b);
+            w0 = q80_bp_load_word<NB>(head_bytes, n_vocab, wr, b, kqs);
+            w1 = q80_bp_load_word<NB>(head_bytes, n_vocab, wr, b, kqs + 1);
+        } else {
+            const Q80B* blk = reinterpret_cast<const Q80B*>(head_bytes) + (size_t) wr * NB + b;
+            d = __half2float(blk->d);
+            w0 = q80_word(blk->qs, kqs);
+            w1 = q80_word(blk->qs, kqs + 1);
+        }
+        int sumi = STRATA_DP4A(w0, e.x, 0);
+        sumi = STRATA_DP4A(w1, e.y, sumi);
+        acc += d * __int_as_float(e.z) * (float) sumi;
+    };
 #pragma unroll
     for (int p = 0; p < NP; ++p) {
-        const int b0 = ldiv + 32 * p;
-        if (b0 < NB) {
-            const int4 e = xe[b0 * 4 + lmod];
-            int sumi = STRATA_DP4A(q80_word(w[b0].qs, kqs), e.x, 0);
-            sumi = STRATA_DP4A(q80_word(w[b0].qs, kqs + 1), e.y, sumi);
-            s0 += __half2float(w[b0].d) * __int_as_float(e.z) * (float) sumi;
-        }
-        const int b1 = 8 + ldiv + 32 * p;
-        if (b1 < NB) {
-            const int4 e = xe[b1 * 4 + lmod];
-            int sumi = STRATA_DP4A(q80_word(w[b1].qs, kqs), e.x, 0);
-            sumi = STRATA_DP4A(q80_word(w[b1].qs, kqs + 1), e.y, sumi);
-            s1 += __half2float(w[b1].d) * __int_as_float(e.z) * (float) sumi;
-        }
-        const int b2 = 16 + ldiv + 32 * p;
-        if (b2 < NB) {
-            const int4 e = xe[b2 * 4 + lmod];
-            int sumi = STRATA_DP4A(q80_word(w[b2].qs, kqs), e.x, 0);
-            sumi = STRATA_DP4A(q80_word(w[b2].qs, kqs + 1), e.y, sumi);
-            s2 += __half2float(w[b2].d) * __int_as_float(e.z) * (float) sumi;
-        }
-        const int b3 = 24 + ldiv + 32 * p;
-        if (b3 < NB) {
-            const int4 e = xe[b3 * 4 + lmod];
-            int sumi = STRATA_DP4A(q80_word(w[b3].qs, kqs), e.x, 0);
-            sumi = STRATA_DP4A(q80_word(w[b3].qs, kqs + 1), e.y, sumi);
-            s3 += __half2float(w[b3].d) * __int_as_float(e.z) * (float) sumi;
-        }
+        block_dot(ldiv + 32 * p, s0);
+        block_dot(8 + ldiv + 32 * p, s1);
+        block_dot(16 + ldiv + 32 * p, s2);
+        block_dot(24 + ldiv + 32 * p, s3);
     }
     const float t = ((s0 + s1) + s2) + s3;
     return warp_sum(t);
@@ -355,10 +442,11 @@ struct TopShared {
 // ---- Stage 2: per column (1 block of 512 threads), select the exact top `k_cand` candidates by 2-bit score
 // (scale-invariant 64-bit radix select), evaluate the exact Q8_0 dot product on every selected row, and emit
 // the exact top-`k` sorted descending (ties to lower row index) into out_tok / out_val.
-template <int N_IN>
-__global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __restrict__ head, const Q81B* x_,
-                                                              int n_rows, int64_t n_tiles, const float2* cand_all_,
-                                                              int k, int k_cand, const int32_t* __restrict__ idx_map,
+template <int N_IN, bool BP_INPLACE>
+__global__ void __launch_bounds__(512) q80_screen_topk_kernel(const uint8_t* __restrict__ head_bytes, const Q81B* x_,
+                                                              int n_rows, int64_t n_tiles, int64_t n_vocab,
+                                                              const float2* cand_all_, int k, int k_cand,
+                                                              const int32_t* __restrict__ idx_map, int mapped_head,
                                                               float* out_val_, int32_t* out_tok_) {
     constexpr int NB = N_IN / 32;
     const Q81B* STRATA_PDL_RESTRICT x = x_;
@@ -461,7 +549,12 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
 
     const int n = f.cnt < k_cand ? f.cnt : k_cand;
     for (int c = warp; c < n; c += 16) {
-        const float y = q80_row_dot_exact<NB>(head + (size_t) f.list[c] * NB, xe, lane);
+        const int r = f.list[c];
+        const int wr = (mapped_head && idx_map != nullptr) ? idx_map[r] : r;
+        float y = ninf;
+        if (wr >= 0 && (int64_t) wr < n_vocab) {
+            y = q80_row_dot_exact<NB, BP_INPLACE>(head_bytes, n_vocab, wr, xe, lane);
+        }
         if (lane == 0) f.ex[c] = y;
     }
     __syncthreads();
@@ -500,16 +593,16 @@ void check_width(int n_in, const char* what) {
 
 template <int N_IN>
 void launch_score_cols(const uint4* wq, const uint32_t* sc, const Q81B* x, int nc, int n_rows, int64_t n_tiles,
-                       float2* cand, cudaStream_t s) {
+                       const int32_t* idx_map, float2* cand, cudaStream_t s) {
     if (nc <= 1) {
         launch_pdl(q80_screen_score_cols_kernel<N_IN, 1>, dim3((unsigned) n_tiles), dim3(128), 0, s, wq, sc, x, nc,
-                   n_rows, n_tiles, cand);
+                   n_rows, n_tiles, idx_map, cand);
     } else if (nc <= 4) {
         launch_pdl(q80_screen_score_cols_kernel<N_IN, 4>, dim3((unsigned) n_tiles), dim3(128), 0, s, wq, sc, x, nc,
-                   n_rows, n_tiles, cand);
+                   n_rows, n_tiles, idx_map, cand);
     } else {
         launch_pdl(q80_screen_score_cols_kernel<N_IN, 8>, dim3((unsigned) n_tiles), dim3(128), 0, s, wq, sc, x, nc,
-                   n_rows, n_tiles, cand);
+                   n_rows, n_tiles, idx_map, cand);
     }
 }
 
@@ -527,27 +620,42 @@ size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols) {
     return (size_t) screen_tiles(n_rows) * (size_t) kTopPer * (size_t) ncols * sizeof(float2);
 }
 
-void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* screen, void* stream) {
-    check_width(n_in, "q80_screen_pack");
-    if (n_rows <= 0) return;
+void q80_screen_pack_mapped(const void* head_weights, const int32_t* idx_map, int64_t row0, int64_t n_pack,
+                            int64_t n_rows_total, int n_in, int64_t n_vocab, bool bp_inplace, void* screen,
+                            void* stream) {
+    check_width(n_in, "q80_screen_pack_mapped");
+    if (n_pack <= 0 || n_rows_total <= 0) return;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    cudaMemsetAsync(screen, 0, screen_total_bytes(n_rows, n_in), s);
-    const int64_t total_blocks = n_rows * (n_in / 32);
+    if (row0 == 0 && n_pack == n_rows_total) {
+        cudaMemsetAsync(screen, 0, screen_total_bytes(n_rows_total, n_in), s);
+    }
+    const int64_t total_blocks = n_pack * (n_in / 32);
     const unsigned grid = (unsigned) ((total_blocks + 3) / 4);   // 4 warps (4 Q8_0 blocks) per CTA
+    const uint8_t* hb = static_cast<const uint8_t*>(head_weights);
     uint4* wq = static_cast<uint4*>(screen);
-    uint16_t* sc = screen_scales(screen, n_rows, n_in);
+    uint16_t* sc = screen_scales(screen, n_rows_total, n_in);
     if (n_in == 2048) {
-        q80_screen_pack_kernel<2048><<<grid, 128, 0, s>>>(static_cast<const Q80B*>(head_q8_0), n_rows, wq, sc);
+        if (bp_inplace)
+            q80_screen_pack_kernel<2048, true><<<grid, 128, 0, s>>>(hb, idx_map, row0, n_pack, n_vocab, wq, sc);
+        else
+            q80_screen_pack_kernel<2048, false><<<grid, 128, 0, s>>>(hb, idx_map, row0, n_pack, n_vocab, wq, sc);
     } else {
-        q80_screen_pack_kernel<2560><<<grid, 128, 0, s>>>(static_cast<const Q80B*>(head_q8_0), n_rows, wq, sc);
+        if (bp_inplace)
+            q80_screen_pack_kernel<2560, true><<<grid, 128, 0, s>>>(hb, idx_map, row0, n_pack, n_vocab, wq, sc);
+        else
+            q80_screen_pack_kernel<2560, false><<<grid, 128, 0, s>>>(hb, idx_map, row0, n_pack, n_vocab, wq, sc);
     }
     check_cuda("pack");
 }
 
-void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
-                     int ncols, int k, int k_cand, const int32_t* idx_map, void* scratch, float* out_val,
-                     int32_t* out_tok, void* stream) {
-    check_width(n_in, "q80_screen_topk");
+void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* screen, void* stream) {
+    q80_screen_pack_mapped(head_q8_0, nullptr, 0, n_rows, n_rows, n_in, n_rows, false, screen, stream);
+}
+
+void q80_screen_topk_mapped(const void* screen, const void* head_weights, const void* x_q8_1, int n_in, int64_t n_rows,
+                            int64_t n_vocab, int ncols, int k, int k_cand, const int32_t* idx_map, bool bp_inplace,
+                            bool mapped_head, void* scratch, float* out_val, int32_t* out_tok, void* stream) {
+    check_width(n_in, "q80_screen_topk_mapped");
     if (ncols <= 0 || n_rows <= 0) return;
     if (ncols > kQ80ScreenMaxCols) {
         throw std::invalid_argument("q80_screen_topk: ncols must be in 1..8");
@@ -555,26 +663,43 @@ void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8
     if (k < 1 || k > kQ80ScreenMaxCand) {
         throw std::invalid_argument("q80_screen_topk: k must be in 1..512");
     }
-    const int kc = std::min(kQ80ScreenMaxCand, std::max(k, std::max(kQ80ScreenMinCand, k_cand)));
+    const int kc = (std::min)(kQ80ScreenMaxCand, (std::max)(k, (std::max)(kQ80ScreenMinCand, k_cand)));
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const int64_t tiles = screen_tiles(n_rows);
     const uint4* wq = static_cast<const uint4*>(screen);
     const uint32_t* sc = screen_scales_u32(screen, n_rows, n_in);
     const Q81B* x = static_cast<const Q81B*>(x_q8_1);
+    const uint8_t* hb = static_cast<const uint8_t*>(head_weights);
     float2* cand = static_cast<float2*>(scratch);
+    const int mh = mapped_head ? 1 : 0;
 
     if (n_in == 2048) {
-        launch_score_cols<2048>(wq, sc, x, ncols, (int) n_rows, tiles, cand, s);
-        launch_pdl(q80_screen_topk_kernel<2048>, dim3((unsigned) ncols), dim3(512), 0, s,
-                   static_cast<const Q80B*>(head_q8_0), x, (int) n_rows, tiles, (const float2*) cand, k, kc, idx_map,
-                   out_val, out_tok);
+        launch_score_cols<2048>(wq, sc, x, ncols, (int) n_rows, tiles, idx_map, cand, s);
+        if (bp_inplace) {
+            launch_pdl(q80_screen_topk_kernel<2048, true>, dim3((unsigned) ncols), dim3(512), 0, s, hb, x,
+                       (int) n_rows, tiles, n_vocab, (const float2*) cand, k, kc, idx_map, mh, out_val, out_tok);
+        } else {
+            launch_pdl(q80_screen_topk_kernel<2048, false>, dim3((unsigned) ncols), dim3(512), 0, s, hb, x,
+                       (int) n_rows, tiles, n_vocab, (const float2*) cand, k, kc, idx_map, mh, out_val, out_tok);
+        }
     } else {
-        launch_score_cols<2560>(wq, sc, x, ncols, (int) n_rows, tiles, cand, s);
-        launch_pdl(q80_screen_topk_kernel<2560>, dim3((unsigned) ncols), dim3(512), 0, s,
-                   static_cast<const Q80B*>(head_q8_0), x, (int) n_rows, tiles, (const float2*) cand, k, kc, idx_map,
-                   out_val, out_tok);
+        launch_score_cols<2560>(wq, sc, x, ncols, (int) n_rows, tiles, idx_map, cand, s);
+        if (bp_inplace) {
+            launch_pdl(q80_screen_topk_kernel<2560, true>, dim3((unsigned) ncols), dim3(512), 0, s, hb, x,
+                       (int) n_rows, tiles, n_vocab, (const float2*) cand, k, kc, idx_map, mh, out_val, out_tok);
+        } else {
+            launch_pdl(q80_screen_topk_kernel<2560, false>, dim3((unsigned) ncols), dim3(512), 0, s, hb, x,
+                       (int) n_rows, tiles, n_vocab, (const float2*) cand, k, kc, idx_map, mh, out_val, out_tok);
+        }
     }
     check_cuda("topk");
+}
+
+void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
+                     int ncols, int k, int k_cand, const int32_t* idx_map, void* scratch, float* out_val,
+                     int32_t* out_tok, void* stream) {
+    q80_screen_topk_mapped(screen, head_q8_0, x_q8_1, n_in, n_rows, n_rows, ncols, k, k_cand, idx_map, false, false,
+                           scratch, out_val, out_tok, stream);
 }
 
 void q80_screen_argmax(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,

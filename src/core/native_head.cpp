@@ -127,6 +127,12 @@ NativeHead::~NativeHead() {
 }
 
 void NativeHead::unload() {
+    if (room_bp_host_) {
+        if (room_bp_pinned_) cudaFreeHost(room_bp_host_);
+        else std::free(room_bp_host_);
+        room_bp_host_ = nullptr;
+        room_bp_pinned_ = false;
+    }
     if (bp_hi_) cudaFree(bp_hi_);
     if (bp_scratch_) cudaFree(bp_scratch_);
     if (bp_xq_) cudaFree(bp_xq_);
@@ -373,17 +379,41 @@ bool head_mmvq_il_on() {
 }  // namespace
 
 uint8_t* NativeHead::room_base() const {
-    if (weights_ == nullptr || host_ != nullptr || shards_.empty() || bp_inplace_) return nullptr;
-    if ((type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return nullptr;   // repacked in place
+    if (weights_ == nullptr || host_ != nullptr) return nullptr;
+    if (!bp_inplace_ && shards_.empty()) return nullptr;
+    if ((type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return nullptr;   // repacked in place (non-bp)
     return (uint8_t*) weights_;
 }
 
 bool NativeHead::room_lend(std::string& err) {
     if (room_lent_) return true;
-    if (room_base() == nullptr) { err = "native head room: the head is not plain VRAM read from its file"; return false; }
+    if (room_base() == nullptr) { err = "native head room: the head is not VRAM-resident and lendable"; return false; }
     // the head's last kernels (decode, a window) are done before a prompt writes a byte into it
     if (cudaDeviceSynchronize() != cudaSuccess) { err = std::string("native head room: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     if (room_verify() && room_sum_ == 0) room_sum_ = device_sum(weights_, bytes_);
+    if (bp_inplace_ && room_bp_host_ == nullptr) {
+        void* hp = nullptr;
+        if (cudaMallocHost(&hp, bytes_) == cudaSuccess) {
+            room_bp_host_ = static_cast<uint8_t*>(hp);
+            room_bp_pinned_ = true;
+        } else {
+            (void) cudaGetLastError();
+            room_bp_host_ = static_cast<uint8_t*>(std::malloc(bytes_));
+            room_bp_pinned_ = false;
+        }
+        if (room_bp_host_ == nullptr) {
+            err = "native head room: no host RAM for bit-plane snapshot";
+            return false;
+        }
+        if (cudaMemcpy(room_bp_host_, weights_, bytes_, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            if (room_bp_pinned_) cudaFreeHost(room_bp_host_);
+            else std::free(room_bp_host_);
+            room_bp_host_ = nullptr;
+            room_bp_pinned_ = false;
+            err = std::string("native head room: bit-plane snapshot failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
     room_lent_ = true;
     return true;
 }
@@ -391,35 +421,50 @@ bool NativeHead::room_lend(std::string& err) {
 bool NativeHead::room_reclaim(std::string& err) {
     if (!room_lent_) return true;
     const auto t0 = std::chrono::steady_clock::now();
-    try {
-        const strata::GgufModel model(shards_);
-        size_t at = 0;
-        const strata::TensorInfo* tensor = model.find("output.weight", &at);
-        const strata::GgufFile& gguf = model.shard(at);
-        if (tensor == nullptr || (int) tensor->type != type_) { err = "native head room: output.weight changed in the model file"; return false; }
-        bool direct = false;
-#if defined(_WIN32)
-        direct = upload_direct(weights_, gguf.path(), gguf.data_start() + tensor->offset, bytes_);   // unbuffered: no page cache filled
-#endif
-        if (!direct && cudaMemcpy(weights_, gguf.tensor_data(*tensor), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = std::string("native head room: the head's reload failed: ") + cudaGetErrorString(cudaGetLastError());
+    if (bp_inplace_) {
+        if (room_bp_host_ == nullptr) {
+            err = "native head room: missing bit-plane host snapshot";
             return false;
         }
-    } catch (const std::exception& e) {
-        err = std::string("native head room: ") + e.what();
-        return false;
-    }
-    if (cudaDeviceSynchronize() != cudaSuccess) { err = std::string("native head room: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-    if (bp_hi_ != nullptr) {
+        if (cudaMemcpy(weights_, room_bp_host_, bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = std::string("native head room: bit-plane restore failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            err = std::string("native head room: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    } else {
         try {
-            strata::kernels::q80_bp_pack_hi(weights_, bp_hi_, n_in_, n_out_, nullptr);
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                err = std::string("native head room: bit-plane repack failed: ") + cudaGetErrorString(cudaGetLastError());
+            const strata::GgufModel model(shards_);
+            size_t at = 0;
+            const strata::TensorInfo* tensor = model.find("output.weight", &at);
+            const strata::GgufFile& gguf = model.shard(at);
+            if (tensor == nullptr || (int) tensor->type != type_) { err = "native head room: output.weight changed in the model file"; return false; }
+            bool direct = false;
+#if defined(_WIN32)
+            direct = upload_direct(weights_, gguf.path(), gguf.data_start() + tensor->offset, bytes_);   // unbuffered: no page cache filled
+#endif
+            if (!direct && cudaMemcpy(weights_, gguf.tensor_data(*tensor), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = std::string("native head room: the head's reload failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
         } catch (const std::exception& e) {
-            err = std::string("native head room: bit-plane repack failed: ") + e.what();
+            err = std::string("native head room: ") + e.what();
             return false;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) { err = std::string("native head room: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        if (bp_hi_ != nullptr) {
+            try {
+                strata::kernels::q80_bp_pack_hi(weights_, bp_hi_, n_in_, n_out_, nullptr);
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    err = std::string("native head room: bit-plane repack failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            } catch (const std::exception& e) {
+                err = std::string("native head room: bit-plane repack failed: ") + e.what();
+                return false;
+            }
         }
     }
     room_lent_ = false;
@@ -508,6 +553,7 @@ bool NativeHead::enable_bitplane_inplace(std::string& err) {
         return false;
     }
     bp_inplace_ = true;
+    room_sum_ = 0;   // bytes in weights_ changed from raw Q8_0 to 4+2+2 bit-planes
     bp_vram_bytes_ = (uint64_t) sc_b + (uint64_t) xq_b;
     std::fprintf(stderr,
                  "strata: native head: Q8_0 bit-plane repacked IN PLACE (N=%d, V=%d, 0 extra weight VRAM, %.1f MiB scratch)\n",

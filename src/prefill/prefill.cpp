@@ -8,6 +8,7 @@
 #include "strata/prefill/loan_rules.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
+#include "strata/core/tap_plan.hpp"
 #include "strata/kernels/dflash2.hpp"
 #endif
 #include "strata/prefill/warm_policy.hpp"
@@ -1551,13 +1552,19 @@ Prefill::~Prefill() {
     release();
 }
 
-bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err) {
+bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input) {
 #if defined(STRATA_HAVE_DFLASH2)
     tap_layers_ = layers;
     tap_cap_ = cap_rows;
+    tap_block_ = block_input;
     if (tap_dev_ != nullptr) return true;
+    const auto style = block_input ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
     size_t mine = 0;   // a layer split's stage keeps the taps of the layers it runs (the others arrive from the other stages)
-    for (int l : layers) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_)) ++mine;
+    for (int r : layers) {
+        if (r < 0) continue;
+        const int l = strata::core::tap_plan::layer_of(r, style);
+        if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_)) ++mine;
+    }
     if (mine == 0) return true;
     if (cudaMalloc((void**) &tap_dev_, (size_t) cap_rows * mine * (size_t) n_embd * 4) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -1567,7 +1574,7 @@ bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int
     }
     return true;
 #else
-    (void) layers; (void) cap_rows; (void) n_embd;
+    (void) layers; (void) cap_rows; (void) n_embd; (void) block_input;
     err = "no DFlash2 in this build";
     return false;
 #endif
@@ -3916,7 +3923,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // the taps of the layers THIS stage runs (the whole model without a split), at [row][its taps][n_embd]; on a split the callback of each stage
     // gets its own share and the engine lands them on the drafter's card
     tap_local_.clear();
-    for (int l : tap_layers_) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_) && l < g.n_layers - 1) tap_local_.push_back(l);
+    {
+        const auto style = tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
+        const int le_lim = stage_le_ < 0 ? (int) g.n_layers : (int) stage_le_;
+        tap_local_ = strata::core::tap_plan::stage_layers(tap_layers_, style, (int) stage_lb_, le_lim, (int) g.n_layers);
+    }
     if (!tap_local_.empty()) {
         if (tap_dev_ == nullptr &&
             cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_local_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
@@ -4809,6 +4820,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);
                 }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2 block-input tap: m.mixed before attention
+                    strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
+                                                  (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, m.cs);
+#endif
                 m.gemm.invalidate_act_cache();
 
                 if (wd_q8.data) core::NativeDense::hc_bf16_release(m.cs, 0, 0);
@@ -7044,7 +7060,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
 #if defined(STRATA_HAVE_DFLASH2)
-                if (half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
+                if (half == 1 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_local_.size() * N, N,
                                                   (int) HC, (int) tap_rows, m.cs);
 #endif
@@ -8994,17 +9010,20 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     // each sub-chunk's tapped rows (positions >= tap_first_) go to their place in the staging, and the super-chunk's rows are handed to
     // on_taps, in position order, once all its layers are done
     std::vector<int> tap_slot;
+    std::vector<int> lm_taps;
     const bool tap_on = !tap_layers_.empty() && on_taps && segs.size() == 1 && LB == 0 && LE == L && tap_cap_ > 0;
     if (tap_on) {
-        if (tap_dev_ == nullptr &&
-            cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
+        const auto style = tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
+        lm_taps = strata::core::tap_plan::stage_layers(tap_layers_, style, 0, (int) g.n_layers, (int) g.n_layers);
+        if (tap_dev_ == nullptr && !lm_taps.empty() &&
+            cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * lm_taps.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
             (void) cudaGetLastError();
             tap_dev_ = nullptr;
             err = "prefill: the DFlash2 tap staging does not fit in VRAM";
             return false;
         }
         tap_slot.assign((size_t) g.n_layers, -1);
-        for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot[(size_t) tap_layers_[i]] = (int) i;
+        for (size_t i = 0; i < lm_taps.size(); ++i) tap_slot[(size_t) lm_taps[i]] = (int) i;
     } else if (!tap_layers_.empty()) {
         err = "prefill (layer-major): the DFlash2 taps are not supported for this read";
         return false;
@@ -9143,12 +9162,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (strata::kernels::cvec().covers(l - 1))
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
 #if defined(STRATA_HAVE_DFLASH2)
-                    if (tap_on && tap_slot[(size_t) (l - 1)] >= 0) {   // layer l - 1 is complete: its tapped rows of this sub-chunk, mean of the streams
-                        const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));
+                    if (tap_on && !tap_block_ && tap_slot[(size_t) (l - 1)] >= 0) {   // layer l - 1 is complete: its tapped rows of this sub-chunk, mean of the streams
+                        const int64_t lo = (std::min)(T, (std::max)((int64_t) 0, tap_s0 - t0));
                         if (lo < T)
                             strata::kernels::df2_tap_rows(m.R + lo * D,
-                                                          tap_dev_ + (size_t) (t0 + lo - tap_s0) * tap_layers_.size() * (size_t) N + (size_t) tap_slot[(size_t) (l - 1)] * (size_t) N,
-                                                          (int64_t) tap_layers_.size() * N, N, (int) HC, (int) (T - lo), cs);
+                                                          tap_dev_ + (size_t) (t0 + lo - tap_s0) * lm_taps.size() * (size_t) N + (size_t) tap_slot[(size_t) (l - 1)] * (size_t) N,
+                                                          (int64_t) lm_taps.size() * N, N, (int) HC, (int) (T - lo), cs);
                     }
 #endif
                 }
@@ -9343,6 +9362,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     } else if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                   m.mixed_bf_lo);
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (half == 0 && tap_on && tap_block_ && tap_slot[(size_t) l] >= 0) {   // DFlash2 block-input tap: m.mixed before attention
+                        const int64_t lo = (std::min)(T, (std::max)((int64_t) 0, tap_s0 - t0));
+                        if (lo < T)
+                            strata::kernels::df2_tap_rows(m.mixed + (size_t) lo * N,
+                                                          tap_dev_ + (size_t) (t0 + lo - tap_s0) * lm_taps.size() * (size_t) N + (size_t) tap_slot[(size_t) l] * (size_t) N,
+                                                          (int64_t) lm_taps.size() * N, N, 1, (int) (T - lo), cs);
+                    }
+#endif
                     m.gemm.invalidate_act_cache();
                     if (wd_q8.data) core::NativeDense::hc_bf16_release(cs, 0, 0);
                     if (wu_q8.data) core::NativeDense::hc_bf16_release(cs, 1, 0);

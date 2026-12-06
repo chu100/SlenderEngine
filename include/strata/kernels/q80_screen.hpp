@@ -35,15 +35,30 @@ size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols);
 /// Packs a GGML Q8_0 [n_rows, n_in] weight matrix into the 2-bit proxy buffer `screen` (sized by q80_screen_bytes).
 void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* screen, void* stream);
 
+/// Packs rows `[row0, row0 + n_pack)` of a mapped table of `n_rows_total` entries into `screen`, reading target row
+/// `wr = idx_map ? idx_map[row] : row` directly from `head_weights` (shape `[n_vocab, n_in]`, either standard GGML Q8_0
+/// when `!bp_inplace` or 4+2+2 in-place bit-plane layout when `bp_inplace`). Entries with `wr < 0 || wr >= n_vocab`
+/// (e.g. unused dynamic OOV slots) are zeroed and masked to -inf in Stage 1.
+void q80_screen_pack_mapped(const void* head_weights, const int32_t* idx_map, int64_t row0, int64_t n_pack,
+                            int64_t n_rows_total, int n_in, int64_t n_vocab, bool bp_inplace, void* screen,
+                            void* stream);
+
 /// Two-stage screened top-K over `ncols` (1..8) contiguous Q8_1 activation columns of width `n_in`.
 ///   - `k`: number of exact top rows returned per column (1 <= k <= k_cand).
 ///   - `k_cand`: candidate budget rescored with exact Q8_0 arithmetic (clamped to [max(k, kQ80ScreenMinCand), kQ80ScreenMaxCand]).
-///   - `idx_map`: optional device array [n_rows] mapping row index -> vocab token ID (nullptr = identity).
+///   - `idx_map`: optional device array [n_rows] mapping row index -> vocab token ID (nullptr = identity; negative = masked/unused).
 ///   - `out_val`: optional device array [ncols][k] receiving exact Q8_0 logits (descending, ties to lower row index).
 ///   - `out_tok`: device array [ncols][k] receiving token IDs (mapped via `idx_map` when non-null).
 void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
                      int ncols, int k, int k_cand, const int32_t* idx_map, void* scratch, float* out_val,
                      int32_t* out_tok, void* stream);
+
+/// Extended two-stage screened top-K supporting direct rescore from the full target head (`mapped_head == true`,
+/// reading row `idx_map ? idx_map[r] : r` of `head_weights` with `n_vocab` rows, ZERO gathered draft head copy) and
+/// 4+2+2 in-place bit-plane weights (`bp_inplace == true`, strictly 0-ULP bitwise identical to native_q8_0_mmvq).
+void q80_screen_topk_mapped(const void* screen, const void* head_weights, const void* x_q8_1, int n_in, int64_t n_rows,
+                            int64_t n_vocab, int ncols, int k, int k_cand, const int32_t* idx_map, bool bp_inplace,
+                            bool mapped_head, void* scratch, float* out_val, int32_t* out_tok, void* stream);
 
 /// Convenience argmax (top-1) wrapper over `ncols` (1..8) Q8_1 activation columns.
 /// `out_tok` receives [ncols] exact argmax row indices; `out_val` (optional) receives [ncols] exact Q8_0 logits.

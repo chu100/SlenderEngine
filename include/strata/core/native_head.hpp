@@ -54,10 +54,10 @@ public:
     /// Bytes of one vocabulary row.
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
 
-    /// STRATA_DF2_ROOM_HEAD (serve, opt-in, fork): the weights lent IN PLACE to a long prompt's buffers.  A prompt's chunk passes never read the
-    /// output head (decode, the verify windows and the drafters do, after the prompt), so room_lend() only marks the bytes as the prompt's
-    /// (run() refuses meanwhile) and room_reclaim() reads output.weight from the model file again into the same address: the captured graphs
-    /// that hold the pointer stay valid, and no RAM keeps a copy.  Not for a head on the host or a layout repacked in place.
+    /// STRATA_DF2_ROOM_HEAD / STRATA_MTP_ROOM_HEAD: the weights lent IN PLACE to a long prompt's buffers.  A prompt's chunk passes never read the
+    /// output head (decode, the verify windows and the drafters do, after the prompt), so room_lend() marks the bytes as the prompt's (taking a
+    /// one-shot pinned host snapshot when `bp_inplace_` is active; run() refuses meanwhile) and room_reclaim() restores the exact bytes at the same
+    /// address (pinned H2D when `bp_inplace_`, else re-reading output.weight from the model file) so all captured graphs stay valid.
     uint8_t* room_base() const;
     bool room_lend(std::string& err);
     bool room_reclaim(std::string& err);
@@ -80,6 +80,8 @@ private:
     std::vector<std::string> shards_;   ///< load's shards (room_reclaim reads the tensor again)
     bool room_lent_ = false;
     uint64_t room_sum_ = 0;             ///< STRATA_DF2_ROOM_VERIFY=1: the weights' checksum before the first lend
+    uint8_t* room_bp_host_ = nullptr;   ///< one-shot host snapshot of in-place bit-plane weights for room_lend/room_reclaim
+    bool room_bp_pinned_ = false;
 };
 
 /// Plan v0.3 P6: `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row

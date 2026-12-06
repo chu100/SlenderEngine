@@ -56,6 +56,7 @@
 #include "strata/core/session.hpp"
 namespace strata::core { void session_set_skip_single_token_scratch(bool skip); }
 #include "strata/core/shared_kv_pool.hpp"
+#include "strata/core/tap_plan.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -1149,7 +1150,7 @@ struct Options {
     std::string mtp_draft_vocab;
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
-    std::string draft, draft_model;
+    std::string draft, draft_model, draft_tap;
     /// --draft-fallback mtp|none (with --draft dflash2): none = the MTP layer is NOT loaded, DFlash2 is the only drafter (the draft vocabulary still comes
     /// from <mtp>/draft_vocab.bin).  A DFlash2 that cannot start then ends the start with an error: nothing drafts instead.  A per-run choice, not a per-round one.
     /// Unset: `--draft dflash2` means none (the owner's order: the DFlash2 and the MTP layer are never loaded together unless asked); `--draft auto` needs both.
@@ -3509,14 +3510,11 @@ static void apply_fork_defaults(int argc, char** argv) {
             if (i + 1 < argc && std::strcmp(argv[i], "--mtp") == 0) mtp = true;
             if (i + 1 < argc && std::strcmp(argv[i], "--batch") == 0) batch = std::atoi(argv[i + 1]) > 0;
         }
-#if defined(_WIN32)
         if (serve && df2) {
             def("STRATA_DF2_ROOM_MIN", "4096");
             def("STRATA_DF2_ROOM_CHUNK", "1");
             def("STRATA_DF2_ROOM_HEAD", "1");
-        } else
-#endif
-        if (serve && mtp && !batch && !df2) {
+        } else if (serve && mtp && !batch && !df2) {
             const bool by_hand = std::getenv("STRATA_MTP_ROOM_MIN") != nullptr;
             def("STRATA_MTP_ROOM_MIN", "4096");
             def("STRATA_MTP_ROOM_CHUNK", "1");
@@ -4034,6 +4032,14 @@ int main(int argc, char** argv) {
         else if (a == "--draft-mtp-spec") { o.draft_mtp_spec = std::max(2, std::atoi(next("--draft-mtp-spec"))); o.draft_mtp_spec_set = true; }
         else if (a == "--draft-mtp-min-p") o.draft_mtp_min_p = std::clamp(std::atof(next("--draft-mtp-min-p")), 0.0, 1.0);
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-tap") {
+            o.draft_tap = next("--draft-tap");
+            strata::core::tap_plan::Style st{};
+            if (!strata::core::tap_plan::parse_style(o.draft_tap.c_str(), &st)) {
+                std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
+                std::exit(2);
+            }
+        }
         else if (a == "--draft-fallback") {
             o.draft_fallback = next("--draft-fallback");
             if (o.draft_fallback != "mtp" && o.draft_fallback != "none") {
@@ -12413,7 +12419,10 @@ int main(int argc, char** argv) {
                             pr_head_on = true;
                             heads = native_head.weight_bytes();
 #if defined(STRATA_HAVE_DFLASH2)
-                            if (!pr_mtp) df2.set_room_head(true);
+                            if (!pr_mtp) {
+                                df2.set_room_head(true);
+                                df2.set_room_screen(true);
+                            }
 #endif
                             if (FILE* vf = pr_mtp ? nullptr : std::fopen(df2_vocab_path().c_str(), "rb")) {   // the DFlash2 draft head's rows
                                 std::fseek(vf, 0, SEEK_END);
@@ -12440,7 +12449,10 @@ int main(int argc, char** argv) {
                         pr_chunk_max = 0;
                         pr_head_on = false;
 #if defined(STRATA_HAVE_DFLASH2)
-                        if (!pr_mtp) df2.set_room_head(false);
+                        if (!pr_mtp) {
+                            df2.set_room_head(false);
+                            df2.set_room_screen(false);
+                        }
 #endif
                         const int64_t cur_ring = strata::prefill::Prefill::ring_slots_for(o.prefill_chunk);
                         if (pr_mtp && cur_ring >= 64) {
@@ -12897,7 +12909,11 @@ int main(int argc, char** argv) {
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers());   // (stage 0 gets its taps below, as on one card)
+                if (use_df2 && st > 0) {
+                    strata::core::tap_plan::Style ts = df2.is_causal() ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
+                    if (!o.draft_tap.empty()) (void) strata::core::tap_plan::parse_style(o.draft_tap.c_str(), &ts);
+                    stage_ver(st).set_taps(df2.tap_layers(), ts == strata::core::tap_plan::Style::BlockInput);
+                }
                 if (batch_df2 && st > 0) stage_ver(st).set_batch_taps(true);
 #endif
                 if (overlap)
@@ -13041,8 +13057,16 @@ int main(int argc, char** argv) {
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (o.batch > 0 || batch_mtp) ver.set_batch_graph_limit(64);   // cap batch graph cache (LRU) to bound VRAM across active slot subsets
+        const bool df2_block_in = [&]() {
+            strata::core::tap_plan::Style ts = strata::core::tap_plan::Style::Output;
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+            if (use_df2 && df2.is_causal()) ts = strata::core::tap_plan::Style::BlockInput;
+#endif
+            if (!o.draft_tap.empty()) (void) strata::core::tap_plan::parse_style(o.draft_tap.c_str(), &ts);
+            return ts == strata::core::tap_plan::Style::BlockInput;
+        }();
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2) ver.set_taps(df2.tap_layers(), df2_block_in);
         if (batch_df2) ver.set_batch_taps(true);
 #endif
         ver.set_pcie_frac_hint(o.pcie_frac);
@@ -13079,11 +13103,9 @@ int main(int argc, char** argv) {
             dland.reached.assign((size_t) n_stages, 0);
             for (int k = 0; k < n_stages; ++k) {
                 const int64_t lb = k == 0 ? 0 : split_at[(size_t) k - 1], le = k + 1 < n_stages ? split_at[(size_t) k] : nl;
-                for (int l : df2.tap_layers()) {
-                    if (l < 0 || l >= nl - 1) continue;
-                    if (l < lb) ++dland.slot0[(size_t) k];
-                    else if (l < le) ++dland.nt[(size_t) k];
-                }
+                const auto style = df2_block_in ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
+                dland.slot0[(size_t) k] = strata::core::tap_plan::slot0(df2.tap_layers(), style, (int) lb, (int) nl);
+                dland.nt[(size_t) k] = (int) strata::core::tap_plan::stage_layers(df2.tap_layers(), style, (int) lb, (int) le, (int) nl).size();
             }
             const strata::core::OnDevice on_d(df2.device());
             dland.dev_id = df2.device();
@@ -13098,7 +13120,7 @@ int main(int argc, char** argv) {
                 if (dland.nt[(size_t) k] == 0) continue;
                 const strata::core::OnDevice on_s(k == 0 ? 0 : stages[(size_t) k - 1]->dev);
                 if (cudaStreamCreateWithFlags(&dland.cs[(size_t) k], cudaStreamNonBlocking) != cudaSuccess) { why = "the prompt tap copy stream"; return false; }
-                if (!df2_stage_prefill(k).reserve_taps(df2.tap_layers(), 2048, g.n_embd, why)) return false;
+                if (!df2_stage_prefill(k).reserve_taps(df2.tap_layers(), 2048, g.n_embd, why, df2_block_in)) return false;
             }
             return true;
         };
@@ -13133,7 +13155,7 @@ int main(int argc, char** argv) {
             dland.first = first;
             dland.flushed = -1;
             for (auto& r : dland.reached) r = -1;
-            for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048);
+            for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048, df2_block_in);
         };
 #endif
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
@@ -13147,7 +13169,7 @@ int main(int argc, char** argv) {
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
             else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
-                     !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not))) {
+                     !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not, df2_block_in))) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
             }
             if (!why_not.empty()) {
@@ -18179,15 +18201,25 @@ int main(int argc, char** argv) {
                 const int64_t rows = room_rows;
                 if (was_open && hand && room_rows > 0) {
                     const size_t w = df2.tap_layers().size() * (size_t) g.n_embd;
-                    float* dt = nullptr;
-                    if (cudaMalloc((void**) &dt, (size_t) room_rows * w * 4) != cudaSuccess) {
-                        (void) cudaGetLastError();
-                        e = "STRATA_DF2_ROOM_MIN: no VRAM for the held tap rows";
-                        return false;
+                    float* dt = sp.tap_dev();
+                    int64_t cap = dt != nullptr ? sp.tap_cap() : 0;
+                    bool owned_dt = false;
+                    if (dt == nullptr || cap <= 0) {
+                        cap = (std::min)(room_rows, (int64_t) 256);
+                        if (cudaMalloc((void**) &dt, (size_t) cap * w * 4) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            e = "STRATA_DF2_ROOM_MIN: no VRAM for the held tap rows";
+                            return false;
+                        }
+                        owned_dt = true;
                     }
-                    const bool ok = cudaMemcpy(dt, room_taps.data(), (size_t) room_rows * w * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
-                                    df2.context(dt, room_rows, room_pos0, e);
-                    cudaFree(dt);
+                    bool ok = true;
+                    for (int64_t off = 0; ok && off < room_rows; off += cap) {
+                        const int64_t chunk = (std::min)(cap, room_rows - off);
+                        ok = cudaMemcpy(dt, room_taps.data() + (size_t) off * w, (size_t) chunk * w * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                             df2.context(dt, chunk, room_pos0 + off, e);
+                    }
+                    if (owned_dt) cudaFree(dt);
                     if (!ok) { if (e.empty()) e = "STRATA_DF2_ROOM_MIN: the held tap rows' copy back failed"; return false; }
                 }
                 room_taps.clear();
@@ -18887,8 +18919,12 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: DFlash2: %lld context rows of the window are not the drafter's to give (a conversation it has no log of: edited, "
                                          "from a session file, or its log was evicted): it drafts poorly for the first rounds (the answers are the same)\n",
                                  (long long) std::max<int64_t>(df2.last_missing, 1));
-                if (multi_gpu) df2_stage_prompt_taps_begin(std::max<int64_t>(0, n - 2047));
-                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048);
+                if (df2.head_screen_mapped()) {
+                    if (o.batch <= 0) df2.reset_context_tokens();
+                    if (!idv.empty()) df2.note_context_tokens(idv.data(), (int) idv.size());
+                }
+                if (multi_gpu) df2_stage_prompt_taps_begin((std::max)((int64_t) 0, n - 2047));
+                else sp.set_taps(df2.tap_layers(), (std::max)((int64_t) 0, n - 2047), 2048, df2_block_in);
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
@@ -19414,14 +19450,15 @@ int main(int argc, char** argv) {
                         }
                         const strata::core::OnDevice on(p.dev);
                         const int32_t first = p.first;   // the auto chunk's loan: the largest the loan-only layouts take
-                        // the lenders' regions, largest first: the output head (STRATA_DF2_ROOM_HEAD, when lent), the pack, the draft head
-                        void* rooms[3] = {};
-                        uint64_t room_b[3] = {};
+                        // the lenders' regions, largest first: the output head (STRATA_DF2_ROOM_HEAD, when lent), the pack, the draft head, the 2-bit screen
+                        void* rooms[4] = {};
+                        uint64_t room_b[4] = {};
                         int nr = 0;
                         if (native_head.room_lent()) { rooms[nr] = native_head.room_base(); room_b[nr++] = native_head.weight_bytes(); }
                         rooms[nr] = pr_base; room_b[nr++] = pr_bytes;
 #if defined(STRATA_HAVE_DFLASH2)
                         if (!pr_mtp && pr_head_on && df2.dhead_room_base() != nullptr) { rooms[nr] = df2.dhead_room_base(); room_b[nr++] = df2.dhead_room_bytes(); }
+                        if (!pr_mtp && pr_head_on && df2.screen_room_base() != nullptr) { rooms[nr] = df2.screen_room_base(); room_b[nr++] = df2.screen_room_bytes(); }
 #endif
                         // the start-up sum is an estimate (a buffer cannot straddle regions): a chunk that does not fit steps down
                         int64_t tail_r = lr::segment_tail(tokens, want_r, floor_t);
@@ -22736,9 +22773,15 @@ int main(int argc, char** argv) {
             };
         }
 #if defined(STRATA_HAVE_DFLASH2)
+        const bool cli_df2_block_in = [&]() {
+            strata::core::tap_plan::Style ts = (use_df2 && df2.is_causal()) ? strata::core::tap_plan::Style::BlockInput
+                                                                            : strata::core::tap_plan::Style::Output;
+            if (!o.draft_tap.empty()) (void) strata::core::tap_plan::parse_style(o.draft_tap.c_str(), &ts);
+            return ts == strata::core::tap_plan::Style::BlockInput;
+        }();
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            prefill.set_taps(df2.tap_layers(), (std::max)((int64_t) 0, n_prompt - 2047), 2048, cli_df2_block_in);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
         }
 #endif
@@ -23140,7 +23183,12 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) {
+            strata::core::tap_plan::Style ts = df2.is_causal() ? strata::core::tap_plan::Style::BlockInput
+                                                               : strata::core::tap_plan::Style::Output;
+            if (!o.draft_tap.empty()) (void) strata::core::tap_plan::parse_style(o.draft_tap.c_str(), &ts);
+            ver.set_taps(df2.tap_layers(), ts == strata::core::tap_plan::Style::BlockInput);
+        }
 #endif
         ver.set_pcie_frac_hint(o.pcie_frac);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
@@ -23185,6 +23233,13 @@ int main(int argc, char** argv) {
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
                                  "to the CPU). The MTP drafts instead.\n", err.c_str());
             use_df2 = false;
+        }
+        if (use_df2 && df2.head_screen_mapped()) {
+            df2.reset_context_tokens();
+            if (!o.tokens.empty()) {
+                std::vector<int32_t> prompt32(o.tokens.begin(), o.tokens.end());
+                df2.note_context_tokens(prompt32.data(), (int) prompt32.size());
+            }
         }
         if (use_df2) df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
         if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {

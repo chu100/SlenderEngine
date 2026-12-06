@@ -183,8 +183,17 @@ public:
     void set_room_head(bool on) { room_head_ = on; }
     uint8_t* dhead_room_base() const { return (head_is_dhead_ && !dhead_shared_ && dhead_ != nullptr && dhead_bytes_ > 0) ? dhead_ : nullptr; }
     uint64_t dhead_room_bytes() const { return dhead_room_base() != nullptr ? dhead_bytes_ : 0; }
+    /// The owned 2-bit proxy screen buffer may also be lent IN PLACE during prefill (`room_lend` snapshots it once into pinned host RAM,
+    /// `room_reclaim` restores the exact bytes at the same address so captured round graphs remain valid).
+    void set_room_screen(bool on) { room_screen_ = on; }
+    uint8_t* screen_room_base() const { return (!screen_shared_ && !blob_shared_ && screen_ != nullptr && screen_bytes_ > 0) ? static_cast<uint8_t*>(screen_) : nullptr; }
+    uint64_t screen_room_bytes() const { return screen_room_base() != nullptr ? screen_bytes_ : 0; }
     double ms_room_reclaim = 0;
     int64_t n_room_lends = 0;
+
+    /// Dynamic OOV draft vocab (mapped 65K+512 2-bit screen): seed/append context tokens outside the base draft vocabulary.
+    void reset_context_tokens();
+    void note_context_tokens(const int32_t* toks, int n);
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -196,6 +205,8 @@ public:
     int n_ff() const { return I_; }
     bool is_causal() const { return causal_; }
     bool head_screened() const { return screen_ != nullptr; }
+    bool head_screen_mapped() const { return screen_ != nullptr && screen_mapped_; }
+    bool kv_ring_fp16() const { return kv_fp16_; }
     int screen_k() const { return screen_k_; }
     int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
     const std::vector<int>& tap_layers() const { return taps_; }
@@ -223,7 +234,13 @@ private:
     bool load_gguf(const std::string& path, std::string& err);
     bool validate_shape(std::string& err) const;
     void init_screen();
+    bool head_bp_inplace() const;
+    void flush_dynamic_vocab(cudaStream_t cs);
     bool alloc(std::string& err);
+    struct CtxBatch;
+    CtxBatch* ctx_batch_ = nullptr;
+    bool ensure_ctx_batch(std::string& err);
+    void free_ctx_batch();
     struct Prof;
     Prof* prof_ = nullptr;
     void stamp(const char* name);
@@ -237,11 +254,17 @@ private:
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     uint64_t blob_bytes_ = 0, dhead_bytes_ = 0;      ///< sizes of blob_ and the owned dhead_ (park / unpark)
-    uint8_t* h_blob_ = nullptr;     ///< host copies while parked (malloc; pageable) (kept after the first park: the weights never change)
+    uint8_t* h_blob_ = nullptr;     ///< one-shot host copies (pinned cudaMallocHost with malloc fallback) for room_lend / park
     uint8_t* h_dhead_ = nullptr;
+    uint8_t* h_screen_ = nullptr;
+    bool h_blob_pinned_ = false;
+    bool h_dhead_pinned_ = false;
+    bool h_screen_pinned_ = false;
+    bool h_screen_dirty_ = true;
     bool parked_ = false, head_is_dhead_ = false;
     bool room_lent_ = false;        ///< room_lend: the pack's bytes are the prompt path's ring until room_reclaim
     bool room_head_ = false;        ///< set_room_head: the owned draft head is lent too
+    bool room_screen_ = true;       ///< set_room_screen: the owned 2-bit screen buffer is backed up / restored with room_lend / room_reclaim
     uint8_t* last_blob_ = nullptr;  ///< the addresses the round graphs were captured with (park: recapture only when they move)
     uint8_t* last_dhead_ = nullptr;
     float* landing_ = nullptr;
@@ -259,23 +282,36 @@ private:
 
     // target pieces
     EmbedFn embed_;
+    const NativeHead* native_head_ = nullptr;
     const void* head_w_ = nullptr;
     int head_type_ = -1;
+    int64_t head_n_vocab_ = 0;
     int64_t n_dvocab_ = 0;
+    int64_t n_dvocab_base_ = 0;
+    int64_t n_dvocab_cap_ = 0;
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
     bool bound_ = false;
+    bool head_bp_captured_ = false; ///< NativeHead::bitplane_inplace() value baked into exec_[] graphs
 
     // 2-bit proxy head screener (kernels/q80_screen.hpp, Q8_0 head only)
+    static constexpr int kMaxDynamicVocab = 512;
     void* screen_ = nullptr;        ///< 2-bit proxy weights + scales (owned unless screen_shared_)
     void* screen_scr_ = nullptr;    ///< Stage 1 -> Stage 2 candidate scratch [ndraft * tiles * 8 * float2]
     void* last_screen_ = nullptr;   ///< address captured in round graphs (park/unpark recapture check)
     uint64_t screen_bytes_ = 0;
     bool screen_shared_ = false;
     bool screen_was_on_ = false;
+    bool screen_mapped_ = false;    ///< true: Stage-2 rescores directly from full target head (head_w_, head_n_vocab_ rows; zero dhead_ copy)
     int screen_k_ = 256;            ///< STRATA_DF2_SCREEN_K (default 256, 32..512)
+    std::vector<int32_t> dvocab_host_;
+    std::vector<uint8_t> in_base_vocab_;
+    std::vector<uint8_t> in_dyn_vocab_;
+    std::vector<int32_t> dyn_oov_tokens_;
+    std::vector<int32_t> dyn_pending_;
+    int64_t dyn_flushed_ = 0;
 
     // device buffers
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
@@ -283,7 +319,8 @@ private:
     int32_t* m_meta_ = nullptr;
     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
     float* hp_out_ = nullptr;
-    float *kring_[8] = {}, *vring_[8] = {};
+    void *kring_[8] = {}, *vring_[8] = {};
+    bool kv_fp16_ = true;           ///< default ON (opt-out STRATA_DF2_KV_F32=1): FP16 private KV ring (halves KV ring VRAM)
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128
     double* rope_inv_ = nullptr;   ///< theta^(-2 i / 128), once
     cudaEvent_t ev_hs_[2] = {};     ///< the selector's projection runs beside the head
