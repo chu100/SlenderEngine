@@ -1414,58 +1414,76 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_32_kernel(const float* __rest
 }
 
 template <bool NORM, bool SPLIT = false, int NP = 3, int NTL = 1>
-__global__ void __launch_bounds__(tc48::GTC_CW * 32, 1)
+__global__ void __launch_bounds__((tc48::GTC_CW / NTL) * 32, (SPLIT && NTL == 2) ? 2 : 1)
 gdn_tc_scan_32_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
                       const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
                       const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T,
                       const float* __restrict__ zg = nullptr, const float* __restrict__ gamma = nullptr, float eps = 0.0f,
                       uint16_t* __restrict__ y16 = nullptr, int64_t ld16 = 0, bool state_bf16 = false) {
     constexpr int HV_T = 32, C_T = 8192;
-    constexpr int GTC_KP = tc48::GTC_KP, GTC_VP = tc48::GTC_VP, GTC_PP = tc48::GTC_PP, GTC_CW = tc48::GTC_CW;
+    constexpr int GTC_KP = tc48::GTC_KP, GTC_VP = tc48::GTC_VP, GTC_VP_HALF = tc48::GTC_VP_HALF;
+    constexpr int GTC_PP = tc48::GTC_PP, GTC_CW = tc48::GTC_CW;
     static_assert(!NORM || SPLIT, "gdn_tc_scan_32_kernel: the fused output norm is implemented for the split plan");
     static_assert(!NORM || NTL == 1, "gdn_tc_scan_32_kernel: the fused output norm needs a whole head in a block");
     static_assert(GTC_CW % NTL == 0, "gdn_tc_scan_32_kernel: tiles of whole warps");
+    constexpr bool COMPACT = SPLIT && (NTL == 2);
     constexpr int NT = (GTC_CW / NTL) * 32;
+    constexpr int NB_KQ = COMPACT ? 1 : 2;
+    constexpr int NV = SPLIT ? 1 : 2;
+    constexpr int VP = COMPACT ? GTC_VP_HALF : GTC_VP;
     extern __shared__ __align__(16) unsigned char gtc_sm[];
     uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);
-    uint16_t* kl = kh + 2 * GCH * GTC_KP;
-    uint16_t* qh = kl + 2 * GCH * GTC_KP;
-    uint16_t* ql = qh + 2 * GCH * GTC_KP;
-    constexpr int NV = SPLIT ? 1 : 2;
-    float* sv = reinterpret_cast<float*>(ql + 2 * GCH * GTC_KP);
-    uint16_t* th = reinterpret_cast<uint16_t*>(sv + NV * GCH * GTC_VP);
+    uint16_t* kl = kh + NB_KQ * GCH * GTC_KP;
+    uint16_t* qh = kl + NB_KQ * GCH * GTC_KP;
+    uint16_t* ql = qh + NB_KQ * GCH * GTC_KP;
+    float* sv = reinterpret_cast<float*>(ql + NB_KQ * GCH * GTC_KP);
+    uint16_t* th = COMPACT ? qh : reinterpret_cast<uint16_t*>(sv + NV * GCH * VP);
     uint16_t* tl = th + NV * GCH * GTC_PP;
     uint16_t* ph = tl + NV * GCH * GTC_PP;
     uint16_t* pl = ph + NV * GCH * GTC_PP;
-    float4* sc = reinterpret_cast<float4*>(pl + NV * GCH * GTC_PP);
-    float* ste = reinterpret_cast<float*>(sc + 2 * GCH);
-    float* rss = ste + 2;
+    float4* sc = COMPACT ? reinterpret_cast<float4*>(sv + NV * GCH * VP)
+                         : reinterpret_cast<float4*>(pl + NV * GCH * GTC_PP);
+    float* ste = reinterpret_cast<float*>(sc + NB_KQ * GCH);
+    float* rss = COMPACT ? nullptr : (ste + 2);
     const int vh = blockIdx.x / NTL, qhd = vh % HK, cb = (blockIdx.x % NTL) * (S / NTL);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const size_t rs = (size_t) HV_T * S;
+    // parts: bit 0 = k hi/lo + scalars (bk); bit 1 = q hi/lo + ste (bk); bit 2 = v (bv); bit 3 = T hi/lo + P hi/lo (bv).
     auto stage = [&](int ch, int b, int parts) {
         const int64_t c_t0 = t0 + (int64_t) ch * GCH;
         const int n = (int) min((int64_t) GCH, T - c_t0);
+        const int bk = COMPACT ? 0 : b;
         const int bv = SPLIT ? 0 : b;
         if (parts & 1) {
             const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S;
 #pragma unroll
-            for (int m = 0; m < 4 * GCH * S / 8 / NT; ++m) {
+            for (int m = 0; m < 2 * GCH * S / 8 / NT; ++m) {
                 const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
-                uint16_t* dst = (im == 0 ? kh : im == 1 ? kl : im == 2 ? qh : ql) + (b * GCH + t) * GTC_KP + r;
+                uint16_t* dst = (im ? kl : kh) + (bk * GCH + t) * GTC_KP + r;
                 gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * S + r));
             }
-            if (tid < GCH) gdn_cp16(reinterpret_cast<float*>(sc + b * GCH + tid), reinterpret_cast<const float*>(scg + ((int64_t) ch * HV_T + vh) * GCH + tid));
-            if (tid == 0) gdn_cp4(ste + b, teg + (int64_t) ch * HV_T + vh);
+            if (tid < GCH) gdn_cp16(reinterpret_cast<float*>(sc + bk * GCH + tid), reinterpret_cast<const float*>(scg + ((int64_t) ch * HV_T + vh) * GCH + tid));
         }
         if (parts & 2) {
+            const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S + 2 * GCH * S;
+#pragma unroll
+            for (int m = 0; m < 2 * GCH * S / 8 / NT; ++m) {
+                const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
+                uint16_t* dst = (im ? ql : qh) + (bk * GCH + t) * GTC_KP + r;
+                gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * S + r));
+            }
+            if (tid == 0) gdn_cp4(ste + bk, teg + (int64_t) ch * HV_T + vh);
+        }
+        if (parts & 4) {
 #pragma unroll
             for (int m = 0; m < GCH * (S / NTL) / 4 / NT; ++m) {
                 const int p = tid + NT * m, t = p / (S / NTL / 4), r = (p % (S / NTL / 4)) * 4;
-                float* dst = sv + (bv * GCH + t) * GTC_VP + r;
+                float* dst = sv + (bv * GCH + t) * VP + r;
                 if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C_T + 2 * HK * S + vh * S + cb + r);
                 else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
+        }
+        if (parts & 8) {
 #pragma unroll
             for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
                 const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
@@ -1497,15 +1515,24 @@ gdn_tc_scan_32_kernel(float* __restrict__ state, const float* __restrict__ h, co
             s[j][0] = p[0]; s[j][1] = p[rs]; s[j][2] = p[8]; s[j][3] = p[rs + 8];
         }
     }
-    stage(0, 0, 3);
+    stage(0, 0, COMPACT ? (1 | 2 | 4) : (1 | 2 | 4 | 8));
     const float out_scale = rsqrtf((float) S);
     for (int ch = 0; ch < nch; ++ch) {
-        const int b = ch & 1;
+        const int b = COMPACT ? 0 : (ch & 1);
         const int64_t c_t0 = t0 + (int64_t) ch * GCH;
         const int n = (int) min((int64_t) GCH, T - c_t0);
+        float m8[8] = {};
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) m8[(2 * j + (q >> 1)) & 7] = fmaxf(m8[(2 * j + (q >> 1)) & 7], fabsf(s[j][q]));
+        const float m = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
+        const int es = tc48::gtc_scale_exp(tc48::gtc_warp_max(m));
         gdn_cp_wait_all();
         __syncthreads();
-        if (ch + 1 < nch) stage(ch + 1, b ^ 1, SPLIT ? 1 : 3);
+        if constexpr (!COMPACT) {
+            if (ch + 1 < nch) stage(ch + 1, b ^ 1, SPLIT ? (1 | 2) : (1 | 2 | 4 | 8));
+        }
         const uint16_t* bkh = kh + b * GCH * GTC_KP;
         const uint16_t* bkl = kl + b * GCH * GTC_KP;
         const uint16_t* bqh = qh + b * GCH * GTC_KP;
@@ -1515,28 +1542,25 @@ gdn_tc_scan_32_kernel(float* __restrict__ state, const float* __restrict__ h, co
         const uint16_t* btl = tl + bv * GCH * GTC_PP;
         const uint16_t* bph = ph + bv * GCH * GTC_PP;
         const uint16_t* bpl = pl + bv * GCH * GTC_PP;
-        const float* bsv = sv + bv * GCH * GTC_VP;
+        const float* bsv = sv + bv * GCH * VP;
         const float4* bsc = sc + b * GCH;
-        float m8[8] = {};
-#pragma unroll
-        for (int j = 0; j < 16; ++j)
-#pragma unroll
-            for (int q = 0; q < 4; ++q) m8[(2 * j + (q >> 1)) & 7] = fmaxf(m8[(2 * j + (q >> 1)) & 7], fabsf(s[j][q]));
-        const float m = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
-        const int es = tc48::gtc_scale_exp(tc48::gtc_warp_max(m));
         float xt[4][4] = {}, qs[4][4] = {};
         tc48::gtc_prod_state<(NP == 1 ? 1 : 3), (NP == 3 ? 3 : 1)>(s, tc48::gtc_pow2(es), bkh, bkl, bqh, bql, xt, qs);
+        if constexpr (COMPACT) {
+            __syncthreads();
+            stage(ch, 0, 8);
+        }
         const float eS = tc48::gtc_pow2(-(8 + es));
         float yt[4][4];
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const float4 s0 = tc48::gtc_lds128(bsc + 8 * nt + 2 * tig), s1 = tc48::gtc_lds128(bsc + 8 * nt + 2 * tig + 1);
-            const float* v = bsv + (8 * nt + 2 * tig) * GTC_VP + c0 + gid;
+            const float* v = bsv + (8 * nt + 2 * tig) * VP + c0 + gid;
             const float e0 = s0.y * eS, e1 = s1.y * eS;
             yt[nt][0] = s0.x * fmaf(-e0, xt[nt][0], v[0]);
-            yt[nt][1] = s1.x * fmaf(-e1, xt[nt][1], v[GTC_VP]);
+            yt[nt][1] = s1.x * fmaf(-e1, xt[nt][1], v[VP]);
             yt[nt][2] = s0.x * fmaf(-e0, xt[nt][2], v[8]);
-            yt[nt][3] = s1.x * fmaf(-e1, xt[nt][3], v[GTC_VP + 8]);
+            yt[nt][3] = s1.x * fmaf(-e1, xt[nt][3], v[VP + 8]);
         }
         float my4[4] = {};
 #pragma unroll
@@ -1544,6 +1568,10 @@ gdn_tc_scan_32_kernel(float* __restrict__ state, const float* __restrict__ h, co
 #pragma unroll
             for (int q = 0; q < 4; ++q) my4[q] = fmaxf(my4[q], fabsf(yt[nt][q]));
         const int ey = tc48::gtc_scale_exp(tc48::gtc_warp_max(fmaxf(fmaxf(my4[0], my4[1]), fmaxf(my4[2], my4[3]))));
+        if constexpr (COMPACT) {
+            gdn_cp_wait_all();
+            __syncthreads();
+        }
         float dt[4][4] = {};
         tc48::gtc_prod_dt<true, (NP == 1 ? 1 : 3)>(yt, tc48::gtc_pow2(ey), bth, btl, dt);
         const float sYT = tc48::gtc_pow2(-ey) * ste[b];
@@ -1598,9 +1626,14 @@ gdn_tc_scan_32_kernel(float* __restrict__ state, const float* __restrict__ h, co
                     if (t < n) oc_out[(c_t0 + t) * rs + (size_t) vh * S + ca + gid + 8 * (q >> 1)] = (ot[nt][q] * sOi) * out_scale;
                 }
         }
-        if (SPLIT) {
+        if constexpr (COMPACT) {
+            if (ch + 1 < nch) {
+                __syncthreads();
+                stage(ch + 1, 0, 2 | 4);
+            }
+        } else if constexpr (SPLIT) {
             __syncthreads();
-            if (ch + 1 < nch) stage(ch + 1, 0, 2);
+            if (ch + 1 < nch) stage(ch + 1, 0, 4 | 8);
         }
         if constexpr (NORM) {
 #pragma unroll
@@ -1634,6 +1667,12 @@ gdn_tc_scan_32_kernel(float* __restrict__ state, const float* __restrict__ h, co
             dd[nt][0] = dt[nt][0] * f0; dd[nt][1] = dt[nt][1] * f1; dd[nt][2] = dt[nt][2] * f0; dd[nt][3] = dt[nt][3] * f1;
         }
         tc48::gtc_update_state<(NP == 1 ? 1 : 3)>(s, dd, bkh, bkl);
+        if constexpr (COMPACT) {
+            if (ch + 1 < nch) {
+                __syncthreads();
+                stage(ch + 1, 0, 1);
+            }
+        }
 #pragma unroll
         for (int j = 0; j < 16; ++j)
 #pragma unroll
@@ -1744,11 +1783,11 @@ int gdn_tc_tiles() {
     if (pr != nullptr && pr->tc_tiles > 0) return pr->tc_tiles >= 2 ? 2 : 1;
     static const int e = [] { const char* v = std::getenv("STRATA_GDN_TC_TILES"); return v ? std::atoi(v) : 0; }();
     if (e > 0) return e >= 2 ? 2 : 1;
-    // automatic: two tiles when 2 x HV blocks fit well across SMs.
-    // For HV=48 (Flash-Next), require sms >= 2 * HV (96): PRO 5000 / 110 SMs gains 1.47x, while A6000 / 84 SMs is
-    // 1.25x slower with two tiles (its 96 blocks need a second wave).
-    // For HV=32 (Qwen4-35B-A3B), allow tiles=2 whenever sms >= 48 ((3 * HV) / 2) so 60-SM cards (RTX 4070 Ti) launch
-    // 64 CTAs across 60 SMs (~94% utilization) instead of 32 CTAs (53%). STRATA_GDN_TC_TILES=1|2 overrides.
+    // automatic: two tiles when 2 x HV blocks fit in one wave across SMs with the 43 KiB 2-CTA/SM compact plan.
+    // For HV=48 (Flash-Next), require sms >= 2 * HV (96): PRO 5000 / 110 SMs gains 1.47x.
+    // For HV=32 (Qwen4-35B-A3B), allow tiles=2 whenever sms >= 48 ((3 * HV) / 2) so 48-60 SM cards (RTX 5070 / 4070 Ti)
+    // launch all 64 CTAs in 1 wave at 2 CTAs/SM (44,048 B SMEM each, zero wave-2 cliff). Smaller cards (e.g. 36-SM RTX 5060 Ti)
+    // keep tiles=1 with fused output norm by default (same 8-warp/SM peak load without separate norm pass); STRATA_GDN_TC_TILES=1|2 overrides.
     static int sms_of[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 1; }
@@ -1788,8 +1827,11 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         }
         const GdnProbe* pr = gdn_probe_get();   // tests only: fewer SMs than value heads run the HV blocks in several waves
         const bool any_sms = pr != nullptr && pr->any_sms;
+        const size_t need_smem = split ? (tiles == 2 && !nm ? tc48::kTcScanSmemSplit2
+                                                            : (nm ? tc48::kTcScanSmemSplitNorm : tc48::kTcScanSmemSplit))
+                                       : tc48::kTcScanSmem<false>;
         if (strata::cc_major_of(major) < 8 || (!any_sms && sms < hv) ||
-            (size_t) strata::smem_optin_of(smem) < (split ? (nm ? tc48::kTcScanSmemSplitNorm : tc48::kTcScanSmemSplit) : tc48::kTcScanSmem<false>))
+            (size_t) strata::smem_optin_of(smem) < need_smem)
             return cudaErrorNotSupported;
     }
     const tc48::GtcScratch sc = tc48::gdn_tc_scratch();
@@ -1802,9 +1844,12 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             cudaGetDevice(&dev);
             if (dev >= 0 && dev < 64 && !attrs[ai][dev]) {
                 if (split) {
-                    cudaFuncSetAttribute(tc48::gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit);
-                    cudaFuncSetAttribute(tc48::gdn_tc_scan_kernel<false, true, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit);
-                    cudaFuncSetAttribute(tc48::gdn_tc_scan_kernel<false, true, 1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit);
+                    cudaFuncSetAttribute(tc48::gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit2);
+                    cudaFuncSetAttribute(tc48::gdn_tc_scan_kernel<false, true, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit2);
+                    cudaFuncSetAttribute(tc48::gdn_tc_scan_kernel<false, true, 1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit2);
+                    cudaFuncSetAttribute(tc48::gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    cudaFuncSetAttribute(tc48::gdn_tc_scan_kernel<false, true, 2, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    cudaFuncSetAttribute(tc48::gdn_tc_scan_kernel<false, true, 1, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 }
                 if (ai == 2) {
                     cudaFuncSetAttribute(tc48::gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplitNorm);
@@ -1824,7 +1869,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
             tc48::gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, tc48::kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
             if (tiles == 2 && split && !nm) {
-#define STRATA_TCT48(NPV) tc48::gdn_tc_scan_kernel<false, true, NPV, 2><<<48 * 2, tc48::GTC_CW * 16, tc48::kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nullptr, nullptr, 0.0f, nullptr, 0, state_bf16)
+#define STRATA_TCT48(NPV) tc48::gdn_tc_scan_kernel<false, true, NPV, 2><<<48 * 2, tc48::GTC_CW * 16, tc48::kTcScanSmemSplit2, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nullptr, nullptr, 0.0f, nullptr, 0, state_bf16)
                 if (np == 2) STRATA_TCT48(2);
                 else if (np == 1) STRATA_TCT48(1);
                 else STRATA_TCT48(3);
@@ -1852,9 +1897,12 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             cudaGetDevice(&dev);
             if (dev >= 0 && dev < 64 && !attrs32[ai][dev]) {
                 if (split) {
-                    cudaFuncSetAttribute(gdn_tc_scan_32_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit);
-                    cudaFuncSetAttribute(gdn_tc_scan_32_kernel<false, true, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit);
-                    cudaFuncSetAttribute(gdn_tc_scan_32_kernel<false, true, 1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit);
+                    cudaFuncSetAttribute(gdn_tc_scan_32_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit2);
+                    cudaFuncSetAttribute(gdn_tc_scan_32_kernel<false, true, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit2);
+                    cudaFuncSetAttribute(gdn_tc_scan_32_kernel<false, true, 1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplit2);
+                    cudaFuncSetAttribute(gdn_tc_scan_32_kernel<false, true, 3, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    cudaFuncSetAttribute(gdn_tc_scan_32_kernel<false, true, 2, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    cudaFuncSetAttribute(gdn_tc_scan_32_kernel<false, true, 1, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 }
                 if (ai == 2) {
                     cudaFuncSetAttribute(gdn_tc_scan_32_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) tc48::kTcScanSmemSplitNorm);
@@ -1874,7 +1922,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
             gdn_tc_prep_32_kernel<<<dim3((unsigned) nch, HK), 256, tc48::kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
             if (tiles == 2 && split && !nm) {
-#define STRATA_TCT32(NPV) gdn_tc_scan_32_kernel<false, true, NPV, 2><<<32 * 2, tc48::GTC_CW * 16, tc48::kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nullptr, nullptr, 0.0f, nullptr, 0, state_bf16)
+#define STRATA_TCT32(NPV) gdn_tc_scan_32_kernel<false, true, NPV, 2><<<32 * 2, tc48::GTC_CW * 16, tc48::kTcScanSmemSplit2, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nullptr, nullptr, 0.0f, nullptr, 0, state_bf16)
                 if (np == 2) STRATA_TCT32(2);
                 else if (np == 1) STRATA_TCT32(1);
                 else STRATA_TCT32(3);
@@ -3365,10 +3413,78 @@ __device__ __forceinline__ void uc_mma(float (&d)[4], const unsigned (&a)[4], un
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+// Bit-identical to strata::kernels::bf16_from_f32 (ggml_compute_fp32_to_bf16 RNE + NaN quieting),
+// matching fused_gr.cu::gr_dequant_q8_0_kernel with 0 ULP difference.
+__device__ __forceinline__ uint16_t uc_bf16_from_f32(float f) {
+    uint32_t i = __float_as_uint(f);
+    if ((i & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((i >> 16) | 64u);
+    i = (i + ((i >> 16) & 1u) + 0x7FFFu) & 0xFFFF0000u;
+    return (uint16_t) (i >> 16);
+}
+// Dequantize half (16 elements, h in {0, 1}) of one 34-byte GGML Q8_0 block directly into 16B-aligned SMEM `dst`.
+// Caller ensures `bp` is 2-byte aligned (every Q8_0 block offset `b * 34` is even when base is 2-byte aligned).
+// Uses hardware `cvt.rn.bf16x2.f32` (`__float22bfloat162_rn`), which is 0-ULP bit-identical to `bf16_from_f32`
+// for all finite `d * (float)q` products while cutting inner-loop ALU by ~12x vs scalar software RNE.
+__device__ __forceinline__ void uc_dequant_q8_16(uint16_t* dst, const uint8_t* bp, int h) {
+    const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(bp))));
+    const uint8_t* qp = bp + 2 + h * 16;
+    uint32_t packed[8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    auto pack2 = [d](uint16_t qpair) -> uint32_t {
+        const float f0 = d * (float) (int8_t) (uint8_t) (qpair & 0xFFu);
+        const float f1 = d * (float) (int8_t) (uint8_t) (qpair >> 8);
+        uint32_t out;
+        asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(f0), "f"(f1));
+        return out;
+    };
+    if (((uintptr_t) qp & 3u) == 0) {
+        const uint32_t* q4 = reinterpret_cast<const uint32_t*>(qp);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t qw = __ldg(q4 + j);
+            packed[2 * j + 0] = pack2((uint16_t) (qw & 0xFFFFu));
+            packed[2 * j + 1] = pack2((uint16_t) (qw >> 16));
+        }
+    } else {
+        const uint16_t* q2 = reinterpret_cast<const uint16_t*>(qp);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            packed[j] = pack2(__ldg(q2 + j));
+        }
+    }
+#else
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint16_t qpair = __ldg(reinterpret_cast<const uint16_t*>(qp + 2 * j));
+        const int8_t q0 = (int8_t) (uint8_t) (qpair & 0xFFu);
+        const int8_t q1 = (int8_t) (uint8_t) (qpair >> 8);
+        const uint32_t b0 = (uint32_t) uc_bf16_from_f32(d * (float) q0);
+        const uint32_t b1 = (uint32_t) uc_bf16_from_f32(d * (float) q1);
+        packed[j] = b0 | (b1 << 16);
+    }
 #endif
-template <int N_T, int LR_T>
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    dst4[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    dst4[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+}
+// Dequantize 8 elements of one 34-byte GGML Q8_0 block into BF16-rounded FP32 registers (0-ULP identical to
+// gr_dequant_q8_0_kernel + uc_unpack_bf16x8).
+__device__ __forceinline__ void uc_unpack_q8_8_as_bf16_f32(const uint8_t* bp, int sub8, float (&f)[8]) {
+    const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(bp))));
+    const uint8_t* qp = bp + 2 + sub8;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint16_t qpair = __ldg(reinterpret_cast<const uint16_t*>(qp + 2 * j));
+        const int8_t q0 = (int8_t) (uint8_t) (qpair & 0xFFu);
+        const int8_t q1 = (int8_t) (uint8_t) (qpair >> 8);
+        f[2 * j + 0] = __uint_as_float((uint32_t) uc_bf16_from_f32(d * (float) q0) << 16);
+        f[2 * j + 1] = __uint_as_float((uint32_t) uc_bf16_from_f32(d * (float) q1) << 16);
+    }
+}
+#endif
+template <int N_T, int LR_T, bool W_Q8_0 = false>
 __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* __restrict__ lo16,
-                                                              const uint16_t* __restrict__ wu,
+                                                              const void* __restrict__ wu_raw,
                                                               const float* __restrict__ R, const float* __restrict__ rs,
                                                               const float* __restrict__ w, float* __restrict__ mixed,
                                                               uint16_t* __restrict__ mixed16,
@@ -3395,11 +3511,23 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
             const int64_t t = t0 + r < T ? t0 + r : T - 1;   // the last tile's missing rows read a real row, unused
             uc_cp16(&sA[buf][r][q * 8], lo16 + t * LR_T + kc * UC_KC + q * 8);
         }
-        for (int i = tid; i < HC * UC_BD * (UC_KC / 8); i += 256) {
-            const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
-            uc_cp16(&sB[buf][r][q * 8], wu + ((int64_t) (r / UC_BD) * N_T + d0 + r % UC_BD) * LR_T + kc * UC_KC + q * 8);
+        if constexpr (!W_Q8_0) {
+            const uint16_t* wu = static_cast<const uint16_t*>(wu_raw);
+            for (int i = tid; i < HC * UC_BD * (UC_KC / 8); i += 256) {
+                const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
+                uc_cp16(&sB[buf][r][q * 8], wu + ((int64_t) (r / UC_BD) * N_T + d0 + r % UC_BD) * LR_T + kc * UC_KC + q * 8);
+            }
+            asm volatile("cp.async.commit_group;\n" ::);
+        } else {
+            asm volatile("cp.async.commit_group;\n" ::);
+            const uint8_t* wu_q8 = static_cast<const uint8_t*>(wu_raw);
+            static_assert(HC * UC_BD == 128 && UC_KC == 32, "gr_upmix_cuda_kernel Q8_0 expects 128 rows x 32 K");
+            const int r = tid >> 1;
+            const int h = tid & 1;
+            const int64_t w_row = (int64_t) (r / UC_BD) * N_T + d0 + (r % UC_BD);
+            const uint8_t* bp = wu_q8 + (w_row * (LR_T / 32) + kc) * 34;
+            uc_dequant_q8_16(&sB[buf][r][h * 16], bp, h);
         }
-        asm volatile("cp.async.commit_group;\n" ::);
     };
     float acc[2][HC][2][4];
 #pragma unroll
@@ -3498,9 +3626,9 @@ __device__ __forceinline__ float uc_dot_bf16x8(const float (&wf)[8], uint4 x) {
     return acc;
 }
 #endif
-template <int N_T, int LR_T>
+template <int N_T, int LR_T, bool W_Q8_0 = false>
 __global__ void __launch_bounds__(128) gr_upmix_smallm_cuda_kernel(
-    const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
+    const uint16_t* __restrict__ lo16, const void* __restrict__ wu_raw,
     const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
     float* __restrict__ mixed, uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
     int64_t T) {
@@ -3518,17 +3646,20 @@ __global__ void __launch_bounds__(128) gr_upmix_smallm_cuda_kernel(
     const int d = (int) blockIdx.x;
     const int n_tok = (int) T;
 
-    const uint4* w4 = reinterpret_cast<const uint4*>(wu + ((int64_t) c * N_T + d) * LR_T);
-    uint4 raw_a;
+    [[maybe_unused]] uint4 raw_a = make_uint4(0, 0, 0, 0);
     [[maybe_unused]] uint4 raw_b = make_uint4(0, 0, 0, 0);
-    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(raw_a.x), "=r"(raw_a.y), "=r"(raw_a.z), "=r"(raw_a.w)
-                 : "l"(w4 + lane));
-    if constexpr (LR_T > 256) {
-        if (lane < LR_T / 8 - 32) {
-            asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
-                         : "=r"(raw_b.x), "=r"(raw_b.y), "=r"(raw_b.z), "=r"(raw_b.w)
-                         : "l"(w4 + 32 + lane));
+    if constexpr (!W_Q8_0) {
+        const uint16_t* wu = static_cast<const uint16_t*>(wu_raw);
+        const uint4* w4 = reinterpret_cast<const uint4*>(wu + ((int64_t) c * N_T + d) * LR_T);
+        asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(raw_a.x), "=r"(raw_a.y), "=r"(raw_a.z), "=r"(raw_a.w)
+                     : "l"(w4 + lane));
+        if constexpr (LR_T > 256) {
+            if (lane < LR_T / 8 - 32) {
+                asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(raw_b.x), "=r"(raw_b.y), "=r"(raw_b.z), "=r"(raw_b.w)
+                             : "l"(w4 + 32 + lane));
+            }
         }
     }
 
@@ -3541,6 +3672,21 @@ __global__ void __launch_bounds__(128) gr_upmix_smallm_cuda_kernel(
     }
     asm volatile("cp.async.commit_group;\n" ::);
 
+    float wa[8];
+    [[maybe_unused]] float wb[8];
+    if constexpr (W_Q8_0) {
+        const uint8_t* wu_q8 = static_cast<const uint8_t*>(wu_raw);
+        const int64_t row_blk0 = ((int64_t) c * N_T + d) * (LR_T / 32);
+        const uint8_t* bp_a = wu_q8 + (row_blk0 + (lane >> 2)) * 34;
+        uc_unpack_q8_8_as_bf16_f32(bp_a, (lane & 3) * 8, wa);
+        if constexpr (LR_T > 256) {
+            if (lane < LR_T / 8 - 32) {
+                const uint8_t* bp_b = wu_q8 + (row_blk0 + 8 + (lane >> 2)) * 34;
+                uc_unpack_q8_8_as_bf16_f32(bp_b, (lane & 3) * 8, wb);
+            }
+        }
+    }
+
     float rv = 0.0f, rsc = 0.0f;
     const float wn = __ldg(w + c * N_T + d);
     if (lane < n_tok) {
@@ -3551,10 +3697,10 @@ __global__ void __launch_bounds__(128) gr_upmix_smallm_cuda_kernel(
     asm volatile("cp.async.wait_group 0;\n" ::);
     __syncthreads();
 
-    float wa[8];
-    uc_unpack_bf16x8(raw_a, wa);
-    [[maybe_unused]] float wb[8];
-    if constexpr (LR_T > 256) uc_unpack_bf16x8(raw_b, wb);
+    if constexpr (!W_Q8_0) {
+        uc_unpack_bf16x8(raw_a, wa);
+        if constexpr (LR_T > 256) uc_unpack_bf16x8(raw_b, wb);
+    }
 
     float mine = 0.0f;
     for (int k = 0; k < n_tok; ++k) {
@@ -3587,7 +3733,7 @@ __global__ void __launch_bounds__(128) gr_upmix_smallm_cuda_kernel(
         if (mixed_h) mixed_h[out_idx] = hf(sm);
     }
 #else
-    (void) lo16; (void) wu; (void) R; (void) rs; (void) w;
+    (void) lo16; (void) wu_raw; (void) R; (void) rs; (void) w;
     (void) mixed; (void) mixed16; (void) mixed_h; (void) T;
 #endif
 }
@@ -3757,6 +3903,55 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         gr_upmix_cuda_kernel<2560, 320><<<dim3(2560 / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     check("gr_upmix");
+    return true;
+#endif
+}
+bool gr_upmix_q8_0(const uint16_t* lo16, const void* w_up_q8_0, const float* R, const float* rs, const float* w_norm,
+                   float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+#if defined(__HIPCC__)
+    (void) lo16; (void) w_up_q8_0; (void) R; (void) rs; (void) w_norm;
+    (void) mixed; (void) mixed16; (void) mixed_h; (void) T; (void) stream;
+    return false;
+#else
+    static const bool upmix_q8_on = [] {
+        const char* v = std::getenv("STRATA_PF_UPMIX_Q8");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (!upmix_q8_on || w_up_q8_0 == nullptr || ((uintptr_t) w_up_q8_0 & 1u) != 0) return false;
+    const bool is2560 = (g_geom.n_embd == 2560 && g_geom.hc_lr == 320);
+    const bool is2048 = (g_geom.n_embd == 2048 && g_geom.hc_lr == 256);
+    if (!is2560 && !is2048) return false;
+    static int ok_dev[64] = {};   // per device: 0 not asked yet, 1 sm_80+, 2 no
+    int dev = 0;
+    if (T <= 0 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (ok_dev[dev] == 0) {
+        int major = 0;
+        ok_dev[dev] = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                      strata::cc_major_of(major) >= 8 ? 1 : 2;
+        cudaGetLastError();
+    }
+    if (ok_dev[dev] != 1) return false;
+    static const bool smallm_on = [] {
+        const char* v = std::getenv("STRATA_GR_UP_SMALLM");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (smallm_on && T >= 2 && T <= 32) {
+        if (is2048)
+            gr_upmix_smallm_cuda_kernel<2048, 256, true><<<2048, 128, 0, (cudaStream_t) stream>>>(
+                lo16, w_up_q8_0, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        else
+            gr_upmix_smallm_cuda_kernel<2560, 320, true><<<2560, 128, 0, (cudaStream_t) stream>>>(
+                lo16, w_up_q8_0, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        check("gr_upmix_q8_0");
+        return true;
+    }
+    if (is2048)
+        gr_upmix_cuda_kernel<2048, 256, true><<<dim3(2048 / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
+            lo16, w_up_q8_0, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    else
+        gr_upmix_cuda_kernel<2560, 320, true><<<dim3(2560 / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
+            lo16, w_up_q8_0, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    check("gr_upmix_q8_0");
     return true;
 #endif
 }

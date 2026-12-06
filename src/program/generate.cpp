@@ -98,6 +98,7 @@ namespace strata::core { void session_set_skip_single_token_scratch(bool skip); 
 #include "strata/prefill/kva.hpp"
 #include "strata/prefill/kva_floor.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/loan_rules.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/core/sm120_series.hpp"
 #if defined(STRATA_PREFILL_MMQ)
@@ -10919,8 +10920,9 @@ int main(int argc, char** argv) {
     // STRATA_GFX12_CHUNK=1 keeps the default ceiling anyway.  The ceiling is 32768 now: the guard steps it down 32768 -> 16384 -> 8192 until the loan fits.
     for (int64_t cand = auto_ceiling; o.prefill_gfx12_16k && cand > 8192;) {
         static const char* force16 = std::getenv(std::strcmp(o.prefill_raise_who, "NVIDIA") == 0 ? "STRATA_NV_CHUNK" : "STRATA_GFX12_CHUNK");
-        const int64_t extra_slots = std::max<int64_t>(0, lend_slots(cand) - lend_slots(8192));
-        const uint64_t extra_mib = ((uint64_t) extra_slots * strata::kernels::cpu::expert_layout().max_blob) >> 20;
+        const int64_t extra_slots = (std::max)(int64_t{0}, lend_slots(cand) - lend_slots(8192));
+        const uint64_t extra_mib = o.resident_budget > 0 ? 0ull
+                                                         : (((uint64_t) extra_slots * strata::kernels::cpu::expert_layout().max_blob) >> 20);
         const auto hm = strata::core::sample_host_memory();   // the cgroup / --memory-limit-mib cap counts too
         const uint64_t avail_mib = hm ? hm->available >> 20 : mem_sample().avail_mib;
         // --resident-experts pins its RAM copy after this point, and that copy also holds the lent slots' experts: what
@@ -10928,9 +10930,11 @@ int main(int argc, char** argv) {
         uint64_t pin_mib = 0;
         if (o.resident_cpu_experts) {
             const uint64_t total = strata::kernels::cpu::expert_layout().total;
-            const uint64_t cached = (uint64_t) std::max<int64_t>(0, (int64_t) xcache.bytes());
-            pin_mib = ((total > cached ? total - cached : 0) +
-                       (uint64_t) std::max<int64_t>(0, lend_slots(8192)) * strata::kernels::cpu::expert_layout().max_blob) >> 20;
+            const uint64_t cached = (uint64_t) (std::max)(int64_t{0}, (int64_t) xcache.bytes());
+            uint64_t raw_pin = (total > cached ? total - cached : 0) +
+                               (uint64_t) (std::max)(int64_t{0}, lend_slots(8192)) * strata::kernels::cpu::expert_layout().max_blob;
+            if (o.resident_budget > 0 && raw_pin > o.resident_budget) raw_pin = o.resident_budget;
+            pin_mib = raw_pin >> 20;
         }
         if (avail_mib > 0 && avail_mib < pin_mib + extra_mib + 6144 && !(force16 != nullptr && std::strcmp(force16, "1") == 0)) {
             const int64_t next = strata::core::gfx12_chunk_step_down(cand);
@@ -11882,6 +11886,8 @@ int main(int argc, char** argv) {
             int32_t first_now = -1;        // where its buffers are laid out now
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
+            int64_t layout_tail = -1;
+            int64_t lent_tail = -1;
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -11889,7 +11895,8 @@ int main(int argc, char** argv) {
             return strata::program::split_lend_slots(xc.slots(), xc.bytes(), xc.slot_offsets(),
                                                      (uint64_t) strata::kernels::cpu::expert_layout().max_blob, need);
         };
-        auto part_slots = [&](const PfPart& p, int64_t c) -> int64_t {
+        auto part_slots = [&](const PfPart& p, int64_t c, int64_t tail = -1) -> int64_t {
+            const strata::prefill::loan_rules::ScopedTail st_tail(tail);
             return cache_slots_for(*p.cache, strata::prefill::Prefill::bytes_needed(g, *p.ses, c, srcp != nullptr));
         };
         auto part_bytes = [&](const PfPart& p, int32_t first) -> uint64_t {
@@ -12391,10 +12398,23 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                         if (!pr_mtp) df2.set_room_head(false);
 #endif
-                        std::fprintf(stderr, "strata serve: STRATA_DF2_ROOM_CHUNK: no chunk larger than %lld fits the loan and the pack: "
-                                             "the room stays extra ring slots\n", (long long) o.prefill_chunk);
+                        const int64_t cur_ring = strata::prefill::Prefill::ring_slots_for(o.prefill_chunk);
+                        if (pr_mtp && cur_ring >= 64) {
+                            mtp_room_slots = 0;
+                            std::fprintf(stderr, "strata serve: STRATA_MTP_ROOM_CHUNK: no chunk larger than %lld fits and the ring "
+                                                 "already has %lld slots: prompt room disabled\n",
+                                         (long long) o.prefill_chunk, (long long) cur_ring);
+                        } else {
+                            std::fprintf(stderr, "strata serve: STRATA_%s_ROOM_CHUNK: no chunk larger than %lld fits the loan and the %s: "
+                                                 "the room stays extra ring slots\n",
+                                         pr_mtp ? "MTP" : "DF2", (long long) o.prefill_chunk, pr_mtp ? "drafter's experts" : "pack");
+                        }
                     }
                 }
+            }
+            if (pr_mtp && !pr_chunk_on && mtp_room_slots > 0 &&
+                strata::prefill::Prefill::ring_slots_for(o.prefill_chunk) >= 64) {
+                mtp_room_slots = 0;
             }
         }
         bool pr_layout_roomed = false;   // the prompt path's current layout continues into the pack (a roomed prompt's)
@@ -12487,7 +12507,8 @@ int main(int argc, char** argv) {
                     sbb = part_bytes(pf_parts[i + 1], pf_parts[i + 1].first);
                 }
                 // STRATA_MTP_ROOM_MIN: the drafter's card is the one whose prompt path is laid out with the room
-                const bool room_here = mtp_room_slots > 0 && mtp.device() == st.dev;
+                const bool room_here = mtp_room_slots > 0 && mtp.device() == st.dev &&
+                                       strata::prefill::Prefill::ring_slots_for(o.prefill_chunk) < 64;
                 if (room_here) room_path = &st.sp;
                 st.sp.set_ring_room(room_here ? mtp_room_slots : 0);
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
@@ -12505,7 +12526,8 @@ int main(int argc, char** argv) {
             const bool room_here = mtp_room_slots > 0 && mtp.device() == cur_dev;
             const bool df2_room_here = df2_room_slots > 0;   // one GPU only (STRATA_DF2_ROOM_MIN above)
             const bool df2_ring_room = df2_room_here && !pr_chunk_on;   // STRATA_*_ROOM_CHUNK: the room holds buffers, not ring slots
-            const bool mtp_ring_room = room_here && !pr_chunk_on;
+            const bool mtp_ring_room = room_here && !pr_chunk_on &&
+                                       strata::prefill::Prefill::ring_slots_for(o.prefill_chunk) < 64;
             if (room_here || df2_room_here) room_path = &sp;
             sp.set_ring_room(mtp_ring_room ? mtp_room_slots : df2_ring_room ? df2_room_slots : 0);
             sp.set_ring_room_base(mtp_ring_room ? mtp.experts_base() : df2_ring_room ? df2_room_base : nullptr,
@@ -13999,7 +14021,11 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            if (!e.empty()) return false;
+            if (use_mtp && !batched) {
+                strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;
+                if (!dsp.idle(e) || !mtp.prefill(R_rows, nxt.data(), T, p0, e)) return false;
+            }
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
                 std::vector<int32_t> tk((size_t) T);
@@ -14029,6 +14055,8 @@ int main(int argc, char** argv) {
                 pp_total - done <= T &&   // this chunk's real size (--prefill auto chunks differ from o.prefill_chunk)
                 !sp.layer_major_mid();
             if (periodic_checkpoint || tail_checkpoint) {
+                if (!sp.idle(e)) return false;
+                if (multi_gpu && !stages.back()->sp.idle(e)) return false;
                 bool saved = false;
                 if (multi_gpu) {   // the stages' parts, saved when each of them read this chunk
                     std::vector<ConvCheckpoint> parts;
@@ -18820,10 +18848,21 @@ int main(int argc, char** argv) {
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+            const int64_t room_read_n = n - read_from;
+            auto room_needed = [&](int64_t min_tok) -> bool {
+                if (room_read_n <= 0 || room_read_n < min_tok) return false;
+                if (pr_chunk_on) {
+                    return planned_chunk(room_read_n, pr_chunk_max, pf_plan_chunk) > o.prefill_chunk;
+                }
+                const int64_t stream_min = strata::prefill::Prefill::stream_all_min_tokens();
+                if (room_read_n < (std::max)(min_tok, stream_min)) return false;
+                const int64_t want = planned_chunk(room_read_n, o.prefill_chunk, pf_plan_chunk);
+                return want > 0 && strata::prefill::Prefill::ring_slots_for(want) < 64;
+            };
             // STRATA_MTP_ROOM_MIN: opened here, once the reused prefix is known - the threshold counts the tokens this
             // request reads (an agent turn on a long conversation reads a few hundred and gains nothing from the room).
             // Before `lend()` below, so a relayout re-carves with the room (its slots are the drafter's own bytes).
-            if (mtp_room_slots > 0 && room_path != nullptr && n - read_from >= mtp_room_min && mtp.experts_resident()) {
+            if (mtp_room_slots > 0 && room_path != nullptr && room_needed(mtp_room_min) && mtp.experts_resident()) {
                 const auto room_t0 = Clock::now();
                 if (!mtp.experts_lend(err)) {
                     std::fprintf(stderr, "strata serve: prompt room: %s: this prompt reads as it always did\n", err.c_str());
@@ -18841,7 +18880,7 @@ int main(int argc, char** argv) {
             }
 #if defined(STRATA_HAVE_DFLASH2)
             // STRATA_DF2_ROOM_MIN: the same, with the DFlash2 pack; the drafter's tap rows wait in RAM until df2_room_close
-            if (df2_room_slots > 0 && room_path != nullptr && use_df2 && n - read_from >= df2_room_min && !df2.room_lent()) {
+            if (df2_room_slots > 0 && room_path != nullptr && use_df2 && room_needed(df2_room_min) && !df2.room_lent()) {
                 const auto room_t0 = Clock::now();
                 if (!df2.room_lend(err)) {
                     std::fprintf(stderr, "strata serve: prompt room: %s: this prompt reads as it always did\n", err.c_str());
@@ -19296,15 +19335,21 @@ int main(int argc, char** argv) {
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
+                namespace lr = strata::prefill::loan_rules;
+                const int64_t floor_t = strata::prefill::Prefill::stream_all_min_tokens();
+                const int64_t full_floor_tail = (std::max)(int64_t{0}, floor_t - 1);
+                const bool tail_ok = pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
+                                     !o.prefill_head_alias && o.batch <= 1;
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
                 // prompt needs, so a large chunk costs a short prompt nothing
-                const int64_t want_full = planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk);
+                const int64_t want_raw = planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk);
+                const int64_t want_full = tail_ok ? lr::walk_chunk(tokens, want_raw, floor_t) : want_raw;
                 // #340: a short enough request reads in the stages' own S-token chunks (nothing lent)
                 const int64_t want_seg = o.prefill_head_alias ? o.prefill_chunk
-                                       : split_small > 0 && tokens <= split_small_max ? std::min(want_full, split_small)
+                                       : split_small > 0 && tokens <= split_small_max ? (std::min)(want_full, split_small)
                                                                                      : want_full;
                 // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
-                const int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                const int64_t want = exact > 0 ? (std::min)(exact, o.prefill_chunk) : want_seg;
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;
@@ -19316,10 +19361,11 @@ int main(int argc, char** argv) {
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
                     if (roomed) {
-                        int64_t want_r = exact > 0 ? std::min(exact, pr_chunk_max)
+                        int64_t want_r = exact > 0 ? (std::min)(exact, pr_chunk_max)
                                                    : planned_chunk(tokens, pr_chunk_max, pf_plan_chunk);
                         if (!p.lent.empty()) {
-                            if (pr_layout_roomed && want_r <= p.lent_chunk) continue;   // this request's roomed loan covers it
+                            const int64_t cur_tail = p.lent_tail >= 0 ? p.lent_tail : full_floor_tail;
+                            if (pr_layout_roomed && lr::reuse_ok(want_r, tokens, p.lent_chunk, cur_tail, floor_t)) continue;
                             if (!refill_one(p, e)) return false;
                         }
                         const strata::core::OnDevice on(p.dev);
@@ -19334,14 +19380,20 @@ int main(int argc, char** argv) {
                         if (!pr_mtp && pr_head_on && df2.dhead_room_base() != nullptr) { rooms[nr] = df2.dhead_room_base(); room_b[nr++] = df2.dhead_room_bytes(); }
 #endif
                         // the start-up sum is an estimate (a buffer cannot straddle regions): a chunk that does not fit steps down
-                        while (!p.sp->relayout(want_r, p.cache->device_slot(first), part_bytes(p, first), e, rooms, room_b, nr)) {
+                        int64_t tail_r = lr::segment_tail(tokens, want_r, floor_t);
+                        for (;;) {
+                            const lr::ScopedTail st_tail(tail_r);
+                            if (p.sp->relayout(want_r, p.cache->device_slot(first), part_bytes(p, first), e, rooms, room_b, nr)) break;
                             if (want_r - 256 <= o.prefill_chunk) return false;
                             std::fprintf(stderr, "strata serve: STRATA_%s_ROOM_CHUNK: a chunk of %lld does not fit the room (%s): trying %lld\n",
                                          pr_mtp ? "MTP" : "DF2", (long long) want_r, e.c_str(), (long long) (want_r - 256));
                             want_r -= 256;
+                            tail_r = lr::segment_tail(tokens, want_r, floor_t);
                             e.clear();
                         }
                         p.first_now = first;
+                        p.layout_tail = tail_r;
+                        p.lent_tail = tail_r;
                         pr_layout_roomed = true;
                         for (int64_t l = p.lb; l < p.le; ++l)
                             for (int64_t ex = 0; ex < g.n_expert; ++ex) {
@@ -19360,7 +19412,10 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     if (!p.lent.empty()) {
-                        if (want <= p.lent_chunk && !pr_layout_roomed) continue;   // its current loan already covers this
+                        const int64_t cur_tail = p.lent_tail >= 0 ? p.lent_tail : full_floor_tail;
+                        const bool ok_reuse = !pr_layout_roomed &&
+                            (tail_ok ? lr::reuse_ok(want, tokens, p.lent_chunk, cur_tail, floor_t) : want <= p.lent_chunk);
+                        if (ok_reuse) continue;   // its current loan already covers this
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
@@ -19368,20 +19423,27 @@ int main(int argc, char** argv) {
                     }
                     const strata::core::OnDevice on(p.dev);
                     int64_t want_p = want;
+                    int64_t tail_p = -1;
                     int32_t first = p.first_now;
                     // --prefill-head-alias: the loan laid out at start (slot 1 on) is kept; a hybrid layout cannot relayout.
                     // (STRATA_MTP_ROOM_MIN's room is not one: its slots are the drafter's own bytes, so a roomed
                     // request lends and is laid out exactly as any other - a relayout re-carves the room with it.)
                     if (!o.prefill_head_alias) {
+                        auto tail_for = [&](int64_t w) -> int64_t {
+                            if (!tail_ok) return -1;
+                            return lr::next_tail(p.sp->chunk(), p.layout_tail, w, lr::segment_tail(tokens, w, floor_t), floor_t);
+                        };
+                        tail_p = tail_for(want_p);
                         // #2090: the loan a chunk needs is NOT monotonic in the chunk: a chunk above the scan's small_max
                         // lays out the byte-budget ring (199 slots at 5120), one at or below it 0.1.39's (384 at 4096), so
                         // a request's smaller chunk can need MORE slots than the auto chunk's region (p.first) holds.  The
                         // loan starts where the chunk itself needs it (the 128-slot floor aside); a chunk that cannot be
                         // lent even then is halved until it can, instead of ending the engine.
-                        int64_t need_p = part_slots(p, want_p);
+                        int64_t need_p = part_slots(p, want_p, tail_p);
                         while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) && want_p > 256) {
-                            want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
-                            need_p = part_slots(p, want_p);
+                            want_p = (std::max)(int64_t{256}, want_p / 2 / 256 * 256);
+                            tail_p = tail_for(want_p);
+                            need_p = part_slots(p, want_p, tail_p);
                         }
                         if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
@@ -19397,9 +19459,11 @@ int main(int argc, char** argv) {
                                          (long long) need_p, (long long) (p.cache->slots() - p.first));
                         first = (int32_t) (p.cache->slots() - need_p);
                     }
-                    if (want_p != p.sp->chunk() || first != p.first_now || pr_layout_roomed) {
+                    if (want_p != p.sp->chunk() || first != p.first_now || pr_layout_roomed || tail_p != p.layout_tail) {
+                        const lr::ScopedTail st_tail(tail_p);
                         if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e)) return false;
                         p.first_now = first;
+                        p.layout_tail = tail_p;
                         pr_layout_roomed = false;
                     }
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
@@ -19412,6 +19476,7 @@ int main(int argc, char** argv) {
                             }
                         }
                     p.lent_chunk = want_p;
+                    p.lent_tail = tail_p >= 0 ? tail_p : full_floor_tail;
                 }
                 for (const PfPart& p : pf_parts)
                     if (p.first >= 0) seg_lend = std::max(seg_lend, p.lent_chunk);
@@ -22522,12 +22587,23 @@ int main(int argc, char** argv) {
                     k = lend_slots(chunk);
                 }
             }
-            const int64_t request_sized = equal_chunk(n_batched, chunk);
+            const int64_t cli_floor = strata::prefill::Prefill::stream_all_min_tokens();
+            int64_t cli_tail = -1;
+            const int64_t eq_sized = equal_chunk(n_batched, chunk);
+            const int64_t request_sized = (!multi_gpu && !peer.valid())
+                                              ? strata::prefill::loan_rules::walk_chunk(n_batched, eq_sized, cli_floor)
+                                              : eq_sized;
             if (k > 0 && request_sized < chunk) {                     // no bigger than this prompt segment needs
                 chunk = request_sized;
+                if (!o.prefill_auto) o.prefill_chunk = chunk;
+            }
+            if (!multi_gpu && !peer.valid()) {
+                cli_tail = strata::prefill::loan_rules::segment_tail(n_batched, chunk, cli_floor);
+            }
+            if (k > 0) {
+                const strata::prefill::loan_rules::ScopedTail st_tail(cli_tail);
                 k = lend_slots(chunk);
                 if (k + g_lend_keep > xcache.slots()) k = 0;
-                if (!o.prefill_auto) o.prefill_chunk = chunk;
             }
             if (o.prefill_auto) {
                 o.prefill_chunk = k > 0 ? chunk : request_chunk(n_batched, 1024);
@@ -22566,11 +22642,18 @@ int main(int argc, char** argv) {
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
-        if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
-                          host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
-                          borrow_bytes)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-            return 1;
+        {
+            const int64_t init_tail = (!multi_gpu && !peer.valid())
+                                          ? strata::prefill::loan_rules::segment_tail(
+                                                n_batched, o.prefill_chunk, strata::prefill::Prefill::stream_all_min_tokens())
+                                          : -1;
+            const strata::prefill::loan_rules::ScopedTail st_tail(init_tail);
+            if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
+                              host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
+                              borrow_bytes)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
         }
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
         mem_mark("the prompt path's buffers");
@@ -22596,7 +22679,7 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> nxt((size_t) T);
                 for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) o.tokens[(size_t) (p0 + t + 1)];
                 if (prefill.draft_kv(mtp, R_rows, nxt.data(), T, p0, e)) return true;   // E-9
-                return e.empty() && mtp.prefill(R_rows, nxt.data(), T, p0, e);
+                return e.empty() && prefill.idle(e) && mtp.prefill(R_rows, nxt.data(), T, p0, e);
             };
         }
 #if defined(STRATA_HAVE_DFLASH2)

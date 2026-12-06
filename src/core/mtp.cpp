@@ -792,6 +792,8 @@ MtpDrafter::~MtpDrafter() {
     if (owns_draft_head_ && dyn_ids_dev_) cudaFree(dyn_ids_dev_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
+    if (ev_from_cs_) cudaEventDestroy(ev_from_cs_);
+    if (ev_to_cs_) cudaEventDestroy(ev_to_cs_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_kpos_, h_row_, h_out_, h_prob_, h_min_p_, h_force_, h_floor_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
@@ -1998,6 +2000,53 @@ uint64_t MtpDrafter::experts_bytes() const {
     return (uint64_t) g_->n_expert * blob_bytes_;
 }
 
+bool MtpDrafter::wait_on_stream(cudaStream_t dst_stream, std::string& err) {
+    if (cs_ == nullptr || dst_stream == nullptr || cs_ == dst_stream) return true;
+    const OnDevice on_device(device_);
+    if (!cs_busy_) {
+        const cudaError_t q = cudaStreamQuery(cs_);
+        if (q == cudaSuccess) return true;
+        if (q != cudaErrorNotReady) {
+            err = std::string("mtp: its stream failed: ") + cudaGetErrorString(q);
+            return false;
+        }
+    }
+    if (ev_from_cs_ == nullptr) {
+        if (cudaEventCreateWithFlags(&ev_from_cs_, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return idle(err);
+        }
+    }
+    if (cudaEventRecord(ev_from_cs_, cs_) != cudaSuccess ||
+        cudaStreamWaitEvent(dst_stream, ev_from_cs_, 0) != cudaSuccess) {
+        err = std::string("mtp: stream wait event failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
+bool MtpDrafter::order_after_stream(cudaStream_t src_stream, std::string& err) {
+    if (cs_ == nullptr || src_stream == nullptr || cs_ == src_stream) return true;
+    const OnDevice on_device(device_);
+    if (ev_to_cs_ == nullptr) {
+        if (cudaEventCreateWithFlags(&ev_to_cs_, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (cudaStreamSynchronize(src_stream) != cudaSuccess) {
+                err = std::string("mtp: stream sync failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            return true;
+        }
+    }
+    if (cudaEventRecord(ev_to_cs_, src_stream) != cudaSuccess ||
+        cudaStreamWaitEvent(cs_, ev_to_cs_, 0) != cudaSuccess) {
+        err = std::string("mtp: stream order-after event failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    cs_busy_ = true;
+    return true;
+}
+
 bool MtpDrafter::experts_lend(std::string& err) {
     const uint64_t bytes = experts_bytes();
     const std::string ne_s = std::to_string(g_ ? g_->n_expert : 0);
@@ -2006,22 +2055,30 @@ bool MtpDrafter::experts_lend(std::string& err) {
     const OnDevice on_device(device_);
     if (!idle(err)) return false;
     if (chain_live_) { err = "mtp: a chain is in flight"; return false; }
-    if (experts_host_ == nullptr) {
-        // taken once and kept: the room opens and closes around every long prompt, and a second read of experts.bin
-        // (675 MiB) per prompt is what this avoids
+    if (experts_host_ == nullptr || experts_host_bytes_ != bytes) {
+        if (experts_host_ != nullptr) {
+            (void) cudaFreeHost(experts_host_);
+            experts_host_ = nullptr;
+            experts_host_bytes_ = 0;
+        }
+        // taken once and kept: experts_ is strictly read-only during decode (restored identically by experts_reclaim),
+        // so repeat lend() calls reuse this pinned host snapshot without paying another 708 MiB synchronous D2H copy.
         if (cudaMallocHost(&experts_host_, (size_t) bytes) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "mtp: the " + ne_s + " experts have no room in pinned host memory (they stay the decode's)";
             return false;
         }
+        // The block stays in VRAM, where it is: the prompt path's room slots ARE these bytes (set_ring_room_base), so
+        // this snapshot is what they are worth again once the prompt has read over them.
+        if (cudaMemcpy(experts_host_, experts_, (size_t) bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaFreeHost(experts_host_);
+            experts_host_ = nullptr;
+            experts_host_bytes_ = 0;
+            err = "mtp: copying the " + ne_s + " experts to host memory failed (they stay the decode's)";
+            return false;
+        }
         experts_host_bytes_ = bytes;
-    }
-    // The block stays in VRAM, where it is: the prompt path's room slots ARE these bytes (set_ring_room_base), so
-    // this snapshot is what they are worth again once the prompt has read over them.
-    if (cudaMemcpy(experts_host_, experts_, (size_t) bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void) cudaGetLastError();
-        err = "mtp: copying the " + ne_s + " experts to host memory failed (they stay the decode's)";
-        return false;
     }
     experts_lent_ = true;
     return true;

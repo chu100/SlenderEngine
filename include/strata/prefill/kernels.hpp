@@ -36,6 +36,11 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+/// Register-level Q8_0 -> BF16 dequantizing overload of `gr_upmix` (CUDA sm_80+; `STRATA_PF_UPMIX_Q8=0` opts out):
+/// reads GGML Q8_0 blocks directly without materializing a BF16 weight copy in HBM (`hc_bf16_view`), bit-identical to
+/// `fused_gr_dequant_q8_0` + `gr_upmix`. Returns false (nothing launched) on HIP or ineligible shapes/devices.
+bool gr_upmix_q8_0(const uint16_t* lo16, const void* w_up_q8_0, const float* R, const float* rs, const float* w_norm,
+                   float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);

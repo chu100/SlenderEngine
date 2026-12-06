@@ -109,4 +109,39 @@ void qsa_share_selection_tail(int32_t* ids, const int32_t* steps, int64_t n_q, i
 void qsa_translate_slots(const int32_t* ids, const int32_t* page_table, const int32_t* steps, int64_t n_q,
                          int64_t cap, const QsaShapes& s, int32_t* phys_slots, void* stream);
 
+/// L2-resident chunk-reach selection window: tightens the score-row stride from session capacity `max_blocks` to
+/// `align64(chunk_last_block + 2)` (clamped to `max_blocks`) and chooses a query batch window (multiple of 16,
+/// <= 4096) so the score matrix stays L2-resident (<= 24 MiB) and fits within `sel_batch * max_blocks` floats
+/// (and within `scratch_bytes` for two-pass scratch when non-zero).
+struct QsaSelectWindow {
+    int64_t batch = 256;
+    int64_t stride = 0;
+};
+QsaSelectWindow qsa_select_window(int64_t nq_total, int64_t sel_batch, int64_t max_blocks, int64_t chunk_last_block,
+                                  uint64_t scratch_bytes = 0);
+
+/// Exact 2-pass QSA block scoring (CUDA sm_80+, default on unless STRATA_SELECT_TWO_PASS=0; see qsa_two_pass.hpp).
+/// Produces a score row that qsa_block_topk turns into bit-identical ids in identical order as qsa_block_scores_tc:
+/// every block is scored once in single-pass TF32 (3x fewer MMAs), certified Cauchy-Schwarz + MMA error enclosures
+/// [S1 - eps, S1 + eps] identify the narrow top-k cut-off band, and only those boundary blocks are re-scored bit for
+/// bit with block_scores_tc_kernel's 3xTF32 arithmetic (any unsettled query falls back to full 3xTF32 on its 16-query
+/// tile).  `scratch` (qsa_two_pass_scratch_bytes(nq_cap, stride), 16-byte aligned) holds the key norms written by
+/// qsa_two_pass_keys for this layer and chunk.
+bool qsa_two_pass_on();             ///< default true on CUDA sm_80+; STRATA_SELECT_TWO_PASS=0 turns it off (HIP: false)
+bool qsa_two_pass_check_on();       ///< STRATA_SELECT_TWO_PASS_CHECK=1 (diagnostic, see qsa_two_pass_check)
+int64_t qsa_two_pass_min_blocks();  ///< STRATA_SELECT_TWO_PASS_MIN (blocks); default two_pass::kMinBlocksDefault (4096)
+uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks);
+/// Once per layer and chunk, after the indexer appends and before the calls: the norms of the pooled keys [0, n_blocks).
+bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
+                       uint64_t scratch_bytes, void* stream);
+bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                               int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
+                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks);
+/// STRATA_SELECT_TWO_PASS_CHECK=1: verify two-pass scores and ids against 3xTF32 reference row and ids.
+void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* ref_scores, const int32_t* ref_ids,
+                        const int32_t* steps, int64_t nq, int64_t nq_cap, int64_t max_blocks, int64_t cap,
+                        void* scratch, void* stream);
+/// Read (and optionally reset) the two_pass::kStatCount device counters on `stream`.
+bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
+
 }  // namespace strata::kernels

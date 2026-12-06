@@ -22,8 +22,8 @@ namespace strata::prefill::fused {
 
 /// Routed rows (token, k pairs of one expert) per tile.
 constexpr int kTileRows = 64;
-/// Experts per launch: their blob pointers travel in the launch's parameters (1 KB).
-constexpr int kMaxBatch = 128;
+/// Experts per launch: their blob pointers travel in the launch's parameters (2 KB, fits all 256 Qwen4 experts in one launch).
+constexpr int kMaxBatch = 256;
 /// The room of WideBatch::blob (below): a whole layer of 512 experts, which STRATA_PF_BATCH=512 (opt-in) launches at
 /// once on the native kernels' NT = 256 instances when all of them are resident (4 KB of kernel parameters: CUDA 12.1+,
 /// Volta and newer).  HIP, gfx906 and the Pascal / Volta build (STRATA_EXPERIMENTAL_SM60): kMaxBatch.
@@ -65,6 +65,7 @@ struct Batch {
     int e0 = 0, e1 = 0;
     const uint8_t* blob[kMaxBatch] = {};
 };
+static_assert(sizeof(Batch) <= 3800, "Batch must fit well inside CUDA's 4096-byte kernel parameter limit");
 /// Batch with room for kBatchRoom experts (e1 - e0 <= kBatchRoom): only the opt-in launches of STRATA_PF_BATCH above
 /// kMaxBatch on the native NT = 256 or warp-specialized kernels (moe_fused_iq.hpp, native_wide()) take it; every other
 /// launch takes Batch.

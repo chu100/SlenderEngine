@@ -35,10 +35,11 @@
 #define STRATA_GDN_TC_SM80 0   // device code for older cards: the wrappers trap (gdn_rec_tc never launches there)
 #endif
 
-constexpr int GTC_KP = S + 8;     // f16 k / q rows: a 272-B stride puts the 8 rows of a ldmatrix 8x8 on 8 distinct 16-B lanes
-constexpr int GTC_VP = S + 4;     // f32 v rows: lane (gid, tig) reads word 264 tig + gid, 32 distinct banks
-constexpr int GTC_PP = GCH + 8;   // f16 T / P rows: an 80-B stride, 8 rows on distinct 16-B lanes
-constexpr int GTC_CW = S / 16;    // consumer warps a block: 16 value columns each
+constexpr int GTC_KP = S + 8;          // f16 k / q rows: a 272-B stride puts the 8 rows of a ldmatrix 8x8 on 8 distinct 16-B lanes
+constexpr int GTC_VP = S + 4;          // f32 v rows: lane (gid, tig) reads word 264 tig + gid, 32 distinct banks
+constexpr int GTC_VP_HALF = S / 2 + 4; // NTL=2 f32 v rows (68): 2*tig*68 + gid = 8*tig + gid (mod 32), 32 distinct banks
+constexpr int GTC_PP = GCH + 8;        // f16 T / P rows: an 80-B stride, 8 rows on distinct 16-B lanes
+constexpr int GTC_CW = S / 16;         // consumer warps a block: 16 value columns each
 // dynamic shared memory a block, two buffers each: k / q hi / lo, v, (z), T hi / lo, P hi / lo, the token scalars
 // (beta, exp(gamma), exp(gL - gamma), gamma) as float4, (the norm's o^2 partials), T's scale 2^-et: 124,944 B
 // without the fused norm, 160,784 with it (the 166,912 opt-in of GA100)
@@ -54,6 +55,12 @@ static_assert(kTcScanSmemSplit == 97808, "gdn_tc.cuh: the split shared-memory pl
 // + the fused output norm's partial sums of squares [GTC_CW warps][GCH tokens] (SPLIT only): 98,832 B
 constexpr size_t kTcScanSmemSplitNorm = kTcScanSmemSplit + GTC_CW * GCH * 4;
 static_assert(kTcScanSmemSplitNorm == 98832, "gdn_tc.cuh: the split + norm shared-memory plan");
+// SPLIT + NTL=2 (43 KiB compact plan for 2 CTAs/SM on sm_86 / sm_89 / sm_120): single-buffered k / q hi / lo,
+// half-width v (GTC_VP_HALF = 68), scalars and ste, with T / P aliased over q hi / lo after phase (a):
+// 4 * 32 * 136 * 2 + 32 * 68 * 4 + 32 * 16 + 16 = 44,048 B -> 2 CTAs/SM (88,096 B sm_89 / 90,144 B sm_120 <= 101,376 B).
+constexpr size_t kTcScanSmemSplit2 = 4 * GCH * GTC_KP * 2 + GCH * GTC_VP_HALF * 4 + GCH * 16 + 16;
+static_assert(kTcScanSmemSplit2 == 44048, "gdn_tc.cuh: the 2-tile compact shared-memory plan");
+static_assert(4 * GCH * GTC_PP * 2 <= 2 * GCH * GTC_KP * 2, "gdn_tc.cuh: T / P alias fits inside q hi / lo");
 // the prep's scratch for a super-block (gdn_tc_scratch, one a device, 60.3 MB): the T images x 2^et as
 // [chunk][vh][2: hi, lo][GCH][GCH] f16 and their scales 2^-et as [chunk][vh], the token scalars as float4
 // [chunk][vh][GCH], the k and q images x 2^8 as [chunk][qh][4: k hi, k lo, q hi, q lo][GCH][S] and the P images x 2^8
@@ -451,7 +458,7 @@ __device__ __forceinline__ uint16_t gtc_f32_to_bf16(float f) {
 }
 
 template <bool NORM, bool SPLIT = false, int NP = 3, int NTL = 1>
-__global__ void __launch_bounds__(GTC_CW * 32, 1)
+__global__ void __launch_bounds__((GTC_CW / NTL) * 32, (SPLIT && NTL == 2) ? 2 : 1)
 gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
                    const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
                    const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T,
@@ -466,51 +473,66 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
     // by every tile of the head; v only for its columns.  The fused output norm needs the whole head in one block: NORM => NTL == 1.
     static_assert(!NORM || NTL == 1, "gdn_tc_scan_kernel: the fused output norm needs a whole head in a block");
     static_assert(GTC_CW % NTL == 0, "gdn_tc_scan_kernel: tiles of whole warps");
+    constexpr bool COMPACT = SPLIT && (NTL == 2);
     constexpr int NT = (GTC_CW / NTL) * 32;
-    extern __shared__ __align__(16) unsigned char gtc_sm[];
-    uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);                 // [2][GCH][GTC_KP]  f16 of k x 2^8 (hi)
-    uint16_t* kl = kh + 2 * GCH * GTC_KP;                               // [2][GCH][GTC_KP]  what hi left out (lo)
-    uint16_t* qh = kl + 2 * GCH * GTC_KP;                               // q likewise
-    uint16_t* ql = qh + 2 * GCH * GTC_KP;
+    constexpr int NB_KQ = COMPACT ? 1 : 2;
     constexpr int NV = SPLIT ? 1 : 2;                                   // buffers of v, T and P
-    float* sv = reinterpret_cast<float*>(ql + 2 * GCH * GTC_KP);        // [NV][GCH][GTC_VP]  v
-    uint16_t* th = reinterpret_cast<uint16_t*>(sv + NV * GCH * GTC_VP); // [NV][GCH][GTC_PP]  T x 2^et hi / lo
+    constexpr int VP = COMPACT ? GTC_VP_HALF : GTC_VP;
+    extern __shared__ __align__(16) unsigned char gtc_sm[];
+    uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);                 // [NB_KQ][GCH][GTC_KP]  f16 of k x 2^8 (hi)
+    uint16_t* kl = kh + NB_KQ * GCH * GTC_KP;                           // [NB_KQ][GCH][GTC_KP]  what hi left out (lo)
+    uint16_t* qh = kl + NB_KQ * GCH * GTC_KP;                           // q likewise
+    uint16_t* ql = qh + NB_KQ * GCH * GTC_KP;
+    float* sv = reinterpret_cast<float*>(ql + NB_KQ * GCH * GTC_KP);    // [NV][GCH][VP]  v
+    uint16_t* th = COMPACT ? qh : reinterpret_cast<uint16_t*>(sv + NV * GCH * VP); // [NV][GCH][GTC_PP]  T x 2^et hi / lo
     uint16_t* tl = th + NV * GCH * GTC_PP;
     uint16_t* ph = tl + NV * GCH * GTC_PP;                              // [NV][GCH][GTC_PP]  P x 2^8 hi / lo
     uint16_t* pl = ph + NV * GCH * GTC_PP;
-    float4* sc = reinterpret_cast<float4*>(pl + NV * GCH * GTC_PP);     // [2][GCH]  (beta, exp(gamma), exp(gL - gamma), gamma)
-    float* ste = reinterpret_cast<float*>(sc + 2 * GCH);                // [2]  2^-et
-    float* rss = ste + 2;                                               // NORM: [GTC_CW][GCH]  partial sums of squares
+    float4* sc = COMPACT ? reinterpret_cast<float4*>(sv + NV * GCH * VP)
+                         : reinterpret_cast<float4*>(pl + NV * GCH * GTC_PP); // [NB_KQ][GCH]  (beta, exp(gamma), exp(gL - gamma), gamma)
+    float* ste = reinterpret_cast<float*>(sc + NB_KQ * GCH);            // [NB_KQ]  2^-et
+    float* rss = COMPACT ? nullptr : (ste + 2);                         // NORM: [GTC_CW][GCH]  partial sums of squares
     const int vh = blockIdx.x / NTL, qhd = vh % HK, cb = (blockIdx.x % NTL) * (S / NTL);   // the tile's first column
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const size_t rs = (size_t) HV * S;
-    // chunk ch into buffer b, this thread's 16-B pieces (one cp.async group): the four k / q images (4 x GCH rows of
-    // 16 pieces: 8 a thread), v (4 a thread), the two T images (1), the two P images (1), the scalars (warp 0, 1),
-    // T's scale (thread 0, 4 B)
-    // parts: bit 0 = the k / q images, the scalars and T's scale (buffer b); bit 1 = v, T and P (buffer bv: b, or 0 in SPLIT)
+    // chunk ch into buffer b, this thread's 16-B pieces (one cp.async group):
+    // parts: bit 0 = k hi/lo + scalars (buffer bk); bit 1 = q hi/lo + ste (buffer bk);
+    //        bit 2 = v (buffer bv); bit 3 = T hi/lo + P hi/lo (buffer bv).
     auto stage = [&](int ch, int b, int parts) {
         const int64_t c_t0 = t0 + (int64_t) ch * GCH;
         const int n = (int) min((int64_t) GCH, T - c_t0);
+        const int bk = COMPACT ? 0 : b;
         const int bv = SPLIT ? 0 : b;
         if (parts & 1) {
             const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S;
 #pragma unroll
-            for (int m = 0; m < 4 * GCH * S / 8 / NT; ++m) {
+            for (int m = 0; m < 2 * GCH * S / 8 / NT; ++m) {
                 const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
-                uint16_t* dst = (im == 0 ? kh : im == 1 ? kl : im == 2 ? qh : ql) + (b * GCH + t) * GTC_KP + r;
+                uint16_t* dst = (im ? kl : kh) + (bk * GCH + t) * GTC_KP + r;
                 gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * S + r));
             }
-            if (tid < GCH) gdn_cp16(reinterpret_cast<float*>(sc + b * GCH + tid), reinterpret_cast<const float*>(scg + ((int64_t) ch * HV + vh) * GCH + tid));
-            if (tid == 0) gdn_cp4(ste + b, teg + (int64_t) ch * HV + vh);
+            if (tid < GCH) gdn_cp16(reinterpret_cast<float*>(sc + bk * GCH + tid), reinterpret_cast<const float*>(scg + ((int64_t) ch * HV + vh) * GCH + tid));
         }
         if (parts & 2) {
+            const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S + 2 * GCH * S;
+#pragma unroll
+            for (int m = 0; m < 2 * GCH * S / 8 / NT; ++m) {
+                const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
+                uint16_t* dst = (im ? ql : qh) + (bk * GCH + t) * GTC_KP + r;
+                gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * S + r));
+            }
+            if (tid == 0) gdn_cp4(ste + bk, teg + (int64_t) ch * HV + vh);
+        }
+        if (parts & 4) {
 #pragma unroll
             for (int m = 0; m < GCH * (S / NTL) / 4 / NT; ++m) {
                 const int p = tid + NT * m, t = p / (S / NTL / 4), r = (p % (S / NTL / 4)) * 4;
-                float* dst = sv + (bv * GCH + t) * GTC_VP + r;
+                float* dst = sv + (bv * GCH + t) * VP + r;
                 if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C + 2 * HK * S + vh * S + cb + r);
                 else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
+        }
+        if (parts & 8) {
 #pragma unroll
             for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
                 const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
@@ -544,15 +566,25 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
             s[j][0] = p[0]; s[j][1] = p[rs]; s[j][2] = p[8]; s[j][3] = p[rs + 8];
         }
     }
-    stage(0, 0, 3);
+    stage(0, 0, COMPACT ? (1 | 2 | 4) : (1 | 2 | 4 | 8));
     const float out_scale = rsqrtf((float) S);
     for (int ch = 0; ch < nch; ++ch) {
-        const int b = ch & 1;
+        const int b = COMPACT ? 0 : (ch & 1);
         const int64_t c_t0 = t0 + (int64_t) ch * GCH;
         const int n = (int) min((int64_t) GCH, T - c_t0);
+        // (a) state warp-max (register-only; in COMPACT overlaps k/sc cp.async of ch)
+        float m8[8] = {};
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) m8[(2 * j + (q >> 1)) & 7] = fmaxf(m8[(2 * j + (q >> 1)) & 7], fabsf(s[j][q]));
+        const float m = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
+        const int es = gtc_scale_exp(gtc_warp_max(m));
         gdn_cp_wait_all();   // this thread's pieces of chunk ch
         __syncthreads();     // every thread's: chunk ch's buffer complete; every read of the other one done
-        if (ch + 1 < nch) stage(ch + 1, b ^ 1, SPLIT ? 1 : 3);
+        if constexpr (!COMPACT) {
+            if (ch + 1 < nch) stage(ch + 1, b ^ 1, SPLIT ? (1 | 2) : (1 | 2 | 4 | 8));
+        }
         const uint16_t* bkh = kh + b * GCH * GTC_KP;
         const uint16_t* bkl = kl + b * GCH * GTC_KP;
         const uint16_t* bqh = qh + b * GCH * GTC_KP;
@@ -562,19 +594,15 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         const uint16_t* btl = tl + bv * GCH * GTC_PP;
         const uint16_t* bph = ph + bv * GCH * GTC_PP;
         const uint16_t* bpl = pl + bv * GCH * GTC_PP;
-        const float* bsv = sv + bv * GCH * GTC_VP;
+        const float* bsv = sv + bv * GCH * VP;
         const float4* bsc = sc + b * GCH;
-        // (a) X^T = S0^T K^T and QS^T = S0^T Q^T, the state x 2^es (its largest entry in [2^14, 2^15)).  The lane's
-        // maximum over eight chains (nvcc keeps the order written: one chain was 64 dependent FMNMX before the first mma)
-        float m8[8] = {};
-#pragma unroll
-        for (int j = 0; j < 16; ++j)
-#pragma unroll
-            for (int q = 0; q < 4; ++q) m8[(2 * j + (q >> 1)) & 7] = fmaxf(m8[(2 * j + (q >> 1)) & 7], fabsf(s[j][q]));
-        const float m = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
-        const int es = gtc_scale_exp(gtc_warp_max(m));
+        // (a) X^T = S0^T K^T and QS^T = S0^T Q^T, the state x 2^es (its largest entry in [2^14, 2^15)).
         float xt[4][4] = {}, qs[4][4] = {};
         gtc_prod_state<(NP == 1 ? 1 : 3), (NP == 3 ? 3 : 1)>(s, gtc_pow2(es), bkh, bkl, bqh, bql, xt, qs);
+        if constexpr (COMPACT) {
+            __syncthreads();      // q hi/lo of chunk ch are dead; stage T/P into aliased q space overlapped with (b)
+            stage(ch, 0, 8);
+        }
         // (b) Y^T = beta_i (V^T - e'_i X^T), e'_i = exp(gamma_i) 2^-(8 + es): lane (gid, tig) holds tokens
         // 8nt + 2tig and + 1, columns c0 + gid and + 8
         const float eS = gtc_pow2(-(8 + es));
@@ -582,12 +610,12 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const float4 s0 = gtc_lds128(bsc + 8 * nt + 2 * tig), s1 = gtc_lds128(bsc + 8 * nt + 2 * tig + 1);
-            const float* v = bsv + (8 * nt + 2 * tig) * GTC_VP + c0 + gid;
+            const float* v = bsv + (8 * nt + 2 * tig) * VP + c0 + gid;
             const float e0 = s0.y * eS, e1 = s1.y * eS;
             yt[nt][0] = s0.x * fmaf(-e0, xt[nt][0], v[0]);
-            yt[nt][1] = s1.x * fmaf(-e1, xt[nt][1], v[GTC_VP]);
+            yt[nt][1] = s1.x * fmaf(-e1, xt[nt][1], v[VP]);
             yt[nt][2] = s0.x * fmaf(-e0, xt[nt][2], v[8]);
-            yt[nt][3] = s1.x * fmaf(-e1, xt[nt][3], v[GTC_VP + 8]);
+            yt[nt][3] = s1.x * fmaf(-e1, xt[nt][3], v[VP + 8]);
         }
         // (c) D^T = Y^T T^T on f16x3: Y^T x 2^ey (its largest entry in [2^14, 2^15)), T's images x 2^et from the prep;
         // the accumulator comes out x 2^(ey + et) (T above its diagonal skipped)
@@ -597,6 +625,10 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 #pragma unroll
             for (int q = 0; q < 4; ++q) my4[q] = fmaxf(my4[q], fabsf(yt[nt][q]));
         const int ey = gtc_scale_exp(gtc_warp_max(fmaxf(fmaxf(my4[0], my4[1]), fmaxf(my4[2], my4[3]))));
+        if constexpr (COMPACT) {
+            gdn_cp_wait_all();    // T / P of chunk ch landed in aliased q space
+            __syncthreads();
+        }
         float dt[4][4] = {};
         gtc_prod_dt<true, (NP == 1 ? 1 : 3)>(yt, gtc_pow2(ey), bth, btl, dt);
         const float sYT = gtc_pow2(-ey) * ste[b];
@@ -655,9 +687,14 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                     if (t < n) oc_out[(c_t0 + t) * rs + (size_t) vh * S + ca + gid + 8 * (q >> 1)] = (ot[nt][q] * sOi) * out_scale;
                 }
         }
-        if (SPLIT) {   // v, T and P of this chunk are dead: every warp is past (d); the next chunk's land during (e)
+        if constexpr (COMPACT) {
+            if (ch + 1 < nch) {
+                __syncthreads();      // T, P, v, ste of chunk ch are dead; stage q, ste, v of ch + 1 overlapped with (e)
+                stage(ch + 1, 0, 2 | 4);
+            }
+        } else if constexpr (SPLIT) {   // v, T and P of this chunk are dead: every warp is past (d); the next chunk's land during (e)
             __syncthreads();
-            if (ch + 1 < nch) stage(ch + 1, 0, 2);
+            if (ch + 1 < nch) stage(ch + 1, 0, 4 | 8);
         }
         if constexpr (NORM) {
 #pragma unroll
@@ -693,6 +730,12 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
             dd[nt][0] = dt[nt][0] * f0; dd[nt][1] = dt[nt][1] * f1; dd[nt][2] = dt[nt][2] * f0; dd[nt][3] = dt[nt][3] * f1;
         }
         gtc_update_state<(NP == 1 ? 1 : 3)>(s, dd, bkh, bkl);
+        if constexpr (COMPACT) {
+            if (ch + 1 < nch) {
+                __syncthreads();      // k, sc of chunk ch are dead; stage k, sc of ch + 1 overlapped with s *= sOi + m8/es
+                stage(ch + 1, 0, 1);
+            }
+        }
 #pragma unroll
         for (int j = 0; j < 16; ++j)
 #pragma unroll

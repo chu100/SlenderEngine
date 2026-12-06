@@ -59,6 +59,15 @@ public:
     bool bf16_q8_0(const uint16_t* X_bf16, const void* W_q8_0, float* Y, int64_t T, int64_t N, int64_t K,
                    int64_t ldy = 0, int64_t ldx = 0);
 
+    /// Fused `bf16_q8_0` + skinny BF16 projection `Y_inj[T, N_inj] = X_bf16[T, K] . W_inj_bf16[N_inj, K]^T` (`N_inj <= 4`):
+    /// computes both the block-32 Q8 activation quantization and the `W_inj_bf16` dot products in a single HBM pass over
+    /// `X_bf16`, then runs `q8tc::gemm_q8_0` for `Y` (both single-shot and chunked when `act_bytes > scratch`).
+    /// Returns true if both `Y` and `Y_inj` were computed; false if ineligible or disabled (`STRATA_PF_FUSED_INJECT=0`),
+    /// having launched nothing.
+    bool bf16_q8_0_with_inject(const uint16_t* X_bf16, const void* W_q8_0, float* Y, const uint16_t* W_inj_bf16,
+                               float* Y_inj, int64_t T, int64_t N, int64_t N_inj, int64_t K, int64_t ldy = 0,
+                               int64_t ldy_inj = 0, int64_t ldx = 0);
+
     /// Shared-input quantized activation cache for consecutive `native()` q8tc / kq_tc calls using the same X buffer
     /// (e.g. QSA q/k/v, GDN qkv/gate, shared-expert gate/up). Default OFF on a new Gemm instance so callers that mutate
     /// X in place without calling `invalidate_act_cache()` can never hit stale quantized activations; Prefill enables it

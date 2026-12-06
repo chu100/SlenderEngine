@@ -796,6 +796,25 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     }
     scratch_elems_ = scratch_elems;
     invalidate_act_cache();
+#if !defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60)
+    // Warm up cuBLAS's BF16 kernel heuristic/module table at init time (mirrors rocBLAS's startup warmup above)
+    // so the first prompt's Layer-0 GDN alpha/beta BF16 GEMM never eats ~80-95 ms of one-time cuBLAS lazy init.
+    if (scratch_ != nullptr && scratch_elems_ >= 3 * 64 * 64) {
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            major >= 8) {
+            const float one = 1.0f, zero = 0.0f;
+            (void) cudaMemsetAsync(scratch_, 0, (size_t) (3 * 64 * 64) * 2, (cudaStream_t) stream_);
+            (void) cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &one, scratch_, CUDA_R_16BF, 64,
+                                scratch_ + 64 * 64, CUDA_R_16BF, 64, &zero,
+                                reinterpret_cast<float*>(scratch_ + 2 * 64 * 64), CUDA_R_32F, 64,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     return true;
 }
 
@@ -1066,6 +1085,93 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
+#if !defined(__HIPCC__)
+namespace {
+// Bandwidth-bound skinny BF16 projection Y[T, N] = beta * Y[T, N] + X[T, K] . W[N, K]^T for N <= 4, K % 8 == 0.
+// Replaces cuBLAS's slow SIMT fallback when N is not a Tensor-Core multiple of 8 (e.g. hc_inject N=4, sh_gate N=1).
+// 1 CTA = 1 token row, 256 threads (8 warps), 16-byte vectorized uint4 loads, L2-resident W, deterministic 8-warp reduction.
+template <int N_T>
+__global__ void __launch_bounds__(256)
+bf16_skinny_gemv_nt_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W, float* __restrict__ Y,
+                           int64_t K, int64_t ldx, int64_t ldy, float beta) {
+    const int64_t t = (int64_t) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int64_t k8 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X + t * ldx);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W);
+
+    float acc[N_T];
+#pragma unroll
+    for (int n = 0; n < N_T; ++n) acc[n] = 0.0f;
+
+    for (int64_t i = tid; i < k8; i += 256) {
+        const uint4 xv = x4[i];
+        const float x0 = __uint_as_float((xv.x & 0xFFFFu) << 16);
+        const float x1 = __uint_as_float(xv.x & 0xFFFF0000u);
+        const float x2 = __uint_as_float((xv.y & 0xFFFFu) << 16);
+        const float x3 = __uint_as_float(xv.y & 0xFFFF0000u);
+        const float x4f = __uint_as_float((xv.z & 0xFFFFu) << 16);
+        const float x5 = __uint_as_float(xv.z & 0xFFFF0000u);
+        const float x6 = __uint_as_float((xv.w & 0xFFFFu) << 16);
+        const float x7 = __uint_as_float(xv.w & 0xFFFF0000u);
+#pragma unroll
+        for (int n = 0; n < N_T; ++n) {
+            const uint4 wv = __ldg(w4 + (int64_t) n * k8 + i);
+            acc[n] = fmaf(x0, __uint_as_float((wv.x & 0xFFFFu) << 16), acc[n]);
+            acc[n] = fmaf(x1, __uint_as_float(wv.x & 0xFFFF0000u), acc[n]);
+            acc[n] = fmaf(x2, __uint_as_float((wv.y & 0xFFFFu) << 16), acc[n]);
+            acc[n] = fmaf(x3, __uint_as_float(wv.y & 0xFFFF0000u), acc[n]);
+            acc[n] = fmaf(x4f, __uint_as_float((wv.z & 0xFFFFu) << 16), acc[n]);
+            acc[n] = fmaf(x5, __uint_as_float(wv.z & 0xFFFF0000u), acc[n]);
+            acc[n] = fmaf(x6, __uint_as_float((wv.w & 0xFFFFu) << 16), acc[n]);
+            acc[n] = fmaf(x7, __uint_as_float(wv.w & 0xFFFF0000u), acc[n]);
+        }
+    }
+
+    __shared__ float smem[N_T][8];
+#pragma unroll
+    for (int n = 0; n < N_T; ++n) {
+        float v = acc[n];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        }
+        if (lane == 0) smem[n][warp] = v;
+    }
+    __syncthreads();
+
+    if (tid < N_T) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += smem[tid][w];
+        float* y_ptr = Y + t * ldy + tid;
+        *y_ptr = (beta == 0.0f) ? sum : fmaf(beta, *y_ptr, sum);
+    }
+}
+
+inline void launch_bf16_skinny_gemv_nt(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                                       int64_t ldx, int64_t ldy, float beta, void* stream) {
+    switch (N) {
+        case 1:
+            bf16_skinny_gemv_nt_kernel<1><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(X, W, Y, K, ldx, ldy, beta);
+            break;
+        case 2:
+            bf16_skinny_gemv_nt_kernel<2><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(X, W, Y, K, ldx, ldy, beta);
+            break;
+        case 3:
+            bf16_skinny_gemv_nt_kernel<3><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(X, W, Y, K, ldx, ldy, beta);
+            break;
+        case 4:
+            bf16_skinny_gemv_nt_kernel<4><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(X, W, Y, K, ldx, ldy, beta);
+            break;
+        default:
+            break;
+    }
+}
+}  // namespace
+#endif
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
     if (T <= 0 || N <= 0) return;
@@ -1184,6 +1290,18 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                 reinterpret_cast<const __half*>(X + t0 * K), tc_x_, n * K);
             bf16(tc_x_, W, Y + t0 * ldy, n, N, K, ldy, beta, 0, false);
         }
+        return;
+    }
+#endif
+#if !defined(__HIPCC__)
+    static const bool skinny_bf16_on = [] {
+        const char* v = std::getenv("STRATA_PF_SKINNY_BF16");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    const int64_t ldx_eff = ldx ? ldx : K;
+    if (skinny_bf16_on && N >= 1 && N <= 4 && K > 0 && (K % 8) == 0 && (ldx_eff % 8) == 0 &&
+        T <= INT_MAX && ((uintptr_t) X & 15u) == 0 && ((uintptr_t) W & 15u) == 0) {
+        launch_bf16_skinny_gemv_nt(X, W, Y, T, N, K, ldx_eff, ldy, beta, stream_);
         return;
     }
 #endif
@@ -1441,6 +1559,117 @@ inline void launch_quantize_act_bf16(const uint16_t* x_bf16, void* act_buf, int 
     const dim3 grid((unsigned) T, (unsigned) ((nb + 31) / 32));
     quantize_q8_act_bf16_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x_bf16, codes, scales, T, K, ldx);
 }
+
+// Fused block-32 BF16 -> Q8 activation quantizer + skinny BF16 projection Y_inj[T, N_INJ] = X . W_inj^T.
+// Uses the exact 8-lanes-per-32-element coalesced layout and amax reduction tree of `quantize_q8_act_bf16_kernel`
+// (bit-identical `codes` and `scales`), while simultaneously dotting against L2-resident `w_inj` in one HBM pass.
+template <int N_INJ>
+__global__ void __launch_bounds__(256)
+quantize_q8_act_bf16_inject_kernel(const uint16_t* __restrict__ x_bf16, int8_t* __restrict__ codes,
+                                   float* __restrict__ scales, const uint16_t* __restrict__ w_inj,
+                                   float* __restrict__ y_inj, int T, int K, int ldx, int ldy_inj) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int nb = K >> 5;
+    const int t = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int blk_off = tid >> 3;
+    const int sub = tid & 7;
+    if (t >= T) return;
+
+    float acc[N_INJ];
+#pragma unroll
+    for (int n = 0; n < N_INJ; ++n) acc[n] = 0.0f;
+
+    for (int blk_base = 0; blk_base < nb; blk_base += 32) {
+        const int blk = blk_base + blk_off;
+        const bool active = (blk < nb);
+        float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+        const int col = (blk << 5) + (sub << 2);
+        if (active) {
+            const uint2 raw = *reinterpret_cast<const uint2*>(x_bf16 + (size_t) t * ldx + col);
+            f0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+            f1 = __uint_as_float(raw.x & 0xFFFF0000u);
+            f2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+            f3 = __uint_as_float(raw.y & 0xFFFF0000u);
+        }
+        float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+
+        if (active) {
+            const float d = amax * (1.0f / 127.0f);
+            const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            const uint32_t q0 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(f0 * inv_d);
+            const uint32_t q1 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(f1 * inv_d);
+            const uint32_t q2 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(f2 * inv_d);
+            const uint32_t q3 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(f3 * inv_d);
+            *reinterpret_cast<uint32_t*>(codes + (size_t) t * K + col) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            if (sub == 0) scales[(size_t) t * nb + blk] = d;
+#pragma unroll
+            for (int n = 0; n < N_INJ; ++n) {
+                const uint2 wraw = __ldg(reinterpret_cast<const uint2*>(w_inj + (size_t) n * K + col));
+                acc[n] = fmaf(f0, __uint_as_float((wraw.x & 0xFFFFu) << 16), acc[n]);
+                acc[n] = fmaf(f1, __uint_as_float(wraw.x & 0xFFFF0000u), acc[n]);
+                acc[n] = fmaf(f2, __uint_as_float((wraw.y & 0xFFFFu) << 16), acc[n]);
+                acc[n] = fmaf(f3, __uint_as_float(wraw.y & 0xFFFF0000u), acc[n]);
+            }
+        }
+    }
+
+    __shared__ float smem[N_INJ][8];
+#pragma unroll
+    for (int n = 0; n < N_INJ; ++n) {
+        float v = acc[n];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        }
+        if (lane == 0) smem[n][warp] = v;
+    }
+    __syncthreads();
+
+    if (tid < N_INJ) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += smem[tid][w];
+        y_inj[(size_t) t * ldy_inj + tid] = sum;
+    }
+#else
+    (void) x_bf16; (void) codes; (void) scales; (void) w_inj; (void) y_inj;
+    (void) T; (void) K; (void) ldx; (void) ldy_inj;
+#endif
+}
+
+inline void launch_quantize_act_bf16_inject(const uint16_t* x_bf16, void* act_buf, const uint16_t* w_inj, float* y_inj,
+                                            int T, int N_inj, int K, int ldx, int ldy_inj, void* stream) {
+    if (T <= 0 || K <= 0) return;
+    const size_t codes_bytes = ((size_t) T * (size_t) K + 255u) & ~size_t(255u);
+    int8_t* codes = static_cast<int8_t*>(act_buf);
+    float* scales = reinterpret_cast<float*>(static_cast<uint8_t*>(act_buf) + codes_bytes);
+    switch (N_inj) {
+        case 1:
+            quantize_q8_act_bf16_inject_kernel<1><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+                x_bf16, codes, scales, w_inj, y_inj, T, K, ldx, ldy_inj);
+            break;
+        case 2:
+            quantize_q8_act_bf16_inject_kernel<2><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+                x_bf16, codes, scales, w_inj, y_inj, T, K, ldx, ldy_inj);
+            break;
+        case 3:
+            quantize_q8_act_bf16_inject_kernel<3><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+                x_bf16, codes, scales, w_inj, y_inj, T, K, ldx, ldy_inj);
+            break;
+        case 4:
+            quantize_q8_act_bf16_inject_kernel<4><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+                x_bf16, codes, scales, w_inj, y_inj, T, K, ldx, ldy_inj);
+            break;
+        default:
+            break;
+    }
+}
 }  // namespace
 #endif
 
@@ -1478,6 +1707,61 @@ bool Gemm::bf16_q8_0(const uint16_t* X_bf16, const void* W_q8_0, float* Y, int64
         for (int64_t t0 = 0; t0 < T; t0 += max_t) {
             const int64_t chunk = (T - t0 < max_t) ? (T - t0) : max_t;
             launch_quantize_act_bf16(X_bf16 + t0 * ldx_eff, scratch_, (int) chunk, (int) K, (int) ldx_eff, stream_);
+            strata::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y + t0 * ldy_eff,
+                                             (int) chunk, (int) N, (int) K, (int) ldy_eff, stream_);
+        }
+    }
+    if (side_scratch_ != nullptr) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+    return true;
+#endif
+}
+
+bool Gemm::bf16_q8_0_with_inject(const uint16_t* X_bf16, const void* W_q8_0, float* Y, const uint16_t* W_inj_bf16,
+                                 float* Y_inj, int64_t T, int64_t N, int64_t N_inj, int64_t K, int64_t ldy,
+                                 int64_t ldy_inj, int64_t ldx) {
+#if defined(__HIPCC__)
+    (void) X_bf16; (void) W_q8_0; (void) Y; (void) W_inj_bf16; (void) Y_inj;
+    (void) T; (void) N; (void) N_inj; (void) K; (void) ldy; (void) ldy_inj; (void) ldx;
+    return false;
+#else
+    static const bool fused_inject_on = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_INJECT");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (!fused_inject_on) return false;
+    if (T <= 0) return true;
+    const int64_t ldy_eff = ldy > 0 ? ldy : N;
+    const int64_t ldy_inj_eff = ldy_inj > 0 ? ldy_inj : N_inj;
+    const int64_t ldx_eff = ldx > 0 ? ldx : K;
+    if (N <= 0 || W_inj_bf16 == nullptr || Y_inj == nullptr || N_inj < 1 || N_inj > 4 ||
+        K < 256 || (K % 256) != 0 || ldx_eff < K || (ldx_eff % 4) != 0 ||
+        T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy_eff > INT_MAX || ldy_inj_eff > INT_MAX || ldx_eff > INT_MAX ||
+        ((uintptr_t) W_q8_0 & 15u) != 0 || ((uintptr_t) X_bf16 & 7u) != 0 || ((uintptr_t) W_inj_bf16 & 7u) != 0 ||
+        scratch_ == nullptr || scratch_elems_ <= 0 ||
+        (size_t) scratch_elems_ * 2 < strata::kernels::q8tc::act_bytes(1, (int) K) ||
+        !strata::kernels::q8tc::available()) {
+        return false;
+    }
+    invalidate_act_cache();
+    const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
+    const size_t need_all = strata::kernels::q8tc::act_bytes((int) T, (int) K);
+    if (need_all <= scratch_bytes) {
+        launch_quantize_act_bf16_inject(X_bf16, scratch_, W_inj_bf16, Y_inj, (int) T, (int) N_inj, (int) K,
+                                        (int) ldx_eff, (int) ldy_inj_eff, stream_);
+        strata::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y, (int) T, (int) N, (int) K, (int) ldy_eff, stream_);
+    } else {
+        const size_t per_tok = (size_t) K + (size_t) (K / 32) * sizeof(float);
+        int64_t max_t = (int64_t) (scratch_bytes / per_tok);
+        if (max_t > T) max_t = T;
+        while (max_t > 1 && strata::kernels::q8tc::act_bytes((int) max_t, (int) K) > scratch_bytes) --max_t;
+        if (max_t >= 128) max_t = (max_t / 128) * 128;
+        else if (max_t >= 64) max_t = (max_t / 64) * 64;
+        if (max_t < 1) max_t = 1;
+        for (int64_t t0 = 0; t0 < T; t0 += max_t) {
+            const int64_t chunk = (T - t0 < max_t) ? (T - t0) : max_t;
+            launch_quantize_act_bf16_inject(X_bf16 + t0 * ldx_eff, scratch_, W_inj_bf16, Y_inj + t0 * ldy_inj_eff,
+                                            (int) chunk, (int) N_inj, (int) K, (int) ldx_eff, (int) ldy_inj_eff,
+                                            stream_);
             strata::kernels::q8tc::gemm_q8_0(W_q8_0, scratch_, Y + t0 * ldy_eff,
                                              (int) chunk, (int) N, (int) K, (int) ldy_eff, stream_);
         }

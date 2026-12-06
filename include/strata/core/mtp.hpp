@@ -282,6 +282,12 @@ public:
         }
         return st_;
     }
+    /// Non-blocking K/V state reference for stream-ordered callers (e.g. Prefill::draft_kv after wait_on_stream).
+    QsaState& kv_state_rw_async() { return st_; }
+    /// Order `dst_stream` after any pending work on `cs_` via a GPU event (zero host sync).
+    bool wait_on_stream(cudaStream_t dst_stream, std::string& err);
+    /// Order subsequent work on `cs_` after `src_stream` via a GPU event (zero host sync).
+    bool order_after_stream(cudaStream_t src_stream, std::string& err);
     /// The first cell whose K/V the draft layer can still read: the window's start for this prompt, and never below
     /// the KVA floor (cells built from approximated rows are not read, so they are not built either).
     int64_t first_needed() const {
@@ -402,6 +408,8 @@ private:
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;
     cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs
+    cudaEvent_t ev_from_cs_ = nullptr;                  ///< cs_ -> external stream handoff (zero host sync)
+    cudaEvent_t ev_to_cs_ = nullptr;                    ///< external stream -> cs_ handoff (zero host sync)
     int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0;
     int32_t chain_tok_[8] = {};
     float chain_prob_[8] = {};
