@@ -54,6 +54,10 @@ struct G4Opts {
     std::string mtp_path;             // --mtp <path>: gemma4-assistant GGUF drafter (empty = disabled)
     int draft_n = 4;                  // --draft-n <K>: draft length per round, clamped to 1..7
     float draft_pmin = 0.25f;         // --draft-pmin <p>: confidence early-exit threshold
+    // ---- V1: Adaptive On-Demand 0-MiB-at-rest Vision Encoder (mmproj-F16.gguf)
+    std::string mmproj_path;          // --mmproj <path> (or auto-discovered mmproj-F16.gguf when --vision)
+    bool vision_enabled = false;      // --vision / --mmproj / --image / --emb: enables PictureHooks & vision prefill
+    int vision_budget = 280;          // --vision-budget <cells>: Gemma 4 soft-token budget per image (default 280)
 };
 
 struct G4Engine;
@@ -94,6 +98,33 @@ bool g4_topk(const G4Engine* e, int row, int k, std::vector<std::pair<int, float
 /// M6: Speculative decode counters (false when no MTP drafter is loaded or 0 rounds have run).
 bool g4_spec_stats(const G4Engine* e, long long* rounds, long long* drafted, long long* accepted,
                    double* accept_rate, double* avg_len);
+
+/// V1: Vision image reference returned by `g4_load_images` (matches `strata::runtime::PictureRef`).
+struct G4ImageRef {
+    int64_t cell = 0;
+    int64_t n = 0;
+    uint64_t hash = 0;
+};
+
+/// True when vision input (`PictureHooks` / `.sve` / raw images) is enabled on this engine.
+bool g4_has_vision(const G4Engine* e);
+/// True when an in-process `mmproj` CUDA vision encoder is staged in host RAM (0 MiB VRAM at rest).
+bool g4_has_vision_encoder(const G4Engine* e);
+/// Token ID of `<|image|>` placeholder runs (default 258880 for Gemma 4).
+int32_t g4_image_token_id(const G4Engine* e);
+/// Plan a raw image file's Gemma 4 soft-token cell count & target canvas without touching the GPU.
+bool g4_plan_image_file(const G4Engine* e, const std::string& path, int& out_cells, int& out_w, int& out_h,
+                        std::string& err);
+/// Load & stage images (`.sve` SVE1 embeddings file or raw PNG/JPG/BMP/GIF file(s)) over `<|image|>` runs in `ids`.
+/// For raw images, transiently borrows VRAM strictly inside `free_b - safety_floor` (0 expert evictions), encodes
+/// directly to a small GPU embedding buffer, and immediately releases 100% of encoder VRAM before returning.
+bool g4_load_images(G4Engine* e, const std::vector<std::string>& paths, const std::vector<int32_t>& ids,
+                    const std::vector<uint64_t>& keys, std::vector<G4ImageRef>& out_refs, std::string& err);
+/// Release any staged transient GPU image embeddings.
+void g4_clear_images(G4Engine* e);
+/// V1: Vision encoder telemetry (false when 0 images have been encoded).
+bool g4_vision_stats(const G4Engine* e, long long* images_encoded, double* total_encode_ms,
+                     double* last_encode_ms, double* last_peak_mib, std::string* last_mode);
 /// Debug/gate only: append one (layer, expert) two-byte record an expert pick to `path`, so a routing profile can be
 /// fitted from a real run.  Called before the first step; an empty path is a no-op.
 void g4_set_picks_file(G4Engine* e, const char* path);

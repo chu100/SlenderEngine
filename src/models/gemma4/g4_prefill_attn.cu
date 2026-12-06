@@ -557,6 +557,9 @@ struct Fa2Args {
     int H;
     int window;
     bool swa;
+    int n_spans;
+    int span_start[kMaxFa2ImageSpans];
+    int span_end[kMaxFa2ImageSpans];
 };
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -617,7 +620,7 @@ __device__ __forceinline__ float quad_sum(float v) {
     return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
-template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false>
+template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false, bool HAS_SPANS = false>
 __global__ void __launch_bounds__(Fa2Cfg<HD, RG, NS>::kThreads, (HD == 256 ? 2 : 1))
 k_prefill_attn_fa2(const Fa2Args a) {
     using C = Fa2Cfg<HD, RG, NS>;
@@ -649,12 +652,25 @@ k_prefill_attn_fa2(const Fa2Args a) {
 
     const int first = pos_blk * P;
     const int last = min(first + P, a.n_tok) - 1;
-    const int kmax = a.pos0 + last;
+    int kmax = a.pos0 + last;
+    if constexpr (HAS_SPANS) {
+        const int q_lo = a.pos0 + first;
+        const int q_hi = a.pos0 + last;
+        for (int sp = 0; sp < a.n_spans; ++sp) {
+            const int ss = a.span_start[sp];
+            const int se = a.span_end[sp];
+            if (q_lo < se && q_hi >= ss) {
+                kmax = max(kmax, se - 1);
+            }
+        }
+        kmax = min(kmax, a.pos0 + a.n_tok - 1);
+    }
     const int kmin = (a.swa && a.window > 0) ? max(0, a.pos0 + first - a.window + 1) : 0;
 
     // Load Q fragments directly from FP16 `q16` ([n_tok][H][HD]) into MMA A registers.
     // Recompute rrow/rhead/rok in epilogue instead of keeping 6 extra regs live across the tile loop.
     unsigned qf[KS][4];
+    int rpos[2];
     int rhi[2];
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
@@ -662,7 +678,18 @@ k_prefill_attn_fa2(const Fa2Args a) {
         const int row = first + rr % P;
         const int rrow_e = (row <= last) ? row : last;
         const int rhead_e = h * G + rr / P;
-        rhi[e] = a.pos0 + rrow_e;
+        const int p_e = a.pos0 + rrow_e;
+        rpos[e] = p_e;
+        int hi_e = p_e;
+        if constexpr (HAS_SPANS) {
+            for (int sp = 0; sp < a.n_spans; ++sp) {
+                if (p_e >= a.span_start[sp] && p_e < a.span_end[sp]) {
+                    hi_e = min(a.span_end[sp] - 1, a.pos0 + a.n_tok - 1);
+                    break;
+                }
+            }
+        }
+        rhi[e] = hi_e;
         const __half* q_ptr = a.q16 + ((size_t) rrow_e * (size_t) a.H + (size_t) rhead_e) * (size_t) HD +
                               (size_t) (ds * C::SW + 2 * tq);
 #pragma unroll
@@ -899,7 +926,7 @@ k_prefill_attn_fa2(const Fa2Args a) {
         unsigned pa[4];
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-            const int rlo_e = (a.swa && a.window > 0) ? max(0, rhi[e] - a.window + 1) : 0;
+            const int rlo_e = (a.swa && a.window > 0) ? max(0, rpos[e] - a.window + 1) : 0;
             float v[2][2];
             float mx = -INFINITY;
 #pragma unroll
@@ -970,12 +997,12 @@ k_prefill_attn_fa2(const Fa2Args a) {
 
 #else
 
-template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false>
+template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false, bool HAS_SPANS = false>
 __global__ void k_prefill_attn_fa2(const Fa2Args) {}
 
 #endif
 
-template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false>
+template <int HD, int RG, int NS, KvType T, bool KEQV, bool FUSED_KEQV = false, bool HAS_SPANS = false>
 void launch_fa2_typed(const Fa2Args& a, cudaStream_t st) {
     using C = Fa2Cfg<HD, RG, NS>;
     const int G = a.H / a.kv.n_kv;
@@ -987,22 +1014,22 @@ void launch_fa2_typed(const Fa2Args& a, cudaStream_t st) {
     G4PF_CK(cudaGetDevice(&dev));
     if (sized_dev != dev) {
         if constexpr (C::kSmemBytes > 48u * 1024u) {
-            G4PF_CK(cudaFuncSetAttribute(k_prefill_attn_fa2<HD, RG, NS, T, KEQV, FUSED_KEQV>,
+            G4PF_CK(cudaFuncSetAttribute(k_prefill_attn_fa2<HD, RG, NS, T, KEQV, FUSED_KEQV, HAS_SPANS>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::kSmemBytes));
         }
         sized_dev = dev;
     }
-    k_prefill_attn_fa2<HD, RG, NS, T, KEQV, FUSED_KEQV><<<grid, C::kThreads, C::kSmemBytes, st>>>(a);
+    k_prefill_attn_fa2<HD, RG, NS, T, KEQV, FUSED_KEQV, HAS_SPANS><<<grid, C::kThreads, C::kSmemBytes, st>>>(a);
     G4PF_CK(cudaGetLastError());
 }
 
-template <int HD, int RG, int NS, bool KEQV, bool FUSED_KEQV = false>
+template <int HD, int RG, int NS, bool KEQV, bool FUSED_KEQV = false, bool HAS_SPANS = false>
 void dispatch_fa2_kvtype(const Fa2Args& a, cudaStream_t st) {
     switch (a.kv.type) {
-    case KvType::F32:  launch_fa2_typed<HD, RG, NS, KvType::F32,  KEQV, FUSED_KEQV>(a, st); break;
-    case KvType::F16:  launch_fa2_typed<HD, RG, NS, KvType::F16,  KEQV, FUSED_KEQV>(a, st); break;
-    case KvType::Fp8:  launch_fa2_typed<HD, RG, NS, KvType::Fp8,  KEQV, FUSED_KEQV>(a, st); break;
-    case KvType::Q8_0: launch_fa2_typed<HD, RG, NS, KvType::Q8_0, KEQV, FUSED_KEQV>(a, st); break;
+    case KvType::F32:  launch_fa2_typed<HD, RG, NS, KvType::F32,  KEQV, FUSED_KEQV, HAS_SPANS>(a, st); break;
+    case KvType::F16:  launch_fa2_typed<HD, RG, NS, KvType::F16,  KEQV, FUSED_KEQV, HAS_SPANS>(a, st); break;
+    case KvType::Fp8:  launch_fa2_typed<HD, RG, NS, KvType::Fp8,  KEQV, FUSED_KEQV, HAS_SPANS>(a, st); break;
+    case KvType::Q8_0: launch_fa2_typed<HD, RG, NS, KvType::Q8_0, KEQV, FUSED_KEQV, HAS_SPANS>(a, st); break;
     }
 }
 
@@ -1137,7 +1164,8 @@ void prefill_attn_fa2(const G4KvLayer& kv, const void* q16, const void* k16_all_
                       float* att_out, int n_tok, int pos0, int H, int D, int window, bool swa, bool k_eq_v,
                       void* stream,
                       const float* k_norm,
-                      const float2* rope_lo, const float2* rope_hi, int rope_pairs) {
+                      const float2* rope_lo, const float2* rope_hi, int rope_pairs,
+                      const G4ImageSpan* image_spans, int n_image_spans) {
     if (n_tok <= 0) return;
     if ((D != 256 && D != 512) || kv.n_kv <= 0 || H % kv.n_kv != 0) {
         std::fprintf(stderr, "g4_prefill: unsupported FA2 shape (H=%d, n_kv=%d, D=%d)\n", H, kv.n_kv, D);
@@ -1160,19 +1188,41 @@ void prefill_attn_fa2(const G4KvLayer& kv, const void* q16, const void* k16_all_
     a.H = H;
     a.window = window;
     a.swa = swa;
+    a.n_spans = 0;
+
+    // Gemma 4 bidirectional vision attention applies ONLY to SWA window layers (D == 256, !k_eq_v).
+    // Global k_eq_v layers (D == 512) and text-only prompts always take the zero-overhead causal path.
+    if (swa && !k_eq_v && D == 256 && image_spans != nullptr && n_image_spans > 0) {
+        const int q_lo = pos0;
+        const int q_hi = pos0 + n_tok;
+        for (int i = 0; i < n_image_spans && a.n_spans < kMaxFa2ImageSpans; ++i) {
+            const int ss = image_spans[i].start;
+            const int se = image_spans[i].end;
+            if (se > ss && ss < q_hi && se > q_lo) {
+                a.span_start[a.n_spans] = ss;
+                a.span_end[a.n_spans] = se;
+                ++a.n_spans;
+            }
+        }
+    }
 
     if (D == 256) {
-        if (k_eq_v) dispatch_fa2_kvtype<256, 4, 2, true>(a, st);
-        else        dispatch_fa2_kvtype<256, 4, 2, false>(a, st);
+        if (k_eq_v) {
+            dispatch_fa2_kvtype<256, 4, 2, true, false, false>(a, st);
+        } else if (a.n_spans > 0) {
+            dispatch_fa2_kvtype<256, 4, 2, false, false, true>(a, st);
+        } else {
+            dispatch_fa2_kvtype<256, 4, 2, false, false, false>(a, st);
+        }
     } else {
         if (k_eq_v) {
             if (k16_all_or_chunk == nullptr && k_norm != nullptr) {
-                dispatch_fa2_kvtype<512, 4, 4, true, true>(a, st);
+                dispatch_fa2_kvtype<512, 4, 4, true, true, false>(a, st);
             } else {
-                dispatch_fa2_kvtype<512, 4, 4, true, false>(a, st);
+                dispatch_fa2_kvtype<512, 4, 4, true, false, false>(a, st);
             }
         } else {
-            dispatch_fa2_kvtype<512, 4, 4, false>(a, st);
+            dispatch_fa2_kvtype<512, 4, 4, false, false, false>(a, st);
         }
     }
 

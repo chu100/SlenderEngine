@@ -52,6 +52,13 @@
 #include "g4_profile.hpp"
 #include "g4_tier.hpp"
 
+#if defined(STRATA_G4_HAVE_VISION)
+#include "strata/vision/encoder_cuda.hpp"
+#include "strata/vision/encoder_region.hpp"
+#include "strata/vision/mmproj.hpp"
+#include "strata/vision/preprocess.hpp"
+#endif
+
 namespace strata::models::gemma4 {
 
 namespace {
@@ -160,6 +167,13 @@ struct G4Model {
     gpu::G4BpHeadWeights bp_head{};
     /// M6: Gemma 4 Assistant MTP drafter (~428.6 MiB), loaded BEFORE G4Tier::open so the tier accounts for its VRAM.
     std::unique_ptr<G4MtpDrafter> mtp;
+    /// V1: Adaptive on-demand 0-MiB-at-rest vision projector staged in pinned host RAM (`mmproj-F16.gguf`).
+    bool vision_enabled = false;
+    int32_t image_token_id = 258880;   // Gemma 4 `<|image|>`
+    int vision_budget = 280;           // default Gemma 4 soft-token budget per image
+#if defined(STRATA_G4_HAVE_VISION)
+    std::unique_ptr<strata::vision::CudaEncoder> vision_enc;
+#endif
     std::vector<int> gu_type, d_type;
     std::vector<size_t> exp_bytes;
 
@@ -195,6 +209,9 @@ struct G4Model {
     }
     bool load(const std::string& path, const G4Opts& o, std::string& err, G4State** out_state);
     ~G4Model() {
+#if defined(STRATA_G4_HAVE_VISION)
+        vision_enc.reset();
+#endif
         cpu_experts.reset();
         gpu::bp422_weights_free(bp_head);
         for (void* p : owned) cudaFree(p);
@@ -240,6 +257,13 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         return false;
     }
     if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens")) n_vocab = (int) v->count;
+    if (const strata::MetaValue* v = meta.get("tokenizer.ggml.image_token_id"); v && v->is_num()) {
+        image_token_id = (int32_t) v->num();
+    } else if (const strata::MetaValue* v2 = meta.get("gemma4.image_token_id"); v2 && v2->is_num()) {
+        image_token_id = (int32_t) v2->num();
+    }
+    vision_enabled = o.vision_enabled || !o.mmproj_path.empty();
+    vision_budget = o.vision_budget > 0 ? o.vision_budget : 280;
 
     auto arr = [&](const char* k, int n, std::vector<int>& out) {
         const strata::MetaValue* v = meta.get(p + k);
@@ -625,6 +649,41 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
             }
         }
     }
+    // V1: Stage Gemma 4 vision projector (`mmproj-F16.gguf`) once into pinned host RAM (0 MiB VRAM at rest!).
+    // `vis->create(...)` is deferred until the first raw image arrives, so text-only turns incur 0.0 MiB VRAM delta
+    // and G4Tier retains 100% of static-core and SLRU expert slots.
+    if (!o.mmproj_path.empty()) {
+#if defined(STRATA_G4_HAVE_VISION)
+        strata::vision::Mmproj mp;
+        if (!mp.open(o.mmproj_path, err, "gemma4v")) {
+            err = "g4: mmproj open failed (" + o.mmproj_path + "): " + err;
+            return false;
+        }
+        if (mp.hp().proj != N) {
+            err = "g4: mmproj projection width (" + std::to_string(mp.hp().proj) +
+                  ") differs from Gemma 4 embedding width (" + std::to_string(N) + ")";
+            return false;
+        }
+        auto enc = std::make_unique<strata::vision::CudaEncoder>();
+        if (!enc->stage(mp, true, err)) {
+            err = "g4: mmproj stage failed: " + err;
+            return false;
+        }
+        const int vp = mp.hp().patch;
+        const int vm = mp.hp().merge;
+        mp.release();
+        std::fprintf(stderr,
+                     "g4: vision projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
+                     "pool=%dx%d, budget=%d)\n",
+                     o.mmproj_path.c_str(), (double) enc->weights_bytes() / (1024.0 * 1024.0),
+                     enc->is_pinned() ? "pinned" : "pageable", vp, vm, vm, vision_budget);
+        vision_enc = std::move(enc);
+        vision_enabled = true;
+#else
+        err = "g4: --mmproj requires CUDA build with strata_vision";
+        return false;
+#endif
+    }
     gpu_gib = (double) bytes / (1 << 30);
     *out_state = state_guard.release();
     std::fprintf(stderr,
@@ -728,6 +787,28 @@ struct G4State {
     std::vector<G4KvLayer> kv;
     size_t kv_bytes = 0;
 
+    // ---- V1: Transient GPU image embedding buffer (~3 MiB per 280-cell image, released immediately after prefill)
+    float* d_img_embd = nullptr;
+    size_t d_img_embd_bytes = 0;
+    std::vector<G4PrefillImageSpan> pending_images;
+    long long vis_images_encoded = 0;
+    double vis_total_encode_ms = 0.0;
+    double vis_last_encode_ms = 0.0;
+    double vis_last_peak_mib = 0.0;
+    std::string vis_last_mode;
+
+    void clear_images() {
+        if (d_img_embd) {
+            if (last_on_stream && stream) (void) cudaStreamSynchronize(stream);
+            (void) cudaFree(d_img_embd);
+            d_img_embd = nullptr;
+        }
+        d_img_embd_bytes = 0;
+        pending_images.clear();
+    }
+    bool load_images(const std::vector<std::string>& paths, const std::vector<int32_t>& ids,
+                     const std::vector<uint64_t>& keys, std::vector<G4ImageRef>& out_refs, std::string& err);
+
     bool init(const G4Model& model, const G4Opts& o, std::string& err);
     void forward(int tok);
     /// M5: chunked batched prefill of `n` prompt tokens; leaves logits & argmax ready for `toks[n - 1]`.
@@ -758,6 +839,7 @@ struct G4State {
 };
 
 G4State::~G4State() {
+    clear_images();
     prefill_ws.release();
     if (stream) cudaStreamSynchronize(stream);
     if (copy_stream) cudaStreamSynchronize(copy_stream);
@@ -1555,10 +1637,24 @@ void G4State::forward(int tok) {
 
 void G4State::prefill(const int32_t* toks, int n) {
     if (n <= 0 || !toks) return;
-    if (!batch_prefill || !dense_fp32 || attn != 3 || n <= 4 || capture_layers || picks ||
-        !rope_tab_swa.lo || !rope_tab_full.lo) {
+    bool has_active_images = false;
+    for (const G4PrefillImageSpan& sp : pending_images) {
+        if (sp.n_rows > 0 && sp.d_embd != nullptr && sp.pos < pos + n && sp.pos + sp.n_rows > pos) {
+            has_active_images = true;
+            break;
+        }
+    }
+    if (!has_active_images &&
+        (!batch_prefill || !dense_fp32 || attn != 3 || n <= 4 || capture_layers || picks ||
+         !rope_tab_swa.lo || !rope_tab_full.lo)) {
         for (int i = 0; i < n; ++i) forward((int) toks[i]);
         return;
+    }
+    if (has_active_images && (!rope_tab_swa.lo || !rope_tab_full.lo)) {
+        for (int l = 0; l < m->n_layers; ++l) {
+            if (m->swa[(size_t) l] && !rope_tab_swa.lo) rope_tab_swa = gpu::rope_tab_build(m->rope(l), ctx);
+            else if (!m->swa[(size_t) l] && !rope_tab_full.lo) rope_tab_full = gpu::rope_tab_build(m->rope(l), ctx);
+        }
     }
     if (last_on_stream) {
         G4CK(cudaStreamSynchronize(stream));
@@ -1615,13 +1711,31 @@ void G4State::prefill(const int32_t* toks, int n) {
     const bool ok = prefill_ws.run(mv, kv.data(),
                                    rope_tab_swa.lo, rope_tab_swa.hi, rope_tab_swa.n_pairs,
                                    rope_tab_full.lo, rope_tab_full.hi, rope_tab_full.n_pairs,
-                                   toks, n, pos, x, reserve_bytes, stream, copy_stream, err);
+                                   toks, n, pos, x, reserve_bytes, stream, copy_stream, err,
+                                   has_active_images ? pending_images.data() : nullptr,
+                                   has_active_images ? (int) pending_images.size() : 0);
     if (!ok) {
+        if (has_active_images) {
+            std::fprintf(stderr, "g4: vision prefill failed (%s)\n", err.c_str());
+            clear_images();
+            return;
+        }
         std::fprintf(stderr, "g4: batched prefill fallback to single-token (%s)\n", err.c_str());
         for (int i = 0; i < n; ++i) forward((int) toks[i]);
         return;
     }
     pos += n;
+    // Immediately free transient `d_img_embd` once all staged image spans have been consumed into KV cache (0 MiB VRAM at rest).
+    if (!pending_images.empty()) {
+        bool all_done = true;
+        for (const G4PrefillImageSpan& sp : pending_images) {
+            if (sp.pos + sp.n_rows > pos) {
+                all_done = false;
+                break;
+            }
+        }
+        if (all_done) clear_images();
+    }
     if (verify_cap > 1) history.insert(history.end(), toks, toks + n);
     const int N = mm.N;
     gpu::rms_fast(x, mm.out_norm, h, N, 1, mm.eps, stream);
@@ -2181,6 +2295,354 @@ int G4State::spec_step(int cur_tok, int32_t* out_toks, int max_out, int* out_n_d
     return n_emit;
 }
 
+namespace {
+
+uint64_t g4_fnv1a(const void* data, size_t len, uint64_t h = 14695981039346656037ull) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t) p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+bool g4_read_file_bytes(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "cannot open " + path;
+        return false;
+    }
+    if (std::fseek(f, 0, SEEK_END) != 0) {
+        std::fclose(f);
+        err = "cannot seek " + path;
+        return false;
+    }
+    const long sz = std::ftell(f);
+    if (sz <= 0 || sz > (256l << 20)) {
+        std::fclose(f);
+        err = "invalid or oversized image file: " + path;
+        return false;
+    }
+    std::rewind(f);
+    out.resize((size_t) sz);
+    const size_t got = std::fread(out.data(), 1, (size_t) sz, f);
+    std::fclose(f);
+    if (got != (size_t) sz) {
+        out.clear();
+        err = "short read on " + path;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool G4State::load_images(const std::vector<std::string>& paths, const std::vector<int32_t>& ids,
+                          const std::vector<uint64_t>& keys, std::vector<G4ImageRef>& out_refs, std::string& err) {
+    clear_images();
+    out_refs.clear();
+    if (paths.empty()) return true;
+    const G4Model& mm = *m;
+    const int N = mm.N;
+    const int32_t img_tok = mm.image_token_id;
+
+    // Locate contiguous runs of `<|image|>` in `ids`.
+    struct Run {
+        int pos = 0;
+        int len = 0;
+    };
+    std::vector<Run> runs;
+    {
+        const int n = (int) ids.size();
+        for (int i = 0; i < n;) {
+            if (ids[(size_t) i] != img_tok) {
+                ++i;
+                continue;
+            }
+            int j = i + 1;
+            while (j < n && ids[(size_t) j] == img_tok) ++j;
+            runs.push_back({i, j - i});
+            i = j;
+        }
+    }
+    if (runs.empty()) {
+        err = "prompt contains no <|image|> (" + std::to_string(img_tok) + ") token spans";
+        return false;
+    }
+
+    // Detect pre-encoded `.sve` (`SVE1` magic 0x31455653) vs raw image files.
+    uint32_t magic = 0;
+    {
+        std::FILE* f = std::fopen(paths[0].c_str(), "rb");
+        if (!f) {
+            err = "cannot open " + paths[0];
+            return false;
+        }
+        (void) std::fread(&magic, sizeof(uint32_t), 1, f);
+        std::fclose(f);
+    }
+
+    if (magic == 0x31455653u) {
+        struct SveRec {
+            int n = 0, nx = 0, ny = 0;
+            size_t off = 0;
+        };
+        std::vector<SveRec> recs;
+        std::vector<float> h_rows;
+        for (const std::string& p : paths) {
+            std::FILE* f = std::fopen(p.c_str(), "rb");
+            if (!f) {
+                err = "cannot open " + p;
+                return false;
+            }
+            while (true) {
+                int32_t hdr[5] = {};
+                const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+                if (got == 0) break;
+                if (got != 5 || (uint32_t) hdr[0] != 0x31455653u || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+                    (int64_t) hdr[2] * (int64_t) hdr[3] != (int64_t) hdr[1] || hdr[4] != N) {
+                    std::fclose(f);
+                    err = "bad embeddings file " + p + " (expected SVE1 records of width " + std::to_string(N) + ")";
+                    return false;
+                }
+                const size_t off = h_rows.size();
+                const size_t cnt = (size_t) hdr[1] * (size_t) N;
+                h_rows.resize(off + cnt);
+                if (std::fread(h_rows.data() + off, sizeof(float), cnt, f) != cnt) {
+                    std::fclose(f);
+                    err = "short embeddings file: " + p;
+                    return false;
+                }
+                recs.push_back({hdr[1], hdr[2], hdr[3], off});
+            }
+            std::fclose(f);
+        }
+        if (recs.size() != runs.size()) {
+            err = "SVE1 record count (" + std::to_string(recs.size()) + ") does not match prompt <|image|> span count (" +
+                  std::to_string(runs.size()) + ")";
+            return false;
+        }
+        for (size_t k = 0; k < recs.size(); ++k) {
+            if (recs[k].n != runs[k].len) {
+                err = "SVE1 image " + std::to_string(k) + " has " + std::to_string(recs[k].n) +
+                      " rows but prompt span has " + std::to_string(runs[k].len) + " <|image|> tokens";
+                return false;
+            }
+        }
+        const size_t embd_bytes = h_rows.size() * sizeof(float);
+        if (cudaMalloc((void**) &d_img_embd, embd_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            d_img_embd = nullptr;
+            err = "out of VRAM allocating transient image embeddings (" + std::to_string(embd_bytes >> 20) + " MiB)";
+            return false;
+        }
+        d_img_embd_bytes = embd_bytes;
+        if (cudaMemcpyAsync(d_img_embd, h_rows.data(), embd_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            (void) cudaGetLastError();
+            clear_images();
+            err = "cudaMemcpyAsync failed uploading SVE1 embeddings";
+            return false;
+        }
+        for (size_t k = 0; k < recs.size(); ++k) {
+            const int64_t grid[3] = {recs[k].n, recs[k].nx, recs[k].ny};
+            uint64_t h_key = g4_fnv1a(grid, sizeof(grid));
+            if (keys.size() == recs.size()) {
+                h_key = g4_fnv1a(&keys[k], sizeof(uint64_t), h_key);
+            } else {
+                h_key = g4_fnv1a(h_rows.data() + recs[k].off, (size_t) recs[k].n * (size_t) N * sizeof(float), h_key);
+            }
+            pending_images.push_back({runs[k].pos, recs[k].n, d_img_embd + recs[k].off});
+            out_refs.push_back({(int64_t) runs[k].pos, (int64_t) recs[k].n, h_key});
+        }
+        return true;
+    }
+
+#if defined(STRATA_G4_HAVE_VISION)
+    if (!mm.vision_enc || !mm.vision_enc->staged()) {
+        err = "raw image input requires --mmproj <path> or --vision with mmproj-F16.gguf beside the model";
+        return false;
+    }
+    if (paths.size() != runs.size()) {
+        err = "image file count (" + std::to_string(paths.size()) + ") does not match prompt <|image|> span count (" +
+              std::to_string(runs.size()) + ")";
+        return false;
+    }
+
+    const strata::vision::Hparams& hp = mm.vision_enc->hp();
+    const size_t K = paths.size();
+    std::vector<strata::vision::Image> imgs(K);
+    std::vector<strata::vision::Gemma4ImagePlan> plans(K);
+    std::vector<uint64_t> hashes(K, 0);
+    int max_cells = 0;
+    int total_rows = 0;
+
+    for (size_t k = 0; k < K; ++k) {
+        std::vector<uint8_t> raw;
+        if (!g4_read_file_bytes(paths[k], raw, err)) return false;
+        std::vector<uint8_t> alpha;
+        if (!strata::vision::decode_image(raw.data(), raw.size(), imgs[k], err, strata::vision::kMaxImagePixels,
+                                          &alpha)) {
+            err = paths[k] + ": " + err;
+            return false;
+        }
+        if (!alpha.empty()) {
+            imgs[k] = strata::vision::composite_alpha_white(imgs[k], alpha);
+        }
+        if (!strata::vision::plan_gemma4_image(imgs[k].w, imgs[k].h, hp.patch, hp.merge, mm.vision_budget, plans[k],
+                                               err)) {
+            err = paths[k] + ": " + err;
+            return false;
+        }
+        const int cells = plans[k].cells();
+        if (cells != runs[k].len) {
+            err = paths[k] + ": planned " + std::to_string(cells) + " cells (" + std::to_string(plans[k].cols) + "x" +
+                  std::to_string(plans[k].rows) + ", " + std::to_string(plans[k].w) + "x" + std::to_string(plans[k].h) +
+                  ") but prompt span has " + std::to_string(runs[k].len) + " <|image|> tokens";
+            return false;
+        }
+        const int64_t grid[3] = {cells, plans[k].cols, plans[k].rows};
+        uint64_t h_key = g4_fnv1a(grid, sizeof(grid));
+        if (keys.size() == K) {
+            h_key = g4_fnv1a(&keys[k], sizeof(uint64_t), h_key);
+        } else {
+            h_key = g4_fnv1a(raw.data(), raw.size(), h_key);
+        }
+        hashes[k] = h_key;
+        max_cells = (std::max)(max_cells, cells);
+        total_rows += cells;
+    }
+
+    if (last_on_stream) {
+        G4CK(cudaStreamSynchronize(stream));
+        last_on_stream = false;
+    }
+    if (!mm.vision_enc->create(err, nullptr, stream)) {
+        err = "g4: vision encoder create failed: " + err;
+        return false;
+    }
+
+    // 1. Allocate tiny GPU output buffer for direct device-output embeddings (~3.0 MiB per 280-cell image).
+    const size_t embd_bytes = (size_t) total_rows * (size_t) N * sizeof(float);
+    if (cudaMalloc((void**) &d_img_embd, embd_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        d_img_embd = nullptr;
+        err = "out of VRAM allocating transient image embeddings (" + std::to_string(embd_bytes >> 20) + " MiB)";
+        return false;
+    }
+    d_img_embd_bytes = embd_bytes;
+
+    // 2. Borrow transient VRAM strictly inside `free_b - safety_floor` (exact same reserve budget G4PrefillWorkspace
+    //    uses, BEFORE G4PrefillWorkspace::run() opens its arena -> 0 static-core slots and 0 SLRU slots evicted!).
+    size_t free_b = 0, tot_b = 0;
+    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        clear_images();
+        err = "cudaMemGetInfo failed before vision encode";
+        return false;
+    }
+    const size_t floor_min = (size_t) (128ull << 20);
+    const size_t floor_max = (size_t) (256ull << 20);
+    const size_t safety_floor = (std::min)(floor_max, (std::max)(reserve_bytes / 4u, floor_min));
+    const size_t avail_b = (free_b > safety_floor) ? (free_b - safety_floor) : 0u;
+
+    strata::vision::EncoderPlan enc_plan =
+        mm.vision_enc->select_plan(max_cells, avail_b, (int) K, strata::vision::ExecMode::Auto, 0, 0);
+    if (enc_plan.vram_bytes == 0 || enc_plan.vram_bytes > avail_b) {
+        // Fallback: if Streaming2Slot fits above a 64 MiB hard floor on tight cards, allow it without evicting experts.
+        const size_t min_floor = (size_t) (64ull << 20);
+        const size_t tight_avail = (free_b > min_floor) ? (free_b - min_floor) : 0u;
+        enc_plan = mm.vision_enc->select_plan(max_cells, tight_avail, (int) K,
+                                              strata::vision::ExecMode::Streaming2Slot, 0, 0);
+        if (enc_plan.vram_bytes == 0 || enc_plan.vram_bytes > tight_avail) {
+            clear_images();
+            err = "insufficient free VRAM for transient vision encoder (" +
+                  std::to_string((unsigned long long) (free_b >> 20)) + " MiB free, need " +
+                  std::to_string((unsigned long long) (enc_plan.vram_bytes >> 20)) + " MiB)";
+            return false;
+        }
+    }
+
+    void* vis_arena = nullptr;
+    if (cudaMalloc(&vis_arena, enc_plan.vram_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        clear_images();
+        err = "cudaMalloc failed for transient vision encoder arena (" +
+              std::to_string((unsigned long long) (enc_plan.vram_bytes >> 20)) + " MiB)";
+        return false;
+    }
+
+    strata::vision::EncoderRegion reg;
+    struct VisCleanup {
+        strata::vision::EncoderRegion* r;
+        void** arena;
+        ~VisCleanup() {
+            r->release(true);
+            if (*arena) {
+                (void) cudaFree(*arena);
+                *arena = nullptr;
+            }
+        }
+    } cleanup{&reg, &vis_arena};
+
+    if (!reg.open_borrowed(*mm.vision_enc, vis_arena, enc_plan.vram_bytes, max_cells, (int) K, err, enc_plan.mode)) {
+        clear_images();
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t row_off = 0;
+    for (size_t k = 0; k < K; ++k) {
+        int out_rows = 0;
+        float* dst = d_img_embd + row_off * (size_t) N;
+        const strata::vision::Size target{plans[k].w, plans[k].h};
+        if (!mm.vision_enc->encode_rgb_to_device(imgs[k].rgb.data(), imgs[k].w, imgs[k].h, target, dst, out_rows,
+                                                 stream)) {
+            err = paths[k] + ": vision encode failed: " + mm.vision_enc->last_error();
+            clear_images();
+            return false;
+        }
+        if (out_rows != plans[k].cells()) {
+            err = paths[k] + ": vision encoder produced " + std::to_string(out_rows) + " rows, expected " +
+                  std::to_string(plans[k].cells());
+            clear_images();
+            return false;
+        }
+        pending_images.push_back({runs[k].pos, out_rows, dst});
+        out_refs.push_back({(int64_t) runs[k].pos, (int64_t) out_rows, hashes[k]});
+        row_off += (size_t) out_rows;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        clear_images();
+        err = "cudaStreamSynchronize failed after vision encode";
+        return false;
+    }
+    const double enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    // 3. Immediately release 100% of vision encoder VRAM BEFORE G4PrefillWorkspace::run() opens its arena!
+    reg.release(true);
+    cudaFree(vis_arena);
+    vis_arena = nullptr;
+
+    const double peak_mib = (double) enc_plan.vram_bytes / (1024.0 * 1024.0);
+    const char* mode_str = strata::vision::exec_mode_name(enc_plan.mode);
+    vis_images_encoded += (long long) K;
+    vis_total_encode_ms += enc_ms;
+    vis_last_encode_ms = enc_ms;
+    vis_last_peak_mib = peak_mib;
+    vis_last_mode = mode_str;
+    std::fprintf(stderr,
+                 "g4: vision encoded %zu image(s) (%d cells) in %.1f ms [%s, transient %.1f MiB -> 0 MiB, d_img_embd "
+                 "%.2f MiB, 0 experts evicted]\n",
+                 K, total_rows, enc_ms, mode_str, peak_mib, (double) embd_bytes / (1024.0 * 1024.0));
+    return true;
+#else
+    err = "g4: raw image encoding requires CUDA build with strata_vision";
+    return false;
+#endif
+}
+
 G4State* new_state(const G4Model& m, const G4Opts& o, std::string& err) {
     auto* st = new G4State();
     if (!st->init(m, o, err)) {
@@ -2259,6 +2721,74 @@ bool g4_spec_stats(const G4Engine* e, long long* rounds, long long* drafted, lon
     if (accepted) *accepted = a;
     if (accept_rate) *accept_rate = d > 0 ? (double) a / (double) d : 0.0;
     if (avg_len) *avg_len = (double) (a + r) / (double) r;
+    return true;
+}
+
+bool g4_has_vision(const G4Engine* e) { return e && e->model.vision_enabled; }
+
+bool g4_has_vision_encoder(const G4Engine* e) {
+#if defined(STRATA_G4_HAVE_VISION)
+    return e && e->model.vision_enc != nullptr && e->model.vision_enc->staged();
+#else
+    (void) e;
+    return false;
+#endif
+}
+
+int32_t g4_image_token_id(const G4Engine* e) { return e ? e->model.image_token_id : 258880; }
+
+bool g4_plan_image_file(const G4Engine* e, const std::string& path, int& out_cells, int& out_w, int& out_h,
+                        std::string& err) {
+#if defined(STRATA_G4_HAVE_VISION)
+    if (!e || !e->model.vision_enc || !e->model.vision_enc->staged()) {
+        err = "g4: vision projector not staged (pass --mmproj <path> or --vision)";
+        return false;
+    }
+    std::vector<uint8_t> raw;
+    if (!g4_read_file_bytes(path, raw, err)) return false;
+    strata::vision::Image img;
+    if (!strata::vision::decode_image(raw.data(), raw.size(), img, err, strata::vision::kMaxImagePixels, nullptr)) {
+        err = path + ": " + err;
+        return false;
+    }
+    const strata::vision::Hparams& hp = e->model.vision_enc->hp();
+    strata::vision::Gemma4ImagePlan plan;
+    if (!strata::vision::plan_gemma4_image(img.w, img.h, hp.patch, hp.merge, e->model.vision_budget, plan, err)) {
+        err = path + ": " + err;
+        return false;
+    }
+    out_cells = plan.cells();
+    out_w = plan.w;
+    out_h = plan.h;
+    return true;
+#else
+    (void) e; (void) path; (void) out_cells; (void) out_w; (void) out_h;
+    err = "g4: vision encoder requires CUDA build with strata_vision";
+    return false;
+#endif
+}
+
+bool g4_load_images(G4Engine* e, const std::vector<std::string>& paths, const std::vector<int32_t>& ids,
+                    const std::vector<uint64_t>& keys, std::vector<G4ImageRef>& out_refs, std::string& err) {
+    if (!e || !e->state) {
+        err = "g4: invalid engine handle";
+        return false;
+    }
+    return e->state->load_images(paths, ids, keys, out_refs, err);
+}
+
+void g4_clear_images(G4Engine* e) {
+    if (e && e->state) e->state->clear_images();
+}
+
+bool g4_vision_stats(const G4Engine* e, long long* images_encoded, double* total_encode_ms,
+                     double* last_encode_ms, double* last_peak_mib, std::string* last_mode) {
+    if (!e || !e->state || e->state->vis_images_encoded <= 0) return false;
+    if (images_encoded) *images_encoded = e->state->vis_images_encoded;
+    if (total_encode_ms) *total_encode_ms = e->state->vis_total_encode_ms;
+    if (last_encode_ms) *last_encode_ms = e->state->vis_last_encode_ms;
+    if (last_peak_mib) *last_peak_mib = e->state->vis_last_peak_mib;
+    if (last_mode) *last_mode = e->state->vis_last_mode;
     return true;
 }
 

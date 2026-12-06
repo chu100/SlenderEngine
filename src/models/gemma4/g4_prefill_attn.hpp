@@ -57,7 +57,18 @@ void prefill_qkv_prep(float* q, float* k, float* v,
 void prefill_kv_commit_swa(const G4KvLayer& kv, const void* k16_chunk, const void* v16_chunk,
                            int n_tok, int pos0, void* stream);
 
-/// Causal (and optional SWA window) Tensor-Core FlashAttention-2 prefill using
+/// One contiguous `<|image|>` span `[start, end)` in absolute prompt positions.
+/// On Gemma 4's 25 SWA window layers (`hd = 256`, `!k_eq_v`), tokens inside `[start, end)` attend bidirectionally
+/// to every key in `[max(0, q - window + 1), end - 1]` while all other tokens stay strictly causal and the 5 global
+/// `k_eq_v` layers (`hd = 512`) stay strictly causal.
+struct G4ImageSpan {
+    int start = 0;   ///< inclusive absolute position of first image token
+    int end = 0;     ///< exclusive absolute position past last image token
+};
+
+static constexpr int kMaxFa2ImageSpans = 16;
+
+/// Causal (and optional SWA window + bidirectional image-span) Tensor-Core FlashAttention-2 prefill using
 /// `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` for BOTH `hd = 256` (SWA, GQA 2:1, window = 1024)
 /// and `hd = 512` (global `k_eq_v`, GQA 8:1), scale = 1.0.
 ///
@@ -75,6 +86,7 @@ void prefill_attn_fa2(const G4KvLayer& kv, const void* q16, const void* k16_all_
                       float* att_out, int n_tok, int pos0, int H, int D, int window, bool swa, bool k_eq_v,
                       void* stream,
                       const float* k_norm = nullptr,
-                      const float2* rope_lo = nullptr, const float2* rope_hi = nullptr, int rope_pairs = 0);
+                      const float2* rope_lo = nullptr, const float2* rope_hi = nullptr, int rope_pairs = 0,
+                      const G4ImageSpan* image_spans = nullptr, int n_image_spans = 0);
 
 }  // namespace strata::models::gemma4::gpu

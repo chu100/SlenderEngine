@@ -79,6 +79,14 @@ struct G4PrefillModelView {
     const gpu::W* down = nullptr;          // fallback when tier == nullptr
 };
 
+/// One contiguous `<|image|>` embedding span to overlay unscaled onto `d_x` during prefill and attend bidirectionally
+/// on Gemma 4's 25 SWA window layers.
+struct G4PrefillImageSpan {
+    int pos = 0;                 ///< absolute prompt position of first `<|image|>` token
+    int n_rows = 0;              ///< number of image cells/rows
+    const float* d_embd = nullptr;   ///< device pointer `[n_rows][N]` FP32 unscaled vision embeddings
+};
+
 /// Transient chunked prefill engine and scratch manager.
 ///
 /// Allocates a single bounded transient VRAM arena sized dynamically against free VRAM and `reserve_bytes`,
@@ -101,7 +109,8 @@ public:
              const float2* rope_full_lo, const float2* rope_full_hi, int rope_full_pairs,
              const int32_t* toks, int n_tok, int pos0,
              float* out_x_last, size_t reserve_bytes,
-             void* compute_stream, void* copy_stream, std::string& err);
+             void* compute_stream, void* copy_stream, std::string& err,
+             const G4PrefillImageSpan* image_spans = nullptr, int n_image_spans = 0);
 
     /// Synchronizes any active prefill streams and frees all transient VRAM buffers.
     void release();

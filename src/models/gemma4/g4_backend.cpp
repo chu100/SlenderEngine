@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -61,7 +62,35 @@ struct Cli {
     std::string mtp_path;            // M6: --mtp <path> Gemma 4 Assistant drafter GGUF
     int draft_n = 4;                 // M6: --draft-n <K> (clamped 1..7)
     float draft_pmin = 0.25f;        // M6: --draft-pmin <p> confidence threshold
+    // ---- V1: Adaptive On-Demand 0-MiB-at-rest Vision
+    std::string mmproj_path;         // --mmproj <path> or --vision <path> (auto-discovered beside model if --vision/--image)
+    bool vision = false;             // --vision / --mmproj / --image / --emb
+    bool no_vision = false;          // --no-vision
+    int vision_budget = 280;         // --vision-budget <cells> (default 280)
+    std::vector<std::string> cli_images;   // --image <path> (plain --tokens mode)
+    std::string cli_emb;             // --emb <path> (.sve file in plain --tokens mode)
 };
+
+std::string find_sibling_mmproj(const std::string& model_path) {
+    if (model_path.empty()) return {};
+    std::error_code ec;
+    const std::filesystem::path mp(model_path);
+    const std::filesystem::path dir = std::filesystem::is_directory(mp, ec) ? mp : mp.parent_path();
+    if (dir.empty()) return {};
+    static const char* const kNames[] = {
+        "mmproj-F16.gguf",
+        "mmproj-BF16.gguf",
+        "mmproj-f16.gguf",
+        "mmproj-bf16.gguf",
+        "mmproj-model-f16.gguf",
+        "mmproj.gguf",
+    };
+    for (const char* name : kNames) {
+        const std::filesystem::path cand = dir / name;
+        if (std::filesystem::is_regular_file(cand, ec)) return cand.string();
+    }
+    return {};
+}
 
 std::string arg(int argc, char** argv, const char* name) {
     for (int i = 1; i + 1 < argc; ++i)
@@ -144,27 +173,151 @@ Cli parse(int argc, char** argv) {
             c.batch_prefill = true;
         } else if (a == "--no-batch-prefill") {
             c.batch_prefill = false;
+        } else if (a == "--mmproj" && i + 1 < argc) {
+            c.mmproj_path = argv[++i];
+            c.vision = true;
+        } else if (a == "--vision") {
+            c.vision = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const std::string cand = argv[i + 1];
+                std::error_code ec;
+                const bool looks_gguf = cand.size() >= 5 && cand.compare(cand.size() - 5, 5, ".gguf") == 0;
+                if (looks_gguf || std::filesystem::is_regular_file(cand, ec)) {
+                    c.mmproj_path = cand;
+                    ++i;
+                }
+            }
+        } else if (a == "--no-vision") {
+            c.no_vision = true;
+            c.vision = false;
+            c.mmproj_path.clear();
+        } else if (a == "--vision-budget" && i + 1 < argc) {
+            c.vision_budget = std::atoi(argv[++i]);
+        } else if (a == "--image" && i + 1 < argc) {
+            c.cli_images.push_back(argv[++i]);
+            c.vision = true;
+        } else if (a == "--emb" && i + 1 < argc) {
+            c.cli_emb = argv[++i];
+            c.vision = true;
+        }
+    }
+    if (!c.no_vision && c.mmproj_path.empty() && (c.vision || !c.cli_images.empty())) {
+        c.mmproj_path = find_sibling_mmproj(c.model);
+        if (!c.mmproj_path.empty()) {
+            std::fprintf(stderr, "g4: auto-discovered mmproj: %s\n", c.mmproj_path.c_str());
         }
     }
     c.kv = strata::runtime::kv_name_for(c.kv);
     return c;
 }
 
+std::vector<std::string> split_media_paths(const std::string& path) {
+    std::vector<std::string> out;
+    if (path.empty()) return out;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(path, ec) || path.find(';') == std::string::npos) {
+        out.push_back(path);
+        return out;
+    }
+    size_t start = 0;
+    while (start <= path.size()) {
+        const size_t sep = path.find(';', start);
+        const std::string part = (sep == std::string::npos) ? path.substr(start) : path.substr(start, sep - start);
+        if (!part.empty()) out.push_back(part);
+        if (sep == std::string::npos) break;
+        start = sep + 1;
+    }
+    return out;
+}
+
+class G4Pictures final : public strata::runtime::PictureHooks {
+public:
+    G4Pictures(G4Engine* e, std::vector<int32_t>& held, std::vector<strata::runtime::PictureRef>& held_pics,
+               std::vector<strata::runtime::PictureRef>& staged_pics)
+        : e_(e), held_(held), held_pics_(held_pics), staged_pics_(staged_pics) {}
+
+    std::string load(const std::string& path, const std::vector<int32_t>& ids,
+                     const std::vector<uint64_t>& keys) override {
+        const std::vector<std::string> paths = split_media_paths(path);
+        std::vector<strata::models::gemma4::G4ImageRef> refs;
+        std::string err;
+        if (!strata::models::gemma4::g4_load_images(e_, paths, ids, keys, refs, err)) {
+            return err;
+        }
+        std::vector<strata::runtime::PictureRef> next_pics;
+        next_pics.reserve(refs.size());
+        for (const auto& r : refs) next_pics.push_back({r.cell, r.n, r.hash});
+
+        // If any picture inside the already-held prefix changed, invalidate prefix reuse so serve.cpp resets cleanly.
+        const int64_t live_len = (int64_t) held_.size();
+        if (live_len > 0) {
+            std::vector<strata::runtime::PictureRef> new_in_live;
+            bool cuts_pic = false;
+            for (const auto& p : next_pics) {
+                if (p.cell + p.n <= live_len) new_in_live.push_back(p);
+                else if (p.cell < live_len) { cuts_pic = true; break; }
+            }
+            if (cuts_pic || new_in_live != held_pics_) {
+                held_.clear();
+                held_pics_.clear();
+            }
+        }
+        held_pics_ = next_pics;
+        staged_pics_ = std::move(next_pics);
+        return {};
+    }
+
+    void clear() override {
+        strata::models::gemma4::g4_clear_images(e_);
+        held_pics_.clear();
+        staged_pics_.clear();
+    }
+
+private:
+    G4Engine* e_ = nullptr;
+    std::vector<int32_t>& held_;
+    std::vector<strata::runtime::PictureRef>& held_pics_;
+    std::vector<strata::runtime::PictureRef>& staged_pics_;
+};
+
 class G4Session final : public strata::runtime::Session {
 public:
-    explicit G4Session(G4Engine* e) : e_(e) {}
+    explicit G4Session(G4Engine* e, std::vector<std::string> cli_media_paths = {})
+        : e_(e),
+          cli_media_paths_(std::move(cli_media_paths)),
+          pics_(e, held_, held_pics_, staged_pics_) {}
 
     int slot() const override { return 0; }
     int64_t position() const override { return strata::models::gemma4::g4_position(e_); }
     std::vector<int32_t>& held() override { return held_; }
+    std::vector<strata::runtime::PictureRef>& held_pictures() override { return held_pics_; }
+    strata::runtime::PictureHooks* pictures() override {
+        return strata::models::gemma4::g4_has_vision(e_) ? &pics_ : nullptr;
+    }
     int64_t capacity() const override { return ctx_; }
     void set_ctx(int64_t c) { ctx_ = c; }
 
     bool prefill(const int32_t* ids, int64_t n, strata::runtime::ChunkSink& sink) override {
         if (n < 0 || position() + n > ctx_) return false;
         if (n > 0) {
+            if (!cli_media_paths_.empty() && !cli_media_loaded_) {
+                std::vector<int32_t> id_vec(ids, ids + n);
+                std::vector<strata::models::gemma4::G4ImageRef> refs;
+                std::string verr;
+                if (!strata::models::gemma4::g4_load_images(e_, cli_media_paths_, id_vec, {}, refs, verr)) {
+                    std::fprintf(stderr, "g4: image load failed: %s\n", verr.c_str());
+                    return false;
+                }
+                cli_media_loaded_ = true;
+            }
             strata::models::gemma4::g4_prefill(e_, ids, (int) n);
             held_.insert(held_.end(), ids, ids + n);
+            if (held_pics_.empty() && !staged_pics_.empty()) {
+                const int64_t cur_pos = position();
+                for (const auto& p : staged_pics_) {
+                    if (p.cell + p.n <= cur_pos) held_pics_.push_back(p);
+                }
+            }
         }
         // the first pick after a read is the logits of its last token, exactly as a step's would be: the plain modes
         // (and the serve loop) pick before the first step, so a stale value here would be the whole answer's first token
@@ -196,6 +349,8 @@ public:
     void reset() override {
         strata::models::gemma4::g4_reset(e_);
         held_.clear();
+        held_pics_.clear();
+        cli_media_loaded_ = false;
         last_ = 0;
     }
 
@@ -204,6 +359,11 @@ private:
     int64_t ctx_ = 4096;
     int V_ = 0, last_ = 0;
     std::vector<int32_t> held_;
+    std::vector<strata::runtime::PictureRef> held_pics_;
+    std::vector<strata::runtime::PictureRef> staged_pics_;
+    std::vector<std::string> cli_media_paths_;
+    bool cli_media_loaded_ = false;
+    G4Pictures pics_;
 };
 
 class G4Proposals final : public strata::runtime::ProposalHooks {
@@ -269,8 +429,13 @@ private:
 
 class G4Backend final : public strata::runtime::ModelBackend {
 public:
-    G4Backend(G4Engine* e, int64_t ctx, int draft_n, float draft_pmin, std::vector<int32_t> eos_ids)
-        : e_(e), ctx_(ctx), eos_ids_(std::move(eos_ids)), s_(e), proposals_(e, draft_n, draft_pmin) {
+    G4Backend(G4Engine* e, int64_t ctx, int draft_n, float draft_pmin, std::vector<int32_t> eos_ids,
+              std::vector<std::string> cli_media_paths = {})
+        : e_(e),
+          ctx_(ctx),
+          eos_ids_(std::move(eos_ids)),
+          s_(e, std::move(cli_media_paths)),
+          proposals_(e, draft_n, draft_pmin) {
         s_.set_ctx(ctx);
     }
     ~G4Backend() override {
@@ -287,6 +452,7 @@ public:
         strata::runtime::BackendCaps c;
         c.max_slots = 1;
         c.speculative = strata::models::gemma4::g4_has_mtp(e_);
+        c.vision = strata::models::gemma4::g4_has_vision(e_);
         return c;
     }
     int64_t vocab() const override { return strata::models::gemma4::g4_vocab(e_); }
@@ -323,6 +489,13 @@ public:
         if (strata::models::gemma4::g4_spec_stats(e_, &s_rounds, &s_drafted, &s_accepted, &s_accept_rate, &s_avg_len)) {
             std::fprintf(f, "gemma4: spec stats: rounds=%lld, drafted=%lld, accepted=%lld, accept_rate=%.4f, avg_len=%.2f\n",
                          s_rounds, s_drafted, s_accepted, s_accept_rate, s_avg_len);
+        }
+        long long v_imgs = 0;
+        double v_tot_ms = 0.0, v_last_ms = 0.0, v_peak_mib = 0.0;
+        std::string v_mode;
+        if (strata::models::gemma4::g4_vision_stats(e_, &v_imgs, &v_tot_ms, &v_last_ms, &v_peak_mib, &v_mode)) {
+            std::fprintf(f, "gemma4: vision stats: images=%lld, total_encode_ms=%.1f, last_ms=%.1f, peak_transient=%.1f MiB (%s)\n",
+                         v_imgs, v_tot_ms, v_last_ms, v_peak_mib, v_mode.c_str());
         }
     }
 
@@ -363,6 +536,9 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.mtp_path = c.mtp_path;
     o.draft_n = c.draft_n;
     o.draft_pmin = c.draft_pmin;
+    o.mmproj_path = c.mmproj_path;
+    o.vision_enabled = c.vision;
+    o.vision_budget = c.vision_budget;
     G4Engine* e = strata::models::gemma4::g4_open(c.model, o, err);
     if (!e) return nullptr;
     const int64_t vocab = strata::models::gemma4::g4_vocab(e);
@@ -379,7 +555,9 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
         strata::runtime::append_unique_eos(eos_ids, 1, vocab);
         strata::runtime::append_unique_eos(eos_ids, 106, vocab);
     }
-    return std::make_unique<G4Backend>(e, c.ctx, c.draft_n, c.draft_pmin, std::move(eos_ids));
+    std::vector<std::string> cli_media = c.cli_images;
+    if (cli_media.empty() && !c.cli_emb.empty()) cli_media.push_back(c.cli_emb);
+    return std::make_unique<G4Backend>(e, c.ctx, c.draft_n, c.draft_pmin, std::move(eos_ids), std::move(cli_media));
 }
 
 }  // namespace strata::models

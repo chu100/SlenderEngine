@@ -1013,6 +1013,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_gemma4 PUBLIC strata_runtime strata_artifact strata_warnings
                                   PRIVATE ${_strata_gpu_runtime_target} strata_core strata_kernels strata_prefill)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
+    target_link_libraries(strata_gemma4 PRIVATE strata_vision)
+    target_compile_definitions(strata_gemma4 PRIVATE STRATA_G4_HAVE_VISION=1)
+  endif()
   # The exact lane is bit-identical to src/gemma4/g4ref.cu, so these files are built WITHOUT --use_fast_math: the flag
   # changes tanhf/expf and would move every logit gate E2 compares (the same rule the Inkling 2 kernels follow).
   set_source_files_properties(src/models/gemma4/g4_glue.cu src/models/gemma4/g4_attn.cu

@@ -674,10 +674,11 @@ ArenaLayout plan_layout(const G4PrefillModelView& mv, int chunk_T, int total_ctx
                         size_t max_gu_bytes, size_t max_d_bytes,
                         bool has_keqv, bool fused_keqv, bool any_mmq, bool any_f16_moe,
                         bool any_qkv_f32, bool any_ffn_gu_f32, bool any_ffn_dn_f32, bool any_bf16_dense,
-                        size_t ws_bytes, int64_t dequant_elems) {
+                        size_t ws_bytes, int64_t dequant_elems, int min_sub_T = 1024) {
     ArenaLayout L{};
     L.chunk_T = chunk_T;
-    L.sub_T = (std::min)(chunk_T, 1024);
+    const int sub_cap = (std::max)(1024, min_sub_T);
+    L.sub_T = (std::min)(chunk_T, sub_cap);
     L.group_cap = (std::min)(chunk_T * mv.top_k, (std::max)(chunk_T, 1024));
     L.ws_bytes = ws_bytes;
     L.dequant_elems = dequant_elems;
@@ -997,7 +998,8 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                              const float2* rope_full_lo, const float2* rope_full_hi, int rope_full_pairs,
                              const int32_t* toks, int n_tok, int pos0,
                              float* out_x_last, size_t reserve_bytes,
-                             void* compute_stream, void* copy_stream, std::string& err) {
+                             void* compute_stream, void* copy_stream, std::string& err,
+                             const G4PrefillImageSpan* image_spans, int n_image_spans) {
     if (n_tok <= 0) return true;
     if (mv.n_layers <= 0 || mv.N <= 0 || mv.n_head <= 0 || mv.n_expert <= 0 || mv.n_expert > kMaxExperts ||
         mv.top_k <= 0 || mv.top_k > kMaxTopK || mv.window <= 0 || !kv || !toks) {
@@ -1007,6 +1009,23 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
     if ((size_t) mv.N * sizeof(float) > 48u * 1024u) {
         err = "g4_prefill: embedding width N exceeds 48 KiB shared-memory bound";
         return false;
+    }
+
+    // Collect image spans overlapping [pos0, pos0 + n_tok), validated and sorted.
+    std::vector<G4PrefillImageSpan> active_spans;
+    int max_span_len = 0;
+    if (image_spans != nullptr && n_image_spans > 0) {
+        active_spans.reserve((size_t) n_image_spans);
+        for (int i = 0; i < n_image_spans; ++i) {
+            const G4PrefillImageSpan& sp = image_spans[i];
+            if (sp.n_rows <= 0 || sp.d_embd == nullptr) continue;
+            if (sp.pos < pos0 + n_tok && sp.pos + sp.n_rows > pos0) {
+                active_spans.push_back(sp);
+                max_span_len = (std::max)(max_span_len, sp.n_rows);
+            }
+        }
+        std::sort(active_spans.begin(), active_spans.end(),
+                  [](const G4PrefillImageSpan& a, const G4PrefillImageSpan& b) { return a.pos < b.pos; });
     }
 
     // RAII guard ensures transient VRAM is always returned even on early error exit.
@@ -1115,7 +1134,11 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
         if (v >= 16) max_chunk_cap = v;
     }
     const int max_chunk = (std::min)(max_chunk_cap, n_tok);
-    const int candidates[] = {8192, 6144, 4096, 3072, 2048, 1536, 1024, 512, 256, 128, 64, 32, 16};
+    std::vector<int> candidates = {8192, 6144, 4096, 3072, 2048, 1536, 1024, 512, 256, 128, 64, 32, 16};
+    if (max_span_len > 0 && max_span_len <= max_chunk) {
+        candidates.push_back(max_span_len);
+        std::sort(candidates.begin(), candidates.end(), std::greater<int>());
+    }
     const int total_ctx_need = pos0 + n_tok;
 
     ArenaLayout L{};
@@ -1133,7 +1156,8 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
             const ArenaLayout cand = plan_layout(
                 mv, try_T, total_ctx_need, max_kv_global, max_kv_d, max_kv_non_keqv, max_hd_non_keqv,
                 max_gu_bytes, max_d_bytes, has_keqv, fused_keqv, any_mmq, any_f16_moe,
-                any_qkv_f32, any_ffn_gu_f32, any_ffn_dn_f32, any_bf16_dense, ws_bytes, dq_elems);
+                any_qkv_f32, any_ffn_gu_f32, any_ffn_dn_f32, any_bf16_dense, ws_bytes, dq_elems,
+                (std::max)(1024, max_span_len));
             if (cand.total_bytes > avail_b) continue;
             uint8_t* ptr = nullptr;
             if (cudaMalloc((void**) &ptr, cand.total_bytes) == cudaSuccess) {
@@ -1326,10 +1350,19 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
     const float embd_scale = std::sqrt((float) N);
     const size_t smem_n_bytes = (size_t) N * sizeof(float);
 
-    // 5. Chunk loop over prompt tokens.
-    for (int offset = 0; offset < n_tok; offset += chunk_T) {
-        const int T = (std::min)(chunk_T, n_tok - offset);
+    // 5. Chunk loop over prompt tokens (never splitting a bidirectional image span when it fits in chunk_T).
+    for (int offset = 0; offset < n_tok;) {
+        int T = (std::min)(chunk_T, n_tok - offset);
         const int cur_pos = pos0 + offset;
+        if (!active_spans.empty()) {
+            const int end_pos = cur_pos + T;
+            for (const G4PrefillImageSpan& sp : active_spans) {
+                if (sp.pos > cur_pos && sp.pos < end_pos && sp.pos + sp.n_rows > end_pos) {
+                    T = sp.pos - cur_pos;
+                    break;
+                }
+            }
+        }
         const int n_pairs = T * K;
 
         // Upload this chunk's token IDs via pinned staging buffer.
@@ -1339,7 +1372,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
             return false;
         }
 
-        // Embed tokens -> `d_x[T, N]`
+        // Embed text tokens (scaled by sqrt(N)) -> `d_x[T, N]`
         {
             const dim3 grid((unsigned) ((N + 255) / 256), (unsigned) T);
             switch (mv.embd.type) {
@@ -1373,6 +1406,26 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
             }
         }
 
+        // Overlay Gemma 4 unscaled vision embeddings directly on `<|image|>` positions (NO sqrt(N) scaling).
+        if (!active_spans.empty()) {
+            for (const G4PrefillImageSpan& sp : active_spans) {
+                const int ov_s = (std::max)(sp.pos, cur_pos);
+                const int ov_e = (std::min)(sp.pos + sp.n_rows, cur_pos + T);
+                if (ov_s < ov_e) {
+                    const int dst_row = ov_s - cur_pos;
+                    const int src_row = ov_s - sp.pos;
+                    const int cnt_rows = ov_e - ov_s;
+                    if (!ck_cuda(cudaMemcpyAsync(d_x + (size_t) dst_row * (size_t) N,
+                                                 sp.d_embd + (size_t) src_row * (size_t) N,
+                                                 (size_t) cnt_rows * (size_t) N * sizeof(float),
+                                                 cudaMemcpyDeviceToDevice, cs),
+                                 "cudaMemcpyAsync(vision_embd_overlay)", err)) {
+                        return false;
+                    }
+                }
+            }
+        }
+
         // ---- 30 transformer layers
         for (int l = 0; l < n_layers; ++l) {
             const bool sw = mv.swa[l] != 0;
@@ -1388,9 +1441,35 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
             const float2* r_hi = sw ? rope_swa_hi : rope_full_hi;
             const int r_pairs = sw ? rope_swa_pairs : rope_full_pairs;
 
-            for (int s0 = 0; s0 < T; s0 += sub_T) {
-                const int st = (std::min)(sub_T, T - s0);
+            for (int s0 = 0; s0 < T;) {
+                int st = (std::min)(sub_T, T - s0);
                 const int sub_pos = cur_pos + s0;
+                gpu::G4ImageSpan sub_spans[gpu::kMaxFa2ImageSpans];
+                int n_sub_spans = 0;
+                if (!active_spans.empty()) {
+                    int sub_end = sub_pos + st;
+                    for (const G4PrefillImageSpan& sp : active_spans) {
+                        if (sp.pos > sub_pos && sp.pos < sub_end && sp.pos + sp.n_rows > sub_end) {
+                            st = sp.pos - sub_pos;
+                            sub_end = sp.pos;
+                            break;
+                        }
+                    }
+                    if (sw && !k_eq_v) {
+                        for (const G4PrefillImageSpan& sp : active_spans) {
+                            if (sp.pos < sub_end && sp.pos + sp.n_rows > sub_pos) {
+                                if (n_sub_spans >= gpu::kMaxFa2ImageSpans) {
+                                    if (sp.pos > sub_pos) {
+                                        st = sp.pos - sub_pos;
+                                        sub_end = sp.pos;
+                                    }
+                                    break;
+                                }
+                                sub_spans[n_sub_spans++] = {sp.pos, sp.pos + sp.n_rows};
+                            }
+                        }
+                    }
+                }
                 float* const sx = d_x + (size_t) s0 * (size_t) N;
                 float* const sx1 = d_x1 + (size_t) s0 * (size_t) N;
                 float* const sdy = d_dy + (size_t) s0 * (size_t) N;
@@ -1421,7 +1500,8 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                                       (k_eq_v && fused_keqv) ? mv.k_norm[l] : nullptr,
                                       (k_eq_v && fused_keqv) ? r_lo : nullptr,
                                       (k_eq_v && fused_keqv) ? r_hi : nullptr,
-                                      (k_eq_v && fused_keqv) ? r_pairs : 0);
+                                      (k_eq_v && fused_keqv) ? r_pairs : 0,
+                                      n_sub_spans > 0 ? sub_spans : nullptr, n_sub_spans);
 
                 // ---- Step 4: Attention output projection (`wo`)
                 {
@@ -1454,6 +1534,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                     k_f32_to_f16<<<(unsigned) ((rt_elems + 255u) / 256u), 256, 0, cs>>>(sx, b_h16, rt_elems);
                 }
                 if (!dense_proj(mv.gate_inp[l], sx, b_h16, srl, st)) return false;
+                s0 += st;
             }
 
             // ---- Step 7a (part 2): Top-K + 1-block counting sort over the full `T` chunk (resident-first buckets)
@@ -1792,6 +1873,7 @@ bool G4PrefillWorkspace::run(const G4PrefillModelView& mv, const G4KvLayer* kv,
                 return false;
             }
         }
+        offset += T;
     }
 
     if (!ck_cuda(cudaGetLastError(), "final kernel launch check", err)) return false;
