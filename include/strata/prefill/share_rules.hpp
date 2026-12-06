@@ -54,10 +54,10 @@ struct LinkRule {
 };
 constexpr int64_t kShareLimitMax = 20480;      // the most the rule gives (T* is 25K at 3.6 GB/s with 64-token experts)
 constexpr int64_t kShareLimitGrid = 256;       // the prompt path's chunk grid
-constexpr double kLinkTokensPerFloorMs = 3.4;  // limit = this x the stream floor in ms up to kLinkKneeMs (the measured crossings are 3.8-4.8 x)
-constexpr double kLinkKneeMs = 3670.0;         // F of the 14.1 GB/s box: 12,480 tokens
+constexpr double kLinkTokensPerFloorMs = 5.1;  // calibrated for Wave P2 moe_fused_iq v2 (~2.5x faster GPU MoE raises T* crossover)
+constexpr double kLinkKneeMs = 3670.0;         // F of the 14.1 GB/s box
 constexpr double kLinkTokensPerMsAbove = 0.76; // beyond the knee: 3.6 GB/s (F = 14,388 ms) reaches the 20,480 cap
-constexpr double kLinkWideFloorMs = 3000.0;    // from this F the share takes experts of up to kLinkNtWide tokens
+constexpr double kLinkWideFloorMs = 800.0;     // from this F (~12 GB cards @ 4K, F~898 ms pre-loan), wide NT=64 beats NT=32 cleanly (+22.5% on 12 GB sim)
 constexpr int kLinkNt = 32;                    // the share's expert width when the limit is raised
 constexpr int kLinkNtWide = 64;
 constexpr double kLinkPoolRef = 22.0;          // the pool the 3.4 was measured with (EPYC 9B14: 22 workers)

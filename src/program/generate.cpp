@@ -3461,7 +3461,8 @@ static void apply_fork_defaults(int argc, char** argv) {
         applied += std::string(name + 7) + "=" + value;   // without the STRATA_ prefix
     };
     def("STRATA_ROUTE_TAIL_SKIP", "0");
-    def("STRATA_PREFILL_CPU_SHARE_MAX", "3072");
+    // STRATA_PREFILL_CPU_SHARE_MAX is intentionally NOT forced here: share_rules::link_rule() uses kShareLimitNew=3072
+    // as its floor and scales up cleanly to 4096+ (NT=64) on 12 GB / bandwidth-limited cards.
     def("STRATA_PF_SMALL", "0");
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     bool pack = false;
