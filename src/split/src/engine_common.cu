@@ -1037,7 +1037,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
 }
 
 double rope_scale() {
-    const char* e = std::getenv("FNX_ROPE_SCALE");
+    const char* e = env_raw("FNX_ROPE_SCALE");
     if (!e) return 0.0;
     // 1 is off, so a profile's setting can be overridden without unsetting it
     const double S = env_num("FNX_ROPE_SCALE", 0.0);
@@ -1057,7 +1057,7 @@ bool ring_f32() {
 
 BatchDrafts batch_drafts() {
     static const BatchDrafts mode = [] {
-        const char* e = std::getenv("FNX_BATCH_DRAFTS");
+        const char* e = env_raw("FNX_BATCH_DRAFTS");
         if (!e || !std::strcmp(e, "1")) return BatchDrafts::mtp;
         if (!std::strcmp(e, "0")) return BatchDrafts::off;
         if (!std::strcmp(e, "lookup")) return BatchDrafts::lookup;

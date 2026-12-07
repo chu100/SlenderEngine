@@ -444,19 +444,19 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // run of the default
     for (const char* k : {"FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_SCORE_MIB", "FNX_PF_WINDOWS", "FNX_PF_SCORES",
                           "FNX_KV_PAGES", "FNX_KV_RESERVE_MIB"})
-        if (std::getenv(k)) throw std::runtime_error(std::string(k) + " is the 27B's: Flash-Next has nothing it sets");
+        if (env_raw(k)) throw std::runtime_error(std::string(k) + " is the 27B's: Flash-Next has nothing it sets");
     // the rotary's scaling (choose_rope, src/rope.hpp): the model's own YaRN, FNX_ROPE_SCALE / FNX_YARN_ORIG_CTX, or
     // both when they agree; set once here, before any graph capture. Positions past what the rotary covers have angles
     // the model never saw, so a context past that is refused here rather than served
     rope_.base = m_.rope_base;
     long long env_orig = 0;
-    if (std::getenv("FNX_YARN_ORIG_CTX")) {
+    if (env_raw("FNX_YARN_ORIG_CTX")) {
         env_orig = env_int("FNX_YARN_ORIG_CTX", 0);
         if (env_orig <= 0 || env_orig > INT32_MAX)
             throw std::runtime_error("FNX_YARN_ORIG_CTX: want a trained context length from 1 to " + std::to_string(INT32_MAX) + ", got " +
                                      std::to_string(env_orig));
     }
-    const RopeChoice rc = choose_rope(m_.yarn_factor, m_.yarn_orig, m_.ctx_train, std::getenv("FNX_ROPE_SCALE") ? rope_scale() : -1.0, env_orig);
+    const RopeChoice rc = choose_rope(m_.yarn_factor, m_.yarn_orig, m_.ctx_train, env_raw("FNX_ROPE_SCALE") ? rope_scale() : -1.0, env_orig);
     if (max_ctx > rc.limit)
         throw std::runtime_error("context " + std::to_string(max_ctx) + " is past the " + std::to_string(rc.limit) + " the rotary covers (" +
                                  (rc.S ? "trained " + std::to_string(rc.orig) + " x YaRN " + std::to_string(rc.S)
@@ -499,7 +499,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         pf_pass_pick_ = 0;
 #if !FNX_HIP
         rows = 8192;
-        if (!std::getenv("FNX_PF_ROWS") && !std::getenv("FNX_PF_PASS")) {
+        if (!env_raw("FNX_PF_ROWS") && !env_raw("FNX_PF_PASS")) {
             size_t free_min = SIZE_MAX, kv_max = 0;
             for (int c = 0; c < NCARD; ++c) {
                 ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
@@ -559,13 +559,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     {
         std::vector<int> devs;
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
-        const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"), PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
+        const PeerDecision pd = peer_decide(env_raw("FNX_PEER"), PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
         if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
         peer_on = pd.use;
         peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
         if (peer_on) std::fprintf(stderr, "fnx: peer push: %s%s pushed into the peers' memory\n", peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
         {   // RCCL for the prompt sums: constant RCCL_DEFAULT_ON (off until the screens say otherwise), FNX_PF_RCCL=0/1 overrides
-            const RcclDecision rd = rccl_decide(std::getenv("FNX_PF_RCCL"), peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
+            const RcclDecision rd = rccl_decide(env_raw("FNX_PF_RCCL"), peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
                 std::shared_ptr<RcclState> st;
                 if (!rccl_open(devs, st, why)) return false;
                 rccl_ = st;
@@ -598,7 +598,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     {
         std::vector<int> devs;
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
-        const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"), true,
+        const PeerDecision pd = peer_decide(env_raw("FNX_PEER"), true,
                                             [&](std::string& why) { return strata::kernels::strata_cuda_peer_enable_and_probe(devs, why); });
         if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
         peer_on = pd.use;
@@ -620,7 +620,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         return p;
     };
 #else
-    if (const char* p = std::getenv("FNX_PEER"); p != nullptr && std::strcmp(p, "0") != 0)
+    if (const char* p = env_raw("FNX_PEER"); p != nullptr && std::strcmp(p, "0") != 0)
         std::fprintf(stderr, "fnx: FNX_PEER requested on HOSTRING build: falling back cleanly to page-locked host-staged exchange "
                              "(use strata::kernels::P2pAllReduceContext for CUDA PLX P2P)\n");
 #endif
@@ -654,7 +654,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->hcs = dalloc<float>(hc_scratch_floats(MAXT));
         if (const int g = hc_prepare(b->hcs); g < hc_blocks())
             std::fprintf(stderr, "fnx: card %d: %d SMs: the hc read runs its %d blocks of work on %d\n", c, g, hc_blocks(), g);
-        if (std::getenv("FNX_HC_BAR_WRAP")) {
+        if (env_raw("FNX_HC_BAR_WRAP")) {
             const long long n = env_int("FNX_HC_BAR_WRAP", 0);
             if (n <= 0 || n > 0xffffffffLL) throw std::runtime_error("FNX_HC_BAR_WRAP: want a barrier count > 0, got " + std::to_string(n));
             hc_preset_barrier(b->hcs, (unsigned) n);
@@ -687,7 +687,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->part = dalloc<float>((size_t) (P + MAXT) * N);
         b->sh_gu = dalloc<float>((size_t) MAXT * 2 * ffs);
         b->sh_hq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(ffs));
-        if (!std::getenv("FNX_NO_TWIN")) {
+        if (!env_raw("FNX_NO_TWIN")) {
             // the split twins: xq's rows of n <= N columns sit at r q8_1_bytes(n), so r n < P N
             q8_twin(b->xq, (size_t) P * q8_1_bytes(N), dalloc<int8_t>((size_t) P * N), dalloc<float>((size_t) P * N / 32));
             q8_twin(b->sh_hq, (size_t) MAXT * q8_1_bytes(ffs), dalloc<int8_t>((size_t) MAXT * ffs), dalloc<float>((size_t) MAXT * ffs / 32));
@@ -901,7 +901,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                                          " MiB in reserve (FNX_ARENA_RESERVE_MIB) and the lanes' blocks do not fit");
             n_pages = std::min(n_pages, fit);
         }
-        if (std::getenv("FNX_ARENA_BASE_PAGES")) {
+        if (env_raw("FNX_ARENA_BASE_PAGES")) {
             const long long want = env_int("FNX_ARENA_BASE_PAGES", 0);
             if (want <= extra_pages || want > n_pages)
                 throw std::runtime_error("FNX_ARENA_BASE_PAGES: want " + std::to_string(extra_pages + 1) + " to " + std::to_string(n_pages) +
@@ -990,7 +990,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         std::fprintf(stderr, "fnx: QSA Q-head sharding active (FNX_QSA_HSHARD=1: %d Q heads/card, replicated KV, 0 attention P2P merges)\n",
                      m.cards[0].nq);
     }
-    if (std::getenv("FNX_RING_TAG_START")) {
+    if (env_raw("FNX_RING_TAG_START")) {
         const long long v = env_int("FNX_RING_TAG_START", 0);
         if (v < 1 || v >= (long long) TAG_END)
             throw std::runtime_error("FNX_RING_TAG_START: want 1.." + std::to_string(TAG_END - 1) + ", got " + std::to_string(v));
@@ -1399,22 +1399,118 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
                 const int h = (n - 2) * 8 + gi;
                 const uint64_t r = mixed % m_.ple_vocab[h] + m_.ple_off[h];
                 const uint8_t* src = pt.data + r * prb;
-                for (int b = 0; b < PLE_DIM / 32; ++b) {
-                    float* dst = &ple[(size_t) t * N + h * PLE_DIM + b * 32];
-                    uint16_t dh;
-                    if (pt.type == T_Q8_0) {
-                        std::memcpy(&dh, src + b * 34, 2);
-                        const float d = h2f(dh);
-                        for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
-                        continue;
-                    }
-                    std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
-                    const float d = h2f(dh);
-                    const uint8_t* qs = src + b * 18 + 2;
-                    for (int j = 0; j < 16; ++j) {
-                        dst[j] = d * kv4[qs[j] & 15];
-                        dst[j + 16] = d * kv4[qs[j] >> 4];
-                    }
+                float* dst_row = &ple[(size_t) t * N + h * PLE_DIM];
+                switch (pt.type) {
+                    case T_F32:
+                        std::memcpy(dst_row, src, (size_t) PLE_DIM * sizeof(float));
+                        break;
+                    case T_F16:
+                        for (int j = 0; j < PLE_DIM; ++j) {
+                            uint16_t u;
+                            std::memcpy(&u, src + (size_t) j * 2, 2);
+                            dst_row[j] = h2f(u);
+                        }
+                        break;
+                    case T_BF16:
+                        for (int j = 0; j < PLE_DIM; ++j) {
+                            uint16_t u16;
+                            std::memcpy(&u16, src + (size_t) j * 2, 2);
+                            const uint32_t u32 = (uint32_t) u16 << 16;
+                            std::memcpy(&dst_row[j], &u32, 4);
+                        }
+                        break;
+                    case T_Q8_0:
+                        for (int b = 0; b < PLE_DIM / 32; ++b) {
+                            const uint8_t* p_blk = src + (size_t) b * 34;
+                            uint16_t dh;
+                            std::memcpy(&dh, p_blk, 2);
+                            const float d = h2f(dh);
+                            float* dst = dst_row + b * 32;
+                            for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) p_blk[2 + j];
+                        }
+                        break;
+                    case T_IQ4_NL:
+                        for (int b = 0; b < PLE_DIM / 32; ++b) {
+                            const uint8_t* p_blk = src + (size_t) b * 18;
+                            uint16_t dh;
+                            std::memcpy(&dh, p_blk, 2);
+                            const float d = h2f(dh);
+                            const uint8_t* qs = p_blk + 2;
+                            float* dst = dst_row + b * 32;
+                            for (int j = 0; j < 16; ++j) {
+                                dst[j] = d * kv4[qs[j] & 15];
+                                dst[j + 16] = d * kv4[qs[j] >> 4];
+                            }
+                        }
+                        break;
+                    case T_Q4_0:
+                        for (int b = 0; b < PLE_DIM / 32; ++b) {
+                            const uint8_t* p_blk = src + (size_t) b * 18;
+                            uint16_t dh;
+                            std::memcpy(&dh, p_blk, 2);
+                            const float d = h2f(dh);
+                            const uint8_t* qs = p_blk + 2;
+                            float* dst = dst_row + b * 32;
+                            for (int j = 0; j < 16; ++j) {
+                                dst[j] = d * (float) ((int) (qs[j] & 15) - 8);
+                                dst[j + 16] = d * (float) ((int) (qs[j] >> 4) - 8);
+                            }
+                        }
+                        break;
+                    case T_Q4_1:
+                        for (int b = 0; b < PLE_DIM / 32; ++b) {
+                            const uint8_t* p_blk = src + (size_t) b * 20;
+                            uint16_t dh, mh;
+                            std::memcpy(&dh, p_blk, 2);
+                            std::memcpy(&mh, p_blk + 2, 2);
+                            const float d = h2f(dh), m = h2f(mh);
+                            const uint8_t* qs = p_blk + 4;
+                            float* dst = dst_row + b * 32;
+                            for (int j = 0; j < 16; ++j) {
+                                dst[j] = d * (float) (qs[j] & 15) + m;
+                                dst[j + 16] = d * (float) (qs[j] >> 4) + m;
+                            }
+                        }
+                        break;
+                    case T_Q5_0:
+                        for (int b = 0; b < PLE_DIM / 32; ++b) {
+                            const uint8_t* p_blk = src + (size_t) b * 22;
+                            uint16_t dh;
+                            uint32_t qh;
+                            std::memcpy(&dh, p_blk, 2);
+                            std::memcpy(&qh, p_blk + 2, 4);
+                            const float d = h2f(dh);
+                            const uint8_t* qs = p_blk + 6;
+                            float* dst = dst_row + b * 32;
+                            for (int j = 0; j < 16; ++j) {
+                                const int x0 = (int) (qs[j] & 15) | (int) (((qh >> j) & 1u) << 4);
+                                const int x1 = (int) (qs[j] >> 4) | (int) (((qh >> (j + 16)) & 1u) << 4);
+                                dst[j] = d * (float) (x0 - 16);
+                                dst[j + 16] = d * (float) (x1 - 16);
+                            }
+                        }
+                        break;
+                    case T_Q5_1:
+                        for (int b = 0; b < PLE_DIM / 32; ++b) {
+                            const uint8_t* p_blk = src + (size_t) b * 24;
+                            uint16_t dh, mh;
+                            uint32_t qh;
+                            std::memcpy(&dh, p_blk, 2);
+                            std::memcpy(&mh, p_blk + 2, 2);
+                            std::memcpy(&qh, p_blk + 4, 4);
+                            const float d = h2f(dh), m = h2f(mh);
+                            const uint8_t* qs = p_blk + 8;
+                            float* dst = dst_row + b * 32;
+                            for (int j = 0; j < 16; ++j) {
+                                const int x0 = (int) (qs[j] & 15) | (int) (((qh >> j) & 1u) << 4);
+                                const int x1 = (int) (qs[j] >> 4) | (int) (((qh >> (j + 16)) & 1u) << 4);
+                                dst[j] = d * (float) x0 + m;
+                                dst[j + 16] = d * (float) x1 + m;
+                            }
+                        }
+                        break;
+                    default:
+                        throw std::runtime_error("fnx: unsupported PLE table type " + std::to_string(pt.type));
                 }
             }
         }

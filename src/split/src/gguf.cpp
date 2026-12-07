@@ -126,13 +126,14 @@ Gguf::Gguf(const std::string& first, OpenMode mode) {
 void Gguf::convert_small_tensors() {
     bool mixed = false;
     for (const auto& kv : tensors_)
-        mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
+        mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S ||
+                 (kv.second.type == T_Q2_0 && kv.second.name != "per_layer_token_embd.weight");
     iq_experts_ = mixed;
 #if defined(FNX_QWEN4) && FNX_QWEN4
     int q6k_exps = 0;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
-        if (t.type == T_Q2_0) {   // the routed down experts of some layers: the same values as Q4_0 blocks
+        if (t.type == T_Q2_0 && t.name != "per_layer_token_embd.weight") {   // the routed down experts of some layers: the same values as Q4_0 blocks
             owned_.emplace_back();
             conv::repack_q2_0_to_q4_0(t, owned_.back());
             ++converted_;
@@ -158,7 +159,7 @@ void Gguf::convert_small_tensors() {
     if (!mixed) return;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
-        if (t.type == T_Q2_0) {   // the routed down experts of some layers: the same values as Q4_0 blocks
+        if (t.type == T_Q2_0 && t.name != "per_layer_token_embd.weight") {   // the routed down experts of some layers: the same values as Q4_0 blocks
             owned_.emplace_back();
             conv::repack_q2_0_to_q4_0(t, owned_.back());
             ++converted_;

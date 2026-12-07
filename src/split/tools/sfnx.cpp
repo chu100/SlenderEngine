@@ -20,6 +20,7 @@
 // them (sfnx_input.hpp).
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -28,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -70,10 +72,48 @@ struct Args {
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
 };
 
+int parse_ctx_suffix(const std::string& s, const std::string& flag) {
+    if (s.empty() || !(s[0] >= '0' && s[0] <= '9'))
+        throw std::runtime_error(flag + ": '" + s + "' is not a positive context length (expected integer or k/K/m/M suffix)");
+    char* end = nullptr;
+    errno = 0;
+    const long long val = std::strtoll(s.c_str(), &end, 10);
+    if (errno == ERANGE || end == s.c_str() || val <= 0)
+        throw std::runtime_error(flag + ": '" + s + "' is not a positive context length");
+    long long out = val;
+    if (*end != '\0') {
+        if (end[1] != '\0')
+            throw std::runtime_error(flag + ": invalid suffix in '" + s + "' (expected integer or k/K/m/M suffix)");
+        const char suf = *end;
+        if (suf == 'k' || suf == 'K') {
+            if (val == 262) out = 262144;
+            else if (val == 131) out = 131072;
+            else if (val == 65) out = 65536;
+            else if (val == 32) out = 32768;
+            else if (val == 16) out = 16384;
+            else if (val == 8) out = 8192;
+            else if (val == 4) out = 4096;
+            else if (val > INT32_MAX / 1024)
+                throw std::runtime_error(flag + ": '" + s + "' overflows int");
+            else out = val * 1024;
+        } else if (suf == 'm' || suf == 'M') {
+            if (val > INT32_MAX / 1048576)
+                throw std::runtime_error(flag + ": '" + s + "' overflows int");
+            out = val * 1048576;
+        } else {
+            throw std::runtime_error(flag + ": invalid suffix in '" + s + "' (expected integer or k/K/m/M suffix)");
+        }
+    }
+    if (out <= 0 || out > INT32_MAX)
+        throw std::runtime_error(flag + ": '" + s + "' is out of range");
+    return (int) out;
+}
+
 Args parse_args(int argc, char** argv) {
     Args a;
     bool serve = false;
     bool spec_set = false;
+    bool draft_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
         auto val = [&]() -> std::string {
@@ -81,25 +121,37 @@ Args parse_args(int argc, char** argv) {
             return argv[++i];
         };
         if (k == "--serve") serve = true;
-        else if (k == "--native") a.gguf = val();
+        else if (k == "--native" || k == "--model" || k == "-m") a.gguf = val();
         else if (k == "--ple-gguf") a.ple_gguf = val();
         else if (k == "--mtp") a.mtp_dir = val();
         else if (k == "--draft-vocab" || k == "--mtp-draft-vocab") a.draft_vocab = val();
         else if (k == "--kv") {
             const std::string kv = val();
             if (kv == "int8" || kv == "q8" || kv == "q8_0") {
+                ::setenv("SLENDER_KV8", "1", 1);
+                ::setenv("SLENDER_KV_Q8", "1", 1);
                 ::setenv("FNX_KV8", "1", 1);
                 ::setenv("FNX_KV_Q8", "1", 1);
             } else if (kv == "f16" || kv == "fp16") {
+                ::setenv("SLENDER_KV8", "0", 1);
+                ::setenv("SLENDER_KV_Q8", "0", 1);
                 ::setenv("FNX_KV8", "0", 1);
                 ::setenv("FNX_KV_Q8", "0", 1);
             } else {
                 throw std::runtime_error("--kv takes int8 or f16, got '" + kv + "'");
             }
         }
-        else if (k == "--draft") a.draft = val();
+        else if (k == "--draft") { a.draft = val(); draft_set = true; }
         else if (k == "--draft-model" || k == "--draft-pack") a.draft_model = val();
-        else if (k == "--max-context") a.max_ctx = std::stoi(val());
+        else if (k == "--draft-conf") {
+            const std::string s = val();
+            double x = 0.0;
+            if (!fnx::parse_number(s.c_str(), x) || x < 0.0 || x > 1.0)
+                throw std::runtime_error("--draft-conf takes a number in [0, 1], got '" + s + "'");
+            ::setenv("SLENDER_DF2_CONF", s.c_str(), 1);
+            ::setenv("FNX_DF2_CONF", s.c_str(), 1);
+        }
+        else if (k == "--max-context" || k == "--ctx" || k == "-c") a.max_ctx = parse_ctx_suffix(val(), k);
         else if (k == "--spec") { a.K = std::stoi(val()); spec_set = true; }
         else if (k == "--lookup") a.lookup = std::stoi(val());
         else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
@@ -107,7 +159,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--layer-split") val();   // Strata's layer split; sFNX splits every layer across the cards
         else if (k == "--rope-scale") {   // YaRN for a longer context: the engine reads it as FNX_ROPE_SCALE
             const std::string s = val();
-            if (const char* e = std::getenv("FNX_ROPE_SCALE"); e && s != e)
+            if (const char* e = fnx::env_raw("FNX_ROPE_SCALE"); e && s != e)
                 throw std::runtime_error("--rope-scale " + s + " and FNX_ROPE_SCALE=" + e + " disagree");
             ::setenv("FNX_ROPE_SCALE", s.c_str(), 1);
         }
@@ -115,8 +167,22 @@ Args parse_args(int argc, char** argv) {
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
-    if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
-    if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
+    if (!draft_set) {
+        if (const char* e = fnx::env_raw("FNX_DRAFT"); e && e[0]) a.draft = e;
+    }
+    if (a.draft != "mtp" && a.draft != "dflash2" && a.draft != "none" && a.draft != "auto") {
+        std::error_code ec;
+        auto ends_with = [&](const char* suf) {
+            const size_t sl = std::strlen(suf);
+            return a.draft.size() >= sl && a.draft.compare(a.draft.size() - sl, sl, suf) == 0;
+        };
+        if (ends_with(".pack") || ends_with(".gguf") || std::filesystem::exists(a.draft, ec)) {
+            a.draft_model = a.draft;
+            a.draft = "dflash2";
+        }
+    }
+    if (a.draft != "mtp" && a.draft != "dflash2")
+        throw std::runtime_error("--draft takes mtp, dflash2, or a DFlash2 pack/GGUF path, got '" + a.draft + "'");
     if (a.draft == "dflash2" && !spec_set) a.K = 6;
     if (a.draft == "dflash2") {
         if (a.gguf.empty() || a.draft_model.empty())
@@ -561,7 +627,7 @@ struct Server {
     void save_routes() {
         if (!trace_failed)
             if (const std::vector<unsigned> t = e.route_trace(traced); !t.empty()) {
-                const char* tpath = std::getenv("FNX_ROUTE_TRACE_FILE");
+                const char* tpath = fnx::env_raw("FNX_ROUTE_TRACE_FILE");
                 if (write_u32s(tpath, traced ? "ab" : "wb", t)) {
                     traced += t.size();
                 } else {
@@ -573,7 +639,7 @@ struct Server {
         if (count_failed) return;
         const std::vector<unsigned> v = e.route_counts();
         if (v.empty()) return;
-        const char* path = std::getenv("FNX_ROUTE_FILE");
+        const char* path = fnx::env_raw("FNX_ROUTE_FILE");
         const std::string tmp = std::string(path) + ".tmp";
         if (!write_u32s(tmp.c_str(), "wb", v) || std::rename(tmp.c_str(), path) != 0) {
             std::fprintf(stderr, "sfnx: FNX_ROUTE_FILE: cannot write %s (%s): route counting stopped\n", path, std::strerror(errno));
@@ -1053,8 +1119,8 @@ struct Server {
 // FNX_ROUTE_COUNT and FNX_ROUTE_TRACE (measurements) each need their file's path: checked before the model loads, not
 // at the first reply
 void check_route_env() {
-    if (fnx::env_flag("FNX_ROUTE_COUNT") && !std::getenv("FNX_ROUTE_FILE")) throw std::runtime_error("FNX_ROUTE_COUNT needs FNX_ROUTE_FILE");
-    if (fnx::env_int("FNX_ROUTE_TRACE", 0) > 0 && !std::getenv("FNX_ROUTE_TRACE_FILE"))
+    if (fnx::env_flag("FNX_ROUTE_COUNT") && !fnx::env_raw("FNX_ROUTE_FILE")) throw std::runtime_error("FNX_ROUTE_COUNT needs FNX_ROUTE_FILE");
+    if (fnx::env_int("FNX_ROUTE_TRACE", 0) > 0 && !fnx::env_raw("FNX_ROUTE_TRACE_FILE"))
         throw std::runtime_error("FNX_ROUTE_TRACE needs FNX_ROUTE_TRACE_FILE");
 }
 

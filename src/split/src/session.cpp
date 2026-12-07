@@ -142,9 +142,9 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), turn_(turn), lane_(lane), cache_(std::move(cache)) {
     speculate = env_int("FNX_SPECULATE", 1) != 0;   // 0: one row a window, no drafts (the reference a speculative run must equal; tests)
     // Opt-in BF16 GDN recurrent state storage (defaults to false for full backward compatibility).
-    if (std::getenv("FNX_GDN_BF16") != nullptr) {
+    if (env_raw("FNX_GDN_BF16") != nullptr) {
         gdn_bf16 = env_int("FNX_GDN_BF16", 0) != 0;
-    } else if (const char* gs = std::getenv("STRATA_GDN_STATE"); gs != nullptr && std::strcmp(gs, "bf16") == 0) {
+    } else if (const char* gs = env_raw("STRATA_GDN_STATE"); gs != nullptr && std::strcmp(gs, "bf16") == 0) {
         gdn_bf16 = true;
     } else {
         gdn_bf16 = false;
@@ -490,7 +490,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         const auto tv = std::chrono::steady_clock::now();
         std::vector<int> o = e_.verify(rows);
         if (produced == 0) {   // FNX_DUMP_FIRST_LOGITS=PATH (diagnostics): the full-vocabulary logits of each request's first token to PATH.<n> (float32)
-            static const char* dump = std::getenv("FNX_DUMP_FIRST_LOGITS");
+            static const char* dump = env_raw("FNX_DUMP_FIRST_LOGITS");
             static int dump_n = 0;
             if (dump) {
                 const std::vector<float> row = e_.last_logits(1);

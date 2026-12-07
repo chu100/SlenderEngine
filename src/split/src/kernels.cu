@@ -2447,10 +2447,7 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         if (peer_v2) {
             const int hs = peer_hotspin_iters();
             if (T <= 8) {
-                static const bool ring_x4 = [] {
-                    if (std::getenv("SLENDER_RING_X4")) return env_int("SLENDER_RING_X4", 1) != 0;
-                    return env_int("FNX_RING_X4", 1) != 0;
-                }();
+                static const bool ring_x4 = env_int("FNX_RING_X4", 1) != 0;
                 if (ring_x4) {
                     constexpr int NVEC = N / 8;
                     const int total = T * NVEC;
@@ -2760,7 +2757,7 @@ void probe_score(const int* topi, const int* guess, int T, const int* slot_of, u
 // int8 K/V is prod's and the default; FNX_KV8=0: f16
 bool kv_q8() {
     static const bool q8 = [] {
-        const char* s = std::getenv("FNX_KV8");
+        const char* s = env_raw("FNX_KV8");
         if (s && std::strcmp(s, "0") && std::strcmp(s, "1")) throw std::runtime_error(std::string("FNX_KV8: 0 or 1, not '") + s + "'");
         return !s || !std::strcmp(s, "1");
     }();
@@ -2941,7 +2938,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
     }
 #endif
     static const bool chunked = [] {
-        const char* e = std::getenv("FNX_PF_GDN_CHUNK");
+        const char* e = env_raw("FNX_PF_GDN_CHUNK");
         if (e && std::strcmp(e, "0") && std::strcmp(e, "1")) throw std::runtime_error(std::string("FNX_PF_GDN_CHUNK: 0 or 1, not '") + e + "'");
         return !e || !std::strcmp(e, "1");
     }();
@@ -2956,7 +2953,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
         }
         // FNX_PF_GDN_CHECK=1 (debugging): the row-by-row kernel on the same inputs first, then how far the sub-chunk
         // path's outputs and end state are from its (largest difference over the largest value)
-        static const bool check = std::getenv("FNX_PF_GDN_CHECK") != nullptr;
+        static const bool check = env_raw("FNX_PF_GDN_CHECK") != nullptr;
         std::vector<float> y_ref, s_ref;
         const size_t ns = (size_t) nv * HS * HS, ny = (size_t) C * nv * HS;
         if (check) {

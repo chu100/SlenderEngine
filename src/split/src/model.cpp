@@ -148,7 +148,7 @@ void check_cards() {
     {
         cudaDeviceProp prop;
         ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
-        const SelftestDecision d = selftest_decide(prop.gcnArchName, std::getenv("FNX_SELFTEST"), std::getenv("FNX_SELFTEST_FAIL"), [&](std::string& covered) {
+        const SelftestDecision d = selftest_decide(prop.gcnArchName, env_raw("FNX_SELFTEST"), env_raw("FNX_SELFTEST_FAIL"), [&](std::string& covered) {
             for (int dev = 0; dev < NCARD; ++dev) {
                 std::string c;
                 const std::string bad = selftest_card(dev, c);
@@ -1200,7 +1200,7 @@ struct MtpFiles {
         // FNX_MTP_EXPERTS: q2_0 is Strata's experts.bin (unpacked to Q4_0 blocks), q4_0 is tools/mtp_experts.py's
         // experts-q4_0.bin, made from the BF16 checkpoint; the same VRAM either way. Q8_0 drafted exactly as Q4_0 did
         // for ~420 MiB more a card, which the arena's reserve does not count: not offered.
-        const char* ex_s = std::getenv("FNX_MTP_EXPERTS");
+        const char* ex_s = env_raw("FNX_MTP_EXPERTS");
         const std::string ex = ex_s ? ex_s : "q2_0";   // strata-split: Strata's draft-layer files (mtp/rt), no download; FNX_MTP_EXPERTS=q4_0 for sFNX's
         if (ex == "q2_0") experts(dir + "/experts.bin");
         else if (ex == "q4_0") experts_blocks(dir + "/experts-q4_0.bin", T_Q4_0, 18);
@@ -1880,8 +1880,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         ple_table = &g.t("per_layer_token_embd.weight");
     }
     if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
-    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
-        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
+    {
+        const uint32_t pt = ple_table->type;
+        const bool ple_ok = pt == T_IQ4_NL || pt == T_Q8_0 || pt == T_Q5_0 || pt == T_Q5_1 ||
+                            pt == T_Q4_0 || pt == T_Q4_1 || pt == T_BF16 || pt == T_F16 || pt == T_F32;
+        if (!ple_ok)
+            throw std::runtime_error("fnx: per_layer_token_embd.weight has unsupported ggml type " + std::to_string(pt) +
+                                     " (supported: IQ4_NL, Q8_0, Q5_0, Q5_1, Q4_0, Q4_1, BF16, F16, F32)");
+    }
     vocab = (int) tok_embd->ne[1];
     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so keep them in RAM
     {
@@ -1918,7 +1924,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                                          " for " + std::to_string(ple_vocab[h]) + ", past " + ple_table->name + "'s " + std::to_string(rows));
         }
     }
-    ple_eos = g.i(p + "ple.eos_token_id");
+    ple_eos = g.has(p + "ple.eos_token_id")
+                  ? g.i(p + "ple.eos_token_id")
+                  : (g.has("tokenizer.ggml.eos_token_id") ? g.i("tokenizer.ggml.eos_token_id") : 248044);
     ple_image = g.has(p + "ple.image_token_id") ? g.i(p + "ple.image_token_id") : 248056;
 #endif
     cards.resize(NCARD);
@@ -2032,8 +2040,8 @@ void Model::choose_residency() {
     // prod's settings are the defaults: the arena, the coldest 3 GiB of experts in RAM, ranked by
     // data/expert-routes.bin (expert use tallied over an agentic code-review panel).
     // FNX_ARENA=0 and FNX_EXPERT_RAM_GIB=off together: every expert in VRAM, no expert cache
-    const char* ram_s = std::getenv("FNX_EXPERT_RAM_GIB");
-    const char* arena_s = std::getenv("FNX_ARENA");
+    const char* ram_s = env_raw("FNX_EXPERT_RAM_GIB");
+    const char* arena_s = env_raw("FNX_ARENA");
     if (arena_s && std::strcmp(arena_s, "0") && std::strcmp(arena_s, "1"))
         throw std::runtime_error(std::string("fnx: FNX_ARENA: 0 or 1, not '") + arena_s + "'");
 #if FNX_QWEN4
@@ -2055,7 +2063,7 @@ void Model::choose_residency() {
     if (arena && !cache) throw std::runtime_error("fnx: FNX_EXPERT_RAM_GIB=off needs FNX_ARENA=0 (the arena lends the cache's slots)");
     if (cache) {
         const double want = ram_gib * (double) (1ull << 30);
-        const char* prof_s = std::getenv("FNX_EXPERT_PROFILE");
+        const char* prof_s = env_raw("FNX_EXPERT_PROFILE");
         const std::string prof_d = std::string(FNX_DIR) + "/data/expert-routes.bin";
         const char* prof = prof_s ? prof_s : prof_d.c_str();
         std::vector<unsigned> cnt((size_t) 2 * NL * NEXP);
