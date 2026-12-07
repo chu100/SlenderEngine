@@ -4210,7 +4210,14 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
                 if (e == cudaSuccess) sel = kGdnTc;
                 else {   // the 99-KB cards (sm_86 / 89 / 120): the single-buffered v / T / P plan
                     if (pr) why = gdn_chunk_why(true, e, false);
-                    static const int tc_np = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); const int x = v ? std::atoi(v) : 3; return x == 1 || x == 2 ? x : 3; }();
+                    // NP = split-FP16 TC MMA pass count (3 = full f16x3 on all 5 products, default on sm_80+ for 0-ULP
+                    // accuracy; SMEM is identical across NP in {1,2,3}: 97,808 B split / 98,832 B split+norm / 44,048 B 2-tile).
+                    static const int tc_np = [] {
+                        const char* v = std::getenv("SLENDER_GDN_TC_NP");
+                        if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_GDN_TC_NP");
+                        const int x = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 3;
+                        return x == 1 || x == 2 ? x : 3;
+                    }();
                     e = gdn_rec_tc(state, h, gate, beta, y, T, cs, true, tc_np, tcnp, tcl, state_bf16);
                     if (e == cudaSuccess) { sel = kGdnTcSplit; why = ""; normed = tcnp != nullptr; }
                 }
