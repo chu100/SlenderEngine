@@ -10,6 +10,7 @@ Start with the curated SlenderEngine guides below. Every flag, CMake preset, and
 | **[DFlash2, MTP, DSpark & Mixed Quant](DFLASH2_AND_SPECULATIVE.md)** | Speculative decoding comparison, exact verified DFlash2 CLI flags, `tools/dflash2_pack.py` (`--q4_0 --q4_0-selector`, RadixArk auto-header inference, `--config`, `--target-layers`), and `tools/iq_pack.py` mixed per-expert quant v6 (`--cold-gguf`). |
 | **[Serving, Web UI & OpenAI API](SERVING_AND_WEBUI.md)** | Running `python3 -m serve.server` (default port `8095`) vs `slenderengine --serve` (stdin/stdout worker), concurrency (`--batch`, `--batch-mtp`, `--parallel`), tokenizer extraction, and `config.json` vs `server.json` schemas. |
 | **[Models & CLI Quick Reference](MODELS_QUICKREF.md)** | All 5 model families (+ Qwen3.8-Flash-Next), verified CLI flags & defaults, Gemma 4 & Qwen4 in-process 0-MiB-at-rest Vision (`--mmproj`, `--image`), and the quantization compatibility matrix. |
+| **[Benchmarks, Verification & Baselines](BENCHMARKS.md)** | Mandatory benchmarking rules, pre-push CTest / `--deterministic` / `--serve` park-restore / CUDA register-spill checklist, copy-paste depth-ladder (`2K`→`225K`) & hardware-tier recipes, Q-STD quality gates, and verified reference baselines. |
 
 ## SlenderEngine Technical & Benchmark Notes
 
