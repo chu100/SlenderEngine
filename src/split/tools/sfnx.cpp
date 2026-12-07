@@ -73,6 +73,7 @@ struct Args {
 Args parse_args(int argc, char** argv) {
     Args a;
     bool serve = false;
+    bool spec_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
         auto val = [&]() -> std::string {
@@ -99,7 +100,7 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--draft") a.draft = val();
         else if (k == "--draft-model" || k == "--draft-pack") a.draft_model = val();
         else if (k == "--max-context") a.max_ctx = std::stoi(val());
-        else if (k == "--spec") a.K = std::stoi(val());
+        else if (k == "--spec") { a.K = std::stoi(val()); spec_set = true; }
         else if (k == "--lookup") a.lookup = std::stoi(val());
         else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
         else if (k == "--batch") a.batch = std::stoi(val());
@@ -116,6 +117,7 @@ Args parse_args(int argc, char** argv) {
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
     if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
+    if (a.draft == "dflash2" && !spec_set) a.K = 6;
     if (a.draft == "dflash2") {
         if (a.gguf.empty() || a.draft_model.empty())
             throw std::runtime_error("--draft dflash2 needs --native and --draft-model/--draft-pack PACK");
@@ -1129,9 +1131,10 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     std::string err;
     if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, head_ptr, rb, (int) out->type, embed, err, head_n_rows))
         throw std::runtime_error(err);
-    std::fprintf(stderr, "sfnx: DFlash2 on card 0: N=%d, %lld draft tokens%s, %d drafter(s), %.0f MiB of VRAM\n",
+    br.set_max_drafts((std::min)(a.K, fnx::df2::kDrafts));
+    std::fprintf(stderr, "sfnx: DFlash2 on card 0: N=%d, %lld draft tokens%s, max_drafts=%d, %d drafter(s), %.0f MiB of VRAM\n",
                  br.n_embd(), (long long) br.n_draft_vocab(), br.head_screened() ? " (2-bit proxy screen)" : "",
-                 br.lanes(), (double) br.vram_bytes() / 1048576.0);
+                 (std::max)(1, (std::min)(a.K, fnx::df2::kDrafts)), br.lanes(), (double) br.vram_bytes() / 1048576.0);
 }
 
 // the engine state after a failure part way is unknown: say why and _exit at once (the front end starts it again). No

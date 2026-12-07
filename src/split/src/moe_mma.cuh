@@ -55,7 +55,7 @@ __device__ __forceinline__ void mm_store8(__half* dst, const __half2* h) {
 
 // One k-step of the weight tile, MM_PASS rows x kc columns from column k0: fetch() reads this thread's raw bytes,
 // put() writes their f16 values into shared memory, row stride MM_LD. The quants become f16 exactly (the 0x6400
-// trick) and one half fma applies the scale: for Q5_1 and Q8_0 that is llama.cpp's dequantize_block_* value (its f32
+// trick) and one half fma applies the scale: for Q4_1, Q5_1 and Q8_0 that is llama.cpp's dequantize_block_* value (its f32
 // d * q + m is exact, rounded once to f16); for the K-quants the sub-block scale d * sc and min dmin * m are f16 here,
 // rounded where llama.cpp keeps them f32 (at most an ulp of f16 per weight).
 // The K-quants: 4 threads per row, each 16 bytes of the step's 64 quant bytes (one byte = a weight of sub-block 2j and
@@ -133,6 +133,48 @@ template <> struct MmTile<GGML_TYPE_Q5_K> {
         }
     }
     __device__ __forceinline__ void put(int k0, int, __half* sw) const { mm_put_k<true>(hd, qv, hv, live, k0, sw); }
+};
+template <> struct MmTile<GGML_TYPE_Q4_1> {
+    uint32_t v[5];
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        if (live) {
+            const uint32_t* b = reinterpret_cast<const uint32_t*>((const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * 20);
+#pragma unroll
+            for (int l = 0; l < 5; ++l) v[l] = b[l];
+        }
+    }
+    // byte l of the 16 quant bytes: value l (low nibble) and value l + 16 (high nibble), val = d * q + m
+    __device__ __forceinline__ void put(int, int kc, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        __half2 lo[8], hi[8];
+        if (live) {
+            const __half2 d = __half2half2(__ushort_as_half((uint16_t) (v[0] & 0xFFFF))), m = __half2half2(__ushort_as_half((uint16_t) (v[0] >> 16)));
+            const __half2 k = mm_k1024();
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t qw = v[1 + w];
+                const uint32_t a = qw & 0x0F0F0F0Fu;
+                const uint32_t b = (qw >> 4) & 0x0F0F0F0Fu;
+                __half2 x0, x1;
+                mm_bytes_h2(a, k, x0, x1);
+                lo[2 * w] = __hfma2(x0, d, m);
+                lo[2 * w + 1] = __hfma2(x1, d, m);
+                mm_bytes_h2(b, k, x0, x1);
+                hi[2 * w] = __hfma2(x0, d, m);
+                hi[2 * w + 1] = __hfma2(x1, d, m);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) lo[l] = hi[l] = __float2half2_rn(0.f);
+        }
+        mm_store8(sw + r * MM_LD + u * 32, lo);
+        mm_store8(sw + r * MM_LD + u * 32 + 16, hi);
+    }
 };
 template <> struct MmTile<GGML_TYPE_Q5_1> {
     uint2 v[3];

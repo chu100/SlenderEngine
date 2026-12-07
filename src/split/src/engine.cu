@@ -45,11 +45,14 @@ inline size_t eng_kvp_page(int c, bool q8) { return KVP_SLOTS * eng_kvp_slot(c, 
 inline size_t eng_kvp_slot(int c) { return eng_kvp_slot(c, kv_q8()); }
 inline size_t eng_kvp_page(int c) { return eng_kvp_page(c, kv_q8()); }
 
-#if !FNX_27B && FNX_NCARD == 2
+#if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
 constexpr int ATT_SPLITS_1KV = 16;
 constexpr int ATT_CH_1KV = 32;
 constexpr int ATT_OWN_1KV = NQH / NCARD;
-static_assert(ATT_OWN_1KV <= 16 && HD == 256 && KV8_GROUP == 32, "1-KV-head TP2 decode attention geometry");
+constexpr int ATT_R_1KV = (ATT_OWN_1KV <= 6) ? 2 : 1;   // TP4 (4 or 6 Q heads/card): 2 tokens/CTA -> 8/8 warps active, 2x fewer KV reads
+static_assert(ATT_OWN_1KV <= 16 && HD == 256 && KV8_GROUP == 32, "1-KV-head TP2/TP4 decode attention geometry");
+static_assert(sizeof(float) * (ATT_R_1KV * ATT_OWN_1KV * HD + ATT_CH_1KV * (HD + 1) + ATT_R_1KV * ATT_OWN_1KV * ATT_CH_1KV + ATT_R_1KV * ATT_OWN_1KV) <= 48 * 1024,
+              "k_attn_part_1kv static SMEM must fit in 48 KB");
 
 struct AttPart1Kv {
     float m, z;
@@ -137,81 +140,205 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append_1kv(float* qg, float* k
     cache[kvp_row_1h(g, p) + i] = __float2half_rn(x);
 }
 
+template <int R>
 __global__ void __launch_bounds__(HD) k_attn_part_1kv(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
                                                       AttPart1Kv* mz_out, const int* pos0p, const int* __restrict__ cells,
-                                                      const int* __restrict__ n_cells, int maxsel, LaneRows lr) {
-    const int s = blockIdx.x, t = blockIdx.y, i = threadIdx.x, lane = i & 31, warp = i >> 5;
-    g = row_pages(g, lr, t);
-    const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * maxsel : nullptr;
-    const int ctx = list ? n_cells[t] : (row_pos(lr, pos0p, t) + 1);
-    const int len = ((ctx + ATT_SPLITS_1KV - 1) / ATT_SPLITS_1KV + ATT_CH_1KV - 1) / ATT_CH_1KV * ATT_CH_1KV;
-    const int p0 = s * len, p1 = min(ctx, p0 + len);
-    __shared__ float q[ATT_OWN_1KV][HD];
+                                                      const int* __restrict__ n_cells, int maxsel, LaneRows lr, int T) {
+    static_assert(R == 1 || R == 2, "k_attn_part_1kv supports 1 or 2 tokens per CTA");
+    constexpr int H_TOT = R * ATT_OWN_1KV;
+    constexpr int HPW = (H_TOT + HD / 32 - 1) / (HD / 32);
+    const int s = blockIdx.x, t0 = blockIdx.y * R, i = threadIdx.x, lane = i & 31, warp = i >> 5;
+    const int nr = min(R, T - t0);
+    __shared__ float q[H_TOT][HD];
     __shared__ float kk[ATT_CH_1KV][HD + 1];
-    __shared__ float e[ATT_OWN_1KV][ATT_CH_1KV];
-    __shared__ float scale[ATT_OWN_1KV];
-    for (int k = i; k < ATT_OWN_1KV * HD; k += HD)
-        q[k / HD][k % HD] = qg[((size_t) t * ATT_OWN_1KV + k / HD) * 2 * HD + k % HD];
-    constexpr int HPW = (ATT_OWN_1KV + HD / 32 - 1) / (HD / 32);
-    float m[HPW], z[HPW];
-#pragma unroll
-    for (int k = 0; k < HPW; ++k) {
-        m[k] = -INFINITY;
-        z[k] = 0.f;
+    __shared__ float e[H_TOT][ATT_CH_1KV];
+    __shared__ float scale[H_TOT];
+    for (int k = i; k < nr * ATT_OWN_1KV * HD; k += HD) {
+        const int row = k / HD, col = k % HD;
+        const int r = row / ATT_OWN_1KV, hl = row % ATT_OWN_1KV;
+        q[row][col] = qg[((size_t) (t0 + r) * ATT_OWN_1KV + hl) * 2 * HD + col];
     }
-    float acc[ATT_OWN_1KV] = {};
     __syncthreads();
-#pragma unroll 1
-    for (int c0 = p0; c0 < p1; c0 += ATT_CH_1KV) {
-        const int np = min(ATT_CH_1KV, p1 - c0);
-        float vr[ATT_CH_1KV];
+
+    const KvPages g0 = row_pages(g, lr, t0);
+    const int* list0 = cells && n_cells[t0] >= 0 ? cells + (size_t) t0 * maxsel : nullptr;
+    const int ctx0 = list0 ? n_cells[t0] : (row_pos(lr, pos0p, t0) + 1);
+    const int len0 = ((ctx0 + ATT_SPLITS_1KV - 1) / ATT_SPLITS_1KV + ATT_CH_1KV - 1) / ATT_CH_1KV * ATT_CH_1KV;
+    const int p0_0 = s * len0, p1_0 = min(ctx0, p0_0 + len0);
+
+    if constexpr (R == 2) {
+        const int t1 = t0 + 1;
+        KvPages g1 = g0;
+        const int* list1 = nullptr;
+        int ctx1 = 0, len1 = 0, p0_1 = 0, p1_1 = 0;
+        if (nr == 2) {
+            g1 = row_pages(g, lr, t1);
+            list1 = cells && n_cells[t1] >= 0 ? cells + (size_t) t1 * maxsel : nullptr;
+            ctx1 = list1 ? n_cells[t1] : (row_pos(lr, pos0p, t1) + 1);
+            len1 = ((ctx1 + ATT_SPLITS_1KV - 1) / ATT_SPLITS_1KV + ATT_CH_1KV - 1) / ATT_CH_1KV * ATT_CH_1KV;
+            p0_1 = s * len1;
+            p1_1 = min(ctx1, p0_1 + len1);
+        }
+        const bool can_share = (nr == 2) && (list0 == nullptr) && (list1 == nullptr) && (g0.pt == g1.pt) && (len0 == len1);
+        if (can_share) {
+            float m[HPW], z[HPW];
 #pragma unroll
-        for (int pp = 0; pp < ATT_CH_1KV; ++pp) {
-            const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
-            if (g.q8) {
-                const size_t r = kvq_row_1h(g, pos) + i, sc = kvq_scale_1h(g, pos) + i / KV8_GROUP;
-                kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
-                vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
-                continue;
+            for (int k = 0; k < HPW; ++k) {
+                m[k] = -INFINITY;
+                z[k] = 0.f;
             }
-            const size_t r = kvp_row_1h(g, pos) + i;
-            kk[pp][i] = pp < np ? __half2float(kc[r]) : 0.f;
-            vr[pp] = pp < np ? __half2float(vc[r]) : 0.f;
-        }
-        __syncthreads();
+            float acc[H_TOT] = {};
+            const int p1_max = max(p1_0, p1_1);
+#pragma unroll 1
+            for (int c0 = p0_0; c0 < p1_max; c0 += ATT_CH_1KV) {
+                const int np_max = min(ATT_CH_1KV, p1_max - c0);
+                float vr[ATT_CH_1KV];
 #pragma unroll
-        for (int k = 0; k < HPW; ++k) {
-            const int hh = warp + k * (HD / 32);
-            if (hh >= ATT_OWN_1KV) break;
-            float sacc = 0.f;
+                for (int pp = 0; pp < ATT_CH_1KV; ++pp) {
+                    const int pos = pp < np_max ? (c0 + pp) : 0;
+                    if (g0.q8) {
+                        const size_t r = kvq_row_1h(g0, pos) + i, sc = kvq_scale_1h(g0, pos) + i / KV8_GROUP;
+                        kk[pp][i] = pp < np_max ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
+                        vr[pp] = pp < np_max ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
+                        continue;
+                    }
+                    const size_t r = kvp_row_1h(g0, pos) + i;
+                    kk[pp][i] = pp < np_max ? __half2float(kc[r]) : 0.f;
+                    vr[pp] = pp < np_max ? __half2float(vc[r]) : 0.f;
+                }
+                __syncthreads();
+#pragma unroll
+                for (int k = 0; k < HPW; ++k) {
+                    const int hh = warp + k * (HD / 32);
+                    if (hh >= H_TOT) break;
+                    const int p1_r = (hh < ATT_OWN_1KV) ? p1_0 : p1_1;
+                    if (c0 < p1_r) {
+                        const int np_r = min(ATT_CH_1KV, p1_r - c0);
+                        float sacc = 0.f;
 #pragma unroll 8
-            for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
-            const float sv = lane < np ? sacc * rsqrtf((float) HD) : -INFINITY;
-            const float mn = fmaxf(m[k], e1kv_wmax(sv));
-            const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
-            const float sc = m[k] == -INFINITY ? 0.f : __expf(m[k] - mn);
-            z[k] = z[k] * sc + e1kv_wsum(w);
-            m[k] = mn;
-            e[hh][lane] = w;
-            if (lane == 0) scale[hh] = sc;
+                        for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
+                        const float sv = lane < np_r ? sacc * rsqrtf((float) HD) : -INFINITY;
+                        const float mn = fmaxf(m[k], e1kv_wmax(sv));
+                        const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
+                        const float sc = m[k] == -INFINITY ? 0.f : __expf(m[k] - mn);
+                        z[k] = z[k] * sc + e1kv_wsum(w);
+                        m[k] = mn;
+                        e[hh][lane] = w;
+                        if (lane == 0) scale[hh] = sc;
+                    }
+                }
+                __syncthreads();
+                if (c0 < p1_0) {
+#pragma unroll
+                    for (int hh = 0; hh < ATT_OWN_1KV; ++hh) acc[hh] *= scale[hh];
+#pragma unroll
+                    for (int pp = 0; pp < ATT_CH_1KV; ++pp)
+#pragma unroll
+                        for (int hh = 0; hh < ATT_OWN_1KV; ++hh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
+                }
+                if (c0 < p1_1) {
+#pragma unroll
+                    for (int hh = ATT_OWN_1KV; hh < H_TOT; ++hh) acc[hh] *= scale[hh];
+#pragma unroll
+                    for (int pp = 0; pp < ATT_CH_1KV; ++pp)
+#pragma unroll
+                        for (int hh = ATT_OWN_1KV; hh < H_TOT; ++hh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
+                }
+            }
+#pragma unroll
+            for (int hh = 0; hh < H_TOT; ++hh) {
+                const int t = t0 + hh / ATT_OWN_1KV, hl = hh % ATT_OWN_1KV;
+                const size_t slot = ((size_t) t * ATT_OWN_1KV + hl) * ATT_SPLITS_1KV + s;
+                acc_out[slot * HD + i] = acc[hh];
+            }
+#pragma unroll
+            for (int k = 0; k < HPW; ++k) {
+                const int hh = warp + k * (HD / 32);
+                if (hh < H_TOT && lane == 0) {
+                    const int t = t0 + hh / ATT_OWN_1KV, hl = hh % ATT_OWN_1KV;
+                    mz_out[((size_t) t * ATT_OWN_1KV + hl) * ATT_SPLITS_1KV + s] = AttPart1Kv{m[k], z[k]};
+                }
+            }
+            return;
         }
-        __syncthreads();
-#pragma unroll
-        for (int hh = 0; hh < ATT_OWN_1KV; ++hh) acc[hh] *= scale[hh];
-#pragma unroll
-        for (int pp = 0; pp < ATT_CH_1KV; ++pp)
-#pragma unroll
-            for (int hh = 0; hh < ATT_OWN_1KV; ++hh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
     }
+
+    // Single-token exact loop (R == 1, or R == 2 fallback for sparse QSA / different lanes / len boundary / odd tail)
+    constexpr int HPW1 = (ATT_OWN_1KV + HD / 32 - 1) / (HD / 32);
+    auto run_one = [&](int t, int q_off, const KvPages& gr, const int* list, int p0, int p1) {
+        float m[HPW1], z[HPW1];
 #pragma unroll
-    for (int hh = 0; hh < ATT_OWN_1KV; ++hh) {
-        const size_t slot = ((size_t) t * ATT_OWN_1KV + hh) * ATT_SPLITS_1KV + s;
-        acc_out[slot * HD + i] = acc[hh];
-    }
+        for (int k = 0; k < HPW1; ++k) {
+            m[k] = -INFINITY;
+            z[k] = 0.f;
+        }
+        float acc[ATT_OWN_1KV] = {};
+#pragma unroll 1
+        for (int c0 = p0; c0 < p1; c0 += ATT_CH_1KV) {
+            const int np = min(ATT_CH_1KV, p1 - c0);
+            float vr[ATT_CH_1KV];
 #pragma unroll
-    for (int k = 0; k < HPW; ++k) {
-        const int hh = warp + k * (HD / 32);
-        if (hh < ATT_OWN_1KV && lane == 0) mz_out[((size_t) t * ATT_OWN_1KV + hh) * ATT_SPLITS_1KV + s] = AttPart1Kv{m[k], z[k]};
+            for (int pp = 0; pp < ATT_CH_1KV; ++pp) {
+                const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
+                if (gr.q8) {
+                    const size_t r = kvq_row_1h(gr, pos) + i, sc = kvq_scale_1h(gr, pos) + i / KV8_GROUP;
+                    kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
+                    vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
+                    continue;
+                }
+                const size_t r = kvp_row_1h(gr, pos) + i;
+                kk[pp][i] = pp < np ? __half2float(kc[r]) : 0.f;
+                vr[pp] = pp < np ? __half2float(vc[r]) : 0.f;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int k = 0; k < HPW1; ++k) {
+                const int hh = warp + k * (HD / 32);
+                if (hh >= ATT_OWN_1KV) break;
+                float sacc = 0.f;
+#pragma unroll 8
+                for (int d = 0; d < HD; ++d) sacc = fmaf(q[q_off + hh][d], kk[lane][d], sacc);
+                const float sv = lane < np ? sacc * rsqrtf((float) HD) : -INFINITY;
+                const float mn = fmaxf(m[k], e1kv_wmax(sv));
+                const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
+                const float sc = m[k] == -INFINITY ? 0.f : __expf(m[k] - mn);
+                z[k] = z[k] * sc + e1kv_wsum(w);
+                m[k] = mn;
+                e[hh][lane] = w;
+                if (lane == 0) scale[hh] = sc;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int hh = 0; hh < ATT_OWN_1KV; ++hh) acc[hh] *= scale[hh];
+#pragma unroll
+            for (int pp = 0; pp < ATT_CH_1KV; ++pp)
+#pragma unroll
+                for (int hh = 0; hh < ATT_OWN_1KV; ++hh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
+        }
+#pragma unroll
+        for (int hh = 0; hh < ATT_OWN_1KV; ++hh) {
+            const size_t slot = ((size_t) t * ATT_OWN_1KV + hh) * ATT_SPLITS_1KV + s;
+            acc_out[slot * HD + i] = acc[hh];
+        }
+#pragma unroll
+        for (int k = 0; k < HPW1; ++k) {
+            const int hh = warp + k * (HD / 32);
+            if (hh < ATT_OWN_1KV && lane == 0) mz_out[((size_t) t * ATT_OWN_1KV + hh) * ATT_SPLITS_1KV + s] = AttPart1Kv{m[k], z[k]};
+        }
+    };
+
+    run_one(t0, 0, g0, list0, p0_0, p1_0);
+    if constexpr (R == 2) {
+        if (nr == 2) {
+            __syncthreads();
+            const int t1 = t0 + 1;
+            const KvPages g1 = row_pages(g, lr, t1);
+            const int* list1 = cells && n_cells[t1] >= 0 ? cells + (size_t) t1 * maxsel : nullptr;
+            const int ctx1 = list1 ? n_cells[t1] : (row_pos(lr, pos0p, t1) + 1);
+            const int len1 = ((ctx1 + ATT_SPLITS_1KV - 1) / ATT_SPLITS_1KV + ATT_CH_1KV - 1) / ATT_CH_1KV * ATT_CH_1KV;
+            const int p0_1 = s * len1, p1_1 = min(ctx1, p0_1 + len1);
+            run_one(t1, ATT_OWN_1KV, g1, list1, p0_1, p1_1);
+        }
     }
 }
 
@@ -236,41 +363,50 @@ __global__ void __launch_bounds__(HD) k_attn_local_gate_1kv(const float* acc_in,
 
 void attn_prep_append_1kv(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
                           const KvPages& g, int T, const int* pos0, float eps, Rope base, void* st) {
-#if !FNX_27B && FNX_NCARD == 2
+#if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
     k_attn_prep_append_1kv<<<dim3(ATT_OWN_1KV + 2, T), HD, 0, (cudaStream_t) st>>>(
         qg, k, v, q_norm, k_norm, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, pos0, eps, base);
     ck(cudaGetLastError(), "attn_prep_append_1kv");
 #else
     (void) qg; (void) k; (void) v; (void) q_norm; (void) k_norm; (void) kc; (void) vc; (void) g; (void) T; (void) pos0; (void) eps; (void) base; (void) st;
-    throw std::runtime_error("attn_prep_append_1kv: only valid on NCARD == 2");
+    throw std::runtime_error("attn_prep_append_1kv: only valid on NCARD == 2 or 4");
 #endif
 }
 
 void attn_part_lanes_1kv(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, const LaneRows& lr, int T,
                          float* scratch, void* st, const int* cells, const int* n_cells) {
-#if !FNX_27B && FNX_NCARD == 2
+#if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
     const int att_rows = attn_rows();
     if (T > att_rows) throw std::runtime_error("attn_part_lanes_1kv: more rows than scratch holds");
     if (!lr.pos || !lr.pt) throw std::runtime_error("attn_part_lanes_1kv: no lane rows");
     AttPart1Kv* mz = reinterpret_cast<AttPart1Kv*>(scratch + (size_t) att_rows * NQH * ATT_SPLITS_1KV * HD);
-    k_attn_part_1kv<<<dim3(ATT_SPLITS_1KV, T), HD, 0, (cudaStream_t) st>>>(
-        qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, nullptr, cells, n_cells, qsa_maxsel(), lr);
+    static const bool mr_on = env_int("FNX_ATTN_1KV_MR", 1) != 0;
+    if constexpr (ATT_R_1KV > 1) {
+        if (mr_on && T >= 2) {
+            k_attn_part_1kv<ATT_R_1KV><<<dim3(ATT_SPLITS_1KV, (T + ATT_R_1KV - 1) / ATT_R_1KV), HD, 0, (cudaStream_t) st>>>(
+                qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, nullptr, cells, n_cells, qsa_maxsel(), lr, T);
+            ck(cudaGetLastError(), "attn_part_lanes_1kv");
+            return;
+        }
+    }
+    k_attn_part_1kv<1><<<dim3(ATT_SPLITS_1KV, T), HD, 0, (cudaStream_t) st>>>(
+        qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, nullptr, cells, n_cells, qsa_maxsel(), lr, T);
     ck(cudaGetLastError(), "attn_part_lanes_1kv");
 #else
     (void) qg; (void) kc16; (void) vc16; (void) g; (void) lr; (void) T; (void) scratch; (void) st; (void) cells; (void) n_cells;
-    throw std::runtime_error("attn_part_lanes_1kv: only valid on NCARD == 2");
+    throw std::runtime_error("attn_part_lanes_1kv: only valid on NCARD == 2 or 4");
 #endif
 }
 
 void attn_finish_1kv(const float* qg, float* out, int T, float* scratch, void* st) {
-#if !FNX_27B && FNX_NCARD == 2
+#if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
     const int att_rows = attn_rows();
     AttPart1Kv* mz = reinterpret_cast<AttPart1Kv*>(scratch + (size_t) att_rows * NQH * ATT_SPLITS_1KV * HD);
     k_attn_local_gate_1kv<<<dim3(ATT_OWN_1KV, T), HD, 0, (cudaStream_t) st>>>(scratch, mz, qg, out);
     ck(cudaGetLastError(), "attn_finish_1kv");
 #else
     (void) qg; (void) out; (void) T; (void) scratch; (void) st;
-    throw std::runtime_error("attn_finish_1kv: only valid on NCARD == 2");
+    throw std::runtime_error("attn_finish_1kv: only valid on NCARD == 2 or 4");
 #endif
 }
 
@@ -278,18 +414,28 @@ void attn_finish_1kv(const float* qg, float* out, int T, float* scratch, void* s
 
 void attn_1kv(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, float* out,
               const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells) {
-#if !FNX_27B && FNX_NCARD == 2
+#if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
     const int att_rows = attn_rows();
     if (T > att_rows) throw std::runtime_error("attn_1kv: more rows than scratch holds");
     AttPart1Kv* mz = reinterpret_cast<AttPart1Kv*>(scratch + (size_t) att_rows * NQH * ATT_SPLITS_1KV * HD);
     cudaStream_t s = (cudaStream_t) st;
-    k_attn_part_1kv<<<dim3(ATT_SPLITS_1KV, T), HD, 0, s>>>(
-        qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, pos0, cells, n_cells, qsa_maxsel(), LaneRows{});
+    static const bool mr_on = env_int("FNX_ATTN_1KV_MR", 1) != 0;
+    if constexpr (ATT_R_1KV > 1) {
+        if (mr_on && T >= 2) {
+            k_attn_part_1kv<ATT_R_1KV><<<dim3(ATT_SPLITS_1KV, (T + ATT_R_1KV - 1) / ATT_R_1KV), HD, 0, s>>>(
+                qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, pos0, cells, n_cells, qsa_maxsel(), LaneRows{}, T);
+            k_attn_local_gate_1kv<<<dim3(ATT_OWN_1KV, T), HD, 0, s>>>(scratch, mz, qg, out);
+            ck(cudaGetLastError(), "attn_1kv");
+            return;
+        }
+    }
+    k_attn_part_1kv<1><<<dim3(ATT_SPLITS_1KV, T), HD, 0, s>>>(
+        qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, pos0, cells, n_cells, qsa_maxsel(), LaneRows{}, T);
     k_attn_local_gate_1kv<<<dim3(ATT_OWN_1KV, T), HD, 0, s>>>(scratch, mz, qg, out);
     ck(cudaGetLastError(), "attn_1kv");
 #else
     (void) qg; (void) kc16; (void) vc16; (void) g; (void) out; (void) pos0; (void) T; (void) scratch; (void) st; (void) cells; (void) n_cells;
-    throw std::runtime_error("attn_1kv: only valid on NCARD == 2");
+    throw std::runtime_error("attn_1kv: only valid on NCARD == 2 or 4");
 #endif
 }
 
@@ -1349,7 +1495,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
     static const bool sh_all = env_int("FNX_SH_FUSE", 1) != 0;
-    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q4_1 || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
     if (!sh_in) {
         ck(cudaEventRecord(b.fork, b.st), "fork");
         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
@@ -1474,6 +1620,19 @@ void Engine::enqueue(int T, bool dumps) {
         dd("R_pending", l, cb_[0]->R, D);
         dd("inj_ffn", l, cb_[0]->inj_f, HC);
     }
+#if FNX_DF2 && !FNX_HIP && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    // Signal DFlash2 overlapped context ingest right after layer NL-1 ring_sum (all cross-card barriers complete,
+    // right before independent per-card LM head -> zero contention with cross-card P2P barriers).
+    if (df2_ && df2_->overlap_on() && !dumps) {
+        ck(cudaSetDevice(cb_[0]->dev), "set");
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cb_[0]->st, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusActive) {
+            ck(cudaEventRecordWithFlags(static_cast<cudaEvent_t>(df2_->taps_event()), cb_[0]->st, cudaEventRecordExternal), "df2 taps event");
+        } else {
+            ck(cudaEventRecord(static_cast<cudaEvent_t>(df2_->taps_event()), cb_[0]->st), "df2 taps event");
+        }
+    }
+#endif
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
@@ -1581,6 +1740,17 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
         ++call;
     }
+#if FNX_DF2 && !FNX_HIP && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (df2_ && df2_->overlap_on()) {
+        ck(cudaSetDevice(cb_[0]->dev), "set");
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cb_[0]->st, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusActive) {
+            ck(cudaEventRecordWithFlags(static_cast<cudaEvent_t>(df2_->taps_event()), cb_[0]->st, cudaEventRecordExternal), "df2 taps event");
+        } else {
+            ck(cudaEventRecord(static_cast<cudaEvent_t>(df2_->taps_event()), cb_[0]->st), "df2 taps event");
+        }
+    }
+#endif
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
         dense(w.out, b.xq, b.head_logits, b, T);
@@ -1703,6 +1873,17 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 #endif
         ++call;
     }
+#if FNX_DF2 && !FNX_HIP && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (df2_ && df2_->overlap_on()) {
+        ck(cudaSetDevice(cb_[0]->dev), "set");
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cb_[0]->st, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusActive) {
+            ck(cudaEventRecordWithFlags(static_cast<cudaEvent_t>(df2_->taps_event()), cb_[0]->st, cudaEventRecordExternal), "df2 taps event");
+        } else {
+            ck(cudaEventRecord(static_cast<cudaEvent_t>(df2_->taps_event()), cb_[0]->st), "df2 taps event");
+        }
+    }
+#endif
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
         dense(w.out, b.xq, b.head_logits, b, T);
@@ -1748,6 +1929,10 @@ void Engine::df2_attach(df2::Bridge& br) {
     std::fprintf(stderr, ")\n");
     ck(cudaSetDevice(cb_[0]->dev), "set");
     df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * N);
+    // In single-lane decode, bind lane 0's drafter directly to df2_tapw_ (holds all MAXT=16 rows, safe for warm_graphs
+    // and >8 lookup windows) so verify() taps land in place, commit_after() reads df2_tapw_ directly, and df2_draft()
+    // skips the redundant D2D copy into landing(0).
+    if (br.lanes() == 1) br.set_tap_buf(0, df2_tapw_);
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
     df2_ = &br;
 }

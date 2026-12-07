@@ -87,7 +87,7 @@ __device__ float pf_block_sum(float v, float* sh) {
     return r;
 }
 
-#if !FNX_27B && FNX_NCARD == 2
+#if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
 constexpr int APC_1KV = 32;
 constexpr int AP_NPT_1KV = APC_1KV / 16;
 constexpr int AP_THREADS_1KV = 256;
@@ -95,9 +95,12 @@ constexpr int AP_LD_1KV = HD + 8;
 constexpr int AP_LDF_1KV = HD + 4;
 constexpr int AP_PLD_1KV = APC_1KV + 8;
 constexpr int ATT_OWN_PF1KV = NQH / NCARD;
+constexpr int AP_TOK_1KV = 16 / ATT_OWN_PF1KV;   // TP2 Qwen4: 2x8=16, TP4 Qwen4: 4x4=16, TP2 FN: 1x12=12, TP4 FN: 2x6=12
 constexpr size_t AP_SMEM_1KV =
     sizeof(__half) * (16 * AP_LD_1KV + APC_1KV * AP_LD_1KV + 16 * AP_PLD_1KV) + sizeof(float) * (16 * AP_LDF_1KV + 3 * 16);
-static_assert(ATT_OWN_PF1KV <= 16 && HD == 256 && KV8_GROUP == 32, "1-KV-head TP2 prompt attention geometry");
+static_assert(ATT_OWN_PF1KV <= 16 && AP_TOK_1KV >= 1 && AP_TOK_1KV * ATT_OWN_PF1KV <= 16 && HD == 256 && KV8_GROUP == 32,
+              "1-KV-head TP2/TP4 prompt attention geometry");
+static_assert(AP_SMEM_1KV <= 48 * 1024, "k_pf_attn_1kv SMEM must fit in 48 KB");
 static_assert(AP_THREADS_1KV / 32 * 2 * 16 == HD, "eight warps of two 16-column O tiles");
 static_assert(AP_THREADS_1KV / 32 * APC_1KV <= AP_LDF_1KV && APC_1KV % 16 == 0, "the S partials of a tile side by side in st");
 
@@ -133,7 +136,7 @@ __global__ void __launch_bounds__(HD) k_kv_append_1kv(const float* k, const floa
 __global__ void __launch_bounds__(AP_THREADS_1KV) k_pf_attn_1kv(const float* __restrict__ qg, const __half* __restrict__ kc,
                                                                 const __half* __restrict__ vc, KvPages g, const int* __restrict__ pos0p,
                                                                 const int* __restrict__ cells, const int* __restrict__ n_cells,
-                                                                int r0, int maxsel, float* __restrict__ out) {
+                                                                int r0, int n_tot, int maxsel, float* __restrict__ out) {
     using namespace nvcuda;
     extern __shared__ __align__(16) unsigned char ap_smem[];
     __half* qh = reinterpret_cast<__half*>(ap_smem);
@@ -143,172 +146,199 @@ __global__ void __launch_bounds__(AP_THREADS_1KV) k_pf_attn_1kv(const float* __r
     float* sm = st + 16 * AP_LDF_1KV;
     float* sz = sm + 16;
     float* ssc = sz + 16;
-    const int t = r0 + blockIdx.x, tid = threadIdx.x, warp = tid >> 5;
-    const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * maxsel : nullptr;
-    const int ctx = list ? n_cells[t] : (*pos0p + t + 1);
-    for (int e = tid; e < 16 * HD; e += AP_THREADS_1KV) {
-        const int r = e / HD, d = e % HD;
-        const float x = r < ATT_OWN_PF1KV ? qg[((size_t) t * ATT_OWN_PF1KV + r) * 2 * HD + d] : 0.f;
-        qh[r * AP_LD_1KV + d] = __float2half_rn(x);
-    }
-    if (tid < 16) {
-        sm[tid] = -INFINITY;
-        sz[tid] = 0.f;
-    }
+    const int t0 = r0 + blockIdx.x * AP_TOK_1KV, nt = min(AP_TOK_1KV, r0 + n_tot - t0);
+    const int tid = threadIdx.x, warp = tid >> 5;
     const int orow = tid / 16, ocol = tid % 16;
-    float o[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j) o[j] = 0.f;
     const float scale = rsqrtf((float) HD);
     constexpr int AP_GL = APC_1KV * HD / 8 / AP_THREADS_1KV;
     static_assert(APC_1KV * HD / 8 % AP_THREADS_1KV == 0, "a tile's loads spread evenly");
-    auto gather = [&](const __half* base, int c, int nr, uint4 (&r)[AP_GL]) {
+
+    auto run_group = [&](int base_t, int ntok, const int* list) {
+        const int valid_rows = ntok * ATT_OWN_PF1KV;
+        const int ctx = list ? n_cells[base_t] : (*pos0p + base_t + ntok);
+        for (int e = tid; e < 16 * HD; e += AP_THREADS_1KV) {
+            const int r = e / HD, d = e % HD;
+            float x = 0.f;
+            if (r < valid_rows) {
+                const int tk = r / ATT_OWN_PF1KV, hl = r % ATT_OWN_PF1KV;
+                x = qg[((size_t) (base_t + tk) * ATT_OWN_PF1KV + hl) * 2 * HD + d];
+            }
+            qh[r * AP_LD_1KV + d] = __float2half_rn(x);
+        }
+        if (tid < 16) {
+            sm[tid] = -INFINITY;
+            sz[tid] = 0.f;
+        }
+        float o[16];
 #pragma unroll
-        for (int i = 0; i < AP_GL; ++i) {
-            const int e = tid + i * AP_THREADS_1KV, pp = e / (HD / 8), d8 = e % (HD / 8);
-            r[i] = make_uint4(0, 0, 0, 0);
-            if (pp < nr) {
-                const int pos = list ? list[c + pp] : c + pp;
-                if (g.q8) {
-                    const size_t at = pf_kvq_row_1h(g, pos) + (size_t) d8 * 8;
-                    const uint2 q = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(base) + at);
-                    const float d = __half2float(base[pf_kvq_scale_1h(g, pos) + (d8 * 8) / KV8_GROUP]);
-                    const int8_t* qb = reinterpret_cast<const int8_t*>(&q);
-                    __align__(16) __half h[8];
+        for (int j = 0; j < 16; ++j) o[j] = 0.f;
+        auto gather = [&](const __half* base, int c, int nr, uint4 (&r)[AP_GL]) {
 #pragma unroll
-                    for (int k = 0; k < 8; ++k) h[k] = __float2half_rn(qb[k] * d);
-                    r[i] = *reinterpret_cast<const uint4*>(h);
-                } else {
-                    r[i] = *reinterpret_cast<const uint4*>(base + pf_kvp_row_1h(g, pos) + (size_t) d8 * 8);
+            for (int i = 0; i < AP_GL; ++i) {
+                const int e = tid + i * AP_THREADS_1KV, pp = e / (HD / 8), d8 = e % (HD / 8);
+                r[i] = make_uint4(0, 0, 0, 0);
+                if (pp < nr) {
+                    const int pos = list ? list[c + pp] : c + pp;
+                    if (g.q8) {
+                        const size_t at = pf_kvq_row_1h(g, pos) + (size_t) d8 * 8;
+                        const uint2 q = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(base) + at);
+                        const float d = __half2float(base[pf_kvq_scale_1h(g, pos) + (d8 * 8) / KV8_GROUP]);
+                        const int8_t* qb = reinterpret_cast<const int8_t*>(&q);
+                        __align__(16) __half h[8];
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) h[k] = __float2half_rn(qb[k] * d);
+                        r[i] = *reinterpret_cast<const uint4*>(h);
+                    } else {
+                        r[i] = *reinterpret_cast<const uint4*>(base + pf_kvp_row_1h(g, pos) + (size_t) d8 * 8);
+                    }
                 }
+            }
+        };
+        auto place = [&](const uint4 (&r)[AP_GL]) {
+#pragma unroll
+            for (int i = 0; i < AP_GL; ++i) {
+                const int e = tid + i * AP_THREADS_1KV, pp = e / (HD / 8), d8 = e % (HD / 8);
+                *reinterpret_cast<uint4*>(kv + pp * AP_LD_1KV + d8 * 8) = r[i];
+            }
+        };
+        uint4 kr[AP_GL], vr[AP_GL];
+        if (ctx > 0) gather(kc, 0, min(APC_1KV, ctx), kr);
+        for (int c0 = 0; c0 < ctx; c0 += APC_1KV) {
+            const int np = min(APC_1KV, ctx - c0);
+            __syncthreads();
+            place(kr);
+            gather(vc, c0, np, vr);
+            __syncthreads();
+            {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[2];
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs[AP_NPT_1KV];
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks) wmma::load_matrix_sync(fa[ks], qh + warp * 32 + ks * 16, AP_LD_1KV);
+#pragma unroll
+                for (int pt = 0; pt < AP_NPT_1KV; ++pt) {
+                    wmma::fill_fragment(fs[pt], 0.f);
+#pragma unroll
+                    for (int ks = 0; ks < 2; ++ks) {
+                        wmma::load_matrix_sync(fb, kv + pt * 16 * AP_LD_1KV + warp * 32 + ks * 16, AP_LD_1KV);
+                        wmma::mma_sync(fs[pt], fa[ks], fb, fs[pt]);
+                    }
+                    wmma::store_matrix_sync(st + warp * APC_1KV + pt * 16, fs[pt], AP_LDF_1KV, wmma::mem_row_major);
+                }
+            }
+            __syncthreads();
+            {
+                const int r = tid / 16, c = tid % 16;
+                const int r_ctx = (r < valid_rows) ? (list ? ctx : (*pos0p + base_t + r / ATT_OWN_PF1KV + 1)) : 0;
+                float sv[AP_NPT_1KV], mx = -INFINITY;
+#pragma unroll
+                for (int u = 0; u < AP_NPT_1KV; ++u) {
+                    float sacc = 0.f;
+#pragma unroll
+                    for (int w = 0; w < AP_THREADS_1KV / 32; ++w) sacc += st[r * AP_LDF_1KV + w * APC_1KV + u * 16 + c];
+                    sv[u] = (c0 + c + 16 * u < r_ctx) ? sacc * scale : -INFINITY;
+                    mx = fmaxf(mx, sv[u]);
+                }
+#pragma unroll
+                for (int off = 8; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off, 16));
+                const float mo = sm[r], mn = fmaxf(mo, mx);
+                float ps = 0.f;
+#pragma unroll
+                for (int u = 0; u < AP_NPT_1KV; ++u) {
+                    const float p = sv[u] == -INFINITY ? 0.f : __expf(sv[u] - mn);
+                    ps += p;
+                    ph[r * AP_PLD_1KV + u * 16 + c] = __float2half_rn(p);
+                }
+#pragma unroll
+                for (int off = 8; off; off >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, off, 16);
+                __syncwarp();
+                if (c == 0) {
+                    const float sc = mo == -INFINITY ? 0.f : __expf(mo - mn);
+                    ssc[r] = sc;
+                    sz[r] = sz[r] * sc + ps;
+                    sm[r] = mn;
+                }
+            }
+            __syncthreads();
+            place(vr);
+            __syncthreads();
+            if (c0 + APC_1KV < ctx) gather(kc, c0 + APC_1KV, min(APC_1KV, ctx - c0 - APC_1KV), kr);
+            {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fp[AP_NPT_1KV];
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fv;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo;
+#pragma unroll
+                for (int ks = 0; ks < AP_NPT_1KV; ++ks) wmma::load_matrix_sync(fp[ks], ph + ks * 16, AP_PLD_1KV);
+#pragma unroll
+                for (int ct = 0; ct < 2; ++ct) {
+                    const int d0 = warp * 32 + ct * 16;
+                    wmma::fill_fragment(fo, 0.f);
+#pragma unroll
+                    for (int ks = 0; ks < AP_NPT_1KV; ++ks) {
+                        wmma::load_matrix_sync(fv, kv + ks * 16 * AP_LD_1KV + d0, AP_LD_1KV);
+                        wmma::mma_sync(fo, fp[ks], fv, fo);
+                    }
+                    wmma::store_matrix_sync(st + d0, fo, AP_LDF_1KV, wmma::mem_row_major);
+                }
+            }
+            __syncthreads();
+            const float sc = ssc[orow];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) o[j] = fmaf(o[j], sc, st[orow * AP_LDF_1KV + ocol + 16 * j]);
+        }
+        __syncthreads();
+        if (orow < valid_rows) {
+            const int tk = orow / ATT_OWN_PF1KV, hl = orow % ATT_OWN_PF1KV;
+            const float inv_z = 1.0f / sz[orow];
+            const float* gate = qg + ((size_t) (base_t + tk) * ATT_OWN_PF1KV + hl) * 2 * HD + HD;
+            float* dst = out + ((size_t) (base_t + tk) * ATT_OWN_PF1KV + hl) * HD;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int d = ocol + 16 * j;
+                dst[d] = (o[j] * inv_z) * pf_sigm(gate[d]);
             }
         }
     };
-    auto place = [&](const uint4 (&r)[AP_GL]) {
-#pragma unroll
-        for (int i = 0; i < AP_GL; ++i) {
-            const int e = tid + i * AP_THREADS_1KV, pp = e / (HD / 8), d8 = e % (HD / 8);
-            *reinterpret_cast<uint4*>(kv + pp * AP_LD_1KV + d8 * 8) = r[i];
-        }
-    };
-    uint4 kr[AP_GL], vr[AP_GL];
-    if (ctx > 0) gather(kc, 0, min(APC_1KV, ctx), kr);
-    for (int c0 = 0; c0 < ctx; c0 += APC_1KV) {
-        const int np = min(APC_1KV, ctx - c0);
-        __syncthreads();
-        place(kr);
-        gather(vc, c0, np, vr);
-        __syncthreads();
-        {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[2];
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs[AP_NPT_1KV];
-#pragma unroll
-            for (int ks = 0; ks < 2; ++ks) wmma::load_matrix_sync(fa[ks], qh + warp * 32 + ks * 16, AP_LD_1KV);
-#pragma unroll
-            for (int pt = 0; pt < AP_NPT_1KV; ++pt) {
-                wmma::fill_fragment(fs[pt], 0.f);
-#pragma unroll
-                for (int ks = 0; ks < 2; ++ks) {
-                    wmma::load_matrix_sync(fb, kv + pt * 16 * AP_LD_1KV + warp * 32 + ks * 16, AP_LD_1KV);
-                    wmma::mma_sync(fs[pt], fa[ks], fb, fs[pt]);
-                }
-                wmma::store_matrix_sync(st + warp * APC_1KV + pt * 16, fs[pt], AP_LDF_1KV, wmma::mem_row_major);
-            }
-        }
-        __syncthreads();
-        {
-            const int r = tid / 16, c = tid % 16;
-            float sv[AP_NPT_1KV], mx = -INFINITY;
-#pragma unroll
-            for (int u = 0; u < AP_NPT_1KV; ++u) {
-                float sacc = 0.f;
-#pragma unroll
-                for (int w = 0; w < AP_THREADS_1KV / 32; ++w) sacc += st[r * AP_LDF_1KV + w * APC_1KV + u * 16 + c];
-                sv[u] = c + 16 * u < np ? sacc * scale : -INFINITY;
-                mx = fmaxf(mx, sv[u]);
-            }
-#pragma unroll
-            for (int off = 8; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off, 16));
-            const float mo = sm[r], mn = fmaxf(mo, mx);
-            float ps = 0.f;
-#pragma unroll
-            for (int u = 0; u < AP_NPT_1KV; ++u) {
-                const float p = sv[u] == -INFINITY ? 0.f : __expf(sv[u] - mn);
-                ps += p;
-                ph[r * AP_PLD_1KV + u * 16 + c] = __float2half_rn(p);
-            }
-#pragma unroll
-            for (int off = 8; off; off >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, off, 16);
-            __syncwarp();
-            if (c == 0) {
-                const float sc = mo == -INFINITY ? 0.f : __expf(mo - mn);
-                ssc[r] = sc;
-                sz[r] = sz[r] * sc + ps;
-                sm[r] = mn;
-            }
-        }
-        __syncthreads();
-        place(vr);
-        __syncthreads();
-        if (c0 + APC_1KV < ctx) gather(kc, c0 + APC_1KV, min(APC_1KV, ctx - c0 - APC_1KV), kr);
-        {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fp[AP_NPT_1KV];
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fv;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo;
-#pragma unroll
-            for (int ks = 0; ks < AP_NPT_1KV; ++ks) wmma::load_matrix_sync(fp[ks], ph + ks * 16, AP_PLD_1KV);
-#pragma unroll
-            for (int ct = 0; ct < 2; ++ct) {
-                const int d0 = warp * 32 + ct * 16;
-                wmma::fill_fragment(fo, 0.f);
-#pragma unroll
-                for (int ks = 0; ks < AP_NPT_1KV; ++ks) {
-                    wmma::load_matrix_sync(fv, kv + ks * 16 * AP_LD_1KV + d0, AP_LD_1KV);
-                    wmma::mma_sync(fo, fp[ks], fv, fo);
-                }
-                wmma::store_matrix_sync(st + d0, fo, AP_LDF_1KV, wmma::mem_row_major);
-            }
-        }
-        __syncthreads();
-        const float sc = ssc[orow];
-#pragma unroll
-        for (int j = 0; j < 16; ++j) o[j] = fmaf(o[j], sc, st[orow * AP_LDF_1KV + ocol + 16 * j]);
+
+    bool all_dense = true;
+    if (cells) {
+        for (int k = 0; k < nt; ++k)
+            if (n_cells[t0 + k] >= 0) { all_dense = false; break; }
     }
-    __syncthreads();
-    if (orow < ATT_OWN_PF1KV) {
-        const float inv_z = 1.0f / sz[orow];
-        const float* gate = qg + ((size_t) t * ATT_OWN_PF1KV + orow) * 2 * HD + HD;
-        float* dst = out + ((size_t) t * ATT_OWN_PF1KV + orow) * HD;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const int d = ocol + 16 * j;
-            dst[d] = (o[j] * inv_z) * pf_sigm(gate[d]);
+    if (all_dense) {
+        run_group(t0, nt, nullptr);
+    } else {
+        for (int tk = 0; tk < nt; ++tk) {
+            if (tk > 0) __syncthreads();
+            const int t = t0 + tk;
+            const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * maxsel : nullptr;
+            run_group(t, 1, list);
         }
     }
 }
 #endif
 
 void kv_append_1kv(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int T, const int* pos0, cudaStream_t s) {
-#if !FNX_27B && FNX_NCARD == 2
+#if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
     k_kv_append_1kv<<<dim3(1, T), HD, 0, s>>>(k, v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, pos0);
     ckc(cudaGetLastError(), "kv_append_1kv");
 #else
     (void) k; (void) v; (void) kc; (void) vc; (void) g; (void) T; (void) pos0; (void) s;
-    throw std::runtime_error("kv_append_1kv: only valid on NCARD == 2");
+    throw std::runtime_error("kv_append_1kv: only valid on NCARD == 2 or 4");
 #endif
 }
 
 void attn_prompt_local_1kv(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
                            const int* n_cells, int r0, int T, float* out, cudaStream_t s) {
-#if !FNX_27B && FNX_NCARD == 2
+#if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
     if (T == 0) return;
-    k_pf_attn_1kv<<<dim3(T, 1), AP_THREADS_1KV, AP_SMEM_1KV, s>>>(
-        qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells, r0, qsa_maxsel(), out);
+    const int n_blk = (T + AP_TOK_1KV - 1) / AP_TOK_1KV;
+    k_pf_attn_1kv<<<dim3(n_blk, 1), AP_THREADS_1KV, AP_SMEM_1KV, s>>>(
+        qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells, r0, T, qsa_maxsel(), out);
     ckc(cudaGetLastError(), "attn_prompt_local_1kv");
 #else
     (void) qg; (void) kc; (void) vc; (void) g; (void) pos0; (void) cells; (void) n_cells; (void) r0; (void) T; (void) out; (void) s;
-    throw std::runtime_error("attn_prompt_local_1kv: only valid on NCARD == 2");
+    throw std::runtime_error("attn_prompt_local_1kv: only valid on NCARD == 2 or 4");
 #endif
 }
 

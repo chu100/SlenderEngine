@@ -424,9 +424,12 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
 #if FNX_QWEN4
-    constexpr double ROUND_MS = 4.0, DRAFT_ROW_MS = 0.35, DRAFT_CALL_MS = 0.30, DECAY = 0.97;
+    double round_ms = (NCARD >= 4) ? 9.5 : ((NCARD >= 2) ? 11.2 : 8.5);
+    constexpr double DRAFT_ROW_MS = (NCARD >= 4) ? 0.70 : ((NCARD >= 2) ? 1.00 : 0.45);
+    constexpr double DRAFT_CALL_MS = 0.30, DECAY = 0.97;
 #else
-    constexpr double ROUND_MS = 11.2, DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
+    double round_ms = 11.2;
+    constexpr double DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
 #endif
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
     auto chain_len = [&](double call_ms) {
@@ -434,7 +437,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         double best_rate = -1.0, expect = 1.0, reach = 1.0;
         for (int k = 1; k <= K_; ++k) {   // at least d1: its acceptance stays measured (it pays above ~8% anyway)
             reach *= stood[(size_t) k - 1] / tried[(size_t) k - 1], expect += reach;
-            const double rate = expect / (ROUND_MS + k * DRAFT_ROW_MS + std::max(0, k - 1) * call_ms);
+            const double rate = expect / (round_ms + k * DRAFT_ROW_MS + (std::max)(0, k - 1) * call_ms);
             if (rate > best_rate) best_rate = rate, best = k;
         }
         return best;
@@ -466,7 +469,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // DFlash2 in place of the draft layer: one drafter round after each window gives up to 7 fixed drafts with the selector's probabilities; the window
     // keeps the drafts while the product of those probabilities stays at or over FNX_DF2_CONF (as the main engine's --draft-conf), at most K
     const bool df2 = e_.df2_on();
+#if FNX_QWEN4
     const double df2_conf = env_num("FNX_DF2_CONF", 0.35);
+#else
+    const double df2_conf = env_num("FNX_DF2_CONF", 0.35);
+#endif
     Finish fin = Finish::length;
     for (;;) {
         if (stop && stop->load()) {
@@ -493,7 +500,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 if (f) std::fclose(f);
             }
         }
-        st.verify_ms += ms_since(tv);
+        const double verify_step_ms = ms_since(tv);
+        st.verify_ms += verify_step_ms;
         st.verify_gpu_ms += e_.last_gpu_ms;
         st.launch_ms += e_.last_launch_ms;
         int n = 1;
@@ -584,6 +592,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             rq[0].lane = lane_, rq[0].row0 = 0, rq[0].used = used, rq[0].pos0 = p, rq[0].anchor = x;
             e_.df2_draft(rq);
             st.draft_ms += e_.last_df2_ms, ++st.draft_calls;
+            // Live EMA calibration of base round latency (verify + draft minus marginal verify-row cost) so
+            // chain_len() tracks real TP2/TP4 latency and does not prematurely truncate profitable drafts 5..7.
+            const double base_ms = verify_step_ms + e_.last_df2_ms - (double) drafts.size() * DRAFT_ROW_MS;
+            round_ms = 0.9 * round_ms + 0.1 * (std::max)(3.0, (std::min)(50.0, base_ms));
             const int d1 = rq[0].tokens[0];
             drafts = lookup(ctx, d1);   // a lookup that begins with the drafter's first draft goes on from there, as it does behind the draft layer's
             if (!drafts.empty()) {
@@ -593,13 +605,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
             int kmax = 0;
             double cum = 1.0;
-            for (; kmax < std::min(K_, df2::kDrafts); ++kmax) {
+            for (; kmax < (std::min)(K_, df2::kDrafts); ++kmax) {
                 cum *= (double) rq[0].probs[kmax];
                 if (cum < df2_conf) break;
             }
             // as the draft layer's chain: the length follows how often each position stood (a draft after the first costs a verify row, no call),
             // every 4th round one draft longer so the position past the chosen length stays measured
-            const int k = !adapt ? kmax : std::min(kmax, chain_len(0.0) + (++mtp_chains % 4 ? 0 : 1));
+            const int k = !adapt ? kmax : (std::min)(kmax, chain_len(0.0) + (++mtp_chains % 4 ? 0 : 1));
             mtp_round = k > 0;
             drafts.assign(rq[0].tokens, rq[0].tokens + k);
             qs.assign(drafts.size(), Dist{});

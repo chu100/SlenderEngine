@@ -101,6 +101,19 @@ inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
             }
         }
         return;
+    case T_Q4_1:
+        for (size_t b = 0; b < n / 32; ++b) {
+            const uint8_t* p = src + b * 20;
+            uint16_t dh, mh;
+            std::memcpy(&dh, p, 2);
+            std::memcpy(&mh, p + 2, 2);
+            const float d = h2f(dh), m = h2f(mh);
+            for (int j = 0; j < 16; ++j) {
+                y[b * 32 + j] = d * (float) (p[4 + j] & 0xF) + m;
+                y[b * 32 + j + 16] = d * (float) (p[4 + j] >> 4) + m;
+            }
+        }
+        return;
     case T_Q2_0:
         for (size_t b = 0; b < n / 64; ++b) {
             const uint8_t* p = src + b * 18;
@@ -309,8 +322,35 @@ inline void repack_q2_0_to_q4_0(Tensor& t, std::vector<uint8_t>& out) {
 }
 
 // Lossless 32-element sub-block slice repackers for unaligned super-block slices (e.g. TP4 ffs=128 on Qwen4):
+// - Q4_K sub-blocks (d_j * q - m_j) repack directly to Q4_1 (20 B/32 vs Q5_1's 24 B/32, -16.7% bytes, 0-ULP exact)
 // - Q4_K / Q5_K sub-blocks (d_j * q - m_j) repack directly to Q5_1 (24 B/32 vs Q8_0's 34 B/32, -29.4% bytes, 0-ULP exact)
 // - IQ4_XS sub-blocks (dl * kvalues_iq4nl[q]) repack directly to IQ4_NL (18 B/32 vs Q8_0's 34 B/32, -47.1% bytes, 0-ULP exact)
+inline void slice_q4k_to_q4_1(const void* src_row, int col0, int ncols, void* dst_row) {
+    const uint8_t* src = static_cast<const uint8_t*>(src_row);
+    uint8_t* dst = static_cast<uint8_t*>(dst_row);
+    const int sb_start = col0 / 32, sb_end = (col0 + ncols) / 32;
+    for (int sb = sb_start; sb < sb_end; ++sb) {
+        const uint8_t* p = src + (size_t) (sb / 8) * 144;
+        const int is = sb & 7;
+        uint16_t dh, mh;
+        std::memcpy(&dh, p, 2);
+        std::memcpy(&mh, p + 2, 2);
+        uint8_t s, m;
+        scale_min_k4(is, p + 4, s, m);
+        const uint16_t out_d = f2h(h2f(dh) * (float) s);
+        const uint16_t out_m = f2h(-(h2f(mh) * (float) m));
+        uint8_t* o = dst + (size_t) (sb - sb_start) * 20;
+        std::memcpy(o + 0, &out_d, 2);
+        std::memcpy(o + 2, &out_m, 2);
+        const uint8_t* q = p + 16 + (is / 2) * 32;
+        if ((is & 1) == 0) {
+            for (int l = 0; l < 16; ++l) o[4 + l] = (uint8_t) ((q[l] & 0xF) | ((q[l + 16] & 0xF) << 4));
+        } else {
+            for (int l = 0; l < 16; ++l) o[4 + l] = (uint8_t) ((q[l] >> 4) | ((q[l + 16] >> 4) << 4));
+        }
+    }
+}
+
 inline void slice_q4k_to_q5_1(const uint8_t* src_row, int c0, int c1, uint8_t* dst) {
     const int sb_start = c0 / 32, sb_end = c1 / 32;
     for (int sb = sb_start; sb < sb_end; ++sb) {

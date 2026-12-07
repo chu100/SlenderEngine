@@ -79,10 +79,11 @@ static_assert(NQH % NCARD == 0, "the attention's query heads split evenly over t
 
 inline bool is_attn(int l) { return (l + 1) % 4 == 0; }
 
-// True 2-way GQA KV+Q head sharding (NCARD == 2 && NKVH == NCARD -> 1 KV head + NQH/2 Q heads per card, default-ON on TP2,
-// opt-out via SLENDER_QSA_HSHARD=0 / FNX_QSA_HSHARD=0; always OFF on NCARD != 2 so TP4 keeps its exact default behavior).
+// True GQA KV+Q head sharding (TP2: 1 KV head + NQH/2 Q heads per card, default-ON when NKVH == NCARD;
+// TP4: 1 KV head + NQH/4 Q heads per card with cards 0..1 sharing KV0 and cards 2..3 sharing KV1, opt-in via
+// SLENDER_QSA_HSHARD=1 / FNX_QSA_HSHARD=1 since NKVH < NCARD duplicates KV at long context).
 bool qsa_kv_hshard();
-// True whenever attention Q heads are sharded across cards (TP2 KV+Q sharding or TP4 opt-in FNX_QSA_HSHARD=1).
+// True whenever attention Q heads are sharded across cards (TP2/TP4 KV+Q sharding or opt-in FNX_QSA_HSHARD=1).
 bool qsa_hshard_eff();
 
 // Q8_0 split for kernels that read 8 values at a time: int8 values [rows][n], f16 scale bits [rows][n / 32]

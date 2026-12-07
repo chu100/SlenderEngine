@@ -51,11 +51,22 @@ public:
     // window taps (`block-input` style): post-HC attention input `mixed` ([rows][n_embd]) -> out rows (stride out_stride) for tap slot `slot`. Enqueued on `stream`
     static void tap_rows(const float* mixed, int rows, int slot, float* out, int64_t out_stride, int n_embd, void* stream);
 
-    float* landing(int lane) const;   // [kRows][kTaps][n_embd] on the drafter's card: the rows a draft() reads (its graphs are captured on it)
+    float* landing(int lane) const;   // [kRows][kTaps][n_embd] on the drafter's card: the drafter's own staging buffer
+    // Optional direct tap buffer for a lane (e.g. lane 0 pointing at Engine::df2_tapw_ in single-lane decode so the
+    // redundant D2D copy into landing(0) is skipped and commit_after() reads the window taps directly). Set before prepare().
+    void set_tap_buf(int lane, float* taps_dev);
+    float* tap_buf(int lane) const;   // registered direct tap buffer if set, else landing(lane)
     void* stream(int lane) const;
+    bool overlap_on() const;          // true when Dflash2Drafter::overlap_on() is active and taps_event() is available
+    void* taps_event() const;         // cudaEvent_t (cudaEventDisableTiming) on card 0 for overlapped commit_after()
+    // Launch overlapped context ingest on lane's early stream waiting on `taps_ev` (external event recorded inside the verify graph).
+    // Returns true if launched; returns false with empty `err` if unavailable (caller falls back to normal draft()).
+    bool commit_after(int lane, void* taps_ev, const float* taps_dev, int n, int64_t pos0, std::string& err);
+    // Synchronize/discard any pending async or overlapped context update on lane before overwriting its tap buffer.
+    bool sync_pending(int lane, std::string& err);
     // the committed rows' taps (device, [n][kTaps * n_embd]) for positions pos0 ... into lane's ring; waits
     bool context(int lane, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
-    // one round: rows 0..n_new-1 of landing(lane) are the committed rows at pos0 ..., anchor the last committed token (at pos0 + n_new)
+    // one round: rows 0..n_new-1 of tap_buf(lane) are the committed rows at pos0 ..., anchor the last committed token (at pos0 + n_new)
     bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err);
     bool finish(int lane, int32_t* drafts, float* probs, std::string& err);   // kDrafts of each
     void reset(int lane);                      // the lane's ring is empty (a new sequence)

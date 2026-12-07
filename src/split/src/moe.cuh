@@ -370,12 +370,119 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
         // Fast path for ffs == 128 (Qwen4 TP4): 4 adjacent lanes own the 4 32-element units of a row.
         // Zero dn_part smem, zero second __syncthreads(), exact ((p0+p1)+p2)+p3 summation order (0-ULP bit-exact).
         const char* wr = live ? (moe_expert(w, jb.w) + (size_t) row * w.row_a) : nullptr;
-        for (int j = 0; j < n; ++j) {
-            const float p = live ? unit_dot<TA, DN_U>(wr, u, hq[j]) : 0.f;
-            const float p1 = __shfl_down_sync(0xffffffffu, p, 1);
-            const float p2 = __shfl_down_sync(0xffffffffu, p, 2);
-            const float p3 = __shfl_down_sync(0xffffffffu, p, 3);
-            if (live && u == 0) out[(size_t) jb.out[j] * w.nrows + row] = ((p + p1) + p2) + p3;
+        if constexpr (TA == GGML_TYPE_Q4_1) {
+            // Hoist the 20-byte block_q4_1 (half2 dm + 4 int32 nibble words = 5 regs) once across all j < n rows.
+            // Eliminates n x weight reloads, 2x dm loads, 2x __hmul2, and 16 dead Q5_1 bit-shifts/block, while keeping
+            // the exact 2-half FP32 accumulation of vec_dot_q4_1_q8_1 (0-ULP bit-exact with unit_dot<Q4_1/Q5_1>).
+            half2 dm4 = make_half2(__ushort_as_half(0), __ushort_as_half(0));
+            int w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+            if (live) {
+                const block_q4_1* bx = reinterpret_cast<const block_q4_1*>(wr) + u;
+                dm4 = bx->dm;
+                w0 = get_int_b4(bx->qs, 0);
+                w1 = get_int_b4(bx->qs, 1);
+                w2 = get_int_b4(bx->qs, 2);
+                w3 = get_int_b4(bx->qs, 3);
+            }
+            for (int j = 0; j < n; ++j) {
+                float p = 0.f;
+                if (live) {
+                    const block_q8_1* by = &hq[j][u];
+                    int sumi0 = 0;
+                    sumi0 = ggml_cuda_dp4a((w0 >> 0) & 0x0F0F0F0F, get_int_b4(by->qs, 0), sumi0);
+                    sumi0 = ggml_cuda_dp4a((w0 >> 4) & 0x0F0F0F0F, get_int_b4(by->qs, 4), sumi0);
+                    sumi0 = ggml_cuda_dp4a((w1 >> 0) & 0x0F0F0F0F, get_int_b4(by->qs, 1), sumi0);
+                    sumi0 = ggml_cuda_dp4a((w1 >> 4) & 0x0F0F0F0F, get_int_b4(by->qs, 5), sumi0);
+                    int sumi1 = 0;
+                    sumi1 = ggml_cuda_dp4a((w2 >> 0) & 0x0F0F0F0F, get_int_b4(by->qs, 2), sumi1);
+                    sumi1 = ggml_cuda_dp4a((w2 >> 4) & 0x0F0F0F0F, get_int_b4(by->qs, 6), sumi1);
+                    sumi1 = ggml_cuda_dp4a((w3 >> 0) & 0x0F0F0F0F, get_int_b4(by->qs, 3), sumi1);
+                    sumi1 = ggml_cuda_dp4a((w3 >> 4) & 0x0F0F0F0F, get_int_b4(by->qs, 7), sumi1);
+#ifdef FAST_FP16_AVAILABLE
+                    const float2 tmp = __half22float2(__hmul2(dm4, by->ds));
+                    const float d4d8 = tmp.x;
+                    const float m4s8_h = tmp.y * 0.5f;
+#else
+                    const float2 dm4f = __half22float2(dm4);
+                    const float2 ds8f = __half22float2(by->ds);
+                    const float d4d8 = dm4f.x * ds8f.x;
+                    const float m4s8_h = (dm4f.y * ds8f.y) * 0.5f;
+#endif
+                    p += (float) sumi0 * d4d8 + m4s8_h;
+                    p += (float) sumi1 * d4d8 + m4s8_h;
+                }
+                const float p1 = __shfl_down_sync(0xffffffffu, p, 1);
+                const float p2 = __shfl_down_sync(0xffffffffu, p, 2);
+                const float p3 = __shfl_down_sync(0xffffffffu, p, 3);
+                if (live && u == 0) out[(size_t) jb.out[j] * w.nrows + row] = ((p + p1) + p2) + p3;
+            }
+        } else if constexpr (TA == GGML_TYPE_Q5_1) {
+            // Hoist and pre-unpack the 24-byte block_q5_1 (half2 dm + 8 unpacked 5-bit int32 words) once across all j < n rows.
+            // Eliminates n x weight reloads, 2x dm loads, 2x __hmul2, and 40 bit-shifts/masks per row, while keeping
+            // the exact 2-half FP32 accumulation of vec_dot_q5_1_q8_1 (0-ULP bit-exact with unit_dot<Q5_1>).
+            half2 dm5 = make_half2(__ushort_as_half(0), __ushort_as_half(0));
+            int v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, v7 = 0;
+            if (live) {
+                const block_q5_1* bx = reinterpret_cast<const block_q5_1*>(wr) + u;
+                dm5 = bx->dm;
+                const int qh = get_int_b4(bx->qh, 0);
+                auto unpack_q5 = [](int vl, int vh, int& lo, int& hi) {
+                    lo = (vl >> 0) & 0x0F0F0F0F;
+                    lo |= (vh << 4) & 0x00000010;
+                    lo |= (vh << 11) & 0x00001000;
+                    lo |= (vh << 18) & 0x00100000;
+                    lo |= (vh << 25) & 0x10000000;
+                    hi = (vl >> 4) & 0x0F0F0F0F;
+                    hi |= (vh >> 12) & 0x00000010;
+                    hi |= (vh >> 5) & 0x00001000;
+                    hi |= (vh << 2) & 0x00100000;
+                    hi |= (vh << 9) & 0x10000000;
+                };
+                unpack_q5(get_int_b4(bx->qs, 0), qh >> 0, v0, v1);
+                unpack_q5(get_int_b4(bx->qs, 1), qh >> 4, v2, v3);
+                unpack_q5(get_int_b4(bx->qs, 2), qh >> 8, v4, v5);
+                unpack_q5(get_int_b4(bx->qs, 3), qh >> 12, v6, v7);
+            }
+            for (int j = 0; j < n; ++j) {
+                float p = 0.f;
+                if (live) {
+                    const block_q8_1* by = &hq[j][u];
+                    int sumi0 = 0;
+                    sumi0 = ggml_cuda_dp4a(v0, get_int_b4(by->qs, 0), sumi0);
+                    sumi0 = ggml_cuda_dp4a(v1, get_int_b4(by->qs, 4), sumi0);
+                    sumi0 = ggml_cuda_dp4a(v2, get_int_b4(by->qs, 1), sumi0);
+                    sumi0 = ggml_cuda_dp4a(v3, get_int_b4(by->qs, 5), sumi0);
+                    int sumi1 = 0;
+                    sumi1 = ggml_cuda_dp4a(v4, get_int_b4(by->qs, 2), sumi1);
+                    sumi1 = ggml_cuda_dp4a(v5, get_int_b4(by->qs, 6), sumi1);
+                    sumi1 = ggml_cuda_dp4a(v6, get_int_b4(by->qs, 3), sumi1);
+                    sumi1 = ggml_cuda_dp4a(v7, get_int_b4(by->qs, 7), sumi1);
+#ifdef FAST_FP16_AVAILABLE
+                    const float2 tmp = __half22float2(__hmul2(dm5, by->ds));
+                    const float d5d8 = tmp.x;
+                    const float m5s8_h = tmp.y * 0.5f;
+#else
+                    const float2 dm5f = __half22float2(dm5);
+                    const float2 ds8f = __half22float2(by->ds);
+                    const float d5d8 = dm5f.x * ds8f.x;
+                    const float m5s8_h = (dm5f.y * ds8f.y) * 0.5f;
+#endif
+                    p += (float) sumi0 * d5d8 + m5s8_h;
+                    p += (float) sumi1 * d5d8 + m5s8_h;
+                }
+                const float p1 = __shfl_down_sync(0xffffffffu, p, 1);
+                const float p2 = __shfl_down_sync(0xffffffffu, p, 2);
+                const float p3 = __shfl_down_sync(0xffffffffu, p, 3);
+                if (live && u == 0) out[(size_t) jb.out[j] * w.nrows + row] = ((p + p1) + p2) + p3;
+            }
+        } else {
+            for (int j = 0; j < n; ++j) {
+                const float p = live ? unit_dot<TA, DN_U>(wr, u, hq[j]) : 0.f;
+                const float p1 = __shfl_down_sync(0xffffffffu, p, 1);
+                const float p2 = __shfl_down_sync(0xffffffffu, p, 2);
+                const float p3 = __shfl_down_sync(0xffffffffu, p, 3);
+                if (live && u == 0) out[(size_t) jb.out[j] * w.nrows + row] = ((p + p1) + p2) + p3;
+            }
         }
     } else {
         if (live) {

@@ -799,6 +799,13 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("verify: the last window is not committed");
     if (T < 1 || T > MAXT) throw std::runtime_error("window: 1..MAXT tokens");
     if (pos_ + T > max_ctx_) throw std::runtime_error("window: context full");
+#if FNX_DF2
+    if (df2_) {
+        // Ensure any unconsumed overlapped context ingest on lane 0 has finished reading df2_tapw_ before we overwrite it.
+        std::string df2_err;
+        if (!df2_->sync_pending(0, df2_err)) throw std::runtime_error("dflash2: " + df2_err);
+    }
+#endif
     arena_churn();
     ensure_pages(pos_ + T);
     const auto t0 = std::chrono::steady_clock::now();
@@ -865,6 +872,14 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
             download(c, b, m_.cards[c]);
         });
         last_launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
+#if FNX_DF2 && !FNX_HIP && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+        if (df2_ && !warming_ && cur_ == 0 && T <= df2::kRows && df2_->overlap_on() &&
+            df2_->tap_buf(0) == df2_tapw_ && df2_->ring_hi(0) == (int64_t) pos_) {
+            std::string df2_err;
+            if (!df2_->commit_after(0, df2_->taps_event(), df2_tapw_, T, (int64_t) pos_, df2_err) && !df2_err.empty())
+                throw std::runtime_error("dflash2: " + df2_err);
+        }
+#endif
     }
     unsigned err = 0;
     float gpu_ms = 0.f;
@@ -1084,6 +1099,12 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         for (int q = 0; q < i; ++q)
             if (lanes[q] == lanes[i]) throw std::runtime_error("verify_rows: a lane twice in one window");
     }
+#if FNX_DF2
+    if (df2_) {
+        std::string df2_err;
+        if (!df2_->sync_pending(0, df2_err)) throw std::runtime_error("dflash2: " + df2_err);
+    }
+#endif
     arena_churn();
     const auto t0 = std::chrono::steady_clock::now();
     // the current lane's scalars to its slot, so every lane reads from lanes_
@@ -1284,6 +1305,14 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.ev1, b.st), "event");
     });
+#if FNX_DF2 && !FNX_HIP && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (df2_ && !warming_ && !eager && nl == 1 && lanes[0] == 0 && T <= df2::kRows && df2_->overlap_on() &&
+        df2_->tap_buf(0) == df2_tapw_ && df2_->ring_hi(0) == (int64_t) lane_ctl[0]) {
+        std::string df2_err;
+        if (!df2_->commit_after(0, df2_->taps_event(), df2_tapw_, T, (int64_t) lane_ctl[0], df2_err) && !df2_err.empty())
+            throw std::runtime_error("dflash2: " + df2_err);
+    }
+#endif
     unsigned err = 0;
     float gpu_ms = 0.f;
     each([&](int c, CardBuf& b, const CardW&) {
@@ -1741,7 +1770,19 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
             p0 += n - df2::kRows;
             n = df2::kRows;
         }
-        ck(cudaMemcpyAsync(B.landing(r.lane), src, (size_t) n * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(r.lane)), "df2 taps");
+        float* dst = B.tap_buf(r.lane);
+        if (src != dst) {
+            const size_t bytes = (size_t) n * rowf * sizeof(float);
+            const bool overlap = (src < dst + (size_t) n * rowf) && (dst < src + (size_t) n * rowf);
+            cudaStream_t ds = static_cast<cudaStream_t>(B.stream(r.lane));
+            if (overlap) {
+                float* tmp = B.landing(r.lane);
+                ck(cudaMemcpyAsync(tmp, src, bytes, cudaMemcpyDeviceToDevice, ds), "df2 taps stage");
+                ck(cudaMemcpyAsync(dst, tmp, bytes, cudaMemcpyDeviceToDevice, ds), "df2 taps");
+            } else {
+                ck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, ds), "df2 taps");
+            }
+        }
         if (!B.launch(r.lane, n, p0, r.anchor, err)) throw std::runtime_error("dflash2: " + err);
     }
     for (Df2Req& r : reqs)

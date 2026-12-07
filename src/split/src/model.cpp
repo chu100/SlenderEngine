@@ -36,8 +36,11 @@ namespace fnx {
 
 bool qsa_kv_hshard() {
     static const bool on = [] {
-        if constexpr (FNX_27B || NCARD != 2 || NKVH != NCARD || (NQH % NCARD) != 0) return false;
-        const long long v = env_int("FNX_QSA_HSHARD", 1);
+        if constexpr (FNX_27B || (NCARD != 2 && NCARD != 4) || (NQH % NCARD) != 0 || (NCARD % NKVH) != 0) return false;
+        // Default-ON when NKVH == NCARD (TP2: 1 KV + NQH/2 Q heads/card, 0 KV duplication, 0 attention P2P merges).
+        // Opt-in (SLENDER_QSA_HSHARD=1) when NKVH < NCARD (TP4: duplicates KV across card pairs, +470 MiB/card at 163K
+        // and 2x per-card QSA KV reads past 2K, though wins at short context <= 8K).
+        const long long v = env_int("FNX_QSA_HSHARD", (NKVH == NCARD) ? 1 : 0);
         if (v != 0 && v != 1) throw std::runtime_error("FNX_QSA_HSHARD: 0 or 1, got " + std::to_string(v));
         return v != 0;
     }();
@@ -803,13 +806,19 @@ struct Up {
             return w;
         }
         // Unaligned column slice of a super-block quant (e.g. Q4_K/Q5_K/IQ4_XS with ffs=128 on TP4):
-        // repack 32-element sub-blocks losslessly to compact 32-block formats (Q4_K/Q5_K -> Q5_1, IQ4_XS -> IQ4_NL)
+        // repack 32-element sub-blocks losslessly to compact 32-block formats:
+        //   - Q4_K -> Q4_1 (20 B/32, -16.7% vs Q5_1; opt-out SLENDER_DOWN_Q41=0 / FNX_DOWN_Q41=0 falls back to Q5_1)
+        //   - Q5_K -> Q5_1 (24 B/32)
+        //   - IQ4_XS -> IQ4_NL (18 B/32)
         // unless FNX_SLICE_Q8=1 forces legacy Q8_0 re-quantization.
         static const bool force_q8 = env_flag("FNX_SLICE_Q8");
+        static const bool down_q41 = env_int("FNX_DOWN_Q41", 1) != 0;
         if (!force_q8 && (t.type == T_Q4_K || t.type == T_Q5_K || t.type == T_IQ4_XS)) {
             DW w;
-            w.type = (t.type == T_IQ4_XS) ? T_IQ4_NL : T_Q5_1;
-            const size_t blk_b = (w.type == T_IQ4_NL) ? 18 : 24;
+            if (t.type == T_IQ4_XS) w.type = T_IQ4_NL;
+            else if (t.type == T_Q4_K && down_q41) w.type = T_Q4_1;
+            else w.type = T_Q5_1;
+            const size_t blk_b = (w.type == T_IQ4_NL) ? 18 : (w.type == T_Q4_1 ? 20 : 24);
             w.n_in = c1 - c0;
             w.n_out = (int) t.ne[1];
             w.row_bytes = (size_t) (w.n_in / 32) * blk_b;
@@ -821,8 +830,10 @@ struct Up {
                 for (int r = 0; r < w.n_out; ++r) {
                     const uint8_t* sr = t.data + e * src_mat + (size_t) r * src_row;
                     uint8_t* dr = &h[e * stride + (size_t) r * w.row_bytes];
-                    if (t.type == T_Q4_K) conv::slice_q4k_to_q5_1(sr, c0, c1, dr);
-                    else if (t.type == T_Q5_K) conv::slice_q5k_to_q5_1(sr, c0, c1, dr);
+                    if (t.type == T_Q4_K) {
+                        if (down_q41) conv::slice_q4k_to_q4_1(sr, c0, w.n_in, dr);
+                        else conv::slice_q4k_to_q5_1(sr, c0, c1, dr);
+                    } else if (t.type == T_Q5_K) conv::slice_q5k_to_q5_1(sr, c0, c1, dr);
                     else conv::slice_iq4xs_to_iq4_nl(sr, c0, c1, dr);
                 }
             }
@@ -1764,7 +1775,7 @@ static void check_supported(const Gguf& g) {
                      fp8.weight_tensors, fp8.scale_inv_tensors, fp8.block_n, fp8.block_k,
                      fp8.embed_tokens_fp8 ? 1 : 0);
     }
-    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
+    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q4_1, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
     for (const auto& kv : g.tensors()) {
         const std::string& n = kv.first;
         if (is_fp8_scale_inv_name(n)) continue;

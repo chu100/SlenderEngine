@@ -137,6 +137,7 @@ template <ggml_type type> __device__ __forceinline__ float vdot(const void* v, c
     if constexpr (type == GGML_TYPE_Q8_0) return vec_dot_q8_0_q8_1(v, y, kbx, iqs);
     else if constexpr (type == GGML_TYPE_Q4_K) return vec_dot_q4_K_q8_1(v, y, kbx, iqs);
     else if constexpr (type == GGML_TYPE_Q5_K) return vec_dot_q5_K_q8_1(v, y, kbx, iqs);
+    else if constexpr (type == GGML_TYPE_Q4_1) return vec_dot_q4_1_q8_1(v, y, kbx, iqs);
     else if constexpr (type == GGML_TYPE_Q5_1) return vec_dot_q5_1_q8_1(v, y, kbx, iqs);
     else if constexpr (type == GGML_TYPE_Q4_0) return vec_dot_q4_0_q8_1(v, y, kbx, iqs);
     else if constexpr (type == GGML_TYPE_Q6_K) return vec_dot_q6_K_q8_1(v, y, kbx, iqs);
@@ -163,6 +164,7 @@ template <ggml_type type> constexpr int vdr_of() {
     if constexpr (type == GGML_TYPE_Q8_0) return VDR_Q8_0_Q8_1_MMVQ;
     else if constexpr (type == GGML_TYPE_Q4_K) return VDR_Q4_K_Q8_1_MMVQ;
     else if constexpr (type == GGML_TYPE_Q5_K) return VDR_Q5_K_Q8_1_MMVQ;
+    else if constexpr (type == GGML_TYPE_Q4_1) return VDR_Q4_1_Q8_1_MMVQ;
     else if constexpr (type == GGML_TYPE_Q5_1) return VDR_Q5_1_Q8_1_MMVQ;
     else if constexpr (type == GGML_TYPE_Q4_0) return VDR_Q4_0_Q8_1_MMVQ;
     else if constexpr (type == GGML_TYPE_Q6_K) return VDR_Q6_K_Q8_1_MMVQ;
@@ -803,21 +805,40 @@ __device__ __forceinline__ unsigned peer_ld_acquire_u32(const unsigned* p) {
     return *(const volatile unsigned*) p;
 #endif
 }
-__device__ __forceinline__ unsigned peer_atomic_add_acq_rel_sys(unsigned* p, unsigned v) {
+__device__ __forceinline__ unsigned local_atomic_add_acq_rel_gpu(unsigned* p, unsigned v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     unsigned old;
-    asm volatile("atom.acq_rel.sys.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
     return old;
 #else
-    __threadfence_system();
+    __threadfence();
     return atomicAdd(p, v);
 #endif
 }
-__device__ __forceinline__ void peer_st_relaxed_u32(unsigned* p, unsigned v) {
+__device__ __forceinline__ void local_st_relaxed_gpu_u32(unsigned* p, unsigned v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 #else
     *(volatile unsigned*) p = v;
+#endif
+}
+__device__ __forceinline__ void local_st_release_gpu_u32(unsigned* p, unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    __threadfence();
+    *(volatile unsigned*) p = v;
+#endif
+}
+__device__ __forceinline__ unsigned local_ld_acquire_gpu_u32(const unsigned* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#else
+    const unsigned v = *(const volatile unsigned*) p;
+    __threadfence();
+    return v;
 #endif
 }
 
@@ -1512,16 +1533,17 @@ k_ring_a2a_push_v2_mc(Ring r, float* x, int T, const unsigned* tagp, int call, R
         }
     }
 
-    // Every CTA fences its P2P stores and arrives on local_done[set] (atom.acq_rel.sys).
-    // Only the last arriving CTA's tid==0 resets local_done[set]=0, sends 1 release doorbell per peer,
-    // runs the proven single-thread round-robin bitmask wait, and releases local_go[set]=tag.
+    // Every CTA fences its P2P stores (__threadfence_system) and arrives on local_done[set] (atom.acq_rel.gpu).
+    // Because every CTA has already flushed its peer PCIe writes to system scope before incrementing local_done[set],
+    // the last arriving CTA's tid==0 observes all CTAs' fences via GPU-scoped acq_rel, resets local_done[set]=0,
+    // sends 1 release.sys doorbell per peer (no redundant 2nd __threadfence_system needed), waits on all peers via
+    // acquire.sys, and wakes local CTAs via GPU-scoped release/acquire on local_go[set]=tag.
     __syncthreads();
     if (tid == 0) {
         __threadfence_system();
-        const unsigned arrived = peer_atomic_add_acq_rel_sys(local_done, 1u);
+        const unsigned arrived = local_atomic_add_acq_rel_gpu(local_done, 1u);
         if (arrived == (unsigned) (gridDim.x - 1)) {
-            peer_st_relaxed_u32(local_done, 0u);
-            __threadfence_system();
+            local_st_relaxed_gpu_u32(local_done, 0u);
 #pragma unroll
             for (int d = 0; d < NCARD; ++d) {
                 if (d != g) peer_st_release_u32(flag_ptr(r.peer_pk[d], g), tag);
@@ -1545,11 +1567,11 @@ k_ring_a2a_push_v2_mc(Ring r, float* x, int T, const unsigned* tagp, int call, R
                 if (++spin > hotspin) __nanosleep(32);
 #endif
             }
-            peer_st_release_u32(local_go, tag);
+            local_st_release_gpu_u32(local_go, tag);
         } else {
             const long long t0 = clock64();
             int spin = 0;
-            while (peer_ld_acquire_u32(local_go) != tag) {
+            while (local_ld_acquire_gpu_u32(local_go) != tag) {
                 if (clock64() - t0 > 4500000000LL) {
                     atomicOr(r.err, 1u);
                     break;
@@ -1795,6 +1817,7 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
         case T_Q8_0: mmvq_t<GGML_TYPE_Q8_0>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
         case T_Q4_K: mmvq_t<GGML_TYPE_Q4_K>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
         case T_Q5_K: mmvq_t<GGML_TYPE_Q5_K>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
+        case T_Q4_1: mmvq_t<GGML_TYPE_Q4_1>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
         case T_Q5_1: mmvq_t<GGML_TYPE_Q5_1>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
         case T_Q6_K: mmvq_t<GGML_TYPE_Q6_K>(W, w_stride, jobs, njobs, njobs_max, y, out, out_stride, s); break;
         default: throw std::runtime_error("mmvq: weight type " + std::to_string(W.type) + " not handled");
@@ -3073,6 +3096,7 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
             else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
             break;
         case T_Q5_K: moe_launch<GGML_TYPE_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq); break;
+        case T_Q4_1: moe_launch<GGML_TYPE_Q4_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq); break;
         case T_Q5_1: moe_launch<GGML_TYPE_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq); break;
         case T_Q4_0: moe_launch<GGML_TYPE_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq); break;
         case T_Q8_0: moe_launch<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_hq); break;
@@ -3123,6 +3147,7 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
     switch (A.type) {
         case T_Q4_K: gu_q4k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
         case T_Q5_K: gu_sd_launch<GGML_TYPE_Q5_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
+        case T_Q4_1: gu_sd_launch<GGML_TYPE_Q4_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
         case T_Q5_1: gu_sd_launch<GGML_TYPE_Q5_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
         case T_Q4_0: gu_sd_launch<GGML_TYPE_Q4_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
         case T_Q8_0: gu_sd_launch<GGML_TYPE_Q8_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
@@ -3150,6 +3175,7 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
             }
             break;
         case T_Q5_K: moe_launch_big<GGML_TYPE_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q4_1: moe_launch_big<GGML_TYPE_Q4_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q5_1: moe_launch_big<GGML_TYPE_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q4_0: moe_launch_big<GGML_TYPE_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q8_0: moe_launch_big<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;

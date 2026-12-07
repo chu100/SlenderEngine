@@ -19,6 +19,8 @@ struct Bridge::Impl {
     int N = 0;
     bool block_input = false;
     std::vector<std::unique_ptr<Dflash2Drafter>> d;
+    std::vector<float*> tap_buf;            // per lane: optional direct tap buffer (null -> use d[i]->landing())
+    cudaEvent_t taps_ev = nullptr;          // card 0 external event recorded after NL-1 ring_sum for commit_after() overlap
     std::vector<float*> stage;              // per lane: the block's embeddings [kRows][N] on the card (row 0 the anchor, the rest the mask token)
     float* anchor_pinned = nullptr;         // pinned host [lanes][N] for true async H2D anchor upload (fallback: anchor vectors)
     std::vector<std::vector<float>> anchor; // per lane, host fallback: the anchor's embedding row
@@ -40,6 +42,7 @@ Bridge::~Bridge() {
     if (!p_) return;
     if (p_->device >= 0) cudaSetDevice(p_->device);
     for (auto& dr : p_->d) dr.reset();   // (their streams and buffers first)
+    if (p_->taps_ev) cudaEventDestroy(p_->taps_ev);
     for (float* s : p_->stage) if (s) cudaFree(s);
     if (p_->anchor_pinned) cudaFreeHost(p_->anchor_pinned);
     if (p_->head) cudaFree(p_->head);
@@ -52,6 +55,10 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     I.embed = std::move(embed);
     // the ring log (host copies of the activation rows for a rebuild) is the main engine's way of resuming a conversation; the split starts a lane's ring over instead
     ::setenv("STRATA_DF2_RING_LOG", "0", 0);
+    // Multi-GPU split: default DF2_OVERLAP=0 unless explicitly set, so Dflash2Drafter::prepare() captures the fused
+    // single-graph exec_[1..cap_n] without card-0 LM head / commit stream contention (+3.2..3.4 tok/s on TP4).
+    if (!std::getenv("SLENDER_DF2_OVERLAP") && !std::getenv("STRATA_DF2_OVERLAP"))
+        ::setenv("SLENDER_DF2_OVERLAP", "0", 0);
     if (cudaSetDevice(device) != cudaSuccess) { err = "dflash2: cannot select the card"; return false; }
     I.d.emplace_back(new Dflash2Drafter);
     Dflash2Drafter& parent = *I.d[0];
@@ -110,6 +117,11 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     for (int i = 1; i < lanes; ++i)
         if (!I.d[(size_t) i]->clone_bind(parent, err)) return false;
     for (auto& dr : I.d) dr->set_max_drafts(kDrafts);
+    I.tap_buf.assign(I.d.size(), nullptr);
+    if (cudaEventCreateWithFlags(&I.taps_ev, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        I.taps_ev = nullptr;
+    }
     I.taps = parent.tap_layers();
     return true;
 }
@@ -139,7 +151,30 @@ void Bridge::tap_rows(const float* mixed, int rows, int slot, float* out, int64_
 }
 
 float* Bridge::landing(int lane) const { return p_->d[(size_t) lane]->landing(); }
+void Bridge::set_tap_buf(int lane, float* taps_dev) {
+    if (lane >= 0 && lane < (int) p_->tap_buf.size()) p_->tap_buf[(size_t) lane] = taps_dev;
+}
+float* Bridge::tap_buf(int lane) const {
+    if (lane >= 0 && lane < (int) p_->tap_buf.size() && p_->tap_buf[(size_t) lane] != nullptr) return p_->tap_buf[(size_t) lane];
+    return p_->d[(size_t) lane]->landing();
+}
 void* Bridge::stream(int lane) const { return p_->d[(size_t) lane]->stream(); }
+bool Bridge::overlap_on() const { return !p_->d.empty() && p_->taps_ev != nullptr && Dflash2Drafter::overlap_on(); }
+void* Bridge::taps_event() const { return (void*) p_->taps_ev; }
+
+bool Bridge::commit_after(int lane, void* taps_ev, const float* taps_dev, int n, int64_t pos0, std::string& err) {
+    err.clear();
+    if (!p_ || lane < 0 || lane >= (int) p_->d.size()) return false;
+    if (!overlap_on() || taps_ev == nullptr) return false;
+    Dflash2Drafter& d = *p_->d[(size_t) lane];
+    const float* src = taps_dev != nullptr ? taps_dev : tap_buf(lane);
+    return d.commit_after(static_cast<cudaEvent_t>(taps_ev), src, n, pos0, err);
+}
+
+bool Bridge::sync_pending(int lane, std::string& err) {
+    if (!p_ || lane < 0 || lane >= (int) p_->d.size()) return true;
+    return p_->d[(size_t) lane]->context_wait(err);
+}
 
 bool Bridge::context(int lane, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
     return p_->d[(size_t) lane]->context(taps_dev, n, pos0, err);
@@ -156,7 +191,7 @@ bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& 
         return false;
     }
     Dflash2Drafter& d = *I.d[(size_t) lane];
-    return d.draft_launch(d.landing(), n_new, pos0, anchor, err);
+    return d.draft_launch(tap_buf(lane), n_new, pos0, anchor, err);
 }
 
 bool Bridge::finish(int lane, int32_t* drafts, float* probs, std::string& err) { return p_->d[(size_t) lane]->draft_finish(drafts, probs, err); }
@@ -167,8 +202,8 @@ double Bridge::ms_gpu(int lane) const { return p_->d[(size_t) lane]->ms_gpu; }
 long Bridge::rounds(int lane) const { return (long) p_->d[(size_t) lane]->rounds; }
 
 bool Bridge::prepare(std::string& err) {
-    for (auto& d : p_->d)
-        if (!d->prepare(d->landing(), err)) return false;
+    for (size_t i = 0; i < p_->d.size(); ++i)
+        if (!p_->d[i]->prepare(tap_buf((int) i), err)) return false;
     return true;
 }
 
