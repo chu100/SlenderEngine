@@ -1723,6 +1723,262 @@ k_ring_a2a_push_v2_1b(Ring r, float* x, int T, const unsigned* tagp, int call, R
         *reinterpret_cast<float4*>(dst + 4) = make_float4(s2.x, s2.y, s3.x, s3.y);
     }
 }
+
+#if FNX_NCARD == 4
+// Shared single-peer multi-CTA phase barrier inside Ring::pk for 4-card hierarchical all-reduce.
+__device__ __forceinline__ void hier_phase_barrier(const Ring& r, int set, int ph, int peer_id, unsigned tag,
+                                                   int hotspin, size_t payload_bytes, size_t flag_bytes) {
+    constexpr size_t flag_stride_u32 = 32u;
+    auto flag_ptr = [&](void* base) -> unsigned* {
+        return reinterpret_cast<unsigned*>(reinterpret_cast<char*>(base) + payload_bytes)
+               + (((size_t) set * NCARD + (size_t) ph) * MAXT) * flag_stride_u32;
+    };
+    unsigned* sync_base = reinterpret_cast<unsigned*>(reinterpret_cast<char*>(r.pk) + payload_bytes + flag_bytes);
+    unsigned* local_done = sync_base + (size_t) ((set * 3 + ph) * 2 + 0) * flag_stride_u32;
+    unsigned* local_go = sync_base + (size_t) ((set * 3 + ph) * 2 + 1) * flag_stride_u32;
+
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const unsigned arrived = local_atomic_add_acq_rel_gpu(local_done, 1u);
+        if (arrived == (unsigned) (gridDim.x - 1)) {
+            local_st_relaxed_gpu_u32(local_done, 0u);
+            peer_st_release_u32(flag_ptr(r.peer_pk[peer_id]), tag);
+            const long long t0 = clock64();
+            int spin = 0;
+            while (peer_ld_acquire_u32(flag_ptr(r.pk)) != tag) {
+                if (clock64() - t0 > 4000000000LL) {
+                    atomicOr(r.err, 1u);
+                    break;
+                }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                if (++spin > hotspin) __nanosleep(32);
+#endif
+            }
+            local_st_release_gpu_u32(local_go, tag);
+        } else {
+            const long long t0 = clock64();
+            int spin = 0;
+            while (local_ld_acquire_gpu_u32(local_go) != tag) {
+                if (clock64() - t0 > 4500000000LL) {
+                    atomicOr(r.err, 1u);
+                    break;
+                }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                if (++spin > hotspin) __nanosleep(32);
+#endif
+            }
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ uint4 pack_f32x8_to_u4(float2 s0, float2 s1, float2 s2, float2 s3, unsigned* err) {
+    if (!(fabsf(s0.x) <= RING_MAX && fabsf(s0.y) <= RING_MAX &&
+          fabsf(s1.x) <= RING_MAX && fabsf(s1.y) <= RING_MAX &&
+          fabsf(s2.x) <= RING_MAX && fabsf(s2.y) <= RING_MAX &&
+          fabsf(s3.x) <= RING_MAX && fabsf(s3.y) <= RING_MAX)) {
+        atomicOr(err, 2u);
+    }
+    const __half2 h0 = __floats2half2_rn(s0.x, s0.y);
+    const __half2 h1 = __floats2half2_rn(s1.x, s1.y);
+    const __half2 h2 = __floats2half2_rn(s2.x, s2.y);
+    const __half2 h3 = __floats2half2_rn(s3.x, s3.y);
+    uint4 out;
+    out.x = *reinterpret_cast<const unsigned*>(&h0);
+    out.y = *reinterpret_cast<const unsigned*>(&h1);
+    out.z = *reinterpret_cast<const unsigned*>(&h2);
+    out.w = *reinterpret_cast<const unsigned*>(&h3);
+    return out;
+}
+
+// Mode 1 (SLENDER_TP4_HIER_AR=1): 2-phase PIX-first pairwise all-reduce (-50% PXB traffic, 2 barriers, 0 extra VRAM).
+// Deterministic FP32 sum order across all 4 cards; 0 local arrays (STACK 0 / LOCAL 0).
+__global__ void __launch_bounds__(256)
+k_ring_hier2_v2_mc(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card;
+    const int p = r.pix_peer;
+    const int q = r.pxb_peer;
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const int set = (int) (tag & 1u);
+    constexpr int NVEC = N / 8;
+    constexpr size_t slot_v = (size_t) MAXT * NVEC;
+    constexpr size_t set_v = (size_t) NCARD * slot_v;
+    constexpr size_t payload_bytes = (size_t) 2 * set_v * sizeof(uint4);
+    constexpr size_t flag_stride_u32 = 32u;
+    constexpr size_t flag_bytes = (size_t) 2 * NCARD * MAXT * flag_stride_u32 * sizeof(unsigned);
+    constexpr size_t sync_bytes = (size_t) 2 * 3 * 2 * flag_stride_u32 * sizeof(unsigned);
+    constexpr size_t alloc_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
+    static_assert(payload_bytes + flag_bytes + sync_bytes <= alloc_bytes, "k_ring_hier2_v2_mc fits inside Ring::pk");
+
+    const int total = T * NVEC;
+    uint4 my_v = make_uint4(0u, 0u, 0u, 0u);
+    if (e < total) {
+        const int t = e / NVEC;
+        const int v = e - t * NVEC;
+        float4 a, b;
+        ring_x8(x, m, T, t, v * 8, a, b);
+        my_v = pack_f32x8_to_u4(make_float2(a.x, a.y), make_float2(a.z, a.w),
+                                make_float2(b.x, b.y), make_float2(b.z, b.w), r.err);
+        uint4* dst0 = reinterpret_cast<uint4*>(r.peer_pk[p]) + (size_t) set * set_v + (size_t) e;
+        peer_st_v4_u32(dst0, my_v);
+    }
+
+    // Phase 1 barrier: PIX pair exchange.
+    hier_phase_barrier(r, set, 0, p, tag, hotspin, payload_bytes, flag_bytes);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    uint4 pair_v = make_uint4(0u, 0u, 0u, 0u);
+    if (e < total) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v;
+        const uint4 pix_v = peer_ld_v4_u32(mine_set + (size_t) e);
+        const uint4 lo_v = (g < p) ? my_v : pix_v;
+        const uint4 hi_v = (g < p) ? pix_v : my_v;
+        const float2 p0 = add2(__half22float2(*reinterpret_cast<const __half2*>(&lo_v.x)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&hi_v.x)));
+        const float2 p1 = add2(__half22float2(*reinterpret_cast<const __half2*>(&lo_v.y)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&hi_v.y)));
+        const float2 p2 = add2(__half22float2(*reinterpret_cast<const __half2*>(&lo_v.z)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&hi_v.z)));
+        const float2 p3 = add2(__half22float2(*reinterpret_cast<const __half2*>(&lo_v.w)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&hi_v.w)));
+        pair_v = pack_f32x8_to_u4(p0, p1, p2, p3, r.err);
+        uint4* dst1 = reinterpret_cast<uint4*>(r.peer_pk[q]) + (size_t) set * set_v + slot_v + (size_t) e;
+        peer_st_v4_u32(dst1, pair_v);
+    }
+
+    // Phase 2 barrier: PXB pairwise exchange (-50% PXB traffic).
+    hier_phase_barrier(r, set, 1, q, tag, hotspin, payload_bytes, flag_bytes);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    if (e < total) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v;
+        const uint4 other_v = peer_ld_v4_u32(mine_set + slot_v + (size_t) e);
+        const uint4 a_v = (g < q) ? pair_v : other_v;
+        const uint4 b_v = (g < q) ? other_v : pair_v;
+        const float2 s0 = add2(__half22float2(*reinterpret_cast<const __half2*>(&a_v.x)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&b_v.x)));
+        const float2 s1 = add2(__half22float2(*reinterpret_cast<const __half2*>(&a_v.y)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&b_v.y)));
+        const float2 s2 = add2(__half22float2(*reinterpret_cast<const __half2*>(&a_v.z)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&b_v.z)));
+        const float2 s3 = add2(__half22float2(*reinterpret_cast<const __half2*>(&a_v.w)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&b_v.w)));
+        float* dst = x + (size_t) e * 8;
+        *reinterpret_cast<float4*>(dst) = make_float4(s0.x, s0.y, s1.x, s1.y);
+        *reinterpret_cast<float4*>(dst + 4) = make_float4(s2.x, s2.y, s3.x, s3.y);
+    }
+}
+
+// Mode 2 (SLENDER_TP4_HIER_AR=2): 3-phase PIX-RS / PXB-exch / PIX-AG (-75% PXB traffic, 3 barriers, 0 extra VRAM).
+// Phase 3 transfers exact FP32 results over fast PIX so output is 0-ULP bit-exact with Mode 1 across all 4 cards.
+__global__ void __launch_bounds__(256)
+k_ring_hier3_rs_ag_mc(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m, int hotspin) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card;
+    const int p = r.pix_peer;
+    const int q = r.pxb_peer;
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const int set = (int) (tag & 1u);
+    constexpr int NVEC = N / 8;
+    constexpr size_t slot_v = (size_t) MAXT * NVEC;
+    constexpr size_t set_v = (size_t) NCARD * slot_v;
+    constexpr size_t payload_bytes = (size_t) 2 * set_v * sizeof(uint4);
+    constexpr size_t flag_stride_u32 = 32u;
+    constexpr size_t flag_bytes = (size_t) 2 * NCARD * MAXT * flag_stride_u32 * sizeof(unsigned);
+    constexpr size_t sync_bytes = (size_t) 2 * 3 * 2 * flag_stride_u32 * sizeof(unsigned);
+    constexpr size_t alloc_bytes = (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long);
+    static_assert(payload_bytes + flag_bytes + sync_bytes <= alloc_bytes, "k_ring_hier3_rs_ag_mc fits inside Ring::pk");
+
+    const int total = T * NVEC;
+    const int half = total >> 1;
+    const bool is_lo = (g < p);
+    const int my_lo = is_lo ? 0 : half;
+    const int pix_lo = is_lo ? half : 0;
+    const bool in_my_half = is_lo ? (e < half) : (e >= half);
+
+    uint4 my_v = make_uint4(0u, 0u, 0u, 0u);
+    if (e < total) {
+        const int t = e / NVEC;
+        const int v = e - t * NVEC;
+        float4 a, b;
+        ring_x8(x, m, T, t, v * 8, a, b);
+        my_v = pack_f32x8_to_u4(make_float2(a.x, a.y), make_float2(a.z, a.w),
+                                make_float2(b.x, b.y), make_float2(b.z, b.w), r.err);
+        if (!in_my_half) {
+            uint4* dst0 = reinterpret_cast<uint4*>(r.peer_pk[p]) + (size_t) set * set_v + (size_t) e;
+            peer_st_v4_u32(dst0, my_v);
+        }
+    }
+
+    // Phase 1 barrier: PIX reduce-scatter (half vector per card).
+    hier_phase_barrier(r, set, 0, p, tag, hotspin, payload_bytes, flag_bytes);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    uint4 pair_v = make_uint4(0u, 0u, 0u, 0u);
+    if (e < total && in_my_half) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v;
+        const uint4 pix_v = peer_ld_v4_u32(mine_set + (size_t) e);
+        const uint4 lo_v = is_lo ? my_v : pix_v;
+        const uint4 hi_v = is_lo ? pix_v : my_v;
+        const float2 p0 = add2(__half22float2(*reinterpret_cast<const __half2*>(&lo_v.x)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&hi_v.x)));
+        const float2 p1 = add2(__half22float2(*reinterpret_cast<const __half2*>(&lo_v.y)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&hi_v.y)));
+        const float2 p2 = add2(__half22float2(*reinterpret_cast<const __half2*>(&lo_v.z)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&hi_v.z)));
+        const float2 p3 = add2(__half22float2(*reinterpret_cast<const __half2*>(&lo_v.w)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&hi_v.w)));
+        pair_v = pack_f32x8_to_u4(p0, p1, p2, p3, r.err);
+        uint4* dst1 = reinterpret_cast<uint4*>(r.peer_pk[q]) + (size_t) set * set_v + slot_v + (size_t) e;
+        peer_st_v4_u32(dst1, pair_v);
+    }
+
+    // Phase 2 barrier: PXB half-vector exchange (-75% PXB traffic).
+    hier_phase_barrier(r, set, 1, q, tag, hotspin, payload_bytes, flag_bytes);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    if (e < total && in_my_half) {
+        const uint4* mine_set = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v;
+        const uint4 other_v = peer_ld_v4_u32(mine_set + slot_v + (size_t) e);
+        const uint4 a_v = (g < q) ? pair_v : other_v;
+        const uint4 b_v = (g < q) ? other_v : pair_v;
+        const float2 s0 = add2(__half22float2(*reinterpret_cast<const __half2*>(&a_v.x)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&b_v.x)));
+        const float2 s1 = add2(__half22float2(*reinterpret_cast<const __half2*>(&a_v.y)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&b_v.y)));
+        const float2 s2 = add2(__half22float2(*reinterpret_cast<const __half2*>(&a_v.z)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&b_v.z)));
+        const float2 s3 = add2(__half22float2(*reinterpret_cast<const __half2*>(&a_v.w)),
+                               __half22float2(*reinterpret_cast<const __half2*>(&b_v.w)));
+        float* dst = x + (size_t) e * 8;
+        *reinterpret_cast<float4*>(dst) = make_float4(s0.x, s0.y, s1.x, s1.y);
+        *reinterpret_cast<float4*>(dst + 4) = make_float4(s2.x, s2.y, s3.x, s3.y);
+        uint4 u0, u1;
+        u0.x = __float_as_uint(s0.x); u0.y = __float_as_uint(s0.y);
+        u0.z = __float_as_uint(s1.x); u0.w = __float_as_uint(s1.y);
+        u1.x = __float_as_uint(s2.x); u1.y = __float_as_uint(s2.y);
+        u1.z = __float_as_uint(s3.x); u1.w = __float_as_uint(s3.y);
+        uint4* dst2 = reinterpret_cast<uint4*>(r.peer_pk[p]) + (size_t) set * set_v + (size_t) 2 * slot_v + (size_t) (e - my_lo) * 2;
+        peer_st_v4_u32(dst2 + 0, u0);
+        peer_st_v4_u32(dst2 + 1, u1);
+    }
+
+    // Phase 3 barrier: PIX exact FP32 all-gather.
+    hier_phase_barrier(r, set, 2, p, tag, hotspin, payload_bytes, flag_bytes);
+    if (*(const volatile unsigned*) r.err & 1u) return;
+
+    if (e < total && !in_my_half) {
+        const uint4* m2 = reinterpret_cast<const uint4*>(r.pk) + (size_t) set * set_v + (size_t) 2 * slot_v + (size_t) (e - pix_lo) * 2;
+        const uint4 u0 = peer_ld_v4_u32(m2 + 0);
+        const uint4 u1 = peer_ld_v4_u32(m2 + 1);
+        float* dst = x + (size_t) e * 8;
+        *reinterpret_cast<float4*>(dst) = make_float4(__uint_as_float(u0.x), __uint_as_float(u0.y), __uint_as_float(u0.z), __uint_as_float(u0.w));
+        *reinterpret_cast<float4*>(dst + 4) = make_float4(__uint_as_float(u1.x), __uint_as_float(u1.y), __uint_as_float(u1.z), __uint_as_float(u1.w));
+    }
+}
+#endif
 #endif
 
 // ---------------------------------------------------------------- argmax
@@ -2452,6 +2708,20 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         if (peer_v2) {
             const int hs = peer_hotspin_iters();
             if (T <= 8) {
+#if FNX_NCARD == 4
+                if (r.hier_mode > 0 && r.pix_peer >= 0 && r.pxb_peer >= 0) {
+                    constexpr int NVEC = N / 8;
+                    const int total = T * NVEC;
+                    const int nblk = total <= 512 ? 4 : (total <= 2048 ? 8 : (total + 255) / 256);
+                    const int nth = (((total + nblk - 1) / nblk + 31) / 32) * 32;
+                    if (r.hier_mode == 1)
+                        k_ring_hier2_v2_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
+                    else
+                        k_ring_hier3_rs_ag_mc<<<nblk, nth, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m, hs);
+                    ck_launch("ring_sum (hier PIX-first v2)");
+                    return;
+                }
+#endif
                 static const bool ring_x4 = env_int("FNX_RING_X4", 1) != 0;
                 if (ring_x4) {
                     constexpr int NVEC = N / 8;

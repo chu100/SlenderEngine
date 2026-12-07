@@ -707,7 +707,24 @@ void Engine::commit(int n) {
     pending_.clear();
 }
 
+void Engine::materialize_head_logits(int T) const {
+    if (!head_logits_dirty_) return;
+    const int n = head_logits_T_ > 0 ? (std::max)(T, head_logits_T_) : T;
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        const CardW& w = m_.cards[c];
+        ck(cudaSetDevice(b.dev), "set");
+        dense(w.out, b.xq, b.head_logits, b, n);
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaSetDevice(cb_[c]->dev), "set");
+        ck(cudaStreamSynchronize(cb_[c]->st), "head materialize sync");
+    }
+    head_logits_dirty_ = false;
+}
+
 std::vector<float> Engine::last_logits(int T) const {
+    materialize_head_logits(T);
     const int vocab = m_.cards[NCARD - 1].v1;
     std::vector<float> out((size_t) T * vocab);
     for (int c = 0; c < NCARD; ++c) {
@@ -760,9 +777,12 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
             tk_.pen_cnt[(size_t) t * stride + k] = r[k].second;
         }
     }
+    const bool need_mat = head_logits_dirty_;
+    const int mat_T = head_logits_T_ > 0 ? (std::max)(T, head_logits_T_) : T;
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
+        if (need_mat) dense(w.out, b.xq, b.head_logits, b, mat_T);
         ck(cudaMemcpyAsync(b.tk_pen_tok, tk_.pen_tok, (size_t) T * stride * 4, cudaMemcpyHostToDevice, b.st), "penalties");
         ck(cudaMemcpyAsync(b.tk_pen_cnt, tk_.pen_cnt, (size_t) T * stride * 4, cudaMemcpyHostToDevice, b.st), "penalties");
         ck(cudaMemcpyAsync(b.tk_pen_n, tk_.pen_n, (size_t) T * 4, cudaMemcpyHostToDevice, b.st), "penalties");
@@ -775,6 +795,7 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
         ck(cudaMemcpyAsync(tk_.err + c, b.tk_err, 4, cudaMemcpyDeviceToHost, b.st), "top err");
         ck(cudaStreamSynchronize(b.st), "top sync");
     });
+    if (need_mat) head_logits_dirty_ = false;
     for (int c = 0; c < NCARD; ++c)
         if (tk_.err[c] & 16u) throw std::runtime_error("top_tokens: the head's logits hold a NaN or inf");
     std::vector<std::vector<std::pair<float, int>>> out(T);
@@ -892,6 +913,8 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         last_card_ms[c] = ms;
     });
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("window: ") + e);
+    head_logits_dirty_ = head_screen_on_ && T <= 8;
+    head_logits_T_ = T;
     std::vector<int> out(T);
     for (int t = 0; t < T; ++t) {
         int best = 0;
@@ -1017,6 +1040,8 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         gpu_ms = std::max(gpu_ms, ms);
     });
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("step: ") + e);
+    head_logits_dirty_ = head_screen_on_ && T <= 8;
+    head_logits_T_ = T;
     std::vector<int> out(T);
     for (int r = 0; r < T; ++r) {
         int best = 0;
@@ -1328,6 +1353,8 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     cur.history.clear();
     // the window ran: its rows wait for commit_rows even when an error below ends the caller (the lanes' states moved)
     rows_pending_ = RowsWindow{lanes, counts, tokens};
+    head_logits_dirty_ = head_screen_on_ && T <= 8;
+    head_logits_T_ = T;
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("verify_rows: ") + e);
     std::vector<int> out(T);
     for (int r = 0; r < T; ++r) {
@@ -1784,9 +1811,14 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
             }
         }
         if (!B.launch(r.lane, n, p0, r.anchor, err)) throw std::runtime_error("dflash2: " + err);
+        if (df2_shard_head_ && reqs.size() > 1) {
+            if (!B.finish(r.lane, r.tokens, r.probs, err)) throw std::runtime_error("dflash2: " + err);
+        }
     }
-    for (Df2Req& r : reqs)
-        if (!B.finish(r.lane, r.tokens, r.probs, err)) throw std::runtime_error("dflash2: " + err);
+    if (!df2_shard_head_ || reqs.size() <= 1) {
+        for (Df2Req& r : reqs)
+            if (!B.finish(r.lane, r.tokens, r.probs, err)) throw std::runtime_error("dflash2: " + err);
+    }
     last_df2_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     static const bool trace = env_flag("FNX_DF2_TRACE");
     if (trace) {   // the mean wall time of a call by the number of lanes in it, every 400 calls

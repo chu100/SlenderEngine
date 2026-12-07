@@ -361,6 +361,9 @@ struct Ring {
     void* pk = nullptr;
     void* peer_pk[NCARD] = {};
     bool peer = false;
+    int pix_peer = -1;   // NCARD == 4 2x2 PIX topology: same-switch PIX partner
+    int pxb_peer = -1;   // NCARD == 4 2x2 PIX topology: cross-switch PXB partner
+    int hier_mode = 0;   // 0: flat all-to-all; 1: 2-phase PIX-first (-50% PXB); 2: 3-phase PIX-RS/PXB-exch/PIX-AG (-75% PXB)
     unsigned* err;       // bit 1: a peer's value never came; bit 2: a NaN or inf (on the fp16 ring: a value past its
                          // range); bit 4: an hc read's grid barrier timed out; bit 16: a NaN or inf among the head's
                          // logits (the window's argmax)

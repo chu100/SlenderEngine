@@ -1094,6 +1094,35 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     return true;
 }
 
+bool Dflash2Drafter::bind_external_head(EmbedFn embed, int64_t n_vocab, ExternalHeadFn head_fn, std::string& err,
+                                        std::function<void()> pre_launch, std::function<void()> post_finish) {
+    if (n_vocab <= 0) { err = "dflash2: empty external draft head"; return false; }
+    embed_ = std::move(embed);
+    head_w_ = nullptr;
+    head_type_ = -1;
+    head_n_vocab_ = n_vocab;
+    n_dvocab_ = n_vocab;
+    ext_head_ = true;
+    ext_head_fn_ = std::move(head_fn);
+    ext_head_pre_launch_ = std::move(pre_launch);
+    ext_head_post_finish_ = std::move(post_finish);
+    bound_ = true;
+    return true;
+}
+
+void Dflash2Drafter::set_external_head(ExternalHeadFn head_fn, std::function<void()> pre_launch,
+                                       std::function<void()> post_finish) {
+    const OnDevice on_device(device_);
+    for (cudaGraphExec_t& e : exec_) {
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    }
+    graph_taps_ = nullptr;
+    ext_head_ = true;
+    ext_head_fn_ = std::move(head_fn);
+    ext_head_pre_launch_ = std::move(pre_launch);
+    ext_head_post_finish_ = std::move(post_finish);
+}
+
 #ifndef STRATA_DF2_NO_BIND   // the split engine (src/split) binds through bind_raw only: bind() copies head rows between cards with the peer API
 namespace {
 
@@ -1452,7 +1481,11 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
         if (!skip_part("head")) {
             const bool bp = head_bp_inplace();
-            if (screen_ != nullptr) {
+            if (ext_head_) {
+                if (!ext_head_fn_) throw std::runtime_error("dflash2: external head callback is not set");
+                ext_head_fn_(xq_, ndraft_, kDf2TopK, topval_, toptok_, cs);
+                stamp("ext_head");
+            } else if (screen_ != nullptr) {
                 q80_screen_topk_mapped(screen_, head_w_, xq_, N_, n_dvocab_, screen_mapped_ ? head_n_vocab_ : n_dvocab_,
                                        ndraft_, kDf2TopK, screen_k_, dvocab_, bp, screen_mapped_, screen_scr_, topval_, toptok_, cs);
                 stamp("q80_screen_topk");
@@ -1579,10 +1612,14 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
     embed_ = parent.embed_; native_head_ = parent.native_head_; head_w_ = parent.head_w_; head_type_ = parent.head_type_;
     head_n_vocab_ = parent.head_n_vocab_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
+    ext_head_ = parent.ext_head_;
+    ext_head_fn_ = parent.ext_head_fn_;
+    ext_head_pre_launch_ = parent.ext_head_pre_launch_;
+    ext_head_post_finish_ = parent.ext_head_post_finish_;
     screen_mapped_ = parent.screen_mapped_;
     head_bp_captured_ = parent.head_bp_captured_;
     ndraft_ = parent.ndraft_;
-    if (parent.screen_ != nullptr) {
+    if (!ext_head_ && parent.screen_ != nullptr) {
         const size_t scr_bytes = kernels::q80_screen_topk_scratch_bytes(n_dvocab_, kDrafts);
         if (cudaMalloc(&screen_scr_, scr_bytes) == cudaSuccess) {
             screen_ = parent.screen_;
@@ -1595,7 +1632,7 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
             screen_scr_ = nullptr;
         }
     }
-    if (screen_ == nullptr) {
+    if (!ext_head_ && screen_ == nullptr) {
         if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
         vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
     }
@@ -2457,6 +2494,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
             return false;
         }
     }
+    if (ext_head_ && ext_head_pre_launch_) ext_head_pre_launch_();
     if (prof_) {   // the same round without its graph, an event after every stage
         cudaStreamSynchronize(cs_);
         for (cudaEvent_t e : prof_->ev) cudaEventDestroy(e);   // the stamps of context() calls are not a round
@@ -2485,6 +2523,7 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (ext_head_ && ext_head_post_finish_) ext_head_post_finish_();
     log_flush();
     for (int i = 0; i < kDrafts; ++i) {
         const bool made = i < ndraft_;

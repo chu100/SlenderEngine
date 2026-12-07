@@ -46,6 +46,7 @@ struct CardBuf {
     void* sh_hq;                      // its h as q8_1
     float *ple_emb, *ple_key, *ple_val;
     float* head_logits;
+    void* head_screen_scr = nullptr;  // shared 2-bit Q8S screen Stage1->Stage2 scratch (ncols <= 8)
     int *tk_pen_tok = nullptr, *tk_pen_cnt = nullptr, *tk_pen_n = nullptr, *tk_i = nullptr;   // top_tokens()
     float* tk_v = nullptr;
     unsigned* tk_err = nullptr;

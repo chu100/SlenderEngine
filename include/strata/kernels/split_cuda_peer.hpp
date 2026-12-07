@@ -23,4 +23,9 @@ void* strata_cuda_peer_alloc(size_t bytes);
 // Free device memory allocated by strata_cuda_peer_alloc on the current device.
 void strata_cuda_peer_free(void* p);
 
+// Detect 2x2 PIX-paired PCIe topology among 4 CUDA devices (two switch-local PIX pairs bridged over PXB).
+// On success, fills pix_peer[0..3] (same-switch partner) and pxb_peer[0..3] (cross-switch partner, paired so
+// (c < pix_peer[c]) == (pxb_peer[c] < pix_peer[pxb_peer[c]])) and returns true.
+bool strata_cuda_peer_detect_2x2_pix(const std::vector<int>& devs, int pix_peer[4], int pxb_peer[4]);
+
 }  // namespace strata::kernels

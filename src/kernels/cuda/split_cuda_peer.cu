@@ -3,12 +3,17 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace strata::kernels {
 namespace {
@@ -90,6 +95,32 @@ long long one_second_cycles(int dev) {
     }
     cudaGetLastError();
     return 2000000000LL;
+}
+
+// Last 4-card probe matrix (populated by strata_cuda_peer_enable_and_probe for RTT/BW topology fallback).
+struct ProbeMatrix4 {
+    bool valid = false;
+    int devs[4] = {-1, -1, -1, -1};
+    double gbs[4][4] = {};
+    double rt_us[4][4] = {};
+};
+ProbeMatrix4 g_probe4{};
+
+void assign_2x2_pairs(int p0, int p1, int q0, int q1, int pix_peer[4], int pxb_peer[4]) {
+    if (p0 > p1) std::swap(p0, p1);
+    if (q0 > q1) std::swap(q0, q1);
+    if (p0 > q0) {
+        std::swap(p0, q0);
+        std::swap(p1, q1);
+    }
+    pix_peer[p0] = p1;
+    pix_peer[p1] = p0;
+    pix_peer[q0] = q1;
+    pix_peer[q1] = q0;
+    pxb_peer[p0] = q0;
+    pxb_peer[q0] = p0;
+    pxb_peer[p1] = q1;
+    pxb_peer[q1] = p1;
 }
 
 }  // namespace
@@ -189,6 +220,10 @@ bool strata_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string
     double min_gbs = 1e300;
     double max_gbs = 0.0;
     double worst_rt = 0.0;
+    ProbeMatrix4 pm4{};
+    if (devs.size() == 4) {
+        for (int i = 0; i < 4; ++i) pm4.devs[i] = devs[(size_t) i];
+    }
 
     for (size_t ia = 0; ia < devs.size(); ++ia) {
         for (size_t ib = 0; ib < devs.size(); ++ib) {
@@ -272,8 +307,9 @@ bool strata_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string
                 }
                 const double store_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts0).count();
                 const double gbs = (store_us > 0.0) ? ((double) bytes / (store_us * 1e3)) : 0.0;
-                min_gbs = std::min(min_gbs, gbs);
-                max_gbs = std::max(max_gbs, gbs);
+                min_gbs = (std::min)(min_gbs, gbs);
+                max_gbs = (std::max)(max_gbs, gbs);
+                if (devs.size() == 4) pm4.gbs[ia][ib] = gbs;
 
                 // 2. Receiver compares all 4 MiB in full (local read bypassing L1).
                 if (cudaSetDevice(b) != cudaSuccess) {
@@ -346,6 +382,7 @@ bool strata_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string
                     break;
                 }
                 if (rt_us > worst_rt) worst_rt = rt_us;
+                if (devs.size() == 4) pm4.rt_us[ia][ib] = rt_us;
             } while (false);
 
             cleanup();
@@ -356,12 +393,136 @@ bool strata_cuda_peer_enable_and_probe(const std::vector<int>& devs, std::string
         }
     }
 
+    if (devs.size() == 4) {
+        pm4.valid = true;
+        g_probe4 = pm4;
+    }
+
     char msg[256];
     std::snprintf(msg, sizeof msg,
                   "CUDA PLX P2P: all %zu directed pairs verified (4 MiB store %.1f-%.1f GB/s, 0 mismatches, flag RTT <= %.1f us)",
                   devs.size() * (devs.size() - 1), min_gbs, max_gbs, worst_rt);
     why = msg;
     return true;
+}
+
+bool strata_cuda_peer_detect_2x2_pix(const std::vector<int>& devs, int pix_peer[4], int pxb_peer[4]) {
+    if (devs.size() != 4) return false;
+    static constexpr int kMatch[3][4] = {{0, 1, 2, 3}, {0, 2, 1, 3}, {0, 3, 1, 2}};
+
+    // 1. Primary: CUDA P2P performance rank matrix (lower rank = closer link).
+    {
+        int rk[4][4] = {};
+        bool ok = true;
+        for (int a = 0; a < 4 && ok; ++a) {
+            for (int b = 0; b < 4 && ok; ++b) {
+                if (a == b) continue;
+                int v = 0;
+                if (cudaDeviceGetP2PAttribute(&v, cudaDevP2PAttrPerformanceRank, devs[(size_t) a], devs[(size_t) b]) != cudaSuccess) {
+                    cudaGetLastError();
+                    ok = false;
+                } else {
+                    rk[a][b] = v;
+                }
+            }
+        }
+        if (ok) {
+            for (int m = 0; m < 3; ++m) {
+                const int p0 = kMatch[m][0], p1 = kMatch[m][1], q0 = kMatch[m][2], q1 = kMatch[m][3];
+                const int pix_max = (std::max)((std::max)(rk[p0][p1], rk[p1][p0]), (std::max)(rk[q0][q1], rk[q1][q0]));
+                int pxb_min = INT_MAX;
+                const int A[2] = {p0, p1}, B[2] = {q0, q1};
+                for (int x : A) {
+                    for (int y : B) {
+                        pxb_min = (std::min)(pxb_min, (std::min)(rk[x][y], rk[y][x]));
+                    }
+                }
+                if (pix_max < pxb_min) {
+                    assign_2x2_pairs(p0, p1, q0, q1, pix_peer, pxb_peer);
+                    return true;
+                }
+            }
+        }
+    }
+
+#if !defined(_WIN32)
+    // 2. Fallback: Linux sysfs PCIe upstream switch parent (realpath("/sys/bus/pci/devices/<bdf>/../.."), then 1/3 hops).
+    {
+        std::string bdf[4];
+        bool ok = true;
+        for (int i = 0; i < 4; ++i) {
+            char bus[64] = {};
+            if (cudaDeviceGetPCIBusId(bus, sizeof bus, devs[(size_t) i]) != cudaSuccess) {
+                cudaGetLastError();
+                ok = false;
+                break;
+            }
+            std::string s(bus);
+            for (char& ch : s) ch = (char) std::tolower((unsigned char) ch);
+            bdf[i] = s;
+        }
+        if (ok) {
+            static constexpr const char* kRel[3] = {"/../..", "/..", "/../../.."};
+            for (const char* rel : kRel) {
+                std::string par[4];
+                bool rok = true;
+                for (int i = 0; i < 4; ++i) {
+                    const std::string p = std::string("/sys/bus/pci/devices/") + bdf[i] + rel;
+                    char resolved[PATH_MAX];
+                    if (::realpath(p.c_str(), resolved) == nullptr) {
+                        rok = false;
+                        break;
+                    }
+                    par[i] = resolved;
+                }
+                if (!rok) continue;
+                for (int m = 0; m < 3; ++m) {
+                    const int p0 = kMatch[m][0], p1 = kMatch[m][1], q0 = kMatch[m][2], q1 = kMatch[m][3];
+                    if (par[p0] == par[p1] && par[q0] == par[q1] && par[p0] != par[q0]) {
+                        assign_2x2_pairs(p0, p1, q0, q1, pix_peer, pxb_peer);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    // 3. Fallback: measured probe RTT / BW matrix from strata_cuda_peer_enable_and_probe.
+    if (g_probe4.valid && g_probe4.devs[0] == devs[0] && g_probe4.devs[1] == devs[1] &&
+        g_probe4.devs[2] == devs[2] && g_probe4.devs[3] == devs[3]) {
+        int best_m = -1;
+        double best_score = 0.0;
+        for (int m = 0; m < 3; ++m) {
+            const int p0 = kMatch[m][0], p1 = kMatch[m][1], q0 = kMatch[m][2], q1 = kMatch[m][3];
+            const double pix_bw = 0.25 * (g_probe4.gbs[p0][p1] + g_probe4.gbs[p1][p0] + g_probe4.gbs[q0][q1] + g_probe4.gbs[q1][q0]);
+            const double pix_rt = 0.25 * (g_probe4.rt_us[p0][p1] + g_probe4.rt_us[p1][p0] + g_probe4.rt_us[q0][q1] + g_probe4.rt_us[q1][q0]);
+            double pxb_bw = 0.0, pxb_rt = 0.0;
+            const int A[2] = {p0, p1}, B[2] = {q0, q1};
+            for (int x : A) {
+                for (int y : B) {
+                    pxb_bw += g_probe4.gbs[x][y] + g_probe4.gbs[y][x];
+                    pxb_rt += g_probe4.rt_us[x][y] + g_probe4.rt_us[y][x];
+                }
+            }
+            pxb_bw *= 0.125;
+            pxb_rt *= 0.125;
+            const bool bw_win = (pxb_bw > 0.0 && pix_bw >= 1.15 * pxb_bw);
+            const bool rt_win = (pix_rt > 0.0 && pxb_rt >= 1.15 * pix_rt);
+            if (bw_win || rt_win) {
+                const double score = (pxb_bw > 0.0 ? pix_bw / pxb_bw : 1.0) + (pix_rt > 0.0 ? pxb_rt / pix_rt : 1.0);
+                if (score > best_score) {
+                    best_score = score;
+                    best_m = m;
+                }
+            }
+        }
+        if (best_m >= 0) {
+            assign_2x2_pairs(kMatch[best_m][0], kMatch[best_m][1], kMatch[best_m][2], kMatch[best_m][3], pix_peer, pxb_peer);
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace strata::kernels

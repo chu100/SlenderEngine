@@ -29,6 +29,9 @@
 #include "hip/peer_policy.hpp"
 #include "strata/kernels/split_cuda_peer.hpp"
 #endif
+#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+#include "strata/kernels/q80_screen.hpp"
+#endif
 
 namespace fnx {
 
@@ -513,7 +516,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 #if FNX_QWEN4
             const bool pf_compact = env_int("FNX_PF_COMPACT", 1) != 0;
             const bool has_ec = m.cards[0].ec.n_slots > 0;
-            const Cfg cfgs_compact[] = {{4096, 2, 1250}, {2048, 2, 650}, {1024, 2, 350}};
+            const Cfg cfgs_compact[] = {{4096, 4, 1700}, {4096, 2, 1250}, {2048, 2, 650}, {1024, 2, 350}};
             const Cfg cfgs_compact_ec[] = {{4096, 4, 1700}, {4096, 2, 1250}, {2048, 2, 650}, {1024, 2, 350}};
             const Cfg cfgs_full[] = {{8192, 4, 3400}, {8192, 2, 2500}, {4096, 4, 1400}, {4096, 2, 900}, {2048, 2, 450}, {1024, 2, 250}};
             const Cfg* cfgs_ptr = pf_compact ? (has_ec ? cfgs_compact_ec : cfgs_compact) : cfgs_full;
@@ -608,6 +611,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                          peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
         pf_peer_ = peer_on && env_int("FNX_PF_PEER", 1) != 0;
         if (pf_peer_) std::fprintf(stderr, "slenderengine: peer push (CUDA PLX P2P): the prompt chunk sums are pushed into the peers' device memory\n");
+        if (NCARD == 4 && peer_on) {
+            is_2x2_pix_ = strata::kernels::strata_cuda_peer_detect_2x2_pix(devs, pix_peer_, pxb_peer_);
+        }
     }
     auto try_pxalloc = [&](size_t bytes) -> void* {
         void* p = strata::kernels::strata_cuda_peer_alloc(bytes);
@@ -697,6 +703,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ple_key = dalloc<float>((size_t) 3 * MAXT * D);   // key, then room for gated and normalized rows
         b->ple_val = dalloc<float>((size_t) MAXT * N);
         b->head_logits = dalloc<float>((size_t) MAXT * (w.v1 - w.v0));
+#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+        if (w.head_screen != nullptr && strata::kernels::q80_screen_supported(N)) {
+            const size_t scr_b = strata::kernels::q80_screen_topk_scratch_bytes((int64_t) (w.v1 - w.v0), 8);
+            if (scr_b > 0) b->head_screen_scr = dalloc<uint8_t>(scr_b);
+        }
+#endif
         b->best_v = dalloc<float>(MAXT);
         b->best_i = dalloc<int>(MAXT);
         b->am_keys = dalloc<unsigned long long>(MAXT);
@@ -842,8 +854,44 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         cb_[c]->ring.peer = onehop && all_pk;
         cb_[c]->att_ring.peer = onehop && peer_on && (peer_parts & 2) != 0;
     }
+#if FNX_NCARD == 4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (is_2x2_pix_ && cb_[0]->ring.peer) {
+        // Default 0 (flat 1-barrier all-to-all): empirically wins end-to-end tg on BOTH 50K & 150K
+        // with zero intermediate FP16 pair rounding (Mode 1 saves -0.24 ms/round raw verify at T=7
+        // but loses speculative acceptance from intermediate FP16 rounding; Mode 1/2 remain opt-in).
+        int hmode = 0;
+        if (const char* hm = env_raw("FNX_TP4_HIER_AR"); hm != nullptr && hm[0] != '\0' && std::strcmp(hm, "auto") != 0) {
+            const long long v = env_int("FNX_TP4_HIER_AR", 0);
+            if (v < 0 || v > 2) throw std::runtime_error("SLENDER_TP4_HIER_AR: want 0, 1, 2 or auto, got " + std::string(hm));
+            hmode = (int) v;
+        }
+        for (int c = 0; c < NCARD; ++c) {
+            cb_[c]->ring.pix_peer = pix_peer_[c];
+            cb_[c]->ring.pxb_peer = pxb_peer_[c];
+            cb_[c]->ring.hier_mode = hmode;
+        }
+        std::fprintf(stderr, "slenderengine: 2x2 PIX topology detected (pairs (%d,%d) and (%d,%d)): TP4_HIER_AR=%d (%s)\n",
+                     0, pix_peer_[0], pxb_peer_[0], pix_peer_[pxb_peer_[0]], hmode,
+                     hmode == 0 ? "flat all-to-all" : (hmode == 1 ? "2-phase PIX-first -50% PXB" : "3-phase PIX-RS/PXB-exch/PIX-AG -75% PXB"));
+    }
+#endif
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "slenderengine: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
+#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+    {
+        bool all_hs = env_int("FNX_HEAD_SCREEN", 1) != 0 && strata::kernels::q80_screen_supported(N);
+        for (int c = 0; c < NCARD; ++c)
+            all_hs = all_hs && (m.cards[c].head_screen != nullptr && m.cards[c].out.s.q != nullptr && cb_[c]->head_screen_scr != nullptr);
+        head_screen_on_ = all_hs;
+        const int def_k = (NCARD == 2) ? 192 : 128;
+        head_screen_k_ = (std::max)(strata::kernels::kQ80ScreenMinCand,
+                                    (std::min)(strata::kernels::kQ80ScreenMaxCand, (int) env_int("FNX_HEAD_SCREEN_K", def_k)));
+        if (head_screen_on_) {
+            std::fprintf(stderr, "slenderengine: target LM head 2-bit Q8S screen active for T<=8 (%.1f MiB/card, K_cand=%d, 0-ULP exact rescore)\n",
+                         (double) m.cards[0].head_screen_bytes / 1048576.0, head_screen_k_);
+        }
+    }
+#endif
     // the prompt path's buffers now, so the arena below is sized from what is left after them
     prefill_alloc();
     // FNX_ARENA: the pool's own pages are those, or as many as every card's free VRAM holds beside the arena pool's
@@ -1540,7 +1588,7 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 }
 
 // out[t][r] = W[r] . y[t]: the split Q8_0 kernel, or mmvq for other types
-void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
+void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) const {
     if (W.s.q) q8s_gemv(W.s, W.n_out, W.n_in, y, out, W.n_out, T, b.st);
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
@@ -1732,8 +1780,16 @@ void Engine::enqueue(int T, bool dumps) {
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(w.out, b.xq, b.head_logits, b, T);
-        argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+        if (head_screen_on_ && T <= 8 && !dumps) {
+            strata::kernels::q8s_screen_topk(w.head_screen, w.out.s.q, w.out.s.d, b.xq, N, (int64_t) (w.v1 - w.v0), T, 1,
+                                             head_screen_k_, w.v0, b.head_screen_scr, b.best_v, b.best_i, b.st);
+        } else
+#endif
+        {
+            dense(w.out, b.xq, b.head_logits, b, T);
+            argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        }
     });
     dd("result_norm", -1, cb_[0]->mixed, N);
 }
@@ -1849,8 +1905,16 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
 #endif
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(w.out, b.xq, b.head_logits, b, T);
-        argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+        if (head_screen_on_ && T <= 8) {
+            strata::kernels::q8s_screen_topk(w.head_screen, w.out.s.q, w.out.s.d, b.xq, N, (int64_t) (w.v1 - w.v0), T, 1,
+                                             head_screen_k_, w.v0, b.head_screen_scr, b.best_v, b.best_i, b.st);
+        } else
+#endif
+        {
+            dense(w.out, b.xq, b.head_logits, b, T);
+            argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        }
     });
 }
 
@@ -1982,8 +2046,16 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 #endif
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(w.out, b.xq, b.head_logits, b, T);
-        argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+        if (head_screen_on_ && T <= 8) {
+            strata::kernels::q8s_screen_topk(w.head_screen, w.out.s.q, w.out.s.d, b.xq, N, (int64_t) (w.v1 - w.v0), T, 1,
+                                             head_screen_k_, w.v0, b.head_screen_scr, b.best_v, b.best_i, b.st);
+        } else
+#endif
+        {
+            dense(w.out, b.xq, b.head_logits, b, T);
+            argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        }
     });
 }
 
@@ -1992,6 +2064,172 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 namespace fnx {
 
 #if FNX_DF2
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+namespace {
+
+constexpr int DF2_SHARD_TOPK = 16;
+constexpr int DF2_SHARD_CARD_STRIDE = df2::kDrafts * DF2_SHARD_TOPK;
+
+struct Df2BcastPeers {
+    uint8_t* xq[NCARD];
+    unsigned* flag[NCARD];
+};
+
+__global__ void __launch_bounds__(256)
+k_df2_shard_bcast_doorbell(const uint8_t* __restrict__ src_xq, int nbytes, Df2BcastPeers peers,
+                           unsigned* __restrict__ seq0) {
+    const int tid = threadIdx.x;
+    const int n16 = nbytes >> 4;
+    const uint4* src4 = reinterpret_cast<const uint4*>(src_xq);
+    for (int i = tid; i < n16; i += 256) {
+        const uint4 v = src4[i];
+#pragma unroll
+        for (int c = 1; c < NCARD; ++c) {
+            uint4* dst4 = reinterpret_cast<uint4*>(peers.xq[c]) + i;
+            asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                         :: "l"(dst4), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        const unsigned s = *seq0 + 1u;
+        *seq0 = s;
+#pragma unroll
+        for (int c = 1; c < NCARD; ++c) {
+            asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(peers.flag[c]), "r"(s) : "memory");
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32)
+k_df2_shard_wait_go(const unsigned* __restrict__ go_flag, unsigned* __restrict__ seq_r, unsigned* __restrict__ err) {
+    if (threadIdx.x != 0) return;
+    const unsigned expect = *seq_r + 1u;
+    *seq_r = expect;
+    const long long t0 = clock64();
+    for (;;) {
+        unsigned v;
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(go_flag) : "memory");
+        if ((int) (v - expect) >= 0) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        __nanosleep(32);
+#endif
+        if (clock64() - t0 > 4000000000LL) {
+            if (err) atomicOr(err, 1u);
+            break;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_df2_shard_push_res(const float* __restrict__ local_val, const int32_t* __restrict__ local_tok, int count,
+                     float* __restrict__ dst_val, int32_t* __restrict__ dst_tok,
+                     unsigned* __restrict__ done_flag, const unsigned* __restrict__ seq_r) {
+    const int tid = threadIdx.x;
+    for (int i = tid; i < count; i += 128) {
+        dst_val[i] = local_val[i];
+        dst_tok[i] = local_tok[i];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        const unsigned s = *seq_r;
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(done_flag), "r"(s) : "memory");
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_df2_shard_wait_merge(const float* __restrict__ cand_val, const int32_t* __restrict__ cand_tok,
+                       const unsigned* __restrict__ done_flags, const unsigned* __restrict__ seq0,
+                       int topk, float* __restrict__ out_val, int32_t* __restrict__ out_tok,
+                       unsigned* __restrict__ err) {
+    const int tid = threadIdx.x;
+    const int col = (int) blockIdx.x;
+    if (tid == 0) {
+        const unsigned expect = *seq0;
+        const long long t0 = clock64();
+        unsigned pending = ((1u << NCARD) - 1u) & ~1u;
+        while (pending) {
+#pragma unroll
+            for (int c = 1; c < NCARD; ++c) {
+                if (pending & (1u << c)) {
+                    unsigned v;
+                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                                 : "=r"(v) : "l"(done_flags + (size_t) c * 32u) : "memory");
+                    if ((int) (v - expect) >= 0) pending &= ~(1u << c);
+                }
+            }
+            if (!pending) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(32);
+#endif
+            if (clock64() - t0 > 4000000000LL) {
+                if (err) atomicOr(err, 1u);
+                break;
+            }
+        }
+    }
+    __syncthreads();
+
+    constexpr int kMaxTotal = NCARD * DF2_SHARD_TOPK;
+    __shared__ float sv[kMaxTotal];
+    __shared__ int32_t st[kMaxTotal];
+    const int total = NCARD * topk;
+    if (tid < total) {
+        const int c = tid / topk;
+        const int j = tid % topk;
+        const size_t idx = (size_t) c * DF2_SHARD_CARD_STRIDE + (size_t) col * (size_t) topk + (size_t) j;
+        sv[tid] = (c == 0) ? cand_val[idx] : __ldcv(cand_val + idx);
+        st[tid] = (c == 0) ? cand_tok[idx] : __ldcv(cand_tok + idx);
+    }
+    __syncthreads();
+
+    if (tid < total) {
+        const float v = sv[tid];
+        const int32_t tok = st[tid];
+        int rank = 0;
+        for (int j = 0; j < total; ++j) {
+            rank += (sv[j] > v || (sv[j] == v && st[j] < tok)) ? 1 : 0;
+        }
+        if (rank < topk) {
+            out_val[(size_t) col * (size_t) topk + rank] = v;
+            out_tok[(size_t) col * (size_t) topk + rank] = tok;
+        }
+    }
+}
+
+struct Df2ShardState {
+    int devs[NCARD] = {};
+    const void* screen[NCARD] = {};
+    const int8_t* wq_s[NCARD] = {};
+    const uint16_t* wd_s[NCARD] = {};
+    void* scr[NCARD] = {};
+    int64_t n_rows[NCARD] = {};
+    int32_t v0[NCARD] = {};
+    unsigned* err[NCARD] = {};
+    int k_cand = 128;
+
+    // Card 0 P2P staging
+    float* cand_val = nullptr;
+    int32_t* cand_tok = nullptr;
+    unsigned* done_flag = nullptr;
+    unsigned* seq0 = nullptr;
+
+    // Remote cards 1..NCARD-1 P2P staging & pre-captured graphs
+    uint8_t* xq_peer[NCARD] = {};
+    unsigned* go_flag[NCARD] = {};
+    unsigned* seq_r[NCARD] = {};
+    float* local_val[NCARD] = {};
+    int32_t* local_tok[NCARD] = {};
+    cudaStream_t st[NCARD] = {};
+    cudaGraphExec_t graph[NCARD] = {};
+    int captured_ncols = 0;
+};
+
+}  // namespace
+#endif
+
 // DFlash2 (df2_bridge.hpp): the drafter's card taps the window's rows inside the window's graph:
 // `block-input` taps layer l's post-HC attention input `mixed` (Qwen4); `output` taps layer l's post-FFN stream mean (Flash-Next).
 void Engine::df2_tap_window(int l, int T) {
@@ -2031,6 +2269,138 @@ void Engine::df2_attach(df2::Bridge& br) {
     if (br.lanes() == 1) br.set_tap_buf(0, df2_tapw_);
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
     df2_ = &br;
+    df2_shard_head_ = false;
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (br.sharded_head()) {
+        bool can_shard = cb_[0]->ring.peer;
+        for (int c = 0; c < NCARD; ++c)
+            can_shard = can_shard && (m_.cards[c].head_screen != nullptr && m_.cards[c].out.s.q != nullptr && cb_[c]->head_screen_scr != nullptr);
+        if (!can_shard) {
+            const Tensor* out = m_.g.find("output.weight");
+            std::string ferr;
+            if (!out || !br.fallback_load_head(out->data, out->row_bytes(), (int) out->type, m_.vocab, ferr))
+                throw std::runtime_error("df2_attach: sharded head P2P unavailable and fallback failed: " + ferr);
+            std::fprintf(stderr, "slenderengine: DFlash2 sharded head unavailable (no P2P): fell back to card 0 head\n");
+        } else {
+            auto st = std::make_shared<Df2ShardState>();
+            const int def_k = (NCARD == 2) ? 192 : 128;
+            int k_val = def_k;
+            if (const char* ek = env_raw("FNX_DF2_SHARD_K"); ek && ek[0]) k_val = (int) env_int("FNX_DF2_SHARD_K", def_k);
+            else if (const char* sk = std::getenv("STRATA_DF2_SCREEN_K"); sk && sk[0]) k_val = std::atoi(sk);
+            st->k_cand = (std::max)(strata::kernels::kQ80ScreenMinCand,
+                                    (std::min)(strata::kernels::kQ80ScreenMaxCand, k_val));
+            for (int c = 0; c < NCARD; ++c) {
+                st->devs[c] = cb_[c]->dev;
+                st->screen[c] = m_.cards[c].head_screen;
+                st->wq_s[c] = m_.cards[c].out.s.q;
+                st->wd_s[c] = m_.cards[c].out.s.d;
+                st->scr[c] = cb_[c]->head_screen_scr;
+                st->n_rows[c] = (int64_t) (m_.cards[c].v1 - m_.cards[c].v0);
+                st->v0[c] = m_.cards[c].v0;
+                st->err[c] = cb_[c]->ring.err;
+            }
+            ck(cudaSetDevice(st->devs[0]), "set");
+            st->cand_val = (float*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * DF2_SHARD_CARD_STRIDE * sizeof(float));
+            st->cand_tok = (int32_t*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * DF2_SHARD_CARD_STRIDE * sizeof(int32_t));
+            st->done_flag = (unsigned*) strata::kernels::strata_cuda_peer_alloc((size_t) NCARD * 32u * sizeof(unsigned));
+            st->seq0 = dalloc<unsigned>(1);
+            if (!st->cand_val || !st->cand_tok || !st->done_flag)
+                throw std::runtime_error("df2_attach: failed to allocate Card 0 P2P staging for sharded DFlash2 head");
+            for (int c = 1; c < NCARD; ++c) {
+                ck(cudaSetDevice(st->devs[c]), "set");
+                st->xq_peer[c] = (uint8_t*) strata::kernels::strata_cuda_peer_alloc((size_t) df2::kDrafts * q8_1_bytes(N));
+                st->go_flag[c] = (unsigned*) strata::kernels::strata_cuda_peer_alloc(32u * sizeof(unsigned));
+                st->seq_r[c] = dalloc<unsigned>(1);
+                st->local_val[c] = dalloc<float>((size_t) DF2_SHARD_CARD_STRIDE);
+                st->local_tok[c] = dalloc<int32_t>((size_t) DF2_SHARD_CARD_STRIDE);
+                if (!st->xq_peer[c] || !st->go_flag[c])
+                    throw std::runtime_error("df2_attach: failed to allocate remote P2P staging for sharded DFlash2 head");
+                ck(cudaStreamCreateWithFlags(&st->st[c], cudaStreamNonBlocking), "df2 remote stream");
+            }
+            ck(cudaSetDevice(st->devs[0]), "set");
+            own([st] {
+                cudaSetDevice(st->devs[0]);
+                if (st->cand_val) strata::kernels::strata_cuda_peer_free(st->cand_val);
+                if (st->cand_tok) strata::kernels::strata_cuda_peer_free(st->cand_tok);
+                if (st->done_flag) strata::kernels::strata_cuda_peer_free(st->done_flag);
+                for (int c = 1; c < NCARD; ++c) {
+                    cudaSetDevice(st->devs[c]);
+                    if (st->graph[c]) cudaGraphExecDestroy(st->graph[c]);
+                    if (st->st[c]) cudaStreamDestroy(st->st[c]);
+                    if (st->xq_peer[c]) strata::kernels::strata_cuda_peer_free(st->xq_peer[c]);
+                    if (st->go_flag[c]) strata::kernels::strata_cuda_peer_free(st->go_flag[c]);
+                }
+            });
+
+            auto ensure_remote_graphs = [st](int nc) {
+                if (st->captured_ncols == nc) return;
+                for (int c = 1; c < NCARD; ++c) {
+                    ck(cudaSetDevice(st->devs[c]), "set");
+                    if (st->graph[c]) {
+                        cudaGraphExecDestroy(st->graph[c]);
+                        st->graph[c] = nullptr;
+                    }
+                    ck(cudaStreamBeginCapture(st->st[c], cudaStreamCaptureModeThreadLocal), "df2 remote capture begin");
+                    k_df2_shard_wait_go<<<1, 32, 0, st->st[c]>>>(st->go_flag[c], st->seq_r[c], st->err[c]);
+                    strata::kernels::q8s_screen_topk(st->screen[c], st->wq_s[c], st->wd_s[c], st->xq_peer[c], N,
+                                                     st->n_rows[c], nc, DF2_SHARD_TOPK, st->k_cand, st->v0[c],
+                                                     st->scr[c], st->local_val[c], st->local_tok[c], st->st[c]);
+                    k_df2_shard_push_res<<<1, 128, 0, st->st[c]>>>(
+                        st->local_val[c], st->local_tok[c], nc * DF2_SHARD_TOPK,
+                        st->cand_val + (size_t) c * DF2_SHARD_CARD_STRIDE,
+                        st->cand_tok + (size_t) c * DF2_SHARD_CARD_STRIDE,
+                        st->done_flag + (size_t) c * 32u, st->seq_r[c]);
+                    cudaGraph_t g = nullptr;
+                    ck(cudaStreamEndCapture(st->st[c], &g), "df2 remote capture end");
+                    ck(cudaGraphInstantiate(&st->graph[c], g, 0), "df2 remote instantiate");
+                    cudaGraphDestroy(g);
+                    cudaGraphUpload(st->graph[c], st->st[c]);
+                    ck(cudaStreamSynchronize(st->st[c]), "df2 remote upload sync");
+                }
+                ck(cudaSetDevice(st->devs[0]), "set");
+                st->captured_ncols = nc;
+            };
+            ensure_remote_graphs((std::max)(1, (std::min)(br.max_drafts(), df2::kDrafts)));
+
+            df2::Bridge* br_ptr = &br;
+            auto head_fn = [st](const void* x_q8_1, int ncols, int topk, float* out_val, int32_t* out_tok, void* stream) {
+                cudaStream_t cs = static_cast<cudaStream_t>(stream);
+                Df2BcastPeers peers{};
+                for (int c = 1; c < NCARD; ++c) {
+                    peers.xq[c] = st->xq_peer[c];
+                    peers.flag[c] = st->go_flag[c];
+                }
+                const int nbytes = (int) ((size_t) ncols * q8_1_bytes(N));
+                k_df2_shard_bcast_doorbell<<<1, 256, 0, cs>>>(static_cast<const uint8_t*>(x_q8_1), nbytes, peers, st->seq0);
+                strata::kernels::q8s_screen_topk(st->screen[0], st->wq_s[0], st->wd_s[0], x_q8_1, N, st->n_rows[0],
+                                                 ncols, topk, st->k_cand, st->v0[0], st->scr[0],
+                                                 st->cand_val, st->cand_tok, cs);
+                k_df2_shard_wait_merge<<<(unsigned) ncols, 128, 0, cs>>>(
+                    st->cand_val, st->cand_tok, st->done_flag, st->seq0, topk, out_val, out_tok, st->err[0]);
+            };
+            auto pre_launch = [st, br_ptr, ensure_remote_graphs]() {
+                const int nc = (std::max)(1, (std::min)(br_ptr->max_drafts(), df2::kDrafts));
+                ensure_remote_graphs(nc);
+                for (int c = 1; c < NCARD; ++c) {
+                    ck(cudaSetDevice(st->devs[c]), "set");
+                    ck(cudaGraphLaunch(st->graph[c], st->st[c]), "df2 remote launch");
+                }
+                ck(cudaSetDevice(st->devs[0]), "set");
+            };
+            auto post_finish = [st]() {
+                for (int c = 1; c < NCARD; ++c) {
+                    ck(cudaSetDevice(st->devs[c]), "set");
+                    ck(cudaStreamSynchronize(st->st[c]), "df2 remote sync");
+                }
+                ck(cudaSetDevice(st->devs[0]), "set");
+            };
+            br.set_external_head(std::move(head_fn), std::move(pre_launch), std::move(post_finish));
+            df2_shard_head_ = true;
+            std::fprintf(stderr, "slenderengine: DFlash2 shared sharded Q8S 2-bit screen active across %d cards (K_cand=%d/card, ~%.0f MiB Card-0 VRAM saved)\n",
+                         NCARD, st->k_cand, (double) (515.3 + 151.6 - (double) m_.cards[0].head_screen_bytes / 1048576.0));
+        }
+    }
+#endif
 }
 #else
 void Engine::df2_tap_window(int, int) {}

@@ -28,6 +28,8 @@ struct Bridge::Impl {
     std::function<void(int, float*)> embed;
     uint8_t* head = nullptr;
     uint64_t extra = 0;
+    bool sharded = false;
+    int max_drafts = kDrafts;
     std::vector<int> taps;
     int lane_of(cudaStream_t cs) const {
         for (size_t i = 0; i < d.size(); ++i)
@@ -69,10 +71,13 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     }
     const int64_t n_rows = vocab.empty() ? head_n_rows : (int64_t) vocab.size();
     if (n_rows <= 0) { err = "dflash2: empty draft head"; return false; }
-    const size_t bytes = (size_t) n_rows * row_bytes;
-    if (cudaMalloc((void**) &I.head, bytes) != cudaSuccess) { err = "dflash2: the draft head's rows do not fit"; return false; }
-    if (cudaMemcpy(I.head, head_rows, bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: the draft head's upload"; return false; }
-    I.extra += bytes;
+    I.sharded = (head_rows == nullptr && vocab.empty());
+    if (!I.sharded) {
+        const size_t bytes = (size_t) n_rows * row_bytes;
+        if (cudaMalloc((void**) &I.head, bytes) != cudaSuccess) { err = "dflash2: the draft head's rows do not fit"; return false; }
+        if (cudaMemcpy(I.head, head_rows, bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: the draft head's upload"; return false; }
+        I.extra += bytes;
+    }
     const int N = parent.n_embd();
     I.N = N;
     {
@@ -113,10 +118,15 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         I.stage.push_back(s);
         if (!I.anchor_pinned) I.anchor.emplace_back((size_t) N, 0.f);
     }
-    if (!parent.bind_raw(fn, I.head, head_type, n_rows, vocab, err)) return false;
+    if (I.sharded) {
+        if (!parent.bind_external_head(fn, n_rows, nullptr, err)) return false;
+    } else {
+        if (!parent.bind_raw(fn, I.head, head_type, n_rows, vocab, err)) return false;
+    }
     for (int i = 1; i < lanes; ++i)
         if (!I.d[(size_t) i]->clone_bind(parent, err)) return false;
     for (auto& dr : I.d) dr->set_max_drafts(kDrafts);
+    I.max_drafts = kDrafts;
     I.tap_buf.assign(I.d.size(), nullptr);
     if (cudaEventCreateWithFlags(&I.taps_ev, cudaEventDisableTiming) != cudaSuccess) {
         cudaGetLastError();
@@ -132,6 +142,44 @@ int Bridge::n_embd() const { return p_->d.empty() ? 0 : p_->d[0]->n_embd(); }
 int Bridge::n_taps() const { return (int) p_->taps.size(); }
 int64_t Bridge::n_draft_vocab() const { return p_->d.empty() ? 0 : p_->d[0]->n_draft_vocab(); }
 bool Bridge::head_screened() const { return !p_->d.empty() && p_->d[0]->head_screened(); }
+bool Bridge::sharded_head() const { return p_->sharded; }
+int Bridge::max_drafts() const { return p_->max_drafts; }
+
+void Bridge::set_external_head(ExternalHeadFn head_fn, std::function<void()> pre_launch,
+                               std::function<void()> post_finish) {
+    Impl& I = *p_;
+    I.sharded = true;
+    Dflash2Drafter::ExternalHeadFn wrapped;
+    if (head_fn) {
+        wrapped = [fn = std::move(head_fn)](const void* x_q8_1, int ncols, int topk, float* out_val, int32_t* out_tok, cudaStream_t cs) {
+            fn(x_q8_1, ncols, topk, out_val, out_tok, (void*) cs);
+        };
+    }
+    for (auto& dr : I.d) dr->set_external_head(wrapped, pre_launch, post_finish);
+}
+
+bool Bridge::fallback_load_head(const void* head_rows, size_t row_bytes, int head_type, int64_t head_n_rows, std::string& err) {
+    Impl& I = *p_;
+    if (cudaSetDevice(I.device) != cudaSuccess) { err = "dflash2: cannot select the card"; return false; }
+    if (head_n_rows <= 0 || head_rows == nullptr) { err = "dflash2: empty fallback draft head"; return false; }
+    const size_t bytes = (size_t) head_n_rows * row_bytes;
+    if (cudaMalloc((void**) &I.head, bytes) != cudaSuccess) { err = "dflash2: fallback draft head does not fit"; return false; }
+    if (cudaMemcpy(I.head, head_rows, bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: fallback draft head upload"; return false; }
+    I.extra += bytes;
+    I.sharded = false;
+    Impl* ip = &I;
+    auto fn = [ip](const int32_t*, int n, float* out, cudaStream_t cs) {
+        const int lane = ip->lane_of(cs);
+        const int L = lane < 0 ? 0 : lane;
+        cudaMemcpyAsync(out, ip->stage[(size_t) L], (size_t) n * (size_t) (ip->mask.size()) * 4, cudaMemcpyDeviceToDevice, cs);
+    };
+    std::vector<int32_t> empty_vocab;
+    if (!I.d[0]->bind_raw(fn, I.head, head_type, head_n_rows, empty_vocab, err)) return false;
+    for (size_t i = 1; i < I.d.size(); ++i)
+        if (!I.d[i]->clone_bind(*I.d[0], err)) return false;
+    for (auto& dr : I.d) dr->set_max_drafts(I.max_drafts);
+    return true;
+}
 bool Bridge::is_causal() const { return !p_->d.empty() && p_->d[0]->is_causal(); }
 bool Bridge::block_input_tap() const { return p_->block_input; }
 const std::vector<int>& Bridge::tap_layers() const { return p_->taps; }
@@ -197,7 +245,10 @@ bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& 
 bool Bridge::finish(int lane, int32_t* drafts, float* probs, std::string& err) { return p_->d[(size_t) lane]->draft_finish(drafts, probs, err); }
 void Bridge::reset(int lane) { p_->d[(size_t) lane]->reset(); }
 int64_t Bridge::ring_hi(int lane) const { return p_->d[(size_t) lane]->ring_hi(); }
-void Bridge::set_max_drafts(int n) { for (auto& d : p_->d) d->set_max_drafts(n); }
+void Bridge::set_max_drafts(int n) {
+    p_->max_drafts = n;
+    for (auto& d : p_->d) d->set_max_drafts(n);
+}
 double Bridge::ms_gpu(int lane) const { return p_->d[(size_t) lane]->ms_gpu; }
 long Bridge::rounds(int lane) const { return (long) p_->d[(size_t) lane]->rounds; }
 

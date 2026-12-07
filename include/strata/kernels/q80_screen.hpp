@@ -65,4 +65,15 @@ void q80_screen_topk_mapped(const void* screen, const void* head_weights, const 
 void q80_screen_argmax(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
                        int ncols, int k_cand, void* scratch, int32_t* out_tok, float* out_val, void* stream);
 
+/// Packs a split-layout Q8_0 (Q8S: int8_t wq_s[n_rows, n_in], uint16_t wd_s[n_rows, n_in / 32]) weight matrix
+/// into the 2-bit proxy buffer `screen` (sized by q80_screen_bytes).
+void q8s_screen_pack(const int8_t* wq_s, const uint16_t* wd_s, int n_in, int64_t n_rows, void* screen, void* stream);
+
+/// Two-stage screened top-K over `ncols` (1..8) contiguous Q8_1 activation columns against a split-layout Q8S head.
+/// Stage 2 evaluates the exact aligned Q8S dot product matching `q8s_gemv` 0-ULP and adds `tok_offset` in finalize
+/// so global token IDs `[tok_offset, tok_offset + n_rows)` tie-break cleanly to lower global ID.
+void q8s_screen_topk(const void* screen, const int8_t* wq_s, const uint16_t* wd_s, const void* x_q8_1, int n_in,
+                     int64_t n_rows, int ncols, int k, int k_cand, int32_t tok_offset, void* scratch, float* out_val,
+                     int32_t* out_tok, void* stream);
+
 }  // namespace strata::kernels

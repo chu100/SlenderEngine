@@ -102,35 +102,101 @@ template <typename T> T* ppalloc(size_t n) {
 #endif
 
 // a grid of at most 4096 blocks over n values, 256 threads each
-inline unsigned grid_for(size_t n) { return (unsigned) std::min<size_t>(4096, (n + 255) / 256); }
+inline unsigned grid_for(size_t n) { return (unsigned) (std::min<size_t>)(4096, (n + 255) / 256); }
 
-// the split Q8_0 layout (int8 rows, f16 scale per 32) to f16, d * q as ggml's dequantization to f16 rounds it
+// Vectorized split Q8_0 (int8 rows, f16 scale per 32) to f16: 4-byte uint32 reads + 1 scale load per 32-elem block
+// (shared via __shfl_sync across 8 lanes) + 2x __half2 stores. 0-ULP identical to scalar k_q8s_f16.
+static __global__ void __launch_bounds__(256)
+k_q8s_f16_v4(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, size_t n4, __half2* __restrict__ out2) {
+    const uint32_t* __restrict__ q4 = reinterpret_cast<const uint32_t*>(q);
+    for (size_t base = blockIdx.x * (size_t) blockDim.x; base < n4; base += (size_t) gridDim.x * blockDim.x) {
+        const size_t e4 = base + threadIdx.x;
+        const bool in = e4 < n4;
+        float sc = 0.0f;
+        if ((threadIdx.x & 7) == 0 && in) sc = __half2float(__ushort_as_half(d[e4 >> 3]));
+        sc = __shfl_sync(0xffffffffu, sc, threadIdx.x & ~7);
+        if (in) {
+            const uint32_t v = q4[e4];
+            const int8_t q0 = (int8_t) (v & 0xffu);
+            const int8_t q1 = (int8_t) ((v >> 8) & 0xffu);
+            const int8_t q2 = (int8_t) ((v >> 16) & 0xffu);
+            const int8_t q3 = (int8_t) ((v >> 24) & 0xffu);
+            out2[2 * e4] = __floats2half2_rn(sc * (float) q0, sc * (float) q1);
+            out2[2 * e4 + 1] = __floats2half2_rn(sc * (float) q2, sc * (float) q3);
+        }
+    }
+}
 static __global__ void k_q8s_f16(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, size_t n, __half* __restrict__ out) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
         out[e] = __float2half(__half2float(__ushort_as_half(d[e / 32])) * (float) q[e]);
 }
+inline void launch_q8s_f16(const int8_t* q, const uint16_t* d, size_t n, __half* out, cudaStream_t s) {
+    if ((n & 3u) == 0u && (((uintptr_t) q) & 3u) == 0u && (((uintptr_t) out) & 3u) == 0u) {
+        k_q8s_f16_v4<<<grid_for(n >> 2), 256, 0, s>>>(q, d, n >> 2, reinterpret_cast<__half2*>(out));
+    } else {
+        k_q8s_f16<<<grid_for(n), 256, 0, s>>>(q, d, n, out);
+    }
+}
 static __global__ void k_f32_f16(const float* __restrict__ x, size_t n, __half* __restrict__ y) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) y[e] = __float2half(x[e]);
+}
+static __global__ void k_f32_bf16(const float* __restrict__ x, size_t n, uint16_t* __restrict__ y) {
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) {
+        const unsigned u = __float_as_uint(x[e]);
+        const unsigned r = u + (0x7fffu + ((u >> 16) & 1u));
+        y[e] = (uint16_t) (r >> 16);
+    }
 }
 
 constexpr int PF_RING_STEPS = pf_ring_steps(NCARD);   // flags a set holds
 
-// out = f16(x) over n values (n even)
-static __global__ void k_pfr_pack(const float2* __restrict__ x, int n2, __half2* __restrict__ out, unsigned* err) {
+// out = f16(x) over n values (n even); optional sysfence for direct P2P stores
+static __global__ void k_pfr_pack(const float2* __restrict__ x, int n2, __half2* __restrict__ out, unsigned* err, int sysfence = 0) {
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) {
         const float2 v = x[e];
         if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);   // past fp16's range (or NaN)
         out[e] = __floats2half2_rn(v.x, v.y);
     }
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
+    if (sysfence) __threadfence_system();
+#endif
 }
-// out = f16(in + x) over n values (n even)
+// out = f16(in + x) over n values (n even); optional sysfence for direct P2P stores
 static __global__ void k_pfr_add(const __half2* __restrict__ in, const float2* __restrict__ x, int n2, __half2* __restrict__ out,
-                                 unsigned* err) {
+                                 unsigned* err, int sysfence = 0) {
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) {
         const float2 a = __half22float2(in[e]), b = x[e];
         const float2 v = make_float2(a.x + b.x, a.y + b.y);
         if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);
         out[e] = __floats2half2_rn(v.x, v.y);
+    }
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
+    if (sysfence) __threadfence_system();
+#endif
+}
+// out0 = out1 = f16(in0 + in1) for PIX-first 4-card prefill ring (fuses final add + PXB all-gather push).
+static __global__ void k_pfr_add_f16_dual(const __half2* __restrict__ in0, const __half2* __restrict__ in1, int n2,
+                                          __half2* __restrict__ out0, __half2* __restrict__ out1, unsigned* err) {
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) {
+        const float2 a = __half22float2(in0[e]), b = __half22float2(in1[e]);
+        const float2 v = make_float2(a.x + b.x, a.y + b.y);
+        if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);
+        const __half2 h = __floats2half2_rn(v.x, v.y);
+        out0[e] = h;
+        if (out1) out1[e] = h;
+    }
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
+    if (out1) __threadfence_system();
+#endif
+}
+// out = f32(f16(in0 + in1)) for PIX-first 4-card prefill ring own_out (HCSPLIT).
+static __global__ void k_pfr_add_f16_f32(const __half2* __restrict__ in0, const __half2* __restrict__ in1, int n2,
+                                         float2* __restrict__ out, unsigned* err) {
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n2; e += gridDim.x * blockDim.x) {
+        const float2 a = __half22float2(in0[e]), b = __half22float2(in1[e]);
+        const float2 v = make_float2(a.x + b.x, a.y + b.y);
+        if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(err, 2u);
+        out[e] = __half22float2(__floats2half2_rn(v.x, v.y));
     }
 }
 // FNX_HOSTRING: a finished part from this card's gather buffer to the next card's, both in host memory, copied by a kernel. A host-to-host
@@ -142,6 +208,37 @@ static __global__ void k_pfr_copy(const uint4* __restrict__ src, uint4* __restri
     if (sysfence) __threadfence_system();   // (the destination is the next card's memory)
 #endif
 }
+static __global__ void k_pfr_copy_u32(const unsigned* __restrict__ src, unsigned* __restrict__ dst, size_t n4, int sysfence = 0) {
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n4; e += (size_t) gridDim.x * blockDim.x) dst[e] = src[e];
+#if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
+    if (sysfence) __threadfence_system();
+#endif
+}
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+// Device-VRAM peer flag signal/wait (system-coherent release/acquire without requiring driver cross-GPU stream memops).
+static __global__ void __launch_bounds__(32) k_pf_signal_sys(unsigned* flag, unsigned seq) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(flag), "r"(seq) : "memory");
+    }
+}
+static __global__ void __launch_bounds__(32) k_pf_wait_sys(const unsigned* flag, unsigned seq, unsigned* err) {
+    if (threadIdx.x != 0) return;
+    const long long t0 = clock64();
+    for (;;) {
+        unsigned v;
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(flag) : "memory");
+        if ((int) (v - seq) >= 0) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        __nanosleep(32);
+#endif
+        if (clock64() - t0 > 120000000000LL) {
+            if (err) atomicOr(err, 1u);
+            break;
+        }
+    }
+}
+#endif
 // the direct gather's finishing add: f16(in + x) stored into every card's gathered rows (up to NCARD destinations, all host memory)
 struct PfGatherDst {
     __half2* p[NCARD];
@@ -162,19 +259,33 @@ static __global__ void k_pfr_add_gather(const __half2* __restrict__ in, const fl
 #endif
 }
 #if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
-// FNX_PF_PEER, small chunks (rows <= p.a2a_rows): the sum in ONE cross-card latency instead of the ring's NCARD hops of copy + flag + wait. Every card stores its f32 addends of the
-// chunk into slot [its number] of every other card's mailbox (device memory of the receiver), the last block to finish its stores raises the flag [its number] on
-// every other card; then every card waits for its NCARD - 1 flags and makes the whole sum itself, row by row in the ring's own order and roundings: part k of the rows
-// (rows [k C / n, (k + 1) C / n)) starts as f16(addend of card k), then card k + 1, k + 2, ... add their f32 addend to the f16 value and round to f16 again, so the result is
-// bit for bit what the ring (PACK, ADD, GADD, OUT) produces. A flag is the sum's number (a wait passes on >=); one flag word per sender is enough: a sender cannot be a
-// sum ahead of a set this card still reads (its next write to the same set follows this card's next sum).
-static __global__ void k_pfa_push(const float4* __restrict__ x, int n4, float4* const* __restrict__ peer_box, unsigned* const* __restrict__ peer_flag, unsigned* __restrict__ counter,
-                                  int g, unsigned seq, size_t set_off4, size_t slot4) {
-    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) {
-        const float4 v = x[e];
+// FNX_PF_PEER, small chunks (rows <= p.a2a_rows): vectorized FP16 uint4 (8x FP16 = 16 B, 2x less wire traffic)
+// push into every peer's device mailbox + single doorbell, then deterministic FP32 sum in fixed card order 0..NCARD-1
+// (zero local arrays -> STACK 0 / LOCAL 0).
+static __global__ void __launch_bounds__(256)
+k_pfa_push(const float4* __restrict__ x, int n8, uint4* const* __restrict__ peer_box, unsigned* const* __restrict__ peer_flag,
+           unsigned* __restrict__ counter, int g, unsigned seq, size_t set_off8, size_t slot8, unsigned* err) {
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n8; e += gridDim.x * blockDim.x) {
+        const float4 a = x[2 * e];
+        const float4 b = x[2 * e + 1];
+        if (!(fabsf(a.x) <= RING_MAX && fabsf(a.y) <= RING_MAX &&
+              fabsf(a.z) <= RING_MAX && fabsf(a.w) <= RING_MAX &&
+              fabsf(b.x) <= RING_MAX && fabsf(b.y) <= RING_MAX &&
+              fabsf(b.z) <= RING_MAX && fabsf(b.w) <= RING_MAX)) {
+            atomicOr(err, 2u);
+        }
+        const __half2 h0 = __floats2half2_rn(a.x, a.y);
+        const __half2 h1 = __floats2half2_rn(a.z, a.w);
+        const __half2 h2 = __floats2half2_rn(b.x, b.y);
+        const __half2 h3 = __floats2half2_rn(b.z, b.w);
+        uint4 pack;
+        pack.x = *reinterpret_cast<const unsigned*>(&h0);
+        pack.y = *reinterpret_cast<const unsigned*>(&h1);
+        pack.z = *reinterpret_cast<const unsigned*>(&h2);
+        pack.w = *reinterpret_cast<const unsigned*>(&h3);
 #pragma unroll
         for (int d = 0; d < NCARD; ++d)
-            if (d != g) peer_box[d][set_off4 + (size_t) g * slot4 + e] = v;
+            if (d != g) peer_box[d][set_off8 + (size_t) g * slot8 + e] = pack;
     }
     __threadfence_system();
     __syncthreads();
@@ -196,8 +307,9 @@ static __global__ void k_pfa_push(const float4* __restrict__ x, int n4, float4* 
         __threadfence_system();
     }
 }
-static __global__ void k_pfa_sum(float* __restrict__ x, int C, const float4* __restrict__ box, const unsigned* __restrict__ flag, int g, unsigned seq, size_t set_off4,
-                                 size_t slot4, unsigned* err) {
+static __global__ void __launch_bounds__(256)
+k_pfa_sum(float* __restrict__ x, int C, const uint4* __restrict__ box, const unsigned* __restrict__ flag, int g, unsigned seq,
+          size_t set_off8, size_t slot8, unsigned* err) {
     if (threadIdx.x < NCARD && (int) threadIdx.x != g) {
         const long long t0 = clock64();
         for (;;) {
@@ -218,40 +330,51 @@ static __global__ void k_pfa_sum(float* __restrict__ x, int C, const float4* __r
     }
     __syncthreads();
     __threadfence();
-    const int n4 = C * N / 4;
-    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) {
-        const int row = (e * 4) / N;
-        int k = 0;
-        while (k + 1 < NCARD && row >= (k + 1) * C / NCARD) ++k;   // the part this row is in
-        float4 a[NCARD];
+    const int n8 = C * (N / 8);
+    float4* x4 = reinterpret_cast<float4*>(x);
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n8; e += gridDim.x * blockDim.x) {
+        float2 s0 = make_float2(0.f, 0.f), s1 = make_float2(0.f, 0.f);
+        float2 s2 = make_float2(0.f, 0.f), s3 = make_float2(0.f, 0.f);
 #pragma unroll
         for (int c = 0; c < NCARD; ++c) {
-            if (c == g) a[c] = reinterpret_cast<const float4*>(x)[e];
-            else {
+            float2 w0, w1, w2, w3;
+            if (c == g) {
+                const float4 a = x4[2 * e];
+                const float4 b = x4[2 * e + 1];
+                w0 = __half22float2(__floats2half2_rn(a.x, a.y));
+                w1 = __half22float2(__floats2half2_rn(a.z, a.w));
+                w2 = __half22float2(__floats2half2_rn(b.x, b.y));
+                w3 = __half22float2(__floats2half2_rn(b.z, b.w));
+            } else {
+                const unsigned* src = reinterpret_cast<const unsigned*>(box + set_off8 + (size_t) c * slot8 + e);
+                uint4 pk;
 #if FNX_HIP
-                const volatile float* src = reinterpret_cast<const volatile float*>(box + set_off4 + (size_t) c * slot4 + e);
-                a[c] = make_float4(src[0], src[1], src[2], src[3]);
+                pk.x = *(const volatile unsigned*) (src + 0);
+                pk.y = *(const volatile unsigned*) (src + 1);
+                pk.z = *(const volatile unsigned*) (src + 2);
+                pk.w = *(const volatile unsigned*) (src + 3);
 #else
-                const float* src = reinterpret_cast<const float*>(box + set_off4 + (size_t) c * slot4 + e);
-                a[c] = make_float4(__ldcv(src + 0), __ldcv(src + 1), __ldcv(src + 2), __ldcv(src + 3));
+                pk.x = __ldcv(src + 0);
+                pk.y = __ldcv(src + 1);
+                pk.z = __ldcv(src + 2);
+                pk.w = __ldcv(src + 3);
 #endif
+                w0 = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
+                w1 = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
+                w2 = __half22float2(*reinterpret_cast<const __half2*>(&pk.z));
+                w3 = __half22float2(*reinterpret_cast<const __half2*>(&pk.w));
+            }
+            if (c == 0) {
+                s0 = w0; s1 = w1; s2 = w2; s3 = w3;
+            } else {
+                s0 = make_float2(s0.x + w0.x, s0.y + w0.y);
+                s1 = make_float2(s1.x + w1.x, s1.y + w1.y);
+                s2 = make_float2(s2.x + w2.x, s2.y + w2.y);
+                s3 = make_float2(s3.x + w3.x, s3.y + w3.y);
             }
         }
-        float r[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float acc = 0.f;
-#pragma unroll
-            for (int s = 0; s < NCARD; ++s) {
-                const int c = (k + s) % NCARD;
-                const float v = (j == 0 ? a[c].x : j == 1 ? a[c].y : j == 2 ? a[c].z : a[c].w);
-                const float t = s == 0 ? v : acc + v;
-                if (!(fabsf(t) <= RING_MAX)) atomicOr(err, 2u);
-                acc = __half2float(__float2half(t));
-            }
-            r[j] = acc;
-        }
-        reinterpret_cast<float4*>(x)[e] = make_float4(r[0], r[1], r[2], r[3]);
+        x4[2 * e] = make_float4(s0.x, s0.y, s1.x, s1.y);
+        x4[2 * e + 1] = make_float4(s2.x, s2.y, s3.x, s3.y);
     }
 }
 #endif
@@ -302,12 +425,84 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
     auto r0 = [&](int k) { return k * C / NCARD; };
     auto rows = [&](int k) { return r0(k + 1) - r0(k); };
     CUstream cs = (CUstream) s;
-    auto signal = [&](int step) {
-        cud(cuStreamWriteValue32(cs, (CUdeviceptr) (r.nflags + set * PF_RING_STEPS + step), seq, 0), "ring flag");
+    auto signal_to = [&](unsigned* dst_flags, int step) {
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (r.peer_flags) {
+            k_pf_signal_sys<<<1, 32, 0, s>>>(dst_flags + set * PF_RING_STEPS + step, seq);
+            return;
+        }
+#endif
+        cud(cuStreamWriteValue32(cs, (CUdeviceptr) (dst_flags + set * PF_RING_STEPS + step), seq, 0), "ring flag");
     };
-    auto wait = [&](int step) {
+    auto wait_at = [&](int step) {
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+        if (r.peer_flags) {
+            k_pf_wait_sys<<<1, 32, 0, s>>>(r.flags + set * PF_RING_STEPS + step, seq, err);
+            return;
+        }
+#endif
         cud(cuStreamWaitValue32(cs, (CUdeviceptr) (r.flags + set * PF_RING_STEPS + step), seq, CU_STREAM_WAIT_VALUE_GEQ), "ring wait");
     };
+#if FNX_NCARD == 4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (r.hier_pix && r.pix_peer >= 0 && r.pxb_peer >= 0 && r.far_peer >= 0) {
+        const int p = r.pix_peer, q = r.pxb_peer, f = r.far_peer;
+        const int my_q = (g + 1) % 4;
+        const int pxb_q = (q + 1) % 4;
+        const int pix_q = (p + 1) % 4;
+        const int far_q = (f + 1) % 4;
+        // Phase 1 (PIX RS): pack pix_q & far_q straight into PIX partner's in[0..1], wait, then add my_q locally and
+        // fuse pxb_q add+push straight into PXB partner's in[2].
+        if (rows(pix_q) > 0)
+            k_pfr_pack<<<grid_for((size_t) rows(pix_q) * N / 2), 256, 0, s>>>(
+                (const float2*) (x + (size_t) r0(pix_q) * N), rows(pix_q) * N / 2, (__half2*) r.pin[p][0][set], err, 1);
+        if (rows(far_q) > 0)
+            k_pfr_pack<<<grid_for((size_t) rows(far_q) * N / 2), 256, 0, s>>>(
+                (const float2*) (x + (size_t) r0(far_q) * N), rows(far_q) * N / 2, (__half2*) r.pin[p][1][set], err, 1);
+        signal_to(r.pflags[p], 0);
+        wait_at(0);
+        if (rows(my_q) > 0)
+            k_pfr_add<<<grid_for((size_t) rows(my_q) * N / 2), 256, 0, s>>>(
+                (const __half2*) r.in[0][set], (const float2*) (x + (size_t) r0(my_q) * N),
+                rows(my_q) * N / 2, (__half2*) (own_ag + (size_t) r0(my_q) * N), err, 0);
+        if (rows(pxb_q) > 0)
+            k_pfr_add<<<grid_for((size_t) rows(pxb_q) * N / 2), 256, 0, s>>>(
+                (const __half2*) r.in[1][set], (const float2*) (x + (size_t) r0(pxb_q) * N),
+                rows(pxb_q) * N / 2, (__half2*) r.pin[q][2][set], err, 1);
+        // Phase 2 (PXB RS): exchange single quarter (C/4) across PXB.
+        signal_to(r.pflags[q], 1);
+        wait_at(1);
+        if (own_out) {
+            if (rows(my_q) > 0)
+                k_pfr_add_f16_f32<<<grid_for((size_t) rows(my_q) * N / 2), 256, 0, s>>>(
+                    (const __half2*) (own_ag + (size_t) r0(my_q) * N), (const __half2*) r.in[2][set],
+                    rows(my_q) * N / 2, (float2*) (x + (size_t) r0(my_q) * N), err);
+            return;
+        }
+        // Fused final add + PXB all-gather push of my_q to PXB partner q.
+        if (rows(my_q) > 0)
+            k_pfr_add_f16_dual<<<grid_for((size_t) rows(my_q) * N / 2), 256, 0, s>>>(
+                (const __half2*) (own_ag + (size_t) r0(my_q) * N), (const __half2*) r.in[2][set],
+                rows(my_q) * N / 2, (__half2*) (own_ag + (size_t) r0(my_q) * N),
+                (__half2*) (r.pag[q][set] + (size_t) r0(my_q) * N), err);
+        signal_to(r.pflags[q], 2);
+        wait_at(2);
+        // Phase 3b (PIX AG): push my_q and pxb_q (2 quarters) over fast PIX to partner p.
+        if (rows(my_q) > 0)
+            k_pfr_copy<<<grid_for((size_t) rows(my_q) * N / 8), 256, 0, s>>>(
+                (const uint4*) (own_ag + (size_t) r0(my_q) * N), (uint4*) (r.pag[p][set] + (size_t) r0(my_q) * N),
+                (size_t) rows(my_q) * N / 8, 1);
+        if (rows(pxb_q) > 0)
+            k_pfr_copy<<<grid_for((size_t) rows(pxb_q) * N / 8), 256, 0, s>>>(
+                (const uint4*) (own_ag + (size_t) r0(pxb_q) * N), (uint4*) (r.pag[p][set] + (size_t) r0(pxb_q) * N),
+                (size_t) rows(pxb_q) * N / 8, 1);
+        signal_to(r.pflags[p], 3);
+        wait_at(3);
+        k_pfr_out<<<grid_for((size_t) C * N / 2), 256, 0, s>>>((const __half2*) own_ag, (float2*) x, C * N / 2);
+        return;
+    }
+#endif
+    auto signal = [&](int step) { signal_to(r.nflags, step); };
+    auto wait = [&](int step) { wait_at(step); };
     auto copy = [&](__half* dst, const __half* src, int nrows) {
         if (r.send_kernel) {   // FNX_PF_SEND=kernel or CUDA peer push: kernel copy with optional system fence
             if (nrows > 0)
@@ -407,13 +602,10 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
                 break;
             case PfRingOp::SIGNALA:
                 for (int d = 0; d < NCARD; ++d)
-                    if (d != g)
-                        cud(cuStreamWriteValue32(cs, (CUdeviceptr) (r.pflags[d] + set * PF_RING_STEPS + (NCARD - 1 + pf_gather_slot(NCARD, g, d))), seq, 0),
-                            "gather flag");
+                    if (d != g) signal_to(r.pflags[d], NCARD - 1 + pf_gather_slot(NCARD, g, d));
                 break;
             case PfRingOp::WAITA:
-                for (int j = 0; j < NCARD - 1; ++j)
-                    cud(cuStreamWaitValue32(cs, (CUdeviceptr) (r.flags + set * PF_RING_STEPS + NCARD - 1 + j), seq, CU_STREAM_WAIT_VALUE_GEQ), "gather wait");
+                for (int j = 0; j < NCARD - 1; ++j) wait_at(NCARD - 1 + j);
                 break;
             case PfRingOp::SIGNAL: signal(o.step); break;
             case PfRingOp::WAIT: wait(o.step); break;

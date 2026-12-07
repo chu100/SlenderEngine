@@ -1396,7 +1396,25 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     std::vector<uint8_t> rows;
     const void* head_ptr = nullptr;
     int64_t head_n_rows = 0;
-    if (vocab.empty()) {
+    bool shard_head = false;
+#if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
+    if (vocab.empty() && out->type == fnx::T_Q8_0 && fnx::env_int("FNX_DF2_SHARD_HEAD", 1) != 0) {
+        auto env_is = [](const char* k, const char* v) {
+            const char* s = std::getenv(k);
+            return s != nullptr && std::strcmp(s, v) == 0;
+        };
+        const bool peer_disabled = env_is("FNX_PEER", "0") || env_is("STRATA_NO_P2P", "1") ||
+                                   env_is("STRATA_PEER_NO_P2P", "1") || env_is("FNX_PEER_PROBE_FAIL", "1");
+        bool all_screens = !peer_disabled;
+        for (int c = 0; c < fnx::NCARD; ++c)
+            all_screens = all_screens && (m.cards[c].head_screen != nullptr && m.cards[c].out.s.q != nullptr);
+        shard_head = all_screens;
+    }
+#endif
+    if (shard_head) {
+        head_ptr = nullptr;
+        head_n_rows = m.vocab;
+    } else if (vocab.empty()) {
         head_ptr = out->data;
         head_n_rows = m.vocab;
     } else {
@@ -1421,7 +1439,8 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
         throw std::runtime_error(err);
     br.set_max_drafts((std::min)(a.K, fnx::df2::kDrafts));
     std::fprintf(stderr, "slenderengine: DFlash2 on card 0: N=%d, %lld draft tokens%s, max_drafts=%d, %d drafter(s), %.0f MiB of VRAM\n",
-                 br.n_embd(), (long long) br.n_draft_vocab(), br.head_screened() ? " (2-bit proxy screen)" : "",
+                 br.n_embd(), (long long) br.n_draft_vocab(),
+                 br.sharded_head() ? " (shared sharded Q8S 2-bit screen)" : (br.head_screened() ? " (2-bit proxy screen)" : ""),
                  (std::max)(1, (std::min)(a.K, fnx::df2::kDrafts)), br.lanes(), (double) br.vram_bytes() / 1048576.0);
 }
 

@@ -10,6 +10,9 @@
 #include "hip/selftest_policy.hpp"
 #include "selftest.hpp"
 #endif
+#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+#include "strata/kernels/q80_screen.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -1155,6 +1158,23 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
+#if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
+    if (store == nullptr && c.out.s.q != nullptr && strata::kernels::q80_screen_supported(N) &&
+        (env_int("FNX_HEAD_SCREEN", 1) != 0 || env_int("FNX_DF2_SHARD_HEAD", 1) != 0)) {
+        const int64_t n_rows = (int64_t) (c.v1 - c.v0);
+        const size_t sb = strata::kernels::q80_screen_bytes(N, n_rows);
+        void* sp = nullptr;
+        if (cudaMalloc(&sp, sb) == cudaSuccess && sp != nullptr) {
+            strata::kernels::q8s_screen_pack(c.out.s.q, c.out.s.d, N, n_rows, sp, nullptr);
+            ck(cudaDeviceSynchronize(), "q8s_screen_pack");
+            c.head_screen = sp;
+            c.head_screen_bytes = sb;
+            c.bytes += sb;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     st.done(NL);
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
         const size_t before = c.bytes;
@@ -2266,11 +2286,12 @@ struct Img {
 };
 template <typename F>
 void card_fields(CardW& c, F f) {
-    f(c.vmap), f(c.head_norm), f(c.head_down), f(c.head_up), f(c.out), f(c.ple_key), f(c.ple_value), f(c.ple_norm_key),
-        f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
+    f(c.vmap), f(c.head_norm), f(c.head_down), f(c.head_up), f(c.out), f(c.head_screen), f(c.head_screen_bytes),
+        f(c.ple_key), f(c.ple_value), f(c.ple_norm_key), f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv),
+        f(c.bytes), f(c.host_bytes);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
-static_assert(sizeof(CardW) == (FNX_QWEN4 ? 864 : 896), "CardW changed: put what load_card stores in card_fields, then update this size");
+static_assert(sizeof(CardW) == (FNX_QWEN4 ? 880 : 912), "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

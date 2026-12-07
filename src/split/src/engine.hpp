@@ -360,6 +360,15 @@ private:
     } rows_pending_;
     // DFlash2 state
     df2::Bridge* df2_ = nullptr;
+    bool df2_shard_head_ = false;
+    bool head_screen_on_ = false;
+    int head_screen_k_ = 128;
+    mutable bool head_logits_dirty_ = false;
+    mutable int head_logits_T_ = 0;
+    void materialize_head_logits(int T) const;
+    bool is_2x2_pix_ = false;
+    int pix_peer_[4] = {-1, -1, -1, -1};
+    int pxb_peer_[4] = {-1, -1, -1, -1};
     std::vector<int> df2_slot_;      // layer -> tap slot, -1 none
     float* df2_tapw_ = nullptr;      // the drafter's card: [MAXT][kTaps][N], the last window's taps
     struct Df2Lane {
@@ -412,7 +421,7 @@ private:
                    const Penalties::Row* pen = nullptr, bool cands = false);
     std::vector<int> draft_index_;   // token -> its index in the draft vocabulary, -1 if not in it (mtp_attach)
     // pieces of a layer, for the main layers and the draft layer
-    void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
+    void dense(const DW& W, const void* y, float* out, CardBuf& b, int T) const;
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
     void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);

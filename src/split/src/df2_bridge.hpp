@@ -34,6 +34,14 @@ public:
     // embed(tok, out): the token's embedding row (N floats), host side. Everything is allocated here, before the engine sizes its K/V pool
     bool load(const std::string& pack, int device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
               int head_type, std::function<void(int, float*)> embed, std::string& err, int64_t head_n_rows = 0);
+    // Bind an external multi-card sharded head callback (when load() was called with head_rows == nullptr).
+    using ExternalHeadFn = std::function<void(const void* x_q8_1, int ncols, int topk, float* out_val, int32_t* out_tok, void* stream)>;
+    void set_external_head(ExternalHeadFn head_fn, std::function<void()> pre_launch = nullptr,
+                           std::function<void()> post_finish = nullptr);
+    // Fallback if runtime P2P probe fails after load() deferred the head: upload full head on card 0 and bind_raw().
+    bool fallback_load_head(const void* head_rows, size_t row_bytes, int head_type, int64_t head_n_rows, std::string& err);
+    bool sharded_head() const;
+    int max_drafts() const;
     int device() const;
     int lanes() const;
     int n_embd() const;
