@@ -121,6 +121,8 @@ public:
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
+    /// Underlying cuBLAS handle (opaque `cublasHandle_t`) on CUDA builds; nullptr on HIP / non-CUDA builds.
+    void* cublas_handle() const;
 
 private:
     void* handle_ = nullptr;

@@ -85,6 +85,7 @@ tls.install()       # #3722: image URLs and tool servers over HTTPS are checked 
 from strata_control import hipblaslt_tuning  # noqa: E402
 from strata_control import vision_reader  # noqa: E402
 from serve.ds_pictures import PICTURE_FORMATS, DsPictures  # noqa: E402
+from serve.inproc_pictures import InProcPictures  # noqa: E402
 from strata_control import draft_layer  # noqa: E402
 from strata_control import drafting  # noqa: E402
 from strata_control import vram_fit  # noqa: E402
@@ -3872,7 +3873,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # hand) advertised images and then refused every picture ("this engine was started without --vision").  The section
     # says images are wanted: start the engine with them, and keep the encoder's VRAM free as setup does for a GPU encoder
     # (only when the config has no reserve of its own).
-    if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
+    if isinstance(cfg.get("vision"), dict) and not cfg.get("no_mmproj") and "--no-mmproj" not in args and \
+            "--no-vision" not in args and "--vision" not in args:
         args.append("--vision")
         note = "added --vision"
         if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
@@ -3880,6 +3882,50 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             note += " and --vram-reserve-mib 700"
         print(f'[server] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
               "--vision to write them)", flush=True)
+    if cfg.get("no_mmproj"):
+        cleaned = []
+        skip_next = False
+        for tok_arg in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok_arg == "--mmproj":
+                skip_next = True
+                continue
+            if tok_arg == "--vision":
+                continue
+            cleaned.append(tok_arg)
+        args = cleaned
+        if "--no-mmproj" not in args:
+            args.append("--no-mmproj")
+    elif cfg.get("mmproj"):
+        mm_val = str(cfg["mmproj"])
+        if "--mmproj" in args:
+            idx = args.index("--mmproj")
+            if idx + 1 < len(args):
+                args[idx + 1] = mm_val
+            else:
+                args.append(mm_val)
+        else:
+            args += ["--mmproj", mm_val]
+    raw_lora = cfg.get("lora")
+    if raw_lora:
+        lora_items = [raw_lora] if isinstance(raw_lora, (str, dict)) else list(raw_lora) if isinstance(raw_lora, list) else []
+        existing_loras = {args[i + 1] for i in range(len(args) - 1) if args[i] == "--lora"}
+        for item in lora_items:
+            if isinstance(item, dict):
+                p = str(item.get("path") or item.get("file") or "").strip()
+                if not p:
+                    continue
+                sc = item.get("scale")
+                spec = f"{p}:{sc}" if sc is not None else p
+            else:
+                spec = str(item).strip()
+                if not spec:
+                    continue
+            if spec not in existing_loras:
+                args += ["--lora", spec]
+                existing_loras.add(spec)
     if layer_split_of(cfg) and "--layer-split" not in args:
         args += ["--layer-split", layer_split_value(cfg)]
     # opt-in: an auto split runs on the first card alone when it holds every profiled expert and the KV
@@ -4850,6 +4896,12 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.vision_inproc = vision if getattr(vision, "is_inproc", False) else None
+        self._vision_cfg = None
+        if self.vision is None and (getattr(engine, "info", {}) or {}).get("vision") == "inproc":
+            self.vision = self.vision_inproc = InProcPictures.from_config(
+                None, engine_info=getattr(engine, "info", None)
+            )
         import serve.frontend as _frontend
         _frontend.use_template_efforts(template)
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
@@ -5263,7 +5315,8 @@ class Service:
         and its VRAM goes back, so the free-VRAM check does not count this server's own encoder as "another program" and refuse every load after
         it, and the load that follows starts it again together with the engine (#4352). True when an encoder was stopped."""
         vision = self.vision
-        if vision is None or not hasattr(vision, "alive") or not hasattr(vision, "unload") or self.loaded():
+        if (vision is None or getattr(vision, "is_inproc", False) or isinstance(vision, DsPictures)
+                or not hasattr(vision, "alive") or not hasattr(vision, "unload") or self.loaded()):
             return False
         try:
             if not vision.alive():
@@ -5508,6 +5561,14 @@ class Service:
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
         print("[server] the engine is running again", flush=True)
+        if (self.vision is None and self.family != "deepseek41"
+                and (getattr(self.engine, "info", {}) or {}).get("vision") == "inproc"):
+            self.vision = self.vision_inproc = InProcPictures.from_config(
+                getattr(self, "_vision_cfg", None),
+                engine_info=getattr(self.engine, "info", None),
+                family=self.family or self.model_arch,
+            )
+            print("[server] pictures: on (in-process vision encoder; 0 MiB VRAM at rest)", flush=True)
         if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
             images_api.restore_session(self)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # #533: the reserve asked for last
@@ -5982,6 +6043,7 @@ class Service:
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             "requested": getattr(self, "requested_slots", max(1, int(getattr(self.engine, "batch", 0) or 0)))},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
+            "images": images,
             "vision": {"enabled": images, "available": images, "error": None},
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
             "activity": {"requests": totals["requests"] + running,
@@ -6130,8 +6192,11 @@ class Service:
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
+        self.embeddings.cleanup = None
         images = images_of(messages)
         ds_pics = False                                  # DeepSeek pictures (the engine's own tower): the file is already written
+        inproc_pics = False                              # In-process CUDA vision (Qwen4 / Gemma 4): raw image paths on GENI
+        extra_vis_tokens = 0
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
@@ -6156,6 +6221,16 @@ class Service:
                 self.embeddings.path = ds_file
                 self.embeddings.keys = None
                 images, ds_pics = [], True
+            elif isinstance(self.vision, InProcPictures):
+                # In-process CUDA vision encoder (Qwen4 / Gemma 4): write normalized per-request temp image file(s),
+                # keep 1 placeholder token per image (expanded by the engine), and track cleanup callback.
+                ids, media_spec, img_keys, extra_vis_tokens, vis_cleanup = self.vision.build(
+                    ids, images, tok=self.tok, family=self.family or self.model_arch, cancel=cancel
+                )
+                self.embeddings.path = media_spec
+                self.embeddings.keys = img_keys
+                self.embeddings.cleanup = vis_cleanup
+                images, inproc_pics = [], True
         if images:
             pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
             start = self.tok.encode(VISION_START, parse_special=True)[0]
@@ -6193,32 +6268,37 @@ class Service:
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
+                self.drop_embeddings()
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
             # a failed restart leaves max_context 0: check against the last known context, so the request reaches
             # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
             ctx = getattr(self.engine, "known_ctx", 0)
             if ctx <= 0:
+                self.drop_embeddings()
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-        room = ctx - CTX_SLACK - len(ids)
+        effective_prompt_len = len(ids) + extra_vis_tokens
+        room = ctx - CTX_SLACK - effective_prompt_len
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
                 # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
                 # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
                 self.forget_prompt(encoded_ids)
+                self.drop_embeddings()
                 raise ContextOverflow("request exceeds the context window: "
-                                      f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
-                                      f"({ctx}); requests are never truncated", prompt=len(ids), context=ctx)
+                                      f"prompt ({effective_prompt_len} tokens) leaves no room to answer in the context "
+                                      f"({ctx}); requests are never truncated", prompt=effective_prompt_len, context=ctx)
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
                 self.forget_prompt(encoded_ids)
+                self.drop_embeddings()
                 raise ContextOverflow("request exceeds the context window: "
-                                      f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
+                                      f"prompt ({effective_prompt_len} tokens) + max tokens ({max_new}) exceeds the context "
                                       f"({ctx}); requests are never truncated. Send a smaller "
                                       f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
                                       "model's strata-<model>.json to shorten it to the room left (#545)",
-                                      prompt=len(ids), context=ctx, max_new=max_new)
-            print(f"[server] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
+                                      prompt=effective_prompt_len, context=ctx, max_new=max_new)
+            print(f"[server] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({effective_prompt_len} tokens) leaves that much "
                   f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
             max_new = max(1, room)          # a shorter completion beats a 400 (the default)
         if images:
@@ -6232,14 +6312,15 @@ class Service:
             # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
             write_temporary(combined, [p for p, _ in encoded])
-        if self.family == "deepseek41" and req is not None and req.get("strata_prefix") is None and not images and not ds_pics:
+        has_pics = bool(images) or ds_pics or inproc_pics
+        if self.family == "deepseek41" and req is not None and req.get("strata_prefix") is None and not has_pics:
             lead = self.deepseek_shared_start(messages)
             if lead:
                 req["strata_prefix"] = {"messages": lead}
         if req is not None and req.get("strata_prefix") is not None:
-            req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images) or ds_pics)
+            req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, has_pics)
         if req is not None:
-            self.set_restore_points(req, ids, bool(images) or ds_pics)
+            self.set_restore_points(req, ids, has_pics)
         return ids, thinking, max_new
 
     def deepseek_turn_ids(self):
@@ -6367,8 +6448,12 @@ class Service:
         """Delete the combined image file prepare() wrote when no run() took it over (a run deletes its own as it
         ends): a request can end before its answer starts - its client gone, anything raised after prepare() - and
         then nothing else would.  The handler calls this when a request is done."""
+        cleanup, self.embeddings.cleanup = getattr(self.embeddings, "cleanup", None), None
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
-        if path is not None:
+        self.embeddings.keys = None
+        if cleanup is not None:
+            cleanup()
+        elif path is not None:
             Path(path).unlink(missing_ok=True)
 
     def _note(self, n, evs, st=None, rate=None):
@@ -6505,6 +6590,7 @@ class Service:
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
+        emb_cleanup, self.embeddings.cleanup = getattr(self.embeddings, "cleanup", None), None
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
@@ -6977,7 +7063,9 @@ class Service:
                 event = {"stop": "finished", "length": "finished", "cancel": "cancelled",
                          "disconnect": "disconnected", "timeout": "timeout", "error": "error"}.get(finish, "error")
                 self._terminal_event_locked(request_id, event, finish)
-            if emb:
+            if emb_cleanup is not None:
+                emb_cleanup()
+            elif emb:
                 Path(emb).unlink(missing_ok=True)
         for ev in cut(parser.finish(finish)):
             yield "event", ev
@@ -10176,19 +10264,62 @@ _ON_DEMAND_NOT_WITH = ("--kv-grow", "--batch", "--slots", "--peer-device", "--ex
                        "--expert-cache-device3")
 
 
+def has_live_external_vision(cfg: dict) -> bool:
+    """True only when `cfg["vision"]["exe"]` explicitly names an existing external `strata-vision` binary on disk
+    and in-process vision (`--mmproj`, `--no-mmproj`, `--no-vision`, Gemma 4, DeepSeek) is not overriding it."""
+    if not isinstance(cfg, dict) or cfg.get("no_mmproj") or cfg.get("mmproj"):
+        return False
+    if (cfg.get("arch") or "") in ("gemma4", "deepseek41"):
+        return False
+    args = [str(a) for a in (cfg.get("args") or [])]
+    if any(a in ("--mmproj", "--no-mmproj", "--no-vision") for a in args):
+        return False
+    vis = cfg.get("vision")
+    if not isinstance(vis, dict) or not vis.get("exe"):
+        return False
+    exe = str(vis["exe"])
+    if engine_component.is_reference(exe):
+        try:
+            exe = engine_component.expand(exe, cfg)
+        except Exception:  # noqa: BLE001
+            return False
+    elif not os.path.isabs(exe):
+        exe = os.path.abspath(os.path.join(cfg.get("cwd") or ".", exe))
+    return os.path.isfile(exe)
+
+
+def should_use_inproc_vision(cfg: dict, engine=None, ext_vision: bool = False) -> bool:
+    """True when the server should handle images via `InProcPictures` (no external `strata-vision` subprocess)."""
+    if ext_vision or not isinstance(cfg, dict):
+        return False
+    if (cfg.get("arch") or "") == "deepseek41":
+        return False
+    args = [str(a) for a in (cfg.get("args") or [])]
+    if cfg.get("no_mmproj") or "--no-mmproj" in args or "--no-vision" in args:
+        return False
+    info = getattr(engine, "info", None) or {}
+    if info.get("vision") == "inproc":
+        return True
+    return bool(cfg.get("mmproj")) or "--mmproj" in args or "--vision" in args
+
+
 def vision_on_demand_by_default(cfg: dict) -> bool:
     """True when this config's GPU reader should start on demand without the config saying so: a GPU reader (vision.gpu) of the NVIDIA
     kind (or AMD's, with its CPU reader) on one GPU, no batch slots, no --kv-grow, no helper caches, and nothing in the vision section that says otherwise.  Not DeepSeek
-    (its own tower), not Intel or a Mac (not measured there), not a reader pinned to another card (vision.cuda_device)."""
+    (its own tower), not Gemma 4 / in-process vision, not Intel or a Mac (not measured there), not a reader pinned to another card (vision.cuda_device)."""
     vis = cfg.get("vision")
     if not VISION_ON_DEMAND_BY_DEFAULT or not isinstance(vis, dict) or vis.get("gpu") is not True or "elastic" in vis:
+        return False
+    if cfg.get("no_mmproj") or cfg.get("mmproj"):
         return False
     if vis.get("cuda_device") is not None or sys.platform == "darwin":
         return False
     backend = cfg.get("backend")
-    if (cfg.get("arch") or "") == "deepseek41" or backend not in (None, "cuda", "hip"):
+    if (cfg.get("arch") or "") in ("deepseek41", "gemma4") or backend not in (None, "cuda", "hip"):
         return False
     args = [str(a) for a in (cfg.get("args") or [])]
+    if any(a in ("--mmproj", "--no-mmproj", "--no-vision") for a in args):
+        return False
     if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
         return False
     name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
@@ -10372,6 +10503,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt in to low-rate engine decode-window samples for /v1/telemetry")
     ap.add_argument("--offline", action="store_true",
                     help="do not fetch remote image URLs or start MCP/tool subprocesses")
+    ap.add_argument("--mmproj", default=None, metavar="PATH",
+                    help="vision projector GGUF (or directory) for the engine's in-process vision encoder")
+    ap.add_argument("--no-mmproj", action="store_true",
+                    help="disable vision / mmproj auto-discovery on this launch")
+    ap.add_argument("--lora", action="append", default=[], metavar="FILE[:SCALE]",
+                    help="load a GGUF LoRA adapter (repeatable; optional :SCALE suffix, default 1.0; "
+                         "also \"lora\" in the config as a string or list)")
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
                                   "(\"0,2\"; also \"gpu\" in the config)")
     ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
@@ -10508,6 +10646,24 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                               "prefill_gpu": int(pair[0]), "decode_gpu": int(pair[1])}
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+    if a.mmproj and a.no_mmproj:
+        ap.error("--mmproj and --no-mmproj cannot be used together")
+    if a.mmproj:
+        cfg["mmproj"] = os.path.abspath(a.mmproj)
+    if a.no_mmproj:
+        cfg["no_mmproj"] = True
+        cfg.pop("mmproj", None)
+        cfg.pop("vision", None)
+    if a.lora:
+        existing_lora = cfg.get("lora")
+        if isinstance(existing_lora, str):
+            merged_loras = [existing_lora]
+        elif isinstance(existing_lora, list):
+            merged_loras = list(existing_lora)
+        else:
+            merged_loras = []
+        merged_loras.extend(a.lora)
+        cfg["lora"] = merged_loras
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     supplied_args = argv if argv is not None else sys.argv[1:]
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or \
@@ -10574,10 +10730,30 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if blocked:
             ap.error("--offline cannot be strict for this profile: " + "; ".join(blocked))
     lazy = False
+    ext_vision = False
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
-        cfg = apply_vision_defaults(with_component_engine(cfg))
+        cfg = with_component_engine(cfg)
+        ext_vision = has_live_external_vision(cfg)
+        if ext_vision:
+            cfg = apply_vision_defaults(cfg)
+        elif isinstance(cfg.get("vision"), dict):
+            # Legacy "vision" block without a live external `strata-vision` binary (or overridden by --mmproj / Gemma 4):
+            # forward its mmproj path to the in-process encoder instead of spawning a missing subprocess or reserving 2 GiB.
+            v_mm = cfg["vision"].get("mmproj")
+            if isinstance(v_mm, str) and v_mm and not cfg.get("mmproj") and not cfg.get("no_mmproj") and \
+                    "--mmproj" not in (cfg.get("args") or []) and "--no-mmproj" not in (cfg.get("args") or []) and \
+                    "--no-vision" not in (cfg.get("args") or []):
+                v_model = cfg["vision"].get("model") or ""
+                if not os.path.isabs(v_mm) and v_mm != "auto":
+                    v_mm = os.path.abspath(os.path.join(cfg.get("cwd") or ".", v_mm))
+                if isinstance(v_model, str) and v_model and not os.path.isabs(v_model):
+                    v_model = os.path.abspath(os.path.join(cfg.get("cwd") or ".", v_model))
+                resolved_mm = Vision.resolve_mmproj(v_mm, v_model)
+                if resolved_mm and os.path.exists(resolved_mm):
+                    cfg = {**cfg, "mmproj": resolved_mm}
+            cfg = {k: v for k, v in cfg.items() if k != "vision"}
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
@@ -10590,7 +10766,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         lazy = a.lazy or cfg.get("lazy_load") is True
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
-        if cfg.get("vision"):
+        if ext_vision and cfg.get("vision"):
             elastic = cfg["vision"].get("elastic") is True
             print("the vision encoder starts with the first picture (elastic) ..." if elastic else
                   "loading the vision encoder ..." if not lazy else
@@ -10683,11 +10859,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if swapped:
             print("[server] this pack's chat template spells the tool-call block differently from the V4.1 model's; "
                   "using the V4.1 template so tool calls come back as real calls", flush=True)
+    if a.engine == "strata" and vision is None and (cfg.get("arch") or "") != "deepseek41" and \
+            should_use_inproc_vision(cfg, engine, ext_vision=ext_vision):
+        vision = InProcPictures.from_config(cfg, engine_info=getattr(engine, "info", None), family=cfg.get("arch"))
+        print("[server] pictures: on (in-process vision encoder; 0 MiB VRAM at rest)", flush=True)
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     svc.launch_attestation = launch_attestation
+    svc._vision_cfg = cfg if a.engine == "strata" else None
     if (cfg.get("arch") or "") == "deepseek41" and vision is None and a.engine == "strata":
         # DeepSeek-V4.1 reads pictures with the engine's own tower (--vision on, the default): no separate reader process.
         # `--vision off` in the config's args, or a pack without a tower, leaves svc.vision None: pictures are refused with the 400 as before.
@@ -10949,7 +11130,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.start_vision_idle()
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
     print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
-          f"context {engine.max_context} tokens{', images on' if vision else ''}"
+          f"context {engine.max_context} tokens{', images on' if svc.vision else ''}"
           f"{', API key required' if svc.api_key else ''})", flush=True)
     print(f"       open http://{here}:{bound_port}/ in a browser to chat; close this window to stop the model", flush=True)
     if a.host not in ("127.0.0.1", "localhost", "::1"):
@@ -11015,7 +11196,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 print(f"[server] drain deadline expired; cancelling {cancelled} owned request(s) ...", flush=True)
                 svc.wait_for_drain(5)
                 drained = False
-        closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+        vision_closer = None
+        if svc.vision is not None:
+            vision_closer = getattr(svc.vision, "shutdown", None) or getattr(svc.vision, "close", None)
+        closers = [httpd.shutdown, getattr(engine, "close", None), vision_closer,
                    hub.close if hub is not None else None, svc.parker.close if svc.parker is not None else None]
         try:
             for close in filter(None, closers):

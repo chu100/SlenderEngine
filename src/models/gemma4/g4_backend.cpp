@@ -20,6 +20,9 @@
 #include "strata/runtime/driver.hpp"
 #include "strata/runtime/gguf_eos.hpp"
 #include "strata/runtime/serve.hpp"
+#if defined(STRATA_G4_HAVE_VISION)
+#include "strata/vision/mmproj.hpp"
+#endif
 
 #include "g4_api.hpp"
 #include "g4_common.hpp"
@@ -71,25 +74,27 @@ struct Cli {
     std::string cli_emb;             // --emb <path> (.sve file in plain --tokens mode)
 };
 
-std::string find_sibling_mmproj(const std::string& model_path) {
-    if (model_path.empty()) return {};
-    std::error_code ec;
-    const std::filesystem::path mp(model_path);
-    const std::filesystem::path dir = std::filesystem::is_directory(mp, ec) ? mp : mp.parent_path();
-    if (dir.empty()) return {};
-    static const char* const kNames[] = {
-        "mmproj-F16.gguf",
-        "mmproj-BF16.gguf",
-        "mmproj-f16.gguf",
-        "mmproj-bf16.gguf",
-        "mmproj-model-f16.gguf",
-        "mmproj.gguf",
-    };
-    for (const char* name : kNames) {
-        const std::filesystem::path cand = dir / name;
-        if (std::filesystem::is_regular_file(cand, ec)) return cand.string();
+std::string resolve_g4_mmproj(const std::string& explicit_path, const std::string& model_path, std::string* diag_err) {
+#if defined(STRATA_G4_HAVE_VISION)
+    std::vector<std::string> search_dirs;
+    if (!model_path.empty()) {
+        std::error_code ec;
+        const std::filesystem::path mp(model_path);
+        const std::filesystem::path dir = std::filesystem::is_directory(mp, ec) ? mp : mp.parent_path();
+        if (!dir.empty()) {
+            search_dirs.push_back(dir.string());
+            const std::filesystem::path parent = dir.parent_path();
+            if (!parent.empty() && parent != dir) search_dirs.push_back(parent.string());
+        }
     }
+    return strata::vision::resolve_mmproj_path(explicit_path, search_dirs, strata::vision::ProjectorKind::Gemma4V, 0,
+                                               diag_err);
+#else
+    (void) explicit_path;
+    (void) model_path;
+    if (diag_err) diag_err->clear();
     return {};
+#endif
 }
 
 std::string arg(int argc, char** argv, const char* name) {
@@ -186,22 +191,25 @@ Cli parse(int argc, char** argv) {
         } else if (a == "--mmproj" && i + 1 < argc) {
             c.mmproj_path = argv[++i];
             c.vision = true;
+            c.no_vision = false;
         } else if (a == "--vision") {
             c.vision = true;
+            c.no_vision = false;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 const std::string cand = argv[i + 1];
                 std::error_code ec;
                 const bool looks_gguf = cand.size() >= 5 && cand.compare(cand.size() - 5, 5, ".gguf") == 0;
-                if (looks_gguf || std::filesystem::is_regular_file(cand, ec)) {
+                if (looks_gguf || std::filesystem::is_regular_file(cand, ec) ||
+                    std::filesystem::is_directory(cand, ec)) {
                     c.mmproj_path = cand;
                     ++i;
                 }
             }
-        } else if (a == "--no-vision") {
+        } else if (a == "--no-vision" || a == "--no-mmproj") {
             c.no_vision = true;
             c.vision = false;
             c.mmproj_path.clear();
-        } else if (a == "--vision-budget" && i + 1 < argc) {
+        } else if ((a == "--vision-budget" || a == "--vision-max-tokens") && i + 1 < argc) {
             c.vision_budget = std::atoi(argv[++i]);
         } else if (a == "--image" && i + 1 < argc) {
             c.cli_images.push_back(argv[++i]);
@@ -211,10 +219,18 @@ Cli parse(int argc, char** argv) {
             c.vision = true;
         }
     }
-    if (!c.no_vision && c.mmproj_path.empty() && (c.vision || !c.cli_images.empty())) {
-        c.mmproj_path = find_sibling_mmproj(c.model);
-        if (!c.mmproj_path.empty()) {
-            std::fprintf(stderr, "g4: auto-discovered mmproj: %s\n", c.mmproj_path.c_str());
+    if (!c.no_vision) {
+        const bool had_explicit = !c.mmproj_path.empty();
+        std::string diag;
+        const std::string resolved = resolve_g4_mmproj(c.mmproj_path, c.model, &diag);
+        if (!resolved.empty()) {
+            if (!had_explicit || resolved != c.mmproj_path) {
+                std::fprintf(stderr, "g4: auto-discovered mmproj: %s\n", resolved.c_str());
+            }
+            c.mmproj_path = resolved;
+            c.vision = true;
+        } else if (!diag.empty() && (had_explicit || c.vision || !c.cli_images.empty())) {
+            std::fprintf(stderr, "g4: mmproj discovery note: %s\n", diag.c_str());
         }
     }
     c.kv = strata::runtime::kv_name_for(c.kv);
@@ -225,18 +241,24 @@ std::vector<std::string> split_media_paths(const std::string& path) {
     std::vector<std::string> out;
     if (path.empty()) return out;
     std::error_code ec;
-    if (std::filesystem::is_regular_file(path, ec) || path.find(';') == std::string::npos) {
+    if (std::filesystem::is_regular_file(path, ec)) {
+        out.push_back(path);
+        return out;
+    }
+    const char delim = (path.find('|') != std::string::npos) ? '|' : ';';
+    if (path.find(delim) == std::string::npos) {
         out.push_back(path);
         return out;
     }
     size_t start = 0;
     while (start <= path.size()) {
-        const size_t sep = path.find(';', start);
+        const size_t sep = path.find(delim, start);
         const std::string part = (sep == std::string::npos) ? path.substr(start) : path.substr(start, sep - start);
         if (!part.empty()) out.push_back(part);
         if (sep == std::string::npos) break;
         start = sep + 1;
     }
+    if (out.empty()) out.push_back(path);
     return out;
 }
 
@@ -567,6 +589,11 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     }
     std::vector<std::string> cli_media = c.cli_images;
     if (cli_media.empty() && !c.cli_emb.empty()) cli_media.push_back(c.cli_emb);
+    if (strata::runtime::has_flag(req.argc, req.argv, "--serve") &&
+        strata::models::gemma4::g4_has_vision_encoder(e)) {
+        std::printf("INFO vision=inproc\n");
+        std::fflush(stdout);
+    }
     return std::make_unique<G4Backend>(e, c.ctx, c.draft_n, c.draft_pmin, std::move(eos_ids), std::move(cli_media));
 }
 

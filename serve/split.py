@@ -107,6 +107,22 @@ def check_cfg(cfg: dict, spec: dict) -> None:
                                    "file is made from it")
     if cfg.get("batch") or cfg.get("parallel"):
         raise SplitConfigError('"split_serve" does not run parallel requests ("parallel"/"batch"): remove it')
+    def _lora_args(alist: list[str]) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        i = 0
+        while i < len(alist):
+            if alist[i] == "--lora" and i + 1 < len(alist):
+                out.append(("--lora", alist[i + 1]))
+                i += 2
+            elif alist[i] == "--lora-scaled" and i + 2 < len(alist):
+                out.append(("--lora-scaled", f"{alist[i + 1]}:{alist[i + 2]}"))
+                i += 3
+            else:
+                i += 1
+        return out
+    if _lora_args(spec["prefill_args"]) != _lora_args(spec["decode_args"]):
+        raise SplitConfigError('"split_serve": --lora / --lora-scaled must match between prefill_args and decode_args '
+                               '(set top-level "lora" in the config so both engines load the same adapters)')
 
 
 def _suffixed(path, tag: str):

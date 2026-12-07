@@ -716,6 +716,14 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
+void* Gemm::cublas_handle() const {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(__APPLE__)
+    return nullptr;
+#else
+    return handle_;
+#endif
+}
+
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes) {
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;

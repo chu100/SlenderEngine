@@ -908,6 +908,10 @@ bool G4PrefillWorkspace::warm_handles(void* compute_stream, void* copy_stream, s
     return ensure_handles(compute_stream, copy_stream, nullptr, 0, nullptr, 0, false, err);
 }
 
+void* G4PrefillWorkspace::cublas_handle() const {
+    return gemm_ ? gemm_->cublas_handle() : nullptr;
+}
+
 bool G4PrefillWorkspace::ensure_handles(void* compute_stream, void* copy_stream,
                                         uint16_t* dequant_scratch, int64_t dequant_elems,
                                         void* cublas_ws, size_t ws_bytes,

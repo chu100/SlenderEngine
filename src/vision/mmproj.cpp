@@ -2,10 +2,13 @@
 #include "strata/vision/mmproj.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <set>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -457,6 +460,138 @@ const TensorRef* Mmproj::need_float(const std::string& name, int64_t elems, std:
         return nullptr;
     }
     return t;
+}
+
+namespace {
+
+std::string to_lower_ascii(const std::string& s) {
+    std::string out = s;
+    for (char& ch : out) ch = (char) std::tolower((unsigned char) ch);
+    return out;
+}
+
+int rank_mmproj_filename(const std::string& low) {
+    if (low == "mmproj-f16.gguf") return 0;
+    if (low == "mmproj-bf16.gguf") return 1;
+    if (low == "mmproj-model-f16.gguf") return 2;
+    if (low == "mmproj.gguf") return 3;
+    const bool has_bf16 = low.find("bf16") != std::string::npos;
+    const bool has_f16 = low.find("f16") != std::string::npos;
+    if (has_f16 && !has_bf16) return 4;
+    if (has_bf16) return 5;
+    if (low.find("q8_0") != std::string::npos) return 6;
+    return 7;
+}
+
+const char* projector_kind_name(ProjectorKind kind) {
+    switch (kind) {
+        case ProjectorKind::Qwen3VL: return "qwen3vl_merger";
+        case ProjectorKind::Gemma4V: return "gemma4v";
+        default: return nullptr;
+    }
+}
+
+}  // namespace
+
+std::string resolve_mmproj_path(const std::string& explicit_path, const std::vector<std::string>& search_dirs,
+                                ProjectorKind expected_projector, int expected_n_embd, std::string* diag_err) {
+    if (diag_err) diag_err->clear();
+
+    std::error_code ec;
+    std::vector<std::string> dirs_to_scan;
+    if (!explicit_path.empty() && explicit_path != "auto") {
+        const std::filesystem::path ep(explicit_path);
+        if (std::filesystem::is_regular_file(ep, ec)) {
+            return ep.string();
+        }
+        ec.clear();
+        if (std::filesystem::is_directory(ep, ec)) {
+            dirs_to_scan.push_back(ep.string());
+        } else {
+            if (diag_err) *diag_err = "mmproj path does not exist: " + explicit_path;
+            return {};
+        }
+    } else {
+        dirs_to_scan = search_dirs;
+    }
+
+    struct Cand {
+        int rank = 7;
+        size_t dir_idx = 0;
+        std::string low_name;
+        std::string path;
+    };
+    std::vector<Cand> cands;
+    std::set<std::string> seen_dirs;
+    std::set<std::string> seen_files;
+
+    for (size_t di = 0; di < dirs_to_scan.size(); ++di) {
+        if (dirs_to_scan[di].empty()) continue;
+        ec.clear();
+        const std::filesystem::path dir(dirs_to_scan[di]);
+        if (!std::filesystem::is_directory(dir, ec)) continue;
+        ec.clear();
+        const std::filesystem::path norm_dir = std::filesystem::weakly_canonical(dir, ec);
+        const std::string dir_key = ec ? dir.lexically_normal().string() : norm_dir.string();
+        if (!seen_dirs.insert(dir_key).second) continue;
+
+        ec.clear();
+        std::filesystem::directory_iterator it(dir, std::filesystem::directory_options::skip_permission_denied, ec);
+        if (ec) continue;
+        for (const std::filesystem::directory_iterator end; it != end; it.increment(ec)) {
+            if (ec) {
+                ec.clear();
+                continue;
+            }
+            std::error_code fec;
+            if (!it->is_regular_file(fec) || fec) continue;
+            const std::filesystem::path p = it->path();
+            const std::string low = to_lower_ascii(p.filename().string());
+            if (low.size() < 11 || low.find("mmproj") == std::string::npos ||
+                low.compare(low.size() - 5, 5, ".gguf") != 0) {
+                continue;
+            }
+            const std::string full = p.string();
+            if (!seen_files.insert(full).second) continue;
+            cands.push_back({rank_mmproj_filename(low), di, low, full});
+        }
+    }
+
+    if (cands.empty()) return {};
+
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.rank != b.rank) return a.rank < b.rank;
+        if (a.dir_idx != b.dir_idx) return a.dir_idx < b.dir_idx;
+        if (a.low_name != b.low_name) return a.low_name < b.low_name;
+        return a.path < b.path;
+    });
+
+    const char* expected_proj_str = projector_kind_name(expected_projector);
+    std::string last_reason;
+    for (const Cand& c : cands) {
+        Mmproj mp;
+        std::string open_err;
+        if (!mp.open(c.path, open_err, expected_proj_str)) {
+            last_reason = c.path + ": " + open_err;
+            continue;
+        }
+        if (expected_projector != ProjectorKind::Unknown && mp.kind() != expected_projector) {
+            last_reason = c.path + ": projector mismatch (got '" + mp.projector() + "')";
+            mp.release();
+            continue;
+        }
+        if (expected_n_embd > 0 && mp.hp().proj != expected_n_embd) {
+            last_reason = c.path + ": projection_dim " + std::to_string(mp.hp().proj) + " != expected " +
+                          std::to_string(expected_n_embd);
+            mp.release();
+            continue;
+        }
+        mp.release();
+        return c.path;
+    }
+
+    if (diag_err && !last_reason.empty()) *diag_err = last_reason;
+    return {};
 }
 
 }  // namespace strata::vision

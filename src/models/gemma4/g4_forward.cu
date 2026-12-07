@@ -842,9 +842,14 @@ struct G4State {
     size_t kv_bytes = 0;
 
     // ---- V1: Transient GPU image embedding buffer (~3 MiB per 280-cell image, released immediately after prefill)
+    struct PendingImageExpansion {
+        int expanded_pos = 0;
+        int cells = 0;
+    };
     float* d_img_embd = nullptr;
     size_t d_img_embd_bytes = 0;
     std::vector<G4PrefillImageSpan> pending_images;
+    std::vector<PendingImageExpansion> pending_expansions;
     long long vis_images_encoded = 0;
     double vis_total_encode_ms = 0.0;
     double vis_last_encode_ms = 0.0;
@@ -859,6 +864,7 @@ struct G4State {
         }
         d_img_embd_bytes = 0;
         pending_images.clear();
+        pending_expansions.clear();
     }
     bool load_images(const std::vector<std::string>& paths, const std::vector<int32_t>& ids,
                      const std::vector<uint64_t>& keys, std::vector<G4ImageRef>& out_refs, std::string& err);
@@ -1691,6 +1697,42 @@ void G4State::forward(int tok) {
 
 void G4State::prefill(const int32_t* toks, int n) {
     if (n <= 0 || !toks) return;
+    // Expand any single `<|image|>` placeholder tokens staged by `load_images()` on GENI (matching Qwen4's
+    // `allow_expand_single_pad = true`).
+    std::vector<int32_t> expanded_toks;
+    if (!pending_expansions.empty()) {
+        size_t exp_idx = 0;
+        while (exp_idx < pending_expansions.size() && pending_expansions[exp_idx].expanded_pos < pos) {
+            ++exp_idx;
+        }
+        if (exp_idx < pending_expansions.size()) {
+            const int32_t img_tok = m->image_token_id;
+            int64_t extra = 0;
+            for (size_t e = exp_idx; e < pending_expansions.size(); ++e) {
+                if (pending_expansions[e].cells > 1) extra += (int64_t) (pending_expansions[e].cells - 1);
+            }
+            expanded_toks.reserve((size_t) n + (size_t) extra);
+            for (int i = 0; i < n; ++i) {
+                const int cur_pos = pos + (int) expanded_toks.size();
+                if (exp_idx < pending_expansions.size() && toks[i] == img_tok &&
+                    cur_pos == pending_expansions[exp_idx].expanded_pos) {
+                    const int cells = pending_expansions[exp_idx].cells;
+                    expanded_toks.insert(expanded_toks.end(), (size_t) cells, img_tok);
+                    ++exp_idx;
+                } else {
+                    expanded_toks.push_back(toks[i]);
+                }
+            }
+            if (pos + (int) expanded_toks.size() > ctx) {
+                std::fprintf(stderr, "g4: expanded multimodal prompt (%d tokens at pos %d) exceeds context (%d)\n",
+                             (int) expanded_toks.size(), pos, ctx);
+                clear_images();
+                return;
+            }
+            toks = expanded_toks.data();
+            n = (int) expanded_toks.size();
+        }
+    }
     bool has_active_images = false;
     for (const G4PrefillImageSpan& sp : pending_images) {
         if (sp.n_rows > 0 && sp.d_embd != nullptr && sp.pos < pos + n && sp.pos + sp.n_rows > pos) {
@@ -1702,6 +1744,16 @@ void G4State::prefill(const int32_t* toks, int n) {
         (!batch_prefill || !dense_fp32 || attn != 3 || n <= 4 || capture_layers || picks ||
          !rope_tab_swa.lo || !rope_tab_full.lo)) {
         for (int i = 0; i < n; ++i) forward((int) toks[i]);
+        if (!pending_images.empty()) {
+            bool all_done = true;
+            for (const G4PrefillImageSpan& sp : pending_images) {
+                if (sp.pos + sp.n_rows > pos) {
+                    all_done = false;
+                    break;
+                }
+            }
+            if (all_done) clear_images();
+        }
         return;
     }
     if (has_active_images && (!rope_tab_swa.lo || !rope_tab_full.lo)) {
@@ -2560,12 +2612,6 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
             return false;
         }
         const int cells = plans[k].cells();
-        if (cells != runs[k].len) {
-            err = paths[k] + ": planned " + std::to_string(cells) + " cells (" + std::to_string(plans[k].cols) + "x" +
-                  std::to_string(plans[k].rows) + ", " + std::to_string(plans[k].w) + "x" + std::to_string(plans[k].h) +
-                  ") but prompt span has " + std::to_string(runs[k].len) + " <|image|> tokens";
-            return false;
-        }
         const int64_t grid[3] = {cells, plans[k].cols, plans[k].rows};
         uint64_t h_key = g4_fnv1a(grid, sizeof(grid));
         if (keys.size() == K) {
@@ -2578,11 +2624,49 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
         total_rows += cells;
     }
 
+    // Allow either exact pre-expanded `<|image|>` spans (`cells == runs[k].len`) OR a single `<|image|>` placeholder
+    // token per image on GENI (expanded cleanly during `G4State::prefill`, matching Qwen4's `allow_expand_single_pad`).
+    bool all_single = true;
+    bool need_expand = false;
+    for (size_t k = 0; k < K; ++k) {
+        if (runs[k].len != 1) all_single = false;
+        if (plans[k].cells() != runs[k].len) need_expand = true;
+    }
+    if (need_expand && !all_single) {
+        for (size_t k = 0; k < K; ++k) {
+            const int cells = plans[k].cells();
+            if (cells != runs[k].len) {
+                err = paths[k] + ": planned " + std::to_string(cells) + " cells (" + std::to_string(plans[k].cols) +
+                      "x" + std::to_string(plans[k].rows) + ", " + std::to_string(plans[k].w) + "x" +
+                      std::to_string(plans[k].h) + ") but prompt span has " + std::to_string(runs[k].len) +
+                      " <|image|> tokens";
+                return false;
+            }
+        }
+    }
+    std::vector<int> span_pos(K, 0);
+    if (all_single && need_expand) {
+        int64_t shift = 0;
+        for (size_t k = 0; k < K; ++k) {
+            const int cells = plans[k].cells();
+            span_pos[k] = runs[k].pos + (int) shift;
+            shift += (int64_t) (cells - 1);
+        }
+        const int64_t expanded_total = (int64_t) ids.size() + shift;
+        if (expanded_total > (int64_t) ctx) {
+            err = "expanded multimodal prompt (" + std::to_string((long long) expanded_total) +
+                  " tokens) exceeds context (" + std::to_string(ctx) + ")";
+            return false;
+        }
+    } else {
+        for (size_t k = 0; k < K; ++k) span_pos[k] = runs[k].pos;
+    }
+
     if (last_on_stream) {
         G4CK(cudaStreamSynchronize(stream));
         last_on_stream = false;
     }
-    if (!mm.vision_enc->create(err, nullptr, stream)) {
+    if (!mm.vision_enc->create(err, prefill_ws.cublas_handle(), stream)) {
         err = "g4: vision encoder create failed: " + err;
         return false;
     }
@@ -2673,8 +2757,13 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
             clear_images();
             return false;
         }
-        pending_images.push_back({runs[k].pos, out_rows, dst});
-        out_refs.push_back({(int64_t) runs[k].pos, (int64_t) out_rows, hashes[k]});
+        pending_images.push_back({span_pos[k], out_rows, dst});
+        if (all_single && need_expand) {
+            pending_expansions.push_back({span_pos[k], out_rows});
+            out_refs.push_back({(int64_t) runs[k].pos, (int64_t) runs[k].len, hashes[k]});
+        } else {
+            out_refs.push_back({(int64_t) runs[k].pos, (int64_t) out_rows, hashes[k]});
+        }
         row_off += (size_t) out_rows;
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess) {

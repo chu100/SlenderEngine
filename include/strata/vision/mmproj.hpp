@@ -91,4 +91,18 @@ private:
     std::map<std::string, TensorRef> tensors_;
 };
 
+/// Resolves a vision projector (`*mmproj*.gguf`) path:
+///   - If `explicit_path` is an existing regular file, returns it directly.
+///   - If `explicit_path` is an existing directory, scans only that directory.
+///   - Otherwise (empty or `"auto"`), scans `search_dirs` for any regular file whose lowercase filename contains
+///     `"mmproj"` and ends with `".gguf"`.
+/// Ranks candidates: preferred exact names (`mmproj-f16.gguf`, `mmproj-bf16.gguf`, `mmproj-model-f16.gguf`,
+/// `mmproj.gguf`) first, then `f16` (non-`bf16`) > `bf16` > `q8_0` > lexicographical.
+/// Validates each candidate cheaply via `Mmproj::open` (header mmap only, released immediately): checks
+/// `expected_projector` (when != `ProjectorKind::Unknown`) and `expected_n_embd` (when > 0).
+/// Returns the first matching path, or empty string if none matched (optionally writing a diagnostic to `diag_err`).
+std::string resolve_mmproj_path(const std::string& explicit_path, const std::vector<std::string>& search_dirs,
+                                ProjectorKind expected_projector, int expected_n_embd,
+                                std::string* diag_err = nullptr);
+
 }  // namespace strata::vision

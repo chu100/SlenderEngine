@@ -104,6 +104,9 @@ public:
     /// library context is already accounted for in the VRAM reserve and the first prefill has zero cold-start penalty.
     bool warm_handles(void* compute_stream, void* copy_stream, std::string& err);
 
+    /// Underlying cuBLAS handle (opaque `cublasHandle_t`) owned by `gemm_` after `warm_handles()`, or nullptr.
+    void* cublas_handle() const;
+
     bool run(const G4PrefillModelView& mv, const G4KvLayer* kv,
              const float2* rope_swa_lo, const float2* rope_swa_hi, int rope_swa_pairs,
              const float2* rope_full_lo, const float2* rope_full_hi, int rope_full_pairs,
