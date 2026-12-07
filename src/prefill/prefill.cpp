@@ -424,15 +424,26 @@ inline double cpu_share_env() {   // -1: measured
 }
 inline bool cpu_share_on() { return cpu_share_env() != 0.0; }
 // STRATA_PREFILL_CPU_SHARE_NT (BW-3 / BW-4): max tokens of a chunk one expert may route and still go to the CPU share.
-// Default 0 = link_rule's nt (32..64 when armed) or the pool's MAXT (8); clamped to 256.
-int g_share_nt_arch = 0;
+// Default 0 = link_rule's nt (32..64 when armed) or the pool's MAXT (8); clamped to 256. Keyed per device for mismatched multi-GPU.
+inline int share_cur_dev() {
+    int dev = 0;
+#if !defined(STRATA_GPU_METAL)
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        dev = 0;
+    }
+#endif
+    return dev;
+}
+std::atomic<int> g_share_nt_arch[64]{};
 inline int cpu_share_nt() {
     static const bool explicit_nt = std::getenv("STRATA_PREFILL_CPU_SHARE_NT") != nullptr;
     static const int env_n = [] {
         const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE_NT");
         return e ? std::atoi(e) : 0;
     }();
-    const int n = (!explicit_nt && g_share_nt_arch > 0 && g_share_default && cpu_share_explicit() == -2.0) ? g_share_nt_arch : env_n;
+    const int nt_dev = g_share_nt_arch[share_cur_dev()].load(std::memory_order_acquire);
+    const int n = (!explicit_nt && nt_dev > 0 && g_share_default && cpu_share_explicit() == -2.0) ? nt_dev : env_n;
     const int maxt = (int) strata::kernels::cpu::MAXT;
     return n <= maxt ? maxt : (std::min)(n, 256);
 }
@@ -440,15 +451,17 @@ constexpr int64_t kShareRowsMax = 16384;   // max CPU-shared rows per layer (163
 // STRATA_PREFILL_CPU_SHARE_MAX (default 3072, at least 1024): with the share on, chunks below it are staged after their
 // routing - so they can hand the CPU its share - instead of streaming every expert the cards do not hold.  The share pays
 // on chunks up to ~3K tokens, where few tokens route to many of the streamed experts; 1024 keeps the old limit.
-int64_t g_share_limit_arch = 0;   // AMD-Q / BW-H: the default limit set by arm_cpu_share
+std::atomic<int64_t> g_share_limit_arch[64]{};   // AMD-Q / BW-H: per-device default limit set by arm_cpu_share
 inline int64_t cpu_share_max() {
     static const int64_t v = [] {
         const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE_MAX");
         return e ? (std::max)(kStreamAllMinDefault, (int64_t) std::atoll(e)) : (int64_t) 3072;
     }();
     static const bool explicit_max = std::getenv("STRATA_PREFILL_CPU_SHARE_MAX") != nullptr;
-    if (g_share_default && cpu_share_explicit() == -2.0 && !explicit_max)   // the default-armed share: share_rules::default_share_limit (STRATA_PREFILL_CPU_SHARE_MAX=1024 restores the old 1,024)
-        return g_share_limit_arch > 0 ? g_share_limit_arch : strata::prefill::share_rules::default_share_limit();
+    if (g_share_default && cpu_share_explicit() == -2.0 && !explicit_max) {   // the default-armed share: share_rules::default_share_limit (STRATA_PREFILL_CPU_SHARE_MAX=1024 restores the old 1,024)
+        const int64_t lim_dev = g_share_limit_arch[share_cur_dev()].load(std::memory_order_acquire);
+        return lim_dev > 0 ? lim_dev : strata::prefill::share_rules::default_share_limit();
+    }
     return v;
 }
 // On a layer split every stage may have the pool (set_cpu_pool), and the stages read different chunks at the same time:
@@ -3492,13 +3505,15 @@ int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chun
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::arm_cpu_share(bool applies, bool by_default) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if (applies && by_default && cpu_share_explicit() == -2.0 && !g_share_default) {
+    if (applies && by_default && cpu_share_explicit() == -2.0) {
+        const int sdev = share_cur_dev();
+        const bool first_arm = !g_share_default;
         g_share_default = true;
         // BW-H: the link-aware limit and expert width (sm_120, sm_89, sm_86 by default; STRATA_PREFILL_CPU_SHARE_AUTO=0 keeps 3,072 / 8)
         const auto& cctx = strata::prefill::share_rules::card_share_context();
         const int64_t res = cctx.resident.load(std::memory_order_acquire);
-        if (g_share_limit_arch == 0 && res >= 0 && cctx.link_gbps > 0.0) {
-            int dev = 0, major = 0, minor = 0, integrated = 1;
+        if (g_share_limit_arch[sdev].load(std::memory_order_acquire) == 0 && res >= 0 && cctx.link_gbps > 0.0) {
+            int dev = sdev, major = 0, minor = 0, integrated = 1;
             if (cudaGetDevice(&dev) == cudaSuccess) {
                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
                 cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
@@ -3514,8 +3529,8 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
                 in.blob_mb = cctx.blob_mb;
                 const auto r = strata::prefill::share_rules::link_rule(in);
                 if (r.arm) {
-                    g_share_limit_arch = r.limit;
-                    g_share_nt_arch = r.nt;
+                    g_share_limit_arch[sdev].store(r.limit, std::memory_order_release);
+                    g_share_nt_arch[sdev].store(r.nt, std::memory_order_release);
                     std::fprintf(stderr, "prefill: CPU share rule: link %.1f GB/s, %lld of %lld experts not on card (%.1f GB, stream floor %.0f ms), %d pool threads: "
                                          "chunks up to %lld tokens take the share, experts of up to %d tokens go to CPU. "
                                          "STRATA_PREFILL_CPU_SHARE_AUTO=0 keeps 3,072 and 8; STRATA_PREFILL_CPU_SHARE_MAX / _NT override.\n",
@@ -3525,20 +3540,23 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
                 }
             }
         }
-        std::fprintf(stderr, "prefill: the CPU share is ON by default for prompt chunks up to %lld tokens (the idle CPU "
-                             "takes some of the experts the GPU would stream; answers can differ slightly from 0.1.40.3, "
-                             "mean KL ~0.004 below 1024 tokens, ~0.011 at 1-3K). STRATA_PREFILL_CPU_SHARE=0 turns it off, "
-                             "STRATA_PREFILL_CPU_SHARE_MAX=1024 keeps the old limit.\n", (long long) cpu_share_max());
+        if (first_arm) {
+            std::fprintf(stderr, "prefill: the CPU share is ON by default for prompt chunks up to %lld tokens (the idle CPU "
+                                 "takes some of the experts the GPU would stream; answers can differ slightly from 0.1.40.3, "
+                                 "mean KL ~0.004 below 1024 tokens, ~0.011 at 1-3K). STRATA_PREFILL_CPU_SHARE=0 turns it off, "
+                                 "STRATA_PREFILL_CPU_SHARE_MAX=1024 keeps the old limit.\n", (long long) cpu_share_max());
+        }
     }
 #elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // AMD-Q (owner decision 10-31): the same default on a single gfx12 card (arch_defaults.hpp: gfx12_prefill_share_default); every other AMD family stays off
-    if (applies && by_default && cpu_share_explicit() == -2.0 && !g_share_default) {
-        int dev = 0;
+    if (applies && by_default && cpu_share_explicit() == -2.0) {
+        const int sdev = share_cur_dev();
         cudaDeviceProp prop;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+        if (g_share_limit_arch[sdev].load(std::memory_order_acquire) == 0 &&
+            cudaGetDeviceProperties(&prop, sdev) == cudaSuccess &&
             strata::core::gfx12_prefill_share_default(prop.gcnArchName)) {
             g_share_default = true;
-            g_share_limit_arch = strata::prefill::share_rules::gfx12_share_limit(fused::gfx12_iq2s_default());
+            g_share_limit_arch[sdev].store(strata::prefill::share_rules::gfx12_share_limit(fused::gfx12_iq2s_default()), std::memory_order_release);
             std::fprintf(stderr, "prefill: the CPU share is ON by default for prompt chunks up to %lld tokens on this gfx12 card (the idle CPU "
                                  "takes some of the experts the GPU would stream; answers can differ slightly: first-token KL ~0.02 at 1K tokens, "
                                  "prompts of 500-1,000 tokens +18..+31%%, 2K and up unchanged). STRATA_PREFILL_CPU_SHARE=0 or STRATA_GFX12_DEFAULTS=0 turns it off, "

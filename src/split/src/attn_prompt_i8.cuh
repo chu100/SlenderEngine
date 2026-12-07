@@ -14,7 +14,7 @@
 //    through the page table of KvPages.
 //  - the output is the card's partial (acc, max, sum) per head for k_pf_attn_merge (natural-log max), not the normalised attention.
 //  - q is the split's qg rows (query then gate, 2 * HD floats a head).
-#if !FNX_HIP && FNX_ARCH >= 80
+#if !FNX_HIP
 namespace {
 
 constexpr int AI_CH = 32;          // cells a chunk
@@ -22,6 +22,7 @@ constexpr int AI_THREADS = 128;    // four warps, 64 dimensions each
 constexpr int AI_G = ATT_QPK;      // query heads of a KV head
 static_assert(HD == 256 && AI_G <= 16 && KV8_GROUP == 32, "k_pf_attn_i8: four 64-dimension warps, two 32-value scale groups each");
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void ai_imma(int* c, const uint32_t* a, const uint32_t* b) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
@@ -63,6 +64,7 @@ __device__ __forceinline__ void ai_cp16(void* smem, const void* gmem, bool valid
 }
 __device__ __forceinline__ void ai_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void ai_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
+#endif
 
 struct AiSmem {
     int8_t kv[4][2][AI_CH][64];     // warp, K/V, cell, the warp's 64 dimensions in 16-byte pieces XOR-swizzled by the cell
@@ -78,6 +80,7 @@ template <bool HSHARD = false>
 __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __restrict__ qg, const __half* __restrict__ kc, const __half* __restrict__ vc,
                                                               KvPages g, const int* __restrict__ pos0p, const int* __restrict__ cells,
                                                               const int* __restrict__ n_cells, int card, int C, int r0, float* __restrict__ part) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) unsigned char ai_raw[];
     AiSmem& S = *reinterpret_cast<AiSmem*>(ai_raw);
     const int tq = r0 + blockIdx.x;
@@ -394,6 +397,11 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
             }
         }
     }
+#else
+    (void) qg; (void) kc; (void) vc; (void) g; (void) pos0p; (void) cells; (void) n_cells;
+    (void) card; (void) C; (void) r0; (void) part;
+    __trap();   // guarded by card_cap(dev).has_imma_s8() on host
+#endif
 }
 
 }  // namespace

@@ -115,9 +115,19 @@ def test_preset_store_crud_and_argv(tmp_path: Path):
     assert "--lora" in argv and "/m/a.lora.gguf:0.75" in argv
     assert "--batch" in argv and "4" in argv and "--batch-mtp" in argv
 
-    argv_tp, backend_tp = build_engine_argv({"model": "/m/q.gguf", "tp": 2, "draft_vocab": "/m/dv.bin"})
+    argv_tp, backend_tp = build_engine_argv({"model": "/m/q.gguf", "tp": 2, "tp_weights": "56,44", "draft_vocab": "/m/dv.bin"})
     assert backend_tp == "sfnx"
     assert "--draft-vocab" in argv_tp
+    assert "--tp-weights" in argv_tp and argv_tp[argv_tp.index("--tp-weights") + 1] == "56,44"
+
+    # tp="auto" must route to slenderengine with --tp auto (never crash int("auto")) and forward --gpu & --tp-weights
+    argv_tp_auto, backend_tp_auto = build_engine_argv(
+        {"model": "/m/q.gguf", "tp": "auto", "tp_weights": "auto", "gpu": "0,1"}
+    )
+    assert backend_tp_auto == "slenderengine"
+    assert "--tp" in argv_tp_auto and argv_tp_auto[argv_tp_auto.index("--tp") + 1] == "auto"
+    assert "--gpu" in argv_tp_auto and argv_tp_auto[argv_tp_auto.index("--gpu") + 1] == "0,1"
+    assert "--tp-weights" in argv_tp_auto and argv_tp_auto[argv_tp_auto.index("--tp-weights") + 1] == "auto"
 
     # Auto-detect sibling parent pack_* with matching native_experts.txt and boolean --resident-experts
     root = tmp_path / "qwen4_layout"

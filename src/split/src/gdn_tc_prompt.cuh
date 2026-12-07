@@ -9,7 +9,7 @@
 // that a card with 24 heads fills its SMs.  Tolerances: the harness of Strata holds this scan within 1e-4 of the fp32 chunk kernel.
 #pragma once
 // compiled in the part that holds gdn_prompt() only (kernels.cu is built in nine parts)
-#if FNX_KPART == 4 && !FNX_HIP && FNX_ARCH >= 80
+#if FNX_KPART == 4 && !FNX_HIP
 #define FNX_GDN_TC_ON 1
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 #define STRATA_GDN_TC_SM80 1
@@ -89,11 +89,11 @@ inline size_t gtc_scratch_bytes(int nk, int nv) {
 }
 // nullptr members when the card had no room
 inline GtcScratch gtc_scratch(int nk, int nv) {
-    static unsigned char* bufs[16] = {};
-    static size_t sizes[16] = {};
+    static unsigned char* bufs[64] = {};
+    static size_t sizes[64] = {};
     GtcScratch r;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return r; }
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return r; }
     const size_t need = gtc_scratch_bytes(nk, nv);
     if (bufs[dev] != nullptr && sizes[dev] < need) { cudaFree(bufs[dev]); bufs[dev] = nullptr; }
     if (bufs[dev] == nullptr) {
@@ -738,15 +738,15 @@ inline bool gdn_tc_run(const float* xc, const float* ab, const float* dt, const 
     // column tiles a head: the most of 1, 2, 4, 8 that keep nv x tiles blocks within one wave of the card's SMs
     int ntl = 1;
     while (ntl < 8 && nv * ntl * 2 <= sms) ntl *= 2;
-    static bool attrs[16] = {};
-    if (dev >= 0 && dev < 16 && !attrs[dev]) {
+    static std::atomic<bool> attrs[64]{};
+    if (dev >= 0 && dev < 64 && !attrs[dev].load(std::memory_order_acquire)) {
         gtc_set_smem<1>(); gtc_set_smem<2>(); gtc_set_smem<4>(); gtc_set_smem<8>();
         cudaFuncSetAttribute(gdn_tc_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcPrepSmem);
-        attrs[dev] = true;
+        attrs[dev].store(true, std::memory_order_release);
     }
     const int chs = (2 * nk + nv) * HS;
     for (int t0 = 0; t0 < C; t0 += GTC_GSB) {
-        const int nch = (std::min(GTC_GSB, C - t0) + GCH - 1) / GCH;
+        const int nch = ((std::min)(GTC_GSB, C - t0) + GCH - 1) / GCH;
         gdn_tc_prep_kernel<<<dim3((unsigned) nch, (unsigned) nv), 256, kTcPrepSmem, s>>>(xc, ab, dt, a, vmap, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, nk, nv,
                                                                                          chs, t0, C);
 #define GTC_SCAN(NTLV) gdn_tc_scan_kernel<false, true, 3, NTLV><<<nv * NTLV, (GTC_CW / NTLV) * 32, kTcScanSmemSplit, s>>>(S, xc, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y32, t0, nch, C, vmap, nk, nv, chs)
@@ -758,4 +758,4 @@ inline bool gdn_tc_run(const float* xc, const float* ab, const float* dt, const 
     }
     return cudaGetLastError() == cudaSuccess;
 }
-#endif   // FNX_KPART == 4 && !FNX_HIP && FNX_ARCH >= 80
+#endif   // FNX_KPART == 4 && !FNX_HIP

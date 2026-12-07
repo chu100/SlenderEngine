@@ -13,6 +13,7 @@
 #include <algorithm>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -4507,10 +4508,20 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
     const bool volta_chunk_48 = !serial && T >= 64 && (HV_T == 48 && C_T == 10240) &&
                                 (gdn_chunk_volta_enabled() || (chunk_env > 0 && !gdn_chunk_turing_enabled()));
 #if defined(STRATA_EXPERIMENTAL_SM60)
-    static const bool volta_rec_ok = gdn_chunk_available();
+    static std::atomic<int8_t> volta_rec_ok[64]{};
+    int vdev = 0;
+    if (cudaGetDevice(&vdev) != cudaSuccess || vdev < 0 || vdev >= 64) {
+        (void) cudaGetLastError();
+        vdev = 0;
+    }
+    int8_t vok = volta_rec_ok[vdev].load(std::memory_order_acquire);
+    if (vok == 0) {
+        vok = gdn_chunk_available() ? 1 : -1;
+        volta_rec_ok[vdev].store(vok, std::memory_order_release);
+    }
     const char* warp_v = std::getenv("STRATA_GDN_REC_WARP");
     const int warp_env = warp_v && *warp_v ? std::atoi(warp_v) : 0;
-    const bool warp_rec = !serial && !volta_chunk_48 && T > 0 && volta_rec_ok && warp_env != 0;
+    const bool warp_rec = !serial && !volta_chunk_48 && T > 0 && vok > 0 && warp_env != 0;
 #endif
     if (volta_chunk_48) {
         const int64_t T64 = T - T % 64;

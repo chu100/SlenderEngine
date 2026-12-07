@@ -458,6 +458,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(split_walk_test PRIVATE include)
   add_test(NAME split_walk_test COMMAND split_walk_test)
 
+  # --tp auto multi-GPU router (header-only decision engine: Weighted TP vs Smart Layer-Split)
+  add_executable(multi_gpu_router_test tests/program/multi_gpu_router_test.cpp)
+  target_include_directories(multi_gpu_router_test PRIVATE include)
+  add_test(NAME multi_gpu_router_test COMMAND multi_gpu_router_test)
+
   # the prompt planner's host-memory model (#2824): header-only, no GPU
   add_executable(prefill_plan_test tests/program/prefill_plan_test.cpp)
   target_include_directories(prefill_plan_test PRIVATE include)

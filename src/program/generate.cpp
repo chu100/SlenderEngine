@@ -108,6 +108,7 @@ namespace strata::core { void session_set_skip_single_token_scratch(bool skip); 
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
+#include "strata/program/multi_gpu_router.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
@@ -1226,8 +1227,9 @@ void usage() {
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
                  "                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine\n"
-                 "  --tp [N]             tensor-parallel multi-GPU split across N cards (default: --gpu count or 2);\n"
-                 "                       dispatches transparently to sibling slenderengine-split[-qwen4]-N\n"
+                 "  --tp [N|auto]        tensor-parallel multi-GPU split across N cards (or 'auto' to pick\n"
+                 "                       Weighted TP vs Smart Layer-Split from GPU BW/VRAM/CC)\n"
+                 "  --tp-weights SPEC    per-card TP ratios for mismatched GPUs: auto or w0,w1,... (SLENDER_TP_WEIGHTS)\n"
                  "  --families           print compiled model families and exit\n"
                  "  --version, -V        print engine version and exit\n"
                  "  --help-env           print canonical SLENDER_* environment variables and exit\n"
@@ -3815,9 +3817,12 @@ int main(int argc, char** argv) {
 #endif
         }
     }
-    // ---- Unified CLI entrypoint: transparent `--tp [N]` tensor-parallel dispatch ----
+    // ---- Unified CLI entrypoint: transparent `--tp [N|auto]` tensor-parallel dispatch & auto-router ----
+    bool tp_auto_layer_split = false;
     {
         bool want_tp = false;
+        bool want_tp_auto = false;
+        bool has_tp_weights = false;
         bool has_help = false;
         int tp_n = 0;
         std::string gpu_arg;
@@ -3828,12 +3833,20 @@ int main(int argc, char** argv) {
             } else if (std::strcmp(argv[i], "--tp") == 0) {
                 want_tp = true;
                 if (i + 1 < argc && argv[i + 1][0] != '\0') {
-                    bool all_dig = true;
-                    for (const char* q = argv[i + 1]; *q; ++q) {
-                        if (*q < '0' || *q > '9') { all_dig = false; break; }
+                    if (std::strcmp(argv[i + 1], "auto") == 0 || std::strcmp(argv[i + 1], "AUTO") == 0) {
+                        want_tp_auto = true;
+                        ++i;
+                    } else {
+                        bool all_dig = true;
+                        for (const char* q = argv[i + 1]; *q; ++q) {
+                            if (*q < '0' || *q > '9') { all_dig = false; break; }
+                        }
+                        if (all_dig) tp_n = std::atoi(argv[++i]);
                     }
-                    if (all_dig) tp_n = std::atoi(argv[++i]);
                 }
+            } else if (std::strcmp(argv[i], "--tp-weights") == 0 && i + 1 < argc) {
+                has_tp_weights = true;
+                ++i;
             } else if (std::strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) {
                 gpu_arg = argv[++i];
             } else if ((std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--model") == 0 ||
@@ -3856,18 +3869,64 @@ int main(int argc, char** argv) {
                         if (n_env >= 2) tp_n = n_env;
                     }
                 }
-                if (tp_n < 2) tp_n = 2;
+#if !defined(STRATA_GPU_METAL)
+                if (want_tp_auto && tp_n < 2) {
+                    int n_vis = 0;
+                    if (cudaGetDeviceCount(&n_vis) == cudaSuccess && n_vis >= 1) tp_n = n_vis;
+                    (void) cudaGetLastError();
+                }
+#endif
+                if (!want_tp_auto && tp_n < 2) tp_n = 2;
             }
             bool prefer_flash_next = false;
+            bool routed_quant_ok = true;
+            uint64_t est_sharded_bytes = 0;
+            uint64_t est_fixed_per_card = (uint64_t) (2ull << 30);
             if (!model_arg.empty()) {
                 try {
-                    const strata::GgufFile meta(strata::gguf_first_shard_path(model_arg));
+                    const std::string first_shard = strata::gguf_first_shard_path(model_arg);
+                    const strata::GgufFile meta(first_shard);
                     const strata::MetaValue* arch = meta.get("general.architecture");
                     const std::string pfx = arch ? arch->s : std::string();
                     const strata::MetaValue* ec = !pfx.empty() ? meta.get(pfx + ".expert_count") : nullptr;
                     const strata::MetaValue* bc = !pfx.empty() ? meta.get(pfx + ".block_count") : nullptr;
                     if (ec && ec->is_num() && ec->u == 512 && bc && bc->is_num() && bc->u == 48) {
                         prefer_flash_next = true;
+                    }
+                    if (want_tp_auto) {
+                        if (pfx != "qwen4exp") {
+                            routed_quant_ok = false;
+                        } else {
+                            auto split_q_ok = [](uint32_t t) -> bool {
+                                return t == 2 || t == 3 || t == 7 || t == 8 || t == 12 || t == 13 ||
+                                       t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 42;
+                            };
+                            std::vector<std::string> missing_s;
+                            auto shards = strata::gguf_split_paths_present(first_shard, &missing_s);
+                            if (shards.empty()) shards.push_back(first_shard);
+                            bool saw_routed = false;
+                            for (const std::string& sp : shards) {
+                                const strata::GgufFile sf(sp);
+                                for (const auto& t : sf.tensors()) {
+                                    const std::string& nm = t.name;
+                                    if (nm == "token_embd.weight" || nm == "per_layer_token_embd.weight") continue;
+                                    const uint64_t nb = strata::tensor_payload_bytes(t);
+                                    if (!saw_routed && (nm == "blk.0.ffn_gate_exps.weight" || nm == "blk.0.ffn_gate_up_exps.weight")) {
+                                        saw_routed = true;
+                                        if (!split_q_ok(t.type)) routed_quant_ok = false;
+                                    }
+                                    if (nm == "output.weight" ||
+                                        nm.find("ffn_gate") != std::string::npos || nm.find("ffn_up") != std::string::npos ||
+                                        nm.find("ffn_down") != std::string::npos || nm.find("attn_qkv") != std::string::npos ||
+                                        nm.find("ssm_out") != std::string::npos || nm.find("ssm_in") != std::string::npos ||
+                                        nm.find("attn_q.") != std::string::npos || nm.find("attn_output.") != std::string::npos) {
+                                        est_sharded_bytes += nb;
+                                    } else {
+                                        est_fixed_per_card += nb;
+                                    }
+                                }
+                            }
+                        }
                     }
                 } catch (const std::exception&) {
                 }
@@ -3921,51 +3980,122 @@ int main(int argc, char** argv) {
                     break;
                 }
             }
-            if (target.empty()) {
-                std::fprintf(stderr,
-                             "slenderengine: --tp %d requested, but no sibling %s or %s was found in %s\n",
-                             tp_n, cands[0].c_str(), cands[1].c_str(), exe_dir.string().c_str());
-                return 2;
-            }
-            std::vector<std::string> child_args;
-            child_args.push_back(target.string());
-            for (int i = 1; i < argc; ++i) {
-                if (std::strcmp(argv[i], "--tp") == 0) {
-                    if (i + 1 < argc && argv[i + 1][0] != '\0') {
-                        bool all_dig = true;
-                        for (const char* q = argv[i + 1]; *q; ++q) {
-                            if (*q < '0' || *q > '9') { all_dig = false; break; }
+
+            bool exec_tp = !want_tp_auto;
+            if (want_tp_auto) {
+                if (tp_n < 2) {
+                    std::fprintf(stderr, "slenderengine: --tp auto: fewer than 2 GPUs visible (%d), running single-GPU\n", tp_n);
+                    exec_tp = false;
+                } else {
+                    strata::program::multi_gpu::RouteInput rin;
+                    rin.has_split_binary = !target.empty();
+                    rin.routed_quant_supported = routed_quant_ok;
+                    rin.supported_ncards = prefer_flash_next ? std::vector<int>{2, 3, 4} : std::vector<int>{2, 4};
+                    rin.sharded_bytes = est_sharded_bytes;
+                    rin.fixed_per_card = est_fixed_per_card;
+#if !defined(STRATA_GPU_METAL)
+                    int n_vis = 0;
+                    if (cudaGetDeviceCount(&n_vis) != cudaSuccess || n_vis < 0) { (void) cudaGetLastError(); n_vis = 0; }
+                    const int probe_n = (std::min)(tp_n, n_vis);
+                    for (int d = 0; d < probe_n; ++d) {
+                        strata::program::multi_gpu::GpuInfo gi;
+                        gi.dev = d;
+                        cudaDeviceProp prop{};
+                        if (cudaGetDeviceProperties(&prop, d) == cudaSuccess) {
+                            gi.cc = prop.major * 10 + prop.minor;
+                            gi.total_vram = (uint64_t) prop.totalGlobalMem;
+                        } else {
+                            (void) cudaGetLastError();
                         }
-                        if (all_dig) ++i;
+                        int mclk_khz = 0, bus_bits = 0;
+                        if (cudaDeviceGetAttribute(&mclk_khz, cudaDevAttrMemoryClockRate, d) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, d) == cudaSuccess &&
+                            mclk_khz > 0 && bus_bits > 0) {
+                            gi.bw_gbps = 2.0 * (double) mclk_khz * 1e3 * ((double) bus_bits / 8.0) / 1e9;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                        {
+                            const strata::core::OnDevice on_r(d);
+                            size_t fb = 0, tb = 0;
+                            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                                gi.free_vram = (uint64_t) fb;
+                                if (gi.total_vram == 0) gi.total_vram = (uint64_t) tb;
+                            } else {
+                                (void) cudaGetLastError();
+                            }
+                        }
+                        rin.gpus.push_back(gi);
                     }
-                    continue;
+#endif
+                    const auto decision = strata::program::multi_gpu::route_multi_gpu(rin);
+                    std::fprintf(stderr, "slenderengine: --tp auto: selected %s (%s)\n",
+                                 decision.mode == strata::program::multi_gpu::RouteMode::WeightedTP ? "Weighted TP" : "Layer-Split",
+                                 decision.reason.c_str());
+                    if (decision.mode == strata::program::multi_gpu::RouteMode::WeightedTP) {
+                        exec_tp = true;
+                    } else {
+                        exec_tp = false;
+                        tp_auto_layer_split = true;
+                    }
                 }
-                if (std::strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) {
-                    ++i;   // CUDA_VISIBLE_DEVICES already set above
-                    continue;
-                }
-                child_args.emplace_back(argv[i]);
             }
-            std::vector<char*> child_argv;
-            child_argv.reserve(child_args.size() + 1);
-            for (auto& s : child_args) child_argv.push_back(s.data());
-            child_argv.push_back(nullptr);
-            std::fflush(stdout);
-            std::fflush(stderr);
+
+            if (exec_tp) {
+                if (target.empty()) {
+                    std::fprintf(stderr,
+                                 "slenderengine: --tp %d requested, but no sibling %s or %s was found in %s\n",
+                                 tp_n, cands[0].c_str(), cands[1].c_str(), exe_dir.string().c_str());
+                    return 2;
+                }
+                std::vector<std::string> child_args;
+                child_args.push_back(target.string());
+                for (int i = 1; i < argc; ++i) {
+                    if (std::strcmp(argv[i], "--tp") == 0) {
+                        if (i + 1 < argc && argv[i + 1][0] != '\0') {
+                            if (std::strcmp(argv[i + 1], "auto") == 0 || std::strcmp(argv[i + 1], "AUTO") == 0) {
+                                ++i;
+                            } else {
+                                bool all_dig = true;
+                                for (const char* q = argv[i + 1]; *q; ++q) {
+                                    if (*q < '0' || *q > '9') { all_dig = false; break; }
+                                }
+                                if (all_dig) ++i;
+                            }
+                        }
+                        continue;
+                    }
+                    if (std::strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) {
+                        ++i;   // CUDA_VISIBLE_DEVICES already set above
+                        continue;
+                    }
+                    child_args.emplace_back(argv[i]);
+                }
+                if (want_tp_auto && !has_tp_weights) {
+                    child_args.emplace_back("--tp-weights");
+                    child_args.emplace_back("auto");
+                }
+                std::vector<char*> child_argv;
+                child_argv.reserve(child_args.size() + 1);
+                for (auto& s : child_args) child_argv.push_back(s.data());
+                child_argv.push_back(nullptr);
+                std::fflush(stdout);
+                std::fflush(stderr);
 #if defined(_WIN32)
-            const intptr_t rc = _spawnv(_P_WAIT, target.string().c_str(), child_argv.data());
-            if (rc < 0) {
-                std::fprintf(stderr, "slenderengine: failed to launch %s: %s\n",
+                const intptr_t rc = _spawnv(_P_WAIT, target.string().c_str(), child_argv.data());
+                if (rc < 0) {
+                    std::fprintf(stderr, "slenderengine: failed to launch %s: %s\n",
+                                 target.string().c_str(), std::strerror(errno));
+                    return 1;
+                }
+                return (int) rc;
+#else
+                ::execv(target.string().c_str(), child_argv.data());
+                std::fprintf(stderr, "slenderengine: failed to exec %s: %s\n",
                              target.string().c_str(), std::strerror(errno));
                 return 1;
-            }
-            return (int) rc;
-#else
-            ::execv(target.string().c_str(), child_argv.data());
-            std::fprintf(stderr, "slenderengine: failed to exec %s: %s\n",
-                         target.string().c_str(), std::strerror(errno));
-            return 1;
 #endif
+            }
         }
     }
 #if defined(STRATA_HAVE_QWEN35)
@@ -4285,6 +4415,12 @@ int main(int argc, char** argv) {
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
+        else if (a == "--tp") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') ++i;   // already handled by --tp [N|auto] pre-dispatch
+        }
+        else if (a == "--tp-weights") {
+            (void) next("--tp-weights");   // forwarded to split binary when TP wins; ignored on layer-split fallback
+        }
         else if (a == "--split-device") o.split_device = next("--split-device");
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
@@ -5042,6 +5178,9 @@ int main(int argc, char** argv) {
     // Easy multi-GPU ergonomics: if the user explicitly passed a comma-separated multi-GPU list via --gpu (e.g.
     // --gpu 0,1 or --gpu 0,1,2,3) with --serve and did not ask for --peer-device or --expert-cache-remote, auto-enable
     // --layer-split auto across all visible devices without requiring manual --split-device flags.
+    if (tp_auto_layer_split && o.layer_split.empty() && o.serve) {
+        o.layer_split = "auto";
+    }
     if (o.layer_split.empty() && o.serve && o.split_device.empty() && o.peer_device < 0 &&
         o.expert_cache_remote[0] <= 0 && o.expert_cache_remote[1] <= 0 && o.expert_cache_remote[2] <= 0 &&
         o.gpu_list.find(',') != std::string::npos) {
@@ -5105,6 +5244,60 @@ int main(int argc, char** argv) {
             if (kept.empty())
                 std::fprintf(stderr, "slenderengine: short of GPU memory: no other card has room, so the model runs on CUDA0 alone with the experts that do not fit in RAM\n");
             split_devs = kept;
+        }
+        // Smart Asymmetric Layer-Split ordering: when --split-device was not explicitly specified and multiple
+        // non-primary cards participate, place the largest / fastest card at last_st (split_devs.back()) where
+        // LM head + DFlash2/MTP reside. Apply a 5% deadband so identical cards keep their original order.
+        if (ok && split_auto && o.split_device.empty() && split_devs.size() >= 2) {
+            struct DevScore { int dev; size_t free_b; double bw; size_t orig; };
+            std::vector<DevScore> ds;
+            ds.reserve(split_devs.size());
+            size_t min_free = SIZE_MAX, max_free = 0;
+            double min_bw = 1e30, max_bw = 0.0;
+            for (size_t idx = 0; idx < split_devs.size(); ++idx) {
+                const int d = split_devs[idx];
+                size_t fb = 0, tb = 0;
+                {
+                    const strata::core::OnDevice on_o(d);
+                    if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); fb = 0; }
+                }
+                int mclk = 0, bus = 0;
+                double bw = 0.0;
+                if (cudaDeviceGetAttribute(&mclk, cudaDevAttrMemoryClockRate, d) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&bus, cudaDevAttrGlobalMemoryBusWidth, d) == cudaSuccess &&
+                    mclk > 0 && bus > 0) {
+                    bw = 2.0 * (double) mclk * 1e3 * ((double) bus / 8.0) / 1e9;
+                } else {
+                    (void) cudaGetLastError();
+                }
+                min_free = (std::min)(min_free, fb);
+                max_free = (std::max)(max_free, fb);
+                if (bw > 0.0) {
+                    min_bw = (std::min)(min_bw, bw);
+                    max_bw = (std::max)(max_bw, bw);
+                }
+                ds.push_back({d, fb, bw, idx});
+            }
+            const bool vram_asym = (min_free > 0 && (double) max_free / (double) min_free > 1.05);
+            const bool bw_asym = (min_bw < 1e29 && min_bw > 0.0 && (max_bw / min_bw) > 1.05);
+            if (vram_asym || bw_asym) {
+                std::stable_sort(ds.begin(), ds.end(), [](const DevScore& a, const DevScore& b) {
+                    const size_t diff = (a.free_b > b.free_b) ? (a.free_b - b.free_b) : (b.free_b - a.free_b);
+                    const size_t ref = (std::max)(a.free_b, b.free_b);
+                    if (ref > 0 && (double) diff / (double) ref > 0.05) return a.free_b < b.free_b;
+                    if (a.bw > 0.0 && b.bw > 0.0 && std::fabs(a.bw - b.bw) / (std::max)(a.bw, b.bw) > 0.05) return a.bw < b.bw;
+                    return a.orig < b.orig;
+                });
+                bool moved = false;
+                for (size_t idx = 0; idx < ds.size(); ++idx) {
+                    if (ds[idx].dev != split_devs[idx]) moved = true;
+                    split_devs[idx] = ds[idx].dev;
+                }
+                if (moved) {
+                    std::fprintf(stderr, "slenderengine: --layer-split auto: placed largest/fastest GPU CUDA%d at last stage (LM head + drafter)\n",
+                                 split_devs.back());
+                }
+            }
         }
         if (ok && split_auto && split_devs.empty()) {
             std::fprintf(stderr, "slenderengine: --layer-split auto: one GPU visible, so no split\n");
@@ -6090,15 +6283,26 @@ int main(int argc, char** argv) {
         if (env && std::strcmp(env, "f32") == 0) return strata::core::GdnStateDtype::F32;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         if (low_vram_profile) return strata::core::GdnStateDtype::BF16;
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, primary_device) == cudaSuccess &&
-            strata::cc_major_of(major) >= 8) {
-            if (o.batch >= 2) return strata::core::GdnStateDtype::BF16;
+        int min_major = 999;
+        size_t min_vram = SIZE_MAX;
+        bool probed_any = false;
+        std::vector<int> gdn_devs{primary_device};
+        if (multi_gpu) gdn_devs.insert(gdn_devs.end(), split_devs.begin(), split_devs.end());
+        for (int d : gdn_devs) {
+            int mj = 0;
             cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, primary_device) == cudaSuccess &&
-                prop.totalGlobalMem > 0 && prop.totalGlobalMem <= (13ull << 30))
-                return strata::core::GdnStateDtype::BF16;
+            if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                cudaGetDeviceProperties(&prop, d) == cudaSuccess) {
+                min_major = (std::min)(min_major, strata::cc_major_of(mj));
+                if (prop.totalGlobalMem > 0) min_vram = (std::min)(min_vram, (size_t) prop.totalGlobalMem);
+                probed_any = true;
+            }
             (void) cudaGetLastError();
+        }
+        if (probed_any && min_major >= 8) {
+            if (o.batch >= 2) return strata::core::GdnStateDtype::BF16;
+            if (min_vram != SIZE_MAX && min_vram <= (13ull << 30))
+                return strata::core::GdnStateDtype::BF16;
         }
 #endif
         return strata::core::GdnStateDtype::F32;
@@ -6489,8 +6693,19 @@ int main(int argc, char** argv) {
                 int64_t sum_room = 0;
                 for (int i = 0; i < nd; ++i) { room_mib[(size_t) i] = base_room_of(i); sum_room += room_mib[(size_t) i]; }
                 room_mib[(size_t) nd - 1] -= wm.head_mib + (sum_room - wm.head_mib >= per_layer_f * g.n_layers + wm.drafter_mib ? wm.drafter_mib : 0);
+                std::vector<double> bw_gbps((size_t) nd, 0.0);
+                for (int i = 0; i < nd; ++i) {
+                    int mclk = 0, bus = 0;
+                    if (cudaDeviceGetAttribute(&mclk, cudaDevAttrMemoryClockRate, devs[(size_t) i]) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&bus, cudaDevAttrGlobalMemoryBusWidth, devs[(size_t) i]) == cudaSuccess &&
+                        mclk > 0 && bus > 0) {
+                        bw_gbps[(size_t) i] = 2.0 * (double) mclk * 1e3 * ((double) bus / 8.0) / 1e9;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
                 std::vector<int64_t> share((size_t) nd, 0);
-                sw::proportional_layers(room_mib.data(), nd, g.n_layers, share.data());
+                sw::proportional_layers_bw(room_mib.data(), bw_gbps.data(), nd, g.n_layers, per_layer_f, share.data());
                 bool share_ok = true;
                 for (const int64_t s : share) share_ok = share_ok && s >= 2;
                 if (share_ok) {

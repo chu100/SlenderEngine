@@ -232,6 +232,18 @@ class AsyncEngineSupervisor:
             self._ready_fut = asyncio.get_running_loop().create_future()
             kw: dict[str, Any] = {"stdin": asyncio.subprocess.PIPE, "stdout": asyncio.subprocess.PIPE,
                                   "stderr": asyncio.subprocess.PIPE, "limit": 4 * 1024 * 1024}
+            if backend == "sfnx":
+                gpu_val = cfg.get("gpu")
+                if gpu_val is not None:
+                    if isinstance(gpu_val, (list, tuple)):
+                        gpu_str = ",".join(str(x).strip() for x in gpu_val if str(x).strip())
+                    else:
+                        gpu_str = ",".join(part.strip() for part in str(gpu_val).split(",") if part.strip())
+                    if gpu_str:
+                        env = dict(os.environ)
+                        env["CUDA_VISIBLE_DEVICES"] = gpu_str
+                        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                        kw["env"] = env
             if sys.platform.startswith("linux"):
                 kw.update(start_new_session=True, preexec_fn=_linux_pdeathsig)
             elif os.name != "nt":

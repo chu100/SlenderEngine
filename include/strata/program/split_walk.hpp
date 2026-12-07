@@ -17,7 +17,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace strata::program::split_walk {
 
@@ -97,6 +99,106 @@ inline void proportional_layers(const int64_t* room_mib, int n, int64_t layers, 
         given += out[i];
     }
     out[n - 1] = layers - given;
+}
+
+/// Bandwidth-proportional layer split water-filled within each card's VRAM cap (`max_l[i] = room_mib[i] / per_layer_mib`).
+/// Falls back to VRAM-proportional `proportional_layers` if bandwidths are unavailable or VRAM caps cannot cover `layers`.
+inline void proportional_layers_bw(const int64_t* room_mib, const double* bw_gbps, int n,
+                                   int64_t layers, int64_t per_layer_mib, int64_t* out) {
+    if (n <= 0) return;
+    if (n == 1) { out[0] = layers; return; }
+    bool all_bw = (bw_gbps != nullptr);
+    for (int i = 0; i < n && all_bw; ++i) {
+        if (!(bw_gbps[i] > 0.0) || !std::isfinite(bw_gbps[i])) all_bw = false;
+    }
+    if (!all_bw) {
+        proportional_layers(room_mib, n, layers, out);
+        return;
+    }
+    const int64_t min_l = (layers >= 2 * (int64_t) n) ? 2 : (layers >= (int64_t) n ? 1 : 0);
+    std::vector<int64_t> max_l((size_t) n, layers);
+    int64_t sum_max = 0;
+    for (int i = 0; i < n; ++i) {
+        if (per_layer_mib > 0) {
+            const int64_t cap = room_mib[i] > 0 ? (room_mib[i] / per_layer_mib) : 0;
+            max_l[(size_t) i] = (std::min)(layers, (std::max)(min_l, cap));
+        } else {
+            max_l[(size_t) i] = layers;
+        }
+        sum_max += max_l[(size_t) i];
+    }
+    if (sum_max < layers) {
+        proportional_layers(room_mib, n, layers, out);
+        return;
+    }
+    // Water-fill continuous BW-proportional targets within [min_l, max_l[i]] summing to `layers`.
+    std::vector<double> target((size_t) n, 0.0);
+    std::vector<char> fixed((size_t) n, 0);
+    double sum_bw = 0.0;
+    for (int i = 0; i < n; ++i) sum_bw += bw_gbps[i];
+    for (int i = 0; i < n; ++i) target[(size_t) i] = (double) layers * (bw_gbps[i] / sum_bw);
+    for (int iter = 0; iter <= n + 1; ++iter) {
+        bool changed = false;
+        for (int i = 0; i < n; ++i) {
+            if (!fixed[(size_t) i]) {
+                if (target[(size_t) i] < (double) min_l - 1e-9) {
+                    target[(size_t) i] = (double) min_l;
+                    fixed[(size_t) i] = 1;
+                    changed = true;
+                } else if (target[(size_t) i] > (double) max_l[(size_t) i] + 1e-9) {
+                    target[(size_t) i] = (double) max_l[(size_t) i];
+                    fixed[(size_t) i] = 1;
+                    changed = true;
+                }
+            }
+        }
+        double rem_l = (double) layers;
+        double rem_bw = 0.0;
+        for (int i = 0; i < n; ++i) {
+            if (fixed[(size_t) i]) rem_l -= target[(size_t) i];
+            else rem_bw += bw_gbps[i];
+        }
+        if (rem_l < 0.0) rem_l = 0.0;
+        if (rem_bw > 0.0) {
+            for (int i = 0; i < n; ++i) {
+                if (!fixed[(size_t) i]) target[(size_t) i] = rem_l * (bw_gbps[i] / rem_bw);
+            }
+        }
+        if (!changed) break;
+    }
+    // Largest-remainder rounding respecting [min_l, max_l[i]] and exact sum == layers.
+    std::vector<double> rem((size_t) n, 0.0);
+    int64_t sum = 0;
+    for (int i = 0; i < n; ++i) {
+        int64_t v = (int64_t) std::floor(target[(size_t) i] + 1e-9);
+        if (v < min_l) { v = min_l; rem[(size_t) i] = -1.0; }
+        else if (v > max_l[(size_t) i]) { v = max_l[(size_t) i]; rem[(size_t) i] = -1.0; }
+        else rem[(size_t) i] = target[(size_t) i] - (double) v;
+        out[i] = v;
+        sum += v;
+    }
+    while (sum < layers) {
+        int best = -1;
+        for (int i = 0; i < n; ++i) {
+            if (out[i] >= max_l[(size_t) i]) continue;
+            if (best < 0 || rem[(size_t) i] > rem[(size_t) best] + 1e-12) best = i;
+        }
+        if (best < 0) break;
+        ++out[best];
+        rem[(size_t) best] -= 1.0;
+        ++sum;
+    }
+    while (sum > layers) {
+        int worst = -1;
+        for (int i = n - 1; i >= 0; --i) {
+            if (out[i] <= min_l) continue;
+            if (worst < 0 || rem[(size_t) i] < rem[(size_t) worst] - 1e-12) worst = i;
+        }
+        if (worst < 0) break;
+        --out[worst];
+        rem[(size_t) worst] += 1.0;
+        --sum;
+    }
 }
 
 }  // namespace strata::program::split_walk

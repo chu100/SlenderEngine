@@ -95,6 +95,36 @@ int main() {
     check(!split_feasible(r6, 2, 48, 87, 0), "...and not without that relief");
     int64_t r3[2] = {2000, 100};
     check(!split_feasible(r3, 2, 48, 90, 1410), "two cards with 2 GB and 0.1 GB of room do not: fewer cards");
+    // 7. proportional_layers_bw: BW-proportional water-filling within per-card VRAM caps
+    {
+        // 5060 Ti (448 GB/s, 12 GiB room) + 3060 (360 GB/s, 8 GiB room), 40 layers, 250 MiB/layer
+        int64_t rm[2] = {12000, 8000}, sh[2] = {0, 0};
+        double bw[2] = {448.0, 360.0};
+        proportional_layers_bw(rm, bw, 2, 40, 250, sh);
+        check(sh[0] + sh[1] == 40 && sh[0] == 22 && sh[1] == 18, "5060 Ti + 3060 BW split 22/18");
+    }
+    {
+        // Fast card VRAM-capped: 5090 (1792 GB/s, tight 6000 MiB room -> max 15 layers) + 3090 (936 GB/s, 18000 MiB)
+        int64_t rm[2] = {6000, 18000}, sh[2] = {0, 0};
+        double bw[2] = {1792.0, 936.0};
+        proportional_layers_bw(rm, bw, 2, 40, 400, sh);
+        check(sh[0] + sh[1] == 40 && sh[0] == 15 && sh[1] == 25, "VRAM-capped fast card water-fills to 15/25");
+    }
+    {
+        // 3 mismatched cards where card 0 is VRAM-capped and cards 1,2 split remaining by BW
+        int64_t rm[3] = {2000, 12000, 12000}, sh[3] = {0, 0, 0};
+        double bw[3] = {900.0, 600.0, 300.0};
+        proportional_layers_bw(rm, bw, 3, 40, 200, sh);
+        check(sh[0] + sh[1] + sh[2] == 40 && sh[0] == 10 && sh[1] == 20 && sh[2] == 10,
+              "3-card water-fill: card 0 capped at 10, cards 1 & 2 split 30 by 2:1 BW -> 20/10");
+    }
+    {
+        // Missing BW falls back to VRAM-proportional
+        int64_t rm[2] = {5285, 3875}, sh[2] = {0, 0};
+        double bw[2] = {0.0, 360.0};
+        proportional_layers_bw(rm, bw, 2, 48, 100, sh);
+        check(sh[0] == 28 && sh[1] == 20, "0 BW falls back to proportional_layers (28/20)");
+    }
     if (g_fail == 0) std::printf("split_walk_test: ok\n");
     return g_fail == 0 ? 0 : 1;
 }

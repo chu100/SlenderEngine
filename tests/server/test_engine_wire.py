@@ -252,3 +252,25 @@ async def test_unload_and_restart_lifecycle():
     assert eng.state == "ready" and pid2 is not None and pid2 != pid1
     await eng.shutdown()
     assert eng.state == "unloaded"
+
+
+@pytest.mark.asyncio
+async def test_sfnx_load_sets_cuda_visible_devices_env(tmp_path: Path):
+    env_dump = tmp_path / "env.txt"
+    probe_script = (
+        "import os, sys, pathlib; "
+        f"pathlib.Path({str(env_dump)!r}).write_text("
+        "f\"{os.environ.get('CUDA_VISIBLE_DEVICES','')}|{os.environ.get('CUDA_DEVICE_ORDER','')}\", encoding='utf-8'); "
+        "print('INFO engine=sfnx batch_slots=1', flush=True); "
+        "print('READY 8192', flush=True); "
+        "sys.stdin.read()"
+    )
+    eng = AsyncEngineSupervisor()
+    await eng.load(
+        {"gpu": "1, 2"},
+        argv_override=[sys.executable, "-u", "-c", probe_script],
+        backend_override="sfnx",
+    )
+    assert eng.loaded and eng.backend == "sfnx"
+    assert env_dump.read_text(encoding="utf-8") == "1,2|PCI_BUS_ID"
+    await eng.shutdown()

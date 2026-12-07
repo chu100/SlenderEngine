@@ -306,6 +306,7 @@ __device__ __forceinline__ mm_f8 mma_wmma12(const mm_h8& a, const mm_h8& b, cons
 #endif
 }
 #else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
 // d (each quad-pair's 8 x 8) += a (8 x 4, row-major: this lane's row, 4 halves in a0 a1) b (4 x 8, col-major: this
 // lane's column), f16 products with f32 accumulation: Volta's HMMA.884
 __device__ __forceinline__ void mma_884(float (&d)[8], unsigned a0, unsigned a1, unsigned b0, unsigned b1) {
@@ -315,8 +316,16 @@ __device__ __forceinline__ void mma_884(float (&d)[8], unsigned a0, unsigned a1,
                  : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 }
 #endif
-
-#if FNX_ARCH >= 80 && !FNX_HIP
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
+// d (16 x 8) += a (16 x 8, row-major) b (8 x 8, col-major): Turing's HMMA.1688, f16 products with f32 accumulation.
+// Same lane fragment layout as mma_16816 split into two k=8 halves.
+__device__ __forceinline__ void mma_1688(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(b0));
+}
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // d (16 x 8) += a (16 x 16, row-major) b (16 x 8, col-major): Ampere's HMMA.16816, f16 products with f32 accumulation. Lane (g = lane / 4,
 // t = lane % 4) holds a0 = (row g, k 2t..2t+1), a1 = (row g + 8, k 2t..), a2 = (row g, k 2t + 8..), a3 = (row g + 8, k 2t + 8..);
 // b0 = (k 2t..2t+1, column g), b1 = (k 2t + 8.., column g); d0 d1 = (row g, columns 2t, 2t + 1), d2 d3 = (row g + 8, same columns)
@@ -326,13 +335,14 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], uint32_t a0, uint32_t a
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 #endif
+#endif
 
 // the output staging's row stride in floats (8 past the tile: fewer conflicts than none or 16)
 template <int BM>
 constexpr int MM_SLD = BM + 8;
 // the block's shared memory: the weight and activation tiles, later the output staging over them
 template <int BM>
-constexpr size_t mm_smem() { return std::max(sizeof(__half) * (BM + PF_JOB) * MM_LD, PF_JOB * MM_SLD<BM> * sizeof(float)); }
+constexpr size_t mm_smem() { return (std::max)(sizeof(__half) * (BM + PF_JOB) * MM_LD, PF_JOB * MM_SLD<BM> * sizeof(float)); }
 
 // out[jb.out[j] * nrows + row] = sum_k W_e[row][k] * x[jb.y[j] * ldx + k] for the job's rows j, BM rows of the expert
 // from row BM * blockIdx.x. Each warp holds a 32-row x (64 / WT)-token output (2 x TT WMMA tiles, so a fragment loaded
@@ -346,7 +356,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     constexpr int MM_NT = PF_JOB / 16;   // token tiles of a job
     constexpr int WR = BM / 32, WT = MM_THREADS / 32 / WR, TT = MM_NT / WT, NP = BM / MM_PASS, LO = 16 * TT;
     static_assert(WR * WT == MM_THREADS / 32 && TT * WT == MM_NT && NP * MM_PASS == BM, "warp layout");
-#if FNX_ARCH < 80
+#if !FNX_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     static_assert(PF_JOB == 64, "the m8n8k4 path is laid out for 64-row jobs");
 #endif
     const int ji = blockIdx.y;
@@ -374,20 +384,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
         for (int b = 0; b < TT; ++b)
 #pragma unroll
             for (int j = 0; j < 8; ++j) acc[a][b][j] = 0.f;
-#elif FNX_ARCH >= 80
-    // the warp's 32 rows x 16 TT tokens on HMMA.16816 (mma_16816): 2 row tiles of 16 x 2 TT token tiles of 8; lane (g, t4) loads the
-    // 32-bit operand pairs of the fragment layout above from the weight tile (rows) and the activation tile (tokens) in shared memory
-    const int lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
-    const __half* arow = sw + (rg * 32 + g) * MM_LD + 2 * t4;
-    const __half* bcol = sx + (tb * 16 + g) * MM_LD + 2 * t4;
-    float acc[2][2 * TT][4];
-#pragma unroll
-    for (int a = 0; a < 2; ++a)
-#pragma unroll
-        for (int b = 0; b < 2 * TT; ++b)
-#pragma unroll
-            for (int j = 0; j < 4; ++j) acc[a][b][j] = 0.f;
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     // the warp's 32 rows x 16 TT tokens on HMMA.884 (mma_884): quad-pair q (lanes 4q..4q+3, 4q+16..4q+19) takes rows
     // 16 (q >> 1) and tokens 8 TT (q & 1) of them, as 2 x TT tiles of 8 x 8; this lane loads row / token `rl` of a tile
     const int lane = threadIdx.x & 31, q = (lane >> 2) & 3, rl = (lane & 3) + ((lane >> 4) & 1) * 4;
@@ -403,6 +400,19 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
         for (int b = 0; b < TT; ++b)
 #pragma unroll
             for (int j = 0; j < 8; ++j) acc[a][b][j] = 0.f;
+#else
+    // sm_80+ (HMMA.16816), sm_75 (HMMA.1688 x2), and < sm_70 scalar fallback share the same 16x8 lane-accumulator layout:
+    // 2 row tiles of 16 x 2 TT token tiles of 8; lane (g, t4) owns rows g, g+8 and columns 2*t4, 2*t4+1.
+    const int lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    const __half* arow = sw + (rg * 32 + g) * MM_LD + 2 * t4;
+    const __half* bcol = sx + (tb * 16 + g) * MM_LD + 2 * t4;
+    float acc[2][2 * TT][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2 * TT; ++b)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[a][b][j] = 0.f;
 #endif
     const char* we = moe_expert(w, jb.w);
     MmTile<TYPE> wt[NP];
@@ -439,7 +449,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
                 for (int r = 0; r < 2; ++r)
 #pragma unroll
                     for (int t = 0; t < TT; ++t) acc[r][t] = mma_wmma12(a[r], b[t], acc[r][t]);
-#elif FNX_ARCH >= 80
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 uint32_t fa[2][4], fb[2 * TT][2];
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
@@ -459,7 +469,30 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
                 for (int r = 0; r < 2; ++r)
 #pragma unroll
                     for (int u = 0; u < 2 * TT; ++u) mma_16816(acc[r][u], fa[r][0], fa[r][1], fa[r][2], fa[r][3], fb[u][0], fb[u][1]);
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+                uint32_t fa[2][4], fb[2 * TT][2];
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const __half* ap = arow + r * 16 * MM_LD + kk;
+                    fa[r][0] = *reinterpret_cast<const uint32_t*>(ap);
+                    fa[r][1] = *reinterpret_cast<const uint32_t*>(ap + 8 * MM_LD);
+                    fa[r][2] = *reinterpret_cast<const uint32_t*>(ap + 8);
+                    fa[r][3] = *reinterpret_cast<const uint32_t*>(ap + 8 * MM_LD + 8);
+                }
+#pragma unroll
+                for (int u = 0; u < 2 * TT; ++u) {
+                    const __half* bp = bcol + u * 8 * MM_LD + kk;
+                    fb[u][0] = *reinterpret_cast<const uint32_t*>(bp);
+                    fb[u][1] = *reinterpret_cast<const uint32_t*>(bp + 8);
+                }
+#pragma unroll
+                for (int r = 0; r < 2; ++r)
+#pragma unroll
+                    for (int u = 0; u < 2 * TT; ++u) {
+                        mma_1688(acc[r][u], fa[r][0], fa[r][1], fb[u][0]);
+                        mma_1688(acc[r][u], fa[r][2], fa[r][3], fb[u][1]);
+                    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
                 // 16 k: a 16-byte load per tile row (8 k) twice; each 4 k of it is one HMMA's operand
                 uint4 a[2][2], b[TT][2];
 #pragma unroll
@@ -480,6 +513,24 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
                             const uint4& B = b[t][k4 >> 1];
                             mma_884(acc[r][t], k4 & 1 ? A.z : A.x, k4 & 1 ? A.w : A.y, k4 & 1 ? B.z : B.x, k4 & 1 ? B.w : B.y);
                         }
+#else
+                // Safe scalar FP16/FP32 fallback for pre-Volta (< sm_70) / host pass
+                for (int r = 0; r < 2; ++r) {
+                    const __half* a0p = sw + (rg * 32 + r * 16 + g) * MM_LD + kk;
+                    const __half* a1p = sw + (rg * 32 + r * 16 + g + 8) * MM_LD + kk;
+                    for (int u = 0; u < 2 * TT; ++u) {
+                        const __half* b0p = sx + (tb * 16 + u * 8 + 2 * t4) * MM_LD + kk;
+                        const __half* b1p = sx + (tb * 16 + u * 8 + 2 * t4 + 1) * MM_LD + kk;
+                        for (int k = 0; k < 16; ++k) {
+                            const float a0f = __half2float(a0p[k]), a1f = __half2float(a1p[k]);
+                            const float b0f = __half2float(b0p[k]), b1f = __half2float(b1p[k]);
+                            acc[r][u][0] = fmaf(a0f, b0f, acc[r][u][0]);
+                            acc[r][u][1] = fmaf(a0f, b1f, acc[r][u][1]);
+                            acc[r][u][2] = fmaf(a1f, b0f, acc[r][u][2]);
+                            acc[r][u][3] = fmaf(a1f, b1f, acc[r][u][3]);
+                        }
+                    }
+                }
 #endif
             }
         }
@@ -501,16 +552,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
 #pragma unroll
             for (int j = 0; j < 8; ++j) d[FNX_WMMA_GFX11 ? 2 * j : j] = acc[r][t][j];
         }
-#elif FNX_ARCH >= 80
-    // a lane's accumulators of a 16 x 8 tile: rows g and g + 8, columns 2 t4 and 2 t4 + 1 (mma_16816)
-    float* sob = so + (split ? tg * LO * SLD : tb * 16 * SLD) + rg * 32;   // the warp's rows, its first token
-#pragma unroll
-    for (int r = 0; r < 2; ++r)
-#pragma unroll
-        for (int u = 0; u < 2 * TT; ++u)
-#pragma unroll
-            for (int j = 0; j < 4; ++j) sob[(u * 8 + 2 * t4 + (j & 1)) * SLD + r * 16 + g + (j >> 1) * 8] = acc[r][u][j];
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     // a lane's accumulators in an 8 x 8 tile (measured, tools/m884_probe.cu): rows r0 and r0 + 2, columns cb, cb + 1,
     // cb + 4, cb + 5, in the order (r0,cb) (r0,cb+1) (r1,cb) (r1,cb+1) (r0,cb+4) (r0,cb+5) (r1,cb+4) (r1,cb+5)
     const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4, cb = lane & 2;
@@ -525,6 +567,15 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
                 const int tok = (q & 1) * 8 * TT + t * 8 + ((cb + (j & 1) + ((j >> 2) & 1) * 4) ^ sw4);
                 sob[tok * SLD + row] = acc[r][t][j];
             }
+#else
+    // a lane's accumulators of a 16 x 8 tile: rows g and g + 8, columns 2 t4 and 2 t4 + 1 (mma_16816 / mma_1688 / fallback)
+    float* sob = so + (split ? tg * LO * SLD : tb * 16 * SLD) + rg * 32;   // the warp's rows, its first token
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int u = 0; u < 2 * TT; ++u)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sob[(u * 8 + 2 * t4 + (j & 1)) * SLD + r * 16 + g + (j >> 1) * 8] = acc[r][u][j];
 #endif
     __syncthreads();
     for (int e = threadIdx.x; e < n * BM; e += MM_THREADS) {

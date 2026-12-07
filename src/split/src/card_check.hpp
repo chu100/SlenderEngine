@@ -22,6 +22,41 @@ inline void require_card_arch(int dev, const std::string& name, int major, int m
                                  ": rebuild with make ARCH=" + std::to_string(cc) + " (the Makefile says if it builds for that one)");
 }
 
+// Multi-arch fatbin check: every card's compute capability (major * 10 + minor) must be in the compiled arch list
+// (e.g. FNX_ARCH_LIST="86,89,120"), so mismatched cards (e.g. RTX 5060 Ti sm_120 + RTX 3060 sm_86) each run their
+// native CUBIN while an uncompiled arch is refused upfront instead of hitting invalid device function or silent PTX JIT.
+inline void require_card_arch_in_list(int dev, const std::string& name, int major, int minor, const std::string& arch_list) {
+    const int cc = major * 10 + minor;
+    std::string formatted;
+    size_t i = 0;
+    while (i < arch_list.size()) {
+        while (i < arch_list.size() && (arch_list[i] == ',' || arch_list[i] == ';' || arch_list[i] == ' ' || arch_list[i] == '\t')) ++i;
+        if (i >= arch_list.size()) break;
+        size_t j = i;
+        while (j < arch_list.size() && arch_list[j] != ',' && arch_list[j] != ';' && arch_list[j] != ' ' && arch_list[j] != '\t') ++j;
+        const std::string tok = arch_list.substr(i, j - i);
+        i = j;
+        int val = 0;
+        size_t k = 0;
+        if (tok.size() >= 3 && tok[0] == 's' && tok[1] == 'm' && tok[2] == '_') k = 3;
+        bool has_dig = false;
+        while (k < tok.size() && tok[k] >= '0' && tok[k] <= '9') {
+            has_dig = true;
+            val = val * 10 + (tok[k] - '0');
+            ++k;
+        }
+        if (has_dig) {
+            if (val == cc) return;
+            if (!formatted.empty()) formatted += ",";
+            formatted += "sm_" + std::to_string(val);
+        }
+    }
+    throw std::runtime_error("card " + std::to_string(dev) + " (" + name + ") is compute capability " + std::to_string(major) + "." +
+                             std::to_string(minor) + " (sm_" + std::to_string(cc) + ") and this build only has kernels for " +
+                             (formatted.empty() ? std::string("(none)") : formatted) +
+                             ": rebuild with -DSTRATA_SPLIT_ARCHS=\"" + (arch_list.empty() ? std::to_string(cc) : (arch_list + ";" + std::to_string(cc))) + "\"");
+}
+
 // s as 1 to max_digits hex digits (after a 0x when prefix allows one) and nothing else, max_digits at most 16 (more would
 // wrap the value). sscanf's %x takes a sign and wraps what is too wide, so "-0x1" would read as all ones and
 // "100000001" as 1

@@ -163,6 +163,7 @@ inline constexpr EnvSpec kPublicEnvVars[] = {
     {"SLENDER_RING_X4",               "1",      "split",   false, "4-way ring-allreduce vectorization in multi-GPU strata-split (0 opts out)"},
     {"SLENDER_QSA_HSHARD",            "1",      "split",   false, "Head-sharded QSA attention across GPUs in strata-split (0 opts out)"},
     {"SLENDER_DOWN_Q41",              "1",      "split",   true,  "Pack Q4_K down-proj weights as Q4_1 in strata-split (-16.7% VRAM vs Q5_1; 0 falls back to Q5_1)"},
+    {"SLENDER_TP_WEIGHTS",            "auto",   "split",   false, "Per-card tensor-parallel weight ratios for mismatched GPUs (auto or w0,w1,...)"},
 };
 
 inline void print_public_env_vars(std::FILE* out = stdout) {

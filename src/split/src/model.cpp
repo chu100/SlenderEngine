@@ -133,8 +133,13 @@ void check_cards() {
         }
         (void) FNX_ARCH;
 #else
+#ifdef FNX_ARCH_LIST
+        require_card_arch_in_list(dev, prop.name, prop.major, prop.minor, FNX_ARCH_LIST);
+#else
         require_card_arch(dev, prop.name, prop.major, prop.minor, FNX_ARCH);
 #endif
+#endif
+        (void) probe_card_cap(dev);
 #if FNX_HOSTRING
         (void) skip_bar1;   // no card writes into another: the identity-domain and BAR1 requirements do not apply
 #else
@@ -1585,12 +1590,22 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
             if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vocab_file + " holds a token outside the vocabulary");
     }
     cards.resize(NCARD);
-    const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
+    if (m.tp_weights.size() == (size_t) NCARD && !tp_weights_are_uniform(m.tp_weights)) {
+        const auto vparts = partition_vocab(m.tp_weights, (int) vocab.size(), 32);
+        for (int c = 0; c < NCARD; ++c) {
+            cards[c].dv0 = vparts[(size_t) c].first;
+            cards[c].dv1 = vparts[(size_t) c].second;
+        }
+    } else {
+        const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
+        for (int c = 0; c < NCARD; ++c) {
+            cards[c].dv0 = (std::min)((int) vocab.size(), c * step);
+            cards[c].dv1 = (std::min)((int) vocab.size(), (c + 1) * step);
+        }
+    }
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c) {
-        cards[c].dv0 = std::min((int) vocab.size(), c * step);
-        cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
         th.emplace_back([&, c] {
             try {
                 MtpCard& mc = cards[c];
@@ -1634,10 +1649,18 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
             if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vf + " holds a token outside the vocabulary");
     }
     cards.resize(NCARD);
-    const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
-    for (int c = 0; c < NCARD; ++c) {
-        cards[c].dv0 = std::min((int) vocab.size(), c * step);
-        cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
+    if (m.tp_weights.size() == (size_t) NCARD && !tp_weights_are_uniform(m.tp_weights)) {
+        const auto vparts = partition_vocab(m.tp_weights, (int) vocab.size(), 32);
+        for (int c = 0; c < NCARD; ++c) {
+            cards[c].dv0 = vparts[(size_t) c].first;
+            cards[c].dv1 = vparts[(size_t) c].second;
+        }
+    } else {
+        const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
+        for (int c = 0; c < NCARD; ++c) {
+            cards[c].dv0 = (std::min)((int) vocab.size(), c * step);
+            cards[c].dv1 = (std::min)((int) vocab.size(), (c + 1) * step);
+        }
     }
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
@@ -1804,6 +1827,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                                      " visible: set CUDA_VISIBLE_DEVICES (a config's \"gpu\") to " + std::to_string(NCARD) +
                                      " of them, or build for " + std::to_string(ndev) + " (make FNX_NCARD=" + std::to_string(ndev) + ")");
         check_cards();
+        caps.resize(NCARD);
+        for (int c = 0; c < NCARD; ++c) caps[(size_t) c] = card_cap(c);
     }
     check_supported(g);
 #if FNX_27B
@@ -1930,17 +1955,70 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     ple_image = g.has(p + "ple.image_token_id") ? g.i(p + "ple.image_token_id") : 248056;
 #endif
     cards.resize(NCARD);
-    // key heads per card (their q and k), value heads (numbered s * NKH + k, listed ascending: the order the card's
-    // slices are laid out in) and FF slices, by card_split.hpp's rule
-    int kparts[NCARD][2], ffparts[NCARD][2];
-    std::vector<std::vector<int>> vparts(NCARD);
-    for (int c = 0; c < NCARD; ++c) {
-        kparts[c][0] = khead_first(NCARD, c);
-        kparts[c][1] = khead_count(NCARD, c);
-        ffparts[c][0] = ff_lo(NCARD, c);
-        ffparts[c][1] = ff_hi(NCARD, c);
+    // Estimate sharded vs fixed-per-card VRAM for BW/VRAM-weighted TP auto-sizing (exclude RAM-resident embeddings).
+    double sharded_bytes = 0.0;
+    double fixed_per_card = 2.0 * (double) (1ull << 30);   // baseline CUDA context + KV + scratch per card
+    for (const auto& kv : g.tensors()) {
+        const std::string& nm = kv.first;
+        const double nb = (double) kv.second.nbytes;
+        if (nm == "token_embd.weight" || nm == "per_layer_token_embd.weight") continue;
+        if (nm == "output.weight" ||
+            nm.find("ffn_gate") != std::string::npos || nm.find("ffn_up") != std::string::npos ||
+            nm.find("ffn_down") != std::string::npos || nm.find("attn_qkv") != std::string::npos ||
+            nm.find("ssm_out") != std::string::npos || nm.find("ssm_in") != std::string::npos ||
+            nm.find("attn_q.") != std::string::npos || nm.find("attn_output.") != std::string::npos) {
+            sharded_bytes += nb;
+        } else {
+            fixed_per_card += nb;
+        }
     }
-    for (int v = 0; v < NVH; ++v) vparts[(size_t) vhead_card(NCARD, v)].push_back(v);
+    const char* tp_w_env = env_raw("FNX_TP_WEIGHTS");
+    const std::string tp_w_spec = tp_w_env ? std::string(tp_w_env) : std::string("auto");
+    tp_weights = compute_tp_weights(caps, sharded_bytes, fixed_per_card, tp_w_spec, FF, FF_CARD_MAX);
+    const bool asym_tp = !tp_weights_are_uniform(tp_weights);
+
+    // key heads per card (their q and k), value heads (numbered s * NKH + k, listed ascending: the order the card's
+    // slices are laid out in), FF slices, and output vocabulary slices.
+    int kparts[NCARD][2], ffparts[NCARD][2], vrange[NCARD][2];
+    std::vector<std::vector<int>> vparts(NCARD);
+    if (asym_tp) {
+        const auto ffp = partition_ff(tp_weights, FF, FF_CARD_MAX);
+        const auto gp = partition_gdn_heads(tp_weights, NKH, VPK);
+        const auto vp = partition_vocab(tp_weights, vocab, 32);
+        for (int c = 0; c < NCARD; ++c) {
+            ffparts[c][0] = ffp[(size_t) c].first;
+            ffparts[c][1] = ffp[(size_t) c].second;
+            kparts[c][0] = gp.kparts[(size_t) c].first;
+            kparts[c][1] = gp.kparts[(size_t) c].second;
+            vparts[(size_t) c] = gp.vparts[(size_t) c];
+            vrange[c][0] = vp[(size_t) c].first;
+            vrange[c][1] = vp[(size_t) c].second;
+        }
+        std::string ws, ffs_s, kh_s, vs;
+        for (int c = 0; c < NCARD; ++c) {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%.3f", tp_weights[(size_t) c]);
+            ws += (c ? ", " : "") + std::string(buf);
+            ffs_s += (c ? ", " : "") + std::to_string(ffparts[c][1] - ffparts[c][0]);
+            kh_s += (c ? ", " : "") + std::to_string(kparts[c][1]);
+            vs += (c ? ", " : "") + std::to_string(vrange[c][1] - vrange[c][0]);
+        }
+        std::fprintf(stderr, "slenderengine: asymmetric TP%d weights [%s] -> FF [%s], GDN kh [%s], vocab [%s]\n",
+                     NCARD, ws.c_str(), ffs_s.c_str(), kh_s.c_str(), vs.c_str());
+    } else {
+        for (int c = 0; c < NCARD; ++c) {
+            kparts[c][0] = khead_first(NCARD, c);
+            kparts[c][1] = khead_count(NCARD, c);
+            ffparts[c][0] = ff_lo(NCARD, c);
+            ffparts[c][1] = ff_hi(NCARD, c);
+        }
+        for (int v = 0; v < NVH; ++v) vparts[(size_t) vhead_card(NCARD, v)].push_back(v);
+        const int vstep = (vocab + NCARD - 1) / NCARD;
+        for (int c = 0; c < NCARD; ++c) {
+            vrange[c][0] = c * vstep;
+            vrange[c][1] = (std::min)(vocab, (c + 1) * vstep);
+        }
+    }
     for (int c = 0; c < NCARD; ++c) {
         const std::string slice = "card " + std::to_string(c) + "'s FF slice [" + std::to_string(ffparts[c][0]) + ", " +
                                   std::to_string(ffparts[c][1]) + ")";
@@ -1965,7 +2043,6 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
             if (seen[(size_t) v] != 1)
                 throw std::runtime_error("slenderengine: value head " + std::to_string(v) + " is on " + std::to_string(seen[(size_t) v]) + " cards");
     }
-    const int vstep = (vocab + NCARD - 1) / NCARD;
     for (int c = 0; c < NCARD; ++c) {
         CardW& cw = cards[c];
         cw.dev = c;
@@ -1978,8 +2055,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         cw.nkv = (cw.q0 + cw.nq - 1) / (NQH / NKVH) - cw.kv0 + 1;
         cw.ff0 = ffparts[c][0];
         cw.ff1 = ffparts[c][1];
-        cw.v0 = c * vstep;
-        cw.v1 = std::min(vocab, (c + 1) * vstep);
+        cw.v0 = vrange[c][0];
+        cw.v1 = vrange[c][1];
     }
 #if FNX_27B
     for (int c = 0; c < NCARD; ++c) cards[c].fd0 = ffd_lo(NCARD, c), cards[c].fd1 = ffd_lo(NCARD, c + 1);

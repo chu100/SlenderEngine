@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "card_cap.hpp"
 #include "gguf.hpp"
 
 namespace fnx {
@@ -69,10 +70,9 @@ constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
 namespace fnx {
 
 static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
-// the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
-// evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
-// buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
-constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
+// the widest FF slice a card gets under asymmetric TP weights: up to 75% of FF rounded to 32-value blocks
+// (384 for Qwen4 FF=512, 480 for Flash-Next FF=640): what the down kernels' per-card buffers are sized for.
+constexpr int FF_CARD_MAX = ((FF * 3 / 4 + 31) / 32) * 32;
 // the shared expert's FF slice on a card, at most, for its fused path inside the routed launches (dense.cuh)
 constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 static_assert(NQH % NCARD == 0, "the attention's query heads split evenly over the cards");
@@ -259,6 +259,8 @@ struct Model {
     Gguf g;
     std::unique_ptr<Gguf> ple_g;       // optional external --ple-gguf holding per_layer_token_embd.weight
     std::vector<CardW> cards;
+    std::vector<CardCap> caps;         // per-card hardware capabilities probed at load (kept outside CardW)
+    std::vector<double> tp_weights;    // normalized per-card TP weights (uniform or BW/VRAM-weighted)
     const Tensor* tok_embd = nullptr;  // stays in the mapping: rows are gathered on the host
     const Tensor* ple_table = nullptr;
     std::vector<uint64_t> ple_mult, ple_off, ple_vocab;

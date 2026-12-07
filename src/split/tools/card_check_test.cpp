@@ -271,6 +271,115 @@ int main() {
         if (got.find(want) == std::string::npos) fail("leave_card_out on " + std::to_string(n) + " cards: '" + got + "', want '" + want + "'");
     }
 
+    // ---- Part A: multi-arch list validation & CardCap predicates ----
+    auto arch_list = [&](const char* name, int major, int minor, const char* list, const std::string& says) {
+        try {
+            fnx::require_card_arch_in_list(0, name, major, minor, list);
+            if (!says.empty()) fail(std::string(name) + " on [" + list + "] passed, want refused");
+        } catch (const std::runtime_error& e) {
+            if (says.empty()) fail(std::string(name) + " on [" + list + "] refused: " + e.what());
+            else if (std::string(e.what()).find(says) == std::string::npos)
+                fail(std::string(name) + ": refused with '" + e.what() + "', want '" + says + "'");
+        }
+    };
+    arch_list("RTX 5060 Ti", 12, 0, "86,89,120", "");
+    arch_list("RTX 3060", 8, 6, "86,89,120", "");
+    arch_list("RTX 4060", 8, 9, "86,89,120", "");
+    arch_list("RTX 2080 Ti", 7, 5, "86,89,120", "sm_75");
+    arch_list("RTX 2080 Ti", 7, 5, "75,86,89,120", "");
+    arch_list("Tesla V100", 7, 0, "86,120", "sm_86,sm_120");
+    {
+        fnx::CardCap c70{}; c70.cc = 70;
+        fnx::CardCap c75{}; c75.cc = 75;
+        fnx::CardCap c86{}; c86.cc = 86;
+        if (!c70.has_hmma_884() || c70.has_hmma_1688() || c70.has_imma_s8() || c70.has_cp_async())
+            fail("CardCap sm_70 feature flags");
+        if (!c75.has_hmma_884() || !c75.has_hmma_1688() || c75.has_hmma_16816() || c75.has_imma_s8() || c75.has_cp_async())
+            fail("CardCap sm_75 feature flags");
+        if (!c86.has_hmma_16816() || !c86.has_imma_s8() || !c86.has_bf16_tc() || !c86.has_cp_async())
+            fail("CardCap sm_86 feature flags");
+    }
+
+    // ---- Part B: BW/VRAM-weighted asymmetric TP weights & discrete partitioners ----
+    auto mk_cap = [](int dev, int cc, double bw, double free_gib) {
+        fnx::CardCap c{};
+        c.dev = dev;
+        c.cc = cc;
+        c.cc_major = cc / 10;
+        c.cc_minor = cc % 10;
+        c.bw_gbps = bw;
+        c.free_vram = (size_t) (free_gib * (double) (1ull << 30));
+        c.total_vram = c.free_vram;
+        return c;
+    };
+    const double G = (double) (1ull << 30);
+
+    // 1. 5060 Ti (16 GB, 448 GB/s) + 3060 (12 GB, 360 GB/s)
+    {
+        const std::vector<fnx::CardCap> caps = {mk_cap(0, 120, 448.0, 15.2), mk_cap(1, 86, 360.0, 11.4)};
+        const auto w = fnx::compute_tp_weights(caps, 18.0 * G, 2.0 * G, "auto", 512, 384);
+        if (w.size() != 2 || fnx::tp_weights_are_uniform(w) || std::fabs(w[0] - 448.0 / 808.0) > 1e-4)
+            fail("5060 Ti + 3060 weights unexpected");
+        const auto ff = fnx::partition_ff(w, 512, 384);
+        if (ff.size() != 2 || ff[0].second - ff[0].first != 288 || ff[1].second - ff[1].first != 224)
+            fail("5060 Ti + 3060 FF partition want 288:224");
+        const auto gp = fnx::partition_gdn_heads(w, 16, 2);
+        if (gp.kparts[0].second != 9 || gp.kparts[1].second != 7 || gp.vparts[0].size() != 18 || gp.vparts[1].size() != 14)
+            fail("5060 Ti + 3060 GDN partition want 9:7 kh (18:14 vh)");
+        const auto vp = fnx::partition_vocab(w, 248320, 32);
+        if (vp[0].first != 0 || vp[0].second % 32 != 0 || vp[1].first != vp[0].second || vp[1].second != 248320)
+            fail("5060 Ti + 3060 vocab partition alignment/sum");
+    }
+    // 2. 3060 Ti (8 GB, 448 GB/s) + 4060 (8 GB, 272 GB/s)
+    {
+        const std::vector<fnx::CardCap> caps = {mk_cap(0, 86, 448.0, 7.6), mk_cap(1, 89, 272.0, 7.6)};
+        const auto w = fnx::compute_tp_weights(caps, 8.5 * G, 1.2 * G, "auto", 512, 384);
+        if (w.size() != 2 || w[0] < 0.60 || w[0] > 0.64) fail("3060 Ti + 4060 weights unexpected");
+        const auto ff = fnx::partition_ff(w, 512, 384);
+        if (ff[0].second - ff[0].first != 320 || ff[1].second - ff[1].first != 192)
+            fail("3060 Ti + 4060 FF partition want 320:192");
+        const auto gp = fnx::partition_gdn_heads(w, 16, 2);
+        if (gp.kparts[0].second != 10 || gp.kparts[1].second != 6)
+            fail("3060 Ti + 4060 GDN partition want 10:6 kh");
+    }
+    // 3. 2x 5060 Ti symmetry deadband (<= 1.05 -> exact uniform 0.5/0.5)
+    {
+        const std::vector<fnx::CardCap> caps = {mk_cap(0, 120, 448.0, 15.0), mk_cap(1, 120, 452.0, 15.0)};
+        const auto w = fnx::compute_tp_weights(caps, 18.0 * G, 2.0 * G, "auto", 512, 384);
+        if (!fnx::tp_weights_are_uniform(w)) fail("2x 5060 Ti symmetry deadband did not snap to uniform");
+    }
+    // 4. VRAM-clamped water-filling: fast card with low free VRAM gives excess to slower card with ample VRAM
+    {
+        const std::vector<fnx::CardCap> caps = {mk_cap(0, 120, 1792.0, 8.0), mk_cap(1, 86, 936.0, 22.0)};
+        const auto w = fnx::compute_tp_weights(caps, 20.0 * G, 2.0 * G, "auto", 512, 384);
+        if (std::fabs(w[0] - 0.30) > 1e-4 || std::fabs(w[1] - 0.70) > 1e-4)
+            fail("VRAM-clamped water-fill want 0.30/0.70");
+        const auto ff = fnx::partition_ff(w, 512, 384);
+        if (ff[0].second - ff[0].first != 160 || ff[1].second - ff[1].first != 352)
+            fail("VRAM-clamped FF want 160:352");
+    }
+    // 5. Explicit TP4 "34,26,22,18" -> 160,128,128,96 FF
+    {
+        const std::vector<fnx::CardCap> caps4(4);
+        const auto w4 = fnx::compute_tp_weights(caps4, 0.0, 0.0, "34,26,22,18", 512, 384);
+        const auto ff4 = fnx::partition_ff(w4, 512, 384);
+        if (ff4.size() != 4 || ff4[0].second - ff4[0].first != 160 || ff4[1].second - ff4[1].first != 128 ||
+            ff4[2].second - ff4[2].first != 128 || ff4[3].second - ff4[3].first != 96)
+            fail("explicit TP4 34,26,22,18 FF want 160,128,128,96");
+        const auto gp4 = fnx::partition_gdn_heads(w4, 16, 2);
+        int sum_kh = 0, sum_vh = 0;
+        for (int c = 0; c < 4; ++c) { sum_kh += gp4.kparts[(size_t) c].second; sum_vh += (int) gp4.vparts[(size_t) c].size(); }
+        if (sum_kh != 16 || sum_vh != 32) fail("explicit TP4 GDN sum != 16/32");
+    }
+    // 6. Bad explicit weights refused
+    for (const char* bad : {"50", "50,0", "-10,110", "50,abc"}) {
+        try {
+            (void) fnx::compute_tp_weights(std::vector<fnx::CardCap>(2), 0.0, 0.0, bad, 512, 384);
+            fail(std::string("bad tp-weights '") + bad + "' accepted");
+        } catch (const std::runtime_error&) {
+        }
+    }
+
     if (fails) {
         std::printf("card_check_test: %d failed\n", fails);
         return 1;

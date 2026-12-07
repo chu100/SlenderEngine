@@ -1,6 +1,7 @@
 // fnx kernels. Quantized dot products come from ggml (vecdotq.cuh), the rest follows llama.cpp's qwen4exp graph
 // (src/models/qwen4exp.cpp) operation by operation.
 #include "kernels.hpp"
+#include "card_cap.hpp"
 #include "env.hpp"
 
 #include <cuda_fp16.h>
@@ -2240,23 +2241,25 @@ size_t attn_prompt_block_floats(int C) { return (size_t) C * ATT_OWN * AP_W; }
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
                  const int* n_cells, int card, int C, int r0, int T, float* part, void* st) {
     if (T == 0) return;   // an empty half of a one-row chunk
-#if !FNX_HIP && FNX_ARCH >= 80
-    // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP keeps the f16 kernel
+#if !FNX_HIP
+    // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP and <sm_80 keep the f16 kernel
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
     const bool i8 = i8_env >= 0 ? i8_env != 0 : attn_i8_default();
     if (i8 && g.q8) {
-        static bool attr[64] = {};
         int dev = 0;
         cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attr[dev]) {
-            cudaFuncSetAttribute(k_pf_attn_i8<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);   // three blocks an SM
-            cudaGetLastError();
-            attr[dev] = true;
+        if (card_cap(dev).has_imma_s8()) {
+            static std::atomic<bool> attr[64]{};
+            if (dev >= 0 && dev < 64 && !attr[dev].load(std::memory_order_acquire)) {
+                cudaFuncSetAttribute(k_pf_attn_i8<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);   // three blocks an SM
+                cudaGetLastError();
+                attr[dev].store(true, std::memory_order_release);
+            }
+            k_pf_attn_i8<false><<<dim3(T, NKVH), AI_THREADS, sizeof(AiSmem), (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0,
+                                                                                                  cells, n_cells, card, C, r0, part);
+            ck_launch("attn_prompt (int8)");
+            return;
         }
-        k_pf_attn_i8<false><<<dim3(T, NKVH), AI_THREADS, sizeof(AiSmem), (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0,
-                                                                                              cells, n_cells, card, C, r0, part);
-        ck_launch("attn_prompt (int8)");
-        return;
     }
 #endif
     k_pf_attn<false><<<dim3(T, NKVH), AP_THREADS, AP_SMEM, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
@@ -2269,22 +2272,24 @@ void attn_prompt_local(const float* qg, const uint16_t* kc, const uint16_t* vc, 
                        const int* n_cells, int card, int C, int r0, int T, float* out, void* st) {
     if (T == 0) return;
     const int q0 = card * ATT_OWN, kv0 = q0 / ATT_QPK, nkv = ((q0 + ATT_OWN - 1) / ATT_QPK) - kv0 + 1;
-#if !FNX_HIP && FNX_ARCH >= 80
+#if !FNX_HIP
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
     const bool i8 = i8_env >= 0 ? i8_env != 0 : attn_i8_default();
     if (i8 && g.q8) {
-        static bool attr_l[64] = {};
         int dev = 0;
         cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attr_l[dev]) {
-            cudaFuncSetAttribute(k_pf_attn_i8<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaGetLastError();
-            attr_l[dev] = true;
+        if (card_cap(dev).has_imma_s8()) {
+            static std::atomic<bool> attr_l[64]{};
+            if (dev >= 0 && dev < 64 && !attr_l[dev].load(std::memory_order_acquire)) {
+                cudaFuncSetAttribute(k_pf_attn_i8<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaGetLastError();
+                attr_l[dev].store(true, std::memory_order_release);
+            }
+            k_pf_attn_i8<true><<<dim3(T, nkv), AI_THREADS, sizeof(AiSmem), (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0,
+                                                                                                cells, n_cells, card, C, r0, out);
+            ck_launch("attn_prompt_local (int8)");
+            return;
         }
-        k_pf_attn_i8<true><<<dim3(T, nkv), AI_THREADS, sizeof(AiSmem), (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0,
-                                                                                            cells, n_cells, card, C, r0, out);
-        ck_launch("attn_prompt_local (int8)");
-        return;
     }
 #endif
     k_pf_attn<true><<<dim3(T, nkv), AP_THREADS, AP_SMEM, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
@@ -2942,14 +2947,19 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
         if (e && std::strcmp(e, "0") && std::strcmp(e, "1")) throw std::runtime_error(std::string("FNX_PF_GDN_CHUNK: 0 or 1, not '") + e + "'");
         return !e || !std::strcmp(e, "1");
     }();
-    if (chunked) {
-        static thread_local bool smem_set[16] = {};
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (!smem_set[dev]) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+#if FNX_HIP
+    const bool chunk_smem_ok = chunked;
+#else
+    const bool chunk_smem_ok = chunked && (card_cap(dev).smem_optin >= GCH_REC_SMEM);
+#endif
+    if (chunk_smem_ok) {
+        static std::atomic<bool> smem_set[64]{};
+        if (dev >= 0 && dev < 64 && !smem_set[dev].load(std::memory_order_acquire)) {
             if (cudaFuncSetAttribute(k_gdn_ch_rec, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) GCH_REC_SMEM) != cudaSuccess)
                 ck_launch("gdn_prompt: shared memory");
-            smem_set[dev] = true;
+            smem_set[dev].store(true, std::memory_order_release);
         }
         // FNX_PF_GDN_CHECK=1 (debugging): the row-by-row kernel on the same inputs first, then how far the sub-chunk
         // path's outputs and end state are from its (largest difference over the largest value)

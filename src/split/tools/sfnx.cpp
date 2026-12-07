@@ -163,6 +163,11 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--lookup") a.lookup = std::stoi(val());
         else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
         else if (k == "--batch") a.batch = std::stoi(val());
+        else if (k == "--tp-weights") {
+            const std::string s = val();
+            ::setenv("SLENDER_TP_WEIGHTS", s.c_str(), 1);
+            ::setenv("FNX_TP_WEIGHTS", s.c_str(), 1);
+        }
         else if (k == "--layer-split") val();   // Strata's layer split; sFNX splits every layer across the cards
         else if (k == "--rope-scale") {   // YaRN for a longer context: the engine reads it as FNX_ROPE_SCALE
             const std::string s = val();

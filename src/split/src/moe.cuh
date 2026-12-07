@@ -366,8 +366,8 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
     const int rpb = DN_THREADS / nb, r = threadIdx.x / nb, u = threadIdx.x % nb;
     const int row = blockIdx.x * rpb + r;
     const bool live = r < rpb && row < w.nrows;
-    if constexpr (FF % NCARD == 0 && FF / NCARD == 128) {
-        // Fast path for ffs == 128 (Qwen4 TP4): 4 adjacent lanes own the 4 32-element units of a row.
+    if (nb == 4) {
+        // Fast path for ffs == 128 (4 32-element units): 4 adjacent lanes own the 4 units of a row.
         // Zero dn_part smem, zero second __syncthreads(), exact ((p0+p1)+p2)+p3 summation order (0-ULP bit-exact).
         const char* wr = live ? (moe_expert(w, jb.w) + (size_t) row * w.row_a) : nullptr;
         if constexpr (TA == GGML_TYPE_Q4_1) {

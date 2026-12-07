@@ -434,15 +434,27 @@ inline bool qsa_pretranslate_on() {
 // HIP gfx12 and CUDA sm_89/sm_120 default (=0 / 1 forces off / on)
 inline bool g_qfuse_hc() {
 #if defined(STRATA_USE_HIP)
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_QFUSE_HC");
-        if (v != nullptr) return std::atoi(v) != 0;
-        int dev = 0;
-        cudaDeviceProp p;
-        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-               strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+    static std::atomic<int8_t> per_dev[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int8_t cached = per_dev[dev].load(std::memory_order_acquire);
+    if (cached == 0) {
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                        strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+        (void) cudaGetLastError();
+        cached = ok ? 1 : -1;
+        per_dev[dev].store(cached, std::memory_order_release);
+    }
+    return cached > 0;
 #elif !defined(STRATA_GPU_METAL)
     static const int env = [] {
         const char* v = std::getenv("STRATA_QFUSE_HC");

@@ -34,7 +34,7 @@ _AUX_PATTERNS = ("mmproj", "ple", "engram", "dflash", "draft", ".lora")
 ENGINE_KEYS = (
     "model", "pack", "ple", "mmproj", "no_mmproj", "draft", "draft_vocab", "spec",
     "lora", "max_context", "kv", "kv_resident", "batch", "batch_mtp",
-    "resident_experts", "expert_cache", "gpu", "tp", "extra_args",
+    "resident_experts", "expert_cache", "gpu", "tp", "tp_weights", "extra_args",
 )
 _WANT_FIXED = frozenset({
     "general.architecture", "general.name", "general.file_type", "split.count", "split.no",
@@ -290,13 +290,19 @@ def _find_binary(names: list[str], bin_dir: Path | None) -> str:
 
 def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) -> tuple[list[str], str]:
     """Build clean engine argv and return (argv, backend_kind) where backend_kind is 'slenderengine' or 'sfnx'."""
-    tp = int(cfg.get("tp") or 1)
-    is_split = tp in (2, 4)
+    raw_tp = cfg.get("tp")
+    tp_auto = isinstance(raw_tp, str) and raw_tp.strip().lower() == "auto"
+    tp = 1 if tp_auto else int(raw_tp or 1)
+    is_split = (not tp_auto) and tp in (2, 4)
     bdir = Path(bin_dir) if bin_dir else None
     names = ([f"slenderengine-split-qwen4-{tp}", f"slenderengine-split-{tp}",
               f"strata-split-qwen4-{tp}", f"strata-split-{tp}"] if is_split
              else ["slenderengine", "strata", "strata-generate"])
     argv = [_find_binary(names, bdir), "--serve"]
+    if tp_auto:
+        argv += ["--tp", "auto"]
+    if cfg.get("tp_weights") is not None and str(cfg["tp_weights"]).strip() != "":
+        argv += ["--tp-weights", str(cfg["tp_weights"]).strip()]
     for key, flag in (("model", "--model"), ("ple", "--ple-gguf"), ("max_context", "--max-context"),
                       ("kv", "--kv"), ("draft", "--draft"), ("spec", "--spec")):
         if cfg.get(key) is not None and cfg.get(key) != "":
