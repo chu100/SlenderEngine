@@ -1890,16 +1890,28 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream,
                        bool state_bf16) {
-    // Batched multi-layer commit (gdn_step_commit_layers_kernel uses the exact 0-ULP gdn_step_commit_body recurrence
-    // as gdn_state_replay_kernel, so it runs under STRATA_GDN_SPLIT=1 too; keep COMMIT_SPLIT=0 and DBG_GDN=1 as opt-outs).
+    // Under STRATA_GDN_SPLIT=1, prefer per-layer gdn_state_replay_kernel<StateT, 8> for n_max <= kVerifyMaxT
+    // (batched gdn_step_commit_layers_kernel launches 5,760-6,912 CTAs with no prefetching, starving concurrent
+    // DFlash2 drafting and running slower per layer on 12 GB cards). Keep batched commit for n_max > kVerifyMaxT
+    // (where gdn_step_norm_multi cannot run under split) or when explicitly forced via STRATA_GDN_COMMIT_SPLIT=1;
+    // keep STRATA_GDN_COMMIT_SPLIT=0 and STRATA_DBG_GDN=1 as opt-outs.
+    static const bool force_batched = [] {
+        const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+        return cs && cs[0] == '1';
+    }();
     static const bool per_layer = [] {
         const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
         const char* dbg = std::getenv("STRATA_DBG_GDN");
         return (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
     }();
+    static const bool split_env = [] {
+        const char* sp = std::getenv("STRATA_GDN_SPLIT");
+        return sp && sp[0] == '1';
+    }();
+    const bool split_per_layer = !force_batched && split_env && n_max <= kVerifyMaxT;
     // n_max: the window's rows (kVerifyLongT with --lookup-max-t; both kernels loop over the kept rows, no per-row arrays)
-    if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyLongT || n_keep == nullptr ||
-        h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
+    if (per_layer || split_per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyLongT ||
+        n_keep == nullptr || h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(

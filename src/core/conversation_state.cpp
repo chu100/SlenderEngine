@@ -137,7 +137,7 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
             (tokens && tokens / (uint64_t) block >= (uint64_t) std::max<int64_t>(0, st.idx_pooled_rows)) ||
-            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, sizeof(float)}))
+            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, st.idx_fp16 ? sizeof(uint16_t) : sizeof(float)}))
             return fail(error, "invalid indexer running-state target");
     }
     return true;
@@ -509,7 +509,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
                     const uint32_t frac = bits & 0x7FFFFFu;
                     if (exp <= 0) dead16[(size_t) d] = (uint16_t) sign;
                     else if (exp >= 31) dead16[(size_t) d] = (uint16_t) (sign | 0x7C00u);
-                    else dead16[(size_t) d] = (uint16_t) (sign | ((uint32_t) exp << 10) | ((frac + 0x1000u) >> 13));
+                    else dead16[(size_t) d] = (uint16_t) (sign | (((uint32_t) exp << 10) + ((frac + 0x1000u) >> 13)));
                 }
                 if (!copy(reinterpret_cast<uint16_t*>(st.idx_pooled) + row * (size_t) g.idx_key_dim,
                           dead16.data(), dead16.size() * sizeof(uint16_t), error)) return false;
@@ -566,7 +566,7 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
                     const uint32_t frac = bits & 0x7FFFFFu;
                     if (exp <= 0) dead16[(size_t) d] = (uint16_t) sign;
                     else if (exp >= 31) dead16[(size_t) d] = (uint16_t) (sign | 0x7C00u);
-                    else dead16[(size_t) d] = (uint16_t) (sign | ((uint32_t) exp << 10) | ((frac + 0x1000u) >> 13));
+                    else dead16[(size_t) d] = (uint16_t) (sign | (((uint32_t) exp << 10) + ((frac + 0x1000u) >> 13)));
                 }
                 if (!copy(reinterpret_cast<uint16_t*>(b.idx_pooled) + row * (size_t) g.idx_key_dim,
                           dead16.data(), dead16.size() * sizeof(uint16_t), error, false)) return false;

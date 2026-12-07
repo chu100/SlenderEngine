@@ -248,12 +248,20 @@ bool kv_host_dma_enabled() {
     }();
     return on;
 }
-// STRATA_KV_UNSTAGE_ASYNC (default 1, =0 disables): run kv_unstage_to_host D2H copies on m.kv_copy
-// overlapped with the layer's attention/MoE compute instead of stalling compute stream m.cs.
+// SLENDER_KV_UNSTAGE_ASYNC / STRATA_KV_UNSTAGE_ASYNC (default 1 on Linux, default 0 on Windows WDDM;
+// =1 forces on, =0 forces off): run kv_unstage_to_host D2H copies on m.kv_copy overlapped with the
+// layer's attention/MoE compute instead of stalling compute stream m.cs. Default-OFF on Windows to
+// avoid WDDM 3-stream D2H/H2D DMA serialization on 2K/4K prompts.
 bool kv_unstage_async_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRATA_KV_UNSTAGE_ASYNC");
-        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+        const char* e = std::getenv("SLENDER_KV_UNSTAGE_ASYNC");
+        if (e == nullptr || e[0] == '\0') e = std::getenv("STRATA_KV_UNSTAGE_ASYNC");
+        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+#if defined(_WIN32)
+        return false;
+#else
+        return true;
+#endif
     }();
     return on;
 }
@@ -1697,12 +1705,40 @@ int64_t gemm_scratch_elems(int64_t chunk, int device = -1) {
         return v && v[0] != '\0' ? (int64_t) std::atoll(v) : (int64_t) -1;
     }();
     if (env_mib > 0) return (std::max)(GEMM_SCRATCH, (env_mib << 20) / 2);
-    // For T > 8192 (16K..32K chunks on >=16-24 GB sm_80+ cards), 64 MiB (32M FP16) forces 2-slice activation
+    // For T > 8192 (16K..32K chunks on >13 GiB sm_80+ cards), 64 MiB (32M FP16) forces 2-slice activation
     // re-quantization on K=6144 at 16K (120 MiB) and K=2560 at 32K (100 MiB, breaking act_cache across Q/K/V,
-    // QKV/Z/BA, and sh_gate/sh_up). 128 MiB (64M FP16) fits both in one slice. For T <= 8192 (all <=12 GB cards)
-    // and low-VRAM profiles (kv_stage_off), keep 64 MiB so decode expert-cache sizing is completely unchanged.
+    // QKV/Z/BA, and sh_gate/sh_up). 128 MiB (64M FP16) fits both in one slice. For <=13 GiB cards (e.g. 12 GB),
+    // T <= 8192, and low-VRAM profiles (kv_stage_off), keep 64 MiB so decode expert-cache sizing is unchanged.
     if (env_mib != 0 && chunk > 8192 && !kv_stage_off() && strata::kernels::q8tc::available(device)) {
-        return 64ll << 20;
+        static std::atomic<int8_t> big_vram[32];   // 0 unknown, 1 > 13 GiB, 2 <= 13 GiB
+        int dev = device;
+        if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            dev = -1;
+        }
+        bool large_card = false;
+        if (dev >= 0 && dev < 32) {
+            int8_t known = big_vram[dev].load(std::memory_order_relaxed);
+            if (known == 0) {
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                    known = prop.totalGlobalMem > (13ull << 30) ? 1 : 2;
+                } else {
+                    (void) cudaGetLastError();
+                    known = 2;
+                }
+                big_vram[dev].store(known, std::memory_order_relaxed);
+            }
+            large_card = (known == 1);
+        } else if (dev >= 32) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                large_card = prop.totalGlobalMem > (13ull << 30);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        if (large_card) return 64ll << 20;
     }
 #else
     (void) chunk;
@@ -2339,8 +2375,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         const int64_t gs_elems = gemm_scratch_elems(chunk, m.device);
         uint16_t* gs = o.take<uint16_t>((size_t) gs_elems, ok);
         void* ws = o.take<uint8_t>(gemm_ws, ok);
-        // STRATA_DEQUANT_SIDE: the second dequant scratch (counted by bytes_needed_impl, retaken by relayout)
-        uint16_t* gs2 = gemm_dequant_side() ? o.take<uint16_t>((size_t) gs_elems, ok) : nullptr;
+        // STRATA_DEQUANT_SIDE: the second dequant scratch (counted by bytes_needed_impl, retaken by relayout;
+        // side_scratch_ never uses q8tc activation caching and only needs GEMM_SCRATCH <= 64 MiB)
+        uint16_t* gs2 = gemm_dequant_side() ? o.take<uint16_t>((size_t) GEMM_SCRATCH, ok) : nullptr;
         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
         if (!m.gemm.init_external(stream, gs, gs_elems, ws, gemm_ws, err)) return false;
         m.gemm.set_act_cache_enabled(true);
@@ -2611,7 +2648,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     const int64_t gs_elems = gemm_scratch_elems(chunk, m.device);
     uint16_t* gs = o.take<uint16_t>((size_t) gs_elems, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
-    uint16_t* gs2 = gemm_dequant_side() ? o.take<uint16_t>((size_t) gs_elems, ok) : nullptr;   // STRATA_DEQUANT_SIDE
+    uint16_t* gs2 = gemm_dequant_side() ? o.take<uint16_t>((size_t) GEMM_SCRATCH, ok) : nullptr;   // STRATA_DEQUANT_SIDE
     if (ok) m.gemm.rebind(gs, gs_elems, ws, GEMM_WS);
     if (ok) { std::string side_err; if (!m.gemm.set_dequant_side(gs2, side_err)) std::fprintf(stderr, "prefill: STRATA_DEQUANT_SIDE=1 not taken (%s): the dense weights are dequantized in front of their GEMMs\n", side_err.c_str()); }
     if (!ok || !carve((size_t) chunk, &o)) {
@@ -3342,7 +3379,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     const int64_t gs_elems = gemm_scratch_elems(chunk);
     o.take<uint16_t>((size_t) gs_elems, ok);
     o.take<uint8_t>(GEMM_WS, ok);
-    if (gemm_dequant_side()) o.take<uint16_t>((size_t) gs_elems, ok);   // STRATA_DEQUANT_SIDE: the second scratch
+    if (gemm_dequant_side()) o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);   // STRATA_DEQUANT_SIDE: the second scratch
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     // `carve`'s order, buffer for buffer: emb, R, xn, grs, xn16, lo, lo16, gated, inj, mixed, mixed_bf, mixed_h,
     // bo aliases emb. This counted `xn` unconditionally (carve takes it only under STRATA_GR_UNFUSED) and never counted
@@ -7869,8 +7906,13 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         size_t off[7] = {};
         size_t sz[7] = {};
     };
+    const auto lm_group_rows = [&](int64_t tsub_c) -> int64_t {
+        return (pf_group_scratch() && !m.fused_bufs)
+                   ? (std::min)(tsub_c * K, group_cap_rows((size_t) tsub_c, m.g->n_expert))
+                   : tsub_c * K;
+    };
     const auto try_place_vram = [&](int64_t s, int64_t tsub, uint64_t reg_tail, uint64_t sub_reg, LmPlace& out) -> bool {
-        const int64_t G_sub = tsub * K;
+        const int64_t G_sub = lm_group_rows(tsub);
         const size_t tab_b = (size_t) lm_table_ints(s * K, G_sub) * 4u;
         const size_t xa_b = any_fp16 ? (size_t) s * (size_t) N * 2u
                           : any_fused ? fused::act_bytes(s, N) : (size_t) 0;
@@ -8005,7 +8047,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             if ((split && !lm_force_ && cap % m.T != 0) || cap < min_s) { why = "the layer split's stages read different chunks"; return 0; }
             S = (std::min)(S, cap);
         }
-        const int64_t G = m.T * K;
+        const int64_t G = lm_group_rows(m.T);
         const size_t xa_per = any_fp16 ? (size_t) N * 2u : any_fused ? fused::act_bytes(1, N) : (size_t) 0;
         const bool drop_mixed_host = can_omit_mixed(m.T);
         const auto host_dev_bytes = [&](int64_t s) {
@@ -8024,7 +8066,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
 
     Impl::LmBufs& lb = m.lm;
-    const int64_t G = tsub_use * K;
+    const int64_t G = lm_group_rows(tsub_use);
     // pinned host: the routing's copy, the tables, and (host mode) the residual rows
     auto host_grow = [](int32_t*& p, size_t& have, size_t want_n) -> bool {
         if (have >= want_n) return true;
@@ -8613,7 +8655,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     int64_t lm_cpu_experts = 0, lm_cpu_rows_n = 0;   // STRATA_LM_CPU_ROWS
     double ms_cpu_wait = 0;
     uint64_t lm_bytes = 0;
-    const int64_t G = tsub * K;   // the MoE buffers' rows (Xq, GU, H, Hq, Dm): a group's most
+    const int64_t G = (m.group_cap > 0) ? (std::min)(tsub * K, m.group_cap) : tsub * K;   // the MoE buffers' rows (Xq, GU, H, Hq, Dm): a group's most
     auto lm_layer_fused = [&](int64_t l, int64_t Sn) -> bool {
         if (!mmq_plan().layer[(size_t) l] || !lay.native) return false;
         const int mmq_gt = lay.fmt[(size_t) l].gu_type;

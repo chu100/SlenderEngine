@@ -460,7 +460,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * (st.idx_fp16 ? sizeof(uint16_t) : sizeof(float)) : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (st.kv_mode == 3 && i < 4) {
@@ -475,7 +475,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             const bool trace = park_trace_on();
             auto tick = [trace] { return trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
             const auto t1 = tick();
-            dst[i]->resize(sizes[i]);
+            dst[i]->resize_for_overwrite(sizes[i]);
             const auto t2 = tick();
             const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                 return transfer_host(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);

@@ -62,8 +62,10 @@ inline bool dropped_key(const std::string& k) {
 }
 
 // Copy the key/value header of `src` into `dst` as a GGUF with no tensors.  False (and `err`) when the header holds
-// something this reader does not handle.
-inline bool copy_meta(const std::string& src, const std::string& dst, std::string& err) {
+// something this reader does not handle.  When `swap_qwen4` is true (fallback for llama.cpp builds without `qwen4exp`),
+// remap `qwen4exp.*`/`qwen4.*` keys to `qwen35moe.*`, `general.architecture` to `qwen35moe`, and `tokenizer.ggml.pre`
+// from `qwen4`/`qwen4exp` to `qwen35`.
+inline bool copy_meta(const std::string& src, const std::string& dst, std::string& err, bool swap_qwen4 = false) {
     Reader r;
     r.f = std::fopen(src.c_str(), "rb");
     if (!r.f) { err = "cannot open " + src; return false; }
@@ -83,9 +85,17 @@ inline bool copy_meta(const std::string& src, const std::string& dst, std::strin
         uint32_t type = 0;
         if (!r.str(key, 1 << 16) || !r.num(type)) { err = r.err; return false; }
         const bool keep = !dropped_key(key);
+        if (swap_qwen4 && keep) {
+            if (key.size() >= 9 && key.compare(0, 9, "qwen4exp.") == 0) key = "qwen35moe." + key.substr(9);
+            else if (key.size() >= 6 && key.compare(0, 6, "qwen4.") == 0) key = "qwen35moe." + key.substr(6);
+        }
         if (type == GGUF_TYPE_STRING) {
             std::string v;
             if (!r.str(v)) { err = r.err; return false; }
+            if (swap_qwen4 && keep) {
+                if (key == "general.architecture" && (v == "qwen4exp" || v == "qwen4")) v = "qwen35moe";
+                else if (key == "tokenizer.ggml.pre" && (v == "qwen4" || v == "qwen4exp")) v = "qwen35";
+            }
             if (keep) gguf_set_val_str(out, key.c_str(), v.c_str());
         } else if (type == GGUF_TYPE_ARRAY) {
             uint32_t et = 0;
@@ -143,9 +153,16 @@ inline llama_model* strata_open_text_model(const std::string& model, std::string
     const std::string meta = std::string(tmpdir) + "/strata-vision-meta-" + std::to_string((long) STRATA_GETPID()) + ".gguf";
     std::string err;
     llama_model* m = nullptr;
-    if (strata_gguf::copy_meta(model, meta, err)) {
+    if (strata_gguf::copy_meta(model, meta, err, false)) {
         m = llama_model_load_from_file(meta.c_str(), mp);
         if (how) *how = m ? "header only" : "header copy was not accepted";
+        if (!m) {
+            std::remove(meta.c_str());
+            if (strata_gguf::copy_meta(model, meta, err, true)) {
+                m = llama_model_load_from_file(meta.c_str(), mp);
+                if (how && m) *how = "header only (qwen4 -> qwen35moe fallback)";
+            }
+        }
     } else if (how) *how = "header copy failed: " + err;
     std::remove(meta.c_str());
     if (!m) {   // the file as it is (a type of header this reader does not handle, or an llama.cpp that wants more)

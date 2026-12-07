@@ -307,6 +307,8 @@ template <> struct Fmt<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     }
 };
 
+static constexpr uint8_t kvalues_iq4nl_abs[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
+
 template <> struct Fmt<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 136 B, 8 signed 6-bit sub-scales
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
@@ -319,10 +321,9 @@ template <> struct Fmt<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 13
         // Interleave 128-bit lanes [lo(H0), lo(H1), hi(H0), hi(H1)] -> [lo(H0), hi(H0), lo(H1), hi(H1)].
         const __m512i z = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
         const __m512i nibbles = _mm512_shuffle_i32x4(z, z, 0xD8);
-        const __m512i lut512 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
-        const __m512i w = _mm512_shuffle_epi8(lut512, nibbles);
-        g = _mm512_abs_epi8(w);             // |w| in [1, 127], unsigned operand of maddubs
-        m = _mm512_movepi8_mask(w);         // sign bit mask for negating q8 via mask_sub_epi8
+        const __m512i lut_abs = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl_abs));
+        g = _mm512_shuffle_epi8(lut_abs, nibbles);                         // |w| in [1, 127], unsigned operand of maddubs
+        m = _mm512_testn_epi8_mask(nibbles, _mm512_set1_epi8(8));          // sign bit mask (nib < 8 -> negative) in parallel with shuffle
         const uint8_t sl = b[4 + j];
         const uint16_t sh = u16(b + 2);
         const int s0 = ((sl & 0x0f) | (((sh >> (4 * j)) & 3) << 4)) - 32;
@@ -807,8 +808,8 @@ void gu_rows_m_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int
 // ---- IQ4_NL (20) x Q8_0: 2 blocks (64 weights) per ZMM step via vpshufb + vpdpbusd, clamped/hoisted prefetch.
 template <int NT>
 inline void iq4nl_row_dot(const block_iq4_nl* x, int nb, size_t row_bytes, const block_q8_0* const* y, float* res) {
-    const __m512i lut512 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
-    const __m128i lut128 = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
+    const __m512i lut_abs = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl_abs));
+    const __m512i bit8 = _mm512_set1_epi8(8);
     const __m128i m4 = _mm_set1_epi8(0x0f);
     const __m512i zero512 = _mm512_setzero_si512();
     const __m256i zero256 = _mm256_setzero_si256();
@@ -825,9 +826,8 @@ inline void iq4nl_row_dot(const block_iq4_nl* x, int nb, size_t row_bytes, const
         const __m256i n1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b1, m4)),
                                                    _mm_and_si128(_mm_srli_epi16(b1, 4), m4), 1);
         const __m512i nib512 = _mm512_inserti64x4(_mm512_castsi256_si512(n0), n1, 1);
-        const __m512i w512 = _mm512_shuffle_epi8(lut512, nib512);
-        const __m512i aw = _mm512_abs_epi8(w512);
-        const __mmask64 wneg = _mm512_movepi8_mask(w512);
+        const __m512i aw = _mm512_shuffle_epi8(lut_abs, nib512);
+        const __mmask64 wneg = _mm512_testn_epi8_mask(nib512, bit8);
         const float d0 = h2f(x[ib].d);
         const float d1 = h2f(x[ib + 1].d);
         for (int t = 0; t < NT; ++t) {
@@ -849,11 +849,11 @@ inline void iq4nl_row_dot(const block_iq4_nl* x, int nb, size_t row_bytes, const
         sum256[t] = _mm256_add_ps(_mm512_castps512_ps256(acc[t]), _mm512_extractf32x8_ps(acc[t], 1));
     if (ib < nb) {
         const __m128i b = _mm_loadu_si128((const __m128i*) x[ib].qs);
-        const __m256i w256 = _mm256_inserti128_si256(
-            _mm256_castsi128_si256(_mm_shuffle_epi8(lut128, _mm_and_si128(b, m4))),
-            _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(b, 4), m4)), 1);
-        const __m256i aw = _mm256_abs_epi8(w256);
-        const __mmask32 wneg = _mm256_movepi8_mask(w256);
+        const __m256i nib256 = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_and_si128(b, m4)),
+            _mm_and_si128(_mm_srli_epi16(b, 4), m4), 1);
+        const __m256i aw = _mm256_shuffle_epi8(_mm512_castsi512_si256(lut_abs), nib256);
+        const __mmask32 wneg = _mm256_testn_epi8_mask(nib256, _mm512_castsi512_si256(bit8));
         const float d = h2f(x[ib].d);
         for (int t = 0; t < NT; ++t) {
             const block_q8_0& yt = y[t][ib];
