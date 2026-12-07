@@ -35,6 +35,8 @@
 
 namespace strata::core {
 
+struct LoraTensor;
+
 /// What the loader had to DO for a tensor, decided by `tools/pack_index.py` and written into the index
 /// rather than inferred here.  The four cases are distinguishable in the manifest only by combining
 /// `source_type` with `values_fp16`, and getting that combination wrong yields a plausible tensor.
@@ -99,6 +101,8 @@ struct WeightRef {
     /// STRATA_HC_Q8 (experiment): non-null when `data` holds int8 codes [ne1][ne0] of a BF16 hyper-connection
     /// projection quantized Q8_0-style (one fp32 scale per 32 contiguous values, `q8_scale[ne1][ne0 / 32]`).
     const float* q8_scale = nullptr;
+    /// Optional LoRA adapter attached by `LoraSet::attach_to_weights` (nullptr when unused; 0 overhead).
+    const LoraTensor* lora = nullptr;
 };
 
 struct LoadReport {
@@ -150,6 +154,7 @@ public:
 
 private:
     friend class NativeDense;
+    friend class LoraSet;
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
     std::string pack_dir_;

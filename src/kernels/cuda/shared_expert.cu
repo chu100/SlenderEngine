@@ -28,6 +28,9 @@
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#if defined(STRATA_HAVE_LORA)
+#include "strata/kernels/lora.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -215,7 +218,11 @@ bool fused_swiglu_q81_enabled() {
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
+                         int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse
+#if defined(STRATA_HAVE_LORA)
+                         , const strata::core::SharedExpertLora* lora, float* lora_h
+#endif
+) {
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
     if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, scratch and a stream");
@@ -240,8 +247,19 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         else
             native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
+#if defined(STRATA_HAVE_LORA)
+    const bool has_down_lora = (lora != nullptr && lora->down != nullptr);
+    if (lora != nullptr) {
+        if (lora->gate != nullptr)
+            lora_add_f32(x, *lora->gate, gate, n_tok, lora_h, (int) n_embd, (int) n_ff, stream);
+        if (lora->up != nullptr)
+            lora_add_f32(x, *lora->up, up, n_tok, lora_h, (int) n_embd, (int) n_ff, stream);
+    }
+#else
+    const bool has_down_lora = false;
+#endif
     const int n = (int) (n_ff * n_tok);
-    if (fused_swiglu_q81_enabled()) {
+    if (!has_down_lora && fused_swiglu_q81_enabled()) {
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
@@ -251,6 +269,11 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_mmvq_il(nw.down_type, nw.down_data, nw.q8_1, nw.q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
     else
         native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+#if defined(STRATA_HAVE_LORA)
+    if (has_down_lora) {
+        lora_add_f32(gate, *lora->down, out, n_tok, lora_h, (int) n_ff, (int) n_embd, stream);
+    }
+#endif
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
@@ -293,13 +316,26 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
                    const SForm& down_form, const uint8_t* down_codes, const float* down_scales,
                    const float* down_off, const uint16_t* gate_inp_bf16, float* scratch, float* out,
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32,
-                   const NativeSharedWeights* native, float* raw_gate_out) {
+                   const NativeSharedWeights* native, float* raw_gate_out
+#if defined(STRATA_HAVE_LORA)
+                   , const strata::core::SharedExpertLora* lora, float* lora_h
+#endif
+) {
     if (n_embd <= 0 || n_ff <= 0) return;
     const bool use_native = native_bf16;
     const bool native_gate = native && native->gate_data && native_mmvq_supported(native->gate_type);
     const bool native_up = native && native->up_data && native_mmvq_supported(native->up_type);
     const bool native_down = native && native->down_data && native_mmvq_supported(native->down_type);
     const bool native_projection = native_gate || native_up || native_down;
+#if defined(STRATA_HAVE_LORA)
+    const bool has_gu_lora = (lora != nullptr && (lora->gate != nullptr || lora->up != nullptr));
+    const bool has_down_lora = (lora != nullptr && lora->down != nullptr);
+    if (has_gu_lora && !x_f32)
+        throw std::invalid_argument("shared_expert LoRA gate/up requires unrounded x_f32");
+#else
+    const bool has_gu_lora = false;
+    const bool has_down_lora = false;
+#endif
     if ((use_native || native_gate || native_up) && !x_f32)
         throw std::invalid_argument("shared_expert native input projection requires unrounded x_f32");
     if (native_projection) {
@@ -350,7 +386,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     // materialised).  The pair kernel is bit-exact vs the three-kernel sequence (shared row math, shared
     // SwiGLU expression).  The ready-made engine's path below is untouched.
     bool paired = false;
-    if (!native_gate && !native_up) {
+    if (!has_gu_lora && !native_gate && !native_up) {
         paired = s_gemv_pair_silu(x_q8_0, x_q8k, gate_form, gate_codes, gate_scales, gate_off,
                                   up_form, up_codes, up_scales, up_off, gate, n_embd, n_ff, 32,
                                   native_projection ? 2 : 0, stream);
@@ -371,6 +407,14 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             native_mmvq(native->up_type, native->up_data, x_q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
         else
             gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
+#if defined(STRATA_HAVE_LORA)
+        if (has_gu_lora) {
+            if (lora->gate != nullptr)
+                lora_add_f32(x_f32, *lora->gate, gate, 1, lora_h, (int) n_embd, (int) n_ff, stream);
+            if (lora->up != nullptr)
+                lora_add_f32(x_f32, *lora->up, up, 1, lora_h, (int) n_embd, (int) n_ff, stream);
+        }
+#endif
     }
 
     // down: (n_ff) -> (n_embd), and THE INTERMEDIATE IS QUANTIZED TO THE DOWN WEIGHT'S OWN CONTRACT - which is
@@ -427,6 +471,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     } else {
         gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
     }
+#if defined(STRATA_HAVE_LORA)
+    if (has_down_lora) {
+        lora_add_f32(gate, *lora->down, out, 1, lora_h, (int) n_ff, (int) n_embd, stream);
+    }
+#endif
         } else
 #endif
         {
@@ -455,7 +504,15 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
         }
     }
-    if (native_projection && native_down && fused_swiglu_q81_enabled()) {
+#if defined(STRATA_HAVE_LORA)
+    if (has_gu_lora) {
+        if (lora->gate != nullptr)
+            lora_add_f32(x_f32, *lora->gate, gate, 1, lora_h, (int) n_embd, (int) n_ff, stream);
+        if (lora->up != nullptr)
+            lora_add_f32(x_f32, *lora->up, up, 1, lora_h, (int) n_embd, (int) n_ff, stream);
+    }
+#endif
+    if (!has_down_lora && native_projection && native_down && fused_swiglu_q81_enabled()) {
         native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
         if (native_mmvq_il_supported(native->down_type, 1, (int) n_embd))
             native_mmvq_il(native->down_type, native->down_data, native->q8_1, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
@@ -491,6 +548,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             quantize_q8_0(gate, h_q8_0, n_ff, stream);
             gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
         }
+#if defined(STRATA_HAVE_LORA)
+        if (has_down_lora) {
+            lora_add_f32(gate, *lora->down, out, 1, lora_h, (int) n_ff, (int) n_embd, stream);
+        }
+#endif
     }
         }
 
@@ -719,13 +781,21 @@ bool shared_expert_launch_aux(const uint8_t* x_q8_0, const uint8_t* x_q8k, const
                               const uint8_t* down_codes, const float* down_scales, const float* down_off,
                               const uint16_t* gate_inp_bf16, float* scratch, float* out, int64_t n_embd,
                               int64_t n_ff, int tpr, void* main_stream, AuxStreamOverlap& aux,
-                              const float* x_f32, const NativeSharedWeights* native, float* raw_gate_out) {
+                              const float* x_f32, const NativeSharedWeights* native, float* raw_gate_out
+#if defined(STRATA_HAVE_LORA)
+                              , const strata::core::SharedExpertLora* lora, float* lora_h
+#endif
+) {
     const bool forked = aux.begin_fork(main_stream);
     void* target = forked ? aux.aux_stream() : main_stream;
     try {
         shared_expert(x_q8_0, x_q8k, x_bf16, gate_form, gate_codes, gate_scales, gate_off, up_form, up_codes,
                       up_scales, up_off, down_form, down_codes, down_scales, down_off, gate_inp_bf16, scratch,
-                      out, n_embd, n_ff, tpr, target, x_f32, native, raw_gate_out);
+                      out, n_embd, n_ff, tpr, target, x_f32, native, raw_gate_out
+#if defined(STRATA_HAVE_LORA)
+                      , lora, lora_h
+#endif
+        );
     } catch (...) {
         if (forked) aux.join(main_stream);   // never leave an unjoined fork in a CUDA graph capture
         throw;
@@ -738,12 +808,20 @@ bool shared_expert_multi_launch_aux(int n_tok, const float* x, const uint16_t* x
                                     const NativeSharedWeights& nw, const uint16_t* gate_inp_bf16,
                                     float* gate, float* up, float* g, float* out, int64_t n_embd,
                                     int64_t n_ff, void* main_stream, AuxStreamOverlap& aux,
-                                    const void* x_q8_1_ready, int lfuse) {
+                                    const void* x_q8_1_ready, int lfuse
+#if defined(STRATA_HAVE_LORA)
+                                    , const strata::core::SharedExpertLora* lora, float* lora_h
+#endif
+) {
     const bool forked = aux.begin_fork(main_stream);
     void* target = forked ? aux.aux_stream() : main_stream;
     try {
         shared_expert_multi(n_tok, x, x_bf16, nw, gate_inp_bf16, gate, up, g, out, n_embd, n_ff, target,
-                            x_q8_1_ready, lfuse);
+                            x_q8_1_ready, lfuse
+#if defined(STRATA_HAVE_LORA)
+                            , lora, lora_h
+#endif
+        );
     } catch (...) {
         if (forked) aux.join(main_stream);   // never leave an unjoined fork in a CUDA graph capture
         throw;

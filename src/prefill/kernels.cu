@@ -2990,6 +2990,378 @@ __global__ void moe_scatter_add_kernel(const float* __restrict__ Dm, const int32
     acc[(int64_t) u_tok[u] * N_T + d] += s;
 }
 
+// ---- Layer-major GPU-side deterministic routing + float4 direct scatter-add (SLENDER_LM_GPU_ROUTE=1)
+inline int lm_route_tile_count(int64_t rows) {
+    int b = (int) ((rows + 1023) / 1024);
+    if (b < 1) b = 1;
+    if (b > 128) b = 128;
+    return b;
+}
+
+__device__ __forceinline__ void lm_route_tile_range(int b, int B, int64_t rows, int64_t& i0, int64_t& i1) {
+    const int64_t chunk = (rows + (int64_t) B - 1) / (int64_t) B;
+    i0 = (int64_t) b * chunk;
+    i1 = i0 + chunk;
+    if (i0 > rows) i0 = rows;
+    if (i1 > rows) i1 = rows;
+}
+
+// Phase 1a: per-tile shared histogram into block_hist[B * NE].
+// Out-of-range detection is completed without global atomics or memset in lm_scan_hist_kernel (total_valid != rows).
+__global__ void __launch_bounds__(256) lm_hist_tiles_kernel(const int32_t* __restrict__ ids, int64_t rows,
+                                                            int32_t NE, int B, int32_t* __restrict__ block_hist) {
+    extern __shared__ int32_t sh[];
+    const int b = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    for (int e = tid; e <= NE; e += (int) blockDim.x) sh[e] = 0;
+    __syncthreads();
+
+    int64_t i0 = 0, i1 = 0;
+    lm_route_tile_range(b, B, rows, i0, i1);
+    for (int64_t i = i0 + tid; i < i1; i += (int64_t) blockDim.x) {
+        const int32_t e = ids[i];
+        if ((uint32_t) e < (uint32_t) NE) atomicAdd(&sh[e], 1);
+        else atomicOr(&sh[NE], 1);
+    }
+    __syncthreads();
+
+    int32_t* dst = block_hist + (size_t) b * (size_t) NE;
+    for (int e = tid; e < NE; e += (int) blockDim.x) dst[e] = sh[e];
+}
+
+// Phase 1b: running exclusive prefix across tiles b=0..B-1 -> cnt_out[e], block-wide exclusive scan -> expert_off[e],
+// add expert_off[e] into block_hist[b * NE + e], and set cnt_out[NE] = (total_valid != rows ? 1 : 0).
+__global__ void __launch_bounds__(1024) lm_scan_hist_kernel(int32_t* __restrict__ block_hist,
+                                                            int32_t* __restrict__ cnt_out,
+                                                            int32_t NE, int B, int64_t rows) {
+    const int tid = (int) threadIdx.x;
+    int32_t total_e = 0;
+    if (tid < NE) {
+        for (int b = 0; b < B; ++b) {
+            const size_t idx = (size_t) b * (size_t) NE + (size_t) tid;
+            const int32_t c = block_hist[idx];
+            block_hist[idx] = total_e;
+            total_e += c;
+        }
+        cnt_out[tid] = total_e;
+    }
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    __shared__ int32_t s_scan[1024];
+    s_scan[tid] = (tid < NE) ? total_e : 0;
+    __syncthreads();
+    for (int step = 1; step < NE; step <<= 1) {
+        const int32_t add = (tid >= step && tid < NE) ? s_scan[tid - step] : 0;
+        __syncthreads();
+        if (tid < NE) s_scan[tid] += add;
+        __syncthreads();
+    }
+    const int32_t expert_off = (tid > 0 && tid < NE) ? s_scan[tid - 1] : 0;
+    if (tid == 0) {
+        const int32_t total_valid = (NE > 0) ? s_scan[NE - 1] : 0;
+        cnt_out[NE] = ((int64_t) total_valid != rows) ? 1 : 0;
+    }
+#else
+    __shared__ int32_t warp_tot[32];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = (int) (blockDim.x >> 5);
+    int32_t inc = total_e;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int32_t u = __shfl_up_sync(0xffffffffu, inc, off);
+        if (lane >= off) inc += u;
+    }
+    if (lane == 31) warp_tot[warp] = inc;
+    __syncthreads();
+    if (warp == 0) {
+        int32_t wv = (lane < nwarps) ? warp_tot[lane] : 0;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int32_t u = __shfl_up_sync(0xffffffffu, wv, off);
+            if (lane >= off) wv += u;
+        }
+        if (lane < nwarps) warp_tot[lane] = wv;
+    }
+    __syncthreads();
+    const int32_t warp_base = (warp > 0) ? warp_tot[warp - 1] : 0;
+    const int32_t expert_off = warp_base + inc - total_e;
+    if (tid == 0) {
+        const int32_t total_valid = (nwarps > 0) ? warp_tot[nwarps - 1] : 0;
+        cnt_out[NE] = ((int64_t) total_valid != rows) ? 1 : 0;
+    }
+#endif
+
+    if (tid < NE) {
+        for (int b = 0; b < B; ++b) {
+            block_hist[(size_t) b * (size_t) NE + (size_t) tid] += expert_off;
+        }
+    }
+}
+
+// Phase 2a: deterministic per-tile warp scatter (1 warp/CTA, zero global atomics, exact ascending index order).
+// Writes row_tok[pos] = (int32_t)(idx / K) and slot_sorted[idx] = pos (bit-for-bit identical to host counting sort).
+template <int K_T>
+__global__ void lm_scatter_det_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ block_hist,
+                                      int64_t rows, int32_t K_dyn, int32_t NE, int B,
+                                      int32_t* __restrict__ row_tok, int32_t* __restrict__ slot_sorted) {
+    extern __shared__ int32_t smem_off[];
+    const int b = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    const int32_t* bh = block_hist + (size_t) b * (size_t) NE;
+    for (int e = lane; e < NE; e += 32) smem_off[e] = bh[e];
+    __syncthreads();
+
+    int64_t i0 = 0, i1 = 0;
+    lm_route_tile_range(b, B, rows, i0, i1);
+    for (int64_t p = i0; p < i1; p += 32) {
+        const int64_t idx = p + lane;
+        const bool in_bounds = (idx < i1);
+        const int32_t e = in_bounds ? ids[idx] : -1;
+        const bool valid = in_bounds && ((uint32_t) e < (uint32_t) NE);
+        const int32_t key = valid ? e : -1;
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+        __shared__ int32_t s_key[32];
+        s_key[lane] = key;
+        __syncthreads();
+        uint32_t m = 0u;
+        for (int s = 0; s < 32; ++s) {
+            if (s_key[s] == key) m |= (1u << s);
+        }
+        __syncthreads();
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        const uint32_t m = __match_any_sync(0xffffffffu, key);
+#else
+        uint32_t m = 0u;
+        for (int s = 0; s < 32; ++s) {
+            const int32_t other = __shfl_sync(0xffffffffu, key, s, 32);
+            if (other == key) m |= (1u << s);
+        }
+#endif
+
+        int32_t r = 0, cnt = 0, base = 0;
+        if (valid) {
+            r = __popc(m & ((1u << lane) - 1u));
+            cnt = __popc(m);
+            base = smem_off[e];
+            const int32_t pos = base + r;
+            int32_t tok = 0;
+            if constexpr (K_T > 0) {
+                tok = (int32_t) ((uint32_t) idx / (uint32_t) K_T);
+            } else {
+                tok = (int32_t) (idx / (int64_t) K_dyn);
+            }
+            row_tok[pos] = tok;
+            slot_sorted[idx] = pos;
+        }
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+        __syncthreads();
+        if (valid && r == 0) smem_off[e] = base + cnt;
+        __syncthreads();
+#else
+        __syncwarp(0xffffffffu);
+        if (valid && r == 0) smem_off[e] = base + cnt;
+        __syncwarp(0xffffffffu);
+#endif
+    }
+}
+
+__device__ __forceinline__ void lm_cswap(int32_t& s0, float& w0, int32_t& s1, float& w1) {
+    if (s0 > s1) {
+        const int32_t ts = s0; s0 = s1; s1 = ts;
+        const float tw = w0; w0 = w1; w1 = tw;
+    }
+}
+
+// Phase 2b: per-token ascending sort of (slot_sorted, w_sorted) in scalar registers (STACK 0 / LOCAL 0).
+template <int K_T>
+__global__ void __launch_bounds__(256) lm_sort_token_slots_kernel(int32_t* __restrict__ slot_sorted,
+                                                                  const float* __restrict__ w_in,
+                                                                  float* __restrict__ w_sorted, int64_t Sn) {
+    const int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= Sn) return;
+    int32_t* sp = slot_sorted + t * K_T;
+    const float* wi = w_in + t * K_T;
+    float* wo = w_sorted + t * K_T;
+
+    if constexpr (K_T == 8) {
+        int32_t s0 = sp[0], s1 = sp[1], s2 = sp[2], s3 = sp[3], s4 = sp[4], s5 = sp[5], s6 = sp[6], s7 = sp[7];
+        float w0 = wi[0], w1 = wi[1], w2 = wi[2], w3 = wi[3], w4 = wi[4], w5 = wi[5], w6 = wi[6], w7 = wi[7];
+        // Optimal 19-comparator sorting network (Zero-One verified)
+        lm_cswap(s0, w0, s1, w1); lm_cswap(s2, w2, s3, w3); lm_cswap(s4, w4, s5, w5); lm_cswap(s6, w6, s7, w7);
+        lm_cswap(s0, w0, s2, w2); lm_cswap(s1, w1, s3, w3); lm_cswap(s4, w4, s6, w6); lm_cswap(s5, w5, s7, w7);
+        lm_cswap(s1, w1, s2, w2); lm_cswap(s5, w5, s6, w6);
+        lm_cswap(s0, w0, s4, w4); lm_cswap(s2, w2, s6, w6); lm_cswap(s2, w2, s4, w4);
+        lm_cswap(s1, w1, s5, w5); lm_cswap(s3, w3, s7, w7); lm_cswap(s3, w3, s5, w5);
+        lm_cswap(s1, w1, s2, w2); lm_cswap(s3, w3, s4, w4); lm_cswap(s5, w5, s6, w6);
+        sp[0] = s0; sp[1] = s1; sp[2] = s2; sp[3] = s3; sp[4] = s4; sp[5] = s5; sp[6] = s6; sp[7] = s7;
+        wo[0] = w0; wo[1] = w1; wo[2] = w2; wo[3] = w3; wo[4] = w4; wo[5] = w5; wo[6] = w6; wo[7] = w7;
+    } else if constexpr (K_T == 10) {
+        int32_t s0 = sp[0], s1 = sp[1], s2 = sp[2], s3 = sp[3], s4 = sp[4];
+        int32_t s5 = sp[5], s6 = sp[6], s7 = sp[7], s8 = sp[8], s9 = sp[9];
+        float w0 = wi[0], w1 = wi[1], w2 = wi[2], w3 = wi[3], w4 = wi[4];
+        float w5 = wi[5], w6 = wi[6], w7 = wi[7], w8 = wi[8], w9 = wi[9];
+        // Optimal 29-comparator sorting network (Zero-One verified)
+        lm_cswap(s4, w4, s9, w9); lm_cswap(s3, w3, s8, w8); lm_cswap(s2, w2, s7, w7); lm_cswap(s1, w1, s6, w6); lm_cswap(s0, w0, s5, w5);
+        lm_cswap(s1, w1, s4, w4); lm_cswap(s6, w6, s9, w9); lm_cswap(s0, w0, s3, w3); lm_cswap(s5, w5, s8, w8);
+        lm_cswap(s0, w0, s2, w2); lm_cswap(s3, w3, s6, w6); lm_cswap(s7, w7, s9, w9);
+        lm_cswap(s0, w0, s1, w1); lm_cswap(s2, w2, s4, w4); lm_cswap(s5, w5, s7, w7); lm_cswap(s8, w8, s9, w9);
+        lm_cswap(s1, w1, s2, w2); lm_cswap(s4, w4, s6, w6); lm_cswap(s7, w7, s8, w8); lm_cswap(s3, w3, s5, w5);
+        lm_cswap(s2, w2, s5, w5); lm_cswap(s6, w6, s8, w8); lm_cswap(s1, w1, s3, w3); lm_cswap(s4, w4, s7, w7);
+        lm_cswap(s2, w2, s3, w3); lm_cswap(s6, w6, s7, w7);
+        lm_cswap(s3, w3, s4, w4); lm_cswap(s5, w5, s6, w6);
+        lm_cswap(s4, w4, s5, w5);
+        sp[0] = s0; sp[1] = s1; sp[2] = s2; sp[3] = s3; sp[4] = s4;
+        sp[5] = s5; sp[6] = s6; sp[7] = s7; sp[8] = s8; sp[9] = s9;
+        wo[0] = w0; wo[1] = w1; wo[2] = w2; wo[3] = w3; wo[4] = w4;
+        wo[5] = w5; wo[6] = w6; wo[7] = w7; wo[8] = w8; wo[9] = w9;
+    }
+}
+
+// Generic K <= 16 fallback using shared memory (zero local arrays -> STACK 0 / LOCAL 0).
+__global__ void __launch_bounds__(128) lm_sort_token_slots_dyn_kernel(int32_t* __restrict__ slot_sorted,
+                                                                      const float* __restrict__ w_in,
+                                                                      float* __restrict__ w_sorted,
+                                                                      int64_t Sn, int32_t K) {
+    __shared__ int32_t sh_s[128 * 16];
+    __shared__ float sh_w[128 * 16];
+    const int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= Sn) return;
+    int32_t* ls = sh_s + (int) threadIdx.x * 16;
+    float* lw = sh_w + (int) threadIdx.x * 16;
+    int32_t* sp = slot_sorted + t * K;
+    const float* wi = w_in + t * K;
+    float* wo = w_sorted + t * K;
+    for (int k = 0; k < K; ++k) {
+        ls[k] = sp[k];
+        lw[k] = wi[k];
+    }
+    for (int i = 1; i < K; ++i) {
+        const int32_t ks = ls[i];
+        const float kw = lw[i];
+        int j = i - 1;
+        while (j >= 0 && ls[j] > ks) {
+            ls[j + 1] = ls[j];
+            lw[j + 1] = lw[j];
+            --j;
+        }
+        ls[j + 1] = ks;
+        lw[j + 1] = kw;
+    }
+    for (int k = 0; k < K; ++k) {
+        sp[k] = ls[k];
+        wo[k] = lw[k];
+    }
+}
+
+// Direct float4-vectorized scatter-add for group [r0, r1): 1 CTA per token, 256 threads.
+// Compacts hits in ascending order from slot_sorted/w_sorted and accumulates via component-wise fmaf from 0.0f,
+// producing 0-ULP bit-identical results to moe_scatter_add_kernel.
+template <int N_T, int K_T>
+__global__ void __launch_bounds__(256) moe_scatter_add_direct_kernel(const float* __restrict__ Dm,
+                                                                     const int32_t* __restrict__ slot_sorted,
+                                                                     const float* __restrict__ w_sorted,
+                                                                     int32_t r0, int32_t r1,
+                                                                     float* __restrict__ acc) {
+    __shared__ int32_t sh_r[K_T];
+    __shared__ float sh_w[K_T];
+    __shared__ int32_t sh_nhit;
+    const int64_t t = (int64_t) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    if (tid == 0) {
+        int32_t nh = 0;
+        for (int k = 0; k < K_T; ++k) {
+            const int32_t s = slot_sorted[t * K_T + k];
+            if (s >= r0 && s < r1) {
+                sh_r[nh] = s - r0;
+                sh_w[nh] = w_sorted[t * K_T + k];
+                ++nh;
+            }
+        }
+        sh_nhit = nh;
+    }
+#else
+    if (tid < 32) {
+        int32_t s = -1;
+        bool hit = false;
+        if (tid < K_T) {
+            s = slot_sorted[t * K_T + tid];
+            hit = (s >= r0 && s < r1);
+        }
+        const uint32_t mask = (uint32_t) __ballot_sync(0xffffffffu, hit);
+        if (tid == 0) sh_nhit = __popc(mask);
+        if (hit) {
+            const int32_t idx = __popc(mask & ((1u << tid) - 1u));
+            sh_r[idx] = s - r0;
+            sh_w[idx] = w_sorted[t * K_T + tid];
+        }
+    }
+#endif
+    __syncthreads();
+    const int32_t n_hit = sh_nhit;
+    if (n_hit == 0) return;
+
+    constexpr int N4 = N_T / 4;
+    const float4* __restrict__ Dm4 = reinterpret_cast<const float4*>(Dm);
+    float4* __restrict__ acc4 = reinterpret_cast<float4*>(acc + t * N_T);
+    for (int c = tid; c < N4; c += 256) {
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < n_hit; ++i) {
+            const float w = sh_w[i];
+            const float4 dv = Dm4[(int64_t) sh_r[i] * N4 + c];
+            s.x = fmaf(w, dv.x, s.x);
+            s.y = fmaf(w, dv.y, s.y);
+            s.z = fmaf(w, dv.z, s.z);
+            s.w = fmaf(w, dv.w, s.w);
+        }
+        float4 a = acc4[c];
+        a.x += s.x;
+        a.y += s.y;
+        a.z += s.z;
+        a.w += s.w;
+        acc4[c] = a;
+    }
+}
+
+// Generic scalar fallback for moe_scatter_add_direct (any N, K <= 16, or unaligned pointers).
+__global__ void __launch_bounds__(256) moe_scatter_add_direct_dyn_kernel(const float* __restrict__ Dm,
+                                                                         const int32_t* __restrict__ slot_sorted,
+                                                                         const float* __restrict__ w_sorted,
+                                                                         int32_t n_embd, int32_t K,
+                                                                         int32_t r0, int32_t r1,
+                                                                         float* __restrict__ acc) {
+    __shared__ int32_t sh_r[16];
+    __shared__ float sh_w[16];
+    __shared__ int32_t sh_nhit;
+    const int64_t t = (int64_t) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (tid == 0) {
+        int32_t nh = 0;
+        for (int k = 0; k < K; ++k) {
+            const int32_t s = slot_sorted[t * K + k];
+            if (s >= r0 && s < r1) {
+                sh_r[nh] = s - r0;
+                sh_w[nh] = w_sorted[t * K + k];
+                ++nh;
+            }
+        }
+        sh_nhit = nh;
+    }
+    __syncthreads();
+    const int32_t n_hit = sh_nhit;
+    if (n_hit == 0) return;
+
+    float* acc_t = acc + t * (int64_t) n_embd;
+    for (int d = tid; d < n_embd; d += 256) {
+        float s = 0.0f;
+        for (int i = 0; i < n_hit; ++i) s = fmaf(sh_w[i], Dm[(int64_t) sh_r[i] * n_embd + d], s);
+        acc_t[d] += s;
+    }
+}
+
 // ---------------------------------------------------------------- QSA helpers
 __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t cols, int64_t ld, float eps) {
     __shared__ float sh[32];
@@ -4628,6 +5000,57 @@ void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off
         moe_scatter_add_kernel<2560><<<grid, 256, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
     }
     check("moe_scatter_add");
+}
+void lm_route_hist_scan(const int32_t* ids, int64_t rows, int32_t n_expert,
+                        int32_t* block_hist, int32_t* cnt_out, void* stream) {
+    if (n_expert <= 0 || n_expert > 1024) return;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const int B = lm_route_tile_count(rows);
+    const size_t hist_smem = (size_t) (n_expert + 1) * sizeof(int32_t);
+    lm_hist_tiles_kernel<<<(unsigned) B, 256, hist_smem, cs>>>(ids, rows, n_expert, B, block_hist);
+    int scan_threads = ((n_expert + 31) / 32) * 32;
+    if (scan_threads < 32) scan_threads = 32;
+    lm_scan_hist_kernel<<<1, (unsigned) scan_threads, 0, cs>>>(block_hist, cnt_out, n_expert, B, rows);
+    check("lm_route_hist_scan");
+}
+void lm_route_scatter_sort(const int32_t* ids, const float* w, const int32_t* block_hist,
+                           int64_t Sn, int32_t K, int32_t n_expert,
+                           int32_t* row_tok, int32_t* slot_sorted, float* w_sorted, void* stream) {
+    if (Sn <= 0 || K <= 0 || K > 16 || n_expert <= 0 || n_expert > 1024) return;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const int64_t rows = Sn * (int64_t) K;
+    const int B = lm_route_tile_count(rows);
+    const size_t sc_smem = (size_t) n_expert * sizeof(int32_t);
+    if (K == 8) {
+        lm_scatter_det_kernel<8><<<(unsigned) B, 32, sc_smem, cs>>>(ids, block_hist, rows, K, n_expert, B, row_tok, slot_sorted);
+        lm_sort_token_slots_kernel<8><<<blocks_for(Sn, 256), 256, 0, cs>>>(slot_sorted, w, w_sorted, Sn);
+    } else if (K == 10) {
+        lm_scatter_det_kernel<10><<<(unsigned) B, 32, sc_smem, cs>>>(ids, block_hist, rows, K, n_expert, B, row_tok, slot_sorted);
+        lm_sort_token_slots_kernel<10><<<blocks_for(Sn, 256), 256, 0, cs>>>(slot_sorted, w, w_sorted, Sn);
+    } else {
+        lm_scatter_det_kernel<0><<<(unsigned) B, 32, sc_smem, cs>>>(ids, block_hist, rows, K, n_expert, B, row_tok, slot_sorted);
+        lm_sort_token_slots_dyn_kernel<<<blocks_for(Sn, 128), 128, 0, cs>>>(slot_sorted, w, w_sorted, Sn, K);
+    }
+    check("lm_route_scatter_sort");
+}
+void moe_scatter_add_direct(const float* Dm, const int32_t* slot_sorted, const float* w_sorted,
+                            int64_t Sn, int32_t K, int32_t r0, int32_t r1, float* acc, void* stream) {
+    if (Sn <= 0 || r1 <= r0 || K <= 0 || K > 16) return;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const int n = g_geom.n_embd;
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(acc)) & 15u) == 0);
+    if (aligned16 && n == 2560 && K == 10) {
+        moe_scatter_add_direct_kernel<2560, 10><<<(unsigned) Sn, 256, 0, cs>>>(Dm, slot_sorted, w_sorted, r0, r1, acc);
+    } else if (aligned16 && n == 2048 && K == 8) {
+        moe_scatter_add_direct_kernel<2048, 8><<<(unsigned) Sn, 256, 0, cs>>>(Dm, slot_sorted, w_sorted, r0, r1, acc);
+    } else if (aligned16 && n == 2560 && K == 8) {
+        moe_scatter_add_direct_kernel<2560, 8><<<(unsigned) Sn, 256, 0, cs>>>(Dm, slot_sorted, w_sorted, r0, r1, acc);
+    } else if (aligned16 && n == 2048 && K == 10) {
+        moe_scatter_add_direct_kernel<2048, 10><<<(unsigned) Sn, 256, 0, cs>>>(Dm, slot_sorted, w_sorted, r0, r1, acc);
+    } else {
+        moe_scatter_add_direct_dyn_kernel<<<(unsigned) Sn, 256, 0, cs>>>(Dm, slot_sorted, w_sorted, n, K, r0, r1, acc);
+    }
+    check("moe_scatter_add_direct");
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
     if (rows <= 0) return;

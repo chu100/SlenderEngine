@@ -1,6 +1,8 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/core/lora.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
@@ -91,6 +93,54 @@ inline int64_t aligned_row_cut(int64_t R, int64_t j, int64_t T) {
     const int64_t raw = R * j / T;
     const int64_t aligned = ((raw + kRowAlign / 2) / kRowAlign) * kRowAlign;
     return aligned > R ? R : aligned;
+}
+
+// CPU F16 3D MoE LoRA delta on row slice [r0, r1) for `nt` tokens routed to `expert_id` (zero heap allocation).
+void cpu_moe_lora_add_rows(const strata::core::LoraMoeTensor& lt, int32_t expert_id,
+                           const float* const* x_ptrs, int nt, float* const* out_ptrs, int r0, int r1) {
+    if (expert_id < 0 || expert_id >= lt.n_expert || lt.rank <= 0 ||
+        !lt.h_a || !lt.h_b_t || !lt.h_scales) {
+        return;
+    }
+    const int in_dim = lt.in_dim;
+    const int out_dim = lt.out_dim;
+    const int rank = lt.rank;
+    const int r_end = (std::min)(r1, out_dim);
+    if (r0 >= r_end || nt <= 0) return;
+
+    const uint16_t* const a_e = lt.h_a + static_cast<size_t>(expert_id) * static_cast<size_t>(rank) * static_cast<size_t>(in_dim);
+    const uint16_t* const bt_e = lt.h_b_t + static_cast<size_t>(expert_id) * static_cast<size_t>(rank) * static_cast<size_t>(out_dim);
+
+    for (int k0 = 0; k0 < rank; k0 += 32) {
+        const int nk = (std::min)(32, rank - k0);
+        float h_buf[MAXT][32];
+        for (int kl = 0; kl < nk; ++kl) {
+            const uint16_t* const ak = a_e + static_cast<size_t>(k0 + kl) * static_cast<size_t>(in_dim);
+            const float sc = lt.h_scales[k0 + kl];
+            for (int t = 0; t < nt; ++t) {
+                const float* const xt = x_ptrs[t];
+                if (!xt) {
+                    h_buf[t][kl] = 0.0f;
+                    continue;
+                }
+                float dot = 0.0f;
+                for (int i = 0; i < in_dim; ++i) {
+                    dot += xt[i] * strata::kernels::f32_from_f16(ak[i]);
+                }
+                h_buf[t][kl] = dot * sc;
+            }
+        }
+        for (int kl = 0; kl < nk; ++kl) {
+            const uint16_t* const bk = bt_e + static_cast<size_t>(k0 + kl) * static_cast<size_t>(out_dim);
+            for (int t = 0; t < nt; ++t) {
+                const float hk = h_buf[t][kl];
+                float* const ot = out_ptrs[t];
+                for (int r = r0; r < r_end; ++r) {
+                    ot[r] += hk * strata::kernels::f32_from_f16(bk[r]);
+                }
+            }
+        }
+    }
 }
 }  // namespace
 
@@ -1444,6 +1494,10 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const int r0 = row0 + l0, r1 = row0 + l1;
                 SplitBufMulti& sb = split_multi_[(size_t) e];
                 const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
+                const strata::core::MoeExpertLora* const ml = mjobs_[e].moe_lora;
+                const bool has_gu_lora = (ml != nullptr && mjobs_[e].expert_id >= 0 &&
+                                          (ml->gate != nullptr || ml->up != nullptr));
+                const bool has_down_lora = (ml != nullptr && mjobs_[e].expert_id >= 0 && ml->down != nullptr);
                 if (gu && q2_native_kernels(nfmt->gu_type)) {
                     // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
                     thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
@@ -1453,9 +1507,59 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     const int nbk = (int) (nfmt->n_embd / 64);
                     q2_rows_any(mjobs_[e].blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
                     q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
+                    if (has_gu_lora) {
+                        if (ml->gate != nullptr)
+                            cpu_moe_lora_add_rows(*ml->gate, mjobs_[e].expert_id, mjobs_[e].x_f32, mjobs_[e].nt, gp, r0, r1);
+                        if (ml->up != nullptr)
+                            cpu_moe_lora_add_rows(*ml->up, mjobs_[e].expert_id, mjobs_[e].x_f32, mjobs_[e].nt, up, r0, r1);
+                    }
                     for (int t = 0; t < mjobs_[e].nt; ++t)
                         for (int r = r0; r < r1; ++r)
                             sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+                } else if (gu && has_gu_lora) {
+                    // Gate/up LoRA active: compute raw gate & up rows separately, add F16 LoRA delta in FP32, then apply activation.
+                    thread_local float gbuf[MAXT][kNativeFFMax], ubuf[MAXT][kNativeFFMax];
+                    float* gp[MAXT];
+                    float* up[MAXT];
+                    for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
+                    NativeFmt fg = *nfmt;
+                    fg.d_type = nfmt->gu_type;
+                    fg.d_act = nfmt->gu_act;
+                    fg.d_row = nfmt->gu_row;
+                    fg.n_ff = nfmt->n_embd;
+                    fg.down_off = 0;
+                    fg.tail_off = 0;
+                    NativeFmt fu = fg;
+                    fu.down_off = nfmt->up_off;
+                    if (narithmetic_ == NativeArithmetic::WindowInvariant) {
+                        native_down_rows_invariant(fg, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, gp, r0, r1);
+                        native_down_rows_invariant(fu, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, up, r0, r1);
+                    } else {
+                        native_down_rows(fg, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, gp, r0, r1);
+                        native_down_rows(fu, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, up, r0, r1);
+                    }
+                    if (nfmt->tail_off != 0) {
+                        float tail[4];
+                        std::memcpy(tail, mjobs_[e].blob + nfmt->tail_off, sizeof tail);
+                        for (int t = 0; t < mjobs_[e].nt; ++t)
+                            for (int r = r0; r < r1; ++r) {
+                                gbuf[t][r] *= tail[0];
+                                ubuf[t][r] *= tail[1];
+                            }
+                    }
+                    if (ml->gate != nullptr)
+                        cpu_moe_lora_add_rows(*ml->gate, mjobs_[e].expert_id, mjobs_[e].x_f32, mjobs_[e].nt, gp, r0, r1);
+                    if (ml->up != nullptr)
+                        cpu_moe_lora_add_rows(*ml->up, mjobs_[e].expert_id, mjobs_[e].x_f32, mjobs_[e].nt, up, r0, r1);
+                    for (int t = 0; t < mjobs_[e].nt; ++t) {
+                        for (int r = r0; r < r1; ++r) {
+                            const float gv = gbuf[t][r];
+                            if (nfmt->act == 1)
+                                sb.ff[t][r] = 0.5f * gv * (1.0f + std::tanh(0.7978845608028654f * gv * (1.0f + 0.044715f * gv * gv))) * ubuf[t][r];
+                            else
+                                sb.ff[t][r] = (gv / (1.f + std::exp(-gv))) * ubuf[t][r];
+                        }
+                    }
                 } else if (gu) {
                     float* ff[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
@@ -1469,6 +1573,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
                     q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
                                 mjobs_[e].nt, mjobs_[e].out, r0, r1);
+                    if (has_down_lora) {
+                        const float* h_ptrs[MAXT];
+                        for (int t = 0; t < mjobs_[e].nt; ++t) h_ptrs[t] = sb.ff[t];
+                        cpu_moe_lora_add_rows(*ml->down, mjobs_[e].expert_id, h_ptrs, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+                    }
                 } else {
                     const void* hq[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
@@ -1476,6 +1585,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
                     else
                         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+                    if (has_down_lora) {
+                        const float* h_ptrs[MAXT];
+                        for (int t = 0; t < mjobs_[e].nt; ++t) h_ptrs[t] = sb.ff[t];
+                        cpu_moe_lora_add_rows(*ml->down, mjobs_[e].expert_id, h_ptrs, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+                    }
                 }
                 g += l1 - l0;
             }

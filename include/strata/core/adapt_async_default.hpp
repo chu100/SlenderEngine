@@ -32,8 +32,9 @@ struct AdaptAsyncAuto {
     bool resident_cpu_experts = false;  ///< --resident-experts / --resident-cpu-experts (RAM complement mode)
 };
 
-/// STRATA_ADAPT_ASYNC as the process sees it (-1 unset).
+/// SLENDER_ADAPT_ASYNC / STRATA_ADAPT_ASYNC as the process sees it (-1 unset).
 inline int adapt_async_env() {
+    if (const char* v = std::getenv("SLENDER_ADAPT_ASYNC"); v != nullptr && v[0] != '\0') return std::atoi(v);
     const char* v = std::getenv("STRATA_ADAPT_ASYNC");
     return v == nullptr || v[0] == '\0' ? -1 : std::atoi(v);
 }

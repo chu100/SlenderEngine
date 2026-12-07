@@ -141,6 +141,22 @@ void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T
 /// Dm[u_rows[j], :].  The sum runs in the group's row order, not moe_combine's k order (FP32 rounding only).
 void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
                      const float* u_w, int64_t n_u, float* acc, void* stream);
+/// Layer-major prefill (SLENDER_LM_GPU_ROUTE=1): GPU-side deterministic routing phase 1 — per-tile histograms into
+/// `block_hist` ([B * n_expert]) + block-wide exclusive scan into `cnt_out` ([n_expert + 1], where `cnt_out[n_expert]`
+/// is non-zero iff any id is out of [0, n_expert)). `block_hist` is updated in-place to each tile's global starting
+/// offset per expert.
+void lm_route_hist_scan(const int32_t* ids, int64_t rows, int32_t n_expert,
+                        int32_t* block_hist, int32_t* cnt_out, void* stream);
+/// Layer-major prefill (SLENDER_LM_GPU_ROUTE=1): GPU-side deterministic routing phase 2 — deterministic per-tile
+/// warp scatter writing `row_tok` ([Sn * K]) and `slot_sorted` ([Sn * K]), followed by per-token ascending Bose-Nelson
+/// sort of `(slot_sorted, w_sorted)` (0-ULP bit-identical to host counting sort).
+void lm_route_scatter_sort(const int32_t* ids, const float* w, const int32_t* block_hist,
+                           int64_t Sn, int32_t K, int32_t n_expert,
+                           int32_t* row_tok, int32_t* slot_sorted, float* w_sorted, void* stream);
+/// Layer-major prefill (SLENDER_LM_GPU_ROUTE=1): direct float4-vectorized scatter-add for group [r0, r1) using
+/// per-token ascending `slot_sorted` / `w_sorted` (0-ULP bit-identical to `moe_scatter_add`).
+void moe_scatter_add_direct(const float* Dm, const int32_t* slot_sorted, const float* w_sorted,
+                            int64_t Sn, int32_t K, int32_t r0, int32_t r1, float* acc, void* stream);
 /// --peer-device's prompt share as sums: bo[t, :] = (sum over the k with slot[t, k] < rows_local of w[t, k] *
 /// D[slot[t, k], :], in k order) + peer[t, :] + shared[t, :] * sigmoid(sg[t]).  `peer` (the peer's per-token sums)
 /// may be mapped host memory.

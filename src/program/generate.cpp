@@ -148,6 +148,8 @@ namespace strata::core { void session_set_skip_single_token_scratch(bool skip); 
 // U1: the family switch below asks the runtime's registry which architectures this build runs, and --config is
 // expanded for every entry path.  Both are header-only here (src/runtime/cli.cpp is already in the engine's link).
 #include "strata/models/backends.hpp"
+#include "strata/core/lora.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/runtime/cli.hpp"
 #include "strata/runtime/registry.hpp"
 #if defined(STRATA_HAVE_QWEN35)
@@ -818,6 +820,7 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_resident_given = false;    ///< --kv-resident was explicitly passed on the CLI
+    bool kv_resident_auto = false;     ///< --kv-resident was chosen automatically for long context / low VRAM
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string gdn_state = "auto";    ///< Queue 6.13: GDN recurrent state dtype: f32 | bf16 | auto (bf16 for batch>=2 on sm_80+)
     bool shared_kv_pool = false;       ///< Queue 6.14: unified shared paged --kv int8 pool (kv_mode == 3)
@@ -886,6 +889,8 @@ struct Options {
     /// max(this, their own headroom) free.  STRATA_RESIDENT_HEADROOM_GIB, when set, still decides the headroom.  ple_residency.hpp.
     uint64_t ram_keep = 0;
     bool resident_soft = false;
+    bool no_resident_experts = false;     ///< --no-resident-experts: opt out of auto RAM complement mode
+    bool resident_experts_auto = false;   ///< RAM complement mode was auto-enabled for host RAM / WDDM headroom
     bool resident_cpu_explicit = false;   ///< #384: --resident-cpu-experts given by itself (not only implied)
     /// CS-T `--resident-budget-gib N`: the resident mode with a RAM budget - the N GiB of experts the GPU cache does
     /// not hold that the expert profile ranks hottest are copied into RAM, the rest are read from the files in place
@@ -901,6 +906,7 @@ struct Options {
     /// measurement found nothing - see `expert_cache_per_layer`.
     int expert_cache = 0;
     bool expert_cache_given = false;
+    bool expert_cache_auto_picked = false;
     std::array<int, 3> expert_cache_remote{}; ///< CUDA1..3 slots; CUDA0 keeps dense/state/MTP
     std::array<bool, 3> expert_cache_remote_auto{};
     bool remote_expert_opt = false; ///< optional optimization of the existing remote-expert decode path
@@ -965,6 +971,7 @@ struct Options {
     /// Plan v0.3 P5: batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
     bool prefill_given = false;        ///< --prefill was explicitly passed on the CLI
+    bool prefill_auto_picked = false;  ///< --prefill auto was chosen automatically on a native pack
     /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  A chunk of
     /// stream_all_min tokens or more (1024 by default) streams every expert the GPU does not hold once, routed or not
     /// (a smaller one only the experts it routes to), so a bigger chunk streams fewer bytes per token (the "ubatch"
@@ -1010,6 +1017,8 @@ struct Options {
 #else
     int spec = 0;
 #endif
+    bool spec_given = false;           ///< --spec was explicitly passed on the CLI
+    bool spec_auto = false;            ///< --spec was chosen automatically for drafter / native pack
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
@@ -1091,6 +1100,8 @@ struct Options {
     std::vector<std::string> cli_images;
     /// --emb PATH: pre-encoded SVE1 embeddings file for non-serve CLI prompts.
     std::string cli_emb;
+    /// --lora FILE[:SCALE] / --lora-scaled FILE SCALE (repeatable): GGUF LoRA adapters stacked on top of base weights.
+    std::vector<std::pair<std::string, float>> lora_specs;
     int adapt_swaps = 96;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole
     /// prompt again, the v0.1.2 behaviour).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and
@@ -1177,6 +1188,8 @@ struct Options {
     /// Unset: `--draft dflash2` means none (the owner's order: the DFlash2 and the MTP layer are never loaded together unless asked); `--draft auto` needs both.
     std::string draft_fallback;
     double draft_conf = 0.0;   ///< --draft-conf P: with --draft dflash2 the window ends where the product of the selector's probabilities falls below P (replaces --spec-min-p)
+    bool draft_conf_given = false;   ///< --draft-conf was explicitly passed on the CLI
+    bool draft_conf_auto = false;    ///< --draft-conf was chosen automatically for DFlash2 (spec >= 5)
     /// --draft auto (serve): both drafters stay current and each request picks one (its key draft=mtp|dflash2, else draft_rule); the CLI treats auto as dflash2
     bool draft_auto = false;
     std::string draft_rule = "df2";   ///< --draft-rule df2|mtp|learn: what a request without a draft= key gets
@@ -1197,14 +1210,14 @@ void usage() {
     std::fprintf(stderr,
                  "slenderengine --model PATH [options]    (auto-detects Qwen4, Gemma 4, Qwen3.6, Inkling-2, MiniCPM-5, Flash-Next)\n"
                  "slenderengine --config FILE.json [CLI overrides...]\n"
-                 "slenderengine --families | --version | --help\n"
+                 "slenderengine --families | --version | --help | --help-env\n"
                  "\n"
                  "  Note: --serve starts the headless stdin/stdout engine worker (READY / GEN protocol).\n"
                  "        For the browser Web UI & OpenAI/Anthropic HTTP API (default port 8095), run:\n"
                  "          python3 -m serve.server --engine strata --config <server-config.json> --port 8095\n"
                  "\n"
                  "Core options:\n"
-                 "  --model PATH         GGUF file (shard 1 for split models) or safetensors dir (alias: --native)\n"
+                 "  --model PATH, -m PATH  GGUF file (shard 1 for split models) or safetensors dir (alias: --native)\n"
                  "  --config FILE.json   flat JSON file of flags without leading '--' (CLI flags override JSON)\n"
                  "  --pack DIR           Qwen4 / Flash-Next pack directory built by tools/iq_pack.py (default pack/full)\n"
                  "  --serve              run headless stdin/stdout engine worker (for serve/server.py)\n"
@@ -1214,6 +1227,7 @@ void usage() {
                  "                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine\n"
                  "  --families           print compiled model families and exit\n"
                  "  --version, -V        print engine version and exit\n"
+                 "  --help-env           print canonical SLENDER_* environment variables and exit\n"
                  "  --verbose            print detailed architecture tuning switches and internal diagnostics\n"
                  "                       (also SLENDER_VERBOSE=1)\n"
                  "  --kv-ram             page Qwen3.6 8-bit KV cache in pinned host RAM for 262K on 12 GB GPUs\n"
@@ -1221,6 +1235,7 @@ void usage() {
                  "  --ple-gguf PATH      separate PLE/engram GGUF shard (e.g. Unsloth Qwen4 engram/*.gguf_file);\n"
                  "                       optional if shard 2 is beside shard 1\n"
                  "  --resident-experts   pin non-GPU experts in host RAM (avoids SSD spill; respects --ram-keep-gib)\n"
+                 "  --no-resident-experts  opt out of automatic --resident-experts RAM complement mode\n"
                  "  --ram-keep-gib N     leave at least N GiB of host RAM free (e.g. --ram-keep-gib 4)\n"
                  "  --ssd-stripe D1,D2   stripe cold experts across 2+ NVMe directories\n"
                  "  --vram-reserve-mib N VRAM headroom left free for OS/desktop (MiB)\n"
@@ -1233,15 +1248,16 @@ void usage() {
                  "  --ple-inflight N     outstanding SSD reads (default 256)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --ple-sync-submit    A/B arm: submit table reads on the token thread (default: an I/O thread)\n"
-                 "  --kv fp16|int8       KV storage (plan v0.3 P7): int8 codes + fp16 scale per 64 values, half the\n"
-                 "                       VRAM; default fp16 until gate G-C accepts int8\n"
+                 "  --kv fp16|int8       KV storage (plan v0.3 P7; f16 alias for fp16): int8 codes + fp16 scale per 64\n"
+                 "                       values, half the VRAM; default fp16 until gate G-C accepts int8\n"
                  "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
-                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
-                 "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
-                 "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
+                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 4096; auto 32768 on\n"
+                 "                       12-16 GB / 16384 on 8 GB at long context; accepts k/K/m/M) and the whole K/V\n"
+                 "                       in pinned RAM; the freed VRAM goes to expert slots. 0 forces all-VRAM.\n"
+                 "                       A context of N cells or fewer is not streamed\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
                  "                       --expert-profile). Default: the whole --max-context allocated at start\n"
@@ -1271,8 +1287,8 @@ void usage() {
                  "  --native-dense-gguf PATH native GDN/QSA/shared projections; repeat for each source model shard\n"
                  "  --expert-cache-cpu-order  experimental GPU expert reduction matching CPU order\n"
                  "  --max-new N          tokens to generate (default 16)\n"
-                 "  --max-context N      KV/state capacity (default 4096; alias: --ctx)\n"
-                 "  --ctx N              alias for --max-context N\n"
+                 "  --max-context N      KV/state capacity (default 4096; aliases: --ctx, -c; accepts k/K/m/M, e.g. 262k)\n"
+                 "  --ctx N, -c N        aliases for --max-context N\n"
                  "  --bench-pp N         synthetic prompt benchmark of N valid tokens (no --tokens needed)\n"
                  "  --bench-tg N         synthetic decode benchmark of N tokens (sets --max-new N)\n"
                  "  --rope-scaling T     extend the context past the trained one: none, linear\n"
@@ -1302,7 +1318,9 @@ void usage() {
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
                  "  --vision [PATH]      enable vision (GENI raw images / SVE1; optional mmproj GGUF or auto-discover sibling)\n"
                  "  --mmproj PATH        Qwen4 vision projector GGUF staged in pinned host RAM (0 MiB VRAM at rest)\n"
-                 "  --no-vision          disable vision and sibling mmproj auto-discovery\n"
+                 "  --no-vision          disable vision and sibling mmproj auto-discovery (alias: --no-mmproj)\n"
+                 "  --lora FILE[:SCALE]  load a GGUF LoRA adapter (repeatable; default scale 1.0)\n"
+                 "  --lora-scaled F S    load a GGUF LoRA adapter F with explicit scale S (repeatable)\n"
                  "  --vision-max-tokens N  max merged tokens per image (default 4096)\n"
                  "  --image PATH         (CLI) raw PNG/JPG/BMP/GIF image file (repeatable; pairs with <|image_pad|> spans)\n"
                  "  --emb PATH           (CLI) pre-encoded SVE1 embeddings file\n"
@@ -1367,8 +1385,8 @@ void usage() {
                  "                       (default) or one per stream (llama.cpp's MTP graph)\n"
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
-                 "  --draft mtp|dflash2|auto  the draft source (default mtp); dflash2 needs --draft-pack/--draft-model PACK\n"
-                 "                       (DF2P pack from tools/dflash2_pack.py, GGUF, or safetensors dir; works on Qwen4 & Flash-Next)\n"
+                 "  --draft mtp|dflash2|auto|PATH  the draft source (default mtp); passing a DFlash2 pack/GGUF path\n"
+                 "                       directly is shorthand for --draft dflash2 --draft-pack PATH (works on Qwen4 & Flash-Next)\n"
                  "  --draft-pack PATH    alias for --draft-model PATH (DFlash2 DF2P pack, GGUF, or safetensors dir)\n"
                  "  --draft-tap output|block-input  DFlash2 tap style (default: auto — block-input for causal Qwen4, output for Flash-Next)\n"
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = MTP layer not loaded, DFlash2 only;\n"
@@ -1555,6 +1573,57 @@ void extra_sources_reset() {
 }
 void extra_sources_append(const int32_t* t, size_t n) {
     for (auto& src : strata::spec::extra_draft_sources()) src->append(t, n);
+}
+
+// Strict integer parser with optional k/K or m/M size suffix (rejects trailing garbage instead of
+// std::atoll silently truncating "262k" -> 262). Power-of-2 shorthands (262k -> 262144, 131k -> 131072,
+// 65k -> 65536, 32k -> 32768, 16k -> 16384, 8k -> 8192, 4k -> 4096) resolve to exact powers of 2.
+bool parse_size_suffix(const char* s, const char* flag, int64_t& out) {
+    if (s == nullptr || s[0] == '\0') {
+        std::fprintf(stderr, "slenderengine: %s requires a numeric value (e.g. 4096, 32k, 262k)\n", flag);
+        return false;
+    }
+    const size_t len = std::strlen(s);
+    int64_t val = 0;
+    const auto res = std::from_chars(s, s + len, val);
+    if (res.ec != std::errc{} || res.ptr == s || val < 0) {
+        std::fprintf(stderr, "slenderengine: invalid value '%s' for %s (expected non-negative integer, optional k/K/m/M suffix)\n",
+                     s, flag);
+        return false;
+    }
+    if (res.ptr == s + len) {
+        out = val;
+        return true;
+    }
+    if (res.ptr + 1 == s + len) {
+        const char suf = *res.ptr;
+        if (suf == 'k' || suf == 'K') {
+            if (val == 262) { out = 262144; return true; }
+            if (val == 131) { out = 131072; return true; }
+            if (val == 65)  { out = 65536;  return true; }
+            if (val == 32)  { out = 32768;  return true; }
+            if (val == 16)  { out = 16384;  return true; }
+            if (val == 8)   { out = 8192;   return true; }
+            if (val == 4)   { out = 4096;   return true; }
+            if (val > INT64_MAX / 1024) {
+                std::fprintf(stderr, "slenderengine: value '%s' for %s overflows int64\n", s, flag);
+                return false;
+            }
+            out = val * 1024;
+            return true;
+        }
+        if (suf == 'm' || suf == 'M') {
+            if (val > INT64_MAX / 1048576) {
+                std::fprintf(stderr, "slenderengine: value '%s' for %s overflows int64\n", s, flag);
+                return false;
+            }
+            out = val * 1048576;
+            return true;
+        }
+    }
+    std::fprintf(stderr, "slenderengine: invalid suffix in '%s' for %s (expected integer or k/K/m/M suffix)\n",
+                 s, flag);
+    return false;
 }
 
 bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
@@ -3509,12 +3578,19 @@ static void apply_fork_defaults(int argc, char** argv) {
     // as its floor and scales up cleanly to 4096+ (NT=64) on 12 GB / bandwidth-limited cards.
     def("STRATA_PF_SMALL", "0");
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    bool pack = false;
+    std::string pack_dir = "pack/full";
+    bool pack_flag = false;
+    bool has_model = false;
     double budget = 0.0;
     for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--pack") == 0) pack = true;
+        if (std::strcmp(argv[i], "--pack") == 0) { pack_flag = true; pack_dir = argv[i + 1]; }
+        if (std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--model") == 0 || std::strcmp(argv[i], "-m") == 0)
+            has_model = true;
         if (std::strcmp(argv[i], "--resident-budget-gib") == 0) budget = std::atof(argv[i + 1]);
     }
+    std::error_code pack_ec;
+    const bool pack = pack_flag ||
+                      (has_model && std::filesystem::is_regular_file(std::filesystem::path(pack_dir) / "native_experts.txt", pack_ec));
     if (pack) {
 #if defined(_WIN32)
         strata::platform::g_fork_pack_defaults = true;
@@ -3542,22 +3618,23 @@ static void apply_fork_defaults(int argc, char** argv) {
         // short prompts 190 -> 70 ms on an RTX 4070 Ti, 0 slots differing.  One card only; where it can't run the old
         // refill does.  STRATA_REFILL_PINNED=0 turns it off.
         def("STRATA_REFILL_PINNED", "8");
-        // HEAD-ROOM (2026-11-08): a serve prompt of 4,096+ new tokens borrows the drafter's weights and the output head - none of them is
+        // HEAD-ROOM (2026-11-08): a prompt of 4,096+ new tokens borrows the drafter's weights and the output head - none of them is
         // read while a prompt is read - for its chunk buffers, so it reads in larger chunks (fewer passes over the experts): DFlash2 50K
         // +11%, MTP +19.5% on a 12 GB card; everything is back, byte for byte, before the first token.  The drafter is the one on the
-        // command line: DFlash2 (--draft dflash2) or the MTP layer (--mtp); with --batch the MTP room cannot apply and is left out.
-        bool serve = false, df2 = false, mtp = false, batch = false;
+        // command line: DFlash2 (--draft dflash2|auto|<path>) or the MTP layer (--mtp); with --batch the MTP room cannot apply and is left out.
+        bool df2 = false, mtp = false, batch = false;
         for (int i = 1; i < argc; ++i) {
-            if (std::strcmp(argv[i], "--serve") == 0) serve = true;
-            if (i + 1 < argc && std::strcmp(argv[i], "--draft") == 0) df2 = std::strcmp(argv[i + 1], "dflash2") == 0;
+            if (i + 1 < argc && std::strcmp(argv[i], "--draft") == 0 && std::strcmp(argv[i + 1], "mtp") != 0) df2 = true;
+            if (i + 1 < argc && (std::strcmp(argv[i], "--draft-model") == 0 || std::strcmp(argv[i], "--draft-pack") == 0)) df2 = true;
             if (i + 1 < argc && std::strcmp(argv[i], "--mtp") == 0) mtp = true;
-            if (i + 1 < argc && std::strcmp(argv[i], "--batch") == 0) batch = std::atoi(argv[i + 1]) > 0;
+            if (i + 1 < argc && (std::strcmp(argv[i], "--batch") == 0 || std::strcmp(argv[i], "--slots") == 0))
+                batch = std::atoi(argv[i + 1]) > 0;
         }
-        if (serve && df2) {
+        if (df2) {
             def("STRATA_DF2_ROOM_MIN", "4096");
             def("STRATA_DF2_ROOM_CHUNK", "1");
             def("STRATA_DF2_ROOM_HEAD", "1");
-        } else if (serve && mtp && !batch && !df2) {
+        } else if (mtp && !batch) {
             const bool by_hand = std::getenv("STRATA_MTP_ROOM_MIN") != nullptr;
             def("STRATA_MTP_ROOM_MIN", "4096");
             def("STRATA_MTP_ROOM_CHUNK", "1");
@@ -3624,6 +3701,10 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc && i < 3; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
             std::printf("slenderengine %s\n", STRATA_VERSION);
+            return 0;
+        }
+        if (std::strcmp(argv[i], "--help-env") == 0) {
+            slender::print_public_env_vars(stdout);
             return 0;
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
@@ -3744,7 +3825,7 @@ int main(int argc, char** argv) {
         const char* model_flag = nullptr;
         const char* model_val = nullptr;
         for (int i = 1; i + 1 < argc; ++i) {
-            if (std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--model") == 0) {
+            if (std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--model") == 0 || std::strcmp(argv[i], "-m") == 0) {
                 model_flag = argv[i];
                 model_val = argv[i + 1];
             }
@@ -3763,20 +3844,36 @@ int main(int argc, char** argv) {
                     other = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe ||
                             (arch != nullptr && strata::runtime::find_backend(arch->s) != nullptr);
                 } catch (const std::exception& e) {
-                    if (std::strcmp(model_flag, "--model") == 0) {
+                    if (std::strcmp(model_flag, "--model") == 0 || std::strcmp(model_flag, "-m") == 0) {
                         std::fprintf(stderr, "slenderengine: cannot open model \"%s\": %s\n", model_val, e.what());
                         return 2;
                     }
                 }
             }
             if (other) {
-                std::vector<char*> fwd_argv;
-                fwd_argv.reserve((size_t) argc);
+                std::vector<std::string> fwd_storage;
+                fwd_storage.reserve((size_t) argc);
                 for (int i = 0; i < argc; ++i) {
                     if (i > 0 && (std::strcmp(argv[i], "--verbose") == 0 || std::strcmp(argv[i], "--kv-ram") == 0))
                         continue;
-                    fwd_argv.push_back(argv[i]);
+                    if (i > 0 && std::strcmp(argv[i], "-m") == 0) {
+                        fwd_storage.emplace_back("--model");
+                        continue;
+                    }
+                    if (i > 0 && i + 1 < argc &&
+                        (std::strcmp(argv[i], "-c") == 0 || std::strcmp(argv[i], "--ctx") == 0 || std::strcmp(argv[i], "--max-context") == 0)) {
+                        int64_t ctx_val = 0;
+                        if (!parse_size_suffix(argv[i + 1], argv[i], ctx_val) || ctx_val <= 0) return 2;
+                        fwd_storage.emplace_back(std::strcmp(argv[i], "-c") == 0 ? "--ctx" : argv[i]);
+                        fwd_storage.emplace_back(std::to_string(ctx_val));
+                        ++i;
+                        continue;
+                    }
+                    fwd_storage.emplace_back(argv[i]);
                 }
+                std::vector<char*> fwd_argv;
+                fwd_argv.reserve(fwd_storage.size());
+                for (auto& s : fwd_storage) fwd_argv.push_back(s.data());
                 return strata::qwen35::run((int) fwd_argv.size(), fwd_argv.data());
             }
         }
@@ -3797,6 +3894,7 @@ int main(int argc, char** argv) {
         };
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
+        else if (a == "--help-env") { slender::print_public_env_vars(stdout); return 0; }
         else if (a == "--gpu") { o.gpu_list = next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
         else if (a == "--tokens") {
@@ -3818,7 +3916,13 @@ int main(int argc, char** argv) {
             have_tokens = true;
         }
         else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
-        else if (a == "--max-context" || a == "--ctx") o.max_context = std::atoll(next(a.c_str()));
+        else if (a == "--max-context" || a == "--ctx" || a == "-c") {
+            if (!parse_size_suffix(next(a.c_str()), a.c_str(), o.max_context) || o.max_context <= 0) {
+                if (o.max_context <= 0)
+                    std::fprintf(stderr, "slenderengine: %s must be > 0\n", a.c_str());
+                return 2;
+            }
+        }
         else if (a == "--bench-pp") {
             o.bench_pp = std::atoll(next("--bench-pp"));
             if (o.bench_pp < 0) { std::fprintf(stderr, "strata generate: --bench-pp needs N >= 0\n"); return 2; }
@@ -3865,7 +3969,10 @@ int main(int argc, char** argv) {
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") o.kv = next("--kv");
-        else if (a == "--kv-resident") { o.kv_resident = std::atoll(next("--kv-resident")); o.kv_resident_given = true; }
+        else if (a == "--kv-resident") {
+            if (!parse_size_suffix(next("--kv-resident"), "--kv-resident", o.kv_resident)) return 2;
+            o.kv_resident_given = true;
+        }
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--gdn-state") o.gdn_state = next("--gdn-state");
@@ -3888,7 +3995,7 @@ int main(int argc, char** argv) {
         else if (a == "--native-ple-postops") o.native_ple_postops = true;
         else if (a == "--native-router") o.native_router = true;
         else if (a == "--cpu-oracle-q8-0") o.cpu_oracle_q8_0 = true;
-        else if (a == "--native" || a == "--model") o.native_preset = next(a.c_str());
+        else if (a == "--native" || a == "--model" || a == "-m") o.native_preset = next(a.c_str());
         else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
         else if (a == "--embd-gguf") o.embd_gguf = next("--embd-gguf");
         else if (a == "--native-dense-gguf") o.native_dense_gguf.push_back(next("--native-dense-gguf"));
@@ -3996,7 +4103,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(next("--vram-segment-mib"));
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
-        else if (a == "--spec") o.spec = std::atoi(next("--spec"));
+        else if (a == "--spec") { o.spec = std::atoi(next("--spec")); o.spec_given = true; }
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
         else if (a == "--trim-stage-weights") o.trim_stage_weights = true;
@@ -4040,7 +4147,41 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        else if (a == "--no-vision") { o.no_vision = true; o.vision = false; o.mmproj_path.clear(); }
+        else if (a == "--no-vision" || a == "--no-mmproj") { o.no_vision = true; o.vision = false; o.mmproj_path.clear(); }
+        else if (a == "--lora") {
+            const std::string raw = next("--lora");
+            std::string path = raw;
+            float scale = 1.0f;
+            const size_t colon = raw.rfind(':');
+            if (colon != std::string::npos && colon > 0 && colon + 1 < raw.size()) {
+                const std::string suf = raw.substr(colon + 1);
+                const bool win_drive = (colon == 1 && (raw[2] == '\\' || raw[2] == '/'));
+                if (!win_drive && suf.find('/') == std::string::npos && suf.find('\\') == std::string::npos) {
+                    char* end = nullptr;
+                    const float v = std::strtof(suf.c_str(), &end);
+                    if (end != suf.c_str() && *end == '\0' && std::isfinite(v)) {
+                        path = raw.substr(0, colon);
+                        scale = v;
+                    }
+                }
+            }
+            if (path.empty()) {
+                std::fprintf(stderr, "strata generate: --lora needs a file path\n");
+                return 2;
+            }
+            o.lora_specs.emplace_back(std::move(path), scale);
+        }
+        else if (a == "--lora-scaled") {
+            const std::string p = next("--lora-scaled");
+            const std::string s = next("--lora-scaled");
+            char* end = nullptr;
+            const float sc = std::strtof(s.c_str(), &end);
+            if (end == s.c_str() || *end != '\0' || !std::isfinite(sc)) {
+                std::fprintf(stderr, "strata generate: --lora-scaled needs a finite float scale (got '%s')\n", s.c_str());
+                return 2;
+            }
+            o.lora_specs.emplace_back(p, sc);
+        }
         else if (a == "--vision-max-tokens") {
             o.vision_max_tokens = std::atoi(next("--vision-max-tokens"));
             if (o.vision_max_tokens <= 0) {
@@ -4107,11 +4248,25 @@ int main(int argc, char** argv) {
         }
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
         else if (a == "--draft") {
-            o.draft = next("--draft");
-            if (o.draft == "auto") { o.draft = "dflash2"; o.draft_auto = true; }
-            if (o.draft != "dflash2" && o.draft != "mtp") {
-                std::fprintf(stderr, "strata generate: --draft takes mtp, dflash2 or auto\n");
-                std::exit(2);
+            const std::string dv = next("--draft");
+            if (dv == "auto") {
+                o.draft = "dflash2";
+                o.draft_auto = true;
+            } else if (dv == "dflash2" || dv == "mtp") {
+                o.draft = dv;
+            } else {
+                std::error_code dec;
+                const auto ends_with = [&](const char* suf) {
+                    const size_t sl = std::strlen(suf);
+                    return dv.size() >= sl && dv.compare(dv.size() - sl, sl, suf) == 0;
+                };
+                if (std::filesystem::exists(dv, dec) || ends_with(".pack") || ends_with(".gguf")) {
+                    o.draft = "dflash2";
+                    o.draft_model = dv;
+                } else {
+                    std::fprintf(stderr, "strata generate: --draft takes mtp, dflash2, auto, or a DFlash2 pack/GGUF path (got '%s')\n", dv.c_str());
+                    std::exit(2);
+                }
             }
         }
         else if (a == "--draft-rule") o.draft_rule = next("--draft-rule");
@@ -4133,7 +4288,7 @@ int main(int argc, char** argv) {
                 std::exit(2);
             }
         }
-        else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
+        else if (a == "--draft-conf") { o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0); o.draft_conf_given = true; }
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
@@ -4218,6 +4373,7 @@ int main(int argc, char** argv) {
             if (const char* v = std::getenv("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
                 o.resident_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
         }
+        else if (a == "--no-resident-experts") o.no_resident_experts = true;
         else if (a == "--ram-keep-gib") {
             const double gib = std::atof(next("--ram-keep-gib"));
             if (!(gib >= 0.0)) { std::fprintf(stderr, "strata generate: --ram-keep-gib needs N >= 0\n"); return 2; }
@@ -4262,6 +4418,38 @@ int main(int argc, char** argv) {
         const char* hv = std::getenv("STRATA_RESIDENT_HEADROOM_GIB");
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
+    }
+    // Resolve native-pack detection + auto --expert-cache / --prefill auto BEFORE arch-specific prefill ceiling
+    // raises (gfx1151 / NVIDIA sm_80+ / gfx12), auto_profile_elig, suffix_draft, and adapt_warm_every so zero-config
+    // invocations receive the full 32768 prefill ceiling, auto expert cache, and drafter-aware spec width.
+    const bool early_native_pack = [&] {
+        std::error_code np_ec;
+        return !o.pack.empty() &&
+               std::filesystem::is_regular_file(std::filesystem::path(o.pack) / "native_experts.txt", np_ec);
+    }();
+    if (early_native_pack && !o.native_preset.empty() && !o.keep_canonical) {
+        if (!o.expert_cache_given && o.expert_cache == 0 && !o.cpu_oracle_q8_0 && !o.no_pool) {
+            o.expert_cache = -1;
+            o.expert_cache_auto_picked = true;
+        }
+        if (!o.prefill_given && o.prefill_chunk <= 0 && !o.prefill_auto &&
+            (o.tokens.size() > 1 || o.serve || o.bench_pp > 1)) {
+            o.prefill_auto = true;
+            o.prefill_auto_picked = true;
+            const char* env_max = std::getenv("STRATA_PREFILL_AUTO_MAX");
+            const long long want_max = env_max != nullptr ? std::atoll(env_max) : 8192;
+            o.prefill_auto_max = want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
+            o.prefill_chunk = o.prefill_auto_max;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+            constexpr bool win_hip = true;
+#else
+            constexpr bool win_hip = false;
+#endif
+            const bool bare_auto = env_max == nullptr;
+            o.prefill_auto_bare = bare_auto;
+            o.prefill_auto_cap = strata::platform::host_limits::auto_chunk_cap(win_hip, bare_auto);
+            if (o.prefill_auto_cap > 0) o.prefill_chunk = (std::min)(o.prefill_chunk, o.prefill_auto_cap);
+        }
     }
 #if defined(STRATA_USE_HIP)
     {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
@@ -4414,10 +4602,13 @@ int main(int argc, char** argv) {
                     set_env_if_unset("STRATA_PREFILL_LAYER_MAJOR", "0");
                     if (o.max_context > 8192 && !o.kv_resident_given && o.kv_resident == 0) {
                         o.kv_resident = 4096;
+                        o.kv_resident_auto = true;
                     }
-                    if (!o.prefill_given && o.prefill_chunk <= 0 && !o.prefill_auto) {
+                    if (!o.prefill_given) {
                         o.prefill_chunk = 256;
                         o.prefill_auto = false;
+                        o.prefill_auto_bare = false;
+                        o.prefill_auto_picked = true;
                         o.no_prefill_borrow = true;
                     }
                     std::fprintf(stderr, "strata generate: low-VRAM GPU profile ON (%.2f GiB total, %.2f GiB free): "
@@ -4432,6 +4623,27 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    // Drafter-aware auto --spec (resolved BEFORE auto_profile_elig, suffix_draft, lookup_chain, and adapt_warm_every):
+    //   - DFlash2: 6 on normal GPUs (4 on low-VRAM <=4.5 GiB; dflash2_auto_cap still caps sm_120=6 / UMA=5)
+    //   - MTP: 4 (instead of falling back to 2)
+    //   - Plain native pack: 2
+    if (!o.spec_given) {
+        if (o.draft == "dflash2") {
+            o.spec = low_vram_profile ? 4 : 6;
+            o.spec_auto = true;
+        } else if (!o.mtp.empty()) {
+            o.spec = 4;
+            o.spec_auto = true;
+        } else if (early_native_pack && !o.native_preset.empty() && !o.keep_canonical && o.spec < 2) {
+            o.spec = 2;
+            o.spec_auto = true;
+        }
+    }
+    // Single-turn CLI never replays multi-turn KV history: disable DFlash2 host ring log unless explicitly set
+    // (avoids 2 dead D2H cudaMemcpyAsync copies per draft round; kept ON in --serve for multi-turn KV replay).
+    if (!o.serve && o.draft == "dflash2" && slender::env_get("DF2_RING_LOG") == nullptr) {
+        set_env_if_unset("STRATA_DF2_RING_LOG", "0");
+    }
     // FP16 idx_pooled: halves QSA pooled indexer VRAM (320 -> 160 MiB at 262K) and halves decode QSA indexer bandwidth.
     // Default ON when total VRAM <= 6 GiB, or (total VRAM <= 12.5 GiB || low_vram_profile) at max_context >= 131072;
     // STRATA_IDX_FP16=0 opts out. Host-offload RoPE cos/sin tables (UVA pinned float32, 0-ULP identical, L2-cached,
@@ -4959,6 +5171,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
+    if (o.kv == "f16") o.kv = "fp16";
     if (o.kv == "q4") o.kv = "q4_0";
     if (o.kv == "q8_0" || o.kv == "q8" || o.kv == "i8") o.kv = "int8";
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
@@ -5157,49 +5370,39 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
     }
-    // Auto-discover sibling mmproj-F16.gguf / mmproj-BF16.gguf when --vision / --image is enabled without --mmproj.
-    if (o.vision && !o.no_vision && o.mmproj_path.empty()) {
-        auto find_mmproj_in = [](const std::filesystem::path& dir) -> std::string {
-            if (dir.empty()) return {};
-            std::error_code ec;
-            static const char* const kNames[] = {
-                "mmproj-F16.gguf",
-                "mmproj-BF16.gguf",
-                "mmproj-f16.gguf",
-                "mmproj-bf16.gguf",
-                "mmproj-model-f16.gguf",
-                "mmproj.gguf",
-            };
-            for (const char* name : kNames) {
-                const std::filesystem::path cand = dir / name;
-                if (std::filesystem::is_regular_file(cand, ec)) return cand.string();
-            }
-            return {};
-        };
-        std::vector<std::filesystem::path> dirs;
+    auto collect_mmproj_dirs = [&]() -> std::vector<std::string> {
+        std::vector<std::string> dirs;
         auto add_dirs = [&](const std::string& p) {
             if (p.empty()) return;
             std::error_code ec;
             const std::filesystem::path fp(p);
             const std::filesystem::path d = std::filesystem::is_directory(fp, ec) ? fp : fp.parent_path();
             if (!d.empty()) {
-                dirs.push_back(d);
-                if (d.has_parent_path() && d.parent_path() != d) dirs.push_back(d.parent_path());
+                dirs.push_back(d.string());
+                if (d.has_parent_path() && d.parent_path() != d) dirs.push_back(d.parent_path().string());
             }
         };
         add_dirs(o.pack);
         for (const auto& s : o.native_shards) add_dirs(s);
         for (const auto& s : o.native_dense_gguf) add_dirs(s);
         add_dirs(o.ple_gguf);
-        for (const auto& d : dirs) {
-            const std::string found = find_mmproj_in(d);
+        return dirs;
+    };
+#if defined(STRATA_HAVE_VISION)
+    // Pre-geometry auto-discovery for CLI `--image` token expansion (full n_embd-validated discovery also runs below).
+    if (!o.no_vision && !o.cli_images.empty()) {
+        std::error_code ec;
+        if (o.mmproj_path.empty() || std::filesystem::is_directory(o.mmproj_path, ec)) {
+            const std::string found = strata::vision::resolve_mmproj_path(
+                o.mmproj_path, collect_mmproj_dirs(), strata::vision::ProjectorKind::Qwen3VL, 0);
             if (!found.empty()) {
                 o.mmproj_path = found;
+                o.vision = true;
                 std::fprintf(stderr, "strata vision: auto-discovered mmproj: %s\n", o.mmproj_path.c_str());
-                break;
             }
         }
     }
+#endif
     if (!o.cli_images.empty() && !o.cli_emb.empty()) {
         std::fprintf(stderr, "strata generate: --image and --emb are mutually exclusive\n");
         return 2;
@@ -5869,19 +6072,54 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // Auto --draft-conf for DFlash2 (0-ULP exact, matches strata-split & batch DF2): active for spec >= 5 so short
+    // windows (--spec 4) are not prematurely truncated; explicit --draft-conf 0 or SLENDER_DF2_CONF=0 disables.
+    if (o.draft == "dflash2" && !o.draft_conf_given) {
+        if (const char* dc_env = slender::env_get("DF2_CONF"); dc_env != nullptr && dc_env[0] != '\0') {
+            o.draft_conf = std::clamp(std::atof(dc_env), 0.0, 1.0);
+        } else {
+            const int df2_spec_w = (o.mtp_max_t > 0 ? (std::min)(o.mtp_max_t, o.spec) : o.spec);
+            if (df2_spec_w >= 5) {
+                o.draft_conf = (g.n_embd == 2048) ? 0.16 : 0.35;
+                o.draft_conf_auto = true;
+            }
+        }
+    }
+    // Auto --kv-resident for QSA long-context on single 8-16 GB GPUs (0-ULP exact; explicit --kv-resident 0 forces all-VRAM):
+    //   <= 9.5 GiB (8 GB class): 16384 cells/layer; <= 17 GiB (12-16 GB class): 32768 cells/layer (preserves peak 50K hit rate).
+    if (!o.kv_resident_given && o.kv_resident == 0 && !o.kv_grow && !o.shared_kv_pool &&
+        !multi_gpu && o.peer_device < 0 && !remote_caches &&
+        o.max_context > 32768 && g.n_qsa_layers() > 0 && g.has_indexer() && init_vram_total > 0) {
+        constexpr uint64_t k8GbClassBytes  = (uint64_t) (9.5 * 1073741824.0);
+        constexpr uint64_t k16GbClassBytes = 17ull << 30;
+        if (init_vram_total <= k8GbClassBytes) {
+            o.kv_resident = 16384;
+            o.kv_resident_auto = true;
+        } else if (init_vram_total <= k16GbClassBytes) {
+            o.kv_resident = 32768;
+            o.kv_resident_auto = true;
+        }
+        if (o.kv_resident_auto) {
+            strata::core::qsa_set_kv_resident(o.kv_resident);
+        }
+    }
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
-        // Plug-and-play defaults for native packs: auto-enable --spec 2 and --prefill auto when omitted.
+        // Fallback safety net if early_native_pack did not fire (already resolved before arch defaults above).
         if (!o.native_preset.empty() && !o.keep_canonical) {
-            if (o.spec < 2) {
-                o.spec = 2;
-                std::fprintf(stderr, "strata generate: native pack: auto-enabling --spec 2\n");
+            if (!o.expert_cache_given && o.expert_cache == 0 && !o.cpu_oracle_q8_0 && !o.no_pool) {
+                o.expert_cache = -1;
+                o.expert_cache_auto_picked = true;
             }
-            if (o.prefill_chunk <= 0 && (o.tokens.size() > 1 || o.serve)) {
+            if (!o.spec_given && o.spec < 2) {
+                o.spec = 2;
+                o.spec_auto = true;
+            }
+            if (!o.prefill_given && o.prefill_chunk <= 0 && !o.prefill_auto && (o.tokens.size() > 1 || o.serve)) {
                 o.prefill_auto = true;
                 o.prefill_auto_bare = true;
+                o.prefill_auto_picked = true;
                 o.prefill_chunk = 8192;
-                std::fprintf(stderr, "strata generate: native pack: auto-enabling --prefill auto\n");
             }
         }
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -6300,6 +6538,23 @@ int main(int argc, char** argv) {
     strata::kernels::native_qsa_set_enabled(o.native_qsa);
     strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
     strata::kernels::native_rope_set_enabled(o.native_rope);
+#if defined(STRATA_HAVE_VISION)
+    // Auto-discover any compatible sibling *mmproj*.gguf in model dir / parent dir even without --vision
+    // (0 MiB VRAM at rest; disabled by --no-vision / --no-mmproj). Validates ProjectorKind::Qwen3VL + g.n_embd.
+    if (!o.no_vision) {
+        std::error_code ec;
+        if (o.mmproj_path.empty() || std::filesystem::is_directory(o.mmproj_path, ec)) {
+            const std::string found = strata::vision::resolve_mmproj_path(
+                o.mmproj_path, collect_mmproj_dirs(), strata::vision::ProjectorKind::Qwen3VL, (int) g.n_embd);
+            if (!found.empty()) {
+                o.mmproj_path = found;
+                o.vision = true;
+                std::fprintf(stderr, "strata vision: auto-discovered mmproj: %s (0 MiB VRAM at rest)\n",
+                             o.mmproj_path.c_str());
+            }
+        }
+    }
+#endif
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;
@@ -6327,6 +6582,38 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
             return 2;
         }
+    }
+#if defined(STRATA_HAVE_LORA)
+    strata::core::LoraSet lora_set;
+    struct ActiveLoraGuard {
+        ~ActiveLoraGuard() { strata::core::set_active_lora(nullptr); }
+    } active_lora_guard;
+#endif
+    std::string lora_summary = "0";
+    std::string lora_info = "0";
+    uint64_t lora_digest = 0;
+    if (!o.lora_specs.empty()) {
+#if defined(STRATA_HAVE_LORA)
+        std::string lerr;
+        if (!lora_set.load(o.lora_specs, "", (int) g.n_layers, lerr)) {
+            std::fprintf(stderr, "strata generate: --lora: %s\n", lerr.c_str());
+            return 2;
+        }
+        lora_set.attach_to_weights(wt);
+        strata::core::set_active_lora(&lora_set);
+        lora_digest = lora_set.digest();
+        lora_summary = lora_set.summary();
+        {
+            char lbuf[64];
+            std::snprintf(lbuf, sizeof lbuf, "%zu_r%d_%016llx",
+                          o.lora_specs.size(), lora_set.max_rank(), (unsigned long long) lora_digest);
+            lora_info = lbuf;
+        }
+        std::fprintf(stderr, "strata generate: %s\n", lora_summary.c_str());
+#else
+        std::fprintf(stderr, "strata generate: --lora requires a CUDA/HIP build with STRATA_HAVE_LORA\n");
+        return 2;
+#endif
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
@@ -6588,9 +6875,9 @@ int main(int argc, char** argv) {
             ss.ple.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
         }
         if (o.native_ple_key && wk->quantized()) {
-            if (!wk->native_data || (wk->native_type != 42 && wk->native_type != 18 && wk->native_type != 23 &&
-                                     wk->native_type != 8) || !wk->native_q8_1) {
-                std::fprintf(stderr, "strata generate: native PLE key is absent or incompatible\n");
+            if (!wk->native_data || !strata::kernels::native_mmvq_supported(wk->native_type) || !wk->native_q8_1) {
+                std::fprintf(stderr, "strata generate: native PLE key is absent or incompatible (type=%d)\n",
+                             wk->native_type);
                 return 1;
             }
             ss.ple.w.key_native_data = wk->native_data;
@@ -8538,6 +8825,11 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
                                          o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
                             o.spec = cap;
+                            const int df2_spec_w = (o.mtp_max_t > 0 ? (std::min)(o.mtp_max_t, o.spec) : o.spec);
+                            if (o.draft_conf_auto && df2_spec_w < 5) {
+                                o.draft_conf = 0.0;
+                                o.draft_conf_auto = false;
+                            }
                         }
 #if !defined(STRATA_USE_HIP)
                         if (o.draft_cap == 0 && strata::core::dflash2_small_nvidia(true, dp.totalGlobalMem))
@@ -8889,6 +9181,60 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // Auto --resident-experts (RAM complement mode, 0-ULP exact) when model experts exceed VRAM and the full expert
+    // arena would crowd available host RAM (or exceed WDDM's ~50% RAM pinning limit on Windows).
+    // Opt out via --no-resident-experts, STRATA_FORCE_ARENA=1, or SLENDER_AUTO_RESIDENT_EXPERTS=0.
+    {
+        const char* auto_re_env = slender::env_get("AUTO_RESIDENT_EXPERTS");
+        const bool auto_re_ok = !(auto_re_env != nullptr && auto_re_env[0] == '0');
+        const char* fa = std::getenv("STRATA_FORCE_ARENA");
+        const bool force_arena = fa != nullptr && std::atoi(fa) != 0;
+        const auto& alay = strata::kernels::cpu::expert_layout();
+        if (auto_re_ok && !force_arena && !o.mmap_experts && !o.no_resident_experts &&
+            o.shared_expert_arena.empty() && native_pack && !all_vram_skip_arena &&
+            !profile.empty() && alay.total > 0 && o.expert_cache != 0) {
+            const uint64_t total_ram = strata::platform::total_physical_memory();
+            const auto hm = strata::core::sample_host_memory();
+            const uint64_t avail_ram = hm ? hm->available : 0;
+            const uint64_t safe_keep = (o.ram_keep > 0)
+                                           ? o.ram_keep
+                                           : (total_ram >= (24ull << 30)
+                                                  ? (4ull << 30)
+                                                  : (std::min<uint64_t>)(4ull << 30, total_ram / 5));
+            const uint64_t arena_bytes = strata::core::arena_need_with_keep(alay.total, (uint64_t) alay.max_blob);
+            uint64_t est_gpu_expert_bytes = 0;
+            {
+                const int ns_cap = multi_gpu ? (int) stages.size() + 1 : 1;
+                for (int i = 0; i < ns_cap; ++i) {
+                    const int dev = i == 0 ? primary_device : stages[(size_t) i - 1]->dev;
+                    const strata::core::OnDevice on_c(dev);
+                    size_t fb = 0, tb = 0;
+                    if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                    const int64_t res_mib = (i > 0 && o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib);
+                    const int64_t avail_v = (int64_t) fb - (res_mib << 20);
+                    if (avail_v > 0) est_gpu_expert_bytes += (uint64_t) avail_v;
+                }
+            }
+            const bool exceeds_vram = est_gpu_expert_bytes < alay.total;
+            const bool ram_tight = (avail_ram > 0 && arena_bytes + safe_keep > avail_ram) ||
+                                   (kWindowsHost && total_ram > 0 && arena_bytes > total_ram / 2);
+            if (exceeds_vram && ram_tight) {
+                o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
+                o.resident_experts_auto = true;
+                o.resident_headroom = safe_keep;
+                if (const char* v = std::getenv("STRATA_RESIDENT_PIN"); v != nullptr && std::string(v) == "0")
+                    o.resident_pin = false;
+                if (const char* v = std::getenv("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
+                    o.resident_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
+                if (slender::env_verbose())
+                    std::fprintf(stderr, "slenderengine: auto-enabling --resident-experts (complement mode, ram_keep=%.1f GiB; "
+                                         "arena %.2f GiB vs avail %.2f GiB / total %.2f GiB; --no-resident-experts or "
+                                         "SLENDER_AUTO_RESIDENT_EXPERTS=0 opts out)\n",
+                                 (double) o.resident_headroom / 1073741824.0, (double) arena_bytes / 1073741824.0,
+                                 (double) avail_ram / 1073741824.0, (double) total_ram / 1073741824.0);
+            }
+        }
+    }
     for (bool again = true; again;) {
     again = false;
     if (o.mmap_experts) {
@@ -8903,10 +9249,13 @@ int main(int argc, char** argv) {
         if (const char* v = std::getenv("STRATA_FETCH_THREADS"); v != nullptr && std::atoi(v) > 0)
             src.set_fetch_threads(std::atoi(v));
         if (!src.open(o.pack, g.n_layers, g.n_expert, err)) {
-            if (ram_fallback_taken || all_vram_skip_arena) {   // #4846 / multi-GPU skip: fall back to loading the arena
+            if (ram_fallback_taken || all_vram_skip_arena || o.resident_experts_auto) {   // #4846 / multi-GPU skip / auto complement: fall back to loading the arena
                 std::fprintf(stderr, "strata generate: the experts cannot be read from the file (%s): loading the expert arena\n", err.c_str());
                 o.mmap_experts = false;
-                if (ram_fallback_resident) { o.resident_cpu_experts = o.resident_pin = o.resident_soft = ram_fallback_resident = false; o.resident_budget = 0; }
+                if (ram_fallback_resident || o.resident_experts_auto) {
+                    o.resident_cpu_experts = o.resident_pin = o.resident_soft = ram_fallback_resident = o.resident_experts_auto = false;
+                    o.resident_budget = 0;
+                }
                 ram_fallback_taken = false;
                 all_vram_skip_arena = false;
                 ram_fallback_failed = true;
@@ -8918,6 +9267,7 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: experts via mmap (%s; %s)\n",
                      all_vram_skip_arena ? "all experts fit in multi-GPU VRAM; skipped host RAM expert arena"
+                     : o.resident_experts_auto ? "auto --resident-experts (RAM complement mode)"
                      : ram_fallback_taken ? "not enough RAM for the expert arena: the same source as --mmap-experts" : "--mmap-experts",
                      src.gguf_mode() ? "the GGUF shards in place, no experts.bin" : "the A/B arm of R2.1");
         // #286: with a RAM budget the hottest experts live in it, and the rest are read from the drive unbuffered
@@ -9038,7 +9388,16 @@ int main(int argc, char** argv) {
         // STRATA_PIN_BY_NEED_SKIP=<n> forces R.  Single GPU, profile given, no helper caches only.
         std::vector<std::pair<int32_t, int32_t>> pin_cand;   // the non-resident estimate, by decreasing rank, then the resident one
         size_t pin_nonres = 0;                               // (how many of them are the non-resident estimate)
-        if (const char* pn = std::getenv("STRATA_PIN_BY_NEED"); pn != nullptr && pn[0] != '\0' && pn[0] != '0') {
+        const char* pn_env = slender::env_get("PIN_BY_NEED");
+        const bool pn_explicit_off = pn_env != nullptr && pn_env[0] == '0';
+        const bool pn_explicit_on  = pn_env != nullptr && pn_env[0] != '\0' && pn_env[0] != '0';
+        const bool pn_wddm_auto = !pn_explicit_off && !pn_explicit_on && under_wddm() && !profile.empty() &&
+                                  !multi_gpu && o.peer_device < 1 &&
+                                  std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
+                                               [](int n) { return n > 0; }) &&
+                                  strata::platform::total_physical_memory() > 0 &&
+                                  strata::kernels::cpu::expert_layout().total > strata::platform::total_physical_memory() / 2;
+        if (pn_explicit_on || pn_wddm_auto) {
             const char* off_why = profile.empty() ? "it needs --expert-profile (the ranking)"
                                 : multi_gpu || o.peer_device >= 1 ? "not with a layer split or a peer GPU"
                                 : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
@@ -9365,11 +9724,16 @@ int main(int argc, char** argv) {
     // and gives that cache the difference.  A recommendation to try, so it is not the default.
     auto owned_prefill_mib = [&]() -> int64_t {
         if (!(o.prefill_chunk > 0 && !pf_borrow)) return 0;
-        static const bool exact = [] { const char* v = std::getenv("STRATA_OWNED_PRICE"); return v != nullptr && std::string(v) == "exact"; }();
+        static const bool exact = [] {
+            const char* v = slender::env_get("OWNED_PRICE");
+            if (v == nullptr || v[0] == '\0') return true;
+            return std::strcmp(v, "0") != 0 && std::strcmp(v, "legacy") != 0 && std::strcmp(v, "off") != 0;
+        }();
         if (!exact) return 160 + (o.prefill_chunk * 680) / 1024;
         const int64_t mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) + (1 << 20) - 1) >> 20;
-        std::fprintf(stderr, "strata generate: STRATA_OWNED_PRICE=exact: the prompt path's own buffers for a %lld-token chunk: %lld MiB (the 0.1.39 rule: %lld MiB)\n",
-                     (long long) o.prefill_chunk, (long long) mib, (long long) (160 + (o.prefill_chunk * 680) / 1024));
+        if (slender::env_verbose())
+            std::fprintf(stderr, "slenderengine: SLENDER_OWNED_PRICE=exact: the prompt path's own buffers for a %lld-token chunk: %lld MiB (legacy rule: %lld MiB)\n",
+                         (long long) o.prefill_chunk, (long long) mib, (long long) (160 + (o.prefill_chunk * 680) / 1024));
         return mib + 64;   // a margin for the allocator
     };
     // the draft layer's head and logits are allocated when it binds, after the expert cache: 0.1.27's CJK subset
@@ -12118,18 +12482,45 @@ int main(int argc, char** argv) {
     if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
     // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while
     // it exists NTFS serves the unbuffered reads one at a time (drop_mapping).  STRATA_KEEP_MAPPING=1 keeps it (A/B).
+    bool experts_mapping_dropped = false;
     if (srcp == &src && src.unbuffered() && std::getenv("STRATA_KEEP_MAPPING") == nullptr) {
         std::string why;
         const bool dropped = src.drop_mapping(why);
+        experts_mapping_dropped = dropped;
         std::fprintf(stderr, "strata generate: the mapped view of the experts %s (%s)\n",
                      dropped ? "is closed" : "stays open", why.c_str());
         // --ple-io mmap / ram maps the PLE shard for the whole run; when that shard also holds experts, NTFS still runs
         // the unbuffered reads of that one file one at a time (the default --ple-io direct keeps no mapping)
-        if (dropped && src.gguf_mode() && !o.ple_gguf.empty() && o.ple_io != "direct")
+        const bool ple_mapped = !o.ple_gguf.empty() &&
+                                (o.ple_io != "direct" || ple_table.mode() != strata::kernels::PleIo::Direct);
+        if (dropped && src.gguf_mode() && ple_mapped)
             std::fprintf(stderr, "strata generate: note: --ple-io %s keeps %s mapped; if that shard holds experts, their "
                                  "reads stay serialized (--ple-io direct, the default, keeps no mapping)\n",
-                         o.ple_io.c_str(), o.ple_gguf.c_str());
+                         ple_table.mode() == strata::kernels::PleIo::Direct ? o.ple_io.c_str()
+                             : (ple_table.locked() ? "ram" : "mmap"),
+                         o.ple_gguf.c_str());
     }
+#if defined(_WIN32)
+    if (srcp == &src && src.gguf_mode() && !experts_mapping_dropped && !o.ple_gguf.empty() &&
+        o.ple_io == "direct" && ple_table.mode() == strata::kernels::PleIo::Direct) {
+        std::error_code ec;
+        const auto ple_p = std::filesystem::path(o.ple_gguf);
+        bool same_file = false;
+        for (const std::string& sh : o.native_shards) {
+            if (sh == o.ple_gguf || (!ec && std::filesystem::equivalent(ple_p, std::filesystem::path(sh), ec))) {
+                same_file = true;
+                break;
+            }
+            ec.clear();
+        }
+        if (same_file) {
+            std::fprintf(stderr, "strata generate: WARNING (Windows NTFS): --ple-io direct opens %s unbuffered while "
+                                 "the expert source keeps the same GGUF mapped, which serializes NTFS direct I/O; "
+                                 "consider --ple-io mmap or --ple-io ram\n",
+                         o.ple_gguf.c_str());
+        }
+    }
+#endif
     // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
     // an explicit STRATA_PREFILL_CPU_SHARE (other than 0) is armed anyway, with a warning when memory is short.
     auto share_default_ok = [&]() -> bool {
@@ -12320,7 +12711,7 @@ int main(int argc, char** argv) {
     auto prepare_vision_inputs = [&](const std::vector<std::string>& media_paths, std::vector<int64_t>& prompt_ids,
                                      const std::vector<uint64_t>& req_keys, bool allow_expand_single_pad,
                                      PreparedVision& out, std::string& ve,
-                                     const std::function<void()>& sync_res) -> bool {
+                                     const std::function<void()>& sync_res, void* shared_cublas = nullptr) -> bool {
         out.release_device();
         out.host_img_rows.clear();
         out.host_row_ptr.clear();
@@ -12567,7 +12958,8 @@ int main(int argc, char** argv) {
         for (size_t k = 0; k < K; ++k) out.img_keys.push_back({mrope_runs[k], hashes[k]});
 
         // Deferred CUDA stream/cuBLAS initialization on first raw image -> 0 MiB VRAM at rest on text-only runs.
-        if (!vision_enc->create(ve, nullptr, main_cs)) {
+        // Reuses Prefill's existing cuBLAS handle when provided to avoid allocating a duplicate 16-130 MiB context.
+        if (!vision_enc->create(ve, shared_cublas, main_cs)) {
             ve = "vision encoder create failed: " + ve;
             return false;
         }
@@ -12805,6 +13197,107 @@ int main(int argc, char** argv) {
 #endif
     };
 
+    // Compact 1-line startup summary (always visible, not gated behind --verbose): reports every auto-picked
+    // value, any disabled optimization with its exact (reason), and explicitly brackets active approx/lossy modes.
+    auto print_auto_summary = [&]() {
+        const int64_t eff_kv_res = (g.n_qsa_layers() > 0 && ss.qsa_states != nullptr &&
+                                    ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
+                                       ? ss.qsa_states[ss.qsa_primary()].n_slots * 4
+                                       : o.kv_resident;
+        std::string kv_res_s = eff_kv_res > 0 ? std::to_string((long long) eff_kv_res) : "all_vram";
+        if (o.kv_resident_auto) kv_res_s += "(auto)";
+
+        const int eff_spec = (o.mtp_max_t > 0 ? (std::min)(o.mtp_max_t, o.spec) : o.spec);
+        std::string spec_s = std::to_string(eff_spec);
+        if (o.spec_auto) spec_s += "(auto)";
+
+        std::string dc_s;
+        if (use_df2 || o.draft == "dflash2") {
+            char b[32];
+            if (o.draft_conf > 0.0) std::snprintf(b, sizeof b, "%.2f%s", o.draft_conf, o.draft_conf_auto ? "(auto)" : "");
+            else std::snprintf(b, sizeof b, "off");
+            dc_s = b;
+        }
+
+        std::string pf_s;
+        if (o.prefill_auto) pf_s = "auto:" + std::to_string((long long) o.prefill_chunk);
+        else if (o.prefill_chunk > 0) pf_s = std::to_string((long long) o.prefill_chunk);
+        else pf_s = "off";
+
+        std::string exp_s;
+        if (all_vram_skip_arena) {
+            exp_s = "all_vram";
+        } else if (o.mmap_experts && src.complement_ready()) {
+            char b[96];
+            const double keep_gib = (double) o.resident_headroom / 1073741824.0;
+            std::snprintf(b, sizeof b, "resident_complement(ram_keep=%.1fGiB%s)", keep_gib,
+                          o.resident_experts_auto ? ",auto" : "");
+            exp_s = b;
+        } else if (o.mmap_experts) {
+            exp_s = "mmap";
+        } else {
+            exp_s = "arena";
+        }
+
+        int64_t total_slots = (int64_t) xcache.slots();
+        for (const auto& st : stages) total_slots += (int64_t) st->cache.slots();
+        for (int r = 0; r < 3; ++r)
+            if (o.expert_cache_remote[(size_t) r] > 0) total_slots += remote_experts[(size_t) r].resident();
+
+        std::string df2_ov_s;
+        if (use_df2) {
+#if defined(STRATA_HAVE_DFLASH2)
+            df2_ov_s = strata::core::Dflash2Drafter::overlap_on() ? "on" : "off(env_or_arch)";
+#else
+            df2_ov_s = "off(no_df2)";
+#endif
+        }
+
+        std::string af_s;
+        if (o.deterministic) af_s = "off(deterministic)";
+        else if (adapt_fetch() <= 0) af_s = "off(disabled)";
+        else if (o.adapt_every <= 0 || o.adapt_swaps <= 0) af_s = "off(adapt_off)";
+        else if (d_res == nullptr) af_s = "off(no_residency)";
+        else if (xcache.slots() <= 0) af_s = "off(0_slots)";
+        else if (o.spec_split) af_s = "off(spec_split)";
+        else if (multi_gpu || !stages.empty()) af_s = "off(layer_split)";
+        else if (peer.valid()) af_s = "off(peer_device)";
+        else if (remote_opt || drive.d.remote_count > 0) af_s = "off(helper_gpus)";
+        else if (o.serve && o.adapt_async) af_s = "off(adapt_async)";
+        else if (o.serve && o.pipeline_windows > 0) af_s = "off(pipeline_windows)";
+        else if (o.serve && o.batch > 0 && o.batch_groups > 1) af_s = "off(batch_groups)";
+        else if (o.serve && adapt_overlap()) af_s = "off(adapt_overlap)";
+        else if (o.pcie_mode == "dma" || o.pcie_mode == "direct") af_s = "off(pcie_mode)";
+        else if (src.complement_ready()) af_s = "off(resident_complement)";
+        else if (o.pcie_frac <= 0.0) af_s = "off(no_pcie_share)";
+        else af_s = "on";
+
+        std::string approx;
+        auto add_ap = [&](const std::string& item) {
+            if (!approx.empty()) approx += " ";
+            approx += item;
+        };
+        if (o.kv != "fp16") add_ap("kv=" + o.kv);
+        if (gdn_dtype == strata::core::GdnStateDtype::BF16) add_ap("gdn=bf16");
+        if (strata::core::qsa_idx_fp16()) add_ap("idx=fp16");
+        if (!o.native_dense_gguf.empty() && strata::core::NativeDense::hc_q8_requested()) add_ap("hc=q8");
+#if !defined(STRATA_GPU_METAL)
+        if (o.spec >= 2) {
+            const char* ms = slender::env_get("QSA_MTP_SHARE");
+            if (ms == nullptr || ms[0] == '\0' || std::atoi(ms) != 0) add_ap("qsa_mtp_share=1");
+        }
+#endif
+
+        std::fprintf(stderr, "slenderengine: auto: ctx=%lld kv=%s kv_res=%s spec=%s%s%s prefill=%s experts=%s cache=%lld_slots%s%s adapt_fetch=%s%s%s [%s]\n",
+                     (long long) o.max_context, o.kv.c_str(), kv_res_s.c_str(), spec_s.c_str(),
+                     dc_s.empty() ? "" : " draft_conf=", dc_s.c_str(),
+                     pf_s.c_str(), exp_s.c_str(), (long long) total_slots,
+                     df2_ov_s.empty() ? "" : " df2_overlap=", df2_ov_s.c_str(),
+                     af_s.c_str(),
+                     lora_digest == 0 ? "" : " lora=", lora_digest == 0 ? "" : lora_info.c_str(),
+                     approx.empty() ? "exact" : ("approx: " + approx).c_str());
+    };
+
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
@@ -12836,6 +13329,9 @@ int main(int argc, char** argv) {
                                  "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
         }
         strata::prefill::Prefill sp;
+#if defined(STRATA_HAVE_LORA)
+        if (!lora_set.empty()) sp.set_lora(&lora_set);
+#endif
         // 149-prefetch STRATA_RAM_ADAPT2=1 (with STRATA_RAM_ADAPT=n, the promotions staged per window): see the window loop
         struct RamAdapt2 {
             bool on = false;
@@ -14041,6 +14537,9 @@ int main(int argc, char** argv) {
                 }
             }
             ver_b.set_pcie_frac_hint(o.pcie_frac);
+#if defined(STRATA_HAVE_LORA)
+            if (!lora_set.empty()) ver_b.set_lora(&lora_set);
+#endif
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -14067,6 +14566,9 @@ int main(int argc, char** argv) {
         if (batch_df2) ver.set_batch_taps(true);
 #endif
         ver.set_pcie_frac_hint(o.pcie_frac);
+#if defined(STRATA_HAVE_LORA)
+        if (!lora_set.empty()) ver.set_lora(&lora_set);
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -14557,6 +15059,9 @@ int main(int argc, char** argv) {
                           rope_cfg.orig_ctx, rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast,
                           rope_cfg.beta_slow};
                 c.cvec = cvec_digest;
+                if (lora_digest != 0) {
+                    c.cvec ^= lora_digest + 0x9e3779b97f4a7c15ull + (c.cvec << 6) + (c.cvec >> 2);
+                }
                 c.switches = {
                     {"no_ple", o.no_ple}, {"native_bf16", o.native_bf16}, {"native_bf16_extra", o.native_bf16_extra},
                     {"native_ple_key", o.native_ple_key}, {"native_moe_combine", o.native_moe_combine},
@@ -16994,20 +17499,26 @@ int main(int argc, char** argv) {
                     slots_all += remote_experts[(size_t) r].resident();
                     mib_all += (int64_t) (remote_experts[(size_t) r].gib() * 1024.0);
                 }
+            std::string vision_info;
+#if defined(STRATA_HAVE_VISION)
+            if (vision_enc && vision_enc->staged()) {
+                vision_info = " vision=inproc image_token_id=248056";
+            }
+#endif
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
-                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s lora=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "tail_role_token=%lld vram_elastic=%d "
-                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s engine=" STRATA_VERSION "\n",
+                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
                                          ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
                         (long long) slots_all, (long long) mib_all,
                         (long long) slots_primary, (long long) mib_primary,
                         o.spec, o.mtp_max_t,
-                        o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
+                        o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(), lora_info.c_str(),
                         (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),
                         pool.workers(), o.pcie_frac,
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
@@ -17018,6 +17529,7 @@ int main(int argc, char** argv) {
                         (long long) o.prefill_chunk, sp.stage_count(),
                         (long long) strata::prefill::Prefill::stream_all_min_tokens(),
                         strata::prefill::Prefill::pipe_setting(),
+                        vision_info.c_str(),
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                        " batch_groups=" + std::to_string(o.batch_groups)).c_str() : "");
@@ -17084,6 +17596,7 @@ int main(int argc, char** argv) {
         }
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
+        print_auto_summary();
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::fflush(stdout);
         std::string line;
@@ -19050,7 +19563,7 @@ int main(int argc, char** argv) {
                     const std::vector<std::string> media_paths = split_media_paths(emb_path);
                     const int64_t n_before = n;
                     (void) prepare_vision_inputs(media_paths, ids, req_img_keys, /*allow_expand_single_pad=*/true,
-                                                 req_vis, ve, [&]() { (void) res_upload(); });
+                                                 req_vis, ve, [&]() { (void) res_upload(); }, sp.cublas_handle());
                     if (ve.empty()) {
                         n = (int64_t) ids.size();
                         if (n != n_before && kv_lend) kv_lend_to(kv_lend_keep(n + max_new), true);
@@ -23690,6 +24203,9 @@ int main(int argc, char** argv) {
     int64_t pos_start = 0;
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
     strata::prefill::Prefill prefill;
+#if defined(STRATA_HAVE_LORA)
+    if (!lora_set.empty()) prefill.set_lora(&lora_set);
+#endif
     // #1595: not by default when the cache holds every expert (nothing to take)
     if (!multi_gpu && !o.no_pool && o.batch <= 0) {
         const double blob_mb = xcache.slots() > 0
@@ -23720,7 +24236,7 @@ int main(int argc, char** argv) {
             !o.cli_images.empty() ? o.cli_images : std::vector<std::string>{o.cli_emb};
         std::string verr;
         if (!prepare_vision_inputs(cli_media, o.tokens, {}, /*allow_expand_single_pad=*/false, cli_vis, verr,
-                                   [&]() { (void) res_put(d_res); })) {
+                                   [&]() { (void) res_put(d_res); }, prefill.cublas_handle())) {
             std::fprintf(stderr, "strata vision: %s\n", verr.c_str());
             return 1;
         }
@@ -23732,6 +24248,7 @@ int main(int argc, char** argv) {
             prefill.set_device_images(cli_vis.d_img_embd, cli_vis.dev_spans);
         }
     }
+    print_auto_summary();
     if (o.prefill_chunk > 0 && n_prompt > 1) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
@@ -24002,8 +24519,8 @@ int main(int argc, char** argv) {
         if (ps.experts_direct > 0)
             std::fprintf(stderr, "strata generate: prompt MMQ read %lld of the %lld resident experts in their slots "
                                  "(STRATA_MMQ_DIRECT)\n", (long long) ps.experts_direct, (long long) ps.experts_resident);
+        prefill.reset();
         if (head_unloaded_for_prefill) {
-            prefill.reset();
             const auto th_rel = Clock::now();
             if (!native_head.load(o.native_shards, g.n_embd, g.n_vocab, err)) {
                 std::fprintf(stderr, "strata generate: reloading native output head after prefill failed: %s\n",
@@ -24307,6 +24824,9 @@ int main(int argc, char** argv) {
         }
 #endif
         ver.set_pcie_frac_hint(o.pcie_frac);
+#if defined(STRATA_HAVE_LORA)
+        if (!lora_set.empty()) ver.set_lora(&lora_set);
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;

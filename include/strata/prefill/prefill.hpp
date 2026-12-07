@@ -15,6 +15,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/lora.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
 
@@ -94,6 +95,11 @@ public:
     /// are sized for it; the device layout `init` carves is still `init`'s chunk).
     void set_max_chunk(int64_t t) { max_chunk_hint_ = t > 0 ? t : 0; }
     int64_t chunk() const;
+    /// Exposes the underlying cuBLAS handle (opaque `cublasHandle_t`) so callers (e.g. `vision::CudaEncoder`)
+    /// can reuse it without allocating a duplicate cuBLAS context. Returns nullptr before init() or on HIP/Metal.
+    void* cublas_handle() const;
+    /// Attach GGUF LoRA adapters for prefill (nullptr when unused; 0 overhead).
+    void set_lora(const core::LoraSet* lora);
     /// STRATA_LOAN_TRACE: what the last layout really took, and whether it spilled past the loan into its own allocations
     uint64_t workspace_used() const;
     bool workspace_spilled() const;
@@ -435,6 +441,7 @@ private:
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    const core::LoraSet* lora_ = nullptr;
     PrefillStats stats_;
 };
 

@@ -42,6 +42,10 @@
 #include <thread>
 #include <vector>
 
+namespace strata::core {
+struct MoeExpertLora;
+}
+
 namespace strata::kernels::cpu {
 
 /// One expert evaluation.  `act` is SHARED and read-only across the whole batch - that sharing is the point
@@ -66,6 +70,10 @@ struct ExpertJobMulti {
     /// 149-cold: this job's own layout (null: the layer's) - the GGUF read in place, where gate / up / down are three
     /// tensors: `blob` is the gate rows and the offsets reach the expert's up and down rows in the mapping.
     const NativeFmt* fmt = nullptr;
+    /// Optional 3D MoE LoRA adapter for CPU miss workers (nullptr when unused; zero overhead).
+    int32_t expert_id = -1;
+    const strata::core::MoeExpertLora* moe_lora = nullptr;
+    const float* x_f32[MAXT] = {};
 };
 
 /// How worker threads are allocated across physical/logical CPU cores (#272).  `All` is the layout the pool has

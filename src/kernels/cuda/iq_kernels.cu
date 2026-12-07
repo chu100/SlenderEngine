@@ -14,6 +14,9 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#if defined(STRATA_HAVE_LORA)
+#include "strata/kernels/lora.hpp"
+#endif
 #include "s26_tsum.cuh"
 
 #include <cuda_fp16.h>
@@ -7546,8 +7549,25 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups) {
+                           int64_t grid_groups
+#if defined(STRATA_HAVE_LORA)
+                           , const int32_t* ent_ids, const float* x_f32,
+                           const strata::core::MoeExpertLora* moe_lora
+#endif
+) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
+#if defined(STRATA_HAVE_LORA)
+    const bool has_lora_gu = moe_lora != nullptr && (moe_lora->gate != nullptr || moe_lora->up != nullptr);
+    const bool has_lora_down = moe_lora != nullptr && moe_lora->down != nullptr;
+    const bool has_lora = has_lora_gu || has_lora_down;
+    if (has_lora && (ent_ids == nullptr || (has_lora_gu && x_f32 == nullptr))) {
+        std::fprintf(stderr, "native_expert_grouped: moe_lora requires ent_ids (and x_f32 for gate/up)\n");
+        std::exit(1);
+    }
+#else
+    const bool has_lora_down = false;
+    const bool has_lora = false;
+#endif
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
@@ -7566,7 +7586,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // STRATA_EXPERT_NIBBLE (nib_layout): only the gate/up step below takes another kernel (launch_gu_nib, in place of
     // launch_gu); SwiGLU, the q8_1 quantization and the down rows (GGUF, at L.down_off) are the layout's own
     static const bool v2 = [] { const char* v = std::getenv("STRATA_EXPERT_V2"); return v && v[0] == '1'; }();
-    if (v2 && L.act == 0 && !nib_layout(L) && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
+    if (!has_lora && v2 && L.act == 0 && !nib_layout(L) && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
         // S26 STRATA_TSUM=1: the sums as one transposed butterfly per warp (s26_tsum.cuh; bitwise the same values)
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
         // (+ down rows' items spread evenly over the lanes, one load group: bitwise, harness 1.09-1.12x vs 1.03-1.06x;
@@ -7598,7 +7618,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }();
     // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
-    if (v2k && L.act == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
+    if (!has_lora && v2k && L.act == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
         const long long nh = (long long) cap_entries * L.n_ff;
@@ -7639,7 +7659,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = !nib_layout(L) && L.act == 0 && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+    const bool fused_gu = !has_lora && !nib_layout(L) && L.act == 0 && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
@@ -7671,7 +7691,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool gs_layout = true;
 #endif
-    if (gs_layout && L.act == 0 && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on(L.n_embd) && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
+    if (!has_lora && gs_layout && L.act == 0 && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on(L.n_embd) && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
 #define STRATA_GS(T) case T: gs_done = launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq); break;
             STRATA_GU_FMTS(STRATA_GS)
@@ -7740,23 +7760,42 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
     check("native_expert_grouped/gu");
+#if defined(STRATA_HAVE_LORA)
+    if (has_lora_gu) {
+        if (moe_lora->gate != nullptr)
+            lora_moe_grouped_add(x_f32, /*x_by_tok=*/true, ent_tok, ent_dst, grp_start, n_groups, ent_ids,
+                                 (int) cap_groups, *moe_lora->gate, gate, (int) L.n_ff, stream);
+        if (moe_lora->up != nullptr)
+            lora_moe_grouped_add(x_f32, /*x_by_tok=*/true, ent_tok, ent_dst, grp_start, n_groups, ent_ids,
+                                 (int) cap_groups, *moe_lora->up, up, (int) L.n_ff, stream);
+    }
+#endif
     if (g_exp_phase == 3) return;   // the bench: gate/up only
     const long long nh = (long long) cap_entries * L.n_ff;
 #if defined(STRATA_HIP_GFX906)
     // gfx906: the separate SwiGLU and q8_1 passes stay the default (the A/B baseline); the RDNA one-pass
     // kernel (bitwise the same) with STRATA_HIP_SWIGLU_FUSED=1
     static const bool sw_fused = env_on("STRATA_HIP_SWIGLU_FUSED");
-    const bool sw_v1 = v1 || !sw_fused;
+    const bool sw_v1 = v1 || !sw_fused || has_lora;
 #else
-    const bool sw_v1 = v1;
+    const bool sw_v1 = v1 || has_lora;
 #endif
     // APR: Hadamard-folded down weights take the rotated h, so h exists as floats first (the separate passes)
     if (sw_v1 || L.had_block > 0) {
         if (L.act == 1) geglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
         else swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
-        if (L.had_block > 0)   // APR: the down weights are Hadamard-folded, so is their input (in place, every entry row)
-            hadamard_rows(h, h, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
-        quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
+        if (L.had_block > 0) {   // APR: the down weights are Hadamard-folded, so is their input
+            if (has_lora_down) {
+                // Keep unrotated FP32 `h` intact for down LoRA; rotate into dead `gate` buffer for quantization.
+                hadamard_rows(h, gate, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
+                quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, hq, nh);
+            } else {
+                hadamard_rows(h, h, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
+                quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
+            }
+        } else {
+            quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
+        }
     } else if (L.act == 1) {
         geglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
                                                                                (int) L.n_ff, hq);
@@ -7774,10 +7813,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                        ((!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8);
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
+    auto finish_down_lora = [&]() {
+#if defined(STRATA_HAVE_LORA)
+        if (has_lora_down) {
+            lora_moe_grouped_add(h, /*x_by_tok=*/false, ent_tok, ent_dst, grp_start, n_groups, ent_ids,
+                                 (int) cap_groups, *moe_lora->down, out, (int) L.n_embd, stream);
+        }
+#endif
+    };
 #if STRATA_DOWN_WS_BUILT
     if (down_ws_on(L)) {   // STRATA_DOWN_WS=1 (cc 6.0): the staged down rows, bitwise native_down_multi_kernel's
         launch_down_ws(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
         check("native_expert_grouped/down ws");
+        finish_down_lora();
         return;
     }
 #endif
@@ -7805,6 +7853,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         if (lnt8) launch_down_lds_lnt<LDS_NT_WIDE>(L, gl, sh, nt512, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
         else      launch_down_lds_lnt<LDS_NT>(L, gl, sh, nt512, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
         check("native_expert_grouped/down");
+        finish_down_lora();
         return;
     }
     const int em = em0d >= 5 ? kExpFallback : em0d;
@@ -7830,6 +7879,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
+    finish_down_lora();
 }
 
 }  // namespace strata::kernels

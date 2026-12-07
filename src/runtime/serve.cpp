@@ -109,7 +109,12 @@ public:
     }
 
     int run() {
-        if (sess_.size() > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", (int) sess_.size());
+        if (sess_.size() > 1 || be_.caps().vision) {
+            std::printf("INFO");
+            if (sess_.size() > 1) std::printf(" batch_slots=%d slot_cache=1", (int) sess_.size());
+            if (be_.caps().vision) std::printf(" vision=inproc");
+            std::printf("\n");
+        }
         std::printf("READY %lld stop\n", (long long) capacity());
         std::fflush(stdout);
         std::thread reader([&] {

@@ -8,6 +8,7 @@
 //     SLENDER_VERBOSE=1 so normal startup output stays clean and free of internal knob noise.
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -109,6 +110,66 @@ inline void propagate_slender_env() {
             continue;
         }
         env_set_raw((std::string("STRATA_") + kv.first).c_str(), kv.second.c_str());
+    }
+}
+
+// Canonical registry of public SLENDER_* environment variables (with full literal names for grep/tooling
+// and `--help-env`). Legacy STRATA_* aliases remain accepted transparently via env_get() / propagate_slender_env().
+struct EnvSpec {
+    const char* name;         ///< Full literal "SLENDER_<NAME>"
+    const char* default_val;  ///< Default behavior / value
+    const char* scope;        ///< Subsystem: decode | prefill | memory | dflash2 | split | diag
+    bool lossy;               ///< true if enabling may alter logits (>0 ULP vs FP32/BF16 reference)
+    const char* desc;         ///< Short description
+};
+
+inline constexpr EnvSpec kPublicEnvVars[] = {
+    {"SLENDER_VERBOSE",               "0",      "diag",    false, "Print detailed architecture tuning switches and internal diagnostics (same as --verbose)"},
+    {"SLENDER_DETERMINISTIC",         "0",      "diag",    false, "Disable async/adaptive heuristics and split-K atomics for bit-exact repeatability (same as --deterministic)"},
+    {"SLENDER_FORK_DEFAULTS",         "1",      "diag",    false, "Apply fork default CUDA/WDDM pack tuning switches (0 restores legacy defaults)"},
+    {"SLENDER_DF2_OVERLAP",           "1",      "dflash2", false, "Overlap DFlash2 context ingest with target verify tail and LM head on CUDA (0 opts out)"},
+    {"SLENDER_DF2_OVERLAP_POINT",     "last",   "dflash2", false, "Taps-event overlap handoff point: last (after last tapped layer) or head (before LM head)"},
+    {"SLENDER_DF2_SCREEN_PAR",        "1",      "dflash2", false, "Parallel 2-bit Q8_0 vocabulary screener for DFlash2 draft head (0 opts out)"},
+    {"SLENDER_DF2_SCREEN_VOCAB",      "0",      "dflash2", false, "Compact prefix vocabulary size for 2-bit DFlash2 screener when no draft_vocab.bin is present (e.g. 65536)"},
+    {"SLENDER_DF2_DYNAMIC_VOCAB",     "1",      "dflash2", false, "Dynamically admit prompt/output OOV tokens into compact DFlash2 screened vocabulary"},
+    {"SLENDER_DF2_RING_LOG",          "auto",   "dflash2", false, "DFlash2 host ring log for multi-turn KV replay (auto: 1 in --serve, 0 in CLI)"},
+    {"SLENDER_DF2_TAP",               "auto",   "dflash2", false, "DFlash2 tap style override: output or block-input (auto selects by architecture)"},
+    {"SLENDER_DF2_CONF",              "auto",   "dflash2", false, "DFlash2 cumulative confidence cutoff for spec >= 5 (auto: 0.16 on N=2048, 0.35 on N=2560; 0 disables)"},
+    {"SLENDER_QSA_RESOLVE_OVERLAP",   "1",      "decode",  false, "Overlap QSA streamed-KV host-to-VRAM resolve with prior layer compute on CUDA (0 opts out)"},
+    {"SLENDER_QSA_SHARED_KV",         "1",      "decode",  false, "Shared-KV multi-query QSA decode attention on CUDA (0 opts out)"},
+    {"SLENDER_QSA_MTP_SHARE",         "1",      "decode",  true,  "Share row 0 QSA top-k KV selection across speculative verify window rows (0 opts out for exact per-row top-k)"},
+    {"SLENDER_TOPK_SPLIT_MIN_BLOCKS", "auto",   "decode",  false, "Minimum KV block count to engage multi-CTA split QSA top-k selection"},
+    {"SLENDER_HC_V2",                 "1",      "decode",  false, "Fused v2 hyper-connection GEMV on sm_80+ CUDA (0 opts out)"},
+    {"SLENDER_HC_Q8",                 "auto",   "memory",  true,  "Store hyper-connection projections as Q8_0 on <=16 GB GPUs to save ~335 MiB VRAM (0 keeps BF16)"},
+    {"SLENDER_IDX_FP16",              "auto",   "memory",  true,  "Store QSA pooled indexer keys as FP16 on <=6 GB or long-context <=12.5 GB GPUs (-160 MiB at 262K; 0 keeps FP32)"},
+    {"SLENDER_ROPE_ON_HOST",          "auto",   "memory",  false, "Keep RoPE cos/sin table in UVA pinned host RAM on <=6 GB / long-context <=12.5 GB GPUs (-64 MiB at 262K, 0-ULP exact)"},
+    {"SLENDER_KV_UNSTAGE_ASYNC",      "auto",   "prefill", false, "Async KV unstage copy during prefill (default 1 on Linux, 0 on Windows WDDM)"},
+    {"SLENDER_LAZY_HOST_KV",          "1",      "memory",  false, "Allocate streamed host KV in lazy 16K-token pinned chunks instead of upfront max_context (0 disables)"},
+    {"SLENDER_GDN_STATE",             "auto",   "memory",  true,  "GDN recurrent state storage dtype: f32, bf16, or auto (bf16 on sm_80+ <=13 GB or batch>=2)"},
+    {"SLENDER_GDN_TC_NP",             "1",      "prefill", false, "Tensor-core GDN non-padded prefill kernel on sm_80+ CUDA (0 opts out)"},
+    {"SLENDER_AUTO_RESIDENT_EXPERTS", "1",      "memory",  false, "Auto-enable --resident-experts (RAM complement mode) when full expert arena crowds host RAM or WDDM pin limit (0 opts out)"},
+    {"SLENDER_OWNED_PRICE",           "exact",  "memory",  false, "Price owned prefill buffers by exact bytes_needed_owned (+64 MiB margin) instead of legacy heuristic (0/legacy reverts)"},
+    {"SLENDER_PIN_BY_NEED",           "auto",   "memory",  false, "Prioritize pinning non-GPU-resident experts first in RAM arena (auto on WDDM when arena > RAM/2 with profile; 0 opts out)"},
+    {"SLENDER_WDDM_RESERVE_MIB",      "auto",   "memory",  false, "Override extra Windows WDDM VRAM safety reserve (MiB) during expert cache auto-sizing"},
+    {"SLENDER_RAM_KEEP_GIB",          "0",      "memory",  false, "Host RAM headroom to leave free in GiB (same as --ram-keep-gib; CLI flag wins)"},
+    {"SLENDER_MEMORY_LIMIT_MIB",      "0",      "memory",  false, "Explicit container/cgroup RAM limit in MiB for memory guard (same as --memory-limit-mib)"},
+    {"SLENDER_Q36_KV_RAM",            "0",      "memory",  false, "Page Qwen3.6 8-bit KV cache in pinned host RAM for 262K on 12 GB GPUs (same as --kv-ram)"},
+    {"SLENDER_HOST_CORE",             "auto",   "decode",  false, "Pin spinning host doorbell thread to first, last, or sibling core (same as --host-core)"},
+    {"SLENDER_ADAPT_ASYNC",           "auto",   "decode",  false, "Asynchronous adaptive expert-cache swaps in --serve (0 disables, 1 forces on; same as --adapt-async)"},
+    {"SLENDER_ADAPT_FETCH",           "auto",   "decode",  false, "Direct PCIe-share VRAM slot admission for hot misses (0 disables, 1/2 selects mode)"},
+    {"SLENDER_ADAPT_OVERLAP",         "0",      "decode",  false, "Overlap blocking adaptive tier H2D swaps with the following decode window (single-GPU arena)"},
+    {"SLENDER_RING_X4",               "1",      "split",   false, "4-way ring-allreduce vectorization in multi-GPU strata-split (0 opts out)"},
+    {"SLENDER_QSA_HSHARD",            "1",      "split",   false, "Head-sharded QSA attention across GPUs in strata-split (0 opts out)"},
+    {"SLENDER_DOWN_Q41",              "1",      "split",   true,  "Pack Q4_K down-proj weights as Q4_1 in strata-split (-16.7% VRAM vs Q5_1; 0 falls back to Q5_1)"},
+};
+
+inline void print_public_env_vars(std::FILE* out = stdout) {
+    std::fprintf(out, "SlenderEngine canonical environment variables (legacy STRATA_* aliases also accepted):\n\n");
+    std::fprintf(out, "  %-30s  %-7s  %-8s  %-6s  %s\n", "VARIABLE", "DEFAULT", "SCOPE", "MODE", "DESCRIPTION");
+    std::fprintf(out, "  %-30s  %-7s  %-8s  %-6s  %s\n", "------------------------------", "-------", "--------", "------", "-----------");
+    for (const EnvSpec& e : kPublicEnvVars) {
+        std::fprintf(out, "  %-30s  %-7s  %-8s  %-6s  %s\n",
+                     e.name, e.default_val, e.scope, e.lossy ? "approx" : "exact", e.desc);
     }
 }
 

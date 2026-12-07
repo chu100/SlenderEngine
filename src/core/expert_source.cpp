@@ -3,6 +3,7 @@
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/lora.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/ple_residency.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -7135,6 +7136,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         return want == 0;
     };
     int njobs = 0, njobs_all = 0;
+    const LoraSet* const active_ls = active_lora();
+    const LoraLayer* const lora_l = active_ls != nullptr ? active_ls->layer((int) d.layers) : nullptr;
+    const MoeExpertLora* const layer_moe_lora = (lora_l != nullptr && lora_l->has_moe()) ? &lora_l->moe : nullptr;
     bool first_pass = true;
     uint8_t want = 0;
     double run_ms_extra = 0, cr_ms = 0;
@@ -7190,6 +7194,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 nj.blob = b;
                 nj.nt = 0;
                 nj.fmt = (native && lay.mixed_experts) ? &lay.expert_fmt(d.layers, e) : nullptr;
+                nj.expert_id = (int32_t) e;
+                nj.moe_lora = layer_moe_lora;
                 if (zc) {   // 149-cold mode 3: the gate rows are the blob; up and down at their distance in the mapping
                     if (d.zc_fmt.size() < d.jobs_multi.size()) d.zc_fmt.resize(d.jobs_multi.size());
                     strata::kernels::cpu::NativeFmt& f = d.zc_fmt[(size_t) jo];
@@ -7210,6 +7216,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = d.jobs_multi[(size_t) prev].blob;
                 nj.fmt = d.jobs_multi[(size_t) prev].fmt;
+                nj.expert_id = d.jobs_multi[(size_t) prev].expert_id;
+                nj.moe_lora = d.jobs_multi[(size_t) prev].moe_lora;
                 nj.nt = 0;
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
@@ -7219,6 +7227,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                         ? cold_act.data() + (size_t) t * kNativeActBytes
                                         : d.nact_multi.data() + (size_t) t * kNativeActBytes)
                                  : nullptr;
+            jb.x_f32[jb.nt] = layer_moe_lora != nullptr ? (x_f + (size_t) t * (size_t) h_dim) : nullptr;
             jb.out[jb.nt] = row;
             ++jb.nt;
             ++d.multi_entries;
@@ -7308,6 +7317,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         nj.blob = ta->blob(j);
                         nj.nt = 0;
                         nj.fmt = &ta->fmt[(size_t) d.layers];
+                        nj.expert_id = (int32_t) e;
+                        nj.moe_lora = layer_moe_lora;
                     }
                     const int alt_max_t = cpu_job_max_t(true, &ta->fmt[(size_t) d.layers]);
                     if (d.jobs_multi[(size_t) ja].nt == alt_max_t) {
@@ -7316,11 +7327,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         ExpertJobMulti& nj = d.jobs_multi[(size_t) ja];
                         nj.blob = d.jobs_multi[(size_t) prev].blob;
                         nj.fmt = d.jobs_multi[(size_t) prev].fmt;
+                        nj.expert_id = d.jobs_multi[(size_t) prev].expert_id;
+                        nj.moe_lora = d.jobs_multi[(size_t) prev].moe_lora;
                         nj.nt = 0;
                     }
                     ExpertJobMulti& jb = d.jobs_multi[(size_t) ja];
                     jb.act[jb.nt] = &d.act_multi[(size_t) t];
                     jb.nact[jb.nt] = alt_act.data() + (size_t) t * kNativeActBytes;
+                    jb.x_f32[jb.nt] = layer_moe_lora != nullptr ? (x_f + (size_t) t * (size_t) h_dim) : nullptr;
                     jb.out[jb.nt] = row;
                     ++jb.nt;
                     ++d.multi_entries;

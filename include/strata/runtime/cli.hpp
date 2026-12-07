@@ -29,7 +29,11 @@ struct EngineOpts {
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
-    bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    bool serve_mode = false, graph = true, vision = false, no_vision = false, batch_mtp = false;
+    std::string mmproj;
+    int vision_max_tokens = 0;
+    std::vector<std::string> images;
+    std::vector<std::string> loras;
     /// MR-6: run Inkling's whole-sequence replay per call instead of the stateful token step (the internal oracle).
     bool inkling_replay = false;
     /// MR-7a: run Inkling's host (CPU) forward instead of the GPU one.  The host forward is the oracle the GPU path is

@@ -25,6 +25,7 @@
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/lora.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -85,6 +86,8 @@ public:
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
+    void set_lora(const LoraSet* lora);
+    bool lora_has_output() const { return lora_ != nullptr && lora_->has_output(); }
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
@@ -870,6 +873,12 @@ private:
     bool ple_p2p_pending_ = false;         ///< async gather_dequant in flight on ple_p2p_stream_
     bool launch_ple_p2p(const uint32_t* ple_rows, int n_tok, std::string& err);
     bool wait_ple_p2p(std::string& err);
+
+    // GGUF LoRA adapters (nullptr when unused; 0 overhead).
+    const LoraSet* lora_ = nullptr;
+    float* lora_h_ = nullptr;              ///< device scratch [3][max_t_ * max_rank] (allocated only when lora_ active)
+    size_t lora_h_stride_ = 0;             ///< max_t_ * max_rank floats per concurrent stream slot
+    void alloc_lora_scratch();
 };
 
 }  // namespace strata::core

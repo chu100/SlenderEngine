@@ -21,6 +21,10 @@
 
 #include "strata/kernels/s_gemv.hpp"
 
+namespace strata::core {
+struct SharedExpertLora;
+}
+
 namespace strata::kernels {
 
 /// Opt in to pinned CUDA BF16/F32 MMVF and FP32 sigmoid for the shared scalar gate (default false).
@@ -71,7 +75,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
                    const SForm& down_form, const uint8_t* down_codes, const float* down_scales,
                    const float* down_off, const uint16_t* gate_inp_bf16, float* scratch, float* out,
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32 = nullptr,
-                   const NativeSharedWeights* native = nullptr, float* raw_gate_out = nullptr);
+                   const NativeSharedWeights* native = nullptr, float* raw_gate_out = nullptr
+#if defined(STRATA_HAVE_LORA)
+                   , const strata::core::SharedExpertLora* lora = nullptr, float* lora_h = nullptr
+#endif
+);
 
 /// Plan v0.3 P6: the shared expert for `n_tok` <= 8 tokens (a verify window) with all three projections native:
 /// multi-column MMVQ, so the weights are read once; every token is bitwise `shared_expert` on that token.
@@ -83,7 +91,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready = nullptr,
-                         int lfuse = 0);   // S26 STRATA_LFUSE: bit 0 gate computed + applied by the caller, bit 1 gate/up pair
+                         int lfuse = 0   // S26 STRATA_LFUSE: bit 0 gate computed + applied by the caller, bit 1 gate/up pair
+#if defined(STRATA_HAVE_LORA)
+                         , const strata::core::SharedExpertLora* lora = nullptr, float* lora_h = nullptr
+#endif
+);
 
 /// The MoE block's final combination, `ref/moe.py::moe` L156:
 ///
@@ -211,7 +223,11 @@ bool shared_expert_launch_aux(const uint8_t* x_q8_0, const uint8_t* x_q8k, const
                               const uint16_t* gate_inp_bf16, float* scratch, float* out, int64_t n_embd,
                               int64_t n_ff, int tpr, void* main_stream, AuxStreamOverlap& aux,
                               const float* x_f32 = nullptr, const NativeSharedWeights* native = nullptr,
-                              float* raw_gate_out = nullptr);
+                              float* raw_gate_out = nullptr
+#if defined(STRATA_HAVE_LORA)
+                              , const strata::core::SharedExpertLora* lora = nullptr, float* lora_h = nullptr
+#endif
+);
 
 /// Launch multi-token `shared_expert_multi` **aux-first** on `aux` (fork from `main_stream` -> launch on
 /// `aux.aux_stream()` -> record done event). Caller launches routed MoE on `main_stream`, then calls
@@ -221,7 +237,11 @@ bool shared_expert_multi_launch_aux(int n_tok, const float* x, const uint16_t* x
                                     const NativeSharedWeights& nw, const uint16_t* gate_inp_bf16,
                                     float* gate, float* up, float* g, float* out, int64_t n_embd,
                                     int64_t n_ff, void* main_stream, AuxStreamOverlap& aux,
-                                    const void* x_q8_1_ready = nullptr, int lfuse = 0);
+                                    const void* x_q8_1_ready = nullptr, int lfuse = 0
+#if defined(STRATA_HAVE_LORA)
+                                    , const strata::core::SharedExpertLora* lora = nullptr, float* lora_h = nullptr
+#endif
+);
 
 /// Launch GDN `in_proj_ba` (`ssm_alpha` and `ssm_beta` BF16/F32 MMVF projections) **aux-first** on `aux` so it
 /// overlaps with `attn_qkv` + causal conv on `main_stream`. Caller calls `aux.join(main_stream)` before GDN

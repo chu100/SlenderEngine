@@ -45,8 +45,8 @@ const ConfigFlag kConfigFlags[] = {
     {"host-cap", true},     {"reserve-mib", true},  {"attn", true},         {"tier-h", true},
     {"profile", true},      {"seed", true},         {"temperature", true},
     {"top-k", true},        {"top-p", true},
-    {"mmproj", true},       {"no-vision", false},   {"vision-max-tokens", true}, {"vision-budget", true},
-    {"image", true},        {"ssd-stripe", true},   {"no-prefill-borrow", false},
+    {"mmproj", true},       {"no-vision", false},   {"no-mmproj", false},   {"vision-max-tokens", true}, {"vision-budget", true},
+    {"image", true},        {"lora", true},         {"lora-scaled", true},  {"ssd-stripe", true},   {"no-prefill-borrow", false},
     {"slru", false},        {"no-slru", false},
     {"serve", false},       {"greedy", false},      {"no-graph", false},    {"no-token-graph", false},
     {"no-warmup", false},   {"no-mtp", false},      {"vision", false},      {"batch-mtp", false},   {"inkling-replay", false},
@@ -232,7 +232,27 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
                                       "drafts)\n", v.c_str());
         }
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
-        else if (a == "--vision") o.vision = true;                                  // pictures (GENI): the encoder is strata-vision's
+        else if (a == "--mmproj") { o.mmproj = next(); o.vision = true; o.no_vision = false; }
+        else if (a == "--no-vision" || a == "--no-mmproj") { o.no_vision = true; o.vision = false; o.mmproj.clear(); }
+        else if (a == "--vision") {
+            o.vision = true;
+            o.no_vision = false;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const std::string cand = argv[i + 1];
+                if (cand.size() >= 5 && cand.compare(cand.size() - 5, 5, ".gguf") == 0) {
+                    o.mmproj = cand;
+                    ++i;
+                }
+            }
+        }
+        else if (a == "--vision-max-tokens") o.vision_max_tokens = std::atoi(next().c_str());
+        else if (a == "--image") { o.images.push_back(next()); o.vision = true; o.no_vision = false; }
+        else if (a == "--lora") o.loras.push_back(next());
+        else if (a == "--lora-scaled") {
+            const std::string p = next();
+            const std::string sc = next();
+            o.loras.push_back(p + ":" + sc);
+        }
         else if (a == "--batch" || a == "--slots") o.batch = std::atoi(next().c_str());   // sessions decoding together
         else if (a == "--batch-mtp") o.batch_mtp = true;                                  // ... each verifying an MTP proposal
         else if (a == "--expert-vram") o.expert_vram = std::atof(next().c_str());   // GiB for the routed experts
