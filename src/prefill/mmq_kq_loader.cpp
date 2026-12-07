@@ -3,6 +3,7 @@
 // which the engine does before it sizes the expert cache (src/program/generate.cpp).  Without the library, or with an
 // interface of another version, the K-quants keep the FP16 prompt path and the engine says so once.
 #include "strata/prefill/mmq_kq_abi.hpp"
+#include "strata/platform/slender_env.hpp"
 
 #include <cuda_runtime.h>
 
@@ -93,7 +94,8 @@ Lib open_lib() {
         }
     }
     cudaSetDevice(cur);
-    std::fprintf(stderr, "strata: K-quant prompt kernels from %s (STRATA_MMQ_KQ=1)\n", path.c_str());
+    if (slender::env_verbose())
+        std::fprintf(stderr, "slenderengine: K-quant prompt kernels from %s (SLENDER_MMQ_KQ=1)\n", path.c_str());
     L.ok = true;
     return L;
 }

@@ -99,7 +99,7 @@ Then open **`http://127.0.0.1:8095`** in your browser (or point OpenAI-compatibl
 | `--batch-groups G` | from config | Pipeline groups (`auto` or positive integer) on multi-GPU layer splits. |
 | `--max-queue N` | unlimited | Max queued requests beyond active engine slots (`0` refuses overload with 503). |
 | `--queue-timeout SEC` | off | Max seconds a request waits for its first engine turn (`0.1..600`). |
-| `--api-key KEY[,KEY2]` | `$STRATA_API_KEY` | Require Bearer / `x-api-key` auth on `/v1/*`. |
+| `--api-key KEY[,KEY2]` | `$SLENDER_API_KEY` | Require Bearer / `x-api-key` auth on `/v1/*`. |
 | `--no-api-key` | off | Explicitly allow network serving (`0.0.0.0`) without an API key. |
 | `--open` | off | Open the Web UI automatically in your default browser when ready. |
 | `--lazy` | off | Start HTTP server immediately; load the engine on the first request. |

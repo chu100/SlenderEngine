@@ -37,6 +37,16 @@ import ctypes
 import json
 import math
 import os
+
+
+def _propagate_slender_env() -> None:
+    """Mirror SLENDER_* env vars to STRATA_* (SLENDER_* wins) so server & engine honor SLENDER_*."""
+    for k, v in list(os.environ.items()):
+        if k.startswith("SLENDER_") and len(k) > 8:
+            os.environ["STRATA_" + k[8:]] = v
+
+
+_propagate_slender_env()
 import queue
 import re
 import select
@@ -10309,6 +10319,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
 
 
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
+    _propagate_slender_env()
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
         _pf.adopt_user_defaults()
@@ -10372,8 +10383,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--no-fit-max-tokens", action="store_true",
                     help="answer 400 when prompt + max_tokens does not fit the context, like llama.cpp "
                          "(also \"fit_max_tokens\": false in the config). A prompt that alone does not fit is always 400")
-    ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
-                    help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
+    ap.add_argument("--api-key", default=os.environ.get("SLENDER_API_KEY", os.environ.get("STRATA_API_KEY", "")),
+                    help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $SLENDER_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
     ap.add_argument("--no-api-key", action="store_true",
                     help="serve on the network without an API key (anyone who can reach the port can use the model; "

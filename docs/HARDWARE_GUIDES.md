@@ -8,9 +8,9 @@ All example configs referenced below are validated against `src/runtime/cli.cpp`
 
 ## 4 GB VRAM / 16 GB RAM (GTX 1650 / RTX 3050 4 GB)
 
-SlenderEngine includes a dedicated **automatic low-VRAM profile** (`low_vram_profile`) that activates automatically whenever total VRAM is `<= 4.5 GiB` (or free VRAM is `<= 3.0 GiB` at start — opt out with `STRATA_LOW_VRAM_PROFILE=0`):
+SlenderEngine includes a dedicated **automatic low-VRAM profile** (`low_vram_profile`) that activates automatically whenever total VRAM is `<= 4.5 GiB` (or free VRAM is `<= 3.0 GiB` at start — opt out with `SLENDER_LOW_VRAM_PROFILE=0`):
 
-- Automatically sets `STRATA_DEQUANT_SIDE=0`, `STRATA_KV_STAGE=0`, `STRATA_PREFILL_LAYER_MAJOR=0`, `--gdn-state bf16`, `--prefill 256` with `--no-prefill-borrow`, and `--kv-resident 4096`.
+- Automatically configures low-VRAM defaults (`--gdn-state bf16`, `--prefill 256` with `--no-prefill-borrow`, `--kv-resident 4096`, and disables optional side buffers).
 - Uses **lazy 16K-chunked host KV allocation** (`0.63 GiB` RAM at 50K / `1.10 GiB` at 100K vs `2.58 GiB` upfront) and **FP16 `idx_pooled`** (`-160 MiB` VRAM at 262K) + UVA host RoPE (`-64 MiB`), keeping `output.weight` resident in VRAM.
 - Scales Windows RAM safety headroom smoothly to `clamp(total_ram * 0.20, 2.0 GiB, 8.0 GiB)` (`~3.2 GiB` on 16 GB RAM instead of `8 GiB`).
 - Pair with **DFlash2 Q4_0** (`~380 MiB` VRAM total) instead of the larger MTP layer!
@@ -144,9 +144,9 @@ slenderengine --model models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf \
   --mmproj models/mmproj-F16.gguf \
   --ctx 65536 --kv q8_0 --reserve-mib 1024 --bench-pp 512 --bench-tg 128
 
-# Qwen3.6-35B-A3B (262K on 12 GB GPU + 32 GB RAM — set STRATA_Q36_KV_RAM=1!)
-STRATA_Q36_KV_RAM=1 slenderengine --model models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
-  --ctx 262144 --kv q8_0 --mtp 2 --vram-budget auto --bench-pp 512 --bench-tg 128
+# Qwen3.6-35B-A3B (262K on 12 GB GPU + 32 GB RAM — pass --kv-ram for host-paged KV!)
+slenderengine --model models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
+  --ctx 262144 --kv q8_0 --kv-ram --mtp 2 --vram-budget auto --bench-pp 512 --bench-tg 128
 
 # Inkling-2-Mini (NVFP4 dir or GGUF; use --vram-budget 9.0 on 12 GB, auto on 16 GB)
 slenderengine --model models/inkling2-mini-native \
@@ -190,12 +190,12 @@ For **GTX 1650 4 GB**, follow the [4 GB VRAM / 16 GB RAM](#4-gb-vram--16-gb-ram-
 > **CUDA Toolkit 12.8 is REQUIRED for Tesla V100 (`sm_70`).**
 > NVIDIA CUDA 13.0+ dropped `sm_70` code generation (configuring with CUDA 13 fails with `compute_70` unsupported). Install CUDA 12.8 and put `/usr/local/cuda-12.8/bin` first on `PATH` (or pass `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc`).
 
-Volta (`sm_70`) is **first-class** in SlenderEngine (`STRATA_SM70_BUILT=1` is set automatically — you do **NOT** need `-DSTRATA_EXPERIMENTAL_SM60=ON`!). All 19 verified Volta optimizations are **default-ON** with zero manual environment variables:
+Volta (`sm_70`) is **first-class** in SlenderEngine (no experimental CMake flags needed). All 19 verified Volta optimizations are **default-ON** with zero manual environment variables:
 
-- Volta FP16→FP32 WMMA grouped MoE (`STRATA_PF_WMMA=1`)
+- Volta FP16→FP32 WMMA grouped MoE prefill
 - Volta WMMA chunked GDN (`HV=32` CH=32 and `HV=48` CH=64)
-- Volta `mma.m8n8k4` QSA prompt attention + `STRATA_SELECT_SIMT=2`
-- `q80_screen` 2-bit LM-head screener, `LFUSE`, `FUSE_HEAD_GR`, `QFUSE_HC`, and `STRATA_ADAPT_FETCH=2` on `<= 17 GiB` V100 16 GB
+- Volta `mma.m8n8k4` QSA prompt attention + fused SIMT selection
+- `q80_screen` 2-bit LM-head screener, fused layer/head/HC kernels, and adaptive fetch on `<= 17 GiB` V100 16 GB
 
 ```bash
 # Build with CUDA 12.8

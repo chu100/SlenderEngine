@@ -9,13 +9,13 @@
     {
       "name": "base",
       "hidden": true,
-      "description": "Shared settings: Ninja, Release, CUDA targets enabled, test suite enabled.",
+      "description": "Shared settings: Ninja, Release, CUDA targets enabled (pass -DSTRATA_BUILD_TESTS=ON to build tests).",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "STRATA_ENABLE_CUDA": "ON",
-        "STRATA_BUILD_TESTS": "ON",
+        "STRATA_BUILD_TESTS": "OFF",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
     },

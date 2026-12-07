@@ -8,6 +8,7 @@
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/platform/slender_env.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/expert_cache.hpp"
@@ -1886,7 +1887,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const bool gprio = false;   // (HIP: the default priority, as make_stream's below)
 #endif
     const int gp_mid = gprio ? (gp_lo + gp_hi) / 2 : 0;
-    if (gprio) std::fprintf(stderr, "strata verify: STRATA_GRAPH_PRIO: stream priorities side / pcie %d, cs / side2 %d, shared expert %d\n",
+    if (gprio && slender::env_verbose()) std::fprintf(stderr, "slenderengine verify: SLENDER_GRAPH_PRIO: stream priorities side / pcie %d, cs / side2 %d, shared expert %d\n",
                             gp_hi, gp_mid, gp_lo);
     // STRATA_PIPED_CONCURRENT=1 (opt-in): a prompt can run on the same GPU while the batch windows run, so the windows'
     // streams get the device's highest priority (HIP: the default priority, as the drafter's)
@@ -1959,12 +1960,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                     l2attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
                     l2attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
                     if (cudaStreamSetAttribute(cs_, cudaStreamAttributeAccessPolicyWindow, &l2attr) == cudaSuccess) {
-                        std::fprintf(stderr,
-                                     "strata verify: L2 cache pinning %.1f MiB of %.1f MiB GDN state "
-                                     "(L2=%.1f MiB, max_persist=%.1f MiB; STRATA_L2_PIN=0 disables)\n",
-                                     (double) pin_bytes / 1048576.0, (double) state_bytes / 1048576.0,
-                                     (double) l2p.l2CacheSize / 1048576.0,
-                                     (double) l2p.persistingL2CacheMaxSize / 1048576.0);
+                        if (slender::env_verbose()) {
+                            std::fprintf(stderr,
+                                         "slenderengine verify: L2 cache pinning %.1f MiB of %.1f MiB GDN state "
+                                         "(L2=%.1f MiB, max_persist=%.1f MiB; SLENDER_L2_PIN=0 disables)\n",
+                                         (double) pin_bytes / 1048576.0, (double) state_bytes / 1048576.0,
+                                         (double) l2p.l2CacheSize / 1048576.0,
+                                         (double) l2p.persistingL2CacheMaxSize / 1048576.0);
+                        }
                     } else {
                         (void) cudaGetLastError();
                     }

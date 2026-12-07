@@ -3,6 +3,7 @@
 
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/platform/slender_env.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -240,29 +241,34 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
                                : (mj == 7 && mn == 0) ? "sm_70 (Volta)"
                                : (mj == 6 && mn == 1) ? "sm_61 (Pascal)"
                                                       : "sm_60 (Pascal)";
-        const char* perf_env = (mj == 8 && mn == 0) ? "STRATA_SM80_PERF"
-                             : (mj == 8 && mn == 6) ? "STRATA_SM86_PERF"
-                             : (mj == 8 && mn == 7) ? "STRATA_SM87_PERF"
-                             : (mj == 8 && mn == 9) ? "STRATA_SM89_PERF"
-                             : (mj == 9)            ? "STRATA_SM90_PERF"
-                             : sm120                ? "STRATA_SM120_PERF"
-                             : sm121                ? "STRATA_SM121_PERF"
-                             : (mj >= 10)           ? "STRATA_SM100_PERF"
-                             : (mj == 7 && mn == 5) ? "STRATA_SM75_PERF"
-                             : (mj == 7 && mn == 0) ? "STRATA_SM70_PERF"
-                             : (mj == 6 && mn == 1) ? "STRATA_SM61_PERF"
-                                                    : "STRATA_SM60_PERF";
-        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 or STRATA_NV_DEFAULTS=0 turns them off%s; a switch you set is kept%s): ",
-                     arch_label,
-                     set.size(), (sm60 && !fetch_set) ? "exact " : "",
-                     perf_env,
-                     (sm120 || sm121) ? ", as does STRATA_DEFAULTS=026" : "",
-                     fetch_set ? ((mj == 12 || (mj == 7 && mn == 0))
-                                      ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off"
-                                      : "; ADAPT_FETCH is on because this card has 13 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off")
-                               : "");
-        for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
-        std::fprintf(stderr, "\n");
+        if (!slender::env_verbose()) {
+            std::fprintf(stderr, "slenderengine: %s tuned profile active (%zu optimizations; pass --verbose for details)\n",
+                         arch_label, set.size());
+        } else {
+            const char* perf_env = (mj == 8 && mn == 0) ? "SLENDER_SM80_PERF"
+                                 : (mj == 8 && mn == 6) ? "SLENDER_SM86_PERF"
+                                 : (mj == 8 && mn == 7) ? "SLENDER_SM87_PERF"
+                                 : (mj == 8 && mn == 9) ? "SLENDER_SM89_PERF"
+                                 : (mj == 9)            ? "SLENDER_SM90_PERF"
+                                 : sm120                ? "SLENDER_SM120_PERF"
+                                 : sm121                ? "SLENDER_SM121_PERF"
+                                 : (mj >= 10)           ? "SLENDER_SM100_PERF"
+                                 : (mj == 7 && mn == 5) ? "SLENDER_SM75_PERF"
+                                 : (mj == 7 && mn == 0) ? "SLENDER_SM70_PERF"
+                                 : (mj == 6 && mn == 1) ? "SLENDER_SM61_PERF"
+                                                        : "SLENDER_SM60_PERF";
+            std::fprintf(stderr, "slenderengine: %s: %zu %sspeed switches on by default (%s=0 or SLENDER_NV_DEFAULTS=0 turns them off%s; explicit overrides kept%s): ",
+                         arch_label,
+                         set.size(), (sm60 && !fetch_set) ? "exact " : "",
+                         perf_env,
+                         (sm120 || sm121) ? ", as does SLENDER_DEFAULTS=026" : "",
+                         fetch_set ? ((mj == 12 || (mj == 7 && mn == 0))
+                                          ? "; ADAPT_FETCH on for <=16 GiB VRAM (use --deterministic or SLENDER_ADAPT_FETCH=0 for bit-exact text)"
+                                          : "; ADAPT_FETCH on for <=13 GiB VRAM (use --deterministic or SLENDER_ADAPT_FETCH=0 for bit-exact text)")
+                                   : "");
+            for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
+            std::fprintf(stderr, "\n");
+        }
     }
     return set;
 }
@@ -294,9 +300,9 @@ std::vector<std::string> apply_nv_kq_default(int min_major, int min_minor) {
 #endif
         set.push_back(kv.first);
     }
-    if (!set.empty())   // the engine says nothing more on a pack without K-quant experts: the variable is never read there
-        std::fprintf(stderr, "strata: a model with K-quant experts (Unsloth UD-Q4/Q5/Q6_K_XL) reads its prompt on llama.cpp's MMQ kernels "
-                             "(STRATA_MMQ_KQ=0 or STRATA_NV_KQ_DEFAULT=0 turns it off)\n");
+    if (!set.empty() && slender::env_verbose())   // the engine says nothing more on a pack without K-quant experts: the variable is never read there
+        std::fprintf(stderr, "slenderengine: K-quant expert prompt path using MMQ kernels "
+                             "(SLENDER_MMQ_KQ=0 or SLENDER_NV_KQ_DEFAULT=0 turns it off)\n");
     return set;
 }
 

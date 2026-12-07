@@ -6,6 +6,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/platform/slender_env.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -1034,21 +1035,23 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         bytes_ = total + hc_q8_bytes;
         if (arena_ != nullptr) {
             allocated += alloc_bytes(arena_bytes_);
-            std::fprintf(stderr, "native dense: STRATA_DENSE_ARENA: %.1f MiB of matrices in one %.1f MiB allocation (%.1f MiB carved); "
-                                 "one allocation per matrix would take about %.1f MiB\n",
-                         (double) arena_payload / 1048576.0, (double) arena_bytes_ / 1048576.0, (double) arena_off / 1048576.0,
-                         (double) arena_granules / 1048576.0);
+            if (slender::env_verbose())
+                std::fprintf(stderr, "native dense: dense arena: %.1f MiB of matrices in one %.1f MiB allocation (%.1f MiB carved); "
+                                     "one allocation per matrix would take about %.1f MiB\n",
+                             (double) arena_payload / 1048576.0, (double) arena_bytes_ / 1048576.0, (double) arena_off / 1048576.0,
+                             (double) arena_granules / 1048576.0);
         }
         if (hc_arena_ != nullptr) {
             allocated += alloc_bytes(hc_arena_bytes_);
-            std::fprintf(stderr, "native dense: hc_q8 arena: %.1f MiB of matrices in one %.1f MiB allocation (%.1f MiB carved); "
-                                 "one allocation per matrix would take about %.1f MiB\n",
-                         (double) hc_arena_payload / 1048576.0, (double) hc_arena_bytes_ / 1048576.0,
-                         (double) hc_arena_off / 1048576.0, (double) hc_arena_granules / 1048576.0);
+            if (slender::env_verbose())
+                std::fprintf(stderr, "native dense: hc_q8 arena: %.1f MiB of matrices in one %.1f MiB allocation (%.1f MiB carved); "
+                                     "one allocation per matrix would take about %.1f MiB\n",
+                             (double) hc_arena_payload / 1048576.0, (double) hc_arena_bytes_ / 1048576.0,
+                             (double) hc_arena_off / 1048576.0, (double) hc_arena_granules / 1048576.0);
         }
         allocated_ = allocated;
-        if (want_hc_q8)
-            std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
+        if (want_hc_q8 && slender::env_verbose())
+            std::fprintf(stderr, "slenderengine: Q8_0 hyper-connection projections (%.2f GiB, SLENDER_HC_Q8=1)\n",
                          (double) hc_q8_bytes / 1073741824.0);
         if (hc_owner_dev >= 0) {
             std::lock_guard<std::mutex> lk(g_hc_scratch_mu);

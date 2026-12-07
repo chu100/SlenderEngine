@@ -196,7 +196,7 @@ Measured on **1× RTX 5060 Ti 16 GB (`sm_120`, Linux)**, `UD-Q4_K_M`, `--kv q8_0
 
 <br>
 
-Measured on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5)** with `STRATA_Q36_KV_RAM=1` and 262K `--kv q8_0` (full details in [docs/fork/QWEN36-12GB.md](docs/fork/QWEN36-12GB.md)):
+Measured on **Windows 11 (RTX 4070 Ti 12 GB, i7-14700KF, 32 GB DDR5)** with `--kv-ram` (`SLENDER_Q36_KV_RAM=1`) and 262K `--kv q8_0` (full details in [docs/fork/QWEN36-12GB.md](docs/fork/QWEN36-12GB.md)):
 
 | Task | SlenderEngine (`--mtp 2`) | SlenderEngine (Plain) | llama.cpp (131K, same PC) |
 |---|---:|---:|---:|
@@ -272,9 +272,9 @@ slenderengine --model models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf \
   --mtp models/mtp-gemma-4-26B-A4B-it-Q8_0.gguf \
   --mmproj models/mmproj-F16.gguf --ctx 65536 --kv q8_0 --bench-pp 512 --bench-tg 128
 
-# Qwen3.6-35B-A3B (262K on 12 GB GPU + 32 GB RAM — set STRATA_Q36_KV_RAM=1 for 262K KV in RAM!)
-STRATA_Q36_KV_RAM=1 slenderengine --model models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
-  --ctx 262144 --kv q8_0 --mtp 2 --bench-pp 512 --bench-tg 128
+# Qwen3.6-35B-A3B (262K on 12 GB GPU + 32 GB RAM — pass --kv-ram for 262K KV in RAM!)
+slenderengine --model models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
+  --ctx 262144 --kv q8_0 --kv-ram --mtp 2 --bench-pp 512 --bench-tg 128
 
 # Inkling-2-Mini (NVFP4 dir or GGUF + DSpark + 262K PagedSparseKV, topk in tokens)
 slenderengine --model models/inkling2-mini-native \
@@ -297,7 +297,7 @@ slenderengine --model models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
 | Windows MSVC build says compiler not found or runs slowly | Build from **"x64 Native Tools Command Prompt for VS 2022"** using a `win-msvc-cuda-*` preset (always Release). |
 | Missing Qwen4 shard 2 (Unsloth split) | Pass `--ple-gguf path/to/engram.gguf_file` directly, or stamp shard 2 with `python3 tools/stamp_gguf_split.py`. |
 | `dflash2_pack.py` missing `config.json` on RadixArk Qwen4 | Fixed: `tools/dflash2_pack.py` auto-derives Qwen4 geometry from `model.safetensors` headers (or accepts `--config` / `--target-layers` / `--source`). |
-| Qwen3.6 OOMs 12 GB VRAM at 262K context | Export `STRATA_Q36_KV_RAM=1` so the 262K KV cache is paged in host RAM. |
+| Qwen3.6 OOMs 12 GB VRAM at 262K context | Pass `--kv-ram` (or export `SLENDER_Q36_KV_RAM=1`) so the 262K KV cache is paged in host RAM. |
 | Qwen4 MTP shows ~0% acceptance | Pass `--mtp <shard1.gguf>` in addition to `--spec 4 --mtp-q4 head` (or switch to `--draft dflash2 --draft-pack <pack>`). |
 | `slenderengine` rejects a key in `config.json` | Keys are CLI flag names without `--`; comments must start with `//` or `_`. |
 

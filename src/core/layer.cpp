@@ -1,6 +1,7 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#include "strata/platform/slender_env.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
@@ -1250,7 +1251,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     lazy_done = true;
                     static bool lazy_said = false;
                     if (!lazy_said) {
-                        std::fprintf(stderr, "strata: KV streaming: lazy chunked host KV ON (16K-token chunks, UVA mapped; STRATA_LAZY_HOST_KV=0 disables)\n");
+                        if (slender::env_verbose())
+                            std::fprintf(stderr, "slenderengine: KV streaming: lazy chunked host KV ON (16K-token chunks, UVA mapped; SLENDER_LAZY_HOST_KV=0 disables)\n");
+                        else
+                            std::fprintf(stderr, "slenderengine: KV streaming: lazy chunked host KV ON (16K-token chunks, UVA mapped)\n");
                         lazy_said = true;
                     }
                 } else {

@@ -15,6 +15,7 @@
 
 #include "strata/core/pinned.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/platform/slender_env.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -4424,10 +4425,10 @@ bool FileExpertSource::pin_cache_complement(
     }();
     const uint64_t extra_host_reserve = kv_lazy_uncommitted + post_complement_reserve;
     const uint64_t eff_headroom = headroom_bytes + extra_host_reserve;
-    if (extra_host_reserve > 0) {
+    if (extra_host_reserve > 0 && slender::env_verbose()) {
         std::fprintf(stderr, "FileExpertSource: reserving %.2f GiB host RAM before complement sizing "
                              "(%.2f GiB uncommitted lazy KV + %.2f GiB post-complement budget; "
-                             "STRATA_POST_COMPLEMENT_RESERVE_MIB=0 opts out of post-complement reserve)\n",
+                             "SLENDER_POST_COMPLEMENT_RESERVE_MIB=0 opts out)\n",
                      (double) extra_host_reserve / 1073741824.0,
                      (double) kv_lazy_uncommitted / 1073741824.0,
                      (double) post_complement_reserve / 1073741824.0);

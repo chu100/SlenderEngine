@@ -139,6 +139,7 @@ namespace strata::core { void session_set_skip_single_token_scratch(bool skip); 
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/platform/slender_env.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
 #endif
@@ -1213,6 +1214,10 @@ void usage() {
                  "                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine\n"
                  "  --families           print compiled model families and exit\n"
                  "  --version, -V        print engine version and exit\n"
+                 "  --verbose            print detailed architecture tuning switches and internal diagnostics\n"
+                 "                       (also SLENDER_VERBOSE=1)\n"
+                 "  --kv-ram             page Qwen3.6 8-bit KV cache in pinned host RAM for 262K on 12 GB GPUs\n"
+                 "                       (also SLENDER_Q36_KV_RAM=1)\n"
                  "  --ple-gguf PATH      separate PLE/engram GGUF shard (e.g. Unsloth Qwen4 engram/*.gguf_file);\n"
                  "                       optional if shard 2 is beside shard 1\n"
                  "  --resident-experts   pin non-GPU experts in host RAM (avoids SSD spill; respects --ram-keep-gib)\n"
@@ -1239,8 +1244,7 @@ void usage() {
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
-                 "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
-                 "                       allocated at start\n"
+                 "                       --expert-profile). Default: the whole --max-context allocated at start\n"
                  "  --stream-token       enqueue token work on the session stream (experimental)\n"
                  "  --check-logits       copy and check all logits in the stream-token path\n"
                  "  --gr-fp32-activations  experimental CUDA-oracle GR activation precision\n"
@@ -1284,6 +1288,7 @@ void usage() {
                  "                       YaRN's knobs; defaults: -1 (auto: 1 for yarn), 1, 32, 1\n"
                  "  --greedy             argmax (the default)\n"
                  "  --deterministic      disable async/adaptive heuristics and split-K atomics for bit-exact repeatability\n"
+                 "                       (also SLENDER_DETERMINISTIC=1)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
@@ -1308,7 +1313,7 @@ void usage() {
                  "  --conversation-cache-min-free-mib N  --serve: RAM floor (under MemAvailable, the cgroup limits and\n"
                  "                       --memory-limit-mib) when parking, saving or restoring a session (default 2560)\n"
                  "  --memory-limit-mib N  --serve: the total RAM (MiB) this engine's container or cgroup may use, when\n"
-                 "                       the container cannot see its real limit (also STRATA_MEMORY_LIMIT_MIB; the flag\n"
+                 "                       the container cannot see its real limit (also SLENDER_MEMORY_LIMIT_MIB; the flag\n"
                  "                       wins; 0 = none). Parking and session save/restore keep their floor under it\n"
                  "  --conversation-cache-min-tokens N  --serve: park only conversations of at least N tokens, so\n"
                  "                       short side requests do not take the slots a long one needs (default 0 = park any)\n"
@@ -1324,11 +1329,11 @@ void usage() {
                  "                       normally; --batch-mtp waves more through eight-row windows),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
                  "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
-                 "                       window (STRATA_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
-                 "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
+                 "                       window; works on one GPU and on a layer split (the slot drafters sit on the last\n"
+                 "                       stage's GPU; not with --batch-groups); needs VRAM per slot\n"
                  "  --batch-groups G     --batch with a layer split: the slots in G groups pipelined through the GPUs\n"
                  "  --pipeline-windows N --serve with a layer split on two GPUs (on by default for 2+ stages on AMD gfx12;\n"
-                 "                       STRATA_PIPELINE_AUTO=0 or N=0 turns it off): one conversation's verify windows\n"
+                 "                       N=0 turns it off): one conversation's verify windows\n"
                  "                       with the GPUs overlapped - 1 = the prompt's short reads, 2 = decode as well\n"
                  "                       (stage 0 runs the next window while stage 1 verifies this one); docs/MULTI_GPU.md\n"
                  "  --trim-stage-weights an explicit --layer-split: each GPU loads only its own layers' dense weights\n"
@@ -1381,11 +1386,10 @@ void usage() {
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
                  "                       the largest chunk up to 8192 whose buffers the expert cache can lend;\n"
-                 "                       auto:16384 / auto:32768 (or STRATA_PREFILL_AUTO_MAX) allow bigger ones\n"
+                 "                       auto:16384 / auto:32768 allow bigger ones\n"
                  "  --prefill-pipe R     opt-in, a layer split: prompt chunks sized so the stages read at once - R is\n"
                  "                       this PC's b/a in tokens (setup's --calibrate measures it); 1 only evens out\n"
-                 "                       the buffers' chunk count (STRATA_PREFILL_EQUAL's rule); 0 off (default; or\n"
-                 "                       STRATA_PREFILL_PIPE)\n"
+                 "                       the buffers' chunk count; 0 off (default)\n"
                  "  --no-pool            skip the CPU expert pool (the GPU-only floor)\n"
                  "  --sync-every-layer   debug: synchronise after every layer\n"
                  "  --dump-mixed PATH    write the post-attention residual (n_embd, f32)\n"
@@ -1455,27 +1459,26 @@ void usage() {
                  "                       raises one: a spinning host there waits for them.  Moves threads only, never a\n"
                  "                       result.  Not on hybrid CPUs.  sibling: the first core's other hardware thread\n"
                  "                       (SMT), so the interrupts keep the first logical processor and the workers keep\n"
-                 "                       every core; hybrid CPUs too, first without SMT (STRATA_HOST_CORE sets it too).\n"
+                 "                       every core; hybrid CPUs too, first without SMT.\n"
                  "  --pool-cores LIST    Experimental, off by default: pin the CPU workers to exactly these logical\n"
                  "                       processors (0,2,4,6 or 2-14:2; the numbers Task Manager and lscpu show).  The\n"
                  "                       default is one worker per physical core, which the start-up line names.  Two\n"
                  "                       entries on one core, or the host's own, are kept with a warning; processors the\n"
                  "                       process may not use are left out.  The worker count is the list's length unless\n"
                  "                       --pool-workers says otherwise.  Moves threads only, never a result.\n"
-                 "                       STRATA_POOL_CORES sets it too.\n"
                  "  --aux-cpus SET       Where the threads that are neither pool workers nor the host thread run (the\n"
                  "                       adaptive tier's job thread, the prefill helpers, the CUDA driver's threads, ...):\n"
                  "                       off (the default: wherever they were created), auto (the SMT siblings of the host's\n"
                  "                       core, then physical cores with no worker; never a CPU that shares a core with a\n"
                  "                       worker; nothing is done when none is spare) or a CPU list such as 24,26 (Linux; the\n"
                  "                       host's and the workers' CPUs are dropped from it).  Moves threads only, never a\n"
-                 "                       result.  STRATA_AUX_CPUS sets it too; a request's strata_tune aux_cpus=0|1 beats it.\n"
+                 "                       result.  A request's strata_tune aux_cpus=0|1 overrides it.\n"
                  "  --pool-affinity MODE Worker CPU affinity: all (default: one worker per physical core, as\n"
                  "                       always), auto (hybrid CPUs: P-cores first, then their SMT siblings,\n"
                  "                       then E-cores) or p-cores (P-cores and their siblings only).  measure (opt-in,\n"
                  "                       hybrid CPUs, native packs): all and p-cores are timed on the pack's own experts\n"
                  "                       at start (about a second) and the faster one is taken\n"
-                 "  --coupled-draft      enable coupled draft sampling for MTP drafter under sampling (STRATA_SPEC_COUPLED)\n"
+                 "  --coupled-draft      enable coupled draft sampling for MTP drafter under sampling\n"
                  "  --no-coupled-draft   disable coupled draft sampling (propose argmax drafts)\n"
                  "  --mmap-experts       R2.1: opt OUT of the resident expert arena, back to MapViewOfFile.\n"
                  "                       The A/B arm: the mmap's rate depends on the OS page cache holding\n"
@@ -1492,11 +1495,11 @@ void usage() {
                  "  --resident-experts   the low-RAM PC's resident mode (setup): --mmap-experts --resident-cpu-experts\n"
                  "                       with the copy page-locked when possible, 4 GiB headroom, plain mmap if it\n"
                  "                       does not fit.  Same answers as --mmap-experts for the same placement.\n"
-                 "  --ram-keep-gib W     RAM to leave free for your own work, in GiB (default 0; STRATA_RAM_KEEP_GIB is the\n"
+                 "  --ram-keep-gib W     RAM to leave free for your own work, in GiB (default 0; SLENDER_RAM_KEEP_GIB is the\n"
                  "                       same).  The expert arena is used only if W GiB stay available after it; otherwise\n"
                  "                       the hottest experts are kept in a RAM copy that leaves max(W, 8 GiB on Windows /\n"
                  "                       4 GiB elsewhere) free and the rest are read from the files.  0 = the arena whenever\n"
-                 "                       it fits.  STRATA_RESIDENT_HEADROOM_GIB, when set, decides the headroom instead.\n"
+                 "                       it fits.\n"
                  "  --adapt-min-gain F  the adaptive tier swaps an expert in only when its decayed routing count beats\n"
                  "                       the one it replaces by more than F (default 1.5; higher = fewer, surer swaps)\n"
                  "  --adapt-async 0|1    --serve with the resident RAM mode or the arena (one GPU): the adaptive\n"
@@ -1504,7 +1507,7 @@ void usage() {
                  "                       whole round (the arena: copy-in only).  Not bit-exact run to run.  Without the flag,\n"
                  "                       the expert arena on one CUDA GPU (no --batch) starts blocking and tries it for a\n"
                  "                       while when the swaps hold the windows up, keeping it only if it is faster; 0 = the\n"
-                 "                       blocking tier always (also STRATA_ADAPT_ASYNC=0); 1 = always on.\n");
+                 "                       blocking tier always; 1 = always on.\n");
 }
 
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
@@ -3573,8 +3576,9 @@ static void apply_fork_defaults(int argc, char** argv) {
     (void) argc;
     (void) argv;
 #endif
-    std::fprintf(stderr, "slenderengine: defaults%s%s (STRATA_FORK_DEFAULTS=0 restores legacy defaults; env vars override)\n",
-                 applied.empty() ? ": all set by hand" : ": ", applied.c_str());
+    if (slender::env_verbose())
+        std::fprintf(stderr, "slenderengine: defaults%s%s (SLENDER_FORK_DEFAULTS=0 restores legacy defaults; env vars override)\n",
+                     applied.empty() ? ": all set by hand" : ": ", applied.c_str());
 }
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -3586,6 +3590,7 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    slender::propagate_slender_env();
     strata::platform::restore_normal_io_priority();   // #4733: not the low disk priority of the program that started this one
 #if defined(_WIN32)
     // STRATA_PROC_HIGH=1 (opt-in): above other apps, and never power-throttled onto slower clocks when the window is in the background
@@ -3668,6 +3673,11 @@ int main(int argc, char** argv) {
             argc = (int) merged_argv.size();
             argv = merged_argv.data();
         }
+    }
+    // Scan early flags (--verbose, --kv-ram) after --config expansion and before apply_fork_defaults()
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--verbose") == 0) slender::set_verbose(true);
+        else if (std::strcmp(argv[i], "--kv-ram") == 0) slender::env_set_raw("STRATA_Q36_KV_RAM", "1");
     }
     apply_fork_defaults(argc, argv);   // before anything below reads the environment
     if (launch_blocking())
@@ -3759,7 +3769,16 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (other) return strata::qwen35::run(argc, argv);
+            if (other) {
+                std::vector<char*> fwd_argv;
+                fwd_argv.reserve((size_t) argc);
+                for (int i = 0; i < argc; ++i) {
+                    if (i > 0 && (std::strcmp(argv[i], "--verbose") == 0 || std::strcmp(argv[i], "--kv-ram") == 0))
+                        continue;
+                    fwd_argv.push_back(argv[i]);
+                }
+                return strata::qwen35::run((int) fwd_argv.size(), fwd_argv.data());
+            }
         }
     }
 #endif
@@ -3819,6 +3838,8 @@ int main(int argc, char** argv) {
         else if (a == "--yarn-beta-slow") o.yarn_beta_slow = std::atof(next("--yarn-beta-slow"));
         else if (a == "--greedy") o.greedy = true;
         else if (a == "--deterministic") o.deterministic = true;
+        else if (a == "--verbose") slender::set_verbose(true);
+        else if (a == "--kv-ram") slender::env_set_raw("STRATA_Q36_KV_RAM", "1");
         else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
@@ -5962,10 +5983,10 @@ int main(int argc, char** argv) {
 #else
                     setenv("STRATA_HC_Q8", "1", 1);
 #endif
-                    std::fprintf(stderr, "strata generate: GPU has %.1f GiB VRAM (<= 16 GB class): auto-enabling "
-                                         "STRATA_HC_Q8=1 to keep native Q8_0 hyper-connection weights and free VRAM "
-                                         "for the expert cache (STRATA_HC_Q8=0 keeps BF16)\n",
-                                 (double) min_vram / 1073741824.0);
+                    if (slender::env_verbose())
+                        std::fprintf(stderr, "slenderengine: GPU has %.1f GiB VRAM (<= 16 GB class): auto-enabling "
+                                             "Q8_0 hyper-connection weights to free VRAM for the expert cache (SLENDER_HC_Q8=0 keeps BF16)\n",
+                                     (double) min_vram / 1073741824.0);
                 }
             }
         }
@@ -6459,9 +6480,8 @@ int main(int argc, char** argv) {
                 if (ple_table.open(o.ple_gguf, ram_err, pio, (int) g.n_embd)) {
                     ple_auto_ram = true;
                     ple_lock_by_policy = ple_table.locked();
-                    std::fprintf(stderr, "strata generate: --ple-io ram chosen by the residency policy (the table is "
-                                         "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
-                                         "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
+                    std::fprintf(stderr, "slenderengine: --ple-io ram chosen automatically (table %.1f GiB, "
+                                         "experts %.1f GiB, %.1f GiB RAM available; --ple-io direct forces SSD reads)\n",
                                  (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
                                  (double) *available / (1ull << 30));
                 } else {
@@ -8936,20 +8956,18 @@ int main(int argc, char** argv) {
         if (io_pf_default || (io_pf_env != nullptr && std::atoi(io_pf_env) != 0)) {
             const char* th = std::getenv("STRATA_IO_PF_THREADS");
             src.set_io_prefetch(true, th != nullptr ? std::atoi(th) : 0);
-            if (src.io_prefetch() && io_pf_default) {
+            if (src.io_prefetch() && io_pf_default && slender::env_verbose()) {
                 const char* cv = std::getenv("STRATA_COLD_OVERLAP");
-                std::fprintf(stderr, "strata generate: file tier (Linux defaults, %s): page-cached experts "
-                                     "computed from the mapping (STRATA_COLD_OVERLAP=%s), io prefetch with whole-blob preads on %s I/O threads, "
-                                     "the decode's read-ahead %s; off: STRATA_COLD_OVERLAP=0, STRATA_IO_PREFETCH=0, "
-                                     "STRATA_IO_PF_GATE=0\n",
+                std::fprintf(stderr, "slenderengine: file tier (Linux defaults, %s): page-cached experts "
+                                     "computed from the mapping (SLENDER_COLD_OVERLAP=%s), io prefetch with whole-blob preads on %s I/O threads, "
+                                     "decode read-ahead %s\n",
                              src.linux_file_defaults() ? "the GGUF read in place" : "experts.bin: its pages are read from the mapping as they are",
                              cv != nullptr && cv[0] != '\0' ? cv : (src.linux_file_defaults() ? "4" : "0"), th != nullptr ? th : "8",
-                             src.gate_on() ? "only while the page cache has room for it and it pays (STRATA_IO_PF_GATE=1)"
-                                           : "always (STRATA_IO_PF_GATE=0)");
-            } else if (src.io_prefetch())
-                std::fprintf(stderr, "strata generate: file tier io prefetch ON (STRATA_IO_PREFETCH=1): whole-blob preads, "
-                                     "the layer's uncached experts and the predicted ones read by %s I/O threads (STRATA_IO_PF_THREADS, default 8)%s\n",
-                             th != nullptr ? th : "8", src.gate_on() ? "; the decode's read-ahead gated (STRATA_IO_PF_GATE=0: always)" : "");
+                             src.gate_on() ? "gated (SLENDER_IO_PF_GATE=1)"
+                                           : "always (SLENDER_IO_PF_GATE=0)");
+            } else if (src.io_prefetch() && !io_pf_default && slender::env_verbose())
+                std::fprintf(stderr, "slenderengine: file tier io prefetch ON (SLENDER_IO_PREFETCH=1): whole-blob preads on %s I/O threads\n",
+                             th != nullptr ? th : "8");
             if (src.io_prefetch() && src.io_sched())
                 std::fprintf(stderr, "strata generate: io prefetch scheduling ON (STRATA_IO_PF_SCHED=1): a deadline per read, "
                                      "confidence admission (STRATA_IO_PF_MINCONF), a per-window byte budget (STRATA_IO_PF_BUDGET_MB / _FRAC)\n");
@@ -9950,8 +9968,9 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_FILL_AHEAD");
             fill_ahead = v == nullptr ? 256 : (std::max)(0, std::atoi(v));
             if (fill_ahead > 0 && !src.advise_pairs(profile.data(), (std::min)(fill_ahead, want))) fill_ahead = 0;
-            std::fprintf(stderr, "strata generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
-                         (long long) fill_ahead);
+            if (slender::env_verbose())
+                std::fprintf(stderr, "slenderengine: profile fill read-ahead %lld pairs (SLENDER_FILL_AHEAD)\n",
+                             (long long) fill_ahead);
         }
         const auto fill_t0 = std::chrono::steady_clock::now();
         uint64_t fill_bytes = 0;
@@ -15408,9 +15427,11 @@ int main(int argc, char** argv) {
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
                             : src.complement_ready() ? "the resident RAM mode" : nullptr;
             if (off != nullptr) {
-                if (strata::core::adapt_fetch_is_default())
-                    std::fprintf(stderr, "strata serve: STRATA_ADAPT_FETCH=2 (the default for this card) is not used in this run (%s)\n", off);
-                else std::fprintf(stderr, "strata serve: STRATA_ADAPT_FETCH is off (%s)\n", off);
+                if (slender::env_verbose()) {
+                    if (strata::core::adapt_fetch_is_default())
+                        std::fprintf(stderr, "slenderengine serve: SLENDER_ADAPT_FETCH=2 (the default for this card) is not used in this run (%s)\n", off);
+                    else std::fprintf(stderr, "slenderengine serve: SLENDER_ADAPT_FETCH is off (%s)\n", off);
+                }
             } else {
                 drive.d.fetch_admit = adapt_fetch();
                 drive.d.res_mut = host_res.data();
@@ -15419,10 +15440,11 @@ int main(int argc, char** argv) {
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MIN")) drive.d.fetch_min = (float) std::atof(v);
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MARGIN")) drive.d.fetch_margin = (float) std::atof(v);
                 ver.set_adapt_fetch(true);
-                std::fprintf(stderr, "strata serve: STRATA_ADAPT_FETCH=%d: the PCIe share takes each layer's most-routed "
-                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s\n",
-                             drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
-                             drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
+                if (slender::env_verbose())
+                    std::fprintf(stderr, "slenderengine serve: SLENDER_ADAPT_FETCH=%d: the PCIe share takes each layer's most-routed "
+                                         "misses and admits those routed >= %.2f and %.2f more than a resident one%s\n",
+                                 drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
+                                 drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
             }
         }
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
@@ -15506,14 +15528,16 @@ int main(int argc, char** argv) {
                 }
             }
             aov = aov_why == nullptr;
-            if (aov)
-                std::fprintf(stderr, "strata serve: adaptive overlap (STRATA_ADAPT_OVERLAP=0 turns it off): the adaptive tier's copies land while the next window runs "
-                                     "(same tokens, a layer waits for its own copies)\n");
-            else if (std::getenv("STRATA_ADAPT_OVERLAP") != nullptr)   // the env var was set: say what stopped it
-                std::fprintf(stderr, "strata serve: STRATA_ADAPT_OVERLAP=1 is off: %s\n", aov_why);
-        } else
-            std::fprintf(stderr, "strata serve: adaptive overlap: off%s%s\n",
-                         aov_why ? ": " : " (STRATA_ADAPT_OVERLAP=1 turns it on)", aov_why ? aov_why : "");
+            if (slender::env_verbose()) {
+                if (aov)
+                    std::fprintf(stderr, "slenderengine serve: adaptive overlap (SLENDER_ADAPT_OVERLAP=0 turns it off): the adaptive tier's copies land while the next window runs "
+                                         "(same tokens, a layer waits for its own copies)\n");
+                else if (std::getenv("STRATA_ADAPT_OVERLAP") != nullptr)   // the env var was set: say what stopped it
+                    std::fprintf(stderr, "slenderengine serve: SLENDER_ADAPT_OVERLAP=1 is off: %s\n", aov_why);
+            }
+        } else if (slender::env_verbose())
+            std::fprintf(stderr, "slenderengine serve: adaptive overlap: off%s%s\n",
+                         aov_why ? ": " : " (SLENDER_ADAPT_OVERLAP=1 turns it on)", aov_why ? aov_why : "");
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
         auto res_upload = [&]() -> cudaError_t {   // the first error, every table tried
             cudaError_t r = d_res != nullptr ? res_put(d_res) : cudaSuccess;
@@ -24337,9 +24361,11 @@ int main(int argc, char** argv) {
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
                             : src.complement_ready() ? "the resident RAM mode" : nullptr;
             if (off != nullptr) {
-                if (strata::core::adapt_fetch_is_default())
-                    std::fprintf(stderr, "strata generate: STRATA_ADAPT_FETCH=2 (the default for this card) is not used in this run (%s)\n", off);
-                else std::fprintf(stderr, "strata generate: STRATA_ADAPT_FETCH is off (%s)\n", off);
+                if (slender::env_verbose()) {
+                    if (strata::core::adapt_fetch_is_default())
+                        std::fprintf(stderr, "slenderengine generate: SLENDER_ADAPT_FETCH=2 (the default for this card) is not used in this run (%s)\n", off);
+                    else std::fprintf(stderr, "slenderengine generate: SLENDER_ADAPT_FETCH is off (%s)\n", off);
+                }
             } else {
                 drive.d.fetch_admit = adapt_fetch();
                 drive.d.res_mut = host_res.data();
@@ -24349,10 +24375,11 @@ int main(int argc, char** argv) {
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MARGIN")) drive.d.fetch_margin = (float) std::atof(v);
                 drive.d.fetch_log_on = std::getenv("STRATA_ADAPT_FETCH_VERIFY") != nullptr;
                 ver.set_adapt_fetch(true);
-                std::fprintf(stderr, "strata generate: STRATA_ADAPT_FETCH=%d: the PCIe share takes each layer's most-routed "
-                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s\n",
-                             drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
-                             drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
+                if (slender::env_verbose())
+                    std::fprintf(stderr, "slenderengine generate: SLENDER_ADAPT_FETCH=%d: the PCIe share takes each layer's most-routed "
+                                         "misses and admits those routed >= %.2f and %.2f more than a resident one%s\n",
+                                 drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
+                                 drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
             }
         }
         // before every window: the device's table follows the host's (the tier's evictions while its copies are in
@@ -25512,6 +25539,7 @@ std::vector<uint64_t> reserve_low_address_space(uint64_t limit) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    slender::propagate_slender_env();
     const char* iso = std::getenv("STRATA_STACK_ISOLATE");
     if (iso == nullptr || iso[0] != '0') {
         ULONG_PTR lo = 0, hi = 0;
