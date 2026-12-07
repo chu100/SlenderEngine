@@ -1,32 +1,16 @@
-﻿# Which model? Sizes, versions and what fits
+﻿# Which Model? (Legacy Upstream Strata Catalog Reference)
 
-This page helps you choose a model and check that your computer can run it. It covers DeepSeek V4.1-Flash,
-Qwen3.8-Flash-Next (and its variants) and Qwen3.6-35B-A3B. For installing, see [INSTALL.md](INSTALL.md).
+> [!IMPORTANT]
+> **SlenderEngine supports 5 model families (+ Qwen3.8-Flash-Next)** — including **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, **Qwen3.6-35B-A3B**, **Inkling-2-Mini**, and **MiniCPM5-15B-A2.5B** — with zero-config CLI (`slenderengine --serve -m <model.gguf> --draft <dflash2.pack> -c 262k`) and in-process `libstrata_vision` (0 MiB VRAM at rest).
+> - **Current model catalog & CLI flags:** See **[MODELS_QUICKREF.md](MODELS_QUICKREF.md)** and **[README.md](../README.md#supported-models)**.
+> - **Current verified benchmarks:** See **[BENCHMARKS.md](BENCHMARKS.md)**.
+> - **In-process vision:** See **[VISION.md](VISION.md)**.
+>
+> The sections below remain only as legacy memory-sizing reference for upstream Strata's **DeepSeek V4.1-Flash** and **Qwen3.8-Flash-Next** packs (older 0.1.x speed tables have been removed).
 
-> **On this page:** [Quick start](#quick-start) · [Pick by memory](#pick-by-memory) ·
+> **On this page:** [Pick by memory](#pick-by-memory) ·
 > [DeepSeek V4.1-Flash](#deepseek-v41-flash) · [Qwen3.8-Flash-Next](#qwen38-flash-next) ·
-> [Qwen3.6-35B-A3B](#qwen36-35b-a3b) · [Adding or switching models](#adding-or-switching-models) ·
-> [History](#history--older-measurements)
-
-## Quick start
-
-1. Find your memory in [Pick by memory](#pick-by-memory) and choose the first provider that fits.
-2. Print the plan. Nothing is downloaded or changed:
-
-   ```sh
-   strata launch --plan --family qwen --model iq2_xs
-   ```
-
-3. Start it with `strata launch` (guided), or run the same command without `--plan` and add `--yes --no-tui`.
-
-**Provider order:** ISTA-DASLab, then Unsloth, then Gyro, then others, using the first compatible pack that fits the
-model and your hardware. ISTA-DASLab is the default recommendation. Gyro saves memory and is slower. Swift 1.5, NVFP4
-and OrcaRouter are other options. An explicit choice by the user always wins. The order applies within a model family:
-Qwen3.6 has Unsloth packs only, and DeepSeek has the ISTA-DAS sets. The order is a recommendation. It says nothing about which
-provider wins a given quality or speed comparison.
-
-Setup may preselect something else: a Swift or Gyro size at a low memory tier, or Unsloth on Strix Halo. Read the plan
-and pass `--family` and `--model` when you want a particular provider.
+> [Qwen3.6-35B-A3B](#qwen36-35b-a3b)
 
 ## Pick by memory
 
@@ -146,20 +130,7 @@ fetches the MTP draft layer (about 6 GB, 1 GB more with pictures).
 
 ### Pictures
 
-Pictures are on by default wherever a model can read them. The reader runs on the CPU when the card has less than
-24 GB (a few seconds per picture, no VRAM used) and on the card from 24 GB (about 1 to 1.4 GB of VRAM, 0.1 to 0.5 s per
-picture). The rule is the same on NVIDIA and AMD.
-
-| Setting | Effect |
-| --- | --- |
-| `--vision off` | no pictures (also "No" in the app and in `strata launch`) |
-| `--vision cpu` / `--vision gpu` | choose the reader |
-
-- **AMD:** `strata-vision-hip` is the card's reader. If it cannot start, Strata uses the CPU reader ([AMD_HIP.md](AMD_HIP.md)).
-- **Mac:** pictures run on the GPU ([MAC.md](MAC.md)).
-- **Intel Arc:** an Arc with 24 GB or more keeps the CPU reader unless you pass `--vision gpu`. A Battlemage card (B580, B70) has pictures off until you pass `--vision on` ([INTEL.md](INTEL.md)).
-
-More: [Images](DETAILS.md#images-vision).
+SlenderEngine uses **in-process vision (`libstrata_vision`, 0 MiB VRAM at rest)** via `--mmproj <path>` or automatic sibling `*mmproj*.gguf` discovery (disable with `--no-mmproj`) — no separate `strata-vision` executable or 2 GiB VRAM reserve is required. See **[VISION.md](VISION.md)**.
 
 ### Coder
 
@@ -303,49 +274,7 @@ Shared files are reused. In the Terminal, choose a model in `strata launch`, pas
 saved `--preset`. Add `--restart` when replacing a running launch. Generated `run-<model>` scripts belong to a source
 checkout, not to the installed app.
 
-## Speed on your own PC
+## Current Benchmarks
 
-`--tune quick` and `--tune thorough` measure settings for the selected model, and the app offers tuning too. Results
-depend on the backend and machine. All speed measurements, long-context numbers and estimates for other cards are in
-[DETAILS.md](DETAILS.md#speed-measured). AMD measurements per card are in [AMD_HIP.md](AMD_HIP.md#rdna4-gfx1201).
-Measured Strata on your own PC? See [Community benchmark results](COMMUNITY_BENCHMARKS.md).
-
-<a id="how-fast-is-each-size"></a>
-
-## History / older measurements
-
-These numbers compare the sizes with each other. Newer engines are faster on some cards, and the tables were not
-re-measured in full for the current release.
-
-**Measured on:** RTX 5070 (12 GB), Ryzen 5 7600, 64 GB RAM; ISTA-DASLab sizes; engine 0.1.26 (Q2_0 row: engine 0.1.36).
-
-| Size | Writes answers (short chat) | Writes answers (128K context) | Reads your prompt (32K) |
-| --- | ---: | ---: | ---: |
-| **Q2_0** | 94 tokens/s | 76 tokens/s | 2,650 tokens/s |
-| **IQ2_XS** | 79 tokens/s | 63 tokens/s | 2,090 tokens/s |
-| **IQ3_XXS** | 62 tokens/s | 49 tokens/s | 1,750 tokens/s |
-| **IQ3_S** | 53 tokens/s | 46 tokens/s | 1,620 tokens/s |
-| **Coder** (IQ1_M) | 55 tokens/s | 43 tokens/s | 2,180 tokens/s |
-
-**Measured on:** AMD RX 9070 XT (16 GB), Ryzen 9 3900X, 47 GB RAM, Linux; engine before 0.1.40, 2026-10-02. Q2_0 is
-above setup's RAM estimate for 47 GB and was installed with `--model Q2_0 --yes`.
-
-| Size | Writes answers (short chat) | Writes answers (128K context) | Reads your prompt (32K) |
-| --- | ---: | ---: | ---: |
-| **Q2_0** | 60 tokens/s | 48 tokens/s | 1,160 tokens/s |
-| **IQ2_XS** | 52 tokens/s | 36 tokens/s | 1,110 tokens/s |
-| **Coder** (IQ1_M) | 44 tokens/s | 33 tokens/s | 1,420 tokens/s |
-
-- A token is about three quarters of a word. A 4K prompt reads at 910 to 1,580 tokens/s on the RTX 5070; a 32K prompt takes about 15 seconds with Q2_0.
-- The older NVIDIA `--calibrate` run on the RTX 5070 PC raised Coder speed by 7%.
-
-**Measured on:** AMD Radeon AI PRO R9700 (32 GB), Unsloth files, engines before 0.1.45.3 (conditions in [QUANTS.md](QUANTS.md)).
-
-| Size | Story | Code | 32K prompt |
-| --- | ---: | ---: | ---: |
-| **UD-Q4_K_XL** | 63 tokens/s | 87 tokens/s | 1,110 to 1,320 tokens/s |
-| **UD-Q5_K_XL** | 57 to 60 | 82 | 810 to 1,260 |
-| **UD-Q6_K_XL** | 54 | 76 | 1,020 |
-| **Q8_0** | 53 to 57 | 66 to 74 | 1,230 to 1,300 |
-| *IQ3_S, same card* | 75 | 95 | - |
+Legacy upstream Strata 0.1.x Flash-Next speed tables previously listed here have been removed. For all current verified SlenderEngine measurements across all model families and GPU tiers, see **[BENCHMARKS.md](BENCHMARKS.md)**.
 

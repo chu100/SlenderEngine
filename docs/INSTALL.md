@@ -1,8 +1,10 @@
-# Install Strata
+# Install (Legacy Upstream Strata Desktop/Terminal Installer)
 
-This page is for anyone installing or updating Strata (version 0.2.5). Use the **desktop app** for a graphical
-interface, or the **Terminal** for `strata launch` and coding tools. Both use released engine packages. A normal
-install does not need a source checkout or a startup `.bat` file.
+> [!IMPORTANT]
+> **This page documents upstream `Niko1221/Strata` v0.2.x desktop/Terminal installers.**
+> To build and run **SlenderEngine**, use the CMake presets (`cmake --preset cuda-native && cmake --build --preset cuda-native --target strata`) and `python3 tools/slender_setup.py` — see **[README.md](../README.md#quick-start)** and **[HARDWARE_GUIDES.md](HARDWARE_GUIDES.md)**.
+
+The upstream Strata v0.2.5 release instructions below are retained only as historical reference.
 
 ## Quick start
 

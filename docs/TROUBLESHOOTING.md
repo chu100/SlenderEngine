@@ -1,9 +1,9 @@
 # Troubleshooting
 
-This page is for anyone whose install or startup fails, or whose answers go wrong. Find your symptom below. Each entry gives one fix.
-Start from the route you installed: [desktop app or Terminal](INSTALL.md), or [source checkout](SOURCE_INSTALL.md).
-The normal release uses the app or `strata launch` and needs no `.bat` file. Detailed engine errors are in the
-[engine reference](DETAILS.md#troubleshooting).
+> [!NOTE]
+> **SlenderEngine quick troubleshooting:** See [README.md](../README.md#troubleshooting) for the most common SlenderEngine build, CUDA preset, `serve/server.py` (port `8095`), DFlash2, Qwen4, and Qwen3.6 `--kv-ram` fixes. Run `slenderengine --help-env` for canonical `SLENDER_*` environment variables (`STRATA_*` names remain accepted as backwards-compatible aliases), and inspect the always-visible 1-line `slenderengine: auto: ...` startup summary (or add `--verbose` / `SLENDER_VERBOSE=1`) for diagnostics.
+
+The entries below cover lower-level engine, memory, driver, and legacy upstream Strata issues. Detailed engine errors are also in [DETAILS.md](DETAILS.md#troubleshooting).
 
 **Quick check.** Run these and keep the output for a bug report:
 
@@ -170,27 +170,11 @@ A card that shares the PC's memory (Strix Halo) does not keep a fifth. Your own 
 memory for other apps" in Expert settings, or `--vram-reserve-mib 0` in `args`. The engine's own warning about low free
 memory stays; a card that also draws the desktop can freeze or slow to a few tokens a second with a very small reserve.
 
-**Pictures are refused, or slow.**
-"this server was started without the vision encoder": the model was set up for text only (someone chose "No", or the engine
-has no picture reader). Switch pictures on in the app or on the Pictures step of `strata launch` (`--vision on|gpu|cpu`);
-in a source checkout run setup again with `--vision yes` (or `--vision gpu` / `--vision cpu`). Pictures are on by default
-wherever a model can read them, and `--vision off` (source setup: `--vision no`) turns them off; that is different from
-optional [image generation](IMAGES.md). The reader runs on the CPU under 24 GB of graphics memory and on the card from
-24 GB, on NVIDIA and AMD cards. Pictures that take several seconds (about 3 s at 300 image tokens on 8 cores, more with more
-tokens) are read by the encoder on the CPU; `--vision gpu` (NVIDIA and AMD, ~1.4 GB of VRAM) makes it 0.1-0.5 s. On AMD the
-card's reader is `strata-vision-hip`; if it cannot start, the server prints "the GPU picture reader did not start (...);
-pictures are read on the CPU" and goes on with the CPU reader. On a Mac the reader runs on the GPU; `--vision cpu` takes
-about 50 s per picture there. On Intel Arc the CPU reader is the default. The model, backend and installed engine package
-must include a compatible picture reader; inspect the startup error and the model guide.
+**Pictures are refused or not detected.**
+SlenderEngine uses **in-process vision (`libstrata_vision`, 0 MiB VRAM at rest)** for Qwen4-35B-A3B and Gemma 4 26B-A4B — there is no separate `strata-vision` executable to build or 2 GiB VRAM reserve to budget. Place any `*mmproj*.gguf` (`mmproj-F16.gguf` preferred over `mmproj-BF16.gguf`) next to your model GGUF for automatic sibling discovery, or pass `--mmproj <path>` explicitly to `slenderengine` or `serve/server.py`. Pass `--no-mmproj` (alias: `--no-vision`) to disable vision auto-discovery. See [VISION.md](VISION.md).
 
-**"Windows blocked the Strata engine (or the image encoder) ... Smart App Control".**
-On a clean Windows 11, Smart App Control refuses programs that are not signed, and Strata's `strata.exe` and
-`strata-vision.exe` are not signed yet (#735). Verify that the file is from the official release and that the message names
-a Strata component. The choices are to turn Smart App Control off (Windows Security > App & browser control > Smart App
-Control settings; it cannot be turned back on without a reset of Windows) or, if only the image encoder is blocked, to run
-without pictures: `strata launch --vision off` (source checkout: `START-HERE.bat --setup --vision no`), which lets text
-requests run. Do not disable system-wide protection as a routine fix, and include the blocked file and the exact message in
-a bug report. Feed signatures and Windows code signing are different checks.
+**"Windows blocked the engine ... Smart App Control".**
+On a clean Windows 11 install, Smart App Control refuses unsigned executables. Build from source locally with MSVC (`win-msvc-cuda-*` presets in [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md)) or verify your release binary before adjusting Windows Security settings. Do not disable system-wide protection as a routine fix.
 
 **UPDATE.bat / update.sh say "git pull did not succeed", or "has no commit in common" (#1276).**
 This is for a source checkout. The repository's history was cleaned up on 2026-10-06, so a clone made before that cannot
@@ -245,20 +229,20 @@ context. Do not look for `SETUP.bat` in an app install.
 The monitor plugged into the graphics card and other GPU programs take VRAM from the expert cache; RAM running below its
 rated speed (enable EXPO/XMP in the BIOS) slows the CPU half.
 
-**An earlier reply that came back empty is gone from the chat history (0.1.40, #843).**
+**An earlier reply that came back empty is gone from the chat history.**
 The server leaves out finished assistant turns that have no text, so the next reply does not copy the empty ones.
-`STRATA_KEEP_EMPTY_TURNS=1` in the server's environment renders them as before.
+`SLENDER_KEEP_EMPTY_TURNS=1` (alias: `STRATA_KEEP_EMPTY_TURNS=1`) in the server's environment renders them as before.
 
-**A Turing card (RTX 20) reads prompts above ~90K tokens differently (0.1.40, #743).**
-The prompt's top-k selection takes a wider kernel there, with the same ids. `STRATA_TOPK_STREAM=0` restores the old one.
+**A Turing card (RTX 20) reads prompts above ~90K tokens differently.**
+The prompt's top-k selection takes a wider kernel there, with the same ids. `SLENDER_TOPK_STREAM=0` restores the old one.
 
-**Decode is several times slower with `--expert-cache N` than with `auto` (#781, #831).**
+**Decode is several times slower with `--expert-cache N` than with `auto`.**
 An explicit N is a byte budget that is not checked against the free VRAM once the slots are written. On a card it
 fills (the log says `0 MiB of VRAM free with everything loaded - LOW`), Windows pages the GPU's memory and decode drops
-from 100 to 14 tok/s with only a few hundred slots too many. Use `--expert-cache auto`, or a smaller N.
+sharply with only a few hundred slots too many. Use `--expert-cache auto`, or a smaller N.
 
-**A low-RAM PC (about 32 GB) stalls with `--resident-budget-gib N` (#649).**
-The budget is pinned (locked) in RAM, which leaves the OS and the CPU workers little room. `STRATA_RESIDENT_PIN=0` keeps
+**A low-RAM PC (about 32 GB) stalls with `--resident-budget-gib N`.**
+The budget is pinned (locked) in RAM, which leaves the OS and the CPU workers little room. `SLENDER_RESIDENT_PIN=0` keeps
 it pageable; a smaller budget works too.
 
 **Decode got slower in 0.1.40 on a 32 GB PC with `--resident-budget-gib N`, and the drive is read hard (#1194, #1116, #1085).**
@@ -320,10 +304,9 @@ in order, one at a time, and tell us what changed:
    version, and the exact steps (context size, how long the prompt was, which app sent it). If Windows wrote a
    dump, the newest `.dmp` in `C:\Windows\LiveKernelReports\WATCHDOG` (or `C:\Windows\Minidump`) helps; it holds no
    chats, only the driver state.
-2. **Find the step that hangs:** add `"STRATA_PF_STEP_SYNC": "1"` to the `"env"` block of the model's run config (`strata-<model>.json`
-   in a source checkout) and restart. The prompt path then waits for the GPU after each step and logs any step over 250 ms, so the log names
+2. **Find the step that hangs:** add `"SLENDER_PF_STEP_SYNC": "1"` to the `"env"` block of the model's run config and restart. The prompt path then waits for the GPU after each step and logs any step over 250 ms, so the log names
    the step. It is slower; use it to diagnose, then take it out.
-3. **`"STRATA_KV_HOST_DMA": "1"`** in the same `"env"` block: no GPU kernel writes the RAM copy of the K/V during a
+3. **`"SLENDER_KV_HOST_DMA": "1"`** in the same `"env"` block: no GPU kernel writes the RAM copy of the K/V during a
    prompt, it is copied by DMA instead. Same answers.
 4. **No KV streaming:** run setup again and pick 32K context (or remove `--kv-resident` and its number from
    `"args"` in the JSON, with a context that fits the VRAM).

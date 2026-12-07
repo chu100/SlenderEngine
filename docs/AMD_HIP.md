@@ -406,8 +406,9 @@ signed dot4 instruction and a 100 MHz wall clock. Switch defaults for gfx12 are 
   The conversation cache refuses a split at start (exit 2). See [MULTI_GPU.md](MULTI_GPU.md).
 - **First prompt after a start** pays two one-time hipBLAS library loads. The engine runs a tiny BF16 and FP16 product while the
   arena loads so the first request does not carry them (`STRATA_COLD_TRACE=1` times them).
-- **Pictures:** the card's reader (`strata-vision-hip`) keeps about 1.4 GiB of VRAM. It has not run on an RDNA3 card
+- **Pictures:** On NVIDIA CUDA builds, SlenderEngine uses in-process `libstrata_vision` (0 MiB VRAM at rest; see [VISION.md](VISION.md)). Legacy upstream Strata HIP builds used an external `strata-vision-hip` reader (~1.4 GiB VRAM), which has not run on an RDNA3 card
   (gfx1100-gfx1102) or on Windows with an AMD card.
+- **Environment variables:** Canonical prefix is `SLENDER_*` (`slenderengine --help-env`); legacy `STRATA_*` names mentioned in this guide remain accepted transparently as aliases.
 - **PLE table residency (0.2.7):** when `--ple-io` is not given and the machine has room for the n-gram table plus
   8 GiB, the engine keeps the table in RAM (`--ple-io ram`: map, pre-touch, mlock attempt; `STRATA_PLE_AUTO_RAM=0`
   turns the policy off, an explicit `--ple-io` always wins). The rows are random reads in a 26.8 GiB table, so this

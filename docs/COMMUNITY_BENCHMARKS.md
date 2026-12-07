@@ -1,22 +1,11 @@
-# Community benchmark results
+# Community Benchmark Results (Historical Upstream Strata Archive)
 
-Share measurements from your own hardware so other users can judge how Strata
-might run on a similar machine. This guide suggests a report format and a pull
-request workflow; a single model, GPU, or context length is enough to contribute.
-There are two ways to measure. For results other people can compare with, run the **standard benchmark**: `strata bench run`
-follows the draft protocol in [BENCHMARK_PROTOCOL.md](BENCHMARK_PROTOCOL.md) (fixed prompts, thinking on, the model card's
-sampling, twelve sanity checks, about 2 to 4 minutes after the model has loaded on a fast card, more on a slow one) and writes `results.json` with
-the hardware, versions and every request. For a quick look at your own machine, [`BENCH.bat` / `./bench.sh`](#run-the-benchmark)
-takes 3 to 10 minutes and writes a report in the format below.
+> [!WARNING]
+> **Historical archive:** The 2026-09/10 `0.1.x` community reports listed below were measured on legacy upstream `Niko1221/Strata` (Flash-Next only) and **do not represent current SlenderEngine performance** (Qwen4-35B-A3B, Gemma 4, Qwen3.6, Inkling-2, MiniCPM-5).
+>
+> For **current verified SlenderEngine baselines, mandatory benchmarking rules, and reproducible depth-ladder / hardware-tier recipes**, always use **[BENCHMARKS.md](BENCHMARKS.md)**.
 
-The protocol is still a draft until a pilot has run on two kinds of hardware. The reports listed below were made before
-it existed and are not standard results; they stay valid under this guide.
-
-Existing [benchmark reports](../bench/results/) provide examples. The
-[engine 0.1.26 speed report](../bench/results/2026-09-29-speed-0126/README.md)
-includes hardware, settings, and per-run JSON. The
-[technical details](DETAILS.md#speed-measured) explain the published measurements
-and their limits. Report what you actually measured and label estimates separately.
+Share measurements from your own hardware so other users can judge how SlenderEngine runs on a similar machine. Report what you actually measured and label estimates separately.
 
 ## Community reports
 

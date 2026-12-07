@@ -1,57 +1,28 @@
-# Qwen3.6-35B-A3B: pictures, several requests at once and speed
+# Qwen3.6-35B-A3B: RAM-Paged 262K KV, Parallel Requests & Tuning
 
-This page is for people who run [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) (35B mixture of
-experts, 3B active, 256 experts, top-8) with Strata and want to know how pictures, parallel requests and the prompt
-chunk behave. For sizes and memory, see [MODELS.md](MODELS.md).
+This page covers running [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) (35B MoE, 3B active, 256 experts, top-8) on SlenderEngine (`qwen35moe`).
 
-Strata runs [Unsloth's GGUFs with the MTP layer](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF)
-(UD-Q4_K_XL, UD-Q6_K_XL, Q8_0) on its own engine path (`src/qwen35`; `strata` switches to it from the file's
-architecture). It runs on NVIDIA and AMD cards. The Intel Arc and Mac engines do not run it.
+> [!NOTE]
+> - **12 GB VRAM / 262K Context Guide:** See **[fork/QWEN36-12GB.md](fork/QWEN36-12GB.md)** and **[HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#1216-gb-vram-rtx-4070-ti--rtx-5060-ti--rtx-3060-12-gb)** (`--kv q8_0 --kv-ram` / `SLENDER_Q36_KV_RAM=1`).
+> - **Current Benchmarks:** See **[BENCHMARKS.md](BENCHMARKS.md)** and **[fork/QWEN36-12GB.md](fork/QWEN36-12GB.md)** (legacy Strata 0.1.45 tables have been removed).
+> - **Environment variables:** Canonical prefix is `SLENDER_*` (`slenderengine --help-env`); legacy `STRATA_*` aliases remain accepted.
 
-## Quick start
+## Quick Start
 
-Pick it in the app's model list, in `strata launch` or in setup:
+```bash
+# Qwen3.6-35B-A3B with 262K host-paged KV on 12 GB VRAM + built-in MTP
+slenderengine -m models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
+  -c 262k --kv q8_0 --kv-ram --mtp 2 --vram-budget auto --bench-pp 512 --bench-tg 128
 
-```sh
-strata launch --family qwen36 --model ud-q4_k_xl
-strata launch --family qwen36 --model ud-q4_k_xl --vision on --parallel 2
+# Concurrent serving (2–8 batch slots)
+slenderengine --serve -m models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
+  -c 32k --kv q8_0 --batch 4 --batch-mtp --mtp 2
 ```
-
-| Option | Effect |
-| --- | --- |
-| `--vision on\|off\|gpu\|cpu` | Terminal: pictures and which reader. Source setup uses `--vision yes\|no\|gpu\|cpu` and `--vision-tokens N`. |
-| `--parallel N` | How many requests are answered at once, 1 to 8. Source setup has the same option. |
-| `--prefill 512` | Engine flag in the config's `args`, not a `strata launch` option: the prompt chunk size ([Prompt chunk](#prompt-chunk)). |
 
 ## Pictures
 
-The vision encoder is Unsloth's `mmproj-F16.gguf` (0.9 GB, pinned revision, SHA-256 checked by setup): a 27-layer ViT
-with a 2x2 merger, the same projector family as the Flash-Next models' (`qwen3vl_merger`; only its output width
-differs: 2048 here, 2560 there). Strata runs it with the same helper (`strata-vision`, llama.cpp's `mtmd`), so the
-encoder choices are the Flash-Next ones ([Images](DETAILS.md#images-vision)).
-
-Pictures are on by default, by the same rule as for every model on NVIDIA and AMD cards:
-
-- The CPU reader runs under 24 GB of graphics memory. It takes a few seconds per picture and no VRAM.
-- The card's reader runs from 24 GB (GPU encoder, about 1.2 GB of VRAM at up to 1,024 image tokens). On AMD it is
-  `strata-vision-hip`, with the CPU reader as its fallback.
-
-Your explicit choice is kept, with a note. A picture becomes up to 1,024 tokens of the context (the CPU default is 300).
-The engine puts the encoder's rows where the prompt has `<|image_pad|>` tokens and gives every row its 2-D position,
-interleaved M-RoPE as llama.cpp does for this model (rotary sections 11 / 11 / 10).
-
-Pictures work with several requests at once, with the MTP drafts and with the conversation cache. The same conversation
-sent again continues from the held state when its pictures are the same (matched by the server's key for each
-picture). A different picture starts that conversation again.
-
-> **Measured on:** RTX 3060 12 GB (CUDA) and an R9700 box (32 threads) and a 3060 box (10 threads), UD-Q4_K_XL, Strata
-> 0.1.45.
-
-| Encoder | Time per picture (640x400 = 260 tokens / 800x450 = 350 tokens) | VRAM |
-| --- | --- | --- |
-| GPU, RTX 3060 | 0.10 s / 0.15 s | 1,179 MiB at up to 1,024 tokens (1,337 MiB at 2,048), CUDA context included |
-| CPU, 32 threads (R9700 box) | 0.9 s / 1.1 s | none |
-| CPU, 10 threads (3060 box) | 1.6 s / 2.1 s | none |
+- For **Qwen4-35B-A3B** and **Gemma 4 26B-A4B**, SlenderEngine uses built-in **in-process vision (`libstrata_vision`, 0 MiB VRAM at rest)** via `--mmproj` / automatic sibling `*mmproj*.gguf` discovery — see [VISION.md](VISION.md).
+- On **Qwen3.6-35B-A3B**, the engine accepts pre-encoded `SVE1` embeddings (`--vision --emb <file>` / `GENI`) and places them at `<|image_pad|>` spans with interleaved 2-D M-RoPE (rotary sections 11 / 11 / 10). Pictures work with batching, MTP drafts, and the conversation prefix cache.
 
 ## Several requests at once
 
@@ -64,7 +35,7 @@ A new request waits only for the read of its own prompt, which runs between the 
 conversation continues in the slot that holds its start, or the engine copies the longer held start from another slot.
 A request that runs alone (the solo path, with its MTP drafts) moves into a batch slot when another arrives, and back
 when it is alone again, and gives the same text either way.
-`STRATA_Q36_READ_WINDOWS=4` lets the decoding slots produce more tokens during a long prompt read, at the cost of a
+`SLENDER_Q36_READ_WINDOWS=4` lets the decoding slots produce more tokens during a long prompt read, at the cost of a
 slower read. The default is one decode window per chunk.
 
 **MTP drafts.** A request that has the engine to itself keeps its MTP drafts. With several requests the batch window has
@@ -88,7 +59,7 @@ The engine says what the sessions take before it allocates them and refuses, wit
 
 In the hybrid mode the text of a request can differ a little between running alone and running beside others. The
 experts that sit on the GPU or on the CPU change with the routing of all the requests, and the two compute with
-different rounding. With the slot tables fixed (`STRATA_Q36_FIXED_SLOTS=1`, a test setting) every slot equals its solo
+different rounding. With the slot tables fixed (`SLENDER_Q36_FIXED_SLOTS=1`, a test setting) every slot equals its solo
 run there too.
 
 ## Prompt chunk
@@ -107,26 +78,18 @@ and the sessions' caches.
 | Hybrid mode | 2048; 1024 or 512 on a card with 7.5 or 5.5 GiB free |
 
 In the hybrid mode a bigger chunk takes expert slots (an RTX 3060 at chunk 4096 read prompts 5% faster and decoded 13%
-slower). `--prefill 512` (or `STRATA_Q36_CHUNK=512`) gives the 512 size, and then the text is the base engine's, bit
+slower). `--prefill 512` (or `SLENDER_Q36_CHUNK=512`) gives the 512 size, and then the text is the base engine's, bit
 for bit. The chunk size changes the GEMM tiles the BLAS picks and with them the last bits of the prompt state. This is
 the size of the llama.cpp CPU-against-HIP difference on the same file, not a quality loss. A prompt shorter than the
 chunk (every chat turn after the first) is one chunk either way.
 
 ## Speed and exactness
 
-Every change on the decode path gives the old kernels' bits. `STRATA_Q36_VERIFY=1 strata ... --no-graph` runs the old
-kernel beside each new one on the real activations and compares them bit for bit. `STRATA_Q36_OLD_KERNELS=1` switches
-the new kernels off. Gate/up for Q4_K experts uses the V2K kernels (`STRATA_EXPERT_V2K`, the default on gfx12).
+Every change on the decode path gives the old kernels' bits. `SLENDER_Q36_VERIFY=1 slenderengine ... --no-graph` runs the old
+kernel beside each new one on the real activations and compares them bit for bit. `SLENDER_Q36_OLD_KERNELS=1` switches
+the new kernels off. Gate/up for Q4_K experts uses the V2K kernels (`SLENDER_EXPERT_V2K`, the default on gfx12).
 
-> **Measured on:** AMD Radeon AI PRO R9700 32 GB (HIP gfx1201), UD-Q4_K_XL, Strata 0.1.45 against the engine before it,
-> 5 interleaved pairs, medians; llama.cpp 972b5fc HIP on the same file (`-fa 1`).
-
-| | Before | 0.1.45 | llama.cpp |
-| --- | ---: | ---: | ---: |
-| Decode tg128 | 83.2 tok/s | 117.8 | 81.9 to 82.1 |
-| Prompt pp4096 | 3,453 | 6,220 (chunk 4096) | 3,794 (`-ub 2048`) / 3,042 (`-ub 512`) |
-
-More numbers are in [History](#history--older-measurements).
+For current verified Qwen3.6-35B-A3B benchmarks, see **[BENCHMARKS.md](BENCHMARKS.md)** and **[fork/QWEN36-12GB.md](fork/QWEN36-12GB.md)**.
 
 ## Limits
 
@@ -155,98 +118,6 @@ the box's GPU lock.
 | `q36_vision_serve.py`, `q36_serve_par.py`, `q36_serve_handoff.py` | The same through the server. |
 | `q36_par_bench.py` | The aggregate-throughput A/B against `llama-server -np N`. |
 
-## History / older measurements
+## Current Benchmarks
 
-### Pictures checked against llama.cpp
-
-> **Measured on:** R9700 32 GB (HIP), UD-Q4_K_XL, Strata 0.1.45. llama.cpp's `mtmd` and its own graph, the encoder on the
-> CPU on both sides, the same prompt ids, llama.cpp's answer fed to both, logits compared step by step over 24 steps.
-> The floor is llama.cpp's CPU backend against its own HIP run.
-
-| Picture and question | Prompt tokens | First token | Mean KL, llama.cpp HIP vs Strata | Floor |
-| --- | ---: | --- | ---: | ---: |
-| 640x400, text in the image | 288 | same | 0.029 | 0.056 |
-| 640x400, list the shapes | 294 | same | 0.035 | 0.039 |
-| 800x450, text in the image | 378 | same | 0.021 | 0.031 |
-| 800x450, describe the shapes | 381 | same | 0.0005 | 0.0019 |
-| 1024x1024, the title (1,024 image tokens, 3 chunks) | 1,042 | same | 0.0022 | 0.0026 |
-| two pictures in one request | 655 | differs (a near tie; the floor's KL at this step is 0.16) | 0.014 | 0.022 |
-
-The answers are the same text as llama.cpp's. With the picture options on, a request without pictures gives the same
-tokens as without them (10 prompts x 128 greedy tokens).
-
-### Aggregate decode speed, several requests at once
-
-> **Measured on:** same prompts, greedy, 128 new tokens each, wall time from first request to last answer, 5
-> interleaved pairs, medians, Strata 0.1.45 with `--batch 8 --mtp 0` against `llama-server -np N`.
-
-| Card | Requests | Strata tok/s | llama.cpp | Ratio |
-| --- | ---: | ---: | ---: | ---: |
-| R9700 32 GB, UD-Q4_K_XL | 1 | 83.9 | 73.8 | 1.14 |
-| | 2 | 173.5 | 107.4 | 1.61 |
-| | 4 | 252.0 | 165.0 | 1.53 |
-| | 8 | 325.4 | 208.1 | 1.56 |
-| RTX 3060 12 GB, hybrid (llama.cpp `-ncmoe 28 -t 8`, the best split of a sweep) | 1 | 64.0 | 41.1 | 1.56 |
-| | 2 | 85.1 | 52.5 | 1.62 |
-| | 4 | 99.3 | 63.0 | 1.58 |
-
-All pairs were faster for Strata. Every slot's tokens equal the tokens of the same request alone.
-
-### Several requests with the base engine, and with `--batch-mtp`
-
-> **Measured on:** R9700 32 GB, 5 interleaved pairs, Strata 0.1.45 (before the speed work below).
-
-| Requests | `--mtp 0` | `--mtp 2 --batch-mtp` | Ratio |
-| ---: | ---: | ---: | ---: |
-| 1 | 83.7 tok/s | 134.0 | 1.60 |
-| 2 | 173.1 | 207.0 | 1.20 |
-| 4 | 251.0 | 275.0 | 1.10 |
-| 8 | 324.0 | 320.5 | 0.99 (no row to spare: no proposals) |
-
-> **Measured on:** hybrid cards, UD-Q4_K_XL, medians of 5 interleaved pairs, `--mtp 2`; "together" is the total tokens
-> per second of N simultaneous requests against one request at a time with the draft layer.
-
-| Card, context | Slots | One request alone, against 1 slot | N together, against one at a time |
-| --- | ---: | ---: | ---: |
-| RTX 3060 12 GB, 8K | 2 / 4 / 8 | -3.5% / -4.3% / -12% | 0.99x / 1.15x / 1.10x |
-| RTX A4000 16 GB, 32K | 2 / 4 | -10.6% / -29.9% | 1.03x / 0.76x |
-| Tesla P100 16 GB, 32K | 2 / 4 | -7% / -23% | 0.98x / 0.81x |
-
-Without the draft layer (`--mtp 0`) the same slots give 1.26x to 1.64x together (3060 at 8K: 4 slots 1.64x for -5.5%
-alone). A single request with drafts is already about 1.6x as fast as one without, so on a small card the main gain is
-that a second user starts at once. On a card that holds every expert (R9700 32 GB, 8K prompts), 4 slots run 1.45x
-one-at-a-time-with-drafts (1.59x with `--batch-mtp`).
-
-### Prompt read beside decoding slots
-
-> **Measured on:** R9700 32 GB, Strata 0.1.45, three decoding slots.
-
-A 3,008-token prompt was read in 0.95 s (3,200 tok/s, 6 chunks). Each decoding slot paused at most 160 ms (one chunk)
-and produced 20 tokens meanwhile. With `STRATA_Q36_READ_WINDOWS=4` they produced 65 tokens during a 1.14 s read.
-
-### Speed work in 0.1.45
-
-> **Measured on:** R9700 32 GB (HIP gfx1201), UD-Q4_K_XL, 5 interleaved pairs, 3 repetitions each, medians; base = the
-> engine before 0.1.45.
-
-| | Base | 0.1.45 | Ratio |
-| --- | ---: | ---: | ---: |
-| `--mtp 2`, 10 prompts greedy 128 | 167.7 tok/s | 183.7 | 1.10 |
-| 1 / 2 / 4 / 8 requests (`--batch 8 --mtp 0`) | 85.2 / 182.4 / 271.9 / 361.1 | 122.4 / 205.1 / 303.3 / 386.9 | 1.44 / 1.12 / 1.12 / 1.07 |
-| Prompt pp4096 at chunk 512 / 1024 / 2048 / 4096 | | 3,453 / 4,786 / 5,766 / 6,223 | |
-
-UD-Q6_K_XL on the same card (every main layer's experts in VRAM, chunk stays 512): decode 80.4 to 106.9 tok/s, pp4096
-2,160 to 2,200 (llama.cpp 3,486 at `-ub 2048`, 2,738 at `-ub 512`), `--mtp 2` 154.7 to 167.3. `--chunk 2048` there moves
-the experts to the hybrid placement (205 of 256 per layer in VRAM): prompt 3,500 tok/s, decode 94. That is an option,
-not the default.
-
-> **Measured on:** RTX 3060 12 GB (CUDA sm_86, 20 threads), UD-Q4_K_XL in the hybrid mode (37 of 256 experts per layer
-> in VRAM), Strata 0.1.45.
-
-Decode tg128 58.5 to 59.7 tok/s (+2%), pp2048 1,958 to 2,022 (+3.3%), 10/10 prompts identical, plain and with `--mtp 2`.
-llama.cpp 972b5fc CUDA (`-ncmoe 26 -t 8 -ub 2048`): pp2048 1,328, tg128 48 to 52. The GPU part of a token is the dense
-Q8_0 at the card's bandwidth and the rest waits for the CPU pool, so only the small kernels' share is gained.
-
-KL against the 512 chunk on six real 1.5K to 3.2K-token documents (48 teacher-forced rows each): chunk 1024 4.0e-3,
-2048 4.2e-3, 4096 3.6e-3, top-1 agreement 44 to 48 of 48 rows. Greedy 64 tokens after those documents: the default chunk
-gives the base engine's text for 2 of 6, `--prefill 512` for 6 of 6.
+Legacy upstream Strata 0.1.45 Qwen3.6 tables previously listed here have been removed. See **[BENCHMARKS.md](BENCHMARKS.md)** and **[fork/QWEN36-12GB.md](fork/QWEN36-12GB.md)** for current verified SlenderEngine measurements.

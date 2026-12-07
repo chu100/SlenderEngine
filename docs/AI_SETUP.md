@@ -1,7 +1,16 @@
-# Set up Strata for a user
+# Set up Strata (Legacy Upstream Strata Installer Note)
 
-Use this guide when a user asks an AI agent to install Strata (version 0.2.5). There are two release routes. Pick
-one; do not start from a source checkout.
+> [!WARNING]
+> **This repository is SlenderEngine**, not upstream `Niko1221/Strata` desktop releases (`0.2.5`/`0.2.9`).
+> Do **not** download upstream `Strata-0.2.9` desktop installers or run `strata launch` to set up SlenderEngine.
+>
+> For **SlenderEngine** setup, build, and serving:
+> - Build from source with CMake presets: `cmake --preset cuda-native && cmake --build --preset cuda-native --target strata` (see [README.md](../README.md#quick-start) and [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md)).
+> - Zero-config worker: `slenderengine --serve -m <model.gguf> --draft <dflash2.pack> -c 262k` (add `--lora <file.gguf>[:scale]` for LoRAs; `--mmproj` / auto sibling `*mmproj*.gguf` for 0-MiB-at-rest in-process vision — see [VISION.md](VISION.md); `--help-env` for `SLENDER_*` env vars).
+> - Web UI & OpenAI/Anthropic HTTP API (port `8095`): `python3 -m serve.server --engine strata --config server-<model>.json --port 8095` (see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)).
+> - Current verified benchmarks: [BENCHMARKS.md](BENCHMARKS.md).
+
+The legacy upstream Strata 0.2.5 Terminal/app instructions below are retained only for historical reference.
 
 - **The Terminal and `strata launch`** (below). This is the route for an agent that has a shell.
 - **The desktop app.** One installer per system: `Strata-0.2.9-windows-x64-setup.exe`,

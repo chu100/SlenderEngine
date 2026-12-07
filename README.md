@@ -20,7 +20,7 @@ One `slenderengine` binary detects the model architecture automatically from you
 |---|---|---|---|---|
 | **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (`qwen4exp`) | `Q8_0`, `UD-Q4_K_M`, `IQ1_S`–`IQ4_XS`, `NVFP4`, **40/60 Mixed v6** | In-process 0-MiB Vision (`--mmproj`) · **MTP** & **DFlash2** | **1M** (256K in 16 GB VRAM · lazy 262K on 4 GB/16 GB) | **135.7–147.1 tok/s** (1× Q4) · **61.6–67.1 tok/s** (4 GB/16 GB IQ2_S/Mixed) · **245.6 tok/s** (2× TP2) · **320.4 tok/s** (4× TP4) |
 | **Gemma 4 26B-A4B** (`gemma4`) | `UD-Q4_K_M`, `Q4_K`–`Q8_0` GGUF | In-process 0-MiB Vision (`--mmproj`) · **Q8_0 MTP** (`--mtp`) | **64K–256K** (CUDA Graphs) | **96.7 tok/s** plain · **127.5 tok/s** w/ MTP · **3,260 tok/s** prefill (RTX 5060 Ti 16 GB) |
-| **[Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)** (`qwen35moe`) | `UD-Q4_K_M`, K-quants, I-quants GGUF | External `strata-vision` · built-in **MTP** (`--mtp 2`) | **262K** (RAM-paged KV on 12 GB) | **134 tok/s** · **~4,500 tok/s** 50K read (RTX 4070 Ti 12 GB) |
+| **[Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)** (`qwen35moe`) | `UD-Q4_K_M`, K-quants, I-quants GGUF | Pre-encoded SVE1 (`--emb`) · built-in **MTP** (`--mtp 2`) | **262K** (RAM-paged KV on 12 GB) | **134 tok/s** · **~4,500 tok/s** 50K read (RTX 4070 Ti 12 GB) |
 | **Inkling-2-Mini** (`inkling2`) | Native **NVFP4** `safetensors` + **24 GGML GGUF quants** | **DSpark** (`--drafter auto --spec 8`) | **262K** (`--sparse-kv --sparse-topk 16384`) | **156.9 tok/s** · **5,514 tok/s** 4K read (RTX 5060 Ti 16 GB) |
 | **MiniCPM5-15B-A2.5B** (`minicpm5_moe`) | **All 25 GGML quants** (`Q2_0`..`Q8_0`, `IQ1`..`IQ4`, `MXFP4`, `NVFP4`) | **DSpark** (`--drafter auto --spec 8`) | **32K** (512K extended) | **145.7 tok/s** (Pure `Q8_0`, 16 GB) · 4 GB GTX 1650 non-TC supported (`Q4_K_M` / `IQ4_XS`) |
 | **Qwen3.8-Flash-Next** (`qwen4exp`) | `IQ3_S`, `Q2_0`, `IQ2_XS` SSD-streamed | **MTP** & **DFlash2** | **262K** | **44.1 tok/s** · **2,881 tok/s** 50K read (RTX 4070 Ti 12 GB) |
@@ -254,6 +254,23 @@ Measured on **Windows 11 (RTX 4070 Ti 12 GB, 32 GB DDR5)**, `IQ3_S`, `--kv int8`
 
 ## Configuration & CLI
 
+### Zero-Config CLI, LoRA, In-Process Vision & `--help-env`
+
+Run directly with zero config file — SlenderEngine auto-sizes KV streaming, expert caching, prefill chunks, and sibling `*mmproj*.gguf` vision discovery, and prints a 1-line `slenderengine: auto: ...` summary at startup:
+
+```bash
+# Zero-config serve worker (shorthand -m, --draft <pack>, -c 262k)
+slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft pack/qwen4-dflash2-q4_0.pack -c 262k
+
+# Stack dense + 3D MoE GGUF LoRA adapters (repeatable; 0.00 ms overhead when unused)
+slenderengine -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --lora adapter.gguf:0.8 --bench-pp 512 --bench-tg 128
+
+# Print all canonical SLENDER_* environment variables (STRATA_* accepted as alias)
+slenderengine --help-env
+```
+
+- **In-process Vision (`libstrata_vision`, 0 MiB VRAM at rest):** Auto-discovers sibling `*mmproj*.gguf` (or pass `--mmproj <path>`, opt out with `--no-mmproj`), working out of the box on `--serve` via `InProcPictures` + `GENI` — no separate `strata-vision` executable or 2 GiB VRAM reserve. See [docs/VISION.md](docs/VISION.md).
+
 Save engine flags in a flat JSON file (keys are CLI flags without `--`; keys starting with `//` or `_` are comments). **Any CLI flag passed after `--config` overrides the JSON file across all 5 model families.**
 
 ```bash
@@ -305,7 +322,7 @@ slenderengine --model models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
 
 ## Documentation & Credits
 
-- **Core Guides:** [Docs Index](docs/README.md) · [Hardware Guides (4 GB → 4× GPU, RTX 20, V100)](docs/HARDWARE_GUIDES.md) · [DFlash2, MTP, DSpark & Mixed Quant](docs/DFLASH2_AND_SPECULATIVE.md) · [Serving, Web UI & OpenAI API](docs/SERVING_AND_WEBUI.md) · [Models & CLI Quick Reference](docs/MODELS_QUICKREF.md)
+- **Core Guides:** [Docs Index](docs/README.md) · [Hardware Guides (4 GB → 4× GPU, RTX 20, V100)](docs/HARDWARE_GUIDES.md) · [DFlash2, MTP, DSpark & Mixed Quant](docs/DFLASH2_AND_SPECULATIVE.md) · [In-Process Vision](docs/VISION.md) · [Serving, Web UI & OpenAI API](docs/SERVING_AND_WEBUI.md) · [Models & CLI Quick Reference](docs/MODELS_QUICKREF.md) · [Benchmarks](docs/BENCHMARKS.md)
 - **Engineering Notes:** [Quality Testing (Q-STD)](docs/fork/QUALITY.md) · [Paged Experts](docs/PAGED_EXPERTS.md) · [Qwen3.6 12 GB](docs/fork/QWEN36-12GB.md) · [AMD HIP](docs/AMD_HIP.md) · [Architecture & Fork History](FORK.md)
 - **Credits:** Originally forked from [Strata](https://github.com/Niko1221/Strata) (`c62d5e3`). Multi-GPU split execution (`src/split/`) builds on **sFNX**; GGUF & quant formats follow [llama.cpp](https://github.com/ggml-org/llama.cpp); paged-expert overlap and SLRU cache designs are inspired by [SGLang](https://github.com/sgl-project/sglang).
 - **License:** [MIT](LICENSE) (model weights carry their own licenses).

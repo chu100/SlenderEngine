@@ -1,9 +1,17 @@
-# Strata reference for AI tools and automated readers
+# AI Reference (Legacy Upstream Strata Reference — See SlenderEngine Guides First)
 
-Last reviewed: 25 October 2026 against the 0.2.5 release tree (app and Terminal 0.2.5; Control and engines 0.1.50).
-App, Control and engine versions differ; use the release notes and the installed component information. This page
-holds the technical context behind the short [README](../README.md). Use [AI_SETUP.md](AI_SETUP.md) to install Strata for a user,
-[AGENTS.md](../AGENTS.md) for repository work, and [MEDIA_KIT.md](MEDIA_KIT.md) for articles or videos.
+> [!WARNING]
+> **This repository is SlenderEngine**, a major fork of upstream `Niko1221/Strata`.
+> Do **not** rely on the upstream Strata 0.2.5 product matrix below for SlenderEngine's current model families, CLI flags, vision architecture, or benchmarks!
+>
+> **Authoritative SlenderEngine references for AI agents:**
+> - **All 5 model families (+ Qwen3.8-Flash-Next), zero-config CLI, `--lora`, `--help-env` (`SLENDER_*`):** [MODELS_QUICKREF.md](MODELS_QUICKREF.md) & [README.md](../README.md)
+> - **In-process Vision (`libstrata_vision`, 0 MiB VRAM at rest, `--mmproj` / `--no-mmproj`, `InProcPictures` + `GENI`):** [VISION.md](VISION.md)
+> - **Hardware tiers (4 GB GTX 1650 → 4× GPU, RTX 20, V100 CUDA 12.8):** [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md) & [NVIDIA_V100.md](NVIDIA_V100.md)
+> - **Serving (`serve/server.py` port `8095` vs `slenderengine --serve`):** [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)
+> - **Current verified benchmarks & verification checklist:** [BENCHMARKS.md](BENCHMARKS.md)
+
+The legacy upstream Strata 0.2.5 reference below is kept only as historical context.
 
 ## Product facts and sources
 

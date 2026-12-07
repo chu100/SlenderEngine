@@ -1,19 +1,18 @@
-# Older GPUs (experimental)
+# Older GPUs (Pascal, Maxwell & Legacy AMD)
 
-This page is for people with an NVIDIA card older than the RTX 20 series, an older AMD card, or a Turing card they want to tune.
-For a normal install use the app installer for your hardware or the [Terminal](INSTALL.md#the-terminal). Pascal and Volta use the
-CUDA 12 engine package. The `--cuda`, `--gpus`, `START-HERE.bat` and `UPDATE.bat` examples below are
-[source-setup](SOURCE_INSTALL.md) options, not Terminal launch flags.
+This page covers **experimental** NVIDIA GPUs older than Volta (Pascal `sm_60`/`sm_61` and Maxwell `sm_52`) plus older AMD architectures (`gfx906`, `gfx101x`).
 
-Strata's supported cards are NVIDIA RTX 20 / 30 / 40 / 50 and the AMD cards in [AMD_HIP.md](AMD_HIP.md). The cards below run
-through opt-in, experimental paths that community members wrote and measured. The maintainers own one of these cards, a Tesla
-P100, and test on it. Every other path is compile-checked and unit-tested, and the ready-made engines and their output are
-unchanged. Numbers are the reporters' own, on one machine each, unless the text says the maintainers measured them.
+> [!NOTE]
+> **First-class hardware (not experimental):**
+> - **RTX 20-series & GTX 16xx (`sm_75`, including 4 GB GTX 1650):** First-class in SlenderEngine — build with `cmake --preset cuda-sm75` (see [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#rtx-20-series--gtx-16xx-sm_75-turing)).
+> - **Tesla V100 / Titan V (`sm_70`, Volta):** First-class in SlenderEngine — build with `cmake --preset cuda-sm70-volta` using **CUDA Toolkit 12.8** (`-DSTRATA_EXPERIMENTAL_SM60=ON` is no longer needed; see [NVIDIA_V100.md](NVIDIA_V100.md)).
+> - **Current benchmarks:** Legacy Strata 0.1.x Flash-Next numbers have been removed from this page. See [BENCHMARKS.md](BENCHMARKS.md) for current SlenderEngine measurements.
+> - **Environment variables:** Canonical prefix is `SLENDER_*` (run `slenderengine --help-env`); legacy `STRATA_*` names remain accepted transparently as aliases.
 
-> **On this page:** [Support matrix](#support-matrix) · [CUDA 12 engine](#nvidia-the-cuda-12-engine) ·
+> **On this page:** [Support matrix](#support-matrix) · [CUDA 12 builds](#nvidia-building-with-cuda-12) ·
 > [Tesla P100](#tesla-p100-sm_60) · [GP100 Q8_0 kernel](#pascal-gp100-a-q8_0-decode-kernel-opt-in) ·
 > [Tesla P40](#tesla-p40-sm_61-what-was-measured-and-changed) · [Turing switches](#quadro-rtx-8000-and-other-turing-cards) ·
-> [AMD](#amd-building-gfx906-and-gfx1012) · [History](#history--older-measurements)
+> [AMD](#amd-building-gfx906-and-gfx1012)
 
 ## Support matrix
 
@@ -21,127 +20,71 @@ unchanged. Numbers are the reporters' own, on one machine each, unless the text 
 
 | Cards | Compute capability | How it runs | What is different on it |
 | --- | --- | --- | --- |
-| Quadro M6000, GTX 900 series (Maxwell) | 5.2 | a source build with CUDA 12.x | Opt-in, one reporter, [below](#maxwell-sm_52). No native half-precision arithmetic. Not in the ready-made CUDA 12 engine |
-| Tesla P100 | 6.0 | the CUDA 12 engine | `__dp4a` emulated (bit-exact); BF16 projections through fp32; seven scheduling switches on by default ([below](#tesla-p100-sm_60)); opt-in `STRATA_Q8_SM60=1` ([below](#pascal-gp100-a-q8_0-decode-kernel-opt-in)) |
-| Tesla P40 / P4, GTX 10 series | 6.1 | the CUDA 12 engine | BF16 projections through fp32 (cuBLAS has no BF16 GEMM there); dense weights dequantized by a wide kernel; expert mode 8 and its own interleaved-matvec table; opt-in `STRATA_DENSE_F32=1` ([below](#tesla-p40-sm_61-what-was-measured-and-changed)) |
-| Tesla V100, Titan V | 7.0 | the CUDA 12 engine | BF16 projections on the FP16 tensor cores; prompt attention on `mma.m8n8k4`; a leaner attention kernel. See [NVIDIA_V100.md](NVIDIA_V100.md) |
-| RTX 20 (Turing) | 7.5 | **supported**, the ready-made engine | opt-in `STRATA_BF16_TC=1` runs the BF16 projections on the FP16 tensor cores |
+| Quadro M6000, GTX 900 series (Maxwell) | 5.2 | experimental source build with CUDA 12.x (`-DSTRATA_EXPERIMENTAL_SM60=ON`) | No native half-precision arithmetic. Community-tested only. |
+| Tesla P100 | 6.0 | experimental source build with CUDA 12.x (`-DSTRATA_EXPERIMENTAL_SM60=ON`) | `__dp4a` emulated (bit-exact); BF16 projections through fp32; seven scheduling switches on by default ([below](#tesla-p100-sm_60)); opt-in `SLENDER_Q8_SM60=1` ([below](#pascal-gp100-a-q8_0-decode-kernel-opt-in)) |
+| Tesla P40 / P4, GTX 10 series | 6.1 | experimental source build with CUDA 12.x (`-DSTRATA_EXPERIMENTAL_SM60=ON`) | BF16 projections through fp32 (cuBLAS has no BF16 GEMM there); dense weights dequantized by a wide kernel; expert mode 8 and its own interleaved-matvec table; opt-in `SLENDER_DENSE_F32=1` ([below](#tesla-p40-sm_61-what-was-measured-and-changed)) |
+| Tesla V100, Titan V (Volta) | 7.0 | **first-class** (`cmake --preset cuda-sm70-volta`, CUDA 12.8 required) | All 19 Volta optimizations default-ON (WMMA MoE/GDN, `mma.m8n8k4` QSA prompt attention, fused decode). See [NVIDIA_V100.md](NVIDIA_V100.md) |
+| RTX 20 & GTX 16xx (Turing) | 7.5 | **first-class** (`cmake --preset cuda-sm75`) | RTX 20 uses FP16 Tensor Cores; GTX 16xx (incl. 4 GB GTX 1650) auto-guards TC kernels and runs SIMT safely. See [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#rtx-20-series--gtx-16xx-sm_75-turing) |
 
-A card needs enough VRAM to be useful. 12 GB or more is recommended, as for every card. A 2 GB GT 1030 is compute capability 6.1
-too and cannot hold any of the model.
+SlenderEngine runs down to **4 GB VRAM / 16 GB RAM** via automatic `low_vram_profile` + lazy 16K host KV + DFlash2 Q4_0 (see [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#4-gb-vram--16-gb-ram-gtx-1650--rtx-3050-4-gb)); cards with 2 GB VRAM or less cannot hold a model.
 
 ### AMD
 
 | Cards | Architecture | How it runs |
 | --- | --- | --- |
-| RX 6800 / 6900 series | gfx1030 | setup (`--backend hip`), unvalidated. The #540 attention kernel is the default there (`STRATA_ATTN_PRE75=0` runs the standard kernel). See [AMD_HIP.md](AMD_HIP.md#rdna2-gfx1030) |
-| RX 6700 XT | gfx1031 | setup (`--backend hip`), unvalidated; used daily by its reporter on one card |
-| RX 5500 XT (RDNA1) | gfx1012 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1012` (HIP 5.7 or 7) |
-| RX 5700 XT (RDNA1) | gfx1010 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1010` on ROCm 7.14's `gfx101X-dgpu` wheels; needs `ROCR_VISIBLE_DEVICES=0` on a PC that also has an AMD iGPU |
-| RX 5700, 6 GB RX 5600 (RDNA1) | gfx1010 | as above; a 6 GB card leaves about 50 expert slots |
-| Radeon PRO V520 / Pro 5600M (RDNA1) | gfx1011 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1011`; builds with 0 errors, untested on hardware |
-| Instinct MI50 / MI60, Radeon VII | gfx906 (wave64) | built by hand: `-DSTRATA_HIP_GFX906=ON` |
+| RX 6600 / 6700 / 6800 / 6900 series (RDNA2) | `gfx1030` / `gfx1031` / `gfx1032` | `-DSTRATA_ENABLE_HIP=ON`. The #540 attention kernel is default (`SLENDER_ATTN_PRE75=0` runs the standard kernel). See [AMD_HIP.md](AMD_HIP.md) |
+| RX 5500 XT / 5600 / 5700 XT / PRO V520 (RDNA1) | `gfx1010` / `gfx1011` / `gfx1012` | built by hand: `-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx101x` |
+| Instinct MI50 / MI60, Radeon VII | `gfx906` (wave64) | built by hand: `-DSTRATA_HIP_GFX906=ON -DCMAKE_HIP_ARCHITECTURES=gfx906` |
 
-### Maxwell (sm_52)
+### Maxwell (`sm_52`)
 
-One reporter ran Strata v0.1.44.1 on two Quadro M6000 24 GB (Ubuntu, driver 580) with Qwen3.8-Flash-Next at IQ1 and saw about
-22 tokens a second. Nobody has checked the answer text on these cards yet, and Maxwell has no native half-precision arithmetic,
-so treat it as a test. The ready-made CUDA 12 engine holds no sm_52 code; build from source with a CUDA 12.x toolkit (CUDA 13
-cannot compile for Maxwell):
-
-```
-cmake -B build -G Ninja -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=52
-cmake --build build -j
-```
-
-CMake prints a warning for sm_52 and goes on. A release build still needs sm_75 or newer, and without `STRATA_EXPERIMENTAL_SM60=ON`
-the build stops as before. `setup.py` does not install an engine for a Maxwell card, because none of the ready-made engines holds
-code for it. On a PC with only Maxwell cards it lists the card as not supported, prints this recipe as a warning and stops. If you
-try the build, please post a short chat and one code answer from the card.
-
-## NVIDIA: the CUDA 12 engine
-
-CUDA 13 dropped Pascal and Volta and cannot compile for them. Setup therefore keeps a second engine, built with CUDA 12.9 and
-`-DSTRATA_EXPERIMENTAL_SM60=ON`, in its own folder (`engine-cuda12\`, beside `engine\`). One engine runs per model, so the
-choice is made per model, by the oldest card that model runs on:
-
-- Every card the model uses is RTX 20 or newer: the ready-made CUDA 13 engine.
-- A card is Pascal or Volta: the CUDA 12 engine. Setup says so (`CUDA 12: sm_70 is older than CUDA 13 supports ...`).
-
-Release builds deliver engine components through the signed feed (`strata update`). For a source checkout, `--build` compiles with
-a CUDA 12.x toolkit ([source installation](SOURCE_INSTALL.md)).
-
-### Opting in
-
-An older card is used only when you choose it. A PC with a newer card keeps recommending the newer one.
-
-| You | Setup |
-| --- | --- |
-| have only Pascal / Volta NVIDIA cards (and no AMD card it can use) | uses them, with the CUDA 12 engine |
-| name the card: `START-HERE.bat --setup --gpu 1`, or `--gpus 0,1` with a newer card | uses it; the model gets the CUDA 12 engine |
-| `--cuda 12` (or `STRATA_CUDA=12`) | the CUDA 12 engine for this model, on any card |
-| `--cuda 13` | the CUDA 13 engine even with an older card (a warning: it has no code for that card) |
-| `STRATA_EXPERIMENTAL_SM60=1` | the older cards are listed as usable |
-
-The choice is kept in the model's config (`"cuda": 12`). Starts and `UPDATE.bat` keep it, and other models keep their own engine.
-Setting the model up again chooses again (add `--cuda 12` to keep a forced choice). A Pascal or Volta card added to a model at a
-start (`--gpus`) moves that model to the CUDA 12 engine.
-
-`--cuda 12` is also the way to run Strata with an NVIDIA driver older than 580. The oldest driver the CUDA 12 engine runs on is the
-`min_driver` of its package (575.51 or newer at the moment, as in the Docker `cuda12` image, [DOCKER.md](DOCKER.md)). Setup reads it from
-the installed package or the signed update feed and says it in the "driver too old" stop; `strata update` enforces the same number. NVIDIA's
-own table lets CUDA 12 programs start on older drivers (525 on Linux, 527 on Windows), but the packages are built with CUDA 12.9 and were
-not tested on such drivers, so Strata does not promise that range.
-
-### Mixed cards
-
-A model that shares a V100 with an RTX 30 / 40 card runs both on the CUDA 12 engine (code for sm_60 to sm_89, plus PTX). An RTX
-50 card (sm_120) in a CUDA 12 engine is a warning, not a stop: engines built with 12.8 crashed on long prompts there (#220,
-#224). Keep the RTX 50 card on its own model (`--gpu N`), where it runs the CUDA 13 engine.
-
-An engine you build yourself with CUDA 12.8 for an RTX 50 / RTX PRO Blackwell card (compute capability 12.0) now starts with the batched PLE post-ops of the
-prompt path **off** and says so once (`STRATA_PLE_BATCH=1` turns them on anyway; CMake warns at configure time as before). That is the one place the
-default differs by toolkit: the same source built with CUDA 13.0 or newer (the released cuda13 engine) keeps them on, which is about 23% faster prompts, and no
-other card or toolkit changes. Use CUDA 13.0 or newer for an RTX 50 card.
-
-### Building it yourself
+Maxwell has no native half-precision arithmetic and is experimental. Build from source with a CUDA 12.x toolkit (CUDA 13 dropped Maxwell and Pascal):
 
 ```sh
-# Linux (Windows: the same with the toolkit's nvcc.exe)
-cmake -S . -B build-cuda12 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_EXPERIMENTAL_SM60=ON \
-      -DCMAKE_CUDA_ARCHITECTURES="61;70" -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=52
+cmake --build build --target strata -j
+```
+
+## NVIDIA: building with CUDA 12
+
+CUDA 13 dropped Maxwell (`sm_52`), Pascal (`sm_60`/`sm_61`), and Volta (`sm_70`).
+
+- For **Volta (`sm_70`)**, use `cmake --preset cuda-sm70-volta` with CUDA 12.8 ([NVIDIA_V100.md](NVIDIA_V100.md)).
+- For **Pascal (`sm_60`/`sm_61`)**, build from source with CUDA 12.x and `-DSTRATA_EXPERIMENTAL_SM60=ON`:
+
+```sh
+cmake -S . -B build-cuda12 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_EXPERIMENTAL_SM60=ON \
+      -DCMAKE_CUDA_ARCHITECTURES="60;61" -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc
 cmake --build build-cuda12 --target strata -j
 ```
 
-Setup does the same when it compiles: it looks for the newest CUDA 12.x toolkit. `STRATA_NVCC=<path to nvcc>` picks one. On
-glibc 2.43 use 12.8 ([TROUBLESHOOTING.md](TROUBLESHOOTING.md)). On GCC 12.3 with nvcc (openEuler 24.03, CUDA 12.8) one report
-needed `-D_BITS_OPT_RANDOM_H` added to the host flags (#1074, not reproduced here).
+### Mixed cards
 
-### What the flag changes
+Do not mix RTX 50 (`sm_120`, which requires CUDA 13.0+) with Pascal/Volta in a single CUDA 12 build — keep RTX 50 cards on a CUDA 13.0+ build (`cmake --preset cuda-sm120` or `cuda-native`).
 
-`-DSTRATA_EXPERIMENTAL_SM60=ON` lowers the runtime floor to compute capability 6.0 and compiles the older cards' code paths into
-that build only: the Volta prompt attention, the #540 attention kernel (used below sm_75), and the Pascal BF16 path. The
-ready-made CUDA 13 engine has none of them, so its kernels and output are unchanged.
+### What `-DSTRATA_EXPERIMENTAL_SM60=ON` changes
 
-The FP16 path for BF16 projections is in every build but runs by default only below sm_75. RTX 20 owners can try it with
-`STRATA_BF16_TC=1` (`=0` turns it off on a V100). It is not bitwise the same as cuBLAS's BF16 kernel, because FP16 tensor-core
-sums round differently.
+`-DSTRATA_EXPERIMENTAL_SM60=ON` lowers the CMake and runtime compute-capability floor to `sm_60` and compiles the Pascal (`sm_60`/`sm_61`) code paths (emulated `__dp4a`, Pascal BF16→FP32 path, optional GP100 kernels).
 
 ### Switches by card
 
+Canonical names use `SLENDER_*` (legacy `STRATA_*` aliases remain accepted transparently):
+
 | Variable | Card | Default | What it does |
 | --- | --- | --- | --- |
-| `STRATA_SM60_PERF=0` | P100 | set of 7 on | Turns off the seven scheduling switches below. |
-| `STRATA_Q8_SM60=1` | GP100 | off | Q8_0 dense projections and head on a GP100 kernel. |
-| `STRATA_IQ_STAGE_TABLES=1` | Pascal | off | IQ3_XXS / IQ3_S tables staged in shared memory (bitwise the same output). |
-| `STRATA_DEQUANT_WIDE=0` | sm_61 | on | Back to the old dequantization. |
-| `STRATA_SM61_TABLE=0` | sm_61 | on | Back to the CUDA expert layout and `native_mmvq`. |
-| `STRATA_DENSE_F32=1` | Pascal | off | Large dense GEMMs as `cublasSgemm`. |
-| `STRATA_BF16_TC=0\|1` | sm_7x | on below sm_75 | BF16 projections on the FP16 tensor cores. |
-| `STRATA_PROMPT_ATTN_OLD=1` | Volta | off | The decode kernel for prompts instead of the Volta kernel. |
-| `STRATA_ATTN_PRE75=0` | sm_70, gfx103x | on | Turns the #540 attention kernel off. `=1` turns it on for another wave32 AMD card. |
+| `SLENDER_SM60_PERF=0` | P100 | set of 7 on | Turns off the seven scheduling switches below. |
+| `SLENDER_Q8_SM60=1` | GP100 | off | Q8_0 dense projections and head on a GP100 kernel. |
+| `SLENDER_IQ_STAGE_TABLES=1` | Pascal | off | IQ3_XXS / IQ3_S tables staged in shared memory (bitwise the same output). |
+| `SLENDER_DEQUANT_WIDE=0` | `sm_61` | on | Back to the old dequantization. |
+| `SLENDER_SM61_TABLE=0` | `sm_61` | on | Back to the CUDA expert layout and `native_mmvq`. |
+| `SLENDER_DENSE_F32=1` | Pascal | off | Large dense GEMMs as `cublasSgemm`. |
+| `SLENDER_BF16_TC=0\|1` | `sm_7x` | on on `sm_70` | BF16 projections on FP16 tensor cores. |
+| `SLENDER_PROMPT_ATTN_OLD=1` | Volta | off | The decode kernel for prompts instead of the Volta kernel. |
+| `SLENDER_ATTN_PRE75=0` | `sm_70`, `gfx103x` | on | Turns the #540 attention kernel off. `=1` turns it on for another wave32 AMD card. |
 
-[NVIDIA_V100.md](NVIDIA_V100.md) has the V100 build, its switches and the parity test.
+[NVIDIA_V100.md](NVIDIA_V100.md) has the full V100 build and Volta default-ON stack.
 
 ## Tesla P100 (sm_60)
 
@@ -319,74 +262,6 @@ Setup does not build these. Build by hand and run `serve/server.py` with a confi
   packages) works: older hipBLAS is used through rocBLAS, legacy HIP names and the missing `__syncwarp` are version-gated, and
   RDNA1's missing signed dot4 uses llama.cpp's SDWA sequence (`-DSTRATA_GFX1012_PORTABLE_DOT=ON`: the portable one).
 
-## Reports welcome
+## Reports & Current Benchmarks
 
-These paths stay experimental until more people run them. A report with the card, the driver or ROCm version, the model and the
-engine log (`strata-<model>.log`) in an issue helps. [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md) has the format.
-
-## History / older measurements
-
-Dated numbers. Each row is one machine and one engine version, as labelled. They are not a promise for your card.
-
-**Community reports by card**
-
-| Card | Measured on | Result |
-| --- | --- | --- |
-| 2x Tesla P100 | IQ3_S, engine 0.1.39 ([report](../bench/results/2026-10-06-community-2x-p100/README.md), #1157) | prompt 526-532 tok/s; decode 28-32 tok/s at 128K prompt tokens; 3 of 3 needle checks at 122K |
-| PH402 (4 GP100 dies) | IQ3_XXS, engine 0.1.40.2 | decode 28.3 -> 38.9 tok/s with `STRATA_Q8_SM60=1` and a Q8_0 dense shard |
-| Tesla P40 | IQ3_S, engine 0.1.30 (#395) | prompt 217-374 tok/s; decode 30-33 tok/s |
-| Tesla P40 | IQ3_S, engine 0.1.43.1 with the sm_61 changes | prompt 255 tok/s at 565 tokens (was 205); decode 37-38 tok/s (was 34-35); with `STRATA_DENSE_F32=1` 464-474 tok/s at 7K tokens (was 360-432) |
-| V100-PCIE-32GB | UD-IQ4_XS (#600) | prompt 1,123-1,251 tok/s |
-| V100 32GB | IQ2_XS (#540) | prompt +22% |
-| RTX 2080 Ti | Q2_0 (#655) | prompt +15-18% with `STRATA_BF16_TC=1` |
-| RX 6900 XT | IQ3_S ([report](../bench/results/2026-10-04-rdna2-pre75-attention/README.md)) | prompts +4-6% alone, +7-12% with #835 |
-| RX 5500 XT, 8 GB | IQ3_S, 8K prompt (#442) | decode 15.3 tok/s |
-| RX 5700 XT, 8 GB | Coder IQ1_M, 32K context | prompt 115 / 144 / 149 tok/s and decode 18.0 / 20.3 / 23.3 tok/s at 4K / 16K / 30K; 6 of 6 needle checks; 607 of 12,288 experts in VRAM |
-| 2x MI50 | Coder IQ1_M, 128K context (#677) | decode 50.1 / 47.8 / 45.7 tok/s at 4K / 32K / 128K; prompt about 520 tok/s |
-
-**Tesla P100 default switch set.** Measured on: Tesla P100 16 GB, IQ3_XXS, default flags, engine 0.1.45.3, 8 interleaved pairs of
-fresh engines: decode 36.56 -> 41.76 tok/s (+14.2%, faster in 8 of 8 pairs), same number of expert-cache slots. The identity gate
-(10 prompts and 4K / 20K prompt dumps) is identical with the set on.
-
-**GP100 Q8_0 kernel.** Measured on: PH402 SKU 200 (two boards, four GP100 dies, 48 SMs and 32 GB HBM2 each), application clocks
-locked at 1050 MHz, Windows 11, driver 581.80 (TCC), CUDA 12.9, engine 0.1.40.2, Flash-Next IQ3_XXS, 32K, `--layer-split
-12,24,36 --prefill 2048`, greedy, 256 tokens, medians of 2-3 interleaved starts, decode tok/s.
-
-| | ~10.7K-token document | the same, cached | short reasoning | code | mean |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| GSQ-RCO shard, exact kernels | 28.8 | 29.4 | 28.4 | 26.8 | 28.3 |
-| Q8_0 dense shard, `STRATA_Q8_PACKED=1` | 27.5 | 31.0 | 34.4 | 31.8 | 31.1 |
-| Q8_0 dense shard, `STRATA_Q8_SM60=1` | 37.5 | 38.4 | 41.2 | 38.5 | 38.9 |
-
-GPU time per verify window: dense projections 19.2 -> 11.2 ms, head 4.25 -> 2.1 ms. Prompt reads are unchanged (437-438 tok/s at
-10.7K). Locking clocks at 1050 MHz took one case from 25.0 to 29.1 tok/s at 10.7K context.
-
-**Tesla P40 sm_61 kernels.** Measured on: one Tesla P40 24 GB in a 20-vCPU VM (Xeon E5-2695 v4, 98 GB RAM), CUDA 12.4 (cuBLAS
-12.4.5.8), IQ3_S with MTP (`--spec 4`), int8 KV, `--max-context 262144`, engine 0.1.43.1 ([report](../bench/results/2026-10-12-p40-sm61-kernels/README.md)).
-
-| Change | Result on the P40 |
-| --- | --- |
-| Wide dequantization | Q6_K 10240 x 2560: 7.2 -> 0.33 ms (10 -> 227 GB/s); Q4_K 5.2x, Q5_K 3.8x, IQ4_XS 3.6x |
-| Expert mode 8 | an 18-expert call at 2 tokens: IQ3_S 390 -> 255 us, IQ3_XXS 345 -> 252, IQ2_S 290 -> 238, IQ4_XS 328 -> 261 |
-| Interleaved matvec table | IQ4_XS 2560 x 10240 at 2 columns 112 -> 65 us; Q6_K 12288 x 2560 at 4 columns 189 -> 127 us |
-| `STRATA_DENSE_F32=1` | 8.4-9.8 TFLOPS at every size from 512 tokens; qkv at 7,041 tokens 85 -> 45 ms |
-
-Through the server, medians of 3 requests, two runs per build alternated, card at 65 C. By default: a 565-token prompt 203 / 205
--> 256 / 255 tok/s, decode 35.0 / 34.2 -> 38.2 / 37.2 tok/s. With `STRATA_DENSE_F32=1`: a 7,047-token prompt 430 / 364 -> 474 / 473
-tok/s. Of a 7K-token prompt, 36% is the dense projections' GEMMs, 28% the experts, 13% the hyper-connection read and 12%
-attention.
-
-**Quadro RTX 8000 (sm_75).** Measured on: one 48 GiB Quadro RTX 8000, 260 W limit, Xeon W-2295, CUDA 12.4, GCC 13, 2026-10-07,
-source build based on v0.1.40.3 with other local changes; IQ3_S with MTP (`--spec 4`), `--max-context 262144`, INT8 KV with
-`--kv-resident 32768`, `--pcie-frac 0.20`, `--expert-cache 19000`, `--prefill auto`, prompt cache and adaptive swaps off. Three
-seeded synthetic prompts per size, 128 output tokens, median engine-reported rates.
-
-| Switches | 537 tokens: prompt / decode tok/s | 4,057 tokens | 32,057 tokens |
-| --- | --- | --- | --- |
-| BF16_TC=0, SELECT_SIMT=0 | 493 / 86.8 | 1,055 / 79.9 | 1,135 / 70.6 |
-| BF16_TC=1, SELECT_SIMT=0 | 661 / 83.7 | 1,262 / 75.4 | 1,416 / 68.4 |
-| BF16_TC=1, SELECT_SIMT=1 | 679 / 87.1 | 1,290 / 78.2 | 1,501 / 71.6 |
-
-`SELECT_SIMT` added about 6% to the 32K prompt rate over BF16_TC alone. `--prefill auto:16384` gained about 0.6% at 32K for 3 GiB
-more prompt-cache loan, and `STRATA_PREFILL_CPU_SHARE=auto` gave no gain, so neither is recommended. All five basic arithmetic and
-JSON checks passed in each arm; that is a smoke check, not a quality study.
+For current SlenderEngine measured benchmarks across supported GPUs, see [BENCHMARKS.md](BENCHMARKS.md). Legacy upstream Strata 0.1.x Flash-Next tables previously listed here have been removed so they are not confused with current SlenderEngine performance.

@@ -20,9 +20,9 @@ A verdict means "passed this regression standard", not "proved that no quality w
 ## What is compared
 
 The reference (**R**) is the accepted setup exactly as the daily launcher runs it: the engine binary, the launcher's
-`STRATA_*` settings (read from the launcher file itself) and the server config's arguments. Every candidate is compared
+`SLENDER_*` / `STRATA_*` settings (read from the launcher file itself; `SLENDER_*` is canonical, `STRATA_*` accepted as alias) and the server config's arguments. Every candidate is compared
 with R position by position, on the same text, with full-vocabulary log probabilities (FP64, over the valid vocabulary).
-Tests use identical-output settings (`STRATA_IQ_MT_MIN=1`, no prompt CPU share, the adaptive tier frozen), so a repeat of R
+Tests use identical-output settings (`SLENDER_IQ_MT_MIN=1`, no prompt CPU share, the adaptive tier frozen), so a repeat of R
 (**R2**) must be byte-identical; if it is not, nothing is reproducible and the run fails.
 
 Two lanes, both required:

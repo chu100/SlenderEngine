@@ -2,7 +2,14 @@
 
 Complete copy-paste build, pack, and run recipes for every supported NVIDIA hardware tier (plus AMD ROCm/HIP pointers).
 
-All example configs referenced below are validated against `src/runtime/cli.cpp` and live in [`examples/`](../examples/). For Web UI & OpenAI API serving on port `8095`, see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md).
+All example configs referenced below are validated against `src/runtime/cli.cpp` and live in [`examples/`](../examples/). For all current verified measurements across tiers, see [BENCHMARKS.md](BENCHMARKS.md); for Web UI & OpenAI API serving on port `8095`, see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md).
+
+> [!TIP]
+> **Zero-Config Quick Invocation:** You don't need a config file to get started — run:
+> ```bash
+> slenderengine --serve -m <model.gguf> --draft <dflash2.pack> -c 262k
+> ```
+> SlenderEngine auto-sizes KV streaming, expert residency, `low_vram_profile`, and sibling `*mmproj*.gguf` in-process vision (`libstrata_vision`, 0 MiB VRAM at rest), printing a 1-line `slenderengine: auto: ...` startup summary. Add `--lora <file.gguf>[:scale]` to stack dense + 3D MoE GGUF LoRAs (0.00 ms overhead when unused), or run `slenderengine --help-env` for canonical `SLENDER_*` environment variables (`STRATA_*` accepted as alias).
 
 ---
 

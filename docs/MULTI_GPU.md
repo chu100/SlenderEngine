@@ -1,44 +1,31 @@
-# Strata on two or more GPUs (layer split)
+# SlenderEngine on Two or More GPUs (Layer Split & Tensor Parallel)
 
-This page is for people with two or more graphics cards of the same make in one PC. A layer split puts one model on
-several cards. NVIDIA is described here; AMD limits and measurements are in [AMD_HIP.md](AMD_HIP.md).
+This page documents multi-GPU **pipeline layer-split** execution (`--layer-split`, `--gpu 0,1[,2,3]`) across 2 or more NVIDIA or AMD GPUs.
+
+> [!NOTE]
+> - **Quick copy-paste 2× / 4× recipes & Tensor Parallel (TP2/TP4):** SlenderEngine supports **both** Pipeline Parallelism (`--layer-split`, documented below) and Tensor Parallelism (`src/split/`, see [SPLIT_ENGINE.md](SPLIT_ENGINE.md) and [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#multi-gpu-2x--4x)).
+> - **Current multi-GPU benchmarks:** Legacy Strata 0.1.x Flash-Next tables have been removed from this page. See [BENCHMARKS.md](BENCHMARKS.md) for verified 2× TP2, 4× TP4, and 4× PP4 Qwen4 measurements.
+> - **Environment variables:** Canonical prefix is `SLENDER_*` (run `slenderengine --help-env`); legacy `STRATA_*` names remain accepted transparently as aliases.
 
 > **On this page:** [Using it](#using-it) · [Main, Helper, Off](#main-helper-off) · [How the split works](#how-the-split-works) ·
 > [Tuning options](#tuning-options) · [Pipeline windows](#pipeline-windows) · [Two models on two cards](#two-models-on-two-cards) ·
-> [DeepSeek](#deepseek-v41-flash) · [Limits](#limits) · [History](#history--older-measurements)
+> [DeepSeek](#deepseek-v41-flash) · [Small cards](#small-cards-what-a-split-gives-up-when-it-is-short-of-memory) · [Limits](#limits)
 
 ## Using it
 
-**Desktop app:** choose Main, Helper or Off for each card. **Terminal:** run `strata launch` and use the Cards step, or name
-the cards:
+Pass `--gpu 0,1` (or `--gpu 0,1,2,3`) directly to `slenderengine` (or use `examples/config.qwen4-2gpu.json` / `examples/config.qwen4-4gpu.json`). SlenderEngine sets `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER=PCI_BUS_ID` internally before CUDA init and auto-detects P2P vs non-P2P pinned-host staging:
 
-```sh
-strata launch --gpu 0,1
-strata launch --gpu-roles 1=main,0=helper     # cards you do not name are Off
+```bash
+# 2x GPUs with auto layer split
+slenderengine --config examples/config.qwen4-2gpu.json --gpu 0,1 \
+  --pack pack/qwen4-q8 -m models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --mtp models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf
+
+# Explicit layer split (e.g. layers 0-19 on GPU 0, 20-39 on GPU 1)
+slenderengine --gpu 0,1 --layer-split 20 -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -c 131k
 ```
 
-Choose a model that fits the combined memory. A split can add capacity without adding speed.
-
-**Source checkout only:** `START-HERE.bat` and `./setup.sh` have their own card picker. Their flags are not `strata launch` flags:
-
-| Source setup flag | Meaning |
-| --- | --- |
-| `--gpus 0,2` | These cards together, numbered as `nvidia-smi` numbers them. Strata puts the faster card last. Remembered. |
-| `--gpus all` | Every card that can share the model. |
-| `--gpu 0` | One card (at a start: for that start only). |
-| `--layer-split auto` | The default. Or the first layer of each later card, for example `18` or `16,32`. |
-| `--gpu-roles 1=main,0=helper` | Roles, saved. |
-
-Or edit an existing run config (`strata-*.json`) and restart. Merge these fields into the config; this is not a complete config:
-
-```json
-{
-  "gpu": [0, 2],
-  "layer_split": "auto"
-}
-```
-
-Docker: `GPU_ROLES=1=main,0=helper` is passed as `--gpu-roles` ([DOCKER.md](DOCKER.md)).
+In `serve/server.py`, pass `--gpu 0,1` (or set `"gpu": [0, 1]` and `"layer_split": "auto"` in `server-*.json`). See [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#multi-gpu-2x--4x) for full 2×/4× presets.
 
 ## Main, Helper, Off
 
@@ -98,9 +85,7 @@ The layers are cut into contiguous ranges, one per card. The first card runs lay
 last card also runs the output head and the draft (MTP) layer. Each card keeps an expert cache for its own layers only, so two
 cards hold about twice the experts one card holds.
 
-This is pipeline parallelism, not tensor parallelism. A token crosses from one card to the next once per verify window (a few
-hundred KB through pinned RAM). No NVLink or peer-to-peer access is needed, cards on x4 or x1 slots work, and each card's PCIe
-share is probed on its own link. A `--pcie-frac` you give applies to every card and skips those probes.
+This section describes **pipeline parallelism** (`--layer-split`); for **tensor parallelism** (TP2/TP4), see [SPLIT_ENGINE.md](SPLIT_ENGINE.md). Under `--layer-split`, a token crosses from one card to the next once per verify window (a few hundred KB through pinned RAM). No NVLink or peer-to-peer access is needed, cards on x4 or x1 slots work, and each card's PCIe share is probed on its own link. A `--pcie-frac` you give applies to every card and skips those probes.
 
 **What each card holds**
 
@@ -144,16 +129,18 @@ restart. Defaults are off unless the table says otherwise.
 | Setting | What it does | Notes |
 | --- | --- | --- |
 | `"split_skip_if_fits": true` (flag `--split-skip-if-fits`) | Runs on the first card alone when it holds every profiled expert plus the context's KV, the draft layer and the reserve. Otherwise the split stays. | Opt-in. Needs `--layer-split auto`. |
-| `STRATA_SPLIT_OWN=1` or `auto` | Gives every card its own prompt buffers. `auto` does it only where the buffers are at most 12% of each card's VRAM. | Output differs from the default's (stable and coherent). |
-| `STRATA_PREFILL_HELP=1` | The idle card computes a share of the streamed experts of a one-chunk prompt. `STRATA_PREFILL_HELP_FRAC=f` fixes the share. | Helps prompts up to about 3.3K tokens on slow links only; not bit-identical; native packs on the MMQ prompt path only. |
-| `STRATA_SPLIT_MTP_BATCH=1` | The last card fills the draft layer's prompt K/V in batches, as on one card. | Needs a `--native` pack and a paged or ring draft K/V; says why once if it declines. |
-| `STRATA_STAGE_TRIM=1` | Each card loads only its own layers' dense weights (needs explicit `--layer-split K`, not `auto`). The freed VRAM goes to that card's expert cache. | Output can differ slightly. |
+| `SLENDER_SPLIT_OWN=1` or `auto` | Gives every card its own prompt buffers. `auto` does it only where the buffers are at most 12% of each card's VRAM. | Output differs from the default's (stable and coherent). |
+| `SLENDER_PREFILL_HELP=1` | The idle card computes a share of the streamed experts of a one-chunk prompt. `SLENDER_PREFILL_HELP_FRAC=f` fixes the share. | Helps prompts up to about 3.3K tokens on slow links only; not bit-identical; native packs on the MMQ prompt path only. |
+| `SLENDER_SPLIT_MTP_BATCH=1` | The last card fills the draft layer's prompt K/V in batches, as on one card. | Needs a `--native` pack and a paged or ring draft K/V; says why once if it declines. |
+| `SLENDER_STAGE_TRIM=1` | Each card loads only its own layers' dense weights (needs explicit `--layer-split K`, not `auto`). The freed VRAM goes to that card's expert cache. | Output can differ slightly. |
 | `--vram-reserve-later-mib N` | A separate VRAM reserve for the later cards (default: `--vram-reserve-mib`). Use it when the display sits on the last card. | `--vram-reserve-mib 300 --vram-reserve-later-mib 1800` gives the first card that VRAM. |
-| `--prefill-pipe R` (or `STRATA_PREFILL_PIPE=R`) | Reads each prompt in the chunk count with the least pipeline time for b/a = R tokens. `1` evens out today's chunk count. | Opt-in. `./setup.sh --calibrate` measures it per PC and writes it to the config. |
-| `STRATA_SPLIT_RING=N` | Sets the prompt path's streamed ring to N slots (`0`: the pinned-share rule). A split uses 96 when at least 75% of the (layer, expert) pairs sit in some card's cache. | The startup line `lend sizing: ...` shows the result. |
-| `STRATA_SPLIT_CHUNK16K=1` | Keeps the 16384-token auto chunk on AMD gfx12 splits (default 8192). | |
-| `STRATA_SPLIT_OVERLAP=1` | Overlapped hand-off between stages on different cards. | Helps AMD; no gain on NVIDIA. See [below](#overlapped-hand-off). |
+| `--prefill-pipe R` (or `SLENDER_PREFILL_PIPE=R`) | Reads each prompt in the chunk count with the least pipeline time for b/a = R tokens. `1` evens out today's chunk count. | Opt-in. |
+| `SLENDER_SPLIT_RING=N` | Sets the prompt path's streamed ring to N slots (`0`: the pinned-share rule). A split uses 96 when at least 75% of the (layer, expert) pairs sit in some card's cache. | The startup line `lend sizing: ...` shows the result. |
+| `SLENDER_SPLIT_CHUNK16K=1` | Keeps the 16384-token auto chunk on AMD gfx12 splits (default 8192). | |
+| `SLENDER_SPLIT_OVERLAP=1` | Overlapped hand-off between stages on different cards. | Helps AMD; no gain on NVIDIA. See [below](#overlapped-hand-off). |
 | `--split-device D1[,D2..]` | The later stages' devices (default: the next visible ones). `--layer-split K --split-device 0` runs both stages on one card; a bit-exact hand-off check, not a speed mode. | |
+
+*(Legacy `STRATA_*` env names remain accepted as backwards-compatible aliases.)*
 
 **The resident RAM mode works on a split.** `--resident-experts` (the low-RAM mode) leaves out of the RAM copy the experts any
 card's cache holds. An adaptive swap copies the evicted expert back into RAM from the card that owns its layer. A RAM budget
@@ -258,79 +245,6 @@ memory), and the last line shown is the engine's own reason.
 - For several conversations at once, `--batch N --batch-groups G --trim-stage-weights` pipelines them through the cards
   ([BATCHING.md](BATCHING.md)).
 
-## History / older measurements
+## Current Multi-GPU Benchmarks
 
-Dated numbers behind the settings above. Each row is one machine; none is a claim about yours.
-
-<a id="measured"></a>
-
-**Layer split, Coder model.** Measured on: RTX 5080 + RTX 3090, Ryzen 9 9950X3D, Coder, 32K context, engine 0.1.20-era
-(`bench/results/2026-09-29-layer-split/`).
-
-| Setup | Prompt 16K / 28K tok/s | Decode story / code tok/s |
-| --- | --- | --- |
-| 5080 alone | 1,726-2,017 / 1,970 | 83-87 / 88-105 |
-| 5080 + 3090, best split (K=26) | 2,039 / 2,357 | 84 / 110 |
-| 5080 + 3090, auto (K=22) | 2,037 / 2,073 | 80 / 109 |
-
-A third card (RTX 2080 Ti) made that pair slower: 68 / 90 tok/s decode.
-
-**Option measurements**
-
-| Setting | Measured on | Result |
-| --- | --- | --- |
-| Unequal pair, `auto` rule | 2x RTX A4000 made unequal, IQ3_XXS, 14.5K prompt, 5 interleaved pairs | prompt 945 -> 1,441 tok/s (+52%), decode 50.2 -> 65.9 (+31%) |
-| Unequal pair, hand sweep of `"layer_split"` | 4060 Ti 16 GB + 3060 12 GB, IQ3_S | K=12/18/24/28/32: 582 / 693 / 762 / 802 / 803 prompt tok/s; the old rule chose K=3: 452 |
-| x16 + x4 link scaling | 2x RTX 3090, x16 + x4 | K=31: 114-119 tok/s decode, K=27: 130-136 |
-| `split_skip_if_fits` | R9700 32 GB + RX 9070 XT, Coder | 4K prompts 1,244 -> 1,776 tok/s, decode ~51 -> ~60; 16K prompts ~5% slower |
-| `STRATA_SPLIT_OWN=1` | R9700 + RX 9070 XT | 2K prompts 1,450 and 16K 2,227 tok/s (default 1,265 and 1,950) |
-| `STRATA_PREFILL_HELP=1` | 2x RTX 3090, UD-Q4_K_XL, no P2P | prompt tok/s without / with: 1.1K 496 / 723, 2K 878 / 1,128, 3K 1,260 / 1,440; 4K and 8K unchanged |
-| `STRATA_PREFILL_HELP=1` | 2x R9700 (16 GB each), Q2_0, PCIe 4.0 x16 | 700 tokens 638 -> 672; 1.5K 839 -> 809; 3K 1,105 -> 929; slower from 1.5K, so it stays off |
-| `STRATA_SPLIT_MTP_BATCH=1` | 2x RTX 3080 20 GB, Xeon E5-2696 v4, UD-Q4_K_XL, `--layer-split 23` | prompt read +6.7% at 25K, +4.3% at 51K, +3.3% at 104K; decode not shown unchanged (about 3% lower, within restart noise) |
-| `STRATA_STAGE_TRIM=1` | 2x MI50 16 GB, Coder | experts in VRAM 8,819 -> 10,626; decode 39.2 -> 41.7 tok/s |
-| Prompt chunk on a split, AMD gfx12 | 2x / 3x / 4x R9700 | 16K prompt +36% / +45% / +53%; 32K +18% / +21% / +29%; 64K +4% / +12% / +17% |
-| `STRATA_SPLIT_OVERLAP=1` | 2x RX 7900 XTX, Swift 1.5 IQ3_XXS, 128K, median of 8 | code decode 53 -> 70.1 tok/s (one card ~70); prose 45 -> 55.9 (one card ~68) |
-| `STRATA_SPLIT_OVERLAP=1` | 2x RTX A4000, IQ3_XXS | +0.3% story, +2.1% code, -0.3% facts, inside the noise |
-| Two Tesla P40, layer split | community report, IQ2_XS (#1028), experimental | decode 19.6 tok/s on one card, 34.8 on both |
-
-**Resident RAM mode on a split.** Measured on: RTX 4060 Ti (layers 0-19) + RTX 5080 (20-47), i9-14900KF, 32 GB RAM, Windows 11,
-Swift 1.5 IQ3_XXS, 160K context, four greedy prompts at a time, decode tok/s.
-
-| Setup | First four prompts | After three more rounds |
-| --- | ---: | ---: |
-| 5080 alone, `--resident-experts` | 25 | 29 |
-| split, `--mmap-experts` | 32 | 64 |
-| split, `--resident-experts` (22 GiB locked in RAM) | 71 | 69 |
-
-**Prompt chunks for the pipeline (`--prefill-pipe`).** Prompt tok/s, fresh prompts, two interleaved rounds per row.
-
-| Prompt tokens | `--prefill auto` | `--prefill 2048` | `--prefill-pipe 1024` (chunk) |
-| ---: | ---: | ---: | ---: |
-| 2,013 | 180.9 | 181.4 | 228.0 (1024) |
-| 3,865 | 207.6 | 276.5 | 312.4 (1024) |
-| 10,041 | 261.1 | 433.0 | 432.6 (2048) |
-| 28,998 | 475.7 | 554.1 | 559.7 (3328) |
-
-Measured on: four GP100 dies (PH402 SKU 200), `--layer-split 12,24,36`, Flash-Next IQ3_XXS, 64K context. On 2x RTX 3090 Ti
-(Swift 1.5 IQ3_XXS, 1M context) calibration kept it off, and a fixed 1024 chunk read 19-24% slower there and 22-36% slower on
-2x RTX 4090 (community report).
-
-**Pipeline windows.** Decode tok/s.
-
-| Measured on | Result |
-| --- | --- |
-| 2 cards, R9700, code, serial loop -> draft layer on the first card | 103 -> 125 (+21%); 3 cards +19%, 4 cards +22% |
-| RTX 4060 Ti + RTX 5080, i9-14900KF, 32 GB, Swift 1.5 IQ3_XXS, 160K, greedy 500 tokens | mean 72.4 -> 84.0 (+16%): Python 90.4 -> 103.1, English prose 63.0 -> 71.1, copy-heavy edit 90.5 -> 117.9 |
-| 4x RX 7900 XT, Flash-Next GSQ-RCO IQ3_S, 262K, `--layer-split 12,24,36` | 4K 59.4 -> 67.6; 32K 51.8 -> 65.6 |
-
-**Several settings on one rig.** Measured on: 2x RTX 3090 (250 W, x16 + x4, no NVLink), Ryzen 7 9800X3D, 32 GB RAM, Flash-Next
-GSQ-RCO IQ3_S, `--resident-experts`, int8 KV, `--spec 4 --mtp`; decode is the mean of 1,500-token coding replies, prefill one
-cold 19.9K prompt; one run per arm (community report #1447, not repeated here).
-
-| Arm | Decode tok/s | Prefill tok/s |
-| --- | ---: | ---: |
-| setup defaults | 137.0 | 1,798 |
-| `--adapt-async 1` | 144.5 | 1,799 |
-| `--pipeline-windows 2` | 136.7 | 2,097 |
-| `STRATA_PF_FUSED=1` | 137.2 | 1,913 |
-| pipeline-windows 2 + async + lag 2 + rotate + pf_fused | 142.0 | 2,302 |
+Legacy upstream Strata 0.1.x Flash-Next layer-split tables previously listed here have been removed. For current verified SlenderEngine 2× TP2, 4× TP4, and 4× PP4 Qwen4 measurements, see [BENCHMARKS.md](BENCHMARKS.md).

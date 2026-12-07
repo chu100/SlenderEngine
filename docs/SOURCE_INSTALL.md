@@ -1,7 +1,9 @@
-# Install and build from a source checkout
+# Build from Source (SlenderEngine CMake Presets & Legacy Source Scripts)
 
-Use this guide to work on Strata's code or maintain a source-based installation. It is for developers.
-To just use Strata (version 0.2.5), install the [desktop app or the Terminal](INSTALL.md). Installed apps do not use `START-HERE.bat`.
+> [!IMPORTANT]
+> **Recommended SlenderEngine source build:** Use `CMakePresets.json` (`cmake --preset cuda-native && cmake --build --preset cuda-native --target strata`, or `cuda-sm70-volta` with CUDA 12.8 for Tesla V100, `cuda-sm75`, `cuda-sm86`, `cuda-sm89`, `cuda-sm120`, `win-msvc-cuda-*`) and run `python3 tools/slender_setup.py` — see **[README.md](../README.md#quick-start)** and **[HARDWARE_GUIDES.md](HARDWARE_GUIDES.md)**.
+>
+> The legacy upstream `START-HERE.bat` / `./setup.sh` scripts below are inherited from upstream `Niko1221/Strata`.
 
 The repository includes `START-HERE.bat`, `SETUP.bat`, `UPDATE.bat`, `setup.sh` and `update.sh`.
 Run them from a cloned or extracted **source folder**. They may install dependencies, prepare model files and

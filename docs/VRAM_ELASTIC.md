@@ -106,9 +106,12 @@ expert outside the cache), but I have not run a fault-injection test of these tw
 - `GET /v1/status` has a `vram` object with the last figures the engine reported (empty until the first successful
   call) and `elastic`.
 
-## The image encoder on demand
+## The image encoder on demand (legacy external subprocess note)
 
-On an NVIDIA card with one GPU the GPU picture reader is on demand **by default** (since 0.2.9): it is not started with the server or with a
+> [!NOTE]
+> For **Qwen4-35B-A3B** and **Gemma 4 26B-A4B**, SlenderEngine uses **in-process vision (`libstrata_vision`, 0 MiB VRAM at rest)** — weights stream layer-by-layer from pinned host RAM without reserving 2 GiB VRAM or needing `--vram-elastic`! See [VISION.md](VISION.md). The notes below apply only to legacy external `strata-vision` subprocess setups.
+
+On an NVIDIA card with one GPU the legacy external GPU picture reader is on demand **by default** (since 0.2.9): it is not started with the server or with a
 load, the first picture starts it (1.2-1.4 s on an RTX A6000, 1,342 MiB of VRAM), and `"elastic_idle_s"` (default 120) without a picture stops
 it, so between pictures it holds no VRAM. Its room comes from the reserve (`--vram-reserve-mib`; setup's 700 for a GPU reader becomes 2048, a
 number the person or the app chose is kept). A start that finds no room (the reserve used by another program, the card busy, the reader not

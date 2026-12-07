@@ -75,7 +75,7 @@ python3 tools/dflash2_pack.py --convert-selector in.pack out-selq4.pack
 
 | Flag | Values / Default | What It Does |
 |---|---|---|
-| `--draft` | `mtp` (default), `dflash2`, `auto` | Selects the drafter. `dflash2` loads only DFlash2 (saving ~0.9 GiB MTP VRAM); `auto` keeps both loaded in `--serve` mode. |
+| `--draft` | `mtp` (default), `dflash2`, `auto`, or `<path>` | Selects the drafter. Passing a `.pack` / `.gguf` path directly (e.g. `--draft pack/qwen4-dflash2-q4_0.pack`) is shorthand for `--draft dflash2 --draft-pack <path>` (saving ~0.9 GiB MTP VRAM); `auto` keeps both loaded in `--serve` mode. |
 | `--draft-pack` / `--draft-model` | `<path>` | Path to the DF2P `.pack` file (from `tools/dflash2_pack.py`), a DFlash2 `.gguf`, or a HuggingFace safetensors dir. |
 | `--draft-fallback` | `none` (default for `dflash2`), `mtp` | `none`: never load the MTP layer (error if DFlash2 fails). `mtp`: also load MTP as fallback. |
 | `--spec` | `N` (e.g. `4` on 4 GB, `6` on 8–16 GB) | Maximum verify window width (draft tokens proposed per round). |
@@ -88,20 +88,25 @@ python3 tools/dflash2_pack.py --convert-selector in.pack out-selq4.pack
 | `--mtp-draft-vocab` | `en` or `<file.bin>` | Prunes the draft head vocabulary (e.g. English subset `data/draft_vocab_en.bin`). |
 | `--spec-min-p` | `P` (typical `0.5`) | Confidence cutoff for MTP draft extension. |
 
-**Copy-paste Qwen4 + DFlash2 run:**
+**Copy-paste Qwen4 + DFlash2 run (zero-config shorthand):**
 
 ```bash
+# Zero-config serve worker (auto-sizes KV streaming, expert residency, and prefill)
+slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft pack/qwen4-dflash2-q4_0.pack -c 262k
+
+# Explicit CLI benchmark form
 slenderengine \
   --pack pack/qwen4-ud-q4km \
-  --model models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
-  --draft dflash2 \
-  --draft-pack pack/qwen4-dflash2-q4_0.pack \
+  -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --draft pack/qwen4-dflash2-q4_0.pack \
   --draft-fallback none \
   --spec 6 --draft-conf 0.5 \
   --kv int8 --resident-experts --ram-keep-gib 4 \
   --expert-profile data/expert-profile-qwen4-40x256.bin \
-  --ctx 32768 --bench-pp 512 --bench-tg 128
+  -c 32k --bench-pp 512 --bench-tg 128
 ```
+
+Run `slenderengine --help-env` to inspect canonical `SLENDER_DF2_*` tuning variables (e.g. `SLENDER_DF2_OVERLAP`, `SLENDER_DF2_CONF`, `SLENDER_DF2_SCREEN_VOCAB`; legacy `STRATA_DF2_*` aliases remain accepted).
 
 ### Gemma 4, Qwen3.6, Inkling-2 & MiniCPM-5 Speculative Flags
 
