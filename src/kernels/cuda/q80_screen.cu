@@ -11,6 +11,7 @@
 
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/platform/slender_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -24,7 +25,27 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int kTopPer = 8;   // candidates emitted per 32-row tile and column in Stage 1
+constexpr int kTopPer = 8;      // candidates emitted per 32-row tile and column in Stage 1
+constexpr int kS2Splits = 16;   // CTAs per column for parallel Stage 2 exact rescore (16 * ncols CTAs)
+
+inline size_t screen_cand_bytes(int64_t n_rows, int ncols) {
+    return (size_t) ((n_rows + 31) / 32) * (size_t) kTopPer * (size_t) ncols * sizeof(float2);
+}
+
+inline size_t screen_par_scratch_bytes(int ncols) {
+    // Per column: cand_ids[512] (2048 B) + cand_scores[512] (2048 B) + cand_count (padded to 64 B) = 4160 B.
+    return (size_t) ncols * ((size_t) kQ80ScreenMaxCand * sizeof(int32_t) +
+                             (size_t) kQ80ScreenMaxCand * sizeof(float) + 64u);
+}
+
+bool df2_screen_par_on() {
+    static const bool on = [] {
+        const char* e = slender::env_get("DF2_SCREEN_PAR");
+        if (e == nullptr) return true;
+        return !(e[0] == '0' || e[0] == 'f' || e[0] == 'F' || !slender::env_truthy(e));
+    }();
+    return on;
+}
 
 struct Q80B {
     __half d;
@@ -576,6 +597,214 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const uint8_t* __r
     }
 }
 
+struct SelectShared {
+    int hist[256];
+    unsigned long long want;
+    int cnt;
+    int need;
+};
+
+// ---- Parallel Stage 1B (dim3(ncols), 512 threads): exact 8-pass MSB-first 64-bit radix select per column,
+// emitting the exact top `k_cand` candidate row IDs into cand_ids[col * 512 + 0..n-1] and count into cand_counts[col].
+__global__ void __launch_bounds__(512) q80_screen_select_kernel(int n_rows, int64_t n_tiles,
+                                                                const float2* cand_all_, int k_cand,
+                                                                int32_t* cand_ids_, int32_t* cand_counts_) {
+    const float2* STRATA_PDL_RESTRICT cand_all = cand_all_;
+    int32_t* STRATA_PDL_RESTRICT cand_ids = cand_ids_;
+    int32_t* STRATA_PDL_RESTRICT cand_counts = cand_counts_;
+
+    __shared__ SelectShared f;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int col = (int) blockIdx.x;
+    const float2* cand = cand_all + (size_t) col * n_tiles * kTopPer;
+    int32_t* out_ids = cand_ids + (size_t) col * kQ80ScreenMaxCand;
+    const float ninf = __int_as_float(0xff800000);
+
+    pdl_wait();
+
+    if (tid == 0) f.cnt = 0;
+    __syncthreads();
+
+    const int nc = (int) (n_tiles * kTopPer);
+    const int last_rows = n_rows - (int) ((n_tiles - 1) * 32);
+    const int valid_total = (int) ((n_tiles - 1) * kTopPer) + (last_rows < kTopPer ? last_rows : kTopPer);
+
+    if (valid_total <= k_cand) {
+        for (int i = tid; i < nc; i += 512) {
+            const float2 c = ld_global(&cand[i]);
+            if (c.x > ninf) {
+                const int p = atomicAdd(&f.cnt, 1);
+                if (p < k_cand) out_ids[p] = __float_as_int(c.y);
+            }
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) {
+            f.want = 0ull;
+            f.need = k_cand;
+        }
+        unsigned long long mask = 0ull;
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            if (tid < 256) f.hist[tid] = 0;
+            __syncthreads();
+            const unsigned long long want = f.want;
+            for (int i = tid; i < nc; i += 512) {
+                const float2 c = ld_global(&cand[i]);
+                if (!(c.x > ninf)) continue;
+                const unsigned long long key = cand_key(c);
+                if ((key & mask) == want) atomicAdd(&f.hist[(int) ((key >> shift) & 255u)], 1);
+            }
+            __syncthreads();
+            if (warp == 0) {
+                int sum = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) sum += f.hist[255 - 8 * lane - j];
+                int incl = sum;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int v = __shfl_up_sync(0xffffffffu, incl, o);
+                    if (lane >= o) incl += v;
+                }
+                const int need = f.need;
+                const int excl = incl - sum;
+                if (excl < need && incl >= need) {
+                    int a = excl;
+                    int j = 0;
+                    for (; j < 7; ++j) {
+                        const int cj = f.hist[255 - 8 * lane - j];
+                        if (a + cj >= need) break;
+                        a += cj;
+                    }
+                    f.want = want | ((unsigned long long) (255 - 8 * lane - j) << shift);
+                    f.need = need - a;
+                }
+            }
+            mask |= 255ull << shift;
+            __syncthreads();
+        }
+        const unsigned long long kth = f.want;
+        if (tid == 0) f.cnt = 0;
+        __syncthreads();
+        for (int i = tid; i < nc; i += 512) {
+            const float2 c = ld_global(&cand[i]);
+            if (c.x > ninf && cand_key(c) >= kth) {
+                const int p = atomicAdd(&f.cnt, 1);
+                if (p < k_cand) out_ids[p] = __float_as_int(c.y);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        cand_counts[col] = f.cnt < k_cand ? f.cnt : k_cand;
+    }
+    pdl_trigger();
+}
+
+// ---- Parallel Stage 2 (dim3(kS2Splits, ncols), 512 threads = 16 warps): distributes exact Q8_0 / bitplane rescore
+// across 16 * ncols CTAs (48..128 CTAs across GPU SMs instead of 3..8).  Uses the exact same q80_row_dot_exact
+// inner loop -> 0-ULP bitwise identical scores, zero local arrays (STACK 0 / LOCAL 0).
+template <int N_IN, bool BP_INPLACE>
+__global__ void __launch_bounds__(512) q80_screen_rescore_kernel(const uint8_t* __restrict__ head_bytes, const Q81B* x_,
+                                                                 int64_t n_vocab, const int32_t* __restrict__ idx_map,
+                                                                 int mapped_head, const int32_t* cand_ids_,
+                                                                 const int32_t* cand_counts_, float* cand_scores_) {
+    constexpr int NB = N_IN / 32;
+    const Q81B* STRATA_PDL_RESTRICT x = x_;
+    const int32_t* STRATA_PDL_RESTRICT cand_ids = cand_ids_;
+    const int32_t* STRATA_PDL_RESTRICT cand_counts = cand_counts_;
+    float* STRATA_PDL_RESTRICT cand_scores = cand_scores_;
+
+    __shared__ __align__(16) int4 xe[NB * 4];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int split = (int) blockIdx.x;
+    const int col = (int) blockIdx.y;
+    const float ninf = __int_as_float(0xff800000);
+
+    pdl_wait();
+
+    const int n = cand_counts[col];
+    if (split * 16 >= n) {
+        pdl_trigger();
+        return;
+    }
+
+    const Q81B* xc = x + (size_t) col * NB;
+    for (int i = tid; i < NB * 4; i += 512) {
+        const Q81B* blk = xc + (i >> 2);
+        const int* q8 = reinterpret_cast<const int*>(blk->qs) + 2 * (i & 3);
+        const half2 ds_val = blk->ds;
+        xe[i] = make_int4(q8[0], q8[1], __float_as_int(__low2float(ds_val)), 0);
+    }
+    __syncthreads();
+
+    const int32_t* col_ids = cand_ids + (size_t) col * kQ80ScreenMaxCand;
+    float* col_scores = cand_scores + (size_t) col * kQ80ScreenMaxCand;
+
+    for (int c = split * 16 + warp; c < n; c += kS2Splits * 16) {
+        const int r = col_ids[c];
+        const int wr = (mapped_head && idx_map != nullptr) ? idx_map[r] : r;
+        float y = ninf;
+        if (wr >= 0 && (int64_t) wr < n_vocab) {
+            y = q80_row_dot_exact<NB, BP_INPLACE>(head_bytes, n_vocab, wr, xe, lane);
+        }
+        if (lane == 0) col_scores[c] = y;
+    }
+    pdl_trigger();
+}
+
+// ---- Parallel Stage 3 (dim3(ncols), 512 threads): exact rank-sort over all n <= 512 rescored candidates in L2/smem
+// (descending; ties to lower row index), emitting bitwise identical out_tok / out_val to q80_screen_topk_kernel.
+__global__ void __launch_bounds__(512) q80_screen_finalize_kernel(const int32_t* cand_ids_, const float* cand_scores_,
+                                                                  const int32_t* cand_counts_, int k,
+                                                                  const int32_t* __restrict__ idx_map, float* out_val_,
+                                                                  int32_t* out_tok_) {
+    const int32_t* STRATA_PDL_RESTRICT cand_ids = cand_ids_;
+    const float* STRATA_PDL_RESTRICT cand_scores = cand_scores_;
+    const int32_t* STRATA_PDL_RESTRICT cand_counts = cand_counts_;
+    float* STRATA_PDL_RESTRICT out_val = out_val_;
+    int32_t* STRATA_PDL_RESTRICT out_tok = out_tok_;
+
+    __shared__ int32_t s_list[kQ80ScreenMaxCand];
+    __shared__ float s_ex[kQ80ScreenMaxCand];
+
+    const int tid = threadIdx.x;
+    const int col = (int) blockIdx.x;
+    const float ninf = __int_as_float(0xff800000);
+
+    pdl_wait();
+
+    const int n = cand_counts[col];
+    const int32_t* col_ids = cand_ids + (size_t) col * kQ80ScreenMaxCand;
+    const float* col_scores = cand_scores + (size_t) col * kQ80ScreenMaxCand;
+    if (tid < n) {
+        s_list[tid] = col_ids[tid];
+        s_ex[tid] = col_scores[tid];
+    }
+    __syncthreads();
+
+    if (tid < n) {
+        const float v = s_ex[tid];
+        const int r = s_list[tid];
+        int rank = 0;
+        for (int j = 0; j < n; ++j) rank += (s_ex[j] > v || (s_ex[j] == v && s_list[j] < r)) ? 1 : 0;
+        if (rank < k) {
+            out_tok[(size_t) col * k + rank] = idx_map ? idx_map[r] : r;
+            if (out_val) out_val[(size_t) col * k + rank] = v;
+        }
+    }
+    for (int j = n + tid; j < k; j += 512) {
+        out_tok[(size_t) col * k + j] = 0;
+        if (out_val) out_val[(size_t) col * k + j] = ninf;
+    }
+}
+
 void check_cuda(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -606,6 +835,25 @@ void launch_score_cols(const uint4* wq, const uint32_t* sc, const Q81B* x, int n
     }
 }
 
+template <int N_IN, bool BP_INPLACE>
+void launch_topk_stage2(const uint8_t* hb, const Q81B* x, int n_rows, int64_t tiles, int64_t n_vocab,
+                        const float2* cand, int ncols, int k, int kc, const int32_t* idx_map, int mh,
+                        int32_t* cand_ids, float* cand_scores, int32_t* cand_counts, float* out_val, int32_t* out_tok,
+                        cudaStream_t s) {
+    if (df2_screen_par_on()) {
+        launch_pdl(q80_screen_select_kernel, dim3((unsigned) ncols), dim3(512), 0, s,
+                   n_rows, tiles, cand, kc, cand_ids, cand_counts);
+        launch_pdl(q80_screen_rescore_kernel<N_IN, BP_INPLACE>, dim3((unsigned) kS2Splits, (unsigned) ncols), dim3(512), 0, s,
+                   hb, x, n_vocab, idx_map, mh, (const int32_t*) cand_ids, (const int32_t*) cand_counts, cand_scores);
+        launch_pdl(q80_screen_finalize_kernel, dim3((unsigned) ncols), dim3(512), 0, s,
+                   (const int32_t*) cand_ids, (const float*) cand_scores, (const int32_t*) cand_counts,
+                   k, idx_map, out_val, out_tok);
+    } else {
+        launch_pdl(q80_screen_topk_kernel<N_IN, BP_INPLACE>, dim3((unsigned) ncols), dim3(512), 0, s,
+                   hb, x, n_rows, tiles, n_vocab, cand, k, kc, idx_map, mh, out_val, out_tok);
+    }
+}
+
 }  // namespace
 
 bool q80_screen_supported(int n_in) noexcept { return n_in == 2048 || n_in == 2560; }
@@ -617,7 +865,7 @@ size_t q80_screen_bytes(int n_in, int64_t n_rows) {
 
 size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols) {
     if (n_rows <= 0 || ncols <= 0) return 0;
-    return (size_t) screen_tiles(n_rows) * (size_t) kTopPer * (size_t) ncols * sizeof(float2);
+    return screen_cand_bytes(n_rows, ncols) + screen_par_scratch_bytes(ncols);
 }
 
 void q80_screen_pack_mapped(const void* head_weights, const int32_t* idx_map, int64_t row0, int64_t n_pack,
@@ -670,26 +918,31 @@ void q80_screen_topk_mapped(const void* screen, const void* head_weights, const 
     const uint32_t* sc = screen_scales_u32(screen, n_rows, n_in);
     const Q81B* x = static_cast<const Q81B*>(x_q8_1);
     const uint8_t* hb = static_cast<const uint8_t*>(head_weights);
-    float2* cand = static_cast<float2*>(scratch);
+    uint8_t* scr_u8 = static_cast<uint8_t*>(scratch);
+    float2* cand = reinterpret_cast<float2*>(scr_u8);
+    const size_t cand_off = screen_cand_bytes(n_rows, ncols);
+    int32_t* cand_ids = reinterpret_cast<int32_t*>(scr_u8 + cand_off);
+    float* cand_scores = reinterpret_cast<float*>(scr_u8 + cand_off + (size_t) ncols * kQ80ScreenMaxCand * sizeof(int32_t));
+    int32_t* cand_counts = reinterpret_cast<int32_t*>(scr_u8 + cand_off + (size_t) ncols * kQ80ScreenMaxCand * (sizeof(int32_t) + sizeof(float)));
     const int mh = mapped_head ? 1 : 0;
 
     if (n_in == 2048) {
         launch_score_cols<2048>(wq, sc, x, ncols, (int) n_rows, tiles, idx_map, cand, s);
         if (bp_inplace) {
-            launch_pdl(q80_screen_topk_kernel<2048, true>, dim3((unsigned) ncols), dim3(512), 0, s, hb, x,
-                       (int) n_rows, tiles, n_vocab, (const float2*) cand, k, kc, idx_map, mh, out_val, out_tok);
+            launch_topk_stage2<2048, true>(hb, x, (int) n_rows, tiles, n_vocab, (const float2*) cand, ncols, k, kc,
+                                           idx_map, mh, cand_ids, cand_scores, cand_counts, out_val, out_tok, s);
         } else {
-            launch_pdl(q80_screen_topk_kernel<2048, false>, dim3((unsigned) ncols), dim3(512), 0, s, hb, x,
-                       (int) n_rows, tiles, n_vocab, (const float2*) cand, k, kc, idx_map, mh, out_val, out_tok);
+            launch_topk_stage2<2048, false>(hb, x, (int) n_rows, tiles, n_vocab, (const float2*) cand, ncols, k, kc,
+                                            idx_map, mh, cand_ids, cand_scores, cand_counts, out_val, out_tok, s);
         }
     } else {
         launch_score_cols<2560>(wq, sc, x, ncols, (int) n_rows, tiles, idx_map, cand, s);
         if (bp_inplace) {
-            launch_pdl(q80_screen_topk_kernel<2560, true>, dim3((unsigned) ncols), dim3(512), 0, s, hb, x,
-                       (int) n_rows, tiles, n_vocab, (const float2*) cand, k, kc, idx_map, mh, out_val, out_tok);
+            launch_topk_stage2<2560, true>(hb, x, (int) n_rows, tiles, n_vocab, (const float2*) cand, ncols, k, kc,
+                                           idx_map, mh, cand_ids, cand_scores, cand_counts, out_val, out_tok, s);
         } else {
-            launch_pdl(q80_screen_topk_kernel<2560, false>, dim3((unsigned) ncols), dim3(512), 0, s, hb, x,
-                       (int) n_rows, tiles, n_vocab, (const float2*) cand, k, kc, idx_map, mh, out_val, out_tok);
+            launch_topk_stage2<2560, false>(hb, x, (int) n_rows, tiles, n_vocab, (const float2*) cand, ncols, k, kc,
+                                            idx_map, mh, cand_ids, cand_scores, cand_counts, out_val, out_tok, s);
         }
     }
     check_cuda("topk");

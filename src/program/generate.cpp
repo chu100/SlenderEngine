@@ -4434,23 +4434,35 @@ int main(int argc, char** argv) {
 #endif
     // FP16 idx_pooled: halves QSA pooled indexer VRAM (320 -> 160 MiB at 262K) and halves decode QSA indexer bandwidth.
     // Default ON when total VRAM <= 6 GiB, or (total VRAM <= 12.5 GiB || low_vram_profile) at max_context >= 131072;
-    // STRATA_IDX_FP16=0 opts out. Keep RoPE in VRAM on > 6 GiB cards (only host-offload RoPE when <= 6 GiB / low_vram).
+    // STRATA_IDX_FP16=0 opts out. Host-offload RoPE cos/sin tables (UVA pinned float32, 0-ULP identical, L2-cached,
+    // saves 64 MiB VRAM at 262K) under the same <= 6 GiB / long-context <= 12.5 GiB gate; STRATA_ROPE_ON_HOST=0 opts out.
     {
-        const char* idx_env = std::getenv("STRATA_IDX_FP16");
-        constexpr uint64_t kIdxFp16LongCtxMaxVram = (uint64_t) (12.5 * 1073741824.0);
+        const char* idx_env = slender::env_get("IDX_FP16");
+        constexpr uint64_t kLongCtxMaxVram = (uint64_t) (12.5 * 1073741824.0);
+        const bool long_ctx_tight = o.max_context >= 131072 &&
+                                    (low_vram_profile ||
+                                     (init_vram_total > 0 && init_vram_total <= kLongCtxMaxVram));
         const bool idx_fp16 = (idx_env != nullptr && idx_env[0] != '\0')
                                   ? (std::atoi(idx_env) != 0)
-                                  : ((init_vram_total > 0 && init_vram_total <= (6ull << 30)) ||
-                                     (o.max_context >= 131072 &&
-                                      (low_vram_profile ||
-                                       (init_vram_total > 0 && init_vram_total <= kIdxFp16LongCtxMaxVram))));
+                                  : ((init_vram_total > 0 && init_vram_total <= (6ull << 30)) || long_ctx_tight);
         strata::core::qsa_set_idx_fp16(idx_fp16);
-        strata::core::qsa_set_rope_on_host(
-            low_vram_profile || (init_vram_total > 0 && init_vram_total <= (6ull << 30)));
+        const char* rope_env = slender::env_get("ROPE_ON_HOST");
+        const bool rope_on_host = (rope_env != nullptr && rope_env[0] != '\0')
+                                      ? (std::atoi(rope_env) != 0)
+                                      : (low_vram_profile ||
+                                         (init_vram_total > 0 && init_vram_total <= (6ull << 30)) ||
+                                         long_ctx_tight);
+        strata::core::qsa_set_rope_on_host(rope_on_host);
         if (idx_fp16) {
             std::fprintf(stderr, "strata generate: QSA idx_pooled FP16 ON (-50%% indexer VRAM, -160 MiB at 262K; "
                                  "STRATA_IDX_FP16=0 opts out)\n");
         }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        if (rope_on_host && o.max_context >= 65536) {
+            std::fprintf(stderr, "strata generate: QSA RoPE table on pinned host RAM ON (-64 MiB VRAM at 262K, "
+                                 "0-ULP identical; STRATA_ROPE_ON_HOST=0 opts out)\n");
+        }
+#endif
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     const bool no_remote_ec = o.expert_cache_remote[0] <= 0 && o.expert_cache_remote[1] <= 0 &&
@@ -4573,18 +4585,17 @@ int main(int argc, char** argv) {
     {   // --host-core / STRATA_HOST_CORE, before the pool and the session pin any thread
         std::string hc = o.host_core;
         if (hc.empty())
-            if (const char* e = std::getenv("STRATA_HOST_CORE")) hc = e;
+            if (const char* e = slender::env_get("HOST_CORE")) hc = e;
         if (hc == "last") strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Last);
         else if (hc == "sibling") strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Sibling);
 #if defined(_WIN32)
         else if (hc.empty()) {
-            // On Windows desktop hybrid CPUs (>= 6 P-cores) and non-hybrid CPUs (>= 4 physical cores), place the
-            // spinning doorbell host thread on the last P-core/core instead of CPU 0 so WDDM GPU MSI-X interrupts
-            // & DPCs on CPU 0 do not preempt it.
+            // On Windows desktop Intel hybrid CPUs (>= 6 P-cores), place the spinning doorbell host thread on the
+            // last P-core instead of CPU 0 so WDDM GPU MSI-X interrupts & DPCs on CPU 0 do not preempt it.
+            // Keep default HostCore::First on non-hybrid CPUs so worker 0 avoids CPU 0 and dual-CCD Ryzen stays local.
             const strata::kernels::cpu::CpuTopology htopo =
                 strata::kernels::cpu::detect_cpu_topology(false, strata::kernels::cpu::PoolAffinity::All);
-            if ((htopo.is_hybrid && strata::kernels::cpu::hybrid_prefer_p_cores(htopo.p_cores, htopo.e_cores)) ||
-                (!htopo.is_hybrid && htopo.p_cores >= 4))
+            if (htopo.is_hybrid && strata::kernels::cpu::hybrid_prefer_p_cores(htopo.p_cores, htopo.e_cores))
                 strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Last);
         }
 #endif
@@ -9435,15 +9446,17 @@ int main(int argc, char** argv) {
                 o.vram_reserve_mib = kWddmAutoReserveMib;
             }
 #elif defined(_WIN32) && !defined(STRATA_GPU_METAL)
-            // Wave 6 W6-B: Windows WDDM CUDA: STRATA_WINDOW_GRAPH_CAP=4 + kWddmGraphHeadroom=256 MiB +
-            // kLateAllocMib=256 MiB already protect the DXGI local VRAM budget (>420 MiB free headroom),
-            // so 800 MiB (was 1280 MiB) reclaims ~480 MiB of expert cache VRAM safely. User --vram-reserve-mib
-            // or STRATA_WDDM_RESERVE_MIB overrides it.
-            const int kWddmCudaReserveMib = low_vram_profile ? 220 : 800;
-            const char* wr_env = std::getenv("STRATA_WDDM_RESERVE_MIB");
+            // Windows WDDM CUDA: STRATA_WINDOW_GRAPH_CAP=4 + DFlash2 Windows <=4 graph cap +
+            // kWddmGraphHeadroom=256 MiB + kLateAllocMib=256 MiB already protect the DXGI local VRAM budget.
+            // On >= 10 GiB GPUs (>= 9.5 GiB reported), 640 MiB (was 800 MiB) reclaims 160 MiB (+~90 expert slots)
+            // while keeping ~400-550 MiB free DXGI headroom; keep 800 MiB on < 10 GiB (8 GB) cards.
+            // User --vram-reserve-mib or STRATA_WDDM_RESERVE_MIB overrides it.
+            const bool gpu_ge_10gib = init_vram_total >= (uint64_t) (9.5 * 1073741824.0);
+            const int kWddmCudaReserveMib = low_vram_profile ? 220 : (gpu_ge_10gib ? 640 : 800);
+            const char* wr_env = slender::env_get("WDDM_RESERVE_MIB");
             const bool wr_given = wr_env != nullptr && wr_env[0] != '\0';
             const int wddm_reserve = wr_given ? (std::max)(0, std::atoi(wr_env)) : kWddmCudaReserveMib;
-            if (wr_given || (low_vram_profile && o.vram_reserve_mib > wddm_reserve) || (!low_vram_profile && o.vram_reserve_mib < wddm_reserve)) {
+            if (wr_given || o.vram_reserve_mib != wddm_reserve) {
                 std::fprintf(stderr, "strata generate: expert cache auto: Windows CUDA keeps %d MiB free "
                                      "(was %d MiB) to stay inside WDDM local VRAM budget during graph capture; "
                                      "--vram-reserve-mib N or STRATA_WDDM_RESERVE_MIB sets it\n",
@@ -12014,13 +12027,22 @@ int main(int argc, char** argv) {
                          o.resident_budget > 0 ? "A larger --resident-budget-gib (the lend region comes after the ranked experts), or a smaller --prefill,"
                                                : "A smaller --prefill, or auto,");
         if (resident_ok) {
-            // --adapt-async: twice the exchange buffers - the second half bounces the copies in whose source is not
-            // page-locked (an asynchronous copy instead of the driver's staged, synchronous one). Cap at 32 slots on
-            // <= 36 GiB RAM hosts (-260 MiB pinned RAM) vs 96 on larger hosts.
+            // --adapt-async: when 100% of non-GPU experts live in the page-locked RAM complement, async copy-in
+            // reads resident_blob() directly with 0 bounce buffers. That allows raising the 24..36 GiB RAM cap
+            // from 32 -> 96 (~166 MiB vs 111 MiB with 2x32, 3x faster warm-up), while keeping 32 on < 24 GiB RAM
+            // hosts (e.g. 16 GB machines) or when bounce buffers are still needed for pageable/file-backed sources.
             const uint64_t host_ram = strata::platform::total_physical_memory();
-            const int64_t exch_cap = (host_ram > 0 && host_ram <= (36ull << 30)) ? int64_t{32} : int64_t{96};
+            const bool comp_no_bounce = src.complement_pinned() && src.complement_full() &&
+                                        src.pinned_bytes() >= src.resident_bytes();
+            const int64_t exch_cap = (host_ram > 0 && host_ram < (24ull << 30))
+                                         ? int64_t{32}
+                                         : (host_ram > 0 && host_ram <= (36ull << 30) && !comp_no_bounce)
+                                               ? int64_t{32}
+                                               : int64_t{96};
             const int64_t exch_n = (std::min)((int64_t) o.adapt_swaps, exch_cap);
-            if (o.adapt_async && !src.reserve_exchanges(2 * exch_n, err, exch_n))
+            const int64_t async_n = comp_no_bounce ? exch_n : 2 * exch_n;
+            const int64_t async_bounce = comp_no_bounce ? 0 : exch_n;
+            if (o.adapt_async && !src.reserve_exchanges(async_n, err, async_bounce))
                 adapt_async_off(err.c_str());
             // pageable buffers would make every copy of a round synchronous (the driver stages them): that is the
             // blocking tier's cost, so the asynchronous tier is not worth running - said, and the blocking tier stays
@@ -15722,14 +15744,22 @@ int main(int argc, char** argv) {
             adapt_prev_cpu = drive.d.multi_entries;
             adapt_prev_off = drive.d.offload_entries;
             if (dh + dm >= 64) adapt_recent_hr = (double) dh / (double) (dh + dm);
-            const bool burst = (adapt_rounds_seen < 24) || (dh + dm >= 64 && adapt_recent_hr < 0.65);
+            const bool burst = (adapt_rounds_seen < 24) || (dh + dm >= 64 && adapt_recent_hr < 0.70);
             ++adapt_rounds_seen;
             return burst;
         };
         auto adapt_eff_every = [&](int64_t rnds) -> int {
-            if (!o.adapt_every_given && o.expert_profile.empty() && o.adapt_every > 2 &&
-                (adapt_rounds_seen < 24 || adapt_recent_hr < 0.65))
-                return 2;
+            if (!o.adapt_every_given && o.adapt_every > 2) {
+                const bool no_prof_warm = o.expert_profile.empty() && adapt_rounds_seen < 24;
+                const int64_t cur_dh = drive.d.cache_hits - adapt_prev_hits;
+                const int64_t cur_dm = (drive.d.multi_entries - adapt_prev_cpu) +
+                                       (drive.d.offload_entries - adapt_prev_off);
+                const double live_hr = (cur_dh + cur_dm >= 64)
+                                           ? (double) cur_dh / (double) (cur_dh + cur_dm)
+                                           : adapt_recent_hr;
+                if (no_prof_warm || live_hr < 0.70 || adapt_recent_hr < 0.70)
+                    return 2;
+            }
             return o.adapt_iv(rnds);
         };
         static const bool cross_layer_adapt = [] {
@@ -15740,9 +15770,11 @@ int main(int argc, char** argv) {
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             const bool cold_burst = adapt_sample_cold_burst();
-            const float cand_floor = std::max(1.0f, 0.55f * win_tok_ema);
-            const float eff_min_gain = o.adapt_min_gain * std::max(0.5f, win_tok_ema / 2.5f);
-            const int eff_swaps = cold_burst ? std::max(o.adapt_swaps, 256) : o.adapt_swaps;
+            // Clamp win_tok_ema scaling so wide speculative windows (e.g. DFlash2 --spec 4/8) do not starve adaptation.
+            const float eff_tok = (std::min)(win_tok_ema, cold_burst ? 2.5f : 3.125f);
+            const float cand_floor = (std::max)(1.0f, 0.55f * eff_tok);
+            const float eff_min_gain = o.adapt_min_gain * (std::max)(0.5f, eff_tok / 2.5f);
+            const int eff_swaps = cold_burst ? (std::max)(o.adapt_swaps, 256) : o.adapt_swaps;
             if (remote_opt && !remote_opt->adapt(drive.d.usage, host_res, pending, eff_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out, out_layer; };
             struct Entry { float u; int32_t rank, layer, e; };
@@ -16155,8 +16187,15 @@ int main(int argc, char** argv) {
         const bool a_arena = srcp == &arena_src;
         // as the blocking tier's exchange buffers; the arena has none, so its rounds are as large as the blocking tier's
         const uint64_t a_host_ram = strata::platform::total_physical_memory();
-        const int64_t a_exch_cap = (a_host_ram > 0 && a_host_ram <= (36ull << 30)) ? int64_t{32} : int64_t{96};
+        const bool a_no_bounce = !a_arena && src.complement_ready() && src.complement_pinned() &&
+                                 src.complement_full() && src.pinned_bytes() >= src.resident_bytes();
+        const int64_t a_exch_cap = (a_host_ram > 0 && a_host_ram < (24ull << 30))
+                                       ? int64_t{32}
+                                       : (a_host_ram > 0 && a_host_ram <= (36ull << 30) && !a_no_bounce)
+                                             ? int64_t{32}
+                                             : int64_t{96};
         const int64_t a_cap = a_arena ? (int64_t) o.adapt_swaps : (std::min)((int64_t) o.adapt_swaps, a_exch_cap);
+        const int64_t a_need_exch = a_no_bounce ? a_cap : 2 * a_cap;
         const auto a_env = [](const char* name, int def) {
             const char* v = std::getenv(name);
             return v != nullptr && *v != 0 ? std::atoi(v) : def;
@@ -16176,7 +16215,7 @@ int main(int argc, char** argv) {
         // session's measurement turns the asynchronous tier on (asw_*, in the decode loop)
         const bool a_self = o.adapt_async_self && !o.adapt_async && a_arena && !drive.d.usage.empty();
         if ((o.adapt_async || a_self) && !drive.d.usage.empty() &&
-            ((src.complement_ready() && src.exchange_capacity() >= 2 * a_cap) || a_arena)) {
+            ((src.complement_ready() && src.exchange_capacity() >= a_need_exch) || a_arena)) {
             ahomes.push_back({&xcache, adapt_stream, adapt_ev, 0, false});
             for (auto& st : stages) ahomes.push_back({&st->cache, st->adapt_stream, st->adapt_ev, st->dev, false});
             if (o.adapt_async) {
@@ -16394,6 +16433,12 @@ int main(int argc, char** argv) {
             if (src.pinned(w.layer, w.in))
                 if (const uint8_t* b = src.resident_blob(w.layer, w.in)) return b;
             // pageable, or not in the RAM copy: through a bounce buffer (an async copy)
+            if (a_no_bounce) {
+                std::fprintf(stderr, "strata serve: adaptive tier: layer %d expert %d missing from pinned complement\n",
+                             (int) w.layer, (int) w.in);
+                a_err = true;
+                return nullptr;
+            }
             uint8_t* bb = src.exchange_buffer(a_cap + w.j);
             if (bb == nullptr || !src.copy_blob(w.layer, w.in, bb)) {
                 std::fprintf(stderr, "strata serve: adaptive tier: layer %d expert %d could not be read\n", (int) w.layer,
@@ -16502,9 +16547,15 @@ int main(int argc, char** argv) {
                     {
                         const AtT at{at_snap};
                         const bool cold_burst = adapt_sample_cold_burst();
-                        a_cand_floor = std::max(1.0f, 0.55f * win_tok_ema);
-                        a_eff_min_gain = o.adapt_min_gain * std::max(0.5f, win_tok_ema / 2.5f);
-                        a_eff_cap = (a_arena && cold_burst) ? std::max<int64_t>(a_cap, 256) : a_cap;
+                        // Clamp win_tok_ema scaling so wide speculative windows (e.g. DFlash2 --spec 4/8) do not starve adaptation.
+                        const float a_eff_tok = (std::min)(win_tok_ema, cold_burst ? 2.5f : 3.125f);
+                        a_cand_floor = (std::max)(1.0f, 0.55f * a_eff_tok);
+                        a_eff_min_gain = o.adapt_min_gain * (std::max)(0.5f, a_eff_tok / 2.5f);
+                        const int64_t a_exch_lim = a_no_bounce ? src.exchange_capacity() : (src.exchange_capacity() / 2);
+                        a_eff_cap = cold_burst
+                                        ? (a_arena ? (std::max<int64_t>)(a_cap, 256)
+                                                   : (std::min)(a_exch_lim, (std::max<int64_t>)(a_cap, a_exch_cap)))
+                                        : a_cap;
                         a_usage = drive.d.usage;
                         a_res = host_res;
                         if (drive.d.slru_enabled()) {
@@ -24450,7 +24501,7 @@ int main(int argc, char** argv) {
                         strata::kernels::res_patch(d_res, res_pairs, (int) n, cs);
                         r = cudaGetLastError();
                     } else {
-                        r = res_put(d_res);
+                        r = res_put(d_res, cs);
                     }
                     if (r != cudaSuccess) {
                         e = std::string("the residency table update failed: ") + cudaGetErrorString(r);
@@ -24507,7 +24558,8 @@ int main(int argc, char** argv) {
             }
             pending.clear();
             pending_age = 0;
-            if (d_res != nullptr && res_put(d_res) == cudaSuccess) {   // the whole table: the hook has nothing left
+            // Ordered on ver.stream() (matching --serve res_upload_async): avoids legacy stream-0 WDDM pipeline drain.
+            if (d_res != nullptr && res_put(d_res, ver.stream()) == cudaSuccess) {   // the whole table: the hook has nothing left
                 drive.d.res_dirty = false;
                 drive.d.res_dirty_idx.clear();
             }
@@ -24515,9 +24567,9 @@ int main(int argc, char** argv) {
         // Plan v0.3 P6: the VRAM tier follows the conversation.  Window-normalized candidate floor and gain threshold,
         // cold-start burst swaps, profile-rank victim tie-breaking, and cross-layer size-class pooling (when not in
         // complement RAM exchange mode).
-        float win_tok_ema = std::max(1.0f, (float) std::max(1, o.spec));
+        float win_tok_ema = (std::max)(1.0f, (float) (std::max)(1, o.spec));
         auto note_win_tokens = [&](int n_tok) {
-            win_tok_ema = 0.85f * win_tok_ema + 0.15f * (float) std::max(1, n_tok);
+            win_tok_ema = 0.85f * win_tok_ema + 0.15f * (float) (std::max)(1, n_tok);
         };
         int64_t adapt_rounds_seen = 0;
         int64_t adapt_prev_hits = drive.d.cache_hits;
@@ -24525,9 +24577,17 @@ int main(int argc, char** argv) {
         int64_t adapt_prev_off = drive.d.offload_entries;
         double adapt_recent_hr = 1.0;
         auto adapt_eff_every = [&](int64_t rnds) -> int {
-            if (!o.adapt_every_given && o.expert_profile.empty() && o.adapt_every > 2 &&
-                (adapt_rounds_seen < 24 || adapt_recent_hr < 0.65))
-                return 2;
+            if (!o.adapt_every_given && o.adapt_every > 2) {
+                const bool no_prof_warm = o.expert_profile.empty() && adapt_rounds_seen < 24;
+                const int64_t cur_dh = drive.d.cache_hits - adapt_prev_hits;
+                const int64_t cur_dm = (drive.d.multi_entries - adapt_prev_cpu) +
+                                       (drive.d.offload_entries - adapt_prev_off);
+                const double live_hr = (cur_dh + cur_dm >= 64)
+                                           ? (double) cur_dh / (double) (cur_dh + cur_dm)
+                                           : adapt_recent_hr;
+                if (no_prof_warm || live_hr < 0.70 || adapt_recent_hr < 0.70)
+                    return 2;
+            }
             return o.adapt_iv(rnds);
         };
         static const bool cross_layer_adapt = [] {
@@ -24554,11 +24614,13 @@ int main(int argc, char** argv) {
             adapt_prev_cpu = drive.d.multi_entries;
             adapt_prev_off = drive.d.offload_entries;
             if (dh + dm >= 64) adapt_recent_hr = (double) dh / (double) (dh + dm);
-            const bool cold_burst = (adapt_rounds_seen < 24) || (dh + dm >= 64 && adapt_recent_hr < 0.65);
+            const bool cold_burst = (adapt_rounds_seen < 24) || (dh + dm >= 64 && adapt_recent_hr < 0.70);
             ++adapt_rounds_seen;
-            const float cand_floor = std::max(1.0f, 0.55f * win_tok_ema);
-            const float eff_min_gain = o.adapt_min_gain * std::max(0.5f, win_tok_ema / 2.5f);
-            const int eff_swaps = cold_burst ? std::max(o.adapt_swaps, 256) : o.adapt_swaps;
+            // Clamp win_tok_ema scaling so wide speculative windows (e.g. DFlash2 --spec 4/8) do not starve adaptation.
+            const float eff_tok = (std::min)(win_tok_ema, cold_burst ? 2.5f : 3.125f);
+            const float cand_floor = (std::max)(1.0f, 0.55f * eff_tok);
+            const float eff_min_gain = o.adapt_min_gain * (std::max)(0.5f, eff_tok / 2.5f);
+            const int eff_swaps = cold_burst ? (std::max)(o.adapt_swaps, 256) : o.adapt_swaps;
             struct Swap { float gain; int32_t layer, in, out, out_layer; };
             struct Entry { float u; int32_t rank, layer, e; };
             std::vector<Swap> swaps;
@@ -24927,6 +24989,7 @@ int main(int argc, char** argv) {
             return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
+        std::unique_ptr<JobThread> adapt_sync_job;   // persistent worker for blocking adapt rounds (matches --serve)
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
@@ -25161,15 +25224,29 @@ int main(int argc, char** argv) {
                     if (f) std::fclose(f);
                 }
             }
-            // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the
-            // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
-            std::thread adapt_thr;
+            // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on a persistent JobThread
+            // while the GPU commits and drafts (matching --serve); RAII guard guarantees completion on every exit path.
+            bool adapt_launched = false;
             bool adapt_ok = true;
-            if (!drive.d.usage.empty() && ((rounds + 1) % adapt_eff_every(rounds)) == 0)
-                adapt_thr = std::thread([&] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
+            auto wait_adapt_sync = [&]() {
+                if (adapt_launched) {
+                    adapt_sync_job->wait();
+                    adapt_launched = false;
+                }
+            };
+            struct AdaptSyncGuard {
+                std::unique_ptr<JobThread>& jt;
+                bool& live;
+                ~AdaptSyncGuard() { if (live && jt) { jt->wait(); live = false; } }
+            } adapt_sync_guard{adapt_sync_job, adapt_launched};
+            if (!drive.d.usage.empty() && ((rounds + 1) % adapt_eff_every(rounds)) == 0) {
+                if (!adapt_sync_job) adapt_sync_job = std::make_unique<JobThread>();
+                adapt_sync_job->post([&] { adapt_ok = adapt(); });
+                adapt_launched = true;
+            }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
             if (!ver.commit(a + 1, err)) {
-                if (adapt_thr.joinable()) adapt_thr.join();
+                wait_adapt_sync();
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
@@ -25188,14 +25265,14 @@ int main(int argc, char** argv) {
                 if (!follow.empty()) { follow_differ += fdiff[(size_t) i]; ++follow_emitted; }
             }
             if (eos) {
-                if (adapt_thr.joinable()) adapt_thr.join();
+                wait_adapt_sync();
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
             generation = {};
             const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
             const bool drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
-            if (adapt_thr.joinable()) adapt_thr.join();
+            wait_adapt_sync();
             if (!adapt_ok) return 1;
             if (!drafted) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());

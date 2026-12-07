@@ -595,7 +595,7 @@ namespace {
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
 bool g_idx_fp16 = false;
-int g_rope_on_host_override = -1;   // -1 = auto (<= 6 GiB VRAM), 0 = keep in VRAM, 1 = host-offload when idx_fp16 && >= 64K
+int g_rope_on_host_override = -1;   // -1 = auto (<= 6 GiB VRAM, or <= 12.5 GiB at >= 131072 cells), 0 = VRAM, 1 = host-offload when >= 64K
 // Queue 6 Item 6.14: Unified Shared Paged INT8 KV Pool (kv_mode == 3, strictly --kv int8 floor).
 SharedKvPool* g_shared_kv_pool = nullptr;
 
@@ -985,13 +985,14 @@ void qsa_set_rope_on_host(bool enabled) { g_rope_on_host_override = enabled ? 1 
 
 static bool qsa_rope_on_host(int64_t max_cells) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    if (!g_idx_fp16 || max_cells < 65536) return false;
-    if (const char* v = std::getenv("STRATA_ROPE_ON_HOST"); v != nullptr && v[0] != '\0')
+    if (max_cells < 65536) return false;
+    if (const char* v = slender::env_get("ROPE_ON_HOST"); v != nullptr && v[0] != '\0')
         return std::atoi(v) != 0;
     if (g_rope_on_host_override >= 0) return g_rope_on_host_override != 0;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
-        return total_b <= (6ull << 30);
+        constexpr uint64_t kLongCtxMaxVram = (uint64_t) (12.5 * 1073741824.0);
+        return total_b <= (6ull << 30) || (max_cells >= 131072 && total_b <= kLongCtxMaxVram);
     }
     (void) cudaGetLastError();
     return false;

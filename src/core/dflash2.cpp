@@ -908,7 +908,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const size_t dyn_stride = (size_t) (4 * (N_ / group_));
     const size_t part_floats = kernels::df2_attention_part_floats(NH_, NKV_, HD_);
     bool ok = dev(&d_meta_, 32) && dev(&d_meta_ctx_, 32) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) &&
-              dev(&xqp_, max_in * kRows + 4096) && dev(&xdp_, (max_in / 32) * kRows + 64) &&
+              dev(&xqp_, max_in * kRows + (size_t) N_ + 4096) && dev(&xdp_, (max_in / 32) * kRows + (size_t) (N_ / 32) + 64) &&
               dev(&xqc_, max_in * kRows + 4096) && dev(&xdc_, (max_in / 32) * kRows + 64) &&
               dev(&rt_ctx_, 2 * B * (size_t) HD_) && dev(&rope_inv_, (size_t) (HD_ / 2)) &&
               dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
@@ -948,8 +948,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
     cudaMemset(tag_, 0xff, (size_t) kRing * 8);   // -1: no slot holds a context row yet
     for (int64_t& t : slot_pos_) t = -1;
     init_ring_log();
-    cudaMemset(xqp_, 0, max_in * kRows + 4096);
-    cudaMemset(xdp_, 0, ((max_in / 32) * kRows + 64) * 4);
+    cudaMemset(xqp_, 0, max_in * kRows + (size_t) N_ + 4096);
+    cudaMemset(xdp_, 0, ((max_in / 32) * kRows + (size_t) (N_ / 32) + 64) * 4);
     cudaMemset(xqc_, 0, max_in * kRows + 4096);
     cudaMemset(xdc_, 0, ((max_in / 32) * kRows + 64) * 4);
     for (int l = 0; l < L_; ++l) { cudaMemset(kring_[l], 0, kv_ring_bytes); cudaMemset(vring_[l], 0, kv_ring_bytes); }
@@ -1438,15 +1438,18 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + dyn_half, dyn_stride, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
         }
-        native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
-        df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);   // and the selector projection's
-        const bool hs_fork = hs_fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
+        // Layer L_-1's df2_conv_rms_quant already quantized all B=8 rows of fn_ into planar xqp_ / xdp_ via the exact
+        // same quant_block() math as df2_quant_rows, so rows 1..ndraft_ are ready at xqp_ + N_, xdp_ + (N_ / 32).
+        const uint8_t* xqp_draft = xqp_ + (size_t) N_;
+        const float* xdp_draft = xdp_ + (size_t) (N_ / 32);
+        const bool hs_fork = hs_fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside quant, head, top-k
         if (hs_fork) {
             cudaEventRecord(ev_hs_[0], cs);
             cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
-            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs2_, xqp_, xdp_);
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs2_, xqp_draft, xdp_draft);
             cudaEventRecord(ev_hs_[1], cs2_);
         }
+        native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
         if (!skip_part("head")) {
             const bool bp = head_bp_inplace();
             if (screen_ != nullptr) {
@@ -1469,7 +1472,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             }
         }
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
-        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_, xdp_);
+        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_draft, xdp_draft);
         stamp("gemm:candidate_selector.hidden_projection");
         df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
                    reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, ndraft_, d_meta_ + 16, out_tok_,
@@ -1683,12 +1686,14 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     for (int i = 0; i < 8; ++i) h_meta_[i] = i;
     for (int i = 0; i < 8; ++i) h_meta_ctx_[i] = i;
     h_meta_ctx_[18] = epoch_;
-    for (int n = 1; n <= kRows; ++n)
-        if (!capture(n, taps, err)) return false;
+    const int cap_n = (std::min)((int) kRows, ndraft_ + 1);
     if (overlap_on() && !blob_shared_) {
         if (!capture(0, taps, err)) return false;
-        for (int n = 1; n <= kRows; ++n)
+        for (int n = 1; n <= cap_n; ++n)
             if (!capture_context(n, taps, err)) return false;
+    } else {
+        for (int n = 1; n <= cap_n; ++n)
+            if (!capture(n, taps, err)) return false;
     }
     graph_taps_ = taps;
     last_blob_ = blob_;
@@ -2301,7 +2306,8 @@ bool Dflash2Drafter::overlap_on() {
 #else
     static const bool on = [] {
         const char* e = slender::env_get("DF2_OVERLAP");
-        return !(e != nullptr && (e[0] == '0' || e[0] == 'f' || e[0] == 'F'));
+        if (e == nullptr) return true;
+        return !(e[0] == '0' || e[0] == 'f' || e[0] == 'F' || !slender::env_truthy(e));
     }();
     return on;
 #endif

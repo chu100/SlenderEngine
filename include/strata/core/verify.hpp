@@ -778,6 +778,7 @@ private:
     int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
+    bool early_flag_ok_ = false;                                  // true when publish_plan may raise h_flag_ alongside h_flagA_ (all VRAM+PCIe, zero CPU misses)
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
@@ -806,9 +807,11 @@ private:
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses
     static constexpr int64_t kStagingBlobsBase = 8;
+    static constexpr int64_t kStagingBlobsSpec = 12;              // DFlash2 / spec T=5..8: +4 blobs (+7..9 MiB) removes 8-blob PCIe cap
     static constexpr int64_t kStagingBlobsWide = 16;
-    int64_t staging_blobs_ = kStagingBlobsBase;                   // 16 when max_t > 8 and VRAM > 6 GiB (STRATA_STAGING_BLOBS=0 -> 8)
+    int64_t staging_blobs_ = kStagingBlobsBase;                   // 12 for max_t 5..8, 16 for max_t > 8 (VRAM > 6 GiB; STRATA_STAGING_BLOBS=0 -> 8)
     static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (strides over all PCIe groups)
+    static constexpr int64_t kPcieGroupRowsWide = 8;              // 8 concurrent PCIe expert rows when staging_blobs_ >= 8
     uint8_t* hit_xq_ = nullptr;
     uint8_t* nat_xq_ = nullptr;   // plan v0.3 P6: q8_1 activations for a native pack's grouped experts
     float* nat_xr_ = nullptr;     // APR: the Hadamard-rotated expert input (the shared expert and the CPU keep xm); nullptr

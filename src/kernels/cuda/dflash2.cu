@@ -760,38 +760,30 @@ __global__ void __launch_bounds__(128) attn_part_256_kernel(const float* __restr
         }
         fetch(k0, vreg, vring, vblk);
         __syncthreads();
-        if (tid < 64) {   // S tile: 2 queries x 2 keys per thread
-            const int qg = tid >> 3, kg = tid & 7;
-            float acc[2][2];
-#pragma unroll
-            for (int i = 0; i < 2; ++i)
-#pragma unroll
-                for (int j = 0; j < 2; ++j) acc[i][j] = 0.0f;
+        {   // S tile: all 128 threads, 2 queries x 1 key per thread (identical per-(qi,t) d-order -> 0-ULP exact)
+            const int qg = tid >> 4, t = tid & 15;
+            float acc[2] = {0.0f, 0.0f};
 #pragma unroll 4
             for (int d = 0; d < ((variant & 1) ? 0 : HD256); d += 4) {
-                float4 qv[2], kv[2];
+                float4 qv[2];
 #pragma unroll
                 for (int i = 0; i < 2; ++i) qv[i] = *reinterpret_cast<const float4*>(&Qs[(qg * 2 + i) * AS256 + d]);
-#pragma unroll
-                for (int j = 0; j < 2; ++j) kv[j] = *reinterpret_cast<const float4*>(&Ks[(kg * 2 + j) * AS256 + d]);
+                const float4 kv = *reinterpret_cast<const float4*>(&Ks[t * AS256 + d]);
 #pragma unroll
                 for (int i = 0; i < 2; ++i)
-#pragma unroll
-                    for (int j = 0; j < 2; ++j)
-                        acc[i][j] += qv[i].x * kv[j].x + qv[i].y * kv[j].y + qv[i].z * kv[j].z + qv[i].w * kv[j].w;
+                    acc[i] += qv[i].x * kv.x + qv[i].y * kv.y + qv[i].z * kv.z + qv[i].w * kv.w;
+            }
+            const int k = k0 + t, row = qg;
+            bool ok = k < nkeys;
+            if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];
+            if constexpr (CAUSAL) {
+                if (ok && k >= nctx) ok = (k - nctx) <= row;
             }
 #pragma unroll
-            for (int i = 0; i < 2; ++i)
-#pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const int qi = qg * 2 + i, t = kg * 2 + j, k = k0 + t, row = qi >> 1;
-                    bool ok = k < nkeys;
-                    if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];
-                    if constexpr (CAUSAL) {
-                        if (ok && k >= nctx) ok = (k - nctx) <= row;
-                    }
-                    Sc[qi * 17 + t] = ok ? acc[i][j] : -INFINITY;
-                }
+            for (int i = 0; i < 2; ++i) {
+                const int qi = qg * 2 + i;
+                Sc[qi * 17 + t] = ok ? acc[i] : -INFINITY;
+            }
         }
         __syncthreads();
         {   // online softmax: 16 queries, 8 lanes per query, 2 keys per lane

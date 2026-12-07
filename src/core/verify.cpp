@@ -644,6 +644,19 @@ int gpu_hit_plan_mode() {
 #endif
 }
 
+bool df2_overlap_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || !defined(CUDART_VERSION) || CUDART_VERSION < 11010
+    return false;
+#else
+    static const bool on = [] {
+        const char* e = slender::env_get("DF2_OVERLAP");
+        if (e == nullptr) return true;
+        return !(e[0] == '0' || e[0] == 'f' || e[0] == 'F' || !slender::env_truthy(e));
+    }();
+    return on;
+#endif
+}
+
 // Queue 9.6 (STRATA_GPU_HIT_OVERLAP, default ON = 1 on CUDA): 3-way per-layer concurrency combining GPU-side resident
 // hit planning on `cs_` (gp_mid) with host plan wait + narrow-grid PCIe blob staging on `pcie_cs_` (gp_hi), while
 // the CPU pool computes CPU misses concurrently.  =0 disables for A/B.
@@ -1689,7 +1702,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
         tap_on_ = true;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-        if (lb_ == 0 && le_ == g.n_layers && !tap_layers_.empty() && df_taps_ev_ == nullptr) {
+        if (df2_overlap_on() && lb_ == 0 && le_ == g.n_layers && !tap_layers_.empty() && df_taps_ev_ == nullptr) {
             if (cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming) != cudaSuccess) {
                 (void) cudaGetLastError();
                 df_taps_ev_ = nullptr;
@@ -1708,15 +1721,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         bal_ok_.assign((size_t) g.n_layers * 2, 0);
         bal_->on = true;
     }
-    // Dynamic PCIe staging capacity: 16 blobs when max_t > 8 and VRAM > 6 GiB (eliminating CPU spill on C=4/C=8
-    // batch misses for +16..32 MiB VRAM), 8 on solo / <= 6 GiB cards. STRATA_STAGING_BLOBS=0 reverts to 8.
+    // Dynamic PCIe staging capacity: 16 blobs when max_t > 8, 12 blobs when max_t in 5..8 (DFlash2 --spec 5..8,
+    // +7..9 MiB VRAM removing the 8-blob PCIe cap) on cards with VRAM > 6 GiB; 8 on max_t <= 4 / <= 6 GiB cards.
+    // STRATA_STAGING_BLOBS=0 reverts to 8.
     {
         int64_t sb = kStagingBlobsBase;
-        if (max_t > 8) {
+        if (max_t >= 5) {
             size_t free_b = 0, total_b = 0;
             const bool got_mem = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
             if (!got_mem) (void) cudaGetLastError();
-            if (!got_mem || total_b > (size_t(6) << 30)) sb = kStagingBlobsWide;
+            if (!got_mem || total_b > (size_t(6) << 30))
+                sb = (max_t > 8) ? kStagingBlobsWide : kStagingBlobsSpec;
         }
         if (const char* v = std::getenv("STRATA_STAGING_BLOBS")) {
             const int req = std::atoi(v);
@@ -2145,7 +2160,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     // External graph event fired once all DFlash2 tap rows in tap_dev_ are finalized, enabling
     // Dflash2Drafter::commit_after() to overlap context ingest with remaining tail layers + LM head.
-    const bool want_taps_ev = (df_taps_event() != nullptr && !batch_rec_ && cs == cs_ && tap_on_ && !tap_layers_.empty());
+    // Gated on df2_overlap_on() so SLENDER_DF2_OVERLAP=0 cleanly disables BOTH Part A (draft stream
+    // overlap) and Part B (no cudaEventRecordExternal node embedded in solo verify graphs).
+    const bool want_taps_ev =
+        (df2_overlap_on() && df_taps_event() != nullptr && !batch_rec_ && cs == cs_ && tap_on_ && !tap_layers_.empty());
     int64_t max_tap_l = -1;
     if (want_taps_ev) {
         for (int tl : tap_layers_) {
@@ -2214,7 +2232,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool dres_coherent = hits_.d_res != nullptr && hits_.cache_base != nullptr && hits_.blob > 0 &&
                                !always_publish_ && adapt_gate_ == nullptr && !foresight_slots_on() &&
                                !adapt_evict_sync_disabled() && slot_off_ready;
-    const int narrow_blocks = std::clamp(sm_count_ > 0 ? sm_count_ / 2 : 16, 8, 32);
+    const int narrow_blocks = std::clamp(sm_count_ > 0 ? sm_count_ / 4 : 16, 8, 16);
     const int zd_env = zero_doorbell_mode();
     const bool zd_eligible = zd_env != 0 && !adapt_fetch_ && dres_coherent && d_host_ptrs_ != nullptr &&
                              d_host_ptrs_count_ >= g.n_layers * g.n_expert &&
@@ -3283,12 +3301,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                       attn_ + t * NH * HD, 1, cs);
                     }
                 } else if (batch_rec_) {   // each row selects and attends over its own slot's K/V
-                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    static const bool qsa_resolve_overlap = [] {
+                        const char* v = slender::env_get("QSA_RESOLVE_OVERLAP");
+                        return v == nullptr || slender::env_truthy(v);
+                    }();
+                    if (side_proj && !qsa_resolve_overlap && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
                     if (batch_mtp_share) {
                         batch_mtp_select(cs, true);
+                        if (side_proj && qsa_resolve_overlap && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                            err = "verify: the queries' branch could not join";
+                            return false;
+                        }
                         for (int t = tb; t < te;) {
                             const int first = t;
                             while (t < te && brow_[t] == brow_[first]) ++t;
@@ -3308,6 +3334,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_ + t * kStepCount, 1, max_blocks_, cap_, s,
                                            sel_ + (size_t) t * cap_, cs);
                             qsa_kv_resolve(sx, *g_, sel_ + (size_t) t * cap_, step_ + t * kStepCount, 1, cap_, cs);
+                            if (t == tb && side_proj && qsa_resolve_overlap && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                                err = "verify: the queries' branch could not join";
+                                return false;
+                            }
                             const QsaAttnPools px = qsa_attn_pools(sx);
                             qsa_decode_attn_batch(qcur_ + t * NH * HD, px, sel_ + (size_t) t * cap_, step_ + t * kStepCount,
                                                   cap_, s, attn_scratch_ + (size_t) t * attn_scratch_floats_,
@@ -3315,14 +3345,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                     }
                 } else {
+                // Wave 2C: overlap qsa_kv_resolve (CLOCK sweep + PCIe host-RAM KV copies) and qsa_translate_slots
+                // on cs with side2_'s wq GEMV + q_norm + q_rope (side2_ writes only qfull_/qcur_, zero KV/page_table
+                // dependency; kv_append already completed on cs). SLENDER_QSA_RESOLVE_OVERLAP=0 opts out.
+                static const bool qsa_resolve_overlap = [] {
+                    const char* v = slender::env_get("QSA_RESOLVE_OVERLAP");
+                    return v == nullptr || slender::env_truthy(v);
+                }();
                 if (!sidem) idx_select(cs);
                 else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
                     err = "verify: the indexer's branch could not join";
                     return false;
                 }
-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
-                    err = "verify: the queries' branch could not join";
-                    return false;
+                bool pjoin_done = !side_proj;
+                if (!pjoin_done && !qsa_resolve_overlap) {
+                    if (cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        err = "verify: the queries' branch could not join";
+                        return false;
+                    }
+                    pjoin_done = true;
                 }
                 stamp(l, 11, grp);
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
@@ -3332,6 +3373,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+                if (split_attn && !pjoin_done) {
+                    if (cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        err = "verify: the queries' branch could not join";
+                        return false;
+                    }
+                    pjoin_done = true;
+                }
                 if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                           step_ + tb * kStepCount, cap_, s,
                                                           attn_scratch_ + (size_t) tb * attn_scratch_floats_,
@@ -3343,6 +3391,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     int32_t* pslots = phys_slots_ + (size_t) tb * cap_;
                     qsa_translate_slots(sel_ + (size_t) tb * cap_, pools.page_table, step_ + tb * kStepCount, n, cap_, s,
                                         pslots, cs);
+                    if (!pjoin_done) {
+                        if (cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                            err = "verify: the queries' branch could not join";
+                            return false;
+                        }
+                        pjoin_done = true;
+                    }
                     if (!(mtp_share &&
                           qsa_decode_attn_batch_shared(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                        step_ + tb * kStepCount, cap_, s,
@@ -3354,14 +3409,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                               pslots);
                 } else
 #endif
-                if (!(mtp_share &&
-                      qsa_decode_attn_batch_shared(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
-                                                   step_ + tb * kStepCount, cap_, s,
-                                                   attn_scratch_ + (size_t) tb * attn_scratch_floats_,
-                                                   (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs,
-                                                   nullptr)))
-                    qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
-                                          s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                {
+                    if (!pjoin_done) {
+                        if (cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                            err = "verify: the queries' branch could not join";
+                            return false;
+                        }
+                        pjoin_done = true;
+                    }
+                    if (!(mtp_share &&
+                          qsa_decode_attn_batch_shared(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                       step_ + tb * kStepCount, cap_, s,
+                                                       attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                       (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs,
+                                                       nullptr)))
+                        qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
+                                              s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                }
                 }
                 }
                 stamp(l, 13, grp);
@@ -3787,7 +3851,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 rebase_ptrs(const_cast<unsigned long long*>(p_ptr2), p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, nullptr);
             }
             stamp(l, 21, grp);
-            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+            const int64_t pcie_gy = staging_blobs_ >= 8 ? kPcieGroupRowsWide : kPcieGroupRows;
+            grouped(p_ptr2, p_start2, p_counts + 2, pcie_gy, hit_out, false);
             stamp(l, 22, grp);
             wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
             copy_rows_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
@@ -3915,8 +3980,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
-            // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+            // pcie_frac 0), so its launch is pcie_gy (8 when staging_blobs_ >= 8, else 4) block rows striding over the groups
+            const int64_t pcie_gy = staging_blobs_ >= 8 ? kPcieGroupRowsWide : kPcieGroupRows;
+            grouped(p_ptr2, p_start2, p_counts + 2, pcie_gy, hit_out, false);
             stamp(l, 22, grp);
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
@@ -5246,7 +5312,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
-            if (!(test_stall && k + 1 == steps)) *flag = want;
+            if (!(test_stall && k + 1 == steps) && *flag < want) *flag = want;
             ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
             continue;
         }
@@ -5262,10 +5328,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
+        static const bool dec_batch_early = [] {
+            const char* v = std::getenv("STRATA_DEC_BATCH");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        early_flag_ok_ = dec_batch_early && !device_plan_ && !remote_opt_ &&
+                         !(k == 0 && do_ple && !ple_done) && !(test_stall && k + 1 == steps);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        early_flag_ok_ = false;
         if (remote_opt_) remote_opt_->end();
         VDBG("layer %lld served\n", (long long) l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
@@ -5306,7 +5379,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ms_host += ms_since(tp);
             ple_done = true;
         }
-        if (!(test_stall && k + 1 == steps)) *flag = want;
+        if (!(test_stall && k + 1 == steps) && *flag < want) *flag = want;
         if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = pool_ms_layer;
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += pool_ms_layer;
@@ -5512,6 +5585,7 @@ void Verifier::set_plan_slot(int grp) {
     const int64_t i32 = 4 + (cap + 1) + cap + cap;
     const int64_t ptr_off = (i32 + 1) & ~1ll;
     sink_.counts = base;
+    sink_.counts[3] = 0;
     sink_.start = base + 4;
     sink_.dst = sink_.start + cap + 1;
     sink_.tok = sink_.dst + cap;
@@ -5580,7 +5654,13 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
 void Verifier::publish_plan(void* ctx) {
     Verifier* v = (Verifier*) ctx;
     strata_store_fence();
-    *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
+    const uint32_t want = v->cur_layer_ + 1;
+    *(volatile uint32_t*) v->h_flagA_ = want;
+    // Wave 2C: when all routed entries are VRAM hits or PCIe fetches (zero CPU misses, counts[3] == 1) and
+    // GPU handles hit-row zeroing/bypass with PLE ready, raise h_flag_ immediately alongside h_flagA_.
+    if (v->early_flag_ok_ && v->sink_.counts[3] != 0) {
+        *(volatile uint32_t*) v->h_flag_ = want;
+    }
 }
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
@@ -6860,8 +6940,14 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         progress_at("verify batch: the CPU experts of layer", l);
         // The recorded graph consumes the helper mask and weighted sum just as
         // the solo graph does. Reset both and supply this layer's routing weights.
+        static const bool dec_batch_early = [] {
+            const char* v = std::getenv("STRATA_DEC_BATCH");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        early_flag_ok_ = dec_batch_early && !device_plan_ && !remote_opt_ && !(k == 0 && defer_ple.deferred);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
+        early_flag_ok_ = false;
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -6891,7 +6977,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             strata_store_fence();
             ms_host += ms_since(tp);
         }
-        *flag = want;
+        if (*flag < want) *flag = want;
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
@@ -7189,8 +7275,14 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
         set_plan_slot(0);
+        static const bool dec_batch_early = [] {
+            const char* v = std::getenv("STRATA_DEC_BATCH");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        early_flag_ok_ = dec_batch_early && !device_plan_ && !remote_opt_ && k > 0;
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
+        early_flag_ok_ = false;
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -7205,7 +7297,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
         }
-        *(volatile uint32_t*) h_flag_ = want;
+        if (*(volatile uint32_t*) h_flag_ < want) *(volatile uint32_t*) h_flag_ = want;
         ms_pool += ms_since(b);
         ring_now();
         b_k_.fetch_add(1, std::memory_order_release);
@@ -7609,9 +7701,15 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
+        static const bool dec_batch_early = [] {
+            const char* v = std::getenv("STRATA_DEC_BATCH");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        early_flag_ok_ = dec_batch_early && !device_plan_ && !remote_opt_ && fl_k_ > 0;
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        early_flag_ok_ = false;
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
                               (int64_t) ms_since(b));
         progress_tick();
@@ -7628,7 +7726,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             raise_flag(h_flagB_, want);
         }
         if (fl_k_ == 0 && !gather_ple()) return -1;
-        *(volatile uint32_t*) h_flag_ = want;
+        if (*(volatile uint32_t*) h_flag_ < want) *(volatile uint32_t*) h_flag_ = want;
         ++fl_k_;
         ms_pool += ms_since(b);
         fl_since_ms_ = fl_flush_ms_ = now_ms();

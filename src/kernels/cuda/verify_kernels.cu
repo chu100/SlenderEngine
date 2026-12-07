@@ -980,7 +980,7 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(StateT* 
                                                                         const float* __restrict__ gate,
                                                                         const float* __restrict__ beta, int h_k,
                                                                         int h_v, int T, const int32_t* __restrict__ n_keep) {
-    __shared__ float sk[S], sq[S];
+    __shared__ float sk[S];
     __shared__ float red[RG][GS_COLS];
     const int head = blockIdx.x;
     const int c0 = blockIdx.y * GS_COLS;
@@ -1000,8 +1000,8 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(StateT* 
             vv[t] = hbuf[(size_t) t * C + 2 * qk + head * S + col];
         }
     }
-    float kn = 0.0f, qn = 0.0f;
-    if (n > 0) { kn = hbuf[qk + qh * S + tid]; qn = hbuf[qh * S + tid]; }
+    float kn = 0.0f;
+    if (n > 0) kn = hbuf[qk + qh * S + tid];
     float s[RPG];
     StateT* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
@@ -1011,11 +1011,11 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(StateT* 
     for (int t = 0; t < MAXT; ++t) {
         if (t >= n) break;
         __syncthreads();
-        sk[tid] = kn; sq[tid] = qn;
+        sk[tid] = kn;
         __syncthreads();
         if (t + 1 < n) {
             const float* hn = hbuf + (size_t) (t + 1) * C;
-            kn = hn[qk + qh * S + tid]; qn = hn[qh * S + tid];
+            kn = hn[qk + qh * S + tid];
         }
         const float g = __expf(gv[t]);
         float kv = 0.0f;
@@ -1025,13 +1025,10 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(StateT* 
         __syncthreads();
         const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
         const float delta = (vv[t] - g * kv_col) * bv[t];
-        float o = 0.0f;   // unused: kept because the measured code had it (without it: 51 us instead of 39 at 1 row)
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
             s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-            o = fmaf(s[r], sq[rg * RPG + r], o);
         }
-        (void) o;
     }
     if (n_keep != nullptr && n > 0) {
 #pragma unroll
@@ -1127,17 +1124,38 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
 
 __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                    uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
-    const long long total = (long long) *n * per;
+    const int nb = *n;
+    if (nb <= 0 || per <= 0) return;
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long) gridDim.x * blockDim.x;
+    long long k, off, k_step, off_step;
+    if (stride <= per) {
+        k = 0;
+        off = tid;
+        k_step = 0;
+        off_step = stride;
+    } else {
+        k = tid / per;
+        off = tid - k * per;
+        k_step = stride / per;
+        off_step = stride - k_step * per;
+    }
     long long kd = -1;
+    const uint4* s = nullptr;
     uint4* d = nullptr;
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (long long) gridDim.x * blockDim.x) {
-        const long long k = i / per, off = i - k * per;
-        if (k != kd) {   // the blob's target, read once per blob a thread visits
+    while (k < nb) {
+        if (k != kd) {   // the blob's source & target, read once per blob a thread visits
             kd = k;
+            s = (const uint4*) (uintptr_t) src[k];
             d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) (uintptr_t) dst2[k] : dst + k * per;
         }
-        d[off] = ((const uint4*) (uintptr_t) src[k])[off];
+        d[off] = s[off];
+        k += k_step;
+        off += off_step;
+        if (off >= per) {
+            off -= per;
+            ++k;
+        }
     }
 }
 

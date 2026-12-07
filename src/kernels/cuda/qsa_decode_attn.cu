@@ -1028,7 +1028,7 @@ __device__ __forceinline__ void reduce_store_score(const float* part, int lane, 
     }
 }
 
-// Wave 2A: Shared-KV Multi-Query QSA Decode Attention chunk kernel (NQ = 2..6).
+// Wave 2A/2C: Shared-KV Multi-Query QSA Decode Attention chunk kernel (NQ = 2..8; NQ = 7, 8 for CH_SZ == 32 && G <= 8).
 // Under STRATA_QSA_MTP_SHARE=1 (selections built by qsa_share_selection_tail), rows 0..NQ-1 share
 // row 0's selected KV cells [0..w0-1] (minus the tiny dropped band [sink_q, sink_q + drop_q) of <= NQ-1
 // cells for long-context queries q >= 1) plus the <= NQ-1 newly appended causal tail cells pos0+1..pos0+NQ-1.
@@ -1043,7 +1043,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_shared_kernel(
     int n_chunks, int cap, long long scratch_stride, const int32_t* __restrict__ phys_slots) {
     static_assert(CH_SZ == 32 || CH_SZ == 64, "CH_SZ must be 32 or 64");
     static_assert(G == 8 || G == 12, "G must be 8 or 12");
-    static_assert(NQ >= 2 && NQ <= 6, "NQ must be 2..6");
+    static_assert(NQ >= 2 && NQ <= 8, "NQ must be 2..8");
+    static_assert(NQ <= 6 || (CH_SZ == 32 && G <= 8), "NQ 7..8 requires CH_SZ == 32 and G <= 8");
     static_assert(KV_MODE == 0 || KV_MODE == 1, "shared-KV kernel supports fp16 (0) and int8 (1)");
 
     constexpr int kSmemUFloats = (G * HD > CH_SZ * NQ * G) ? (G * HD) : (CH_SZ * NQ * G);
@@ -1868,6 +1869,12 @@ void launch_shared_nq(const float* q, const QsaAttnPools& pools, const int32_t* 
         case 4: STRATA_ATTN_SHARED_NQ(4); break;
         case 5: STRATA_ATTN_SHARED_NQ(5); break;
         case 6: STRATA_ATTN_SHARED_NQ(6); break;
+        case 7:
+            if constexpr (CH_SZ == 32 && G <= 8) { STRATA_ATTN_SHARED_NQ(7); }
+            break;
+        case 8:
+            if constexpr (CH_SZ == 32 && G <= 8) { STRATA_ATTN_SHARED_NQ(8); }
+            break;
         default: break;
     }
 #undef STRATA_ATTN_SHARED_NQ
@@ -2164,7 +2171,7 @@ bool qsa_decode_attn_batch_shared(const float* q, const QsaAttnPools& pools, con
     return false;
 #else
     if (!shared_kv_on() || lane_cell_attn()) return false;
-    if (n_q < 2 || n_q > 6) return false;
+    if (n_q < 2 || n_q > 8) return false;
     const int g = qsa_group_size(s);
     if (s.head_dim != HD || g == 0 || s.n_head_kv <= 0 || s.n_head_kv > 65535 || s.page_size <= 0 ||
         cap <= 0 || cap > 2147483647LL)
@@ -2191,6 +2198,7 @@ bool qsa_decode_attn_batch_shared(const float* q, const QsaAttnPools& pools, con
     } else {
         return false;
     }
+    if (n_q > 6 && (ch_sz != 32 || g > 8)) return false;
 
     const int n_chunks = (int) ((cap + ch_sz - 1) / ch_sz);
     float* part_acc = scratch;

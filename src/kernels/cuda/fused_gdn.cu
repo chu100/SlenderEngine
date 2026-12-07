@@ -870,27 +870,58 @@ int gdn_sm_count_cached() {
     return per_dev[dev];
 }
 
+template <int NB, int NC>
+void launch_gdn_qkv_z_coalesced(const GdnQ80Block* w_qkv, const GdnQ80Block* w_z, const GdnQ81Block* x,
+                                float* qkv_out, float* z_out, int n_qkv, int n_z, int sms, int total_blocks,
+                                cudaStream_t cs) {
+    // Persistent 1-wave grid: query actual hardware residency per SM (clamped to <= 8 for NC<=4, <= 4 for NC=5..8)
+    // so grid = sms * occ is always an exact multiple of sms and never spills into a partial 2nd wave or 2x SMEM
+    // staging prologue (e.g. eliminates 180+60 / 120+120 wave tails on 60-SM sm_89 and 216+72 / 108+36 on 36-SM sm_120).
+    constexpr int kMaxMult = (NC <= 4 ? 8 : 4);
+    static int occ_per_dev[64] = {};
+    int occ = kMaxMult;
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        if (occ_per_dev[dev] == 0) {
+            int b = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &b, reinterpret_cast<const void*>(gdn_qkv_z_q8_0_coalesced_kernel<NB, NC>), 128, 0) !=
+                    cudaSuccess ||
+                b <= 0) {
+                (void) cudaGetLastError();
+                b = (NC <= 4 ? 4 : 2);
+            }
+            occ_per_dev[dev] = b < kMaxMult ? b : kMaxMult;
+        }
+        occ = occ_per_dev[dev];
+    } else {
+        (void) cudaGetLastError();
+    }
+    const int target = sms * occ;
+    const unsigned grid = (unsigned) (total_blocks < target ? total_blocks : target);
+    gdn_qkv_z_q8_0_coalesced_kernel<NB, NC><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z);
+}
+
 template <int NB>
 void dispatch_gdn_qkv_z_nb(const GdnQ80Block* w_qkv, const GdnQ80Block* w_z, const GdnQ81Block* x,
                            float* qkv_out, float* z_out, int n_qkv, int n_z, int ncols, cudaStream_t cs) {
     const int sms = gdn_sm_count_cached();
-    const int target = sms * (ncols <= 4 ? 8 : 4);
     const bool aligned4 = (((uintptr_t) w_qkv & 3u) == 0) && (((uintptr_t) w_z & 3u) == 0);
     if (gdn_q80_coalesced_on() && aligned4) {
         const int total_blocks = (n_qkv + n_z + 7) / 8;
-        const unsigned grid = (unsigned) (total_blocks < target ? total_blocks : target);
         switch (ncols) {
-            case 1: gdn_qkv_z_q8_0_coalesced_kernel<NB, 1><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
-            case 2: gdn_qkv_z_q8_0_coalesced_kernel<NB, 2><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
-            case 3: gdn_qkv_z_q8_0_coalesced_kernel<NB, 3><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
-            case 4: gdn_qkv_z_q8_0_coalesced_kernel<NB, 4><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
-            case 5: gdn_qkv_z_q8_0_coalesced_kernel<NB, 5><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
-            case 6: gdn_qkv_z_q8_0_coalesced_kernel<NB, 6><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
-            case 7: gdn_qkv_z_q8_0_coalesced_kernel<NB, 7><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
-            default: gdn_qkv_z_q8_0_coalesced_kernel<NB, 8><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z); break;
+            case 1: launch_gdn_qkv_z_coalesced<NB, 1>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z, sms, total_blocks, cs); break;
+            case 2: launch_gdn_qkv_z_coalesced<NB, 2>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z, sms, total_blocks, cs); break;
+            case 3: launch_gdn_qkv_z_coalesced<NB, 3>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z, sms, total_blocks, cs); break;
+            case 4: launch_gdn_qkv_z_coalesced<NB, 4>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z, sms, total_blocks, cs); break;
+            case 5: launch_gdn_qkv_z_coalesced<NB, 5>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z, sms, total_blocks, cs); break;
+            case 6: launch_gdn_qkv_z_coalesced<NB, 6>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z, sms, total_blocks, cs); break;
+            case 7: launch_gdn_qkv_z_coalesced<NB, 7>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z, sms, total_blocks, cs); break;
+            default: launch_gdn_qkv_z_coalesced<NB, 8>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z, sms, total_blocks, cs); break;
         }
         return;
     }
+    const int target = sms * (ncols <= 4 ? 8 : 4);
     const int total_blocks = (n_qkv + n_z + 3) / 4;
     const unsigned grid = (unsigned) (total_blocks < target ? total_blocks : target);
     switch (ncols) {

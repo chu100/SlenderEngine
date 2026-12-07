@@ -3481,8 +3481,19 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         return;
 #endif
 #if !defined(__HIPCC__)
-    // Turing decode (a window's few queries, no block count): the split kernels above; the same ids
-    if (!old && active_blocks <= 0 && max_blocks >= 16384 && s.idx_block == R &&
+    // Multi-CTA split radix top-k for decode windows on Turing / Ampere / Ada (where sm_90+ cluster top-k is
+    // unavailable): 0-ULP bit-exact with block_topk_kernel. Default threshold lowered from 16384 -> 4096 blocks
+    // (16K+ context, covering 50K = 12,500 blocks!) so 1-query MTP-shared decode uses multiple CTAs instead of 1 CTA.
+    static const int64_t split_min_blocks = [] {
+        const char* v = std::getenv("SLENDER_TOPK_SPLIT_MIN_BLOCKS");
+        if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_TOPK_SPLIT_MIN_BLOCKS");
+        if (v != nullptr && v[0] != '\0') {
+            const int64_t req = (int64_t) std::atoll(v);
+            if (req > 0) return req;
+        }
+        return (int64_t) 4096;
+    }();
+    if (!old && active_blocks <= 0 && max_blocks >= split_min_blocks && s.idx_block == R &&
         cap >= qsa_selection_width(kTopkMaxCells, s) && topk_split_device() &&
         qsa_block_topk_split(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream)) {
         const cudaError_t e = cudaGetLastError();

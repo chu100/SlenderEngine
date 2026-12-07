@@ -6876,6 +6876,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
         P.start[groups] = entries;
+        const int vram_entries = entries;
         const uint64_t bb = lay.blob_bytes(d.layers);
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
@@ -6943,11 +6944,32 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         P.counts[0] = groups;
         P.counts[1] = entries;
         P.counts[2] = fetches;
+        // Wave 2C: entries == n iff every routed entry is VRAM (kind 0) or PCIe (kind 1) — zero CPU misses,
+        // zero tail-skips, zero peer/remote, zero out-of-range ids — so publish_plan can raise h_flag_ early
+        // alongside h_flagA_ and this layer can skip the post-publish CPU scan/setup loop.
+        const bool all_gpu_pcie = (entries == n && d.peer == nullptr && d.remote_count == 0);
+        P.counts[3] = all_gpu_pcie ? 1 : 0;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         pt("publish", fetches);
         if (P.publish) P.publish(P.ctx);
         pt("fetch", fetches);
         if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
+        if (all_gpu_pcie && g_atr == nullptr) {
+            static const bool dec_batch_fp = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+            static const bool device_plan_fp = [] { const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN"); return v != nullptr && std::atoi(v) != 0; }();
+            static const bool has_layer_trace = [] { const char* v = std::getenv("STRATA_LAYER_TRACE"); return v != nullptr && *v != 0; }();
+            if (dec_batch_fp && !device_plan_fp && !has_layer_trace) {
+                d.cache_hits += vram_entries;
+                d.offload_entries += (entries - vram_entries);
+                P.cpu_jobs = 0;
+                const auto c4 = std::chrono::steady_clock::now();
+                d.ms_plan += std::chrono::duration<double, std::milli>(c4 - c0).count();
+                pt("ran");
+                ++d.layers;
+                d.experts += n;
+                return;
+            }
+        }
     } else {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
