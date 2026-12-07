@@ -4,6 +4,7 @@
 #include "strata/core/nv_chunk.hpp"
 #include "strata/core/nv_defaults.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -67,10 +68,10 @@ int main() {
     put("STRATA_SM121_PERF", "1");
     CHECK(nv_default_env(12, 1, false).size() == 5);
     unset("STRATA_SM121_PERF");
-    // sm_120 (RTX 50 Blackwell): 18 audited 0-ULP / fork-verified switches; STRATA_DEFAULTS=026 and STRATA_SM120_PERF=0 empty it
+    // sm_120 (RTX 50 Blackwell): 19 audited 0-ULP / fork-verified switches; STRATA_DEFAULTS=026 and STRATA_SM120_PERF=0 empty it
     {
         const auto t = nv_default_env(12, 0, false);
-        CHECK(t.size() == 18);
+        CHECK(t.size() == 19);
         CHECK(find(t, "STRATA_SIDE_MIXER") && *find(t, "STRATA_SIDE_MIXER") == "2");
         CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
         CHECK(find(t, "STRATA_GR_UP75") && *find(t, "STRATA_GR_UP75") == "1");
@@ -89,6 +90,7 @@ int main() {
         CHECK(find(t, "STRATA_EXP_MODE") && *find(t, "STRATA_EXP_MODE") == "8");
         CHECK(find(t, "STRATA_DEQUANT_SIDE") && *find(t, "STRATA_DEQUANT_SIDE") == "1");
         CHECK(find(t, "STRATA_PLE_COPY_STREAM") && *find(t, "STRATA_PLE_COPY_STREAM") == "1");
+        CHECK(find(t, "STRATA_PREFILL_EQUAL") && *find(t, "STRATA_PREFILL_EQUAL") == "1");
     }
     CHECK(nv_default_env(12, 0, true).empty());
     put("STRATA_SM120_PERF", "0");
@@ -96,13 +98,13 @@ int main() {
     unset("STRATA_SM120_PERF");
     // Unsupported Maxwell (sm_52) stays empty
     CHECK(nv_default_env(5, 2, false).empty());
-    // First-class sm_80+ tables (sm_80, sm_86, sm_87, sm_89, sm_90, sm_100, sm_103): 20 exact/audited decode & prefill switches
+    // First-class sm_80+ tables (sm_80, sm_86, sm_87, sm_89, sm_90, sm_100, sm_103): 20 base switches + PREFILL_EQUAL (!defaults026)
     for (const auto& [mj, mn, off_env] : std::vector<std::tuple<int, int, const char*>>{
              {8, 0, "STRATA_SM80_PERF"}, {8, 6, "STRATA_SM86_PERF"}, {8, 7, "STRATA_SM87_PERF"},
              {8, 9, "STRATA_SM89_PERF"}, {9, 0, "STRATA_SM90_PERF"}, {10, 0, "STRATA_SM100_PERF"},
              {10, 3, "STRATA_SM100_PERF"}}) {
         const auto t = nv_default_env(mj, mn, false);
-        CHECK(t.size() == 20);
+        CHECK(t.size() == 21);
         CHECK(find(t, "STRATA_CPU_IQ_ALL_EXACT1") && *find(t, "STRATA_CPU_IQ_ALL_EXACT1") == "1");
         CHECK(find(t, "STRATA_SIDE_MIXER") && *find(t, "STRATA_SIDE_MIXER") == "2");
         CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
@@ -123,7 +125,10 @@ int main() {
         CHECK(find(t, "STRATA_DEQUANT_SIDE") && *find(t, "STRATA_DEQUANT_SIDE") == "1");
         CHECK(find(t, "STRATA_PLE_COPY_STREAM") && *find(t, "STRATA_PLE_COPY_STREAM") == "1");
         CHECK(find(t, "STRATA_LFUSE") && *find(t, "STRATA_LFUSE") == "1");
+        CHECK(find(t, "STRATA_PREFILL_EQUAL") && *find(t, "STRATA_PREFILL_EQUAL") == "1");
         CHECK(!find(t, "STRATA_ADAPT_NOWAIT") && !find(t, "STRATA_ADAPT_LAG"));
+        const auto t026 = nv_default_env(mj, mn, true);
+        CHECK(t026.size() == 20 && !find(t026, "STRATA_PREFILL_EQUAL"));
         put(off_env, "0");
         CHECK(nv_default_env(mj, mn, false).empty());
         unset(off_env);
@@ -206,7 +211,8 @@ int main() {
     }
     {
         const auto a = nv_default_env(8, 6, false), b = nv_default_env(8, 6, true);
-        CHECK(!a.empty() && a == b);               // STRATA_DEFAULTS=026 does not touch the sm_86 table
+        CHECK(a.size() == b.size() + 1 && find(a, "STRATA_PREFILL_EQUAL") && !find(b, "STRATA_PREFILL_EQUAL"));
+        CHECK(std::equal(b.begin(), b.end(), a.begin()));   // STRATA_DEFAULTS=026 keeps the base sm_86 table minus post-026 switches
         const auto p = nv_default_env(6, 0, false), q = nv_default_env(6, 0, true);
         CHECK(!p.empty() && p == q);
         CHECK(!find(a, "STRATA_PF_FUSED") && !find(p, "STRATA_PF_FUSED"));
@@ -228,7 +234,7 @@ int main() {
     CHECK(nv_kq_default_env(12, 0, false).empty());    // its own off switch
     unset("STRATA_NV_KQ_DEFAULT");
     // the other tables are unchanged by it
-    CHECK(nv_default_env(12, 0, false).size() == 18);
+    CHECK(nv_default_env(12, 0, false).size() == 19);
     // round 0212: the NVIDIA prompt-chunk ceiling of a bare `--prefill auto` (nv_chunk.hpp)
     CHECK(nv_chunk_ceiling(nullptr, false) == 32768);
     CHECK(nv_chunk_ceiling("1", false) == 32768);
@@ -289,24 +295,24 @@ int main() {
         CHECK(v32.size() == 20 && !find(v32, "STRATA_ADAPT_FETCH"));
 
         const auto b16 = nv_default_env(12, 0, false, 16ull << 30);
-        CHECK(b16.size() == 19 && find(b16, "STRATA_ADAPT_FETCH") && *find(b16, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(b16.size() == 20 && find(b16, "STRATA_ADAPT_FETCH") && *find(b16, "STRATA_ADAPT_FETCH") == "2");
         const auto b32 = nv_default_env(12, 0, false, 32ull << 30);
-        CHECK(b32.size() == 18 && !find(b32, "STRATA_ADAPT_FETCH"));
+        CHECK(b32.size() == 19 && !find(b32, "STRATA_ADAPT_FETCH"));
         CHECK(nv_default_env(12, 0, true, 16ull << 30).empty());
 
         const auto a12 = nv_default_env(8, 6, false, 12ull << 30);
-        CHECK(a12.size() == 21 && find(a12, "STRATA_ADAPT_FETCH") && *find(a12, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(a12.size() == 22 && find(a12, "STRATA_ADAPT_FETCH") && *find(a12, "STRATA_ADAPT_FETCH") == "2");
         const auto a12_026 = nv_default_env(8, 6, true, 12ull << 30);
-        CHECK(a12_026.size() == 20 && !find(a12_026, "STRATA_ADAPT_FETCH"));
+        CHECK(a12_026.size() == 20 && !find(a12_026, "STRATA_ADAPT_FETCH") && !find(a12_026, "STRATA_PREFILL_EQUAL"));
         const auto a16 = nv_default_env(8, 6, false, 16ull << 30);
-        CHECK(a16.size() == 20 && !find(a16, "STRATA_ADAPT_FETCH"));
+        CHECK(a16.size() == 21 && !find(a16, "STRATA_ADAPT_FETCH"));
 
         const auto ada12 = nv_default_env(8, 9, false, 12ull << 30);
-        CHECK(ada12.size() == 21 && find(ada12, "STRATA_ADAPT_FETCH") && *find(ada12, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(ada12.size() == 22 && find(ada12, "STRATA_ADAPT_FETCH") && *find(ada12, "STRATA_ADAPT_FETCH") == "2");
         const auto ada12_026 = nv_default_env(8, 9, true, 12ull << 30);
-        CHECK(ada12_026.size() == 20 && !find(ada12_026, "STRATA_ADAPT_FETCH"));
+        CHECK(ada12_026.size() == 20 && !find(ada12_026, "STRATA_ADAPT_FETCH") && !find(ada12_026, "STRATA_PREFILL_EQUAL"));
         const auto ada24 = nv_default_env(8, 9, false, 24ull << 30);
-        CHECK(ada24.size() == 20 && !find(ada24, "STRATA_ADAPT_FETCH"));
+        CHECK(ada24.size() == 21 && !find(ada24, "STRATA_ADAPT_FETCH"));
 
         put("STRATA_SM120_PERF", "0");
         CHECK(nv_default_env(12, 0, false, 16ull << 30).empty());

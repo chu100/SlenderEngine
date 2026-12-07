@@ -895,13 +895,41 @@ __device__ __forceinline__ void q6k_sub_step_sm8x(int s_local, uint32_t aq_st_ad
 }
 #endif
 
+template <int NR>
+struct KqScales {
+    float d[NR];
+    float m[NR];
+    uint32_t sc0[NR];
+    uint32_t sc1[NR];
+    uint32_t sc2[NR];
+};
+
+template <int TYPE, int NR>
+__device__ __forceinline__ void load_kq_scales(const uint8_t* b_st, int warp_n, int group, KqScales<NR>& out) {
+    if constexpr (TYPE != 14) {
+        constexpr int kStride = KqTraits<TYPE>::kStride;
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const int r_local = warp_n * (NR * 8) + r * 8 + group;
+            const uint8_t* bp = b_st + r_local * kStride;
+            // bp is 16B-aligned (kStride = 144 for Q4_K, 176 for Q5_K): load dd(4B) + scales(12B) in one LDS.128.
+            const uint4 hdr = *reinterpret_cast<const uint4*>(bp);
+            out.d[r] = __half2float(__ushort_as_half((uint16_t) hdr.x));
+            out.m[r] = __half2float(__ushort_as_half((uint16_t) (hdr.x >> 16)));
+            out.sc0[r] = hdr.y;
+            out.sc1[r] = hdr.z;
+            out.sc2[r] = hdr.w;
+        }
+    }
+}
+
 // Compile-time HALF (0 or 1) and S_LOCAL (0..3) for full constant-folding of K-quant offsets/shifts.
 // For Q4_K/Q5_K, `as * bm` is accumulated immediately per row `r` (eliminating `bm0[NR]/bm1[NR]` and keeping
 // `as0/as1` out of the MMA register live range -> 0 spills on sm_120/sm_89/sm_86).
 template <int TYPE, int HALF, int S_LOCAL, int MT, int NR>
 __device__ __forceinline__ void kq_sub_step(uint32_t aq_st_addr, const float* ad_st, const float* as_st,
-                                            const uint8_t* b_st, int kb, int n0, int seg_N, uint32_t row_bytes,
-                                            int warp_m, int warp_n, int group, int tig,
+                                            const uint8_t* b_st, const KqScales<NR>& scales, int kb, int n0, int seg_N,
+                                            uint32_t row_bytes, int warp_m, int warp_n, int group, int tig,
                                             int a_row, int a_col, float (&acc)[MT][NR][4]) {
     if constexpr (TYPE == 14) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -942,20 +970,18 @@ __device__ __forceinline__ void kq_sub_step(uint32_t aq_st_addr, const float* ad
         }
         b0[r] = bv0;
         b1[r] = bv1;
-        const uint32_t dd = *reinterpret_cast<const uint32_t*>(bp);
-        const float d_val = __half2float(__ushort_as_half((uint16_t) dd));
-        const float m_val = __half2float(__ushort_as_half((uint16_t) (dd >> 16)));
-        const uint8_t* sc = bp + 4;
         int sc_i, mn_i;
         if constexpr (S < 4) {
-            sc_i = sc[S] & 63;
-            mn_i = sc[S + 4] & 63;
+            sc_i = (int) ((scales.sc0[r] >> (S_LOCAL * 8)) & 63u);
+            mn_i = (int) ((scales.sc1[r] >> (S_LOCAL * 8)) & 63u);
         } else {
-            sc_i = (sc[S + 4] & 0xF) | ((sc[S - 4] >> 6) << 4);
-            mn_i = (sc[S + 4] >> 4) | ((sc[S] >> 6) << 4);
+            sc_i = (int) (((scales.sc2[r] >> (S_LOCAL * 8)) & 0xFu) |
+                          (((scales.sc0[r] >> (S_LOCAL * 8 + 6)) & 3u) << 4));
+            mn_i = (int) (((scales.sc2[r] >> (S_LOCAL * 8 + 4)) & 0xFu) |
+                          (((scales.sc1[r] >> (S_LOCAL * 8 + 6)) & 3u) << 4));
         }
-        const float bd_self = d_val * (float) sc_i;
-        const float bm_self = -(m_val * (float) mn_i);
+        const float bd_self = scales.d[r] * (float) sc_i;
+        const float bm_self = -(scales.m[r] * (float) mn_i);
         bd0[r] = __shfl_sync(0xFFFFFFFFu, bd_self, shfl_c0);
         bd1[r] = __shfl_sync(0xFFFFFFFFu, bd_self, shfl_c1);
         const float bm0 = __shfl_sync(0xFFFFFFFFu, bm_self, shfl_c0);
@@ -998,8 +1024,8 @@ __device__ __forceinline__ void kq_sub_step(uint32_t aq_st_addr, const float* ad
 
 template <int TYPE, int HALF, int MT, int NR>
 __device__ __forceinline__ void kq_half_steps(uint32_t aq_st_addr, const float* ad_st, const float* as_st,
-                                              const uint8_t* b_st, int kb, int n0, int seg_N, uint32_t row_bytes,
-                                              int warp_m, int warp_n, int group, int tig,
+                                              const uint8_t* b_st, const KqScales<NR>& scales, int kb, int n0, int seg_N,
+                                              uint32_t row_bytes, int warp_m, int warp_n, int group, int tig,
                                               int a_row, int a_col, float (&acc)[MT][NR][4]) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
     if constexpr (TYPE == 14) {
@@ -1011,13 +1037,13 @@ __device__ __forceinline__ void kq_half_steps(uint32_t aq_st_addr, const float* 
         return;
     }
 #endif
-    kq_sub_step<TYPE, HALF, 0, MT, NR>(aq_st_addr, ad_st, as_st, b_st, kb, n0, seg_N, row_bytes,
+    kq_sub_step<TYPE, HALF, 0, MT, NR>(aq_st_addr, ad_st, as_st, b_st, scales, kb, n0, seg_N, row_bytes,
                                        warp_m, warp_n, group, tig, a_row, a_col, acc);
-    kq_sub_step<TYPE, HALF, 1, MT, NR>(aq_st_addr, ad_st, as_st, b_st, kb, n0, seg_N, row_bytes,
+    kq_sub_step<TYPE, HALF, 1, MT, NR>(aq_st_addr, ad_st, as_st, b_st, scales, kb, n0, seg_N, row_bytes,
                                        warp_m, warp_n, group, tig, a_row, a_col, acc);
-    kq_sub_step<TYPE, HALF, 2, MT, NR>(aq_st_addr, ad_st, as_st, b_st, kb, n0, seg_N, row_bytes,
+    kq_sub_step<TYPE, HALF, 2, MT, NR>(aq_st_addr, ad_st, as_st, b_st, scales, kb, n0, seg_N, row_bytes,
                                        warp_m, warp_n, group, tig, a_row, a_col, acc);
-    kq_sub_step<TYPE, HALF, 3, MT, NR>(aq_st_addr, ad_st, as_st, b_st, kb, n0, seg_N, row_bytes,
+    kq_sub_step<TYPE, HALF, 3, MT, NR>(aq_st_addr, ad_st, as_st, b_st, scales, kb, n0, seg_N, row_bytes,
                                        warp_m, warp_n, group, tig, a_row, a_col, acc);
 }
 
@@ -1152,7 +1178,9 @@ void kq_gemm_tc_kernel(const GemmKqArgs p) {
             load_a(1, kt0 + 1);
             cp_commit();
 
-            kq_half_steps<TYPE, 0, 4, 2>(aq0_addr, ad0_ptr, as0_ptr, b_base, kb, n0, seg_N, row_bytes,
+            KqScales<2> scales{};
+            load_kq_scales<TYPE, 2>(b_base, warp_n, group, scales);
+            kq_half_steps<TYPE, 0, 4, 2>(aq0_addr, ad0_ptr, as0_ptr, b_base, scales, kb, n0, seg_N, row_bytes,
                                          warp_m, warp_n, group, tig, a_row, a_col, acc);
             cp_wait<0>();
             __syncthreads();
@@ -1165,7 +1193,7 @@ void kq_gemm_tc_kernel(const GemmKqArgs p) {
             const uint32_t aq1 = aq0_addr + (uint32_t) kAQStage;
             const float* ad1 = ad0_ptr + kBT * 4;
             const float* as1 = kHasMin ? (as0_ptr + kBT * 4) : nullptr;
-            kq_half_steps<TYPE, 1, 4, 2>(aq1, ad1, as1, b_base, kb, n0, seg_N, row_bytes,
+            kq_half_steps<TYPE, 1, 4, 2>(aq1, ad1, as1, b_base, scales, kb, n0, seg_N, row_bytes,
                                          warp_m, warp_n, group, tig, a_row, a_col, acc);
             if (has_next_kb) __syncthreads();
         }
@@ -1185,7 +1213,9 @@ void kq_gemm_tc_kernel(const GemmKqArgs p) {
             cp_wait<1>();
             __syncthreads();
 
-            kq_half_steps<TYPE, 0, 4, 2>(aq0_addr, ad0_ptr, as0_ptr, b_st, kb, n0, seg_N, row_bytes,
+            KqScales<2> scales{};
+            load_kq_scales<TYPE, 2>(b_st, warp_n, group, scales);
+            kq_half_steps<TYPE, 0, 4, 2>(aq0_addr, ad0_ptr, as0_ptr, b_st, scales, kb, n0, seg_N, row_bytes,
                                          warp_m, warp_n, group, tig, a_row, a_col, acc);
             __syncthreads();
 
@@ -1201,7 +1231,7 @@ void kq_gemm_tc_kernel(const GemmKqArgs p) {
             const uint32_t aq1 = aq0_addr + (uint32_t) kAQStage;
             const float* ad1 = ad0_ptr + kBT * 4;
             const float* as1 = kHasMin ? (as0_ptr + kBT * 4) : nullptr;
-            kq_half_steps<TYPE, 1, 4, 2>(aq1, ad1, as1, b_st, kb, n0, seg_N, row_bytes,
+            kq_half_steps<TYPE, 1, 4, 2>(aq1, ad1, as1, b_st, scales, kb, n0, seg_N, row_bytes,
                                          warp_m, warp_n, group, tig, a_row, a_col, acc);
             if (has_next_kb) __syncthreads();
         }
@@ -1331,7 +1361,9 @@ void kq_gemm_128x128_kernel(const GemmKqArgs p) {
         cp_wait<1>();
         __syncthreads();
 
-        kq_half_steps<TYPE, 0, 4, 4>(aq0_addr, ad0_ptr, as0_ptr, b_st, kb, n0, seg_N, row_bytes,
+        KqScales<4> scales{};
+        load_kq_scales<TYPE, 4>(b_st, warp_n, group, scales);
+        kq_half_steps<TYPE, 0, 4, 4>(aq0_addr, ad0_ptr, as0_ptr, b_st, scales, kb, n0, seg_N, row_bytes,
                                      warp_m, warp_n, group, tig, a_row, a_col, acc);
         __syncthreads();
 
@@ -1347,7 +1379,7 @@ void kq_gemm_128x128_kernel(const GemmKqArgs p) {
         const uint32_t aq1 = aq0_addr + (uint32_t) kAQStage128;
         const float* ad1 = ad0_ptr + kBT128 * 4;
         const float* as1 = kHasMin ? (as0_ptr + kBT128 * 4) : nullptr;
-        kq_half_steps<TYPE, 1, 4, 4>(aq1, ad1, as1, b_st, kb, n0, seg_N, row_bytes,
+        kq_half_steps<TYPE, 1, 4, 4>(aq1, ad1, as1, b_st, scales, kb, n0, seg_N, row_bytes,
                                      warp_m, warp_n, group, tig, a_row, a_col, acc);
         if (has_next_kb) __syncthreads();
     }

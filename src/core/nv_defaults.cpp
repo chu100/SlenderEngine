@@ -60,6 +60,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_EXP_MODE", "8"},
             {"STRATA_DEQUANT_SIDE", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_PREFILL_EQUAL", "1"},
         };
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
     } else if (mj == 12 && mn == 1) {
@@ -126,7 +127,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_LFUSE", "1"},
         };
-        if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
+        if (!defaults026) {
+            t.push_back({"STRATA_PREFILL_EQUAL", "1"});
+            if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
+        }
     } else if (mj == 7 && mn == 5) {
         // Turing (sm_75: RTX 20 series / T4 / GTX 16xx):
         // 16 verified 0-ULP / bitwise / portable Turing speed switches (no sm_80+-only GDN_TC, all <= 64 KiB SMEM).

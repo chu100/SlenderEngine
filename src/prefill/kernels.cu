@@ -3926,7 +3926,7 @@ bool gr_upmix_q8_0(const uint16_t* lo16, const void* w_up_q8_0, const float* R, 
 #else
     static const bool upmix_q8_on = [] {
         const char* v = std::getenv("STRATA_PF_UPMIX_Q8");
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     if (!upmix_q8_on || w_up_q8_0 == nullptr || ((uintptr_t) w_up_q8_0 & 1u) != 0) return false;
     const bool is2560 = (g_geom.n_embd == 2560 && g_geom.hc_lr == 320);
