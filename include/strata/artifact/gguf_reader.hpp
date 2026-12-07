@@ -526,8 +526,8 @@ private:
     void open() {
         if (try_open_native_meta()) return;
 #ifdef _WIN32
-        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
         LARGE_INTEGER li{};
         GetFileSizeEx(h, &li);
@@ -563,9 +563,14 @@ private:
         if (base_) UnmapViewOfFile(base_);
         if (map_) CloseHandle((HANDLE)map_);
         if (file_) CloseHandle((HANDLE)file_);
+        base_ = nullptr;
+        map_ = nullptr;
+        file_ = nullptr;
 #else
         if (base_) munmap((void*)base_, size_);
         if (fd_ >= 0) ::close(fd_);
+        base_ = nullptr;
+        fd_ = -1;
 #endif
     }
 

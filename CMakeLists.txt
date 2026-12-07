@@ -691,9 +691,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(qsa_merge_daily_parity PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME qsa_merge_daily_parity_default COMMAND qsa_merge_daily_parity)
     add_test(NAME qsa_merge_daily_parity_daily COMMAND qsa_merge_daily_parity)
-    set_tests_properties(qsa_merge_daily_parity_default PROPERTIES ENVIRONMENT "STRATA_ATTN_DAILY=0"
+    set_tests_properties(qsa_merge_daily_parity_default PROPERTIES
+                         ENVIRONMENT "STRATA_ATTN_DAILY=0;STRATA_QSA_SM120_8W=0;STRATA_QSA_FP16_PV=0"
                          SKIP_RETURN_CODE 77)
-    set_tests_properties(qsa_merge_daily_parity_daily PROPERTIES ENVIRONMENT "STRATA_ATTN_DAILY=1"
+    set_tests_properties(qsa_merge_daily_parity_daily PROPERTIES
+                         ENVIRONMENT "STRATA_ATTN_DAILY=1;STRATA_QSA_SM120_8W=0;STRATA_QSA_FP16_PV=0"
                          SKIP_RETURN_CODE 77)
     # the prompt path's block scores on the thread-per-head kernel (Turing) against the warp kernel, bitwise
     add_executable(qsa_scores_parity src/kernels/qsa_scores_parity.cpp)

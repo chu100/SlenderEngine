@@ -11,9 +11,15 @@
 
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -27,13 +33,22 @@ void check(bool ok, const std::string& what) {
 struct TempDir {
     fs::path path;
     TempDir() {
-        path = fs::temp_directory_path() /
-               ("strata-gguf-split-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        static int seq = 0;
+#ifdef _WIN32
+        const long pid = (long) _getpid();
+#else
+        const long pid = (long) getpid();
+#endif
+        std::error_code ec;
+        fs::path base = fs::temp_directory_path(ec);
+        if (ec) base = fs::current_path(ec);
+        path = base / ("strata-gguf-split-test-" + std::to_string(pid) + "-" + std::to_string(++seq) + "-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(path);
     }
     ~TempDir() {
-        std::error_code ignored;
-        fs::remove_all(path, ignored);
+        std::error_code ec;
+        fs::remove_all(path, ec);
     }
 };
 
@@ -113,6 +128,8 @@ int real_model(const std::string& any) {
 }
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    try {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
     std::printf("gguf_split_test\n");
     {
@@ -150,7 +167,8 @@ int main(int argc, char** argv) {
     {
         TempDir d;
         const auto paths = write_model(d.path, same);
-        fs::remove(paths[3]);
+        std::error_code remove_ec;
+        fs::remove(paths[3], remove_ec);
         std::string err;
         try { strata::gguf_split_paths(paths[0]); } catch (const std::exception& e) { err = e.what(); }
         check(err.find("missing model shard") != std::string::npos && err.find(shard_name(4, 4)) != std::string::npos,
@@ -219,9 +237,6 @@ int main(int argc, char** argv) {
     // per_layer_token_embd.weight shard 2 (supplied via --ple-gguf, or swapped in via set_split.py with
     // a mismatched split.tensors.count).
     {
-        TempDir d;
-        const fs::path s1 = d.path / shard_name(1, 2);
-        const fs::path s2 = d.path / shard_name(2, 2);
         std::vector<fixture::Kv> kv1 = {fixture::str("general.architecture", "qwen4exp")};
         for (const auto& k : fixture::split_keys(0, 2, 4)) kv1.push_back(k);
         const std::vector<Tensor> ts1 = {
@@ -229,51 +244,76 @@ int main(int argc, char** argv) {
             {"output.weight", {64, 4}, Q8_0, 2},
             {"blk.11.ffn_down_exps.weight", {32, 32, 2}, F32, 3},
         };
-        fixture::write(s1, kv1, ts1);
 
         // 1) Shard 2 absent: strict gguf_split_paths() still fails, while gguf_split_paths_present()
         //    and GgufModel::open_allow_missing_ple() succeed for this 1-tensor missing PLE layout.
-        std::string strict_err;
-        try { strata::gguf_split_paths(s1.string()); } catch (const std::exception& e) { strict_err = e.what(); }
-        check(strict_err.find("missing model shard") != std::string::npos,
-              "separate PLE: strict gguf_split_paths still reports missing shard 2");
+        {
+            TempDir d1;
+            const fs::path s1 = d1.path / shard_name(1, 2);
+            const fs::path s2 = d1.path / shard_name(2, 2);
+            fixture::write(s1, kv1, ts1);
 
-        std::vector<std::string> missing;
-        const auto present = strata::gguf_split_paths_present(s1.string(), &missing);
-        check(present.size() == 1 && present[0] == s1.string() && missing.size() == 1 && missing[0] == s2.string(),
-              "separate PLE: gguf_split_paths_present returns shard 1 and names missing shard 2");
-        check(error_of({s1.string()}).empty(),
-              "separate PLE: GgufModel({shard1}) opens when only 1-tensor PLE shard 2 is absent");
-        std::string allow_err;
-        try {
-            const strata::GgufModel m = strata::GgufModel::open_allow_missing_ple(s1.string());
-            check(m.size() == 1 && m.find("token_embd.weight") != nullptr &&
-                      m.find("per_layer_token_embd.weight") == nullptr,
-                  "separate PLE: open_allow_missing_ple loads shard 1 cleanly");
-        } catch (const std::exception& e) {
-            allow_err = e.what();
-            check(false, "separate PLE: open_allow_missing_ple failed: " + allow_err);
+            std::string strict_err;
+            try { strata::gguf_split_paths(s1.string()); } catch (const std::exception& e) { strict_err = e.what(); }
+            check(strict_err.find("missing model shard") != std::string::npos,
+                  "separate PLE: strict gguf_split_paths still reports missing shard 2");
+
+            std::vector<std::string> missing;
+            const auto present = strata::gguf_split_paths_present(s1.string(), &missing);
+            check(present.size() == 1 && present[0] == s1.string() && missing.size() == 1 && missing[0] == s2.string(),
+                  "separate PLE: gguf_split_paths_present returns shard 1 and names missing shard 2");
+            check(error_of({s1.string()}).empty(),
+                  "separate PLE: GgufModel({shard1}) opens when only 1-tensor PLE shard 2 is absent");
+            std::string allow_err;
+            try {
+                const strata::GgufModel m = strata::GgufModel::open_allow_missing_ple(s1.string());
+                check(m.size() == 1 && m.find("token_embd.weight") != nullptr &&
+                          m.find("per_layer_token_embd.weight") == nullptr,
+                      "separate PLE: open_allow_missing_ple loads shard 1 cleanly");
+            } catch (const std::exception& e) {
+                allow_err = e.what();
+                check(false, "separate PLE: open_allow_missing_ple failed: " + allow_err);
+            }
         }
 
         // 2) Unsloth set_split.py swap: shard 2 has only per_layer_token_embd.weight, split.no=1,
         //    split.count=2, and mismatched split.tensors.count=882 (instead of 4).
-        fixture::write(s2, fixture::split_keys(1, 2, 882), {{"per_layer_token_embd.weight", {64, 4}, Q8_0, 4}});
-        check(error_of({s1.string(), s2.string()}).empty(),
-              "set_split.py swap: PLE-only shard 2 with mismatched split.tensors.count opens");
+        {
+            TempDir d2;
+            const fs::path s1 = d2.path / shard_name(1, 2);
+            const fs::path s2 = d2.path / shard_name(2, 2);
+            fixture::write(s1, kv1, ts1);
+            fixture::write(s2, fixture::split_keys(1, 2, 882), {{"per_layer_token_embd.weight", {64, 4}, Q8_0, 4}});
+            check(error_of({s1.string(), s2.string()}).empty(),
+                  "set_split.py swap: PLE-only shard 2 with mismatched split.tensors.count opens");
+        }
 
         // 3) Negative guard: a non-PLE 1-tensor shard 2 with mismatched split.tensors.count is STILL refused.
-        fixture::write(s2, fixture::split_keys(1, 2, 882), {{"output_norm.weight", {32}, F32, 4}});
-        check(!error_of({s1.string(), s2.string()}).empty(),
-              "negative guard: non-PLE shard 2 with mismatched split.tensors.count is refused");
+        {
+            TempDir d3;
+            const fs::path s1 = d3.path / shard_name(1, 2);
+            const fs::path s2 = d3.path / shard_name(2, 2);
+            fixture::write(s1, kv1, ts1);
+            fixture::write(s2, fixture::split_keys(1, 2, 882), {{"output_norm.weight", {32}, F32, 4}});
+            check(!error_of({s1.string(), s2.string()}).empty(),
+                  "negative guard: non-PLE shard 2 with mismatched split.tensors.count is refused");
+        }
 
         // 4) Negative guard: shard 1 missing 2 tensors (split.tensors.count=5) is STILL refused.
-        fs::remove(s2);
-        std::vector<fixture::Kv> kv1_bad = {fixture::str("general.architecture", "qwen4exp")};
-        for (const auto& k : fixture::split_keys(0, 2, 5)) kv1_bad.push_back(k);
-        fixture::write(s1, kv1_bad, ts1);
-        check(!error_of({s1.string()}).empty(),
-              "negative guard: shard 1 missing >1 tensor is still refused");
+        {
+            TempDir d4;
+            const fs::path s1 = d4.path / shard_name(1, 2);
+            std::vector<fixture::Kv> kv1_bad = {fixture::str("general.architecture", "qwen4exp")};
+            for (const auto& k : fixture::split_keys(0, 2, 5)) kv1_bad.push_back(k);
+            fixture::write(s1, kv1_bad, ts1);
+            check(!error_of({s1.string()}).empty(),
+                  "negative guard: shard 1 missing >1 tensor is still refused");
+        }
     }
     std::printf(g_fail ? "gguf_split_test: %d FAILED\n" : "gguf_split_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "gguf_split_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

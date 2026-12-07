@@ -366,7 +366,7 @@ void reference_part(const Pair& p, cudaStream_t s) {
     // the reference, an expert at a time on all cores
     std::vector<float> ref((size_t) rows * N), ref2((size_t) rows * N);   // ref2: the same with the kernels' int8 rounding
     std::vector<std::thread> th;
-    const int nth = std::max(1, std::min(16, (int) std::thread::hardware_concurrency()));
+    const int nth = (std::max)(1, (std::min)(16, (int) std::thread::hardware_concurrency()));
     for (int w = 0; w < nth; ++w)
         th.emplace_back([&, w] {
             std::vector<float> gu, dn, h(FF), h2(FF), hq(FF), xq(N);
@@ -377,29 +377,78 @@ void reference_part(const Pair& p, cudaStream_t s) {
                     if (ids[(size_t) i] != e) continue;
                     const float* xr = x.data() + (size_t) (i / K) * N;
                     for (int f = 0; f < FF; ++f) {
-                        double gt = 0, up = 0;
+                        double gt0 = 0, gt1 = 0, gt2 = 0, gt3 = 0;
+                        double up0 = 0, up1 = 0, up2 = 0, up3 = 0;
                         const float *wg = gu.data() + (size_t) f * N, *wu = gu.data() + (size_t) (FF + f) * N;
-                        for (int k = 0; k < N; ++k) { gt += (double) wg[k] * xr[k]; up += (double) wu[k] * xr[k]; }
+                        int k = 0;
+                        for (; k + 4 <= N; k += 4) {
+                            const double x0 = xr[k], x1 = xr[k + 1], x2 = xr[k + 2], x3 = xr[k + 3];
+                            gt0 += (double) wg[k]     * x0; up0 += (double) wu[k]     * x0;
+                            gt1 += (double) wg[k + 1] * x1; up1 += (double) wu[k + 1] * x1;
+                            gt2 += (double) wg[k + 2] * x2; up2 += (double) wu[k + 2] * x2;
+                            gt3 += (double) wg[k + 3] * x3; up3 += (double) wu[k + 3] * x3;
+                        }
+                        double gt = (gt0 + gt1) + (gt2 + gt3);
+                        double up = (up0 + up1) + (up2 + up3);
+                        for (; k < N; ++k) {
+                            const double xk = xr[k];
+                            gt += (double) wg[k] * xk;
+                            up += (double) wu[k] * xk;
+                        }
                         h[(size_t) f] = (float) (gt / (1.0 + std::exp(-gt)) * up);
                     }
+                    const float* hp = h.data();
                     for (int o = 0; o < N; ++o) {
-                        double a = 0;
+                        double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
                         const float* wd = dn.data() + (size_t) o * FF;
-                        for (int f = 0; f < FF; ++f) a += (double) wd[f] * h[(size_t) f];
+                        int f = 0;
+                        for (; f + 4 <= FF; f += 4) {
+                            a0 += (double) wd[f]     * hp[f];
+                            a1 += (double) wd[f + 1] * hp[f + 1];
+                            a2 += (double) wd[f + 2] * hp[f + 2];
+                            a3 += (double) wd[f + 3] * hp[f + 3];
+                        }
+                        double a = (a0 + a1) + (a2 + a3);
+                        for (; f < FF; ++f) a += (double) wd[f] * hp[f];
                         ref[(size_t) i * N + o] = (float) a;
                     }
                     quant32(xr, xq.data(), N);
+                    const float* xqp = xq.data();
                     for (int f = 0; f < FF; ++f) {
-                        double gt = 0, up = 0;
+                        double gt0 = 0, gt1 = 0, gt2 = 0, gt3 = 0;
+                        double up0 = 0, up1 = 0, up2 = 0, up3 = 0;
                         const float *wg = gu.data() + (size_t) f * N, *wu = gu.data() + (size_t) (FF + f) * N;
-                        for (int k = 0; k < N; ++k) { gt += (double) wg[k] * xq[(size_t) k]; up += (double) wu[k] * xq[(size_t) k]; }
+                        int k = 0;
+                        for (; k + 4 <= N; k += 4) {
+                            const double x0 = xqp[k], x1 = xqp[k + 1], x2 = xqp[k + 2], x3 = xqp[k + 3];
+                            gt0 += (double) wg[k]     * x0; up0 += (double) wu[k]     * x0;
+                            gt1 += (double) wg[k + 1] * x1; up1 += (double) wu[k + 1] * x1;
+                            gt2 += (double) wg[k + 2] * x2; up2 += (double) wu[k + 2] * x2;
+                            gt3 += (double) wg[k + 3] * x3; up3 += (double) wu[k + 3] * x3;
+                        }
+                        double gt = (gt0 + gt1) + (gt2 + gt3);
+                        double up = (up0 + up1) + (up2 + up3);
+                        for (; k < N; ++k) {
+                            const double xk = xqp[k];
+                            gt += (double) wg[k] * xk;
+                            up += (double) wu[k] * xk;
+                        }
                         h2[(size_t) f] = (float) (gt / (1.0 + std::exp(-gt)) * up);
                     }
                     quant32(h2.data(), hq.data(), FF);
+                    const float* hqp = hq.data();
                     for (int o = 0; o < N; ++o) {
-                        double a = 0;
+                        double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
                         const float* wd = dn.data() + (size_t) o * FF;
-                        for (int f = 0; f < FF; ++f) a += (double) wd[f] * hq[(size_t) f];
+                        int f = 0;
+                        for (; f + 4 <= FF; f += 4) {
+                            a0 += (double) wd[f]     * hqp[f];
+                            a1 += (double) wd[f + 1] * hqp[f + 1];
+                            a2 += (double) wd[f + 2] * hqp[f + 2];
+                            a3 += (double) wd[f + 3] * hqp[f + 3];
+                        }
+                        double a = (a0 + a1) + (a2 + a3);
+                        for (; f < FF; ++f) a += (double) wd[f] * hqp[f];
                         ref2[(size_t) i * N + o] = (float) a;
                     }
                 }

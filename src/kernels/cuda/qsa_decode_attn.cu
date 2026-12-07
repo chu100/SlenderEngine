@@ -1575,6 +1575,11 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     }
     const bool lane_cell = lane_cell_attn();
     // only where qsa_decode_attn_batch runs attn_chunk_kernel; its other variants keep the per-query calls
+#if !defined(__HIPCC__)
+    if (!lane_cell && ((sm120_8w_on() && s.n_head_kv <= 24) ||
+                       (kv_mode == 1 && (fp16_pv_on() || attn_v3_on()))))
+        return false;
+#endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (!lane_cell && pre75_attn()) return false;
 #endif
@@ -1613,6 +1618,10 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
     static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
     bool per_row = lane_cell_rows;
+#if !defined(__HIPCC__)
+    per_row = per_row || (!lane_cell_rows && ((sm120_8w_on() && s.n_head_kv <= 24) ||
+                                              (kv_mode == 1 && (fp16_pv_on() || attn_v3_on()))));
+#endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
     per_row = per_row || pre75_attn();
 #endif
