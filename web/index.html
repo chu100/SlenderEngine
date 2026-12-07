@@ -1,0 +1,624 @@
+<!doctype html>
+<html lang="en" data-theme="black" data-font="system" data-corners="soft" data-size="normal">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<script src="boot.js"></script>
+<title>SlenderEngine</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app" id="app">
+  <!-- ================================================================= sidebar -->
+  <aside class="side" id="side" aria-label="Chats and projects">
+    <div class="side__top">
+      <div class="brand"><img src="favicon.svg" alt="" width="20" height="20"><span>SlenderEngine</span></div>
+      <button class="icon-btn" id="side-close" type="button" aria-label="Close sidebar" title="Close sidebar" data-icon="sidebar"></button>
+    </div>
+    <nav class="side__actions">
+      <button class="side-item" id="new-chat" type="button"><span data-icon="edit"></span><span>New chat</span></button>
+      <label class="side-search">
+        <span data-icon="search"></span>
+        <input id="chat-search" type="search" placeholder="Search chats" autocomplete="off" aria-label="Search chats">
+      </label>
+    </nav>
+    <div class="side__scroll" id="side-scroll">
+      <div class="side-head">
+        <span>Projects</span>
+        <button class="icon-btn icon-btn--sm" id="new-project" type="button" aria-label="New project" title="New project" data-icon="folder-plus"></button>
+      </div>
+      <div id="project-list" class="side-list"></div>
+      <div id="chat-list" class="side-list"></div>
+    </div>
+    <div class="side__foot">
+      <button class="side-item" id="open-settings" type="button"><span data-icon="settings"></span><span>Settings &amp; Params</span></button>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <!-- ================================================================= main -->
+  <main class="main">
+    <header class="top">
+      <div class="top__left">
+        <button class="icon-btn" id="side-open" type="button" aria-label="Open sidebar" title="Open sidebar" data-icon="sidebar"></button>
+        <button class="model-pill" id="model-pill" type="button" title="Switch model or preset" aria-haspopup="dialog">
+          <span class="dot" id="model-dot"></span>
+          <span class="model-pill__name" id="model-name">Connecting…</span>
+          <span class="model-pill__chev" data-icon="chevron-down" data-icon-class="ico--sm"></span>
+        </button>
+      </div>
+      <div class="tabs" role="tablist" aria-label="Views">
+        <button class="tab" role="tab" id="tab-chat" aria-selected="true" aria-controls="view-chat" data-tab="chat">Chat</button>
+        <button class="tab" role="tab" id="tab-analytics" aria-selected="false" aria-controls="view-analytics" data-tab="analytics">Analytics</button>
+      </div>
+      <div class="top__right">
+        <button class="icon-btn" id="top-settings" type="button" aria-label="Settings & Params" title="Settings & Params" data-icon="sliders"></button>
+        <button class="icon-btn" id="top-new" type="button" aria-label="New chat" title="New chat" data-icon="edit"></button>
+      </div>
+    </header>
+
+    <!-- Slim top loading progress banner (visible whenever engine state === "loading"|"unloading") -->
+    <div class="load-banner" id="load-banner" hidden>
+      <div class="load-banner__row">
+        <span class="dot is-busy"></span>
+        <span class="load-banner__phase" id="load-banner-phase">Loading model…</span>
+        <span class="load-banner__pct" id="load-banner-pct"></span>
+        <div class="load-banner__bar"><div class="load-banner__fill" id="load-banner-fill"></div></div>
+        <button type="button" class="btn btn--xs" id="load-banner-log-btn" hidden>Log</button>
+        <button type="button" class="btn btn--xs" id="load-banner-open-btn">Details</button>
+      </div>
+      <pre class="load-banner__tail" id="load-banner-tail" hidden></pre>
+    </div>
+
+    <!-- =============================================================== Chat view -->
+    <section class="view view--chat is-empty" id="view-chat" role="tabpanel" aria-labelledby="tab-chat">
+      <div class="thread" id="thread">
+        <div class="thread__inner">
+          <div class="chat-head" id="chat-head" hidden>
+            <span class="chat-head__project" id="chat-head-project"></span>
+          </div>
+          <div id="messages" class="messages" aria-live="polite"></div>
+        </div>
+      </div>
+      <div class="dock" id="dock">
+        <h1 class="greeting" id="greeting">Ready when you are.</h1>
+        <form class="composer" id="composer" autocomplete="off">
+          <div class="attachments" id="attachments" hidden></div>
+          <textarea id="input" rows="1" placeholder="Ask anything" aria-label="Message"></textarea>
+          <div class="composer__row">
+            <div class="composer__left">
+              <button class="icon-btn" id="attach-btn" type="button" aria-label="Attach image or text file" title="Attach image (when vision enabled) or text/code file" data-icon="plus"></button>
+            </div>
+            <div class="composer__right">
+              <div class="effort" id="effort">
+                <button class="effort__btn" id="effort-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="Reasoning effort">
+                  <span data-icon="brain"></span><span id="effort-label">High</span><span data-icon="chevron-down"></span>
+                </button>
+                <div class="menu effort__menu" id="effort-menu" role="listbox" aria-label="Reasoning effort" hidden></div>
+              </div>
+              <button class="send-btn" id="send-btn" type="submit" aria-label="Send" title="Send" data-icon="arrow-up"></button>
+              <button class="send-btn send-btn--stop" id="stop-btn" type="button" aria-label="Stop generation" title="Stop" data-icon="stop" hidden></button>
+            </div>
+          </div>
+        </form>
+        <div class="dock__note dock__stats" id="dock-note" aria-live="off">
+          <button class="dock__stat" id="dock-speed" type="button" title="Decode speed (open Analytics)">
+            <svg class="dock__ico dock__ico--speed" viewBox="0 0 16 16" aria-hidden="true">
+              <path class="dock__speed-arc" d="M2.5 12.2A6 6 0 1 1 13.5 12.2"/>
+              <line class="dock__speed-needle" x1="8" y1="9.2" x2="11.4" y2="5.8"/>
+              <circle class="dock__speed-hub" cx="8" cy="9.2" r="1.2"/>
+            </svg>
+            <span class="dock__stat-val" id="dock-speed-val">– tok/s</span>
+          </button>
+          <span class="dock__sep" aria-hidden="true"></span>
+          <button class="dock__stat" id="dock-ctx" type="button" aria-haspopup="menu" title="Context usage">
+            <svg class="dock__ico dock__ico--ring" viewBox="0 0 16 16" aria-hidden="true">
+              <circle class="dock__ring-track" cx="8" cy="8" r="6"/>
+              <circle class="dock__ring-fill" id="dock-ctx-fill" cx="8" cy="8" r="6"/>
+            </svg>
+            <span class="dock__stat-val" id="dock-ctx-val">0%</span>
+          </button>
+        </div>
+      </div>
+      <button class="jump" id="jump" type="button" aria-label="Scroll to newest message" data-icon="arrow-down" hidden></button>
+    </section>
+
+    <!-- =============================================================== Analytics view -->
+    <section class="view view--analytics" id="view-analytics" role="tabpanel" aria-labelledby="tab-analytics" hidden>
+      <div class="an" id="an">
+        <div class="an__strip">
+          <span class="an-state" id="an-state"><span class="dot"></span><span id="an-state-text">Connecting…</span></span>
+          <span class="an__facts" id="an-facts"></span>
+          <button class="an__stop" id="an-stop" type="button" hidden>Stop active</button>
+        </div>
+        <div class="an__gauges">
+          <div class="gauge-card" id="g-decode">
+            <div class="gauge-card__head"><span>Decode</span><small>tokens/sec while generating</small><span class="gauge-card__badge" id="g-decode-badge"></span></div>
+            <div class="gauge"><svg viewBox="0 0 200 116" aria-hidden="true"><path class="gauge__track" d="M20 106 A80 80 0 0 1 180 106"/><path class="gauge__arc" pathLength="100" d="M20 106 A80 80 0 0 1 180 106"/><g class="gauge__ticks"></g></svg>
+              <div class="gauge__needle"></div><div class="gauge__hub"></div>
+              <div class="gauge__value"><b>0</b><span>tok/s</span></div>
+              <div class="gauge__scale"><span>0</span><span class="gauge__max">60</span></div></div>
+            <canvas class="gauge-card__spark" id="g-decode-spark" aria-hidden="true"></canvas>
+            <div class="gauge-card__foot"></div>
+          </div>
+          <div class="gauge-card" id="g-prefill">
+            <div class="gauge-card__head"><span>Prefill</span><small>fresh prompt tokens/sec (excl. cache)</small><span class="gauge-card__badge" id="g-prefill-badge"></span></div>
+            <div class="gauge"><svg viewBox="0 0 200 116" aria-hidden="true"><path class="gauge__track" d="M20 106 A80 80 0 0 1 180 106"/><path class="gauge__arc" pathLength="100" d="M20 106 A80 80 0 0 1 180 106"/><g class="gauge__ticks"></g></svg>
+              <div class="gauge__needle"></div><div class="gauge__hub"></div>
+              <div class="gauge__value"><b>0</b><span>tok/s</span></div>
+              <div class="gauge__scale"><span>0</span><span class="gauge__max">1000</span></div></div>
+            <canvas class="gauge-card__spark" id="g-prefill-spark" aria-hidden="true"></canvas>
+            <div class="gauge-card__foot"></div>
+          </div>
+        </div>
+        <div class="an__req-head">
+          <h3 class="an__h">Recent requests</h3>
+          <span class="an__req-meta" id="an-req-meta"></span>
+        </div>
+        <div class="an-reqs" id="an-reqs"></div>
+        <h3 class="an__h" id="an-hw-h">Hardware</h3>
+        <div class="an__cards" id="an-cards"></div>
+        <h3 class="an__h" id="an-disks-h" hidden>Disks</h3>
+        <div class="an__cards" id="an-disks"></div>
+        <p class="an__note" id="an-note"></p>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ================================================================= Model Switcher & Presets Modal -->
+<dialog class="modal" id="model-modal" aria-labelledby="mm-title">
+  <div class="modal__frame">
+    <div class="modal__head">
+      <div class="modal__title-wrap">
+        <span data-icon="layers"></span>
+        <h2 id="mm-title">Models &amp; Presets</h2>
+      </div>
+      <button class="icon-btn" id="mm-close" type="button" aria-label="Close" title="Close" data-icon="x"></button>
+    </div>
+
+    <div class="modal__body">
+      <!-- Active Engine Card -->
+      <section class="engine-card" aria-label="Active engine">
+        <div class="engine-card__top">
+          <div class="engine-card__info">
+            <div class="engine-card__head">
+              <span class="engine-card__state" id="mm-active-state"><span class="dot"></span><span>Connecting…</span></span>
+              <h3 class="engine-card__name" id="mm-active-name">No model loaded</h3>
+            </div>
+            <div class="engine-card__badges" id="mm-active-badges"></div>
+          </div>
+          <div class="engine-card__actions">
+            <button type="button" class="btn btn--sm" id="mm-open-engine-cfg" title="Configure engine flags"><span data-icon="sliders" data-icon-class="ico--sm"></span><span>Engine Flags</span></button>
+            <button type="button" class="btn btn--sm" id="mm-restart-btn" title="Restart engine"><span data-icon="refresh" data-icon-class="ico--sm"></span><span>Restart</span></button>
+            <button type="button" class="btn btn--sm btn--danger" id="mm-unload-btn" title="Unload model to free VRAM"><span data-icon="power" data-icon-class="ico--sm"></span><span>Unload</span></button>
+          </div>
+        </div>
+        <div class="engine-card__error" id="mm-active-error" hidden></div>
+        <div class="vram-bar" id="mm-vram-box" hidden>
+          <div class="vram-bar__head"><span>VRAM</span><span class="mono" id="mm-vram-text">–</span></div>
+          <div class="vram-bar__track"><div class="vram-bar__fill" id="mm-vram-fill"></div></div>
+        </div>
+        <div class="mm-progress" id="mm-progress" hidden>
+          <div class="mm-progress__head">
+            <span class="dot is-busy"></span>
+            <span id="mm-progress-phase">Loading model…</span>
+            <span class="mono" id="mm-progress-pct"></span>
+          </div>
+          <div class="load-banner__bar"><div class="load-banner__fill" id="mm-progress-fill"></div></div>
+          <pre class="mm-progress__lines" id="mm-progress-lines" hidden></pre>
+        </div>
+      </section>
+
+      <!-- Quick-switch preset pills -->
+      <div class="mm-quick" id="mm-quick-presets" hidden></div>
+
+      <!-- Modal Tabs -->
+      <div class="mm-tabs" role="tablist">
+        <button type="button" class="mm-tab" role="tab" data-mm-tab="models" aria-selected="true"><span data-icon="cpu" data-icon-class="ico--sm"></span><span>Discovered Models</span></button>
+        <button type="button" class="mm-tab" role="tab" data-mm-tab="presets" aria-selected="false"><span data-icon="bookmark" data-icon-class="ico--sm"></span><span>Presets Manager</span></button>
+      </div>
+
+      <!-- Tab 1: Discovered Models -->
+      <div class="mm-pane" id="mm-pane-models">
+        <div class="mm-toolbar">
+          <input type="text" class="mm-input" id="mm-dir-input" placeholder="Models directory (leave empty for server default)">
+          <button type="button" class="btn btn--sm" id="mm-discover-btn"><span data-icon="refresh" data-icon-class="ico--sm"></span><span>Refresh</span></button>
+        </div>
+        <div class="mm-search">
+          <span data-icon="search" data-icon-class="ico--sm"></span>
+          <input type="search" id="mm-search-input" placeholder="Filter discovered models by name, quant, or architecture…" autocomplete="off">
+        </div>
+        <div class="mm-list" id="mm-models-list"></div>
+
+        <details class="manual-load">
+          <summary><span data-icon="terminal" data-icon-class="ico--sm"></span><span>Load custom GGUF path manually</span><span class="chev" data-icon="chevron-down" data-icon-class="ico--sm"></span></summary>
+          <div class="manual-load__body">
+            <div class="field"><span class="field__label">Model GGUF path</span><input type="text" id="mm-manual-path" placeholder="/path/to/model.gguf"></div>
+            <div class="field-pair">
+              <div class="field"><span class="field__label">Vision mmproj (optional)</span><input type="text" id="mm-manual-mmproj" placeholder="/path/to/mmproj.gguf"></div>
+              <div class="field"><span class="field__label">Context size</span><input type="number" id="mm-manual-ctx" min="1024" step="1024" placeholder="32768"></div>
+            </div>
+            <div class="dialog-actions">
+              <button type="button" class="btn btn--primary btn--sm" id="mm-manual-load">Load Model</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- Tab 2: Presets Manager -->
+      <div class="mm-pane" id="mm-pane-presets" hidden>
+        <div class="mm-toolbar mm-toolbar--between">
+          <button type="button" class="btn btn--primary btn--sm" id="mm-new-preset-btn"><span data-icon="save" data-icon-class="ico--sm"></span><span>Save Current as Preset</span></button>
+          <div class="btn-row">
+            <button type="button" class="btn btn--sm" id="mm-import-presets"><span data-icon="upload" data-icon-class="ico--sm"></span><span>Import JSON</span></button>
+            <button type="button" class="btn btn--sm" id="mm-export-presets"><span data-icon="download" data-icon-class="ico--sm"></span><span>Export JSON</span></button>
+          </div>
+        </div>
+
+        <!-- Inline Preset Create/Edit Form -->
+        <div class="preset-form-box" id="mm-preset-form-box" hidden>
+          <h4 id="mm-pf-title">Save Preset</h4>
+          <form id="mm-preset-form" class="preset-form">
+            <div class="field-pair">
+              <label class="field"><span class="field__label">Preset name</span><input type="text" id="mm-pf-name" required maxlength="80" placeholder="e.g. Gemma 4 31B Coding"></label>
+              <label class="field"><span class="field__label">Description</span><input type="text" id="mm-pf-desc" maxlength="160" placeholder="Optional short note"></label>
+            </div>
+            <label class="field"><span class="field__label">Model GGUF path</span><input type="text" id="mm-pf-model" placeholder="/path/to/model.gguf"></label>
+            <div class="field-grid-4">
+              <label class="field"><span class="field__label">Context</span><input type="number" id="mm-pf-ctx" min="1024" step="1024" placeholder="32768"></label>
+              <label class="field"><span class="field__label">KV cache</span>
+                <select id="mm-pf-kv"><option value="fp16">fp16</option><option value="int8">int8</option><option value="q8_0">q8_0</option></select>
+              </label>
+              <label class="field"><span class="field__label">TP</span><input type="number" id="mm-pf-tp" min="1" max="8" value="1"></label>
+              <label class="field"><span class="field__label">Spec tokens</span><input type="number" id="mm-pf-spec" min="0" max="8" value="0"></label>
+            </div>
+            <label class="field"><span class="field__label">Vision mmproj (optional)</span><input type="text" id="mm-pf-mmproj" placeholder="/path/to/mmproj.gguf"></label>
+            <label class="field"><span class="field__label">System prompt</span><textarea id="mm-pf-sys" rows="3" placeholder="Optional system prompt for this preset"></textarea></label>
+            <div class="dialog-actions">
+              <button type="button" class="btn btn--sm" id="mm-pf-cancel">Cancel</button>
+              <button type="submit" class="btn btn--primary btn--sm">Save Preset</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="mm-list" id="mm-presets-list"></div>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<!-- ================================================================= Split Settings & Params Drawer -->
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+<aside class="drawer" id="settings-drawer" aria-label="Settings and Parameters" aria-hidden="true">
+  <div class="drawer__head">
+    <h2>Settings &amp; Params</h2>
+    <button class="icon-btn" id="drawer-close" type="button" aria-label="Close settings" title="Close" data-icon="x"></button>
+  </div>
+  <nav class="drawer__tabs" role="tablist" aria-label="Settings categories">
+    <button type="button" class="drawer__tab" role="tab" data-stab="sampling" aria-selected="true">
+      <span data-icon="sliders" data-icon-class="ico--sm"></span>
+      <span>Sampling</span>
+      <span class="tab-badge tab-badge--live">Live</span>
+    </button>
+    <button type="button" class="drawer__tab" role="tab" data-stab="engine" aria-selected="false">
+      <span data-icon="cpu" data-icon-class="ico--sm"></span>
+      <span>Engine</span>
+      <span class="tab-badge tab-badge--restart">Restart</span>
+      <span class="dirty-dot" id="tab-engine-dot" hidden></span>
+    </button>
+    <button type="button" class="drawer__tab" role="tab" data-stab="interface" aria-selected="false">
+      <span data-icon="palette" data-icon-class="ico--sm"></span>
+      <span>Interface</span>
+    </button>
+  </nav>
+
+  <div class="drawer__body">
+    <!-- Tab 1: Sampling & Prompt (Live - applies immediately, zero restart) -->
+    <section class="drawer__pane" data-spane="sampling">
+      <div class="scope-banner scope-banner--live">
+        <span class="dot is-on"></span>
+        <span><b>Live settings</b> — take effect on the very next message with zero engine restart.</span>
+      </div>
+
+      <div class="field">
+        <span class="field__label">Reasoning effort</span>
+        <div class="seg" id="s-effort-seg" role="radiogroup" aria-label="Reasoning effort"></div>
+      </div>
+
+      <label class="field">
+        <span class="field__label">System prompt</span>
+        <textarea id="s-system" rows="5" placeholder="Empty uses the model's default behaviour. Applied to every chat."></textarea>
+      </label>
+
+      <div class="row-toggle">
+        <span><b>Use model defaults</b><small>Let the server pick recommended sampling values from the model card.</small></span>
+        <button type="button" class="switch" id="s-card" role="switch" aria-checked="true" aria-label="Use model defaults"></button>
+      </div>
+
+      <div id="sampling-fields" class="sampling">
+        <label class="field field--slider">
+          <span class="field__label">
+            <span>Temperature <span class="badge badge--ok" id="temp-greedy-badge" hidden>Greedy (exact)</span></span>
+            <output id="o-temp">0.70</output>
+          </span>
+          <input type="range" id="s-temp" min="0" max="2.0" step="0.05">
+        </label>
+        <label class="field field--slider">
+          <span class="field__label">Top P <output id="o-topp">0.95</output></span>
+          <input type="range" id="s-topp" min="0.05" max="1" step="0.01">
+        </label>
+        <label class="field field--slider">
+          <span class="field__label">Top K <output id="o-topk">40</output></span>
+          <input type="range" id="s-topk" min="0" max="150" step="1">
+        </label>
+        <label class="field field--slider">
+          <span class="field__label">Min P <output id="o-minp">0.05</output></span>
+          <input type="range" id="s-minp" min="0" max="0.5" step="0.01">
+        </label>
+        <label class="field field--slider">
+          <span class="field__label">Repeat penalty <output id="o-rep">1.00</output></span>
+          <input type="range" id="s-rep" min="1.0" max="1.5" step="0.01">
+        </label>
+        <label class="field field--slider">
+          <span class="field__label">Presence penalty <output id="o-pres">0.00</output></span>
+          <input type="range" id="s-pres" min="-2" max="2" step="0.05">
+        </label>
+        <label class="field field--slider">
+          <span class="field__label">Frequency penalty <output id="o-freq">0.00</output></span>
+          <input type="range" id="s-freq" min="-2" max="2" step="0.05">
+        </label>
+      </div>
+
+      <div class="field-pair">
+        <label class="field"><span class="field__label">Max tokens</span><input type="number" id="s-max" min="1" placeholder="No limit"></label>
+        <label class="field"><span class="field__label">Seed</span><input type="number" id="s-seed" placeholder="Random"></label>
+      </div>
+
+      <label class="field">
+        <span class="field__label">Stop sequences</span>
+        <input type="text" id="s-stop" placeholder="Comma-separated stop strings (optional)">
+      </label>
+
+      <div class="drawer__cta">
+        <button type="button" class="btn btn--primary" id="s-save-preset-btn"><span data-icon="save" data-icon-class="ico--sm"></span><span>Save into active preset</span></button>
+      </div>
+    </section>
+
+    <!-- Tab 2: Engine & Hardware (Restart required) -->
+    <section class="drawer__pane" data-spane="engine" hidden>
+      <div class="scope-banner scope-banner--restart">
+        <span data-icon="alert" data-icon-class="ico--sm"></span>
+        <span><b>Engine &amp; Hardware</b> — changes reload the C++ engine subprocess. Apply from the bar below.</span>
+      </div>
+
+      <div class="eng-group">
+        <h4>Model &amp; Weights</h4>
+        <label class="field"><span class="field__label">Model GGUF path</span><input type="text" id="e-model" placeholder="/path/to/model.gguf"></label>
+        <div class="field-pair">
+          <label class="field"><span class="field__label">Pack directory (<code>--pack</code>)</span><input type="text" id="e-pack" placeholder="Optional"></label>
+          <label class="field"><span class="field__label">PLE GGUF (<code>--ple</code>)</span><input type="text" id="e-ple" placeholder="Optional"></label>
+        </div>
+        <label class="field"><span class="field__label">LoRA adapter (<code>path:scale</code>)</span><input type="text" id="e-lora" placeholder="Optional, e.g. /path/lora.gguf:1.0"></label>
+      </div>
+
+      <div class="eng-group">
+        <h4>Vision</h4>
+        <label class="field"><span class="field__label">Vision projector (<code>--mmproj</code>)</span><input type="text" id="e-mmproj" placeholder="/path/to/mmproj.gguf"></label>
+        <div class="row-toggle">
+          <span><b>Disable vision (<code>--no-mmproj</code>)</b><small>Skip auto-loading sibling mmproj to save VRAM.</small></span>
+          <button type="button" class="switch" id="e-no-mmproj" role="switch" aria-checked="false" aria-label="Disable vision"></button>
+        </div>
+      </div>
+
+      <div class="eng-group">
+        <h4>Context &amp; KV Cache</h4>
+        <div class="field">
+          <span class="field__label">Context size (<code>--max-context</code>)</span>
+          <div class="seg seg--wrap" id="e-ctx-presets" role="radiogroup" aria-label="Context presets">
+            <button type="button" role="radio" data-v="8192">8K</button>
+            <button type="button" role="radio" data-v="16384">16K</button>
+            <button type="button" role="radio" data-v="32768">32K</button>
+            <button type="button" role="radio" data-v="65536">64K</button>
+            <button type="button" role="radio" data-v="131072">128K</button>
+            <button type="button" role="radio" data-v="262144">262K</button>
+          </div>
+          <input type="number" id="e-ctx" min="1024" max="1048576" step="1024" placeholder="32768">
+        </div>
+        <div class="field">
+          <span class="field__label">KV cache dtype (<code>--kv</code>)</span>
+          <div class="seg" id="e-kv" role="radiogroup" aria-label="KV cache dtype">
+            <button type="button" role="radio" data-v="fp16">fp16</button>
+            <button type="button" role="radio" data-v="int8">int8</button>
+            <button type="button" role="radio" data-v="q8_0">q8_0</button>
+          </div>
+        </div>
+        <div class="row-toggle">
+          <span><b>Pin KV cache in VRAM (<code>--kv-resident</code>)</b><small>Keep KV cache resident on GPU across requests.</small></span>
+          <button type="button" class="switch" id="e-kv-resident" role="switch" aria-checked="false" aria-label="KV resident"></button>
+        </div>
+      </div>
+
+      <div class="eng-group">
+        <h4>Speculative Decoding &amp; Batching</h4>
+        <div class="field-pair">
+          <label class="field"><span class="field__label">Draft / MTP model (<code>--draft</code>)</span><input type="text" id="e-draft" placeholder="Optional path"></label>
+          <label class="field"><span class="field__label">Draft vocab (<code>--draft-vocab</code>)</span><input type="text" id="e-draft-vocab" placeholder="Optional path"></label>
+        </div>
+        <label class="field field--slider">
+          <span class="field__label">Speculative depth (<code>--spec</code>) <output id="o-spec">Off</output></span>
+          <input type="range" id="e-spec" min="0" max="8" step="1" value="0">
+        </label>
+        <label class="field field--slider">
+          <span class="field__label">Batch slots (<code>--batch</code>) <output id="o-batch">1</output></span>
+          <input type="range" id="e-batch" min="1" max="12" step="1" value="1">
+        </label>
+        <div class="row-toggle">
+          <span><b>Batch MTP (<code>--batch-mtp</code>)</b><small>Enable multi-token prediction in batched decode.</small></span>
+          <button type="button" class="switch" id="e-batch-mtp" role="switch" aria-checked="false" aria-label="Batch MTP"></button>
+        </div>
+      </div>
+
+      <div class="eng-group">
+        <h4>GPU, MoE &amp; Advanced</h4>
+        <div class="field">
+          <span class="field__label">Tensor Parallelism (<code>--tp</code>)</span>
+          <div class="seg" id="e-tp" role="radiogroup" aria-label="Tensor parallelism">
+            <button type="button" role="radio" data-v="1">TP 1</button>
+            <button type="button" role="radio" data-v="2">TP 2</button>
+            <button type="button" role="radio" data-v="4">TP 4</button>
+          </div>
+        </div>
+        <div class="field-pair">
+          <label class="field"><span class="field__label">GPU device(s) (<code>--gpu</code>)</span><input type="text" id="e-gpu" placeholder="e.g. 0 or 0,1"></label>
+          <label class="field"><span class="field__label">Resident experts</span><input type="number" id="e-res-exp" min="0" placeholder="Auto"></label>
+        </div>
+        <div class="field-pair">
+          <label class="field"><span class="field__label">Expert cache</span><input type="number" id="e-exp-cache" min="0" placeholder="Auto"></label>
+          <label class="field"><span class="field__label">Extra CLI args</span><input type="text" id="e-extra" placeholder="e.g. --flash-attn"></label>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Interface & Data -->
+    <section class="drawer__pane" data-spane="interface" hidden>
+      <div class="field">
+        <span class="field__label">Theme</span>
+        <div class="choice-grid" id="s-theme" role="radiogroup" aria-label="Theme">
+          <button type="button" role="radio" data-v="black"><span class="swatch" style="--a:#000;--b:#171717;--c:#ececec"></span><span>Black</span></button>
+          <button type="button" role="radio" data-v="graphite"><span class="swatch" style="--a:#212121;--b:#303030;--c:#ececec"></span><span>Graphite</span></button>
+          <button type="button" role="radio" data-v="periwinkle"><span class="swatch" style="--a:#0c0d18;--b:#1c1f3d;--c:#8e97f2"></span><span>Periwinkle</span></button>
+          <button type="button" role="radio" data-v="light"><span class="swatch" style="--a:#fff;--b:#ececec;--c:#0d0d0d"></span><span>Light</span></button>
+          <button type="button" role="radio" data-v="system"><span class="swatch swatch--split" style="--a:#000;--b:#fff;--c:#7ab7ff"></span><span>System</span></button>
+        </div>
+      </div>
+
+      <div class="field">
+        <span class="field__label">Font</span>
+        <div class="font-list" id="s-font" role="radiogroup" aria-label="Font">
+          <button type="button" role="radio" data-v="system" style="font-family:'Segoe UI Variable Text','Segoe UI',ui-sans-serif,system-ui,sans-serif"><b>System</b><small>Clean native OS typography.</small></button>
+          <button type="button" role="radio" data-v="outfit" style="font-family:Outfit,sans-serif"><b>Outfit</b><small>Bundled geometric sans-serif.</small></button>
+          <button type="button" role="radio" data-v="roboto" style="font-family:Roboto,'Segoe UI',sans-serif"><b>Roboto</b><small>Even and compact for long chats.</small></button>
+          <button type="button" role="radio" data-v="georgia" style="font-family:Georgia,serif"><b>Georgia</b><small>Classic serif for reading.</small></button>
+          <button type="button" role="radio" data-v="mono" style="font-family:'Cascadia Code',Consolas,monospace"><b>Monospace</b><small>Fixed-width terminal style.</small></button>
+        </div>
+      </div>
+
+      <div class="field-pair">
+        <div class="field"><span class="field__label">Corners</span>
+          <div class="seg" id="s-corners" role="radiogroup" aria-label="Corners">
+            <button type="button" role="radio" data-v="sharp">Sharp</button>
+            <button type="button" role="radio" data-v="soft">Soft</button>
+            <button type="button" role="radio" data-v="round">Round</button>
+          </div>
+        </div>
+        <div class="field"><span class="field__label">Chat text size</span>
+          <div class="seg" id="s-size" role="radiogroup" aria-label="Chat text size">
+            <button type="button" role="radio" data-v="small">Small</button>
+            <button type="button" role="radio" data-v="normal">Normal</button>
+            <button type="button" role="radio" data-v="large">Large</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="row-toggle">
+        <span><b>Send with Enter</b><small>Shift+Enter adds a newline. Off: Ctrl+Enter sends.</small></span>
+        <button type="button" class="switch" id="s-enter" role="switch" aria-checked="true" aria-label="Send with Enter"></button>
+      </div>
+      <div class="row-toggle">
+        <span><b>Typing smoothness</b><small>Fade in newly streamed words smoothly.</small></span>
+        <button type="button" class="switch" id="s-typing" role="switch" aria-checked="true" aria-label="Typing smoothness"></button>
+      </div>
+      <div class="row-toggle">
+        <span><b>Expand thinking while streaming</b><small>Show reasoning tokens live as the model thinks.</small></span>
+        <button type="button" class="switch" id="s-think-open" role="switch" aria-checked="true" aria-label="Expand thinking while streaming"></button>
+      </div>
+      <div class="row-toggle">
+        <span><b>Auto-collapse thinking when answer starts</b><small>Smoothly folds the thinking block once the reply begins.</small></span>
+        <button type="button" class="switch" id="s-think-collapse" role="switch" aria-checked="true" aria-label="Auto-collapse thinking"></button>
+      </div>
+      <div class="row-toggle">
+        <span><b>KaTeX math rendering</b><small>Render LaTeX formulas offline using vendored KaTeX.</small></span>
+        <button type="button" class="switch" id="s-math" role="switch" aria-checked="true" aria-label="KaTeX math rendering"></button>
+      </div>
+      <div class="row-toggle">
+        <span><b>Auto-compact long chats</b><small>Summarize older turns automatically near context limit.</small></span>
+        <button type="button" class="switch" id="s-compact" role="switch" aria-checked="true" aria-label="Auto-compact long chats"></button>
+      </div>
+      <label class="field field--slider">
+        <span class="field__label">Compact threshold <output id="o-compact">80%</output></span>
+        <input type="range" id="s-compact-at" min="50" max="95" step="5">
+      </label>
+
+      <div class="eng-group">
+        <h4>Connection &amp; Server</h4>
+        <label class="field">
+          <span class="field__label">API key</span>
+          <input type="password" id="s-key" placeholder="Only needed when server requires bearer auth" autocomplete="off">
+          <span class="field__note">Stored locally in this browser only.</span>
+        </label>
+        <dl class="facts" id="facts"></dl>
+      </div>
+
+      <div class="eng-group">
+        <h4>Local Chat Data</h4>
+        <div class="row-toggle">
+          <span><b>Export chats</b><small>Download all chats, projects, and attached images as JSON.</small></span>
+          <button type="button" class="btn btn--sm" id="s-export">Export</button>
+        </div>
+        <div class="row-toggle">
+          <span><b>Import chats</b><small>Merge a previously exported SlenderEngine JSON file.</small></span>
+          <button type="button" class="btn btn--sm" id="s-import">Import</button>
+        </div>
+        <div class="row-toggle">
+          <span><b>Clear all chats</b><small>Deletes all local chats and cached image blobs. Projects remain.</small></span>
+          <button type="button" class="btn btn--sm btn--danger" id="s-wipe">Clear chats</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Sticky Dirty Bar for Engine Settings -->
+  <div class="dirty-bar" id="engine-dirty-bar" hidden>
+    <span class="dirty-bar__text">Engine settings modified</span>
+    <div class="btn-row">
+      <button type="button" class="btn btn--sm" id="engine-discard-btn">Discard</button>
+      <button type="button" class="btn btn--primary btn--sm" id="engine-apply-btn">Apply &amp; Restart Engine</button>
+    </div>
+  </div>
+</aside>
+
+<!-- ================================================================= Project Dialog -->
+<dialog class="modal modal--small" id="proj-dialog" aria-labelledby="proj-title">
+  <form method="dialog" class="modal__frame" id="proj-form">
+    <div class="modal__head">
+      <h2 id="proj-title">Project</h2>
+      <button class="icon-btn" type="button" data-close aria-label="Close" title="Close" data-icon="x"></button>
+    </div>
+    <div class="modal__body">
+      <div class="pane">
+        <label class="field"><span class="field__label">Name</span><input type="text" id="proj-name" maxlength="80" required></label>
+        <label class="field"><span class="field__label">Instructions</span>
+          <textarea id="proj-instr" rows="7" placeholder="Optional instructions appended after the system prompt in every chat of this project."></textarea>
+        </label>
+        <div class="dialog-actions">
+          <button class="btn" type="button" data-close>Cancel</button>
+          <button class="btn btn--primary" value="save" id="proj-save">Save</button>
+        </div>
+      </div>
+    </div>
+  </form>
+</dialog>
+
+<div class="menu ctx-menu" id="ctx-menu" role="menu" hidden></div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<input type="file" id="file-input" multiple hidden>
+<input type="file" id="import-input" accept="application/json,.json" hidden>
+<input type="file" id="preset-import-input" accept="application/json,.json" hidden>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

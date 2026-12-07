@@ -1,0 +1,197 @@
+"""Starlette ASGI application factory, Bearer auth middleware, static mount, and CLI entrypoint."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import hmac
+from pathlib import Path
+from typing import Any
+
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
+from starlette.responses import JSONResponse
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from . import api_admin, api_anthropic, api_openai
+from .engine import AsyncEngineSupervisor
+from .media import MediaManager
+from .presets import PresetStore
+
+_DEFAULT_WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+_DEFAULT_PRESETS_FILE = Path.home() / ".config" / "slenderengine" / "presets.json"
+
+
+@dataclasses.dataclass
+class ServerConfig:
+    host: str = "127.0.0.1"
+    port: int = 8080
+    api_key: str | None = None
+    allow_remote_images: bool = False
+    model_dirs: list[str] = dataclasses.field(default_factory=list)
+    presets_file: str = str(_DEFAULT_PRESETS_FILE)
+    initial_preset: str | None = None
+    initial_engine: dict[str, Any] = dataclasses.field(default_factory=dict)
+    bin_dir: str | None = None
+    web_dir: str | None = str(_DEFAULT_WEB_DIR)
+    # Test/embedding overrides:
+    engine_override: AsyncEngineSupervisor | None = None
+    media_work_dir: str | None = None
+
+
+class _BearerAuthMiddleware:
+    """Pure ASGI Bearer / x-api-key auth protecting `/v1/*` while leaving `/health` and static UI open."""
+
+    def __init__(self, app, api_key: str):
+        self.app = app
+        self._key = api_key.encode("utf-8")
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path") or ""
+        method = scope.get("method") or "GET"
+        if method == "OPTIONS" or not path.startswith("/v1/"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        token: bytes | None = None
+        auth = headers.get(b"authorization", b"").decode("latin-1")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip().encode("utf-8")
+        elif b"x-api-key" in headers:
+            token = headers[b"x-api-key"].strip()
+
+        if token is None or not hmac.compare_digest(token, self._key):
+            resp = JSONResponse({"error": {"message": "Unauthorized", "type": "authentication_error"}}, status_code=401)
+            await resp(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+def create_app(config: ServerConfig | None = None) -> Starlette:
+    cfg = config or ServerConfig()
+    engine = cfg.engine_override or AsyncEngineSupervisor(bin_dir=cfg.bin_dir)
+    presets = PresetStore(cfg.presets_file)
+    media = MediaManager(work_dir=cfg.media_work_dir, allow_remote_images=cfg.allow_remote_images)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: Starlette):
+        if cfg.initial_preset:
+            p = presets.get(cfg.initial_preset)
+            if p is not None:
+                await engine.load(p.get("engine") or {}, preset_id=cfg.initial_preset)
+        elif cfg.initial_engine.get("model"):
+            await engine.load(cfg.initial_engine)
+        try:
+            yield
+        finally:
+            await engine.shutdown()
+
+    routes: list[Any] = [
+        Route("/health", api_admin.health, methods=["GET"]),
+        Route("/metrics", api_admin.metrics, methods=["GET"]),
+        Route("/props", api_admin.props, methods=["GET"]),
+        Route("/slots", api_admin.slots, methods=["GET"]),
+        # OpenAI & Codex endpoints
+        Route("/v1/models", api_openai.list_models, methods=["GET"]),
+        Route("/v1/chat/completions", api_openai.chat_completions, methods=["POST"]),
+        Route("/v1/completions", api_openai.text_completions, methods=["POST"]),
+        Route("/v1/responses", api_openai.codex_responses, methods=["POST"]),
+        # Anthropic endpoints
+        Route("/v1/messages", api_anthropic.messages_endpoint, methods=["POST"]),
+        Route("/v1/messages/count_tokens", api_anthropic.count_tokens, methods=["POST"]),
+        # Admin, telemetry, discovery, engine lifecycle, presets
+        Route("/v1/status", api_admin.status, methods=["GET"]),
+        Route("/v1/live", api_admin.live, methods=["GET"]),
+        Route("/v1/cancel", api_admin.cancel_requests, methods=["POST"]),
+        Route("/v1/models/discover", api_admin.models_discover, methods=["GET"]),
+        Route("/v1/engine/load", api_admin.engine_load, methods=["POST"]),
+        Route("/v1/engine/unload", api_admin.engine_unload, methods=["POST"]),
+        Route("/v1/engine/restart", api_admin.engine_restart, methods=["POST"]),
+        Route("/v1/engine/vram", api_admin.engine_vram, methods=["GET"]),
+        Route("/v1/presets", api_admin.presets_list, methods=["GET"]),
+        Route("/v1/presets", api_admin.presets_create, methods=["POST"]),
+        Route("/v1/presets/{id}", api_admin.presets_update, methods=["PUT"]),
+        Route("/v1/presets/{id}", api_admin.presets_delete, methods=["DELETE"]),
+        Route("/v1/presets/{id}/activate", api_admin.presets_activate, methods=["POST"]),
+    ]
+
+    if cfg.web_dir and Path(cfg.web_dir).is_dir():
+        routes.append(Mount("/", app=StaticFiles(directory=cfg.web_dir, html=True), name="static"))
+
+    middleware = [
+        Middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]),
+    ]
+    if cfg.api_key:
+        middleware.append(Middleware(_BearerAuthMiddleware, api_key=cfg.api_key))
+
+    app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
+    app.state.config = cfg
+    app.state.engine = engine
+    app.state.presets = presets
+    app.state.media = media
+    app.state.hw_cache = {}
+    return app
+
+
+def parse_args(argv: list[str] | None = None) -> ServerConfig:
+    p = argparse.ArgumentParser(prog="python -m server", description="SlenderEngine async HTTP server")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8080)
+    p.add_argument("-m", "--model", default=None)
+    p.add_argument("--preset", default=None)
+    p.add_argument("--presets-file", default=str(_DEFAULT_PRESETS_FILE))
+    p.add_argument("--model-dir", action="append", default=[], dest="model_dirs")
+    p.add_argument("--api-key", default=None)
+    p.add_argument("--allow-remote-images", action="store_true")
+    p.add_argument("--bin-dir", default=None)
+    p.add_argument("--web-dir", default=str(_DEFAULT_WEB_DIR))
+    # Pass-through engine defaults
+    p.add_argument("--pack", default=None)
+    p.add_argument("--ple", default=None)
+    p.add_argument("--max-context", type=int, default=None)
+    p.add_argument("--kv", default=None)
+    p.add_argument("--kv-resident", type=int, default=None)
+    p.add_argument("--spec", type=int, default=None)
+    p.add_argument("--draft", default=None)
+    p.add_argument("--lora", action="append", default=None)
+    p.add_argument("--mmproj", default=None)
+    p.add_argument("--no-mmproj", action="store_true")
+    p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--gpu", default=None)
+    p.add_argument("--tp", type=int, default=None)
+    p.add_argument("--resident-experts", action="store_true")
+    p.add_argument("--expert-cache", default=None)
+    args = p.parse_args(argv)
+
+    eng: dict[str, Any] = {}
+    for k in ("model", "pack", "ple", "max_context", "kv", "kv_resident", "spec", "draft", "lora",
+              "mmproj", "no_mmproj", "batch", "gpu", "tp", "resident_experts", "expert_cache"):
+        v = getattr(args, k)
+        if v is not None and v is not False:
+            eng[k] = v
+
+    return ServerConfig(
+        host=args.host,
+        port=args.port,
+        api_key=args.api_key,
+        allow_remote_images=args.allow_remote_images,
+        model_dirs=args.model_dirs,
+        presets_file=args.presets_file,
+        initial_preset=args.preset,
+        initial_engine=eng,
+        bin_dir=args.bin_dir,
+        web_dir=args.web_dir,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    import uvicorn
+    cfg = parse_args(argv)
+    uvicorn.run(create_app(cfg), host=cfg.host, port=cfg.port)
+    return 0

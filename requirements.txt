@@ -17,6 +17,10 @@ pillow==12.3.0; python_version < "3.11"
 psutil==7.2.2
 # the web app's attached PDFs (serve/builtin_tools.py); without it a PDF is refused with a note saying so
 pypdf==6.1.3
+# async HTTP server (server/)
+starlette>=0.40.0
+uvicorn>=0.30.0
+httpx>=0.27.0
 
 # their dependencies
 markupsafe==3.0.3

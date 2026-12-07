@@ -1,0 +1,183 @@
+"""Tests for server/presets.py (GGUF peek, discovery, PresetStore, argv) and server/media.py."""
+from __future__ import annotations
+
+import base64
+import io
+import struct
+import time
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from server.media import MediaManager, decode_image_source, normalize_image, space_free_temp_dir
+from server.presets import PresetStore, build_engine_argv, discover_models, peek_gguf
+
+
+def _write_synthetic_gguf(path: Path, *, arch: str = "qwen35moe", name: str = "Qwen4-Test",
+                          file_type: int = 15, ctx: int = 131072, blocks: int = 48,
+                          split_count: int = 1, split_no: int = 0, big_vocab: int = 2000) -> None:
+    buf = bytearray()
+    buf += struct.pack("<IIQQ", 0x46554747, 3, 2, 8)  # magic, v3, 2 tensors, 8 kv entries
+
+    def add_str(s: str):
+        b = s.encode("utf-8")
+        buf.extend(struct.pack("<Q", len(b)))
+        buf.extend(b)
+
+    def kv_str(k: str, v: str):
+        add_str(k)
+        buf.extend(struct.pack("<I", 8))
+        add_str(v)
+
+    def kv_u32(k: str, v: int):
+        add_str(k)
+        buf.extend(struct.pack("<II", 4, v))
+
+    kv_str("general.architecture", arch)
+    kv_str("general.name", name)
+    kv_u32("general.file_type", file_type)
+    kv_u32(f"{arch}.context_length", ctx)
+    kv_u32(f"{arch}.block_count", blocks)
+    kv_u32("split.count", split_count)
+    kv_u32("split.no", split_no)
+    # Large string array that peek_gguf must skip fast!
+    add_str("tokenizer.ggml.tokens")
+    buf.extend(struct.pack("<IIQ", 9, 8, big_vocab))
+    for i in range(big_vocab):
+        add_str(f"tok_{i}")
+    # Dummy tensor table trailing data (must never be read!)
+    buf.extend(b"\x00" * 4096)
+    path.write_bytes(bytes(buf))
+
+
+def test_fast_gguf_peek_and_discovery_and_siblings(tmp_path: Path):
+    mdir = tmp_path / "qwen4"
+    mdir.mkdir()
+    s1 = mdir / "Qwen4-35B-Q4_K_M-00001-of-00002.gguf"
+    s2 = mdir / "Qwen4-35B-Q4_K_M-00002-of-00002.gguf"
+    _write_synthetic_gguf(s1, split_count=2, split_no=0)
+    _write_synthetic_gguf(s2, split_count=2, split_no=1)
+    (mdir / "mmproj-Qwen4-BF16.gguf").write_bytes(b"mmproj")
+    (mdir / "Qwen4-dflash2-draft.gguf").write_bytes(b"draft")
+    (mdir / "my-style.lora.gguf").write_bytes(b"lora")
+    (mdir / "pack_qwen4").mkdir()
+
+    t0 = time.perf_counter()
+    meta = peek_gguf(s1)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert dt_ms < 50.0  # typically < 2ms
+    assert meta["arch"] == "qwen35moe"
+    assert meta["name"] == "Qwen4-Test"
+    assert meta["quant"] == "Q4_K_M"
+    assert meta["context_length"] == 131072
+    assert meta["block_count"] == 48
+    assert meta["split_count"] == 2
+
+    found = discover_models([tmp_path])
+    assert len(found) == 1
+    m = found[0]
+    assert m["path"] == str(s1)
+    assert m["shard_count"] == 2
+    assert m["size_bytes"] == s1.stat().st_size + s2.stat().st_size
+    assert m["mmproj"].endswith("mmproj-Qwen4-BF16.gguf")
+    assert m["draft"].endswith("Qwen4-dflash2-draft.gguf")
+    assert m["pack"].endswith("pack_qwen4")
+    assert len(m["loras"]) == 1
+
+
+def test_preset_store_crud_and_argv(tmp_path: Path):
+    store_path = tmp_path / "presets.json"
+    store = PresetStore(store_path)
+    assert store.list() == []
+
+    p1 = store.upsert({
+        "id": "qwen4",
+        "name": "Qwen4 Local",
+        "engine": {"model": "/m/qwen4.gguf", "lora": "/m/a.lora.gguf:0.75", "batch": 4, "batch_mtp": True},
+        "sampling": {"temperature": 0.6, "top_p": 0.95},
+        "system_prompt": "Be concise.",
+    })
+    assert p1["id"] == "qwen4"
+    dup = store.duplicate("qwen4", "Qwen4 Copy")
+    assert dup["id"] != "qwen4" and dup["name"] == "Qwen4 Copy"
+
+    # Reload from disk to verify atomic persistence
+    store2 = PresetStore(store_path)
+    assert len(store2.list()) == 2
+    assert store2.get("qwen4")["system_prompt"] == "Be concise."
+    assert store2.delete(dup["id"]) is True
+    assert store2.delete("missing") is False
+
+    argv, backend = build_engine_argv(p1["engine"])
+    assert backend == "slenderengine"
+    assert "--serve" in argv
+    assert "--lora" in argv and "/m/a.lora.gguf:0.75" in argv
+    assert "--batch" in argv and "4" in argv and "--batch-mtp" in argv
+
+    argv_tp, backend_tp = build_engine_argv({"model": "/m/q.gguf", "tp": 2, "draft_vocab": "/m/dv.bin"})
+    assert backend_tp == "sfnx"
+    assert "--draft-vocab" in argv_tp
+
+    # Auto-detect sibling parent pack_* with matching native_experts.txt and boolean --resident-experts
+    root = tmp_path / "qwen4_layout"
+    sub = root / "UD-Q4_K_M"
+    sub.mkdir(parents=True)
+    mfile = sub / "Qwen4-UD-Q4_K_M-00001-of-00002.gguf"
+    _write_synthetic_gguf(mfile, split_count=2, split_no=0)
+    pdir = root / "pack_q4"
+    pdir.mkdir()
+    (pdir / "native_experts.txt").write_text(
+        "# strata native experts v3: absolute offsets in Qwen4-UD-Q4_K_M-00001-of-00002.gguf\n0 23 13 0 1 2 3 4\n",
+        encoding="utf-8",
+    )
+    argv_auto, _ = build_engine_argv({"model": str(mfile), "resident_experts": True})
+    assert "--pack" in argv_auto and argv_auto[argv_auto.index("--pack") + 1] == str(pdir)
+    assert "--resident-experts" in argv_auto
+    re_idx = argv_auto.index("--resident-experts")
+    assert re_idx == len(argv_auto) - 1 or argv_auto[re_idx + 1].startswith("--")
+
+
+def test_media_exif_rgb_resize_ssrf_and_cleanup(tmp_path: Path):
+    # Create 40x20 RGBA image with EXIF Orientation=6 (90 deg CW -> becomes 20x40 after transpose)
+    im = Image.new("RGB", (40, 20), (255, 0, 0))
+    exif = im.getexif()
+    exif[0x0112] = 6  # Rotate 270 CW / 90 CCW stored -> exif_transpose rotates 270 -> swaps W and H!
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", exif=exif)
+    raw = buf.getvalue()
+
+    norm_bytes, key1 = normalize_image(raw, max_edge=30)
+    assert len(key1) == 16
+    with Image.open(io.BytesIO(norm_bytes)) as out_im:
+        assert out_im.mode == "RGB"
+        # After transpose (20x40) and max_edge=30 resize -> (15x30)
+        assert out_im.size == (15, 30)
+
+    # Same normalized bytes produce identical 64-bit img_key
+    _, key2 = normalize_image(raw, max_edge=30)
+    assert key1 == key2
+
+    # Remote images disabled by default
+    with pytest.raises(ValueError, match="disabled"):
+        decode_image_source("https://example.com/a.png", allow_remote_images=False)
+
+    # SSRF protection blocks loopback & cloud metadata IPs even when remote images enabled
+    for blocked in ("http://127.0.0.1/secret.png", "http://169.254.169.254/latest/meta-data/", "http://10.0.0.1/x.png"):
+        with pytest.raises(ValueError, match="Blocked non-public"):
+            decode_image_source(blocked, allow_remote_images=True)
+
+    # Space-free temp dir + per-request cleanup
+    spaced = tmp_path / "dir with spaces"
+    spaced.mkdir()
+    work = space_free_temp_dir(spaced)
+    assert " " not in str(work)
+
+    b64_uri = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+    mgr = MediaManager(work_dir=tmp_path / "se_clean")
+    with mgr.prepare_sync([b64_uri, b64_uri]) as prep:
+        assert len(prep.paths) == 2
+        assert "|" in prep.media_spec
+        assert all(p.is_file() for p in prep.paths)
+        saved_paths = list(prep.paths)
+    assert all(not p.exists() for p in saved_paths)

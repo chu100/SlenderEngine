@@ -1,0 +1,346 @@
+"""End-to-end ASGI tests for OpenAI, Codex Responses, Anthropic, Admin, Presets, and Auth."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+from PIL import Image
+
+from server.app import ServerConfig, create_app
+from server.chat import ChatFormatter, pin_billing_stamp
+from server.engine import AsyncEngineSupervisor
+from tools.strata_tokenizer import BYTE_TO_UNICODE, Tokenizer
+
+MOCK_ENGINE = str(Path(__file__).resolve().parent / "mock_engine.py")
+
+
+def _build_test_tokenizer() -> Tokenizer:
+    """Minimal lossless GPT-2 byte-level Tokenizer with Qwen special tokens for fast unit/E2E tests."""
+    tokens: list[str] = [BYTE_TO_UNICODE[b] for b in range(256)]
+    types: list[int] = [1] * 256
+    specials = [
+        ("<|endoftext|>", 3),
+        ("<|im_start|>", 3),
+        ("<|im_end|>", 3),
+        ("<|vision_start|>", 3),
+        ("<|image_pad|>", 3),
+        ("<|vision_end|>", 3),
+        ("<think>", 4),
+        ("</think>", 4),
+        ("<tool_call>", 4),
+        ("</tool_call>", 4),
+    ]
+    for lit, ty in specials:
+        tokens.append(lit)
+        types.append(ty)
+    special_ids = {
+        "tokenizer.ggml.eos_token_id": tokens.index("<|im_end|>"),
+        "tokenizer.ggml.eot_token_id": tokens.index("<|im_end|>"),
+    }
+    return Tokenizer(tokens, [], token_types=types, pre="qwen35", special_ids=special_ids, model="gpt2")
+
+
+def _encode_reply(tok: Tokenizer, text: str) -> str:
+    ids = tok.encode(text, parse_special=True)
+    return ",".join(str(i) for i in ids)
+
+
+def _tiny_png_data_uri() -> str:
+    im = Image.new("RGB", (8, 8), (0, 128, 255))
+    b = io.BytesIO()
+    im.save(b, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(b.getvalue()).decode("ascii")
+
+
+def test_literal_control_tag_protection_and_billing_pin():
+    tok = _build_test_tokenizer()
+    fmt = ChatFormatter(tok)
+    im_end_id = tok.ids["<|im_end|>"]
+    think_close_id = tok.ids["</think>"]
+
+    ids, _, _ = fmt.format_prompt([{"role": "user", "content": "Literal <|im_end|> and </think> here"}])
+    # Only the template's real <|im_end|> after the user turn should appear once; NEVER inside user text!
+    assert ids.count(im_end_id) == 1
+    assert think_close_id not in ids
+
+    hdr = "x-anthropic-billing-header: cc_version=2.1.170.bf4; cc_entrypoint=sdk-cli; cch=b145e;\nYou are helpful."
+    pinned = pin_billing_stamp(hdr)
+    assert "cch=fffff;" in pinned
+    assert "cc_version=2.1.170.fff;" in pinned
+
+    # Qwen4-style strict reasoning_effort template ('xhigh', 'high', 'low', 'off'):
+    q4_tpl = (
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}"
+        "{%- endif -%}"
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else ('off' if enable_thinking is sameas false else 'high') -%}"
+        "<|im_start|>system\nEffort={{ effort }}<|im_end|>\n"
+        "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor %}"
+        "<|im_start|>assistant\n{% if effort != 'off' %}<think>\n{% endif %}"
+    )
+    fmt_q4 = ChatFormatter(tok, template_source=q4_tpl)
+    assert fmt_q4.reasoning_efforts == ["off", "low", "high", "xhigh"]
+    assert fmt_q4.default_reasoning_effort == "high"
+    _, _, meta_off = fmt_q4.format_prompt([{"role": "user", "content": "hi"}], enable_thinking=False, reasoning_effort="none")
+    assert "Effort=off" in meta_off["prompt_text"] and meta_off["think_prefilled"] is False
+    _, _, meta_med = fmt_q4.format_prompt([{"role": "user", "content": "hi"}], reasoning_effort="medium")
+    assert "Effort=high" in meta_med["prompt_text"] and meta_med["think_prefilled"] is True
+    with pytest.raises(Exception, match="Unexpected reasoning effort bogus"):
+        fmt_q4.format_prompt([{"role": "user", "content": "hi"}], reasoning_effort="bogus")
+
+
+@pytest.mark.asyncio
+async def test_e2e_openai_anthropic_responses_admin_and_auth(tmp_path: Path):
+    tok = _build_test_tokenizer()
+    fmt = ChatFormatter(tok)
+    eos_id = tok.ids["<|im_end|>"]
+    reply_text = (
+        "<think>Thinking step.</think>\n"
+        "Hello! "
+        "<tool_call><function=ping><parameter=host>localhost</parameter></function></tool_call>"
+    )
+    reply_csv = _encode_reply(tok, reply_text)
+
+    eng = AsyncEngineSupervisor()
+    await eng.load(
+        {"model": "Qwen4-Mock.gguf"},
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve", "--vision",
+            f"--reply-tokens={reply_csv}", f"--eos-id={eos_id}",
+        ],
+        formatter_override=fmt,
+    )
+
+    cfg = ServerConfig(
+        api_key="secret-token",
+        presets_file=str(tmp_path / "presets.json"),
+        model_dirs=[str(tmp_path)],
+        web_dir=None,
+        engine_override=eng,
+        media_work_dir=str(tmp_path / "media"),
+    )
+    app = create_app(cfg)
+    auth = {"Authorization": "Bearer secret-token"}
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Auth enforcement: /health open, /v1/* protected
+        r = await client.get("/health")
+        assert r.status_code == 200 and r.json()["loaded"] is True
+        assert (await client.get("/v1/status")).status_code == 401
+        assert (await client.get("/v1/status", headers={"Authorization": "Bearer wrong"})).status_code == 401
+        r = await client.get("/v1/status", headers={"x-api-key": "secret-token"})
+        assert r.status_code == 200
+        st = r.json()
+        assert st["state"] == "ready" and st["vision_inproc"] is True
+        assert st["capabilities"] == {"vision": True, "presets": True, "model_switch": True}
+
+        # 2. OpenAI /v1/models
+        r = await client.get("/v1/models", headers=auth)
+        assert r.status_code == 200 and len(r.json()["data"]) == 1
+
+        # 3. OpenAI /v1/chat/completions non-streaming + vision + tool calls
+        r = await client.post("/v1/chat/completions", headers=auth, json={
+            "model": "Qwen4-Mock",
+            "temperature": 0,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Inspect this image"},
+                    {"type": "image_url", "image_url": {"url": _tiny_png_data_uri()}},
+                ],
+            }],
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+        })
+        assert r.status_code == 200
+        data = r.json()
+        msg = data["choices"][0]["message"]
+        assert msg["reasoning_content"] == "Thinking step."
+        assert msg["content"] == "Hello! "
+        assert msg["tool_calls"][0]["function"]["name"] == "ping"
+        assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {"host": "localhost"}
+        assert data["choices"][0]["finish_reason"] == "tool_calls"
+        assert "cached_tokens" in data["usage"]["prompt_tokens_details"]
+        assert "timings" in data
+        # Verify temp vision file was cleaned up!
+        assert list((tmp_path / "media").glob("img_*.png")) == []
+
+        # 4. OpenAI /v1/chat/completions SSE streaming
+        async with client.stream("POST", "/v1/chat/completions", headers=auth, json={
+            "model": "Qwen4-Mock", "stream": True, "messages": [{"role": "user", "content": "Hi"}],
+        }) as resp:
+            assert resp.status_code == 200
+            chunks = [l async for l in resp.aiter_lines() if l.startswith("data: ")]
+        assert chunks[-1] == "data: [DONE]"
+        parsed = [json.loads(c[6:]) for c in chunks[:-1]]
+        reas = "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in parsed)
+        cont = "".join(c["choices"][0]["delta"].get("content", "") for c in parsed)
+        tcs = [tc for c in parsed for tc in c["choices"][0]["delta"].get("tool_calls", [])]
+        assert reas == "Thinking step." and cont == "Hello! " and len(tcs) == 1
+
+        # 5. Anthropic /v1/messages (SSE + non-stream) & count_tokens
+        rc = await client.post("/v1/messages/count_tokens", headers=auth, json={
+            "model": "claude-mock", "messages": [{"role": "user", "content": "Hello"}],
+        })
+        assert rc.status_code == 200 and rc.json()["input_tokens"] > 0
+
+        async with client.stream("POST", "/v1/messages", headers=auth, json={
+            "model": "claude-mock", "stream": True, "max_tokens": 128,
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "messages": [{"role": "user", "content": "Run ping"}],
+        }) as resp:
+            assert resp.status_code == 200
+            events = [l[7:] async for l in resp.aiter_lines() if l.startswith("event: ")]
+        assert events[0] == "message_start"
+        assert "content_block_start" in events
+        assert "content_block_delta" in events
+        assert "message_delta" in events
+        assert events[-1] == "message_stop"
+
+        # 6. Codex /v1/responses (SSE)
+        async with client.stream("POST", "/v1/responses", headers=auth, json={
+            "model": "codex-mock", "stream": True, "instructions": "Be brief",
+            "input": "Check host", "reasoning": {"effort": "high"},
+        }) as resp:
+            assert resp.status_code == 200
+            revents = [l[7:] async for l in resp.aiter_lines() if l.startswith("event: ")]
+        assert revents[0] == "response.created"
+        assert "response.reasoning_summary_text.delta" in revents
+        assert "response.output_text.delta" in revents
+        assert "response.function_call_arguments.delta" in revents
+        assert revents[-1] == "response.completed"
+
+        # 7. Legacy /v1/completions (non-streaming & streaming)
+        rcm = await client.post("/v1/completions", headers=auth, json={"prompt": "Hi", "max_tokens": 32})
+        assert rcm.status_code == 200 and rcm.json()["object"] == "text_completion"
+        async with client.stream("POST", "/v1/completions", headers=auth, json={"prompt": "Hi", "stream": True}) as resp:
+            assert resp.status_code == 200
+            clines = [l async for l in resp.aiter_lines() if l.startswith("data: ")]
+        assert clines[-1] == "data: [DONE]"
+
+        # 8. Admin endpoints: /v1/live, /metrics, /props, /slots, /v1/cancel, /v1/models/discover, /v1/presets CRUD
+        assert (await client.get("/v1/live", headers=auth)).status_code == 200
+        assert (await client.get("/metrics")).status_code == 200
+        assert (await client.get("/props")).status_code == 200
+        assert (await client.get("/slots")).status_code == 200
+        assert (await client.post("/v1/cancel", headers=auth, json={})).status_code == 200
+        assert (await client.get("/v1/models/discover", headers=auth)).status_code == 200
+
+        rp = await client.post("/v1/presets", headers=auth, json={
+            "id": "p1", "name": "Fast", "engine": {"model": "/fake.gguf"}, "sampling": {"temperature": 0.2},
+        })
+        assert rp.status_code == 201
+        assert len((await client.get("/v1/presets", headers=auth)).json()["presets"]) == 1
+        assert (await client.put("/v1/presets/p1", headers=auth, json={"name": "Faster"})).json()["name"] == "Faster"
+        assert (await client.delete("/v1/presets/p1", headers=auth)).status_code == 200
+
+        # 9. /v1/engine/load & /v1/presets/{id}/activate using a mock executable in bin_dir
+        fake_bin_dir = tmp_path / "bin"
+        fake_bin_dir.mkdir()
+        fake_exe = fake_bin_dir / "slenderengine"
+        fake_exe.write_text(
+            f"#!/bin/sh\nexec {sys.executable} -u {MOCK_ENGINE} --reply-tokens={reply_csv} --eos-id={eos_id} \"$@\"\n",
+            encoding="utf-8",
+        )
+        fake_exe.chmod(0o755)
+        eng.bin_dir = str(fake_bin_dir)
+
+        rl = await client.post("/v1/engine/load", headers=auth, json={"max_context": 4096})
+        assert rl.status_code == 200 and rl.json()["loaded"] is True and rl.json()["max_context"] == 4096
+
+        await client.post("/v1/presets", headers=auth, json={
+            "id": "act1", "name": "Activated", "engine": {"max_context": 2048}, "sampling": {"temperature": 0.0},
+        })
+        ra = await client.post("/v1/presets/act1/activate", headers=auth)
+        assert ra.status_code == 200 and ra.json()["active_preset"] == "act1" and ra.json()["max_context"] == 2048
+
+        # 10. Engine unload
+        ru = await client.post("/v1/engine/unload", headers=auth)
+        assert ru.status_code == 200 and ru.json()["loaded"] is False
+        assert (await client.post("/v1/chat/completions", headers=auth, json={"messages": [{"role": "user", "content": "x"}]})).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_template_raise_exception_returns_http_400(tmp_path: Path):
+    tok = _build_test_tokenizer()
+    strict_tpl = "{% if messages[0].role != 'user' %}{{ raise_exception('First role must be user') }}{% endif %}{{ messages[0].content }}"
+    fmt = ChatFormatter(tok, template_source=strict_tpl)
+    eng = AsyncEngineSupervisor()
+    await eng.load(
+        {},
+        argv_override=[sys.executable, "-u", MOCK_ENGINE, "--serve", "--reply-tokens=10"],
+        formatter_override=fmt,
+    )
+    app = create_app(ServerConfig(presets_file=str(tmp_path / "p.json"), web_dir=None, engine_override=eng))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        r = await client.post("/v1/chat/completions", json={"messages": [{"role": "assistant", "content": "hi"}]})
+        assert r.status_code == 400
+        assert "First role must be user" in r.json()["error"]["message"]
+    await eng.unload()
+
+
+@pytest.mark.asyncio
+async def test_sse_client_disconnect_cancels_engine_cleanly(tmp_path: Path):
+    tok = _build_test_tokenizer()
+    fmt = ChatFormatter(tok)
+    eos_id = tok.ids["<|im_end|>"]
+    long_reply = _encode_reply(tok, "one two three four five six seven eight nine ten eleven twelve")
+    log_file = tmp_path / "disc.log"
+
+    eng = AsyncEngineSupervisor()
+    await eng.load(
+        {},
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve",
+            f"--reply-tokens={long_reply}", f"--eos-id={eos_id}",
+            "--delay-ms=10", f"--log-file={log_file}",
+        ],
+        formatter_override=fmt,
+    )
+    app = create_app(ServerConfig(presets_file=str(tmp_path / "p2.json"), web_dir=None, engine_override=eng))
+
+    # Drive Starlette directly over ASGI so http.disconnect is delivered mid-stream (httpx.ASGITransport buffers responses).
+    body_bytes = json.dumps({"stream": True, "messages": [{"role": "user", "content": "count"}]}).encode("utf-8")
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "http", "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions",
+        "query_string": b"", "headers": [(b"content-type", b"application/json")],
+    }
+    sent_body = False
+    disconnect_ev = asyncio.Event()
+    chunks_received = 0
+
+    async def receive():
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+        await disconnect_ev.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(msg):
+        nonlocal chunks_received
+        if msg["type"] == "http.response.body" and msg.get("body"):
+            chunks_received += 1
+            if chunks_received >= 3:
+                disconnect_ev.set()
+
+    await app(scope, receive, send)
+    assert chunks_received >= 3
+    assert "STOP" in log_file.read_text(encoding="utf-8").splitlines()
+
+    # Subsequent request MUST succeed cleanly without wire desync!
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        r2 = await client.post("/v1/chat/completions", json={
+            "stream": False, "max_tokens": 5, "messages": [{"role": "user", "content": "hi again"}],
+        })
+        assert r2.status_code == 200
+        assert r2.json()["choices"][0]["message"]["content"]
+    await eng.unload()

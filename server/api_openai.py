@@ -1,0 +1,393 @@
+"""OpenAI Chat Completions, Legacy Completions, Models, and Codex Responses API routes."""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, StreamingResponse
+
+from .chat import normalize_openai_messages, normalize_responses_input
+from .parsers import Detokenizer, OutputParser, ParsedEvent, StopHoldback, ToolCall
+
+_SAMPLING_FIELDS = (
+    "temperature", "top_p", "top_k", "min_p", "seed",
+    "repetition_penalty", "frequency_penalty", "presence_penalty",
+    "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n",
+    "repeat_last_n", "logprobs", "logit_bias",
+)
+
+
+def active_model_id(engine) -> str:
+    if name := (engine.model_meta or {}).get("name"):
+        return str(name)
+    m = (engine.launch_config or {}).get("model")
+    return Path(str(m)).stem if m else "slenderengine"
+
+
+def merge_sampling(body: dict[str, Any], preset_sampling: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Extract sampling params; never inject preset penalties/filters when caller requests temperature<=0."""
+    out: dict[str, Any] = {}
+    greedy_req = body.get("temperature") is not None and float(body["temperature"]) <= 0.0
+    if preset_sampling and not greedy_req:
+        out.update({k: preset_sampling[k] for k in _SAMPLING_FIELDS if preset_sampling.get(k) is not None})
+    out.update({k: body[k] for k in _SAMPLING_FIELDS if body.get(k) is not None})
+    return out
+
+
+def parse_stops(raw: Any) -> list[str]:
+    if isinstance(raw, str) and raw:
+        return [raw]
+    return [str(s) for s in raw if isinstance(s, str) and s] if isinstance(raw, list) else []
+
+
+def map_finish(reason: str, has_tools: bool = False) -> str:
+    return "tool_calls" if (has_tools and reason != "length") else ("length" if reason == "length" else "stop")
+
+
+def make_timings(stats: dict[str, Any], comp: int) -> dict[str, Any]:
+    pm, dm = float(stats.get("prompt_ms") or 0.0), float(stats.get("decode_ms") or 0.0)
+    return {"prompt_ms": round(pm, 1), "decode_ms": round(dm, 1),
+            "predicted_per_second": round(1000.0 * comp / dm, 2) if (dm > 0 and comp > 0) else 0.0,
+            "cached_tokens": int(stats.get("cached_tokens") or 0)}
+
+
+def active_preset_defaults(request: Request) -> tuple[dict[str, Any], str]:
+    eng, store = request.app.state.engine, request.app.state.presets
+    if eng.active_preset and store and (p := store.get(eng.active_preset)):
+        return p.get("sampling") or {}, p.get("system_prompt") or ""
+    return {}, ""
+
+
+def inject_system_prompt(messages: list[dict[str, Any]], sys_prompt: str) -> list[dict[str, Any]]:
+    return [{"role": "system", "content": sys_prompt}] + messages if (sys_prompt and not any(m.get("role") == "system" for m in messages)) else messages
+
+
+def sse_bytes(payload: Any, event: str | None = None) -> bytes:
+    body = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    return f"{f'event: {event}' + chr(10) if event else ''}data: {body}\n\n".encode("utf-8")
+
+
+async def run_parsed_generation(
+    engine, prompt_ids: list[int], pmeta: dict[str, Any], prepared, *,
+    max_tokens: int, sampling: dict[str, Any], stops: list[str], eos_ids: set[int] | None,
+    request_id: str,
+) -> tuple[list[str], list[str], list[ToolCall], int, str, str | None, dict[str, Any]]:
+    """Shared non-streaming parsed generation runner (used by OpenAI Chat, Codex Responses, and Anthropic)."""
+    detok = Detokenizer(engine.formatter.tokenizer.token_bytes)
+    hold = StopHoldback(stops)
+    parser = OutputParser(think_style=pmeta["think_style"], tool_format=pmeta["tool_format"],
+                          thinking=pmeta["thinking"], think_prefilled=pmeta["think_prefilled"], tools=pmeta["tools"])
+    think_p, cont_p, calls, comp, finish, matched, stats = [], [], [], 0, "stop", None, {}
+    gen = engine.generate(prompt_ids, max_tokens=max_tokens, sampling=sampling,
+                          media_spec=prepared.media_spec or None, img_keys=prepared.img_keys or None,
+                          eos_ids=eos_ids, request_id=request_id)
+    try:
+        async for ev in gen:
+            if ev.kind == "token" and ev.token_id is not None:
+                comp += 1
+                txt, mstop = hold.feed(detok.feed(ev.token_id))
+                for pe in parser.feed(txt):
+                    (think_p if pe.kind == "thinking" else cont_p).append(pe.text) if pe.kind != "tool_call" else (calls.append(pe.tool_call) if pe.tool_call else None)
+                if mstop is not None:
+                    matched, finish = mstop, "stop"
+                    await engine.cancel(request_id)
+                    break
+            elif ev.kind == "done":
+                finish, stats = ev.finish_reason, ev.stats
+        for pe in parser.feed(hold.flush() + detok.finish()) + parser.finish():
+            (think_p if pe.kind == "thinking" else cont_p).append(pe.text) if pe.kind != "tool_call" else (calls.append(pe.tool_call) if pe.tool_call else None)
+    finally:
+        await gen.aclose()
+        prepared.cleanup()
+    return think_p, cont_p, calls, comp, finish, matched, stats
+
+
+async def iter_parsed_stream(
+    request: Request, engine, prompt_ids: list[int], pmeta: dict[str, Any], prepared, *,
+    max_tokens: int, sampling: dict[str, Any], stops: list[str], eos_ids: set[int] | None,
+    request_id: str,
+):
+    """Shared async generator yielding ('event', ParsedEvent) and a final ('done', (comp, finish, matched, stats))."""
+    detok = Detokenizer(engine.formatter.tokenizer.token_bytes)
+    hold = StopHoldback(stops)
+    parser = OutputParser(think_style=pmeta["think_style"], tool_format=pmeta["tool_format"],
+                          thinking=pmeta["thinking"], think_prefilled=pmeta["think_prefilled"], tools=pmeta["tools"])
+    comp, finish, matched, stats = 0, "stop", None, {}
+    gen = engine.generate(prompt_ids, max_tokens=max_tokens, sampling=sampling,
+                          media_spec=prepared.media_spec or None, img_keys=prepared.img_keys or None,
+                          eos_ids=eos_ids, request_id=request_id)
+    try:
+        async for ev in gen:
+            if await request.is_disconnected():
+                await engine.cancel(request_id)
+                break
+            if ev.kind == "token" and ev.token_id is not None:
+                comp += 1
+                txt, mstop = hold.feed(detok.feed(ev.token_id))
+                for pe in parser.feed(txt):
+                    yield "event", pe
+                if mstop is not None:
+                    matched, finish = mstop, "stop"
+                    await engine.cancel(request_id)
+                    break
+            elif ev.kind == "done":
+                finish, stats = ev.finish_reason, ev.stats
+        for pe in parser.feed(hold.flush() + detok.finish()) + parser.finish():
+            yield "event", pe
+        yield "done", (comp, finish, matched, stats)
+    except asyncio.CancelledError:
+        await engine.cancel(request_id)
+        raise
+    finally:
+        try:
+            import anyio
+            with anyio.CancelScope(shield=True):
+                await gen.aclose()
+        except ImportError:
+            await gen.aclose()
+        prepared.cleanup()
+
+
+async def list_models(request: Request) -> JSONResponse:
+    eng = request.app.state.engine
+    data = [{"id": active_model_id(eng), "object": "model", "created": int(time.time()),
+             "owned_by": "slenderengine", "max_context": eng.max_context, "arch": eng.model_meta.get("arch", "")}] if eng.loaded else []
+    return JSONResponse({"object": "list", "data": data})
+
+
+async def chat_completions(request: Request) -> JSONResponse | StreamingResponse:
+    eng = request.app.state.engine
+    if not eng.loaded or eng.formatter is None:
+        return JSONResponse({"error": {"message": "No model loaded"}}, status_code=503)
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Request body must be a JSON object")
+        preset_smp, preset_sys = active_preset_defaults(request)
+        messages, tools, opts = normalize_openai_messages(body)
+        prompt_ids, imgs, pmeta = eng.formatter.format_prompt(inject_system_prompt(messages, preset_sys), tools=tools, **opts)
+        prepared = await request.app.state.media.prepare(imgs)
+    except Exception as exc:
+        return JSONResponse({"error": {"message": str(exc), "type": "invalid_request_error"}}, status_code=400)
+
+    sampling = merge_sampling(body, preset_smp)
+    max_tok = int(body.get("max_completion_tokens") or body.get("max_tokens") or preset_smp.get("max_tokens") or 1024)
+    stops = parse_stops(body.get("stop"))
+    cid, created, mid = f"chatcmpl-{uuid.uuid4().hex[:16]}", int(time.time()), active_model_id(eng)
+    eos_ids = set(eng.formatter.eos_ids) | {int(x) for x in (body.get("stop_token_ids") or [])}
+
+    if not body.get("stream", False):
+        try:
+            th, co, calls, comp, finish, _, stats = await run_parsed_generation(
+                eng, prompt_ids, pmeta, prepared, max_tokens=max_tok, sampling=sampling, stops=stops, eos_ids=eos_ids, request_id=cid,
+            )
+        except Exception as exc:
+            return JSONResponse({"error": {"message": str(exc)}}, status_code=500)
+        msg: dict[str, Any] = {"role": "assistant", "content": "".join(co) or None}
+        if th:
+            msg["reasoning_content"] = "".join(th)
+        if calls:
+            msg["tool_calls"] = [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": json.dumps(tc.arguments, ensure_ascii=False)}} for tc in calls]
+        return JSONResponse({
+            "id": cid, "object": "chat.completion", "created": created, "model": mid,
+            "choices": [{"index": 0, "message": msg, "finish_reason": map_finish(finish, bool(calls))}],
+            "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": comp, "total_tokens": len(prompt_ids) + comp,
+                      "prompt_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}},
+            "timings": make_timings(stats, comp),
+        })
+
+    async def sse():
+        tool_idx = 0
+        yield sse_bytes({"id": cid, "object": "chat.completion.chunk", "created": created, "model": mid,
+                         "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})
+        async for tag, item in iter_parsed_stream(request, eng, prompt_ids, pmeta, prepared,
+                                                  max_tokens=max_tok, sampling=sampling, stops=stops, eos_ids=eos_ids, request_id=cid):
+            if tag == "event":
+                pe: ParsedEvent = item
+                delta: dict[str, Any] = {}
+                if pe.kind == "thinking":
+                    delta["reasoning_content"] = pe.text
+                elif pe.kind == "content":
+                    delta["content"] = pe.text
+                elif pe.kind == "tool_call" and pe.tool_call:
+                    tc = pe.tool_call
+                    delta["tool_calls"] = [{"index": tool_idx, "id": tc.id, "type": "function",
+                                            "function": {"name": tc.name, "arguments": json.dumps(tc.arguments, ensure_ascii=False)}}]
+                    tool_idx += 1
+                if delta:
+                    yield sse_bytes({"id": cid, "object": "chat.completion.chunk", "created": created, "model": mid,
+                                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
+            else:
+                comp, finish, _, stats = item
+                yield sse_bytes({
+                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": mid,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": map_finish(finish, tool_idx > 0)}],
+                    "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": comp, "total_tokens": len(prompt_ids) + comp,
+                              "prompt_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}},
+                    "timings": make_timings(stats, comp),
+                })
+                yield sse_bytes("[DONE]")
+
+    return StreamingResponse(sse(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+async def text_completions(request: Request) -> JSONResponse | StreamingResponse:
+    eng = request.app.state.engine
+    if not eng.loaded or eng.formatter is None:
+        return JSONResponse({"error": {"message": "No model loaded"}}, status_code=503)
+    try:
+        body = await request.json()
+        prompt = body.get("prompt")
+        if isinstance(prompt, str):
+            prompt_ids = eng.formatter.tokenizer.encode(prompt, parse_special=True)
+        elif isinstance(prompt, list) and prompt and all(isinstance(x, int) for x in prompt):
+            prompt_ids = list(prompt)
+        else:
+            raise ValueError("prompt must be a string or list of token IDs")
+    except Exception as exc:
+        return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
+
+    preset_smp, _ = active_preset_defaults(request)
+    sampling, max_tok = merge_sampling(body, preset_smp), int(body.get("max_tokens") or preset_smp.get("max_tokens") or 256)
+    hold, detok = StopHoldback(parse_stops(body.get("stop"))), Detokenizer(eng.formatter.tokenizer.token_bytes)
+    cid, created, mid = f"cmpl-{uuid.uuid4().hex[:16]}", int(time.time()), active_model_id(eng)
+
+    if not body.get("stream", False):
+        parts, comp, finish, stats = [], 0, "stop", {}
+        gen = eng.generate(prompt_ids, max_tokens=max_tok, sampling=sampling, request_id=cid)
+        try:
+            async for ev in gen:
+                if ev.kind == "token" and ev.token_id is not None:
+                    comp += 1
+                    txt, m = hold.feed(detok.feed(ev.token_id))
+                    parts.append(txt)
+                    if m is not None:
+                        await eng.cancel(cid)
+                        break
+                elif ev.kind == "done":
+                    finish, stats = ev.finish_reason, ev.stats
+            parts.append(hold.flush() + detok.finish())
+        finally:
+            await gen.aclose()
+        return JSONResponse({
+            "id": cid, "object": "text_completion", "created": created, "model": mid,
+            "choices": [{"index": 0, "text": "".join(parts), "finish_reason": map_finish(finish)}],
+            "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": comp, "total_tokens": len(prompt_ids) + comp},
+            "timings": make_timings(stats, comp),
+        })
+
+    async def sse():
+        finish = "stop"
+        gen = eng.generate(prompt_ids, max_tokens=max_tok, sampling=sampling, request_id=cid)
+        try:
+            async for ev in gen:
+                if await request.is_disconnected():
+                    await eng.cancel(cid)
+                    break
+                if ev.kind == "token" and ev.token_id is not None:
+                    txt, m = hold.feed(detok.feed(ev.token_id))
+                    if txt:
+                        yield sse_bytes({"id": cid, "object": "text_completion", "created": created, "model": mid,
+                                         "choices": [{"index": 0, "text": txt, "finish_reason": None}]})
+                    if m is not None:
+                        await eng.cancel(cid)
+                        break
+                elif ev.kind == "done":
+                    finish = ev.finish_reason
+            if rem := hold.flush() + detok.finish():
+                yield sse_bytes({"id": cid, "object": "text_completion", "created": created, "model": mid,
+                                 "choices": [{"index": 0, "text": rem, "finish_reason": None}]})
+            yield sse_bytes({"id": cid, "object": "text_completion", "created": created, "model": mid,
+                             "choices": [{"index": 0, "text": "", "finish_reason": map_finish(finish)}]})
+            yield sse_bytes("[DONE]")
+        except asyncio.CancelledError:
+            await eng.cancel(cid)
+            raise
+        finally:
+            try:
+                import anyio
+                with anyio.CancelScope(shield=True):
+                    await gen.aclose()
+            except ImportError:
+                await gen.aclose()
+
+    return StreamingResponse(sse(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+async def codex_responses(request: Request) -> JSONResponse | StreamingResponse:
+    """Codex / OpenAI Responses API `POST /v1/responses`."""
+    eng = request.app.state.engine
+    if not eng.loaded or eng.formatter is None:
+        return JSONResponse({"error": {"message": "No model loaded"}}, status_code=503)
+    try:
+        body = await request.json()
+        preset_smp, preset_sys = active_preset_defaults(request)
+        messages, tools, opts = normalize_responses_input(body)
+        prompt_ids, imgs, pmeta = eng.formatter.format_prompt(inject_system_prompt(messages, preset_sys), tools=tools, **opts)
+        prepared = await request.app.state.media.prepare(imgs)
+    except Exception as exc:
+        return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
+
+    sampling = merge_sampling(body, preset_smp)
+    max_tok = int(body.get("max_output_tokens") or body.get("max_tokens") or preset_smp.get("max_tokens") or 1024)
+    rid, mid, created = f"resp_{uuid.uuid4().hex[:16]}", active_model_id(eng), int(time.time())
+
+    def build_output(th: str, co: str, calls: list[ToolCall]) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        if th:
+            items.append({"type": "reasoning", "id": f"rs_{rid}", "summary": [{"type": "summary_text", "text": th}]})
+        if co:
+            items.append({"type": "message", "id": f"msg_{rid}", "role": "assistant", "status": "completed",
+                          "content": [{"type": "output_text", "text": co}]})
+        for tc in calls:
+            items.append({"type": "function_call", "id": tc.id, "call_id": tc.id, "name": tc.name,
+                          "arguments": json.dumps(tc.arguments, ensure_ascii=False), "status": "completed"})
+        return items
+
+    if not body.get("stream", False):
+        th, co, calls, comp, _, _, stats = await run_parsed_generation(
+            eng, prompt_ids, pmeta, prepared, max_tokens=max_tok, sampling=sampling, stops=[], eos_ids=None, request_id=rid,
+        )
+        return JSONResponse({
+            "id": rid, "object": "response", "created_at": created, "status": "completed", "model": mid,
+            "output": build_output("".join(th), "".join(co), calls),
+            "usage": {"input_tokens": len(prompt_ids), "output_tokens": comp, "total_tokens": len(prompt_ids) + comp,
+                      "input_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}},
+        })
+
+    async def sse():
+        th_p, co_p, calls = [], [], []
+        base = {"id": rid, "object": "response", "created_at": created, "model": mid, "status": "in_progress", "output": []}
+        yield sse_bytes({"type": "response.created", "response": base}, event="response.created")
+        yield sse_bytes({"type": "response.in_progress", "response": base}, event="response.in_progress")
+        async for tag, item in iter_parsed_stream(request, eng, prompt_ids, pmeta, prepared,
+                                                  max_tokens=max_tok, sampling=sampling, stops=[], eos_ids=None, request_id=rid):
+            if tag == "event":
+                pe: ParsedEvent = item
+                if pe.kind == "thinking":
+                    th_p.append(pe.text)
+                    yield sse_bytes({"type": "response.reasoning_summary_text.delta", "delta": pe.text}, event="response.reasoning_summary_text.delta")
+                elif pe.kind == "content":
+                    co_p.append(pe.text)
+                    yield sse_bytes({"type": "response.output_text.delta", "delta": pe.text}, event="response.output_text.delta")
+                elif pe.kind == "tool_call" and pe.tool_call:
+                    tc = pe.tool_call
+                    calls.append(tc)
+                    args_s = json.dumps(tc.arguments, ensure_ascii=False)
+                    it = {"type": "function_call", "id": tc.id, "call_id": tc.id, "name": tc.name, "arguments": ""}
+                    yield sse_bytes({"type": "response.output_item.added", "item": it}, event="response.output_item.added")
+                    yield sse_bytes({"type": "response.function_call_arguments.delta", "item_id": tc.id, "delta": args_s}, event="response.function_call_arguments.delta")
+                    yield sse_bytes({"type": "response.output_item.done", "item": {**it, "arguments": args_s, "status": "completed"}}, event="response.output_item.done")
+            else:
+                comp, _, _, stats = item
+                final = {**base, "status": "completed", "output": build_output("".join(th_p), "".join(co_p), calls),
+                         "usage": {"input_tokens": len(prompt_ids), "output_tokens": comp, "total_tokens": len(prompt_ids) + comp,
+                                   "input_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}}}
+                yield sse_bytes({"type": "response.completed", "response": final}, event="response.completed")
+
+    return StreamingResponse(sse(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})

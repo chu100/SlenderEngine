@@ -1,0 +1,602 @@
+"""Async engine supervisor speaking to generate.cpp, runtime/serve.cpp, and sfnx.cpp over stdio."""
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import ctypes
+import dataclasses
+import os
+import re
+import signal
+import sys
+import time
+import uuid
+from typing import Any, AsyncIterator, Literal
+
+try:
+    import anyio as _anyio
+except ImportError:  # pragma: no cover
+    _anyio = None
+
+from .chat import ChatFormatter
+from .presets import build_engine_argv, peek_gguf
+
+
+def _shield_cancel():
+    return _anyio.CancelScope(shield=True) if _anyio is not None else contextlib.nullcontext()
+
+EngineState = Literal["unloaded", "loading", "ready", "unloading", "error"]
+CORE_KEYS = frozenset({
+    "temperature", "top_p", "top_k", "min_p",
+    "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "seed", "img_keys",
+})
+SFNX_KEYS = CORE_KEYS | frozenset({"keep", "ckpt"})
+ENGINE_KEYS = CORE_KEYS | frozenset({"keep", "ckpt", "pin", "logprobs", "logit_bias", "pen_from"})
+_ALIASES = {"repetition_penalty": "penalty_repeat", "frequency_penalty": "penalty_freq",
+            "presence_penalty": "penalty_present", "repeat_last_n": "penalty_last_n"}
+_INT_KEYS = frozenset({"top_k", "penalty_last_n", "seed", "keep", "ckpt", "pin", "logprobs", "pen_from"})
+_PROGRESS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+
+
+@dataclasses.dataclass
+class EngineEvent:
+    kind: Literal["token", "pp", "done", "error"]
+    token_id: int | None = None
+    logprob: float | None = None
+    finish_reason: str = "stop"
+    stats: dict[str, Any] = dataclasses.field(default_factory=dict)
+    error: str = ""
+
+
+@dataclasses.dataclass
+class _InFlight:
+    request_id: str
+    prompt_ids: list[int]
+    queue: asyncio.Queue[EngineEvent]
+    slot: int | None = None
+    in_batch_decode: bool = False
+    finished: bool = False
+    cancel_sent: bool = False
+    reused_tokens: int = 0
+    produced: int = 0
+    prompt_ms: float = 0.0
+    decode_ms: float = 0.0
+    started_at: float = dataclasses.field(default_factory=time.monotonic)
+    done_event: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    admit_event: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    last_ev: EngineEvent | None = None
+
+
+def format_sampling_kv(params: dict[str, Any] | None, backend: str = "slenderengine") -> list[str]:
+    """Build backend-filtered `k=v` wire tokens; never injects defaults/penalties when temperature<=0."""
+    if not params:
+        return []
+    allowed = SFNX_KEYS if backend == "sfnx" else ENGINE_KEYS
+    norm = {_ALIASES.get(k, k): v for k, v in params.items() if v is not None and _ALIASES.get(k, k) in allowed}
+    out: list[str] = []
+    if "temperature" in norm:
+        t = float(norm.pop("temperature"))
+        out.append("temperature=0" if t <= 0.0 else f"temperature={t:g}")
+    for k, v in norm.items():
+        if k == "img_keys":
+            s = ",".join(str(x) for x in v) if isinstance(v, (list, tuple)) else str(v)
+            if s:
+                out.append(f"img_keys={s}")
+        elif k in _INT_KEYS:
+            out.append(f"{k}={int(v)}")
+        elif isinstance(v, float):
+            out.append(f"{k}={v:g}")
+        else:
+            out.append(f"{k}={v}")
+    return out
+
+
+def _common_prefix_len(a: list[int], b: list[int]) -> int:
+    i, n = 0, min(len(a), len(b))
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _parse_done(parts: list[str]) -> dict[str, Any]:
+    gi = lambda i: int(parts[i]) if i < len(parts) and parts[i].lstrip("-").isdigit() else 0
+    gf = lambda i: float(parts[i]) if i < len(parts) else 0.0
+    return {
+        "produced": gi(1), "prompt_tokens": gi(2), "prompt_ms": gf(3), "decode_ms": gf(4),
+        "finish_reason": parts[5] if len(parts) > 5 else "stop",
+        "drafts_accepted": gi(6), "drafts_offered": gi(7), "cached_tokens": gi(8),
+    }
+
+
+def _parse_bdone(parts: list[str]) -> tuple[int, dict[str, Any]]:
+    gi = lambda i: int(parts[i]) if i < len(parts) and parts[i].lstrip("-").isdigit() else 0
+    return int(parts[1]), {
+        "produced": gi(2), "finish_reason": parts[3] if len(parts) > 3 else "stop",
+        "decode_ms": float(parts[4]) if len(parts) > 4 else 0.0,
+        "drafts_accepted": gi(5), "drafts_offered": gi(6),
+    }
+
+
+def _linux_pdeathsig() -> None:
+    try:
+        ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)
+    except Exception:
+        pass
+
+
+def _attach_windows_job(pid: int) -> int | None:
+    if os.name != "nt":
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        sz = 144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112
+        buf = (ctypes.c_ubyte * sz)()
+        # BasicLimitInformation.LimitFlags sits at byte offset 16 (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000).
+        ctypes.c_uint32.from_buffer(buf, 16).value = 0x2000
+        k32.SetInformationJobObject(job, 9, ctypes.byref(buf), sz)
+        hp = k32.OpenProcess(0x001F0FFF, False, pid)
+        if hp:
+            k32.AssignProcessToJobObject(job, hp)
+            k32.CloseHandle(hp)
+        return int(job)
+    except Exception:
+        return None
+
+
+class AsyncEngineSupervisor:
+    """Manages one engine subprocess lifecycle, wire demux, batch slots, cancellation, and live metrics."""
+
+    def __init__(self, *, bin_dir: str | None = None, startup_timeout: float = 300.0):
+        self.bin_dir, self.startup_timeout = bin_dir, startup_timeout
+        self.state: EngineState = "unloaded"
+        self.error: str | None = None
+        self.load_progress = 0.0
+        self.launch_config: dict[str, Any] = {}
+        self.active_preset: str | None = None
+        self.backend = "slenderengine"
+        self.engine_info: dict[str, Any] = {}
+        self.model_meta: dict[str, Any] = {}
+        self.max_context, self.batch_slots = 0, 1
+        self.formatter: ChatFormatter | None = None
+        self.vram_info: dict[str, Any] = {}
+
+        self._proc: asyncio.subprocess.Process | None = None
+        self._win_job: int | None = None
+        self._tasks: list[asyncio.Task[None]] = []
+        self._lifecycle_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+        self._admit_lock = asyncio.Lock()
+        self._slot_cond = asyncio.Condition()
+
+        self._ready_fut: asyncio.Future[int] | None = None
+        self._vram_fut: asyncio.Future[dict[str, Any]] | None = None
+        self._control_req: _InFlight | None = None
+        self._slot_reqs: dict[int, _InFlight] = {}
+        self._requests: dict[str, _InFlight] = {}
+        self._slot_busy, self._slot_history, self._slot_last_used = [False], [[]], [0.0]
+        self.stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
+        self.recent_requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=50)
+        self.totals = {"requests": 0, "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0}
+        self._tok_ts: collections.deque[tuple[float, int]] = collections.deque(maxlen=256)
+
+    @property
+    def loaded(self) -> bool:
+        return self.state == "ready" and self._proc is not None and self._proc.returncode is None
+
+    @property
+    def vision_inproc(self) -> bool:
+        return self.engine_info.get("vision") == "inproc"
+
+    @property
+    def live_tok_per_s(self) -> float:
+        cutoff = time.monotonic() - 5.0
+        while self._tok_ts and self._tok_ts[0][0] < cutoff:
+            self._tok_ts.popleft()
+        if len(self._tok_ts) < 2:
+            return 0.0
+        dt = self._tok_ts[-1][0] - self._tok_ts[0][0]
+        return round((sum(n for _, n in self._tok_ts) - self._tok_ts[0][1]) / dt, 1) if dt > 0.05 else 0.0
+
+    async def _send_line(self, line: str) -> None:
+        async with self._write_lock:
+            p = self._proc
+            if p is None or p.stdin is None or p.returncode is not None:
+                raise RuntimeError("Engine process is not running")
+            p.stdin.write((line + "\n").encode("utf-8"))
+            await p.stdin.drain()
+
+    async def load(self, cfg: dict[str, Any], *, argv_override: list[str] | None = None,
+                   backend_override: str | None = None, formatter_override: ChatFormatter | None = None,
+                   preset_id: str | None = None) -> None:
+        async with self._lifecycle_lock:
+            if self._proc is not None:
+                await self._unload_locked()
+            self.state, self.error, self.load_progress = "loading", None, 0.0
+            self.engine_info, self.vram_info, self.launch_config, self.active_preset = {}, {}, dict(cfg), preset_id
+            self.stderr_lines.clear()
+
+            argv, backend = (list(argv_override), backend_override or "slenderengine") if argv_override is not None else build_engine_argv(cfg, self.bin_dir)
+            self.backend = backend
+            mpath = cfg.get("model")
+            meta = await asyncio.to_thread(peek_gguf, mpath) if (mpath and os.path.isfile(str(mpath))) else {}
+            self.model_meta = meta
+            if formatter_override is not None:
+                self.formatter = formatter_override
+            elif mpath and os.path.exists(str(mpath)):
+                self.formatter = await asyncio.to_thread(ChatFormatter.from_model, mpath, pack_dir=cfg.get("pack"), arch=meta.get("arch", ""))
+
+            self._ready_fut = asyncio.get_running_loop().create_future()
+            kw: dict[str, Any] = {"stdin": asyncio.subprocess.PIPE, "stdout": asyncio.subprocess.PIPE,
+                                  "stderr": asyncio.subprocess.PIPE, "limit": 4 * 1024 * 1024}
+            if sys.platform.startswith("linux"):
+                kw.update(start_new_session=True, preexec_fn=_linux_pdeathsig)
+            elif os.name != "nt":
+                kw["start_new_session"] = True
+            try:
+                self._proc = await asyncio.create_subprocess_exec(*argv, **kw)
+                if os.name == "nt" and self._proc.pid:
+                    self._win_job = _attach_windows_job(self._proc.pid)
+                self._tasks = [asyncio.create_task(self._stdout_loop()), asyncio.create_task(self._stderr_loop())]
+                ctx = await asyncio.wait_for(self._ready_fut, timeout=self.startup_timeout)
+            except Exception as exc:
+                self.state, self.error = "error", str(exc)
+                await self._terminate_proc()
+                raise
+
+            self.max_context = ctx
+            self.batch_slots = max(1, int(self.engine_info.get("batch_slots") or cfg.get("batch") or 1))
+            if self.engine_info.get("engine") == "sfnx":
+                self.backend = "sfnx"
+            self._slot_busy = [False] * self.batch_slots
+            self._slot_history = [[] for _ in range(self.batch_slots)]
+            self._slot_last_used = [0.0] * self.batch_slots
+            self.load_progress, self.state = 1.0, "ready"
+
+    async def unload(self) -> None:
+        async with self._lifecycle_lock:
+            await self._unload_locked()
+
+    async def restart(self) -> None:
+        if not self.launch_config:
+            raise RuntimeError("No engine configuration to restart")
+        await self.load(dict(self.launch_config), preset_id=self.active_preset)
+
+    async def shutdown(self) -> None:
+        await self.unload()
+
+    async def _unload_locked(self) -> None:
+        if self._proc is None:
+            self.state = "unloaded"
+            return
+        self.state = "unloading"
+        await self.cancel_all()
+        await self._terminate_proc()
+        self.state, self.max_context, self.batch_slots, self.load_progress = "unloaded", 0, 1, 0.0
+        self.engine_info, self._control_req = {}, None
+        self._slot_reqs.clear()
+        self._requests.clear()
+
+    async def _terminate_proc(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            if proc.stdin and not proc.stdin.is_closing():
+                proc.stdin.close()
+            if proc.returncode is None:
+                for sig, wait_s in ((None, 3.0), (signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)):
+                    if sig is not None:
+                        try:
+                            os.killpg(os.getpgid(proc.pid), sig) if (os.name != "nt" and proc.pid) else (proc.kill() if sig == signal.SIGKILL else proc.terminate())
+                        except Exception:
+                            pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=wait_s)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
+            if tr := getattr(proc, "_transport", None):
+                tr.close()
+        for t in self._tasks:
+            if not t.done():
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._tasks.clear()
+        if os.name == "nt" and self._win_job:
+            try:
+                ctypes.windll.kernel32.CloseHandle(self._win_job)
+            except Exception:
+                pass
+            self._win_job = None
+
+    async def _stderr_loop(self) -> None:
+        assert self._proc and self._proc.stderr
+        while raw := await self._proc.stderr.readline():
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            self.stderr_lines.append(line)
+            if self.state == "loading" and (m := _PROGRESS_RE.search(line)):
+                self.load_progress = max(self.load_progress, min(1.0, float(m.group(1)) / 100.0))
+
+    async def _stdout_loop(self) -> None:
+        assert self._proc and self._proc.stdout
+        try:
+            while raw := await self._proc.stdout.readline():
+                if line := raw.decode("utf-8", "replace").strip():
+                    self._dispatch(line)
+        finally:
+            rc = self._proc.returncode if self._proc else -1
+            tail = " | ".join(list(self.stderr_lines)[-3:])
+            msg = f"Engine exited unexpectedly (code={rc})" + (f": {tail}" if tail else "")
+            if self._ready_fut and not self._ready_fut.done():
+                self._ready_fut.set_exception(RuntimeError(msg))
+            if self._vram_fut and not self._vram_fut.done():
+                self._vram_fut.set_result(dict(self.vram_info))
+            for req in list(self._requests.values()):
+                if not req.finished:
+                    req.finished = True
+                    req.done_event.set()
+                    req.admit_event.set()
+                    req.queue.put_nowait(EngineEvent("error", error=msg))
+            if self.state == "ready":
+                self.state, self.error = "error", msg
+
+    def _dispatch(self, line: str) -> None:
+        parts = line.split()
+        cmd = parts[0]
+        if cmd == "INFO":
+            for t in parts[1:]:
+                if "=" in t:
+                    k, v = t.split("=", 1)
+                    val: Any = int(v) if v.lstrip("-").isdigit() else v
+                    self.engine_info[k] = val
+            if "vram_free_mib" in self.engine_info and "free_mib" not in self.vram_info:
+                self.vram_info["free_mib"] = self.engine_info["vram_free_mib"]
+            for k in ("expert_cache_mib", "arena_mib", "vram_elastic"):
+                if k in self.engine_info:
+                    self.vram_info[k] = self.engine_info[k]
+        elif cmd == "READY":
+            ctx = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 4096
+            if self._ready_fut and not self._ready_fut.done():
+                self._ready_fut.set_result(ctx)
+        elif cmd == "RESUME" and self._control_req and len(parts) > 1:
+            self._control_req.reused_tokens = int(parts[1])
+        elif cmd == "PP" and self._control_req and len(parts) >= 5:
+            self._control_req.queue.put_nowait(EngineEvent("pp", stats={
+                "done": int(parts[1]), "total": int(parts[2]), "ms": float(parts[3]), "tps": float(parts[4]),
+            }))
+        elif cmd == "T" and self._control_req and len(parts) >= 2:
+            req = self._control_req
+            req.produced += 1
+            self._tok_ts.append((time.monotonic(), 1))
+            req.last_ev = EngineEvent("token", token_id=int(parts[1]))
+            req.queue.put_nowait(req.last_ev)
+        elif cmd == "LP" and self._control_req and self._control_req.last_ev and len(parts) >= 2:
+            try:
+                self._control_req.last_ev.logprob = float(parts[1])
+            except ValueError:
+                pass
+        elif cmd == "DONE" and self._control_req:
+            req, st = self._control_req, _parse_done(parts)
+            st["cached_tokens"] = st["cached_tokens"] or req.reused_tokens
+            req.prompt_ms, req.decode_ms = st["prompt_ms"], st["decode_ms"]
+            ev = EngineEvent("done", finish_reason=st["finish_reason"], stats=st)
+            if req.slot is None:
+                self._control_req, req.finished = None, True
+                req.done_event.set()
+                req.queue.put_nowait(ev)
+            else:
+                req.reused_tokens, req.last_ev = st["cached_tokens"], ev
+        elif cmd == "BADM" and len(parts) >= 3:
+            req, self._control_req = self._control_req, None
+            if req:
+                slot, cont = int(parts[1]), int(parts[2]) == 1
+                if cont:
+                    req.in_batch_decode = True
+                    self._slot_reqs[slot] = req
+                else:
+                    req.finished = True
+                    req.done_event.set()
+                    ev = req.last_ev if (req.last_ev and req.last_ev.kind == "done") else EngineEvent("done", stats={"cached_tokens": req.reused_tokens})
+                    req.queue.put_nowait(ev)
+                req.admit_event.set()
+        elif cmd == "BT" and len(parts) >= 3 and (req := self._slot_reqs.get(int(parts[1]))):
+            req.produced += 1
+            self._tok_ts.append((time.monotonic(), 1))
+            req.queue.put_nowait(EngineEvent("token", token_id=int(parts[2])))
+        elif cmd == "BDONE" and len(parts) >= 4:
+            slot, st = _parse_bdone(parts)
+            if req := self._slot_reqs.pop(slot, None):
+                st.update(prompt_tokens=len(req.prompt_ids), prompt_ms=req.prompt_ms, cached_tokens=req.reused_tokens)
+                req.finished = True
+                req.done_event.set()
+                req.queue.put_nowait(EngineEvent("done", finish_reason=st["finish_reason"], stats=st))
+        elif cmd == "VRAM":
+            info: dict[str, Any] = {"raw": line}
+            for t in parts[1:]:
+                if "=" in t:
+                    k, v = t.split("=", 1)
+                    try:
+                        info[k] = float(v) if "." in v else int(v)
+                    except ValueError:
+                        info[k] = v
+            self.vram_info = info
+            if self._vram_fut and not self._vram_fut.done():
+                self._vram_fut.set_result(info)
+        elif cmd in ("YIELDED", "BSTAT", "PSTAT"):
+            self.engine_info[cmd.lower()] = line
+        elif cmd == "ERR":
+            msg = line[4:].strip()
+            if self._ready_fut and not self._ready_fut.done():
+                self._ready_fut.set_exception(RuntimeError(msg))
+            elif req := self._control_req:
+                self._control_req, req.finished = None, True
+                req.done_event.set()
+                req.admit_event.set()
+                req.queue.put_nowait(EngineEvent("error", error=msg))
+
+    async def _acquire_slot(self, prompt_ids: list[int]) -> int:
+        async with self._slot_cond:
+            while True:
+                best, key = -1, (-1, -1, 0.0)
+                for i in range(self.batch_slots):
+                    if self._slot_busy[i]:
+                        continue
+                    pref = _common_prefix_len(self._slot_history[i], prompt_ids)
+                    cand = (pref, 1 if (pref == 0 and not self._slot_history[i]) else 0, -self._slot_last_used[i])
+                    if best < 0 or cand > key:
+                        best, key = i, cand
+                if best >= 0:
+                    self._slot_busy[best] = True
+                    return best
+                await self._slot_cond.wait()
+
+    async def cancel(self, request_id: str) -> bool:
+        req = self._requests.get(request_id)
+        if req is None or req.finished or req.cancel_sent:
+            return False
+        req.cancel_sent = True
+        try:
+            await self._send_line(f"BSTOP {req.slot}" if (req.in_batch_decode and req.slot is not None) else "STOP")
+            return True
+        except Exception:
+            return False
+
+    async def cancel_all(self) -> int:
+        return sum([1 for rid in list(self._requests) if await self.cancel(rid)])
+
+    async def query_vram(self) -> dict[str, Any]:
+        if not self.loaded or self.backend == "sfnx":
+            return dict(self.vram_info)
+        self._vram_fut = asyncio.get_running_loop().create_future()
+        try:
+            await self._send_line("VRAM 0")
+            return await asyncio.wait_for(self._vram_fut, timeout=1.0)
+        except Exception:
+            return dict(self.vram_info)
+
+    async def generate(self, prompt_ids: list[int], *, max_tokens: int = 512, sampling: dict[str, Any] | None = None,
+                       media_spec: str | None = None, img_keys: list[str] | None = None,
+                       eos_ids: list[int] | set[int] | None = None, request_id: str | None = None) -> AsyncIterator[EngineEvent]:
+        if not self.loaded:
+            raise RuntimeError("No model is currently loaded")
+        if not prompt_ids:
+            raise ValueError("prompt_ids must not be empty")
+        rid = request_id or f"req_{uuid.uuid4().hex[:12]}"
+        use_batch = self.batch_slots > 1
+        slot = await self._acquire_slot(prompt_ids) if use_batch else None
+        req = _InFlight(rid, list(prompt_ids), asyncio.Queue(), slot=slot)
+        self._requests[rid] = req
+
+        params = {**(sampling or {}), **({"img_keys": img_keys} if media_spec and img_keys else {})}
+        cmd = ("BGENI" if media_spec else "BGEN") if use_batch else ("GENI" if media_spec else "GEN")
+        head = [cmd] + ([str(slot)] if use_batch else []) + [str(max(1, int(max_tokens)))]
+        wire = " ".join(head + format_sampling_kv(params, self.backend) + ([media_spec] if media_spec else []) + [",".join(map(str, prompt_ids))])
+        stop_set = set(eos_ids) if eos_ids is not None else (set(self.formatter.eos_ids) if self.formatter else set())
+        gen_ids: list[int] = []
+        admit_held, final_stats, final_reason = False, {}, "stop"
+
+        async def _finish_admit() -> None:
+            nonlocal admit_held
+            if use_batch and admit_held:
+                if not req.admit_event.is_set():
+                    try:
+                        await asyncio.wait_for(req.admit_event.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        pass
+                self._admit_lock.release()
+                admit_held = False
+
+        try:
+            await self._admit_lock.acquire()
+            admit_held = True
+            self._control_req = req
+            await self._send_line(wire)
+
+            while True:
+                if use_batch and admit_held and req.admit_event.is_set():
+                    self._admit_lock.release()
+                    admit_held = False
+                try:
+                    ev = await asyncio.wait_for(req.queue.get(), timeout=0.05) if (use_batch and admit_held) else await req.queue.get()
+                except asyncio.TimeoutError:
+                    continue
+                if ev.kind == "error":
+                    raise RuntimeError(ev.error)
+                if ev.kind == "token" and ev.token_id is not None:
+                    if ev.token_id in stop_set:
+                        final_reason = "stop"
+                        # Wait briefly for engine's own DONE/BDONE on EOS before sending STOP/BSTOP.
+                        if not req.finished:
+                            try:
+                                await asyncio.wait_for(req.done_event.wait(), timeout=0.03)
+                            except asyncio.TimeoutError:
+                                pass
+                        if not req.finished:
+                            await self.cancel(rid)
+                            await _finish_admit()
+                            if req.in_batch_decode and not req.finished:
+                                req.cancel_sent = False
+                                await self.cancel(rid)
+                        break
+                    gen_ids.append(ev.token_id)
+                    yield ev
+                elif ev.kind == "done":
+                    final_stats, final_reason = ev.stats, ev.finish_reason
+                    yield ev
+                    return
+                elif ev.kind == "pp":
+                    yield ev
+
+            await self._drain(req)
+            yield EngineEvent("done", finish_reason=final_reason, stats={
+                "produced": len(gen_ids), "prompt_tokens": len(prompt_ids),
+                "cached_tokens": req.reused_tokens, "prompt_ms": req.prompt_ms, "decode_ms": req.decode_ms, **final_stats,
+            })
+        except BaseException:
+            with _shield_cancel():
+                await self.cancel(rid)
+                await _finish_admit()
+                if req.in_batch_decode and not req.finished:
+                    req.cancel_sent = False
+                    await self.cancel(rid)
+                await self._drain(req)
+            raise
+        finally:
+            if admit_held:
+                self._admit_lock.release()
+            self._requests.pop(rid, None)
+            if slot is not None:
+                with _shield_cancel():
+                    async with self._slot_cond:
+                        self._slot_history[slot] = prompt_ids + gen_ids
+                        self._slot_last_used[slot] = time.monotonic()
+                        self._slot_busy[slot] = False
+                        self._slot_cond.notify(1)
+            cached = int(final_stats.get("cached_tokens", req.reused_tokens) or 0)
+            self.totals["requests"] += 1
+            self.totals["prompt_tokens"] += len(prompt_ids)
+            self.totals["cached_tokens"] += cached
+            self.totals["completion_tokens"] += len(gen_ids)
+            self.recent_requests.append({
+                "id": rid, "slot": slot, "prompt_tokens": len(prompt_ids), "cached_tokens": cached,
+                "completion_tokens": len(gen_ids), "elapsed_ms": round((time.monotonic() - req.started_at) * 1000.0, 1),
+                "finish_reason": final_reason, "ts": time.time(),
+            })
+
+    async def _drain(self, req: _InFlight, timeout: float = 5.0) -> None:
+        if not req.finished:
+            try:
+                await asyncio.wait_for(req.done_event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+
+    def active_requests_snapshot(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        return [{"id": r.request_id, "slot": r.slot, "prompt_tokens": len(r.prompt_ids),
+                 "produced": r.produced, "elapsed_ms": round((now - r.started_at) * 1000.0, 1)}
+                for r in self._requests.values()]

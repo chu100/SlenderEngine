@@ -1,0 +1,214 @@
+"""Admin, health, status, live telemetry, model discovery, engine control, and preset CRUD routes."""
+from __future__ import annotations
+
+import asyncio
+import shutil
+import time
+from typing import Any
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, PlainTextResponse
+
+from .api_openai import active_model_id
+from .presets import discover_models
+
+
+async def _hardware_telemetry(cache: dict[str, Any]) -> dict[str, Any]:
+    now = time.monotonic()
+    if cache.get("data") is not None and now - float(cache.get("ts") or 0.0) < 2.0:
+        return cache["data"]
+    hw: dict[str, Any] = {"cpu_percent": None, "ram_used_gb": None, "ram_total_gb": None, "gpus": []}
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        hw.update(cpu_percent=psutil.cpu_percent(interval=None),
+                  ram_used_gb=round(vm.used / (1024 ** 3), 2), ram_total_gb=round(vm.total / (1024 ** 3), 2))
+    except Exception:
+        pass
+    if shutil.which("nvidia-smi"):
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "nvidia-smi", "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                "--format=csv,noheader,nounits", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=1.5)
+            for line in out.decode("utf-8", "replace").splitlines():
+                cols = [c.strip() for c in line.split(",")]
+                if len(cols) >= 6:
+                    hw["gpus"].append({
+                        "index": int(cols[0]), "name": cols[1], "vram_used_mib": int(float(cols[2])),
+                        "vram_total_mib": int(float(cols[3])), "util_percent": int(float(cols[4])), "temp_c": int(float(cols[5])),
+                    })
+        except Exception:
+            pass
+    cache["ts"], cache["data"] = now, hw
+    return hw
+
+
+async def health(request: Request) -> JSONResponse:
+    eng = request.app.state.engine
+    return JSONResponse({"status": "ok", "state": eng.state, "loaded": eng.loaded})
+
+
+async def status(request: Request) -> JSONResponse:
+    eng = request.app.state.engine
+    fmt, vis = eng.formatter, eng.vision_inproc
+    vram: dict[str, Any] = dict(eng.vram_info)
+    if "used_mib" not in vram or "total_mib" not in vram:
+        hw = await _hardware_telemetry(request.app.state.hw_cache)
+        gpus = hw.get("gpus") or []
+        if gpus:
+            gpu_cfg = str((eng.launch_config or {}).get("gpu") or "").split(",")[0].strip()
+            pick = next((g for g in gpus if gpu_cfg.isdigit() and g.get("index") == int(gpu_cfg)), gpus[0])
+            vram.setdefault("used_mib", pick.get("vram_used_mib"))
+            vram.setdefault("total_mib", pick.get("vram_total_mib"))
+            if "free_mib" not in vram and pick.get("vram_total_mib") is not None and pick.get("vram_used_mib") is not None:
+                vram["free_mib"] = max(0, int(pick["vram_total_mib"]) - int(pick["vram_used_mib"]))
+    return JSONResponse({
+        "state": eng.state, "loaded": eng.loaded,
+        "model": active_model_id(eng) if eng.loaded else None,
+        "arch": eng.model_meta.get("arch", "") if eng.loaded else "",
+        "quant": eng.model_meta.get("quant", "") if eng.loaded else "",
+        "max_context": eng.max_context, "images": vis, "vision_inproc": vis, "batch_slots": eng.batch_slots,
+        "reasoning_efforts": fmt.reasoning_efforts if fmt else [],
+        "default_reasoning_effort": fmt.default_reasoning_effort if fmt else "medium",
+        "launch_config": eng.launch_config, "active_preset": eng.active_preset,
+        "load_progress": round(eng.load_progress, 3), "error": eng.error, "vram": vram,
+        "capabilities": {"vision": vis, "presets": True, "model_switch": True},
+    })
+
+
+async def live(request: Request) -> JSONResponse:
+    eng = request.app.state.engine
+    return JSONResponse({
+        "state": eng.state, "tok_per_s": eng.live_tok_per_s,
+        "active_requests": eng.active_requests_snapshot(), "recent_requests": list(eng.recent_requests),
+        "totals": dict(eng.totals), "hardware": await _hardware_telemetry(request.app.state.hw_cache),
+    })
+
+
+async def metrics(request: Request) -> PlainTextResponse:
+    eng = request.app.state.engine
+    lines = [
+        f"slenderengine_loaded {1 if eng.loaded else 0}",
+        f"slenderengine_requests_total {eng.totals['requests']}",
+        f"slenderengine_prompt_tokens_total {eng.totals['prompt_tokens']}",
+        f"slenderengine_cached_tokens_total {eng.totals['cached_tokens']}",
+        f"slenderengine_completion_tokens_total {eng.totals['completion_tokens']}",
+        f"slenderengine_active_requests {len(eng._requests)}",
+        f"slenderengine_tok_per_second {eng.live_tok_per_s}",
+    ]
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
+
+
+async def props(request: Request) -> JSONResponse:
+    eng = request.app.state.engine
+    return JSONResponse({"default_generation_settings": {"n_ctx": eng.max_context},
+                         "total_slots": eng.batch_slots, "model_path": eng.launch_config.get("model", "")})
+
+
+async def slots(request: Request) -> JSONResponse:
+    eng = request.app.state.engine
+    return JSONResponse([{"id": i, "is_processing": bool(eng._slot_busy[i]) if i < len(eng._slot_busy) else False,
+                          "n_ctx": eng.max_context} for i in range(eng.batch_slots)])
+
+
+async def cancel_requests(request: Request) -> JSONResponse:
+    eng = request.app.state.engine
+    rid = None
+    try:
+        body = await request.json()
+        rid = body.get("id") if isinstance(body, dict) else None
+    except Exception:
+        pass
+    if rid:
+        return JSONResponse({"cancelled": 1 if await eng.cancel(str(rid)) else 0, "id": str(rid)})
+    return JSONResponse({"cancelled": await eng.cancel_all()})
+
+
+async def models_discover(request: Request) -> JSONResponse:
+    dirs = list(request.app.state.config.model_dirs)
+    if extra := request.query_params.get("dir"):
+        dirs.append(extra)
+    return JSONResponse({"dirs": [str(d) for d in dirs], "models": await asyncio.to_thread(discover_models, dirs)})
+
+
+async def engine_load(request: Request) -> JSONResponse:
+    eng = request.app.state.engine
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Body must be a JSON object")
+    except Exception as exc:
+        return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
+    cfg = body.get("engine") if isinstance(body.get("engine"), dict) else body
+    try:
+        await eng.load(cfg, preset_id=body.get("preset_id"))
+    except Exception as exc:
+        return JSONResponse({"error": {"message": str(exc)}, "state": eng.state}, status_code=500)
+    return await status(request)
+
+
+async def engine_unload(request: Request) -> JSONResponse:
+    await request.app.state.engine.unload()
+    return await status(request)
+
+
+async def engine_restart(request: Request) -> JSONResponse:
+    eng = request.app.state.engine
+    try:
+        await eng.restart()
+    except Exception as exc:
+        return JSONResponse({"error": {"message": str(exc)}, "state": eng.state}, status_code=500)
+    return await status(request)
+
+
+async def engine_vram(request: Request) -> JSONResponse:
+    info = await request.app.state.engine.query_vram()
+    hw = await _hardware_telemetry(request.app.state.hw_cache)
+    return JSONResponse({"engine": info, "gpus": hw.get("gpus", [])})
+
+
+async def presets_list(request: Request) -> JSONResponse:
+    return JSONResponse({"presets": request.app.state.presets.list(), "active_preset": request.app.state.engine.active_preset})
+
+
+async def presets_create(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Preset must be a JSON object")
+        return JSONResponse(request.app.state.presets.upsert(body), status_code=201)
+    except Exception as exc:
+        return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
+
+
+async def presets_update(request: Request) -> JSONResponse:
+    pid = request.path_params["id"]
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Preset must be a JSON object")
+        return JSONResponse(request.app.state.presets.upsert({**body, "id": pid}))
+    except Exception as exc:
+        return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
+
+
+async def presets_delete(request: Request) -> JSONResponse:
+    pid = request.path_params["id"]
+    if not request.app.state.presets.delete(pid):
+        return JSONResponse({"error": {"message": f"Preset not found: {pid}"}}, status_code=404)
+    return JSONResponse({"deleted": pid})
+
+
+async def presets_activate(request: Request) -> JSONResponse:
+    pid = request.path_params["id"]
+    preset = request.app.state.presets.get(pid)
+    if preset is None:
+        return JSONResponse({"error": {"message": f"Preset not found: {pid}"}}, status_code=404)
+    eng = request.app.state.engine
+    try:
+        await eng.load(preset.get("engine") or {}, preset_id=pid)
+    except Exception as exc:
+        return JSONResponse({"error": {"message": str(exc)}, "state": eng.state}, status_code=500)
+    return await status(request)

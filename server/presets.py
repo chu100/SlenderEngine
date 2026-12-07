@@ -1,0 +1,339 @@
+"""Fast GGUF header peek, model discovery with sibling auto-detection, PresetStore, and argv builder."""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import uuid
+from pathlib import Path
+from typing import Any
+
+GGUF_MAGIC = 0x46554747
+_SCALAR_FMT = {
+    0: ("B", 1), 1: ("b", 1), 2: ("H", 2), 3: ("h", 2), 4: ("I", 4), 5: ("i", 4),
+    6: ("f", 4), 7: ("?", 1), 10: ("Q", 8), 11: ("q", 8), 12: ("d", 8),
+}
+FILE_TYPES = {
+    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1",
+    10: "Q2_K", 11: "Q3_K_S", 12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M",
+    16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 19: "IQ2_XXS", 20: "IQ2_XS", 21: "Q2_K_S",
+    22: "IQ3_XS", 23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL", 26: "IQ3_S", 27: "IQ3_M",
+    28: "IQ2_S", 29: "IQ2_M", 30: "IQ4_XS", 31: "IQ1_M", 32: "BF16", 36: "TQ1_0",
+    37: "TQ2_0", 38: "MXFP4", 40: "NVFP4", 42: "Q2_0",
+}
+_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_QUANT_RE = re.compile(
+    r"(?:^|[._-])(NVFP4|MXFP4|BF16|F16|F32|IQ[1-4]_[A-Z0-9]+|Q[2-8]_K(?:_[SML])?|Q[2-8]_[01]|TQ[12]_0)(?:$|[._-])",
+    re.IGNORECASE,
+)
+_AUX_PATTERNS = ("mmproj", "ple", "engram", "dflash", "draft", ".lora")
+ENGINE_KEYS = (
+    "model", "pack", "ple", "mmproj", "no_mmproj", "draft", "draft_vocab", "spec",
+    "lora", "max_context", "kv", "kv_resident", "batch", "batch_mtp",
+    "resident_experts", "expert_cache", "gpu", "tp", "extra_args",
+)
+_WANT_FIXED = frozenset({
+    "general.architecture", "general.name", "general.file_type", "split.count", "split.no",
+    "tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.bos_token_id",
+})
+
+
+def peek_gguf(path: Path | str, *, include_template: bool = False) -> dict[str, Any]:
+    """Fast (<5 ms) GGUF metadata-only peek: skips large arrays and never reads tensor tables."""
+    p, out = Path(path), {}
+    with p.open("rb") as fh:
+        hdr = fh.read(24)
+        if len(hdr) < 24:
+            raise ValueError(f"{p.name}: truncated GGUF header")
+        magic, version, _nt, n_kv = struct.unpack("<IIQQ", hdr)
+        if magic != GGUF_MAGIC or version not in (2, 3):
+            raise ValueError(f"{p.name}: invalid or unsupported GGUF header")
+
+        def read_str() -> str:
+            (n,) = struct.unpack("<Q", fh.read(8))
+            return fh.read(n).decode("utf-8", "replace")
+
+        def skip_str() -> None:
+            (n,) = struct.unpack("<Q", fh.read(8))
+            fh.read(n) if n <= 4096 else fh.seek(n, os.SEEK_CUR)
+
+        for _ in range(n_kv):
+            key = read_str()
+            (vtype,) = struct.unpack("<I", fh.read(4))
+            keep = (key in _WANT_FIXED or key.endswith((".context_length", ".block_count"))
+                    or (include_template and key == "tokenizer.chat_template"))
+            if vtype == 8:
+                if keep:
+                    out[key] = read_str()
+                else:
+                    skip_str()
+            elif vtype == 9:
+                etype, count = struct.unpack("<IQ", fh.read(12))
+                if etype == 8:
+                    for _ in range(count):
+                        skip_str()
+                elif etype in _SCALAR_FMT:
+                    fh.seek(count * _SCALAR_FMT[etype][1], os.SEEK_CUR)
+                else:
+                    break
+            elif vtype in _SCALAR_FMT:
+                fmt, sz = _SCALAR_FMT[vtype]
+                raw = fh.read(sz)
+                if keep:
+                    out[key] = struct.unpack(f"<{fmt}", raw)[0]
+            else:
+                break
+
+    arch = str(out.get("general.architecture") or "")
+    ft = out.get("general.file_type")
+    quant = FILE_TYPES.get(ft) if isinstance(ft, int) else None
+    if not quant:
+        m = _QUANT_RE.search(p.stem)
+        quant = m.group(1).upper() if m else ""
+    res = {
+        "arch": arch, "name": str(out.get("general.name") or p.stem), "file_type": ft, "quant": quant,
+        "context_length": out.get(f"{arch}.context_length") if arch else None,
+        "block_count": out.get(f"{arch}.block_count") if arch else None,
+        "split_count": int(out.get("split.count") or 1), "split_no": int(out.get("split.no") or 0),
+        "eos_token_id": out.get("tokenizer.ggml.eos_token_id"),
+        "eot_token_id": out.get("tokenizer.ggml.eot_token_id"),
+        "bos_token_id": out.get("tokenizer.ggml.bos_token_id"),
+    }
+    if "tokenizer.chat_template" in out:
+        res["chat_template"] = out["tokenizer.chat_template"]
+    return res
+
+
+def _pack_matches_model(pack_dir: Path, model_name: str) -> int:
+    """Score a candidate pack* directory for model_name: 2=exact native_experts match, 1=has native_experts, 0=dir only."""
+    ne = pack_dir / "native_experts.txt"
+    if not ne.is_file():
+        return 0
+    try:
+        first = ne.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+    except Exception:
+        return 1
+    if model_name and model_name in first:
+        return 2
+    return 1 if ".gguf" not in first.lower() else -1
+
+
+def _find_siblings(model_path: Path) -> dict[str, Any]:
+    dirs = [model_path.parent] + ([model_path.parent.parent] if model_path.parent.parent != model_path.parent else [])
+    mmproj = pack = ple = draft = None
+    pack_score = -2
+    loras: list[str] = []
+    for idx, d in enumerate(dirs):
+        try:
+            entries = sorted(d.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            continue
+        for item in entries:
+            low = item.name.lower()
+            if item.is_dir():
+                if low.startswith("pack"):
+                    sc = _pack_matches_model(item, model_path.name)
+                    if sc >= 0 and (sc > pack_score or (sc == pack_score and idx == 0 and pack is None)):
+                        if sc > 0 or idx == 0:
+                            pack, pack_score = str(item), sc
+                continue
+            if item == model_path:
+                continue
+            if low.endswith(".gguf"):
+                if "mmproj" in low and mmproj is None:
+                    mmproj = str(item)
+                elif ("ple" in low or "engram" in low) and ple is None:
+                    ple = str(item)
+                elif ("dflash" in low or "draft" in low) and draft is None:
+                    draft = str(item)
+                elif ".lora" in low or low.endswith("_lora.gguf"):
+                    loras.append(str(item))
+            elif idx == 0 and ("dflash" in low or "draft" in low) and draft is None:
+                draft = str(item)
+    return {"mmproj": mmproj, "pack": pack, "ple": ple, "draft": draft, "loras": loras}
+
+
+def _walk_ggufs(root: Path, max_depth: int = 3) -> list[Path]:
+    if not root.exists():
+        return []
+    if root.is_file():
+        return [root] if root.suffix.lower() == ".gguf" else []
+    found, base = [], len(root.parts)
+    for dp, dnames, fnames in os.walk(root):
+        cur = Path(dp)
+        if len(cur.parts) - base >= max_depth:
+            dnames[:] = []
+        dnames[:] = sorted(d for d in dnames if not d.startswith("."))
+        found.extend(cur / f for f in sorted(fnames) if f.lower().endswith(".gguf"))
+    return found
+
+
+def discover_models(dirs: list[str | Path]) -> list[dict[str, Any]]:
+    """Scan directories for GGUF models, grouping multi-shard sets and detecting sibling assets."""
+    groups: dict[str, dict[str, Any]] = {}
+    seen: set[Path] = set()
+    for d in dirs:
+        for f in _walk_ggufs(Path(d)):
+            rf = f.resolve() if f.exists() else f
+            if rf in seen or any(t in f.name.lower() for t in _AUX_PATTERNS):
+                continue
+            seen.add(rf)
+            m = _SHARD_RE.match(f.name)
+            stem, sidx, stot = (m.group(1), int(m.group(2)), int(m.group(3))) if m else (f.stem, 1, 1)
+            gkey = str((f.parent / stem).resolve()) if m else str(rf)
+            sz = f.stat().st_size if f.exists() else 0
+            g = groups.get(gkey)
+            if g is None:
+                groups[gkey] = {"stem": stem, "primary": f, "pidx": sidx, "shards": [f], "size": sz}
+            else:
+                g["shards"].append(f)
+                g["size"] += sz
+                if sidx < g["pidx"]:
+                    g["primary"], g["pidx"] = f, sidx
+
+    models: list[dict[str, Any]] = []
+    for g in sorted(groups.values(), key=lambda x: str(x["primary"]).lower()):
+        primary: Path = g["primary"]
+        try:
+            meta = peek_gguf(primary)
+        except Exception:
+            meta = {"arch": "", "name": g["stem"], "quant": "", "context_length": None, "block_count": None}
+        sib = _find_siblings(primary)
+        size_gb = round(g["size"] / (1024 ** 3), 2)
+        models.append({
+            "path": str(primary), "name": meta.get("name") or g["stem"], "arch": meta.get("arch") or "",
+            "quant": meta.get("quant") or "", "context_length": meta.get("context_length"),
+            "block_count": meta.get("block_count"),
+            "shard_count": max(len(g["shards"]), int(meta.get("split_count") or 1)),
+            "size_bytes": g["size"], "size_gb": size_gb, "vram_est_gb": round(size_gb * 1.15 + 0.5, 2),
+            **sib,
+        })
+    return models
+
+
+class PresetStore:
+    """Atomic JSON store for engine + sampling + system_prompt presets."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._presets: dict[str, dict[str, Any]] = {}
+        if self.path.exists():
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            items = data.get("presets", data) if isinstance(data, dict) else data
+            if isinstance(items, list):
+                self._presets = {str(p["id"]): self._norm(p) for p in items if isinstance(p, dict) and p.get("id")}
+            elif isinstance(items, dict):
+                self._presets = {str(k): self._norm({**v, "id": k}) for k, v in items.items() if isinstance(v, dict)}
+
+    @staticmethod
+    def _norm(raw: dict[str, Any]) -> dict[str, Any]:
+        pid = str(raw.get("id") or uuid.uuid4().hex[:10])
+        eng = raw.get("engine") if isinstance(raw.get("engine"), dict) else {}
+        return {
+            "id": pid, "name": str(raw.get("name") or pid), "description": str(raw.get("description") or ""),
+            "engine": {k: eng[k] for k in ENGINE_KEYS if k in eng and eng[k] is not None},
+            "sampling": dict(raw.get("sampling") or {}) if isinstance(raw.get("sampling"), dict) else {},
+            "system_prompt": str(raw.get("system_prompt") or ""),
+        }
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + f".{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps({"version": 1, "presets": list(self._presets.values())}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def list(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(p) for p in self._presets.values()]
+
+    def get(self, preset_id: str) -> dict[str, Any] | None:
+        return copy.deepcopy(self._presets[preset_id]) if preset_id in self._presets else None
+
+    def upsert(self, preset: dict[str, Any]) -> dict[str, Any]:
+        norm = self._norm(preset)
+        self._presets[norm["id"]] = norm
+        self._save()
+        return copy.deepcopy(norm)
+
+    def delete(self, preset_id: str) -> bool:
+        if preset_id not in self._presets:
+            return False
+        del self._presets[preset_id]
+        self._save()
+        return True
+
+    def duplicate(self, preset_id: str, new_name: str | None = None) -> dict[str, Any]:
+        orig = self._presets.get(preset_id)
+        if orig is None:
+            raise KeyError(f"Unknown preset: {preset_id}")
+        dup = {**copy.deepcopy(orig), "id": uuid.uuid4().hex[:10], "name": new_name or f"{orig['name']} (copy)"}
+        return self.upsert(dup)
+
+
+def _find_binary(names: list[str], bin_dir: Path | None) -> str:
+    suf = ".exe" if os.name == "nt" else ""
+    root = Path(__file__).resolve().parent.parent
+    dirs = ([bin_dir] if bin_dir else []) + [root / "build", root / "build" / "Release", root / "bin"]
+    for name in names:
+        fn = name + suf if suf and not name.endswith(suf) else name
+        for d in dirs:
+            if (d / fn).is_file():
+                return str(d / fn)
+        hit = shutil.which(fn) or shutil.which(name)
+        if hit:
+            return hit
+    return str((bin_dir / names[0]) if bin_dir else names[0])
+
+
+def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) -> tuple[list[str], str]:
+    """Build clean engine argv and return (argv, backend_kind) where backend_kind is 'slenderengine' or 'sfnx'."""
+    tp = int(cfg.get("tp") or 1)
+    is_split = tp in (2, 4)
+    bdir = Path(bin_dir) if bin_dir else None
+    names = ([f"slenderengine-split-qwen4-{tp}", f"slenderengine-split-{tp}",
+              f"strata-split-qwen4-{tp}", f"strata-split-{tp}"] if is_split
+             else ["slenderengine", "strata", "strata-generate"])
+    argv = [_find_binary(names, bdir), "--serve"]
+    for key, flag in (("model", "--model"), ("ple", "--ple-gguf"), ("max_context", "--max-context"),
+                      ("kv", "--kv"), ("draft", "--draft"), ("spec", "--spec")):
+        if cfg.get(key) is not None and cfg.get(key) != "":
+            argv += [flag, str(cfg[key])]
+    if cfg.get("draft_vocab"):
+        argv += ["--draft-vocab" if is_split else "--mtp-draft-vocab", str(cfg["draft_vocab"])]
+    if cfg.get("batch") is not None and int(cfg["batch"]) > 1:
+        argv += ["--batch", str(int(cfg["batch"]))]
+    if not is_split:
+        pack_val = cfg.get("pack")
+        if not pack_val and cfg.get("model"):
+            mp = Path(str(cfg["model"]))
+            if mp.is_file():
+                sib_pack = _find_siblings(mp).get("pack")
+                if sib_pack and _pack_matches_model(Path(sib_pack), mp.name) >= 1:
+                    pack_val = sib_pack
+        if pack_val is not None and str(pack_val).strip() != "":
+            argv += ["--pack", str(pack_val)]
+        for key, flag in (("kv_resident", "--kv-resident"),
+                          ("expert_cache", "--expert-cache"), ("gpu", "--gpu")):
+            if cfg.get(key) is not None and str(cfg[key]).strip() != "":
+                argv += [flag, str(cfg[key])]
+        if cfg.get("resident_experts"):
+            argv.append("--resident-experts")
+        if cfg.get("no_mmproj"):
+            argv.append("--no-mmproj")
+        elif cfg.get("mmproj"):
+            argv += ["--mmproj", str(cfg["mmproj"])]
+        if cfg.get("batch_mtp"):
+            argv.append("--batch-mtp")
+        loras = cfg.get("lora")
+        for item in ([loras] if isinstance(loras, str) else (loras or [])):
+            if item and str(item).strip():
+                argv += ["--lora", str(item).strip()]
+    extra = cfg.get("extra_args")
+    if isinstance(extra, str) and extra.strip():
+        argv.extend(shlex.split(extra))
+    elif isinstance(extra, list):
+        argv.extend(str(a) for a in extra if str(a).strip())
+    return argv, ("sfnx" if is_split else "slenderengine")
