@@ -4,7 +4,7 @@
   "//pack": "python3 tools/iq_pack.py --gguf models/Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf --out pack/qwen4-iq2s --compat-bf16",
   "//dflash2": "python3 tools/dflash2_pack.py models/RadixArk/Qwen4-35B-A3B-Dflash2 pack/qwen4-dflash2-q4_0.pack --q4_0 --q4_0-selector",
   "//usage": "slenderengine --config examples/config.qwen4-4gb-16gb-iq2s.json --bench-pp 512 --bench-tg 128",
-  "//webui": "To serve the Web UI & OpenAI API on port 8095, use serve/server.py (slenderengine --serve is only the stdin/stdout engine worker; see docs/SERVING_AND_WEBUI.md).",
+  "//webui": "To serve the Web UI (web/) & OpenAI/Anthropic/Codex API on port 8080, use `python -m server` (slenderengine --serve is only the stdin/stdout engine worker; see docs/SERVING_AND_WEBUI.md).",
 
   "pack": "pack/qwen4-iq2s",
   "native": "models/Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf",

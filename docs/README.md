@@ -7,13 +7,16 @@ Start with the curated SlenderEngine guides below. Every flag, CMake preset, and
 SlenderEngine auto-detects your GPU, VRAM/RAM tier, model family, sibling `*mmproj*.gguf` vision projector, and optimal KV/expert defaults with a single command:
 
 ```bash
-# Zero-config serve worker (shorthand -m, -c 262k, --draft <pack.pack>)
+# Zero-config HTTP server + Web UI (`web/` + OpenAI / Anthropic / Codex APIs)
+python -m server -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft pack/qwen4-dflash2-q4_0.pack --max-context 262144 --port 8080
+
+# Or headless engine worker directly (`READY` / `GEN` / `GENI` stdin/stdout protocol)
 slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft pack/qwen4-dflash2-q4_0.pack -c 262k
 ```
 
 - **Always-visible 1-line startup summary:** Every run prints `slenderengine: auto: ctx=... kv=... kv_res=... spec=... prefill=... experts=... cache=... adapt_fetch=... [exact|approx: ...]` showing the exact resolved configuration at a glance. Pass `--verbose` (or `SLENDER_VERBOSE=1`) for detailed per-kernel diagnostics.
 - **LoRA adapters (`--lora`):** Pass `--lora <file.gguf>[:scale]` (or `--lora-scaled <file.gguf> <scale>`, repeatable) to stack canonical GGUF LoRAs across both **2D dense projections** and **3D MoE routed experts** — with **0.00 ms overhead when unused**.
-- **In-process Vision (`libstrata_vision`):** **0 MiB VRAM at rest** via pinned host RAM streaming. Auto-discovers sibling `*mmproj*.gguf` files (or pass `--mmproj <path>` / opt out with `--no-mmproj`) and works out of the box on `--serve` via `InProcPictures` + `GENI` — no external `strata-vision` binary or 2 GiB VRAM reserve needed. See [VISION.md](VISION.md).
+- **In-process Vision (`libstrata_vision`):** **0 MiB VRAM at rest** via pinned host RAM streaming. Works everywhere on CUDA — auto-discovers sibling `*mmproj*.gguf` files (or pass `--mmproj <path>` / opt out with `--no-mmproj`) and runs in-process under `python -m server` over `GENI`/`BGENI` with no external `strata-vision` binary or 2 GiB VRAM reserve. See [VISION.md](VISION.md).
 - **Canonical `SLENDER_*` environment variables (`--help-env`):** Run `slenderengine --help-env` to print every public `SLENDER_*` variable, default, scope, and exact/approx mode. Legacy `STRATA_*` names remain accepted transparently as backwards-compatible aliases.
 
 ## Core SlenderEngine Guides
@@ -22,8 +25,8 @@ slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --dr
 |---|---|
 | **[Hardware Guides](HARDWARE_GUIDES.md)** | Copy-paste build, pack, and run recipes for **4 GB VRAM / 16 GB RAM** (GTX 1650, RTX 3050 4 GB), **8–10 GB**, **12–16 GB**, **RTX 20 / GTX 16xx (`sm_75`)**, **Tesla V100 (`sm_70` + CUDA 12.8)**, and **2× / 4× Multi-GPU**. |
 | **[DFlash2, MTP, DSpark & Mixed Quant](DFLASH2_AND_SPECULATIVE.md)** | Speculative decoding comparison, verified `--draft <pack>` / DFlash2 CLI flags, `tools/dflash2_pack.py` (`--q4_0 --q4_0-selector`, RadixArk auto-header inference, `--config`, `--target-layers`), and `tools/iq_pack.py` mixed per-expert quant v6 (`--cold-gguf`). |
-| **[In-Process Vision](VISION.md)** | Built-in `libstrata_vision` (0 MiB VRAM at rest), automatic `*mmproj*.gguf` sibling discovery, `--mmproj` / `--no-mmproj`, `InProcPictures` + `GENI` on `--serve`, and direct `--image` CLI examples. |
-| **[Serving, Web UI & OpenAI API](SERVING_AND_WEBUI.md)** | Running `python3 -m serve.server` (default port `8095`) vs `slenderengine --serve` (stdin/stdout worker), concurrency (`--batch`, `--batch-mtp`, `--parallel`), in-process vision, tokenizer extraction, and `config.json` vs `server.json` schemas. |
+| **[In-Process Vision](VISION.md)** | Built-in `libstrata_vision` (0 MiB VRAM at rest) everywhere on CUDA, automatic `*mmproj*.gguf` sibling discovery, `--mmproj` / `--no-mmproj`, `python -m server` (`GENI`/`BGENI`), and direct `--image` CLI examples. |
+| **[Serving, Web UI & APIs](SERVING_AND_WEBUI.md)** | Running `python -m server` (OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, Codex `/v1/responses`, Model Switcher / Presets / Split Settings Web UI at `web/`, `--lora`, `--tp`, `--batch`, in-process vision) vs `slenderengine --serve`. |
 | **[Models & CLI Quick Reference](MODELS_QUICKREF.md)** | All 5 model families (+ Qwen3.8-Flash-Next), zero-config CLI flags, `--lora`, `--help-env` / `SLENDER_*` env vars, in-process Vision, and the quantization compatibility matrix. |
 | **[Benchmarks, Verification & Baselines](BENCHMARKS.md)** | **Authoritative source for all current measured numbers**, mandatory benchmarking rules, pre-push CTest / `--deterministic` / `--serve` park-restore / CUDA register-spill checklist, depth-ladder (`2K`→`225K`) & hardware-tier recipes, and Q-STD quality gates. |
 

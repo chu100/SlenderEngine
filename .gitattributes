@@ -26,5 +26,5 @@ docker/compose/* text eol=lf
 # Apple tools (codesign, plutil) read these: LF only, wherever the repository is cloned
 *.plist text eol=lf
 
-# vendored KaTeX (serve/web2/vendor): the files are hashed byte for byte (PROVENANCE.json), never convert their line endings.
-serve/web2/vendor/** -text
+# vendored KaTeX (web/vendor): the files are hashed byte for byte (PROVENANCE.json), never convert their line endings.
+web/vendor/** -text

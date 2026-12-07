@@ -6,7 +6,7 @@ Blackwell sm_120, and AMD ROCm/HIP), checks CUDA toolkit compatibility, builds
 `slenderengine` with the matching CMake preset, optionally runs `tools/iq_pack.py`
 and `tools/dflash2_pack.py` for Qwen4, and writes BOTH:
   - `config-<model>.json` + `run-<model>-cli.sh/.bat`  (direct CLI / benchmark launcher)
-  - `server-<model>.json` + `run-<model>-web.sh/.bat`  (Web UI & OpenAI API on http://127.0.0.1:8095)
+  - `server-<model>.json` + `run-<model>-web.sh/.bat`  (Web UI & OpenAI/Anthropic/Codex API on http://127.0.0.1:8080)
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 IS_WIN = platform.system() == "Windows"
-DEFAULT_WEB_PORT = 8095
+DEFAULT_WEB_PORT = 8080
 
 
 def detect_gpus() -> tuple[str, str, float, float, int]:
@@ -193,7 +193,7 @@ def build_engine(preset: str, dry_run: bool) -> bool:
 
 
 def engine_cfg_to_args(cfg: dict) -> list[str]:
-    """Expand a flat engine config dict into CLI argv tokens for serve/server.py."""
+    """Expand a flat engine config dict into CLI argv tokens."""
     args: list[str] = []
     for k, v in cfg.items():
         if k.startswith("//") or k.startswith("_") or v is None:
@@ -204,6 +204,49 @@ def engine_cfg_to_args(cfg: dict) -> list[str]:
         else:
             args.extend([f"--{k}", str(v)])
     return args
+
+
+def engine_cfg_to_preset(cfg: dict) -> dict:
+    """Convert a flat engine CLI config dict into a `server` PresetStore engine block."""
+    key_map = {
+        "model": "model",
+        "native": "model",
+        "pack": "pack",
+        "ple-gguf": "ple",
+        "mmproj": "mmproj",
+        "no-mmproj": "no_mmproj",
+        "draft": "draft",
+        "mtp-draft-vocab": "draft_vocab",
+        "spec": "spec",
+        "max-context": "max_context",
+        "kv": "kv",
+        "kv-resident": "kv_resident",
+        "batch": "batch",
+        "batch-mtp": "batch_mtp",
+        "resident-experts": "resident_experts",
+        "expert-cache": "expert_cache",
+        "gpu": "gpu",
+    }
+    engine: dict = {}
+    extra: list[str] = []
+    for k, v in cfg.items():
+        if k.startswith("//") or k.startswith("_") or v is None:
+            continue
+        mapped = key_map.get(k)
+        if mapped:
+            if isinstance(v, bool):
+                if v:
+                    engine[mapped] = True
+            else:
+                engine[mapped] = v
+        elif isinstance(v, bool):
+            if v:
+                extra.append(f"--{k}")
+        else:
+            extra.extend([f"--{k}", str(v)])
+    if extra:
+        engine["extra_args"] = extra
+    return engine
 
 
 def write_configs_and_launchers(
@@ -217,7 +260,7 @@ def write_configs_and_launchers(
     port: int,
     dry_run: bool,
 ) -> tuple[Path, Path, Path, Path]:
-    """Write engine CLI config/launcher AND serve/server.py Web UI config/launcher."""
+    """Write engine CLI config/launcher AND `python -m server` preset/Web UI launcher."""
     cli_cfg_path = ROOT / f"config-{slug}.json"
     srv_cfg_path = ROOT / f"server-{slug}.json"
     cli_launcher = ROOT / (f"run-{slug}-cli.bat" if IS_WIN else f"run-{slug}-cli.sh")
@@ -226,22 +269,25 @@ def write_configs_and_launchers(
     # Engine CLI config (do not force --serve so CLI benchmarks & --tokens work directly)
     cli_cfg = {k: v for k, v in engine_cfg.items() if k != "serve"}
 
-    # serve/server.py config (spawns `slenderengine --serve` internally and serves HTTP Web UI + OpenAI API)
-    srv_args = engine_cfg_to_args(cli_cfg)
+    # `python -m server` PresetStore file (spawns `slenderengine --serve` internally and serves web/ + OpenAI/Anthropic/Codex APIs)
     srv_cfg = {
-        "exe": bin_rel,
-        "args": srv_args,
-        "cwd": ".",
-        "tokenizer": tokenizer_dir,
-        "model_name": model_name,
-        "arch": arch,
-        "port": port,
+        "version": 1,
+        "presets": [
+            {
+                "id": slug,
+                "name": title,
+                "description": f"{model_name} ({arch})",
+                "engine": engine_cfg_to_preset(cli_cfg),
+                "sampling": {},
+                "system_prompt": "",
+            }
+        ],
     }
-    if "gpu" in cli_cfg:
-        srv_cfg["gpu"] = str(cli_cfg["gpu"])
+    bin_dir = str(Path(bin_rel).parent).replace("\\", "/")
 
     if IS_WIN:
         bin_win = bin_rel.replace("/", "\\")
+        bin_dir_win = bin_dir.replace("/", "\\")
         cli_text = (
             "@echo off\r\n"
             f"rem Direct SlenderEngine CLI / benchmark launcher ({title})\r\n"
@@ -253,12 +299,12 @@ def write_configs_and_launchers(
         )
         web_text = (
             "@echo off\r\n"
-            f"rem Launch SlenderEngine Web UI & OpenAI API ({title}) at http://127.0.0.1:{port}\r\n"
+            f"rem Launch SlenderEngine Web UI & OpenAI/Anthropic/Codex API ({title}) at http://127.0.0.1:{port}\r\n"
             "setlocal\r\n"
             f"title SlenderEngine Web UI - {title}\r\n"
             'cd /d "%~dp0"\r\n'
-            f"echo Starting Web UI and OpenAI API at http://127.0.0.1:{port} ...\r\n"
-            f'python -m serve.server --engine strata --config "{srv_cfg_path.name}" --port {port} %*\r\n'
+            f"echo Starting Web UI and API server at http://127.0.0.1:{port} ...\r\n"
+            f'python -m server --presets-file "{srv_cfg_path.name}" --preset "{slug}" --bin-dir "{bin_dir_win}" --port {port} %*\r\n'
             "if errorlevel 1 pause\r\n"
         )
     else:
@@ -270,10 +316,10 @@ def write_configs_and_launchers(
         )
         web_text = (
             "#!/usr/bin/env sh\n"
-            f"# Launch SlenderEngine Web UI & OpenAI API ({title}) at http://127.0.0.1:{port}\n"
+            f"# Launch SlenderEngine Web UI & OpenAI/Anthropic/Codex API ({title}) at http://127.0.0.1:{port}\n"
             'cd "$(dirname "$0")" || exit 1\n'
-            f'echo "Starting Web UI and OpenAI API at http://127.0.0.1:{port} ..."\n'
-            f'exec python3 -m serve.server --engine strata --config "{srv_cfg_path.name}" --port {port} "$@"\n'
+            f'echo "Starting Web UI and API server at http://127.0.0.1:{port} ..."\n'
+            f'exec python3 -m server --presets-file "{srv_cfg_path.name}" --preset "{slug}" --bin-dir "{bin_dir}" --port {port} "$@"\n'
         )
 
     print(f"\nWriting {cli_cfg_path.name}, {srv_cfg_path.name}, {cli_launcher.name}, and {web_launcher.name} ...")
@@ -649,10 +695,10 @@ def main() -> int:
         )
 
     print("\nAll set!")
-    print(f"  - Web UI & OpenAI API (http://127.0.0.1:{args.port}):  ./{web_l.name}")
+    print(f"  - Web UI & OpenAI/Anthropic/Codex API (http://127.0.0.1:{args.port}):  ./{web_l.name}")
     print(f"  - Direct CLI / benchmark (--bench-pp 512 --bench-tg 128): ./{cli_l.name} --bench-pp 512 --bench-tg 128")
     if tokenizer_hint and not (ROOT / tok_dir / "vocab.json").exists():
-        print(f"  - Before launching the Web UI, export the GGUF tokenizer once:\n      {tokenizer_hint}")
+        print(f"  - Note: `python -m server` reads GGUF tokenizers directly; to export standalone tokenizer files run:\n      {tokenizer_hint}")
     return 0
 
 
