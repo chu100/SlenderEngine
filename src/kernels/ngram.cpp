@@ -315,6 +315,9 @@ void nvfp4_row_dequant(const uint8_t* row, float scale, float* out, int head_dim
 
 constexpr PleFormat kPleFormatQ4_1 = static_cast<PleFormat>(8);
 constexpr PleFormat kPleFormatQ2_0 = static_cast<PleFormat>(9);
+constexpr PleFormat kPleFormatF16 = static_cast<PleFormat>(10);
+constexpr PleFormat kPleFormatF32 = static_cast<PleFormat>(11);
+constexpr PleFormat kPleFormatMXFP4 = static_cast<PleFormat>(12);
 
 uint32_t row_bytes_for(PleFormat fmt, int head_dim) {
     if (head_dim <= 0) return 0;
@@ -332,10 +335,15 @@ uint32_t row_bytes_for(PleFormat fmt, int head_dim) {
         return (head_dim % 32) == 0 ? (uint32_t) ((head_dim / 32) * 34) : 0u;
     case static_cast<int>(kPleFormatQ2_0):
         return (head_dim % 64) == 0 ? (uint32_t) ((head_dim / 64) * 18) : 0u;
+    case static_cast<int>(kPleFormatMXFP4):
+        return (head_dim % 32) == 0 ? (uint32_t) ((head_dim / 32) * 17) : 0u;
     case static_cast<int>(PleFormat::F8_E4M3):
         return (uint32_t) head_dim;
     case static_cast<int>(PleFormat::BF16):
+    case static_cast<int>(kPleFormatF16):
         return (uint32_t) (head_dim * 2);
+    case static_cast<int>(kPleFormatF32):
+        return (uint32_t) (head_dim * 4);
     case static_cast<int>(PleFormat::NVFP4):
         return (head_dim % 16) == 0 ? (uint32_t) (head_dim / 2 + head_dim / 16) : 0u;
     default:
@@ -355,6 +363,38 @@ void dequantize_q4_1_block(const uint8_t* block, float* out) {
         out[j + 16] = (float) (qs[j] >> 4) * d + m;
     }
 }
+// Matches ggml_e8m0_to_fp32_half (ggml-impl.h): 0.5 * 2^(x - 127), paired with doubled E2M1 table kvalues_mxfp4.
+float e8m0_to_fp32_half(uint8_t x) {
+    uint32_t bits;
+    if (x < 2) {
+        bits = 0x00200000u << x;
+    } else {
+        bits = (uint32_t) (x - 1) << 23;
+    }
+    float result;
+    std::memcpy(&result, &bits, sizeof result);
+    return result;
+}
+// MXFP4 (type 39): 32 elements / 17 bytes per block ({ uint8_t e; uint8_t qs[16]; }).
+// Matches dequantize_row_mxfp4 (ggml-quants.c): split-half nibble order, low nibble -> j, high nibble -> j + 16.
+void dequantize_mxfp4_block(const uint8_t* block, float* out) {
+    static const int8_t kMxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    const float d = e8m0_to_fp32_half(block[0]);
+    const uint8_t* qs = block + 1;
+    for (int j = 0; j < 16; ++j) {
+        out[j] = (float) kMxfp4[qs[j] & 0x0F] * d;
+        out[j + 16] = (float) kMxfp4[qs[j] >> 4] * d;
+    }
+}
+void f16_dequant_row(const uint8_t* row, float* out, int head_dim) {
+    for (int j = 0; j < head_dim; ++j) {
+        const uint16_t bits = (uint16_t) ((uint16_t) row[2 * j] | ((uint16_t) row[2 * j + 1] << 8));
+        out[j] = f32_from_f16(bits);
+    }
+}
+void f32_dequant_row(const uint8_t* row, float* out, int head_dim) {
+    std::memcpy(out, row, (size_t) head_dim * sizeof(float));
+}
 void dequant_q2_0_n(const uint8_t* row, float /*scale*/, int head_dim, float* out) {
     for (int b = 0; b < head_dim / 64; ++b) strata::dequantize_q2_0(row + (size_t) b * 18, out + b * 64);
 }
@@ -369,10 +409,14 @@ void dequant_blocks(const uint8_t* row, float scale, float* out160) {
 void dequant_iq4_nl_n(const uint8_t* row, float, int head_dim, float* out) { iq4nl_dequant_row(row, out, head_dim); }
 void dequant_fp8_n(const uint8_t* row, float scale, int head_dim, float* out) { fp8_e4m3_dequant_row(row, scale, out, head_dim); }
 void dequant_bf16_n(const uint8_t* row, float, int head_dim, float* out) { bf16_dequant_row(row, out, head_dim); }
+void dequant_f16_n(const uint8_t* row, float, int head_dim, float* out) { f16_dequant_row(row, out, head_dim); }
+void dequant_f32_n(const uint8_t* row, float, int head_dim, float* out) { f32_dequant_row(row, out, head_dim); }
 void dequant_nvfp4_n(const uint8_t* row, float scale, int head_dim, float* out) { nvfp4_row_dequant(row, scale, out, head_dim); }
 void dequant_iq4_nl(const uint8_t* row, float, float* out160) { iq4nl_dequant_row(row, out160, PLE_HEAD_DIM); }
 void dequant_fp8(const uint8_t* row, float scale, float* out160) { fp8_e4m3_dequant_row(row, scale, out160, PLE_HEAD_DIM); }
 void dequant_bf16(const uint8_t* row, float, float* out160) { bf16_dequant_row(row, out160, PLE_HEAD_DIM); }
+void dequant_f16(const uint8_t* row, float, float* out160) { f16_dequant_row(row, out160, PLE_HEAD_DIM); }
+void dequant_f32(const uint8_t* row, float, float* out160) { f32_dequant_row(row, out160, PLE_HEAD_DIM); }
 void dequant_nvfp4(const uint8_t* row, float scale, float* out160) { nvfp4_row_dequant(row, scale, out160, PLE_HEAD_DIM); }
 
 const PleFormatInfo kPleFormats[] = {
@@ -392,22 +436,40 @@ const PleFormatInfo kPleFormats[] = {
     {kPleFormatQ4_1, "Q4_1", "Q4_1", (PLE_HEAD_DIM / 32) * 20, false, dequant_blocks<dequantize_q4_1_block, 20>, dequant_blocks_n<dequantize_q4_1_block, 20>},
 };
 constexpr int kPleFormatCount = (int) (sizeof kPleFormats / sizeof kPleFormats[0]);
+// Extra formats kept outside kPleFormats[] (matching Q2_0) so ple_formats()/ple_format_count() retain their
+// existing table invariants (enum-order indices 0..8 and row_bytes <= PLE_ROW_BYTES_MAX in ple_reader_test).
 // Q2_0 (type 42): 64-element blocks (18 B/block), valid for 64-aligned head_dim (e.g. Qwen4-35B-A3B head_dim=128 -> 36 B/row).
-// Kept outside kPleFormats[] because PLE_HEAD_DIM=160 is not divisible by QK2_0=64.
 const PleFormatInfo kPleFormatQ2_0Info = {
     kPleFormatQ2_0, "Q2_0", "Q2_0", 0u, false, nullptr, dequant_q2_0_n};
+// F16 (type 1): 2 B/elem (320 B/row @160, 256 B/row @128).
+const PleFormatInfo kPleFormatF16Info = {
+    kPleFormatF16, "F16", "F16", (uint32_t) (PLE_HEAD_DIM * 2), false, dequant_f16, dequant_f16_n};
+// F32 (type 0): 4 B/elem (640 B/row @160, 512 B/row @128).
+const PleFormatInfo kPleFormatF32Info = {
+    kPleFormatF32, "F32", "F32", (uint32_t) (PLE_HEAD_DIM * 4), false, dequant_f32, dequant_f32_n};
+// MXFP4 (type 39): 32 elements / 17 B per block (85 B/row @160, 68 B/row @128).
+const PleFormatInfo kPleFormatMXFP4Info = {
+    kPleFormatMXFP4, "MXFP4", "MXFP4", (uint32_t) ((PLE_HEAD_DIM / 32) * 17), false,
+    dequant_blocks<dequantize_mxfp4_block, 17>, dequant_blocks_n<dequantize_mxfp4_block, 17>};
+constexpr uint32_t kPleRowBytesBufMax = (uint32_t) (PLE_HEAD_DIM * 4);   // 640 B: widest supported row (F32 @ PLE_HEAD_DIM)
 }  // namespace
 
 const PleFormatInfo* ple_formats() { return kPleFormats; }
 int ple_format_count() { return kPleFormatCount; }
 const PleFormatInfo& ple_format_info(PleFormat f) {
     if (f == kPleFormatQ2_0) return kPleFormatQ2_0Info;
+    if (f == kPleFormatF16) return kPleFormatF16Info;
+    if (f == kPleFormatF32) return kPleFormatF32Info;
+    if (f == kPleFormatMXFP4) return kPleFormatMXFP4Info;
     return kPleFormats[(int) f];
 }
 const PleFormatInfo* ple_format_for_type(const char* gguf_type_name) {
     for (const PleFormatInfo& f : kPleFormats)
         if (std::strcmp(f.gguf_type, gguf_type_name) == 0) return &f;
     if (std::strcmp(gguf_type_name, "Q2_0") == 0) return &kPleFormatQ2_0Info;
+    if (std::strcmp(gguf_type_name, "F16") == 0) return &kPleFormatF16Info;
+    if (std::strcmp(gguf_type_name, "F32") == 0) return &kPleFormatF32Info;
+    if (std::strcmp(gguf_type_name, "MXFP4") == 0) return &kPleFormatMXFP4Info;
     return nullptr;
 }
 std::string ple_format_list() {
@@ -417,11 +479,12 @@ std::string ple_format_list() {
         if (i > 0) out += ", ";
         out += std::strcmp(f.gguf_type, "I8") == 0 ? (f.id == PleFormat::NVFP4 ? "NVFP4 (I8)" : "FP8 (I8)") : f.name;
     }
-    out += " or Q2_0";
+    out += ", Q2_0, F16, F32 or MXFP4";
     return out;
 }
 
 static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES_FP8, "row buffers too small");
+static_assert(kPleRowBytesBufMax >= (uint32_t) PLE_ROW_BYTES_MAX, "internal row buffers too small");
 
 namespace {
 
@@ -732,12 +795,12 @@ struct PleTable::Impl {
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
-    uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    uint8_t raw[PLE_N_HEADS * kPleRowBytesBufMax] = {};
     static constexpr size_t kMaxPrefetch = 16;
     size_t n_prefetch = 0;
     strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
-    uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * kPleRowBytesBufMax] = {};
     float scale = 1.0f;               // the FP8/NVFP4 table's one scale
     int head_dim = PLE_HEAD_DIM;      // runtime per-head width (160 Flash-Next, 128 Qwen4-35B-A3B)
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
@@ -858,7 +921,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         }
     }
     const uint32_t rb = row_bytes_for(fmt->id, head_dim);
-    if (head_dim <= 0 || head_dim > PLE_HEAD_DIM || (head_dim % 32) != 0 || rb == 0 || rb > (uint32_t) PLE_ROW_BYTES_MAX ||
+    if (head_dim <= 0 || head_dim > PLE_HEAD_DIM || (head_dim % 32) != 0 || rb == 0 || rb > kPleRowBytesBufMax ||
         t->shape[0] != (nvfp4x16 ? (uint64_t) rb : (uint64_t) head_dim)) {
         err = "per_layer_token_embd.weight has an unexpected shape";
         close();
@@ -868,12 +931,40 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         const MetaValue* f = impl_->file->get("strata.ple.format");
         const MetaValue* s = impl_->file->get("strata.ple.scale");
         const char* want = nvfp4x16 ? "nvfp4x16" : "f8_e4m3";
-        if (f == nullptr || f->s != want || s == nullptr || !(s->num() > 0.0)) {
-            err = std::string("per_layer_token_embd.weight is I8 without strata.ple.format = ") + want + " and a positive strata.ple.scale";
+        bool got_scale = false;
+        if (f != nullptr && f->s == want && s != nullptr && s->num() > 0.0) {
+            impl_->scale = (float) s->num();
+            got_scale = true;
+        } else if (!nvfp4x16 && s == nullptr && (f == nullptr || f->s == "f8_e4m3")) {
+            // Upstream llama.cpp FP8 PLE fallback: scalar F32 tensor "per_layer_token_embd.scale" (ne[0] == 1).
+            const TensorInfo* st = impl_->file->find("per_layer_token_embd.scale");
+            bool scalar_f32 = (st != nullptr && st->type == 0 && !st->shape.empty() && st->shape[0] == 1);
+            if (scalar_f32) {
+                for (size_t d = 1; d < st->shape.size(); ++d)
+                    if (st->shape[d] != 1) scalar_f32 = false;
+            }
+            if (scalar_f32 && impl_->file->data_start() <= impl_->file->file_size()) {
+                const uint64_t avail = impl_->file->file_size() - impl_->file->data_start();
+                if (st->offset <= avail && sizeof(float) <= avail - st->offset) {
+                    const uint8_t* ptr = impl_->file->tensor_data(*st);
+                    if (ptr != nullptr) {
+                        float tv = 0.0f;
+                        std::memcpy(&tv, ptr, sizeof tv);
+                        if (std::isfinite(tv) && tv > 0.0f) {
+                            impl_->scale = tv;
+                            got_scale = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!got_scale) {
+            err = std::string("per_layer_token_embd.weight is I8 without strata.ple.format = ") + want +
+                  " and a positive strata.ple.scale" +
+                  (nvfp4x16 ? "" : " (or scalar F32 per_layer_token_embd.scale tensor)");
             close();
             return false;
         }
-        impl_->scale = (float) s->num();
     }
     impl_->fmt = fmt;
     impl_->head_dim = head_dim;
@@ -1141,7 +1232,7 @@ uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 void PleTable::read_row(uint32_t row, float* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
-        uint8_t raw[PLE_ROW_BYTES_MAX];
+        uint8_t raw[kPleRowBytesBufMax];
         std::string err;
         const auto t = impl_->reader.issue(&row, 1, raw);
         if (!impl_->reader.collect(t, err)) {

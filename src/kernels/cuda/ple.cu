@@ -251,10 +251,8 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                PleOut& out, void* scratch, void* stream, int n_embd_arg) {
     const bool native_key = w.key_native_data != nullptr && w.key_bf16 == nullptr;
     if (native_key && (!emb || !hidden || !hist_rows || !out.result || !scratch || !stream ||
-                       !w.key_native_q8_1 ||
-                       (w.key_native_type != 42 && w.key_native_type != 18 && w.key_native_type != 23 &&
-                        w.key_native_type != 8)))
-        throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS, IQ4_XS or Q8_0 weights, input/output, private scratch and explicit stream");
+                       !w.key_native_q8_1 || !native_mmvq_supported(w.key_native_type)))
+        throw std::invalid_argument("ple_block: native key requires a supported native MMVQ weight type, input/output, private scratch and explicit stream");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
     const int n_embd = n_embd_arg > 0 ? n_embd_arg : (w.n_embd > 0 ? w.n_embd : NG_N_EMBD);
     if (n_embd != 2560 && n_embd != 2048)

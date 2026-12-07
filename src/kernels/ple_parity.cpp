@@ -919,7 +919,7 @@ int main(int argc, char** argv) {
             int refused = 0;
             for (int c = 0; c < 9; ++c) {
                 auto invalid = nw;
-                if (c == 0) invalid.key_native_type = 11;
+                if (c == 0) invalid.key_native_type = 99;
                 if (c == 1) invalid.key_native_q8_1 = nullptr;
                 if (c == 3) invalid.key_native_q8_1 = ple_ws;
                 if (c == 4) invalid.key_native_q8_1 = d_emb;
