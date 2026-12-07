@@ -292,19 +292,26 @@ void fetch_blobs_narrow(const unsigned long long* src, const int32_t* n, uint8_t
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
                         int32_t* hit_plan, long long capx, void* stream);
-/// Queue 9.2 (STRATA_LOOKAHEAD_PRECOPY): 1-block GPU-side lookahead predictor for layer l+1. Computes dot products
-/// `x @ w_router_next^T` (w_dtype: 0=BF16, 1=F32, 2=F16) for `n_tok <= 4`, selecting up to `cap` highest-scoring
-/// non-resident pinned experts (`res_next[e] < 0 && host_ptrs_next[e] != 0`) into `la_src[0..*la_n)`.
+/// Queue 9.2 + Wave 2D (SLENDER_EXPERT_LOOKAHEAD): 1-block GPU-side lookahead predictor. Computes router dot products
+/// `x @ w_router_next^T` (w_dtype: 0=BF16, 1=F32, 2=F16) for `n_tok <= 8`, performs exact per-token Top-`k_eff` voting
+/// over all experts (for `n_expert <= 512`, with fallback for `n_expert > 512`), filters to non-resident pinned experts
+/// (`res_next[e] < 0 && host_ptrs_next[e] != 0`) with at least `min_votes` votes, scales cap by `pcie_num_hint` (/256),
+/// and emits up to `eff_cap` UVA pointers into `la_src[0..*la_n)`. Optional `la_stats` accumulates `[0] = precopied`.
 void lookahead_plan(const float* x, const void* w_router_next, int w_dtype, const int32_t* res_next,
-                    const unsigned long long* host_ptrs_next, int n_tok, int n_embd, int n_expert, int cap,
-                    unsigned long long* la_src, int32_t* la_n, void* stream);
-/// Queue 9.2 (STRATA_LOOKAHEAD_PRECOPY): match layer's PCIe miss UVA pointers `p_ptr2[0..*p_n2)` against pre-copied
-/// `la_src[0..*la_n)`. Exact UVA pointer matches rewrite `p_ptr2[i]` straight to `la_stage + s * blob_bytes` (zero PCIe
-/// copy); misses compact into `fetch_src_tmp[0..*fetch_n_tmp)` and rewrite `p_ptr2[i]` to `stage + m * blob_bytes`.
-void lookahead_match(unsigned long long* p_ptr2, const int32_t* p_n2, const unsigned long long* la_src,
-                     const int32_t* la_n, const uint8_t* la_stage, uint8_t* stage, int64_t blob_bytes,
-                     int staging_cap, int la_cap, unsigned long long* fetch_src_tmp, int32_t* fetch_dst_idx_tmp,
-                     int32_t* fetch_n_tmp, void* stream);
+                    const unsigned long long* host_ptrs_next, int n_tok, int n_embd, int n_expert,
+                    int k_eff, int cap, int pcie_num_hint, int min_votes,
+                    float* la_logits, unsigned long long* la_src, int32_t* la_n,
+                    unsigned long long* la_stats, void* stream);
+/// Queue 9.2 + Wave 2D (SLENDER_EXPERT_LOOKAHEAD): match layer's PCIe miss UVA pointers `p_ptr2[0..*p_n2)` against
+/// pre-copied `la_src[0..*la_n)`. Exact UVA pointer matches rewrite `p_ptr2[i]` straight to `la_stage + s * blob_bytes`
+/// when `p_dst2[i] == 0` (zero copy), or enqueue a VRAM D2D copy (`la_stage + s * blob_bytes -> p_dst2[i]`) when
+/// `ADAPT_FETCH` admits into a cache slot; misses compact into `fetch_src_tmp` / `fetch_dst_tmp` (`[0..*fetch_n_tmp)`).
+/// Optional `la_stats` accumulates `[1] = hits, [2] = actual_pcie, [3] = d2d_admits`.
+void lookahead_match(unsigned long long* p_ptr2, const unsigned long long* p_dst2, const int32_t* p_n2,
+                     const unsigned long long* la_src, const int32_t* la_n, const uint8_t* la_stage,
+                     uint8_t* stage, int64_t blob_bytes, int staging_cap, int la_cap,
+                     unsigned long long* fetch_src_tmp, unsigned long long* fetch_dst_tmp,
+                     int32_t* fetch_n_tmp, unsigned long long* la_stats, void* stream);
 /// Queue 9.5 (STRATA_ZERO_DOORBELL): 1-block all-GPU device-paged planner. Splits routed `ids[0..n_entries)` into
 /// resident hits (`p_ptr`/`p_start`/`counts[0]`) and pinned misses (`p_ptr2`/`p_start2`/`counts[2]`). When EVERY miss
 /// is pinned (`host_ptrs_layer[e] != 0`) and unique misses <= `staging_cap`, sets `*skip = ring` and `counts[1] = n_entries`;
@@ -326,6 +333,8 @@ void copy_rows_or_zero_from_mapped(float* dst, const float* src, int64_t rows, i
 /// table[pairs[2k]] = pairs[2k + 1] for k < n, `pairs` in mapped host memory: a residency table's changed entries,
 /// stream-ordered before the window that reads it, without the copy engine (where the tier's swaps may queue).
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream);
+/// table[idx[k]] = vals[k] for k < n, `idx`/`vals` in mapped host memory: stream-ordered dynamic UVA pointer patches.
+void u64_patch(unsigned long long* table, const int32_t* idx, const unsigned long long* vals, int n, void* stream);
 /// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream);
 /// The same, or dst2[k] where `dst2` (may be null) is not 0 (fetch_blobs' second target).

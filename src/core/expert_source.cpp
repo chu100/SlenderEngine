@@ -1721,6 +1721,10 @@ void FileExpertSource::close() {
     complement_full_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
+    {
+        std::lock_guard<std::mutex> lk(alias_mu_);
+        alias_dirty_idx_.clear();
+    }
     if (!maps_.empty()) {
         for (Map& m : maps_) {
 #if defined(_WIN32)
@@ -2595,6 +2599,7 @@ void FileExpertSource::through_retarget(int64_t layer) {
                 stage_of_.erase(it);
             }
             complement_offsets_[i_out] = kNoComplement;
+            note_alias_dirty(i_out);
         }
         f.dst = place_host(base + r);
         f.in_place = true;
@@ -2614,6 +2619,7 @@ void FileExpertSource::through_land(size_t v) {
     const size_t i = stage_land_i_[v];
     if (i == SIZE_MAX) return;
     complement_offsets_[i] = stage_land_at_[v];
+    note_alias_dirty(i);
     stage_land_i_[v] = SIZE_MAX;
 }
 
@@ -5426,7 +5432,11 @@ int64_t FileExpertSource::kv_lend_set(int64_t first_block) {
                          (long long) loose);
         for (size_t i = 0; i < complement_offsets_.size(); ++i) {
             const uint64_t at = complement_offsets_[i];
-            if (at != kNoComplement && at >= kLendBase && in_gone(at)) { complement_offsets_[i] = kNoComplement; ++dropped; }
+            if (at != kNoComplement && at >= kLendBase && in_gone(at)) {
+                complement_offsets_[i] = kNoComplement;
+                note_alias_dirty(i);
+                ++dropped;
+            }
         }
         for (auto& fl : lend_free_) fl.erase(std::remove_if(fl.begin(), fl.end(), in_gone), fl.end());
         lend_places_.swap(keep);
@@ -5603,7 +5613,20 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
         if (x.in == i_in || x.out == i_out || x.q == q) return false;
     override_[i_out] = exchange_buffer(q, out_layer);
     staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) out_layer]});
+    note_alias_dirty(i_out);
     return true;
+}
+
+void FileExpertSource::note_alias_dirty(size_t idx) {
+    if (!complement_ready_ || !complement_pinned_ || complement_device_ == nullptr) return;
+    std::lock_guard<std::mutex> lk(alias_mu_);
+    alias_dirty_idx_.push_back((int32_t) idx);
+}
+
+void FileExpertSource::take_alias_dirty(std::vector<int32_t>& out) {
+    out.clear();
+    std::lock_guard<std::mutex> lk(alias_mu_);
+    out.swap(alias_dirty_idx_);
 }
 
 bool FileExpertSource::soft_commit_exchanges() {
@@ -5616,7 +5639,10 @@ bool FileExpertSource::soft_commit_exchanges() {
         xstage_dev_ = (const uint8_t*) d;
     }
     if (soft_in_.empty()) soft_in_.assign((size_t) blobs_, SIZE_MAX);
-    for (const Exchange& x : staged_) soft_in_[x.out] = x.in;
+    for (const Exchange& x : staged_) {
+        soft_in_[x.out] = x.in;
+        note_alias_dirty(x.out);
+    }
     return true;
 }
 
@@ -5647,14 +5673,21 @@ int64_t FileExpertSource::commit_exchanges() {
             }
             ++n;
             override_[x.out] = nullptr;
+            note_alias_dirty(x.in);
+            note_alias_dirty(x.out);
             continue;
         }
         const uint64_t at = complement_offsets_[x.in];
         if (src != nullptr && complement_host_ != nullptr && place_fits(at, x.bytes)) {
             std::memcpy(place_host(at), src, (size_t) x.bytes);
-            if (detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) ++n;
+            if (detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) {
+                ++n;
+                note_alias_dirty(x.in);
+                note_alias_dirty(x.out);
+            }
         }
         override_[x.out] = nullptr;
+        note_alias_dirty(x.out);
     }
     fs_hold_staged(false);
     staged_.clear();
@@ -5701,6 +5734,7 @@ void FileExpertSource::balance_resident(uint64_t low, uint64_t high, uint64_t st
             if (at == kNoComplement || at < floor || at >= tier_end_ || at + layer_blob_bytes_[i / (size_t) n_expert_] <= target) continue;
             tier_released_.emplace_back(i, at);
             complement_offsets_[i] = kNoComplement;
+            note_alias_dirty(i);
             start = std::min(start, at);
         }
         const uint64_t a = ((uint64_t) (uintptr_t) (host + start) + kPage - 1) / kPage * kPage;
@@ -5734,6 +5768,7 @@ void FileExpertSource::balance_resident(uint64_t low, uint64_t high, uint64_t st
         if (complement_offsets_[i] == kNoComplement) {
             if (!copy_from_files((int64_t) (i / (size_t) n_expert_), (int64_t) (i % (size_t) n_expert_), host + at)) break;
             complement_offsets_[i] = at;
+            note_alias_dirty(i);
         }
         back += bytes;
         tier_end_ = std::max(tier_end_, at + bytes);
@@ -5769,7 +5804,12 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
         moved = detail::exchange_cache_complement(complement_offsets_, i_out, i_in);
         if (fs != nullptr) fs->unhold(layer, (int32_t) out);
     }
-    if (moved) { ++ram_adapts_; ++ram_staged_; }
+    if (moved) {
+        note_alias_dirty(i_in);
+        note_alias_dirty(i_out);
+        ++ram_adapts_;
+        ++ram_staged_;
+    }
     return moved;
 }
 
@@ -5812,6 +5852,8 @@ void FileExpertSource::replace_resident_staged_many(const RamMove* m, int n, uin
     if (helpers > 0) kept_readers_.wait();
     for (const Copy& x : c)
         if (detail::exchange_cache_complement(complement_offsets_, x.i_out, x.i_in)) {
+            note_alias_dirty(x.i_in);
+            note_alias_dirty(x.i_out);
             moved[x.i] = 1;
             ++ram_adapts_;
             ++ram_staged_;
@@ -5837,6 +5879,8 @@ bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, 
     const bool moved = detail::exchange_cache_complement(complement_offsets_, i_out, i_in);
     if (fs != nullptr) fs->unhold(layer, (int32_t) out);
     if (!moved) return false;
+    note_alias_dirty(i_in);
+    note_alias_dirty(i_out);
     ++ram_adapts_;
     return true;
 }
@@ -5978,14 +6022,20 @@ int64_t FileExpertSource::commit_flip() {
             }
             ++n;
             override_[x.out] = nullptr;
+            note_alias_dirty(x.in);
+            note_alias_dirty(x.out);
             continue;
         }
         const uint64_t at = complement_offsets_[x.in];
         // the same test as commit_copies: an exchange whose bytes were copied is the one that flips
         if (src != nullptr && complement_host_ != nullptr && place_fits(at, x.bytes) &&
-            detail::exchange_cache_complement(complement_offsets_, x.in, x.out))
+            detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) {
             ++n;
+            note_alias_dirty(x.in);
+            note_alias_dirty(x.out);
+        }
         override_[x.out] = nullptr;
+        note_alias_dirty(x.out);
     }
     fs_hold_staged(false);
     staged_.clear();

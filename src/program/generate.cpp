@@ -14623,10 +14623,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "slenderengine serve: layer split: layers %s, one hand-off per window%s\n", plan_s.c_str(),
                          overlap_note.c_str());
         }
-        // Queue 9 (9.2 / 9.5): flat [n_layers * n_expert] UVA host-expert pointer table for primary/pipelined verifiers
-        // (populated ONLY when ExpertSource::stable_device_aliases() guarantees immutable pointers for the run).
+        // Queue 9 (9.2 / 9.5) + Wave 2D: flat [n_layers * n_expert] UVA host-expert pointer table for primary/pipelined
+        // verifiers. Populated for immutable arenas (`stable_device_aliases()`) OR dynamic pinned `FileExpertSource`
+        // complements (`lookahead_device_aliases()`, patched stream-ordered in `pre_launch_` for non-pipelined windows).
+        const bool la_dyn_ptrs_main = (srcp == &src && src.lookahead_device_aliases() && !pipe);
         std::vector<uint64_t> q9_host_ptrs_main;
-        if (srcp != nullptr && srcp->stable_device_aliases()) {
+        if (srcp != nullptr && (srcp->stable_device_aliases() || la_dyn_ptrs_main)) {
             const int64_t total_ex = g.n_layers * g.n_expert;
             q9_host_ptrs_main.resize((size_t) total_ex, 0);
             bool any_ptr = false;
@@ -14733,7 +14735,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!q9_host_ptrs_main.empty())
-            ver.set_host_expert_ptrs(q9_host_ptrs_main.data(), (int64_t) q9_host_ptrs_main.size());
+            ver.set_host_expert_ptrs(q9_host_ptrs_main.data(), (int64_t) q9_host_ptrs_main.size(), /*dynamic=*/la_dyn_ptrs_main);
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_HAVE_DFLASH2)
@@ -16320,6 +16322,8 @@ int main(int argc, char** argv) {
         for (auto& st : stages) res_devs.push_back(st->dev);
         int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync))
                                  ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
+        std::vector<int32_t> alias_dirty_idx;
+        std::vector<uint64_t> alias_dirty_vals;
         auto res_sync = [&](bool check, std::string& e) -> bool {
             if (drive.d.res_dirty) {
                 const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
@@ -16343,6 +16347,31 @@ int main(int argc, char** argv) {
                 }
                 drive.d.res_dirty = false;
                 drive.d.res_dirty_idx.clear();
+            }
+            if (la_dyn_ptrs_main && serial_windows) {
+                src.take_alias_dirty(alias_dirty_idx);
+                if (!alias_dirty_idx.empty()) {
+                    std::sort(alias_dirty_idx.begin(), alias_dirty_idx.end());
+                    alias_dirty_idx.erase(std::unique(alias_dirty_idx.begin(), alias_dirty_idx.end()),
+                                          alias_dirty_idx.end());
+                    alias_dirty_vals.resize(alias_dirty_idx.size());
+                    for (size_t k = 0; k < alias_dirty_idx.size(); ++k) {
+                        const int64_t idx = (int64_t) alias_dirty_idx[k];
+                        const int64_t l = idx / g.n_expert;
+                        const int64_t ex = idx % g.n_expert;
+                        alias_dirty_vals[k] = (uint64_t) (uintptr_t) src.device_alias(l, ex);
+                    }
+                    if (!ver.patch_host_expert_ptrs(alias_dirty_idx.data(), alias_dirty_vals.data(),
+                                                    (int64_t) alias_dirty_idx.size(), ver.stream(), e))
+                        return false;
+                    for (size_t k = 0; k < stages.size(); ++k) {
+                        const strata::core::OnDevice on(stages[k]->dev);
+                        if (!stages[k]->ver.patch_host_expert_ptrs(alias_dirty_idx.data(), alias_dirty_vals.data(),
+                                                                   (int64_t) alias_dirty_idx.size(),
+                                                                   stages[k]->ver.stream(), e))
+                            return false;
+                    }
+                }
             }
             if (!check) return true;
             cudaStreamSynchronize(ver.stream());   // the patches landed (the verifier streams do not block the read)
@@ -16378,7 +16407,7 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, stages, drive.d, res_pairs};
-        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)) {
+        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || la_dyn_ptrs_main)) {
             ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
             for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
             if (drive.d.evict_sync && adapt_evict_sync())
@@ -24987,8 +25016,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
-        // Queue 9 (9.2 / 9.5): pass immutable host-expert UVA pointer table ONLY when stable_device_aliases() is true.
-        if (srcp != nullptr && srcp->stable_device_aliases()) {
+        // Queue 9 (9.2 / 9.5) + Wave 2D: pass host-expert UVA pointer table for immutable arenas
+        // (`stable_device_aliases()`) OR dynamic pinned `FileExpertSource` complements (`lookahead_device_aliases()`,
+        // patched stream-ordered in `pre_launch_`).
+        const bool la_dyn_ptrs = (srcp == &src && src.lookahead_device_aliases());
+        if (srcp != nullptr && (srcp->stable_device_aliases() || la_dyn_ptrs)) {
             const int64_t total_ex = g.n_layers * g.n_expert;
             std::vector<uint64_t> q9_host_ptrs((size_t) total_ex, 0);
             bool any_ptr = false;
@@ -24999,7 +25031,7 @@ int main(int argc, char** argv) {
                     if (u != 0) any_ptr = true;
                 }
             }
-            if (any_ptr) ver.set_host_expert_ptrs(q9_host_ptrs.data(), total_ex);
+            if (any_ptr) ver.set_host_expert_ptrs(q9_host_ptrs.data(), total_ex, /*dynamic=*/la_dyn_ptrs);
         }
         const bool use_mtp = !o.mtp.empty();
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
@@ -25158,6 +25190,8 @@ int main(int argc, char** argv) {
         // the changed entries by a kernel on the verifier's stream (see the serve path)
         constexpr size_t kResPatchCap = 16384;
         int32_t* res_pairs = (drive.d.fetch_admit > 0 || drive.d.evict_sync) ? res_pairs_alloc(kResPatchCap, {-1}) : nullptr;
+        std::vector<int32_t> alias_dirty_idx;
+        std::vector<uint64_t> alias_dirty_vals;
         struct PreLaunchOff {
             strata::core::Verifier& v;
             strata::core::ExpertDispatch& d;
@@ -25168,7 +25202,7 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, drive.d, res_pairs};
-        if (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)
+        if (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || la_dyn_ptrs)
             ver.set_pre_launch([&](cudaStream_t cs, std::string& e) -> bool {
                 if (drive.d.res_dirty) {
                     const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
@@ -25185,6 +25219,24 @@ int main(int argc, char** argv) {
                     }
                     drive.d.res_dirty = false;
                     drive.d.res_dirty_idx.clear();
+                }
+                if (la_dyn_ptrs) {
+                    src.take_alias_dirty(alias_dirty_idx);
+                    if (!alias_dirty_idx.empty()) {
+                        std::sort(alias_dirty_idx.begin(), alias_dirty_idx.end());
+                        alias_dirty_idx.erase(std::unique(alias_dirty_idx.begin(), alias_dirty_idx.end()),
+                                              alias_dirty_idx.end());
+                        alias_dirty_vals.resize(alias_dirty_idx.size());
+                        for (size_t k = 0; k < alias_dirty_idx.size(); ++k) {
+                            const int64_t idx = (int64_t) alias_dirty_idx[k];
+                            const int64_t l = idx / g.n_expert;
+                            const int64_t ex = idx % g.n_expert;
+                            alias_dirty_vals[k] = (uint64_t) (uintptr_t) src.device_alias(l, ex);
+                        }
+                        if (!ver.patch_host_expert_ptrs(alias_dirty_idx.data(), alias_dirty_vals.data(),
+                                                        (int64_t) alias_dirty_idx.size(), cs, e))
+                            return false;
+                    }
                 }
                 if (!res_checking) return true;
                 cudaStreamSynchronize(cs);   // the patch landed

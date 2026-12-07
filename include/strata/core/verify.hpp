@@ -419,10 +419,13 @@ public:
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
-    /// Queue 9 (Items 9.2 / 9.5): optional flat [n_layers * n_expert] table of stable device-accessible pinned UVA
-    /// pointers (`(uint64_t) src->device_alias(l, e)`, or `0` if unpinned). Safe to call before or after `init()`;
-    /// passing `h_ptrs == nullptr || count <= 0` clears the device table without error.
-    void set_host_expert_ptrs(const uint64_t* h_ptrs, int64_t count);
+    /// Queue 9 (Items 9.2 / 9.5) + Wave 2D: optional flat [n_layers * n_expert] table of device-accessible pinned UVA
+    /// pointers (`(uint64_t) src->device_alias(l, e)`, or `0` if unpinned). When `dynamic == true` (pinned complement
+    /// `FileExpertSource`), zero-doorbell is disabled and live mutations are patched stream-ordered via
+    /// `patch_host_expert_ptrs`. Safe to call before or after `init()`; `h_ptrs == nullptr || count <= 0` clears it.
+    void set_host_expert_ptrs(const uint64_t* h_ptrs, int64_t count, bool dynamic = false);
+    /// Wave 2D: stream-ordered patch of `n` changed entries (`d_host_ptrs_[idx[k]] = vals[k]`) before window launch.
+    bool patch_host_expert_ptrs(const int32_t* idx, const uint64_t* vals, int64_t n, cudaStream_t cs, std::string& err);
     /// Queue 9 (Item 9.5): hint for the configured PCIe miss fraction (default 0.0; auto-enables zero-doorbell
     /// GPU paging when `pcie_frac_hint_ >= 0.85`).
     void set_pcie_frac_hint(double frac);
@@ -840,22 +843,32 @@ private:
     unsigned long long* d_host_ptrs_ = nullptr;                   ///< device copy of host_expert_ptrs_h_
     int64_t d_host_ptrs_count_ = 0;
     int64_t d_host_ptrs_cap_ = 0;
+    bool host_ptrs_dynamic_ = false;                              ///< true for dynamic FileExpertSource complement pointers
+    static constexpr int64_t kHostPtrPatchCap = 4096;
+    int32_t* h_ptr_idx_ = nullptr;                                ///< mapped host staging for dynamic u64_patch indices
+    int32_t* m_ptr_idx_ = nullptr;
+    unsigned long long* h_ptr_val_ = nullptr;                     ///< mapped host staging for dynamic u64_patch values
+    unsigned long long* m_ptr_val_ = nullptr;
     double pcie_frac_hint_ = 0.0;
     uint32_t* h_gpu_handled_ = nullptr;                           ///< Item 9.5: mapped per-step flag (1 = GPU handled, host skips pool)
     uint32_t* m_gpu_handled_ = nullptr;
     bool gpu_hit_plan_used_ = false;                              ///< runtime safeguard for AdaptGate
     bool zero_doorbell_used_ = false;                             ///< runtime safeguard for AdaptGate
     bool adapt_fetch_ = false;                                    ///< STRATA_ADAPT_FETCH direct VRAM slot admission
-    static constexpr int kLookaheadCap = 4;
+    static constexpr int kLookaheadMaxCap = 8;
+    int la_cap_ = 0;
     bool la_alloc_tried_ = false;
     bool la_ready_ = false;
     uint8_t* la_stage_[2] = {};                                   ///< Item 9.2: 2-buffer ping-pong lookahead staging
-    void* la_meta_ = nullptr;                                     ///< Item 9.2: device metadata (la_src_, la_n_, fetch_*_tmp_)
+    void* la_meta_ = nullptr;                                     ///< Item 9.2: device metadata (la_src_, la_n_, fetch_*_tmp_, la_stats_)
     unsigned long long* la_src_[2] = {};
     int32_t* la_n_[2] = {};
     unsigned long long* fetch_src_tmp_ = nullptr;
-    int32_t* fetch_dst_idx_tmp_ = nullptr;
+    unsigned long long* fetch_dst_tmp_ = nullptr;
     int32_t* fetch_n_tmp_ = nullptr;
+    float* la_logits_ = nullptr;                                  ///< [8 * 512] logits scratch for multi-CTA lookahead_gemv
+    unsigned long long* la_stats_ = nullptr;                      ///< [0]=precopied, [1]=hits, [2]=actual_pcie, [3]=d2d_admits
+    cudaEvent_t ev_la_fork_ = nullptr;
     cudaEvent_t ev_la_done_[2] = {};
     cudaEvent_t ev_la_plan_done_ = nullptr;
     void upload_host_expert_ptrs();

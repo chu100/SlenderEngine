@@ -159,6 +159,7 @@ inline constexpr EnvSpec kPublicEnvVars[] = {
     {"SLENDER_ADAPT_ASYNC",           "auto",   "decode",  false, "Asynchronous adaptive expert-cache swaps in --serve (0 disables, 1 forces on; same as --adapt-async)"},
     {"SLENDER_ADAPT_FETCH",           "auto",   "decode",  false, "Direct PCIe-share VRAM slot admission for hot misses (0 disables, 1/2 selects mode)"},
     {"SLENDER_ADAPT_OVERLAP",         "0",      "decode",  false, "Overlap blocking adaptive tier H2D swaps with the following decode window (single-GPU arena)"},
+    {"SLENDER_EXPERT_LOOKAHEAD",      "0",      "decode",  false, "L->L+1 lookahead expert pre-copy on CUDA (0=off, 1=post-MoE pre-attn, 2=post-attn)"},
     {"SLENDER_RING_X4",               "1",      "split",   false, "4-way ring-allreduce vectorization in multi-GPU strata-split (0 opts out)"},
     {"SLENDER_QSA_HSHARD",            "1",      "split",   false, "Head-sharded QSA attention across GPUs in strata-split (0 opts out)"},
     {"SLENDER_DOWN_Q41",              "1",      "split",   true,  "Pack Q4_K down-proj weights as Q4_1 in strata-split (-16.7% VRAM vs Q5_1; 0 falls back to Q5_1)"},

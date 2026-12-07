@@ -1029,6 +1029,13 @@ public:
     uint64_t resident_bytes() const { return complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_ready() const { return complement_ready_; }
+    /// Wave 2D: true when the pinned complement has a valid GPU device alias table usable for lookahead pre-copy
+    /// (addresses may move on adaptive swaps, tracked via `take_alias_dirty`).
+    bool lookahead_device_aliases() const {
+        return complement_ready_ && complement_pinned_ && complement_device_ != nullptr;
+    }
+    /// Wave 2D: drain flat `(layer * n_expert + expert)` indices whose `device_alias()` changed since the last call.
+    void take_alias_dirty(std::vector<int32_t>& out);
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
@@ -1615,6 +1622,9 @@ private:
     std::vector<Exchange> staged_;
     std::atomic<ForesightSwap*> fs_swap_{nullptr};   ///< set_foresight_swap
     void fs_hold_staged(bool hold);
+    void note_alias_dirty(size_t idx);
+    mutable std::mutex alias_mu_;
+    std::vector<int32_t> alias_dirty_idx_;
     std::vector<size_t> soft_in_;             ///< soft_commit_exchanges: per `out` index, the `in` whose place it will take (SIZE_MAX: none)
     const uint8_t* xstage_dev_ = nullptr;     ///< the exchange buffers' device alias (soft_commit_exchanges)
     uint8_t* xstage_ = nullptr;               ///< exchange buffers, `xstage_cap_ x xstage_blob_`

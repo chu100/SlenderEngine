@@ -1163,6 +1163,11 @@ __global__ void res_patch_kernel(int32_t* __restrict__ table, const volatile int
     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) table[pairs[2 * k]] = pairs[2 * k + 1];
 }
 
+__global__ void u64_patch_kernel(unsigned long long* __restrict__ table, const volatile int32_t* idx,
+                                 const volatile unsigned long long* vals, int n) {
+    for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) table[idx[k]] = vals[k];
+}
+
 __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes,
                                    const unsigned long long* dst2) {
     const int k = threadIdx.x;
@@ -1328,6 +1333,12 @@ void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream) {
     if (n <= 0) return;
     res_patch_kernel<<<(n + 255) / 256 < 64 ? (n + 255) / 256 : 64, 256, 0, (cudaStream_t) stream>>>(table, pairs, n);
     check("res_patch");
+}
+
+void u64_patch(unsigned long long* table, const int32_t* idx, const unsigned long long* vals, int n, void* stream) {
+    if (n <= 0) return;
+    u64_patch_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(table, idx, vals, n);
+    check("u64_patch");
 }
 
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
@@ -3098,35 +3109,25 @@ __global__ void __launch_bounds__(256) resident_hits_plan_kernel(
     }
 }
 
-// Queue 9.2 (STRATA_LOOKAHEAD_PRECOPY): 1-block predictor computing max_t(mixed_L[t] @ W_router[l+1]^T)
-// over non-resident pinned experts (`res_next[e] < 0 && host_ptrs_next[e] != 0`), emitting top `cap <= 4` UVA ptrs.
-__global__ void __launch_bounds__(256) lookahead_plan_kernel(
+// Queue 9.2 + Wave 2D (SLENDER_EXPERT_LOOKAHEAD): Phase 1 multi-CTA router GEMV over ALL n_expert rows ->
+// la_logits[t * n_expert + e] for n_tok <= 8, n_expert <= 512 (full-GPU memory BW, ~5 us, 0 register spills).
+__global__ void __launch_bounds__(256, 2) lookahead_gemv_kernel(
     const float* __restrict__ x, const void* __restrict__ w_router_next, int w_dtype,
-    const int32_t* __restrict__ res_next, const unsigned long long* __restrict__ host_ptrs_next,
-    int n_tok, int n_embd, int n_expert, int cap,
-    unsigned long long* __restrict__ la_src, int32_t* __restrict__ la_n) {
-    constexpr int kLocalK = 4;
+    int n_tok, int n_embd, int n_expert, float* __restrict__ la_logits) {
+    constexpr int kMaxT = 8;
     constexpr int kWarps = 8;
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    if (n_tok <= 0 || n_tok > 4 || cap <= 0 || n_embd <= 0 || n_expert <= 0) {
-        if (tid == 0) *la_n = 0;
-        return;
-    }
-    const int k_cap = cap < kLocalK ? cap : kLocalK;
-    float best_sc[kLocalK];
-    int32_t best_id[kLocalK];
-#pragma unroll
-    for (int i = 0; i < kLocalK; ++i) { best_sc[i] = -1e30f; best_id[i] = -1; }
+    if (n_tok <= 0 || n_tok > kMaxT || n_embd <= 0 || n_expert <= 0) return;
 
     const uint16_t* w16 = static_cast<const uint16_t*>(w_router_next);
     const float* w32 = static_cast<const float*>(w_router_next);
+    const int e_start = (int) blockIdx.x * kWarps + warp;
+    const int e_stride = (int) gridDim.x * kWarps;
 
-    for (int e = warp; e < n_expert; e += kWarps) {
-        if (res_next[e] >= 0) continue;
-        if (host_ptrs_next[e] == 0ull) continue;
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int e = e_start; e < n_expert; e += e_stride) {
+        float acc[kMaxT] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         if (w_dtype == 0) {
             if ((n_embd & 7) == 0) {
                 const uint4* w4 = reinterpret_cast<const uint4*>(w16 + (size_t) e * (size_t) n_embd);
@@ -3137,24 +3138,30 @@ __global__ void __launch_bounds__(256) lookahead_plan_kernel(
                     const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
                     const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
                     const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-                    for (int t = 0; t < n_tok; ++t) {
-                        const float* xt = x + (size_t) t * (size_t) n_embd + (size_t) (j << 3);
-                        const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
-                        const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
-                        float a = acc[t];
-                        a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
-                        a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
-                        a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
-                        a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
-                        acc[t] = a;
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok) {
+                            const float* xt = x + (size_t) t * (size_t) n_embd + (size_t) (j << 3);
+                            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
+                            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
+                            float a = acc[t];
+                            a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                            a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                            a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                            a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                            acc[t] = a;
+                        }
                     }
                 }
             } else {
                 const uint16_t* wr = w16 + (size_t) e * (size_t) n_embd;
                 for (int j = lane; j < n_embd; j += 32) {
                     const float wv = __uint_as_float(((uint32_t) __ldg(wr + j)) << 16);
-                    for (int t = 0; t < n_tok; ++t)
-                        acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok)
+                            acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+                    }
                 }
             }
         } else if (w_dtype == 1) {
@@ -3163,20 +3170,27 @@ __global__ void __launch_bounds__(256) lookahead_plan_kernel(
                 const int n4 = n_embd >> 2;
                 for (int j = lane; j < n4; j += 32) {
                     const float4 wv = __ldg(w4 + j);
-                    for (int t = 0; t < n_tok; ++t) {
-                        const float4 xv = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * (size_t) n_embd + (size_t) (j << 2)));
-                        float a = acc[t];
-                        a = fmaf(wv.x, xv.x, a); a = fmaf(wv.y, xv.y, a);
-                        a = fmaf(wv.z, xv.z, a); a = fmaf(wv.w, xv.w, a);
-                        acc[t] = a;
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok) {
+                            const float4 xv = __ldg(reinterpret_cast<const float4*>(
+                                x + (size_t) t * (size_t) n_embd + (size_t) (j << 2)));
+                            float a = acc[t];
+                            a = fmaf(wv.x, xv.x, a); a = fmaf(wv.y, xv.y, a);
+                            a = fmaf(wv.z, xv.z, a); a = fmaf(wv.w, xv.w, a);
+                            acc[t] = a;
+                        }
                     }
                 }
             } else {
                 const float* wr = w32 + (size_t) e * (size_t) n_embd;
                 for (int j = lane; j < n_embd; j += 32) {
                     const float wv = __ldg(wr + j);
-                    for (int t = 0; t < n_tok; ++t)
-                        acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok)
+                            acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+                    }
                 }
             }
         } else {
@@ -3189,53 +3203,304 @@ __global__ void __launch_bounds__(256) lookahead_plan_kernel(
                     const float w2 = f32_from_f16((uint16_t) (wv.y & 0xffffu)), w3 = f32_from_f16((uint16_t) (wv.y >> 16));
                     const float w4f = f32_from_f16((uint16_t) (wv.z & 0xffffu)), w5 = f32_from_f16((uint16_t) (wv.z >> 16));
                     const float w6 = f32_from_f16((uint16_t) (wv.w & 0xffffu)), w7 = f32_from_f16((uint16_t) (wv.w >> 16));
-                    for (int t = 0; t < n_tok; ++t) {
-                        const float* xt = x + (size_t) t * (size_t) n_embd + (size_t) (j << 3);
-                        const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
-                        const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
-                        float a = acc[t];
-                        a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
-                        a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
-                        a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
-                        a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
-                        acc[t] = a;
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok) {
+                            const float* xt = x + (size_t) t * (size_t) n_embd + (size_t) (j << 3);
+                            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
+                            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
+                            float a = acc[t];
+                            a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                            a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                            a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                            a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                            acc[t] = a;
+                        }
                     }
                 }
             } else {
                 const uint16_t* wr = w16 + (size_t) e * (size_t) n_embd;
                 for (int j = lane; j < n_embd; j += 32) {
                     const float wv = f32_from_f16(__ldg(wr + j));
-                    for (int t = 0; t < n_tok; ++t)
-                        acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok)
+                            acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kMaxT; ++t) {
+            if (t < n_tok) {
+                float a = acc[t];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+                if (lane == 0) la_logits[t * n_expert + e] = a;
+            }
+        }
+    }
+}
+
+// Queue 9.2 + Wave 2D: Phase 2 & 3 1-CTA 256-thread exact per-token Top-K_eff voting + pcie_num_hint cap scaling
+// (~18 KiB SMEM, 0 register spills).
+__global__ void __launch_bounds__(256) lookahead_plan_kernel(
+    const float* __restrict__ la_logits, const int32_t* __restrict__ res_next,
+    const unsigned long long* __restrict__ host_ptrs_next,
+    int n_tok, int n_expert, int k_eff, int cap, int pcie_num_hint, int min_votes,
+    unsigned long long* __restrict__ la_src, int32_t* __restrict__ la_n,
+    unsigned long long* __restrict__ la_stats) {
+    constexpr int kMaxT = 8;
+    constexpr int kMaxNE = 512;
+    __shared__ float s_logits[kMaxT * kMaxNE];
+    __shared__ uint32_t s_score[kMaxNE];
+
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (n_tok <= 0 || n_tok > kMaxT || cap <= 0 || n_expert <= 0 || n_expert > kMaxNE || k_eff <= 0) {
+        if (tid == 0) *la_n = 0;
+        return;
+    }
+    const int ke = k_eff < n_expert ? k_eff : n_expert;
+    const int mv = min_votes > 1 ? min_votes : 1;
+
+    const int total = n_tok * n_expert;
+    for (int i = tid; i < total; i += 256) s_logits[i] = la_logits[i];
+    for (int e = tid; e < n_expert; e += 256) s_score[e] = 0u;
+    __syncthreads();
+
+    // Phase 2: Parallel per-token Top-k_eff warp-max passes (warp t handles token t).
+    if (warp < n_tok) {
+        float* row = s_logits + warp * n_expert;
+        for (int r = 0; r < ke; ++r) {
+            float best_v = -3.4e38f;
+            int best_e = -1;
+            for (int e = lane; e < n_expert; e += 32) {
+                const float val = row[e];
+                if (val > -3.0e38f && (best_e < 0 || val > best_v || (val == best_v && e < best_e))) {
+                    best_v = val;
+                    best_e = e;
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+                const int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
+                if (oe >= 0 && (best_e < 0 || ov > best_v || (ov == best_v && oe < best_e))) {
+                    best_v = ov;
+                    best_e = oe;
+                }
+            }
+            if (lane == 0 && best_e >= 0) {
+                row[best_e] = -3.4e38f;
+                if (res_next[best_e] < 0 && host_ptrs_next[best_e] != 0ull) {
+                    atomicAdd(&s_score[best_e], (1u << 16) + (uint32_t) (ke - r));
+                }
+            }
+#if !defined(__HIPCC__)
+            __syncwarp();
+#endif
+        }
+    }
+    __syncthreads();
+
+    // Phase 3: Scale cap by pcie_num_hint and emit top eff_cap host pointers (zero PCIe traffic when n_pred_miss == 0).
+    if (tid == 0) {
+        int n_pred_miss = 0;
+        for (int e = 0; e < n_expert; ++e) {
+            if ((s_score[e] >> 16) >= (uint32_t) mv) ++n_pred_miss;
+        }
+        if (n_pred_miss == 0) {
+            *la_n = 0;
+            return;
+        }
+        int pcie_est = (n_pred_miss * pcie_num_hint + 128) >> 8;
+        if (pcie_est < 1 && n_pred_miss >= 2) pcie_est = 1;
+        int eff_cap = cap < pcie_est ? cap : pcie_est;
+        if (eff_cap > n_pred_miss) eff_cap = n_pred_miss;
+        int out_n = 0;
+        for (int c = 0; c < eff_cap; ++c) {
+            int best_e = -1;
+            uint32_t best_sc = 0u;
+            for (int e = 0; e < n_expert; ++e) {
+                const uint32_t sc = s_score[e];
+                if ((sc >> 16) < (uint32_t) mv) continue;
+                if (best_e < 0 || sc > best_sc || (sc == best_sc && e < best_e)) {
+                    best_e = e;
+                    best_sc = sc;
+                }
+            }
+            if (best_e < 0) break;
+            s_score[best_e] = 0u;
+            la_src[out_n++] = host_ptrs_next[best_e];
+        }
+        *la_n = out_n;
+        if (la_stats != nullptr && out_n > 0) {
+            atomicAdd(&la_stats[0], (unsigned long long) out_n);
+        }
+    }
+}
+
+// Fallback lookahead predictor for n_expert > 512 (stores per-warp top-8 in SMEM for 0 spills).
+__global__ void __launch_bounds__(256, 1) lookahead_plan_large_kernel(
+    const float* __restrict__ x, const void* __restrict__ w_router_next, int w_dtype,
+    const int32_t* __restrict__ res_next, const unsigned long long* __restrict__ host_ptrs_next,
+    int n_tok, int n_embd, int n_expert, int cap,
+    unsigned long long* __restrict__ la_src, int32_t* __restrict__ la_n,
+    unsigned long long* __restrict__ la_stats) {
+    constexpr int kMaxT = 8;
+    constexpr int kLocalK = 8;
+    constexpr int kWarps = 8;
+    __shared__ float s_sc[kWarps * kLocalK];
+    __shared__ int32_t s_id[kWarps * kLocalK];
+
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (n_tok <= 0 || n_tok > kMaxT || cap <= 0 || n_embd <= 0 || n_expert <= 0) {
+        if (tid == 0) *la_n = 0;
+        return;
+    }
+    const int k_cap = cap < kLocalK ? cap : kLocalK;
+    for (int i = tid; i < kWarps * kLocalK; i += 256) {
+        s_sc[i] = -1e30f;
+        s_id[i] = -1;
+    }
+    __syncthreads();
+
+    const uint16_t* w16 = static_cast<const uint16_t*>(w_router_next);
+    const float* w32 = static_cast<const float*>(w_router_next);
+
+    for (int e = warp; e < n_expert; e += kWarps) {
+        if (res_next[e] >= 0) continue;
+        if (host_ptrs_next[e] == 0ull) continue;
+        float acc[kMaxT] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (w_dtype == 0) {
+            if ((n_embd & 7) == 0) {
+                const uint4* w4 = reinterpret_cast<const uint4*>(w16 + (size_t) e * (size_t) n_embd);
+                const int n8 = n_embd >> 3;
+                for (int j = lane; j < n8; j += 32) {
+                    const uint4 wv = __ldg(w4 + j);
+                    const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                    const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                    const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                    const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok) {
+                            const float* xt = x + (size_t) t * (size_t) n_embd + (size_t) (j << 3);
+                            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
+                            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
+                            float a = acc[t];
+                            a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                            a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                            a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                            a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                            acc[t] = a;
+                        }
+                    }
+                }
+            } else {
+                const uint16_t* wr = w16 + (size_t) e * (size_t) n_embd;
+                for (int j = lane; j < n_embd; j += 32) {
+                    const float wv = __uint_as_float(((uint32_t) __ldg(wr + j)) << 16);
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok)
+                            acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+                    }
+                }
+            }
+        } else if (w_dtype == 1) {
+            if ((n_embd & 3) == 0) {
+                const float4* w4 = reinterpret_cast<const float4*>(w32 + (size_t) e * (size_t) n_embd);
+                const int n4 = n_embd >> 2;
+                for (int j = lane; j < n4; j += 32) {
+                    const float4 wv = __ldg(w4 + j);
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok) {
+                            const float4 xv = __ldg(reinterpret_cast<const float4*>(
+                                x + (size_t) t * (size_t) n_embd + (size_t) (j << 2)));
+                            float a = acc[t];
+                            a = fmaf(wv.x, xv.x, a); a = fmaf(wv.y, xv.y, a);
+                            a = fmaf(wv.z, xv.z, a); a = fmaf(wv.w, xv.w, a);
+                            acc[t] = a;
+                        }
+                    }
+                }
+            } else {
+                const float* wr = w32 + (size_t) e * (size_t) n_embd;
+                for (int j = lane; j < n_embd; j += 32) {
+                    const float wv = __ldg(wr + j);
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok)
+                            acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+                    }
+                }
+            }
+        } else {
+            if ((n_embd & 7) == 0) {
+                const uint4* w4 = reinterpret_cast<const uint4*>(w16 + (size_t) e * (size_t) n_embd);
+                const int n8 = n_embd >> 3;
+                for (int j = lane; j < n8; j += 32) {
+                    const uint4 wv = __ldg(w4 + j);
+                    const float w0 = f32_from_f16((uint16_t) (wv.x & 0xffffu)), w1 = f32_from_f16((uint16_t) (wv.x >> 16));
+                    const float w2 = f32_from_f16((uint16_t) (wv.y & 0xffffu)), w3 = f32_from_f16((uint16_t) (wv.y >> 16));
+                    const float w4f = f32_from_f16((uint16_t) (wv.z & 0xffffu)), w5 = f32_from_f16((uint16_t) (wv.z >> 16));
+                    const float w6 = f32_from_f16((uint16_t) (wv.w & 0xffffu)), w7 = f32_from_f16((uint16_t) (wv.w >> 16));
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok) {
+                            const float* xt = x + (size_t) t * (size_t) n_embd + (size_t) (j << 3);
+                            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
+                            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
+                            float a = acc[t];
+                            a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                            a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                            a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                            a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                            acc[t] = a;
+                        }
+                    }
+                }
+            } else {
+                const uint16_t* wr = w16 + (size_t) e * (size_t) n_embd;
+                for (int j = lane; j < n_embd; j += 32) {
+                    const float wv = f32_from_f16(__ldg(wr + j));
+#pragma unroll
+                    for (int t = 0; t < kMaxT; ++t) {
+                        if (t < n_tok)
+                            acc[t] = fmaf(wv, __ldg(x + (size_t) t * (size_t) n_embd + j), acc[t]);
+                    }
                 }
             }
         }
         float sc = -1e30f;
-        for (int t = 0; t < n_tok; ++t) {
-            float a = acc[t];
 #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
-            if (t == 0 || a > sc) sc = a;
-        }
-        if (lane == 0 && sc > best_sc[kLocalK - 1]) {
-            int pos = kLocalK - 1;
-            while (pos > 0 && (best_id[pos - 1] < 0 || sc > best_sc[pos - 1])) {
-                best_sc[pos] = best_sc[pos - 1];
-                best_id[pos] = best_id[pos - 1];
-                --pos;
+        for (int t = 0; t < kMaxT; ++t) {
+            if (t < n_tok) {
+                float a = acc[t];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+                if (t == 0 || a > sc) sc = a;
             }
-            best_sc[pos] = sc;
-            best_id[pos] = e;
         }
-    }
-
-    __shared__ float s_sc[kWarps * kLocalK];
-    __shared__ int32_t s_id[kWarps * kLocalK];
-    if (lane == 0) {
-#pragma unroll
-        for (int i = 0; i < kLocalK; ++i) {
-            s_sc[warp * kLocalK + i] = best_sc[i];
-            s_id[warp * kLocalK + i] = best_id[i];
+        if (lane == 0) {
+            float* wsc = s_sc + warp * kLocalK;
+            int32_t* wid = s_id + warp * kLocalK;
+            if (wid[kLocalK - 1] < 0 || sc > wsc[kLocalK - 1]) {
+                int pos = kLocalK - 1;
+                while (pos > 0 && (wid[pos - 1] < 0 || sc > wsc[pos - 1])) {
+                    wsc[pos] = wsc[pos - 1];
+                    wid[pos] = wid[pos - 1];
+                    --pos;
+                }
+                wsc[pos] = sc;
+                wid[pos] = e;
+            }
         }
     }
     __syncthreads();
@@ -3261,18 +3526,22 @@ __global__ void __launch_bounds__(256) lookahead_plan_kernel(
             la_src[out_n++] = host_ptrs_next[bid];
         }
         *la_n = out_n;
+        if (la_stats != nullptr && out_n > 0) {
+            atomicAdd(&la_stats[0], (unsigned long long) out_n);
+        }
     }
 }
 
-// Queue 9.2 (STRATA_LOOKAHEAD_PRECOPY): match layer's PCIe UVA pointers against pre-copied lookahead blobs.
-// Exact 64-bit UVA pointer match -> zero PCIe copy (point straight to la_stage); miss -> compact into fetch_src_tmp.
+// Queue 9.2 + Wave 2D (SLENDER_EXPERT_LOOKAHEAD): match layer's PCIe UVA pointers against pre-copied lookahead blobs.
+// Exact 64-bit UVA pointer match -> zero PCIe copy (direct la_stage when admit_dst == 0, or fast VRAM D2D copy to
+// admit_dst when ADAPT_FETCH admits into a cache slot); miss -> compact into fetch_src_tmp / fetch_dst_tmp.
 __global__ void lookahead_match_kernel(
-    unsigned long long* __restrict__ p_ptr2, const int32_t* __restrict__ p_n2,
-    const unsigned long long* __restrict__ la_src, const int32_t* __restrict__ la_n,
-    unsigned long long la_stage_base, unsigned long long stage_base, long long blob_bytes,
-    int staging_cap, int la_cap,
-    unsigned long long* __restrict__ fetch_src_tmp, int32_t* __restrict__ fetch_dst_idx_tmp,
-    int32_t* __restrict__ fetch_n_tmp) {
+    unsigned long long* __restrict__ p_ptr2, const unsigned long long* __restrict__ p_dst2,
+    const int32_t* __restrict__ p_n2, const unsigned long long* __restrict__ la_src,
+    const int32_t* __restrict__ la_n, unsigned long long la_stage_base, unsigned long long stage_base,
+    long long blob_bytes, int staging_cap, int la_cap,
+    unsigned long long* __restrict__ fetch_src_tmp, unsigned long long* __restrict__ fetch_dst_tmp,
+    int32_t* __restrict__ fetch_n_tmp, unsigned long long* __restrict__ la_stats) {
     if (threadIdx.x != 0) return;
     int n2 = *p_n2;
     if (n2 < 0) n2 = 0;
@@ -3281,8 +3550,11 @@ __global__ void lookahead_match_kernel(
     if (ln < 0) ln = 0;
     if (ln > la_cap) ln = la_cap;
     int m = 0;
+    unsigned long long hits = 0ull;
+    unsigned long long d2d_admits = 0ull;
     for (int i = 0; i < n2; ++i) {
         const unsigned long long want = p_ptr2[i];
+        const unsigned long long admit_dst = (p_dst2 != nullptr) ? p_dst2[i] : 0ull;
         int hit = -1;
         if (want != 0ull) {
             for (int s = 0; s < ln; ++s) {
@@ -3290,15 +3562,33 @@ __global__ void lookahead_match_kernel(
             }
         }
         if (hit >= 0) {
-            p_ptr2[i] = la_stage_base + (unsigned long long) hit * (unsigned long long) blob_bytes;
+            const unsigned long long la_ptr =
+                la_stage_base + (unsigned long long) hit * (unsigned long long) blob_bytes;
+            ++hits;
+            if (admit_dst == 0ull) {
+                p_ptr2[i] = la_ptr;
+            } else {
+                fetch_src_tmp[m] = la_ptr;
+                fetch_dst_tmp[m] = admit_dst;
+                p_ptr2[i] = admit_dst;
+                ++m;
+                ++d2d_admits;
+            }
         } else {
             fetch_src_tmp[m] = want;
-            if (fetch_dst_idx_tmp != nullptr) fetch_dst_idx_tmp[m] = i;
-            p_ptr2[i] = stage_base + (unsigned long long) m * (unsigned long long) blob_bytes;
+            fetch_dst_tmp[m] = admit_dst;
+            p_ptr2[i] = (admit_dst != 0ull)
+                            ? admit_dst
+                            : (stage_base + (unsigned long long) m * (unsigned long long) blob_bytes);
             ++m;
         }
     }
     *fetch_n_tmp = m;
+    if (la_stats != nullptr) {
+        if (hits > 0ull) atomicAdd(&la_stats[1], hits);
+        if (n2 > 0) atomicAdd(&la_stats[2], (unsigned long long) n2);
+        if (d2d_admits > 0ull) atomicAdd(&la_stats[3], d2d_admits);
+    }
 }
 
 // Queue 9.5 (STRATA_ZERO_DOORBELL): 1-block all-GPU device-paged planner.
@@ -3525,20 +3815,34 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
 }
 
 void lookahead_plan(const float* x, const void* w_router_next, int w_dtype, const int32_t* res_next,
-                    const unsigned long long* host_ptrs_next, int n_tok, int n_embd, int n_expert, int cap,
-                    unsigned long long* la_src, int32_t* la_n, void* stream) {
-    lookahead_plan_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
-        x, w_router_next, w_dtype, res_next, host_ptrs_next, n_tok, n_embd, n_expert, cap, la_src, la_n);
+                    const unsigned long long* host_ptrs_next, int n_tok, int n_embd, int n_expert,
+                    int k_eff, int cap, int pcie_num_hint, int min_votes,
+                    float* la_logits, unsigned long long* la_src, int32_t* la_n,
+                    unsigned long long* la_stats, void* stream) {
+    if (n_expert <= 512 && la_logits != nullptr) {
+        const int blocks = (n_expert + 7) / 8;
+        const int g = blocks > 64 ? 64 : (blocks < 1 ? 1 : blocks);
+        lookahead_gemv_kernel<<<g, 256, 0, (cudaStream_t) stream>>>(
+            x, w_router_next, w_dtype, n_tok, n_embd, n_expert, la_logits);
+        lookahead_plan_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+            la_logits, res_next, host_ptrs_next, n_tok, n_expert,
+            k_eff, cap, pcie_num_hint, min_votes, la_src, la_n, la_stats);
+    } else {
+        lookahead_plan_large_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+            x, w_router_next, w_dtype, res_next, host_ptrs_next, n_tok, n_embd, n_expert,
+            cap, la_src, la_n, la_stats);
+    }
     check("lookahead_plan");
 }
 
-void lookahead_match(unsigned long long* p_ptr2, const int32_t* p_n2, const unsigned long long* la_src,
-                     const int32_t* la_n, const uint8_t* la_stage, uint8_t* stage, int64_t blob_bytes,
-                     int staging_cap, int la_cap, unsigned long long* fetch_src_tmp, int32_t* fetch_dst_idx_tmp,
-                     int32_t* fetch_n_tmp, void* stream) {
+void lookahead_match(unsigned long long* p_ptr2, const unsigned long long* p_dst2, const int32_t* p_n2,
+                     const unsigned long long* la_src, const int32_t* la_n, const uint8_t* la_stage,
+                     uint8_t* stage, int64_t blob_bytes, int staging_cap, int la_cap,
+                     unsigned long long* fetch_src_tmp, unsigned long long* fetch_dst_tmp,
+                     int32_t* fetch_n_tmp, unsigned long long* la_stats, void* stream) {
     lookahead_match_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
-        p_ptr2, p_n2, la_src, la_n, (unsigned long long) la_stage, (unsigned long long) stage,
-        (long long) blob_bytes, staging_cap, la_cap, fetch_src_tmp, fetch_dst_idx_tmp, fetch_n_tmp);
+        p_ptr2, p_dst2, p_n2, la_src, la_n, (unsigned long long) la_stage, (unsigned long long) stage,
+        (long long) blob_bytes, staging_cap, la_cap, fetch_src_tmp, fetch_dst_tmp, fetch_n_tmp, la_stats);
     check("lookahead_match");
 }
 
