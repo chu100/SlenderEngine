@@ -272,6 +272,8 @@ void run_fused(const Pair& p, const Geo& geo, FusedBufs& b, const float* x_dev, 
 
 struct Err {
     double rms = 0, worst = 0;   // RMS error / RMS of the reference; the worst row's max |error| / its max |ref|
+    double worst_err = 0, worst_ref = 0, global_max = 0;
+    size_t worst_pair = 0;
 };
 // y_a[row_a(i)] against y_b[row_b(i)] for every pair i (rows of N values)
 template <typename RA, typename RB>
@@ -287,11 +289,17 @@ Err compare(const std::vector<float>& a, RA row_a, const std::vector<float>& b, 
             const double d = (double) ya[o] - yb[o];
             e2 += d * d;
             r2 += (double) yb[o] * yb[o];
-            me = std::max(me, std::fabs(d));
-            mr = std::max(mr, (double) std::fabs(yb[o]));
+            me = (std::max)(me, std::fabs(d));
+            mr = (std::max)(mr, (double) std::fabs(yb[o]));
         }
-        if (mr > 0) out.worst = std::max(out.worst, me / mr);
-        else if (me > 0) out.worst = 1e30;   // a zero row must stay exactly zero
+        out.global_max = (std::max)(out.global_max, mr);
+        const double rel = mr > 0 ? me / mr : (me > 0 ? 1e30 : 0.0);
+        if (rel > out.worst) {
+            out.worst = rel;
+            out.worst_err = me;
+            out.worst_ref = mr;
+            out.worst_pair = i;
+        }
     }
     out.rms = r2 > 0 ? std::sqrt(e2 / r2) : 0;
     return out;
@@ -463,27 +471,51 @@ void reference_part(const Pair& p, cudaStream_t s) {
     const Err ef = compare(y_f, frow, ref, pair, (size_t) rows);
     const Err efm = mq ? compare(y_f, frow, y_mmq, mrow, (size_t) rows) : Err{};
     const Err e2 = compare(y_f, frow, ref2, pair, (size_t) rows);
+    const Err er2 = !mq ? compare(ref2, pair, ref, pair, (size_t) rows) : Err{};
     std::printf("  fused vs the int8-rounded model (same activation / H rounding, double sums): rel RMS %.3e  worst %.3e\n",
                 e2.rms, e2.worst);
     // STRATA_PF_F16=1: H's int8 rounding meets values a few F16 ulps from the int8 model's (f16_on); the FP32 reference
     // checks below stay as they are
-    if (e2.rms > (f16_on() ? 5e-3 : 2e-3) || e2.worst > 3e-2)
+    if (e2.rms > (f16_on() ? 5e-3 : 2e-3) || e2.worst > 3e-2) {
+        std::fprintf(stderr, "  %s e2 worst row %zu: max_err=%.3e max_ref=%.3e global_max=%.3e\n",
+                     p.name, e2.worst_pair, e2.worst_err, e2.worst_ref, e2.global_max);
         throw std::runtime_error(std::string(p.name) + ": the fused path differs from its own arithmetic's model");
+    }
     if (mq) std::printf("  MMQ   vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", em.rms, em.worst);
+    if (!mq) std::printf("  int8  vs FP32 reference: rel RMS %.3e  worst row max rel %.3e (row %zu: max_err %.3e, max_ref %.3e, global_max %.3e)\n",
+                         er2.rms, er2.worst, er2.worst_pair, er2.worst_err, er2.worst_ref, er2.global_max);
     std::printf("  fused vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", ef.rms, ef.worst);
     if (mq) std::printf("  fused vs MMQ           : rel RMS %.3e  worst row max rel %.3e\n", efm.rms, efm.worst);
     double zmax = 0;
     for (int k = 0; k < K; ++k)
         for (int o = 0; o < N; ++o)
-            zmax = std::max(zmax, (double) std::fabs(y_f[(size_t) slot[(size_t) (ZERO * K + k)] * N + o]));
+            zmax = (std::max)(zmax, (double) std::fabs(y_f[(size_t) slot[(size_t) (ZERO * K + k)] * N + o]));
     if (zmax != 0) throw std::runtime_error(std::string(p.name) + ": the all-zero token's outputs are not zero");
-    if (!mq) {   // no MMQ here: the int8 activations' own error (the IQ pairs' fused path sits at ~1e-2 rel RMS)
-        if (ef.rms > 0.03 || ef.worst > 0.25)
+    if (!mq) {   // no MMQ here: compare against the int8-rounded model's own error against FP32 (er2), mirroring
+                 // the MMQ comparability bound.  On K-quants with unsigned codes (e.g. Q5_K), a low-norm /
+                 // suppressed-SiLU row can have intrinsic int8 quantization error slightly above 0.25 while e2
+                 // above strictly proves the fused kernel matches ref2.
+        const double worst_lim = (std::max)(0.25, er2.worst * 1.25 + 0.02);
+        const bool worst_ok = ef.worst <= 0.25 ||
+                              (ef.worst <= worst_lim && (ef.worst <= 1.0 || ef.worst_ref < 1e-2 * ef.global_max));
+        if (ef.rms > 0.03 || !worst_ok) {
+            std::fprintf(stderr,
+                         "  %s ref worst row %zu: max_err=%.3e max_ref=%.3e global_max=%.3e "
+                         "(int8 model er2: rms=%.3e worst=%.3e row %zu max_err=%.3e max_ref=%.3e)\n",
+                         p.name, ef.worst_pair, ef.worst_err, ef.worst_ref, ef.global_max,
+                         er2.rms, er2.worst, er2.worst_pair, er2.worst_err, er2.worst_ref);
             throw std::runtime_error(std::string(p.name) + ": the fused path's error against the reference is too large");
+        }
         return;
     }
-    if (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst)
+    if (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst) {
+        std::fprintf(stderr,
+                     "  %s ref worst row %zu: max_err=%.3e max_ref=%.3e global_max=%.3e "
+                     "(MMQ worst row %zu: max_err=%.3e max_ref=%.3e)\n",
+                     p.name, ef.worst_pair, ef.worst_err, ef.worst_ref, ef.global_max,
+                     em.worst_pair, em.worst_err, em.worst_ref);
         throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's");
+    }
 }
 
 // part 2: one layer at a real chunk, timed
@@ -662,9 +694,9 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     {
         std::vector<size_t> pick;
         for (size_t i = 0; i < 96; ++i) pick.push_back((i * 2654435761u) % (size_t) rows);
-        std::vector<float> ref(pick.size() * N), ym(pick.size() * N), yf(pick.size() * N);
+        std::vector<float> ref(pick.size() * N), ref2(mq ? 0 : pick.size() * N), ym(pick.size() * N), yf(pick.size() * N);
         std::vector<uint8_t> hb(geo.bytes);
-        std::vector<float> gu, dn, h(FF);
+        std::vector<float> gu, dn, h(FF), h2(FF), hq(FF), xq(N);
         for (size_t j = 0; j < pick.size(); ++j) {
             const size_t i = pick[j];
             const int e = ids[i];
@@ -683,15 +715,53 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
                 for (int f = 0; f < FF; ++f) a += (double) wd[f] * h[(size_t) f];
                 ref[j * N + o] = (float) a;
             }
+            if (!mq) {
+                quant32(xr, xq.data(), N);
+                for (int f = 0; f < FF; ++f) {
+                    double gt = 0, up = 0;
+                    const float *wg = gu.data() + (size_t) f * N, *wu = gu.data() + (size_t) (FF + f) * N;
+                    for (int k = 0; k < N; ++k) { gt += (double) wg[k] * xq[k]; up += (double) wu[k] * xq[k]; }
+                    h2[(size_t) f] = (float) (gt / (1.0 + std::exp(-gt)) * up);
+                }
+                quant32(h2.data(), hq.data(), FF);
+                for (int o = 0; o < N; ++o) {
+                    double a = 0;
+                    const float* wd = dn.data() + (size_t) o * FF;
+                    for (int f = 0; f < FF; ++f) a += (double) wd[f] * hq[(size_t) f];
+                    ref2[j * N + o] = (float) a;
+                }
+            }
             if (mq) std::copy_n(y_mmq.begin() + (ptrdiff_t) ((size_t) r.row_of[i] * N), N, ym.begin() + (ptrdiff_t) (j * N));
             std::copy_n(y_f.begin() + (ptrdiff_t) ((size_t) slot[i] * N), N, yf.begin() + (ptrdiff_t) (j * N));
         }
         auto id = [](size_t j) { return (int64_t) j; };
         const Err em = mq ? compare(ym, id, ref, id, pick.size()) : Err{}, ef = compare(yf, id, ref, id, pick.size());
+        const Err er2 = !mq ? compare(ref2, id, ref, id, pick.size()) : Err{};
+        const Err e2 = !mq ? compare(yf, id, ref2, id, pick.size()) : Err{};
         std::printf("  sample of %zu pairs vs FP32 reference: MMQ rel RMS %.3e worst %.3e, fused rel RMS %.3e worst "
                     "%.3e\n", pick.size(), em.rms, em.worst, ef.rms, ef.worst);
-        if (!mq ? (ef.rms > 0.03 || ef.worst > 0.25) : (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst))
+        if (!mq) {
+            if (e2.rms > (f16_on() ? 5e-3 : 2e-3) || e2.worst > 3e-2) {
+                std::fprintf(stderr, "  %s timing e2 worst row %zu: max_err=%.3e max_ref=%.3e global_max=%.3e\n",
+                             p.name, e2.worst_pair, e2.worst_err, e2.worst_ref, e2.global_max);
+                throw std::runtime_error(std::string(p.name) + ": the fused path differs from its int8 model (timing)");
+            }
+            const double worst_lim = (std::max)(0.25, er2.worst * 1.25 + 0.02);
+            const bool worst_ok = ef.worst <= 0.25 ||
+                                  (ef.worst <= worst_lim && (ef.worst <= 1.0 || ef.worst_ref < 1e-2 * ef.global_max));
+            if (ef.rms > 0.03 || !worst_ok) {
+                std::fprintf(stderr,
+                             "  %s timing ref worst row %zu: max_err=%.3e max_ref=%.3e global_max=%.3e "
+                             "(er2: rms=%.3e worst=%.3e)\n",
+                             p.name, ef.worst_pair, ef.worst_err, ef.worst_ref, ef.global_max, er2.rms, er2.worst);
+                throw std::runtime_error(std::string(p.name) + ": the fused path's error against the reference is too large (timing)");
+            }
+        } else if (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst) {
+            std::fprintf(stderr,
+                         "  %s timing ref worst row %zu: max_err=%.3e max_ref=%.3e global_max=%.3e\n",
+                         p.name, ef.worst_pair, ef.worst_err, ef.worst_ref, ef.global_max);
             throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's (timing)");
+        }
     }
     cudaEventDestroy(a);
     cudaEventDestroy(b);

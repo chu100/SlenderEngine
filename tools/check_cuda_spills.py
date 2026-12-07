@@ -23,7 +23,7 @@ sits in `strata::` or in an anonymous namespace.  The report line counts what wa
                                         nothing judged: this is how the numbers in ALLOWED were produced
   --cuobjdump PATH                      the toolkit's cuobjdump when bin/ is not on PATH (CMake passes it)
 
-Exit 0 = clean, 1 = a violation, 77 = cannot run here (cuobjdump missing, a library missing; ctest SKIP_RETURN_CODE).
+Exit 0 = clean, 1 = a violation, 77 = cannot run here (cuobjdump missing, a library missing, or unmeasured sm_; ctest SKIP_RETURN_CODE).
 """
 import argparse
 import csv
@@ -380,8 +380,17 @@ def demangle(demangler, names):
 
 
 def check(path, rows, names):
+    known_sms = {sm for per_sm in ALLOWED.values() for sm in per_sm}
     archs = sorted({sm for _, sm, _, _ in rows})
-    gated = [(obj, sm, func, cols) for obj, sm, func, cols in rows if not vendored(kernel_key(names[func]))]
+    unknown_archs = [sm for sm in archs if sm not in known_sms]
+    known_archs = [sm for sm in archs if sm in known_sms]
+    if unknown_archs:
+        print("check_cuda_spills: %s: no allowlist entries for %s (only %s) - skipping" % (
+            path, ", ".join(unknown_archs), ", ".join(sorted(known_sms))))
+    if not known_archs:
+        return 77
+    checked_rows = [r for r in rows if r[1] in known_sms]
+    gated = [(obj, sm, func, cols) for obj, sm, func, cols in checked_rows if not vendored(kernel_key(names[func]))]
     held, bad = 0, []
     for obj, sm, func, cols in gated:
         stack, local = cols.get("STACK", 0), cols.get("LOCAL", 0)
@@ -397,8 +406,8 @@ def check(path, rows, names):
             continue
         bad.append((names[func], sm, stack, local, why, obj))
     print("check_cuda_spills: %s: %d kernels on %s (%d entries; %d vendored ggml entries skipped), %d use stack / "
-          "local memory, %d not allowed" % (path, len({f for _, _, f, _ in gated}), ", ".join(archs), len(gated),
-                                           len(rows) - len(gated), held, len(bad)))
+          "local memory, %d not allowed" % (path, len({f for _, _, f, _ in gated}), ", ".join(known_archs), len(gated),
+                                           len(checked_rows) - len(gated), held, len(bad)))
     for name, sm, stack, local, why, obj in bad:
         print("  VIOLATION %s %s: STACK %d LOCAL %d (%s) [%s]" % (name[:160], sm, stack, local, why, obj))
     return 1 if bad else 0
@@ -426,7 +435,7 @@ def main():
     out = csv.writer(sys.stdout, lineterminator="\n") if a.list else None
     if out:
         out.writerow(["library", "object", "sm", "reg", "stack", "local", "shared", "kernel", "mangled", "gated"])
-    rc = 0
+    results = []
     for lib in a.library:
         rows = resource_usage(cuobjdump, lib)
         if rows is None:
@@ -446,8 +455,12 @@ def main():
                               cols.get("LOCAL", 0), cols.get("SHARED", 0), names[func], func,
                               0 if vendored(kernel_key(names[func])) else 1])
         else:
-            rc = max(rc, check(lib, rows, names))
-    return rc
+            results.append(check(lib, rows, names))
+    if any(r == 1 for r in results):
+        return 1
+    if results and all(r == 77 for r in results):
+        return 77
+    return 0
 
 
 if __name__ == "__main__":

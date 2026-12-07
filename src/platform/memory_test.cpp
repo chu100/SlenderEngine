@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -11,6 +12,9 @@
 #include <windows.h>
 #include <psapi.h>
 #pragma comment(lib, "psapi.lib")
+#else
+#include <cerrno>
+#include <sys/resource.h>
 #endif
 
 namespace {
@@ -110,6 +114,35 @@ int main() {
     const strata::platform::LockResult r = strata::platform::lock_resident(p, bytes);
     std::printf("lock_resident: ok=%d locked=%llu MiB (%s)\n", (int) r.ok, (unsigned long long) (r.locked_bytes >> 20),
                 r.note.c_str());
+    bool priv_refused = false;
+    if (!r.ok && r.locked_bytes == 0) {
+#if defined(_WIN32)
+        const std::string err_priv = "(error " + std::to_string((unsigned long) ERROR_PRIVILEGE_NOT_HELD) + ")";
+        priv_refused = r.note.find(err_priv) != std::string::npos;
+#else
+        const char* s_eperm = std::strerror(EPERM);
+        const char* s_enomem = std::strerror(ENOMEM);
+        if (s_eperm != nullptr && r.note.find(s_eperm) != std::string::npos) {
+            priv_refused = true;
+        } else if (s_enomem != nullptr && r.note.find(s_enomem) != std::string::npos) {
+            struct rlimit rl{};
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+                (uint64_t) rl.rlim_cur < bytes) {
+                priv_refused = true;
+            }
+        }
+#endif
+    }
+    if (priv_refused) {
+        strata::platform::unlock_resident(p, bytes);
+        std::free(p);
+        if (fail_keeps != 0) {
+            std::printf("platform_memory_test: FAILED\n");
+            return 1;
+        }
+        std::printf("platform_memory_test: SKIPPED (OS refused page-locking due to missing privilege)\n");
+        return 77;
+    }
     int fail = !(r.ok && r.locked_bytes == bytes) | fail_keeps;
 #if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS pmc{};

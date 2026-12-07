@@ -277,15 +277,17 @@ int main(int argc, char** argv) {
     k::PleTable table;
     std::string err;
     PleCapture cap;
-    bool preflight_done = false;
-    if (selftest || check_fixtures) {
+    bool table_opened = false;
+    bool cap_loaded = false;
+    const uint64_t pack_needed = (std::max)(
+        (std::max)(o::kKeyCodesOffset + o::kKeyCodesBytes, o::kKeyScalesOffset + o::kKeyScalesBytes),
+        o::kValueOffset + o::kValueBytes);
+    if (check_fixtures) {
         if (!table.open(gguf, err) || table.rows() != o::kTableRows ||
             file_size(gguf.c_str()) != (long long) o::kTableDataStart + (long long) o::kTableRows * k::PLE_ROW_BYTES) {
             std::fprintf(stderr, "ple_parity: required PLE table is missing or incompatible: %s (%s)\n", gguf.c_str(), err.c_str());
             return 2;
         }
-        const uint64_t pack_needed = std::max({o::kKeyCodesOffset + o::kKeyCodesBytes,
-            o::kKeyScalesOffset + o::kKeyScalesBytes, o::kValueOffset + o::kValueBytes});
         const long long pack_size = file_size((pack + "/dense.bin").c_str());
         if (pack_size < 0 || (uint64_t) pack_size < pack_needed) {
             std::fprintf(stderr, "ple_parity: required dense pack is missing or truncated: %s/dense.bin\n", pack.c_str());
@@ -295,17 +297,39 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ple_parity: required block fixtures are missing, truncated or incompatible: %s / %s\n", in_bin.c_str(), out_bin.c_str());
             return 2;
         }
-        preflight_done = true;
-        if (check_fixtures) {
-            std::puts("PASS required PLE fixture structure on CPU; no GPU numerical checks were run");
-            return 0;
-        }
+        std::puts("PASS required PLE fixture structure on CPU; no GPU numerical checks were run");
+        return 0;
+    }
+    if (selftest) {
         if (!k::ple_block_available()) {
-            std::fprintf(stderr, "ple_parity: --selftest requires a CUDA device for block checks\n");
+            std::fprintf(stderr, "ple_parity: --selftest requires a CUDA device for block checks (skipped)\n");
+            return 77;
+        }
+        // Validate any fixture that IS present on disk before running (corrupt/truncated fixtures remain hard
+        // errors); absent optional external fixtures run Part A + history_advance_regression and then exit 77
+        // (CTest SKIP_RETURN_CODE) rather than failing or silently passing.
+        if (file_size(gguf.c_str()) >= 0) {
+            if (!table.open(gguf, err) || table.rows() != o::kTableRows ||
+                file_size(gguf.c_str()) != (long long) o::kTableDataStart + (long long) o::kTableRows * k::PLE_ROW_BYTES) {
+                std::fprintf(stderr, "ple_parity: PLE table is incompatible or truncated: %s (%s)\n", gguf.c_str(), err.c_str());
+                return 2;
+            }
+            table_opened = true;
+        }
+        const long long pack_size = file_size((pack + "/dense.bin").c_str());
+        if (pack_size >= 0 && (uint64_t) pack_size < pack_needed) {
+            std::fprintf(stderr, "ple_parity: dense pack is truncated: %s/dense.bin\n", pack.c_str());
             return 2;
         }
+        if (file_size(in_bin.c_str()) >= 0 && file_size(out_bin.c_str()) >= 0) {
+            if (!load_capture(in_bin.c_str(), out_bin.c_str(), cap)) {
+                std::fprintf(stderr, "ple_parity: block fixtures are truncated or incompatible: %s / %s\n", in_bin.c_str(), out_bin.c_str());
+                return 2;
+            }
+            cap_loaded = true;
+        }
     }
-    int bad = history_advance_regression();
+    int bad = k::ple_block_available() ? history_advance_regression() : 0;
     const k::PleConsts C = k::ple_artifact_consts();
 
     // ============================ A. THE HASH ============================
@@ -453,10 +477,11 @@ int main(int argc, char** argv) {
 
     // ============================ B. THE TABLE ============================
     std::printf("\nB. the IQ4_NL table, against numpy reading the original GGUF\n");
-    if (!preflight_done && !table.open(gguf, err)) {
+    if (!table_opened && !table.open(gguf, err)) {
         std::printf("  cannot open the PLE table: %s\n", err.c_str());
         std::printf("\nple_parity: %d failures, TABLE AND BLOCK SKIPPED; partial diagnostic only\n", bad);
-        return selftest || bad ? 1 : 0;
+        if (bad) return 1;
+        return file_size(gguf.c_str()) < 0 ? 77 : 1;
     }
     std::printf("  %-46s %llu (expected %llu)\n", "rows", (unsigned long long) table.rows(),
                 (unsigned long long) o::kTableRows);
@@ -574,10 +599,11 @@ int main(int argc, char** argv) {
 
     // ============================ C. THE BLOCK ============================
     std::printf("\nC. the PLE block, against ggml's own graph (ple_in.bin / ple_out.bin)\n");
-    if (!preflight_done && !load_capture(in_bin.c_str(), out_bin.c_str(), cap)) {
+    if (!cap_loaded && !load_capture(in_bin.c_str(), out_bin.c_str(), cap)) {
         std::printf("  cannot load %s / %s\n", in_bin.c_str(), out_bin.c_str());
         std::printf("\nple_parity: %d failures, BLOCK SKIPPED; partial diagnostic only\n", bad);
-        return selftest || bad ? 1 : 0;
+        if (bad) return 1;
+        return (file_size(in_bin.c_str()) < 0 || file_size(out_bin.c_str()) < 0) ? 77 : 1;
     }
     std::printf("  capture: n_embd %d, hc %d, nt %d, kern %d, dil %d, eps %g\n", cap.n_embd, cap.hc, cap.nt,
                 cap.kern, cap.dil, (double) cap.eps);
@@ -590,7 +616,7 @@ int main(int argc, char** argv) {
     if (!k::ple_block_available()) {
         std::printf("  no CUDA device; the block SKIPPED, not passed.\n");
         std::printf("\nple_parity: %d failures, BLOCK SKIPPED\n", bad);
-        return selftest || bad ? 1 : 0;
+        return bad ? 1 : 77;
     }
 
     // ---- the two quantized weights, from the PACK, not from the capture.
@@ -606,6 +632,11 @@ int main(int argc, char** argv) {
         read_at((pack + "/dense.bin").c_str(), (long long) o::kValueOffset, (size_t) o::kValueBytes);
     if (key_codes.empty() || raw_scales.empty() || raw_value.empty()) {
         std::printf("  cannot read the ple_key/ple_value regions from %s/dense.bin\n", pack.c_str());
+        if (bad) return 1;
+        if (file_size((pack + "/dense.bin").c_str()) < 0) {
+            std::printf("\nple_parity: %d failures, BLOCK SKIPPED; partial diagnostic only\n", bad);
+            return 77;
+        }
         return 2;
     }
     // fp16 -> f32 for the scales, which is what every S-form kernel in this project expects

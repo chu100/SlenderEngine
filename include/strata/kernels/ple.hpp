@@ -26,6 +26,7 @@
 // [2560, n] with ne0 = 2560 fast, which IS the reference's row-major orientation.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::kernels {

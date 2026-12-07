@@ -71,6 +71,29 @@ class Classification(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("1 vendored ggml entries skipped", out)
 
+    def test_an_unmeasured_arch_skips_with_77(self):
+        rows = [("test.cu.o", "sm_89", MANGLED, {"REG": 32, "STACK": 64, "LOCAL": 0})]
+        rc, out = quiet(CS.check, "x.a", rows, {MANGLED: DEMANGLED})
+        self.assertEqual(rc, 77)
+        self.assertIn("no allowlist entries for sm_89", out)
+        self.assertIn("skipping", out)
+        with tempfile.TemporaryDirectory() as d:
+            filt = demangler(d, "while read -r n; do echo '%s'; done" % DEMANGLED)
+            rc_main, out_main = run_main(d, filt, lib_rows=rows)
+        self.assertEqual(rc_main, 77)
+        self.assertIn("no allowlist entries for sm_89", out_main)
+
+    def test_mixed_measured_and_unmeasured_arch_enforces_measured_arch(self):
+        rows = [
+            ("test.cu.o", "sm_89", MANGLED, {"REG": 32, "STACK": 64, "LOCAL": 0}),
+            ("test.cu.o", "sm_86", MANGLED, {"REG": 32, "STACK": 64, "LOCAL": 0}),
+        ]
+        rc, out = quiet(CS.check, "x.a", rows, {MANGLED: DEMANGLED})
+        self.assertEqual(rc, 1)
+        self.assertIn("no allowlist entries for sm_89", out)
+        self.assertIn("VIOLATION %s sm_86" % DEMANGLED, out)
+        self.assertNotIn("VIOLATION %s sm_89" % DEMANGLED, out)
+
 
 class Demangling(unittest.TestCase):
     """A mangled name has no "::", so a kernel the demangler did not translate would read as vendored and be skipped:
