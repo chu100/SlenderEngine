@@ -333,10 +333,10 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
             argv += ["--mmproj", str(cfg["mmproj"])]
         if cfg.get("batch_mtp"):
             argv.append("--batch-mtp")
-        loras = cfg.get("lora")
-        for item in ([loras] if isinstance(loras, str) else (loras or [])):
-            if item and str(item).strip():
-                argv += ["--lora", str(item).strip()]
+    loras = cfg.get("lora")
+    for item in ([loras] if isinstance(loras, str) else (loras or [])):
+        if item and str(item).strip():
+            argv += ["--lora", str(item).strip()]
     extra = cfg.get("extra_args")
     if isinstance(extra, str) and extra.strip():
         argv.extend(shlex.split(extra))

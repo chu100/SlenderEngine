@@ -119,7 +119,8 @@ class Qwen4Split(unittest.TestCase):
             self.assertIn("--mtp-draft-vocab", argv1)
 
             argv2, kind2 = build_engine_argv(
-                {"model": "/m/qwen4.gguf", "ple": str(ple), "tp": 2, "batch": 4, "draft_vocab": "en", "max_context": 32768},
+                {"model": "/m/qwen4.gguf", "ple": str(ple), "tp": 2, "batch": 4, "draft_vocab": "en",
+                 "max_context": 32768, "lora": ["/m/a.lora.gguf:0.8", "/m/b.lora.gguf"]},
                 bin_dir=d,
             )
             self.assertEqual(kind2, "sfnx")
@@ -128,12 +129,15 @@ class Qwen4Split(unittest.TestCase):
             self.assertEqual(argv2[argv2.index("--ple-gguf") + 1], str(ple))
             self.assertEqual(argv2[argv2.index("--draft-vocab") + 1], "en")
             self.assertEqual(argv2[argv2.index("--batch") + 1], "4")
+            self.assertEqual([argv2[i + 1] for i, x in enumerate(argv2) if x == "--lora"],
+                             ["/m/a.lora.gguf:0.8", "/m/b.lora.gguf"])
             self.assertNotIn("--mtp-draft-vocab", argv2)
             self.assertNotIn("--pack", argv2)
 
-            argv4, kind4 = build_engine_argv({"model": "/m/qwen4.gguf", "tp": 4}, bin_dir=d)
+            argv4, kind4 = build_engine_argv({"model": "/m/qwen4.gguf", "tp": 4, "lora": "/m/c.lora.gguf"}, bin_dir=d)
             self.assertEqual(kind4, "sfnx")
             self.assertEqual(argv4[0], str(d / "strata-split-qwen4-4"))
+            self.assertEqual(argv4[argv4.index("--lora") + 1], "/m/c.lora.gguf")
 
     def test_cuda_peer_module_lives_outside_src_split_and_links_only_to_qwen4(self):
         hdr = ROOT / "include" / "strata" / "kernels" / "split_cuda_peer.hpp"

@@ -169,29 +169,32 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     const int n = (int) prompt.size();
     const size_t body = (size_t) n - 1;   // the tokens the engine is to hold before generate()
     const bool caching = cache_->budget > 0 && hints.cache;
+    const uint64_t cur_lora = e_.lora_digest();
     // how much of a conversation the prompt can start from: all of it when the prompt extends it, else its longest
     // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all)
-    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int& ck) -> size_t {
+    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, uint64_t ld, int& ck) -> size_t {
+        ck = -1;
+        if (ld != cur_lora) return 0;
         size_t c = 0;
         while (c < toks.size() && c < body && toks[c] == prompt[c]) ++c;
-        ck = -1;
         if (c == toks.size()) return c;
         size_t best = 0;
         for (size_t i = 0; i < ckpts.size(); ++i)
-            if (ckpts[i]->tokens.size() <= c && ckpts[i]->tokens.size() >= best) {
+            if (ckpts[i]->lora_digest == cur_lora && ckpts[i]->tokens.size() <= c && ckpts[i]->tokens.size() >= best) {
                 best = ckpts[i]->tokens.size();
                 ck = (int) i;
             }
         return best;
     };
     const std::vector<int> hist = e_.history();
+    if (hist.empty()) live_.lora_digest = cur_lora;
     int ck_live = -1;
-    const size_t from_live = usable(hist, live_.ckpts, ck_live);
+    const size_t from_live = usable(hist, live_.ckpts, live_.lora_digest, ck_live);
     int best_parked = -1, ck_parked = -1;
     size_t from_parked = 0;
     for (size_t i = 0; i < cache_->parked.size(); ++i) {
         int ck = -1;
-        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, ck);
+        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, cache_->parked[i].lora_digest, ck);
         if (u > from_parked) {
             from_parked = u;
             best_parked = (int) i;
@@ -225,8 +228,10 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         } else {
             e_.reset();
             live_ = Conv{};
+            live_.lora_digest = cur_lora;
         }
     }
+    live_.lora_digest = cur_lora;
     // checkpoints past where the engine now is belong to the text it left
     e_.set_images(hints.images);
     const size_t at = (size_t) e_.pos();
@@ -278,7 +283,9 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         if (end == body) break;
         if (end == root) {
             bool have = false;
-            for (const Conv& p : cache_->parked) have = have || (p.kv->tokens.size() == root && std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin()));
+            for (const Conv& p : cache_->parked)
+                have = have || (p.lora_digest == cur_lora && p.kv->tokens.size() == root &&
+                                std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin()));
             if (!have) {
                 const auto t_root = std::chrono::steady_clock::now();
                 Conv c;
@@ -287,6 +294,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                     if (s->tokens.size() < root) c.ckpts.push_back(s);
                 c.len = root;
                 c.used = ++cache_->clock;
+                c.lora_digest = cur_lora;
                 cache_->parked.push_back(std::move(c));
                 std::fprintf(stderr, "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
                              root, cache_->parked.back().ckpts.size(), ms_since(t_root));
@@ -318,15 +326,18 @@ size_t Session::bytes_held() const {
 // the live sequence to host memory, if it is long enough to be worth the copy
 void Session::park_live_() {
     const std::vector<int>& hist = e_.history();
+    const uint64_t cur_lora = e_.lora_digest();
     if (cache_->budget == 0 || hist.size() < PARK_MIN) return;
+    if (live_.lora_digest != cur_lora) return;
     for (const Conv& p : cache_->parked)   // already parked as it is (a conversation brought back and left unchanged)
-        if (p.kv->tokens == hist) return;
+        if (p.lora_digest == cur_lora && p.kv->tokens == hist) return;
     Conv c;
     const auto t_park = std::chrono::steady_clock::now();
     c.kv = e_.save_state(true);
     c.ckpts = live_.ckpts;
     c.len = hist.size();
     c.used = live_.used;
+    c.lora_digest = cur_lora;
     cache_->parked.push_back(std::move(c));
     std::fprintf(stderr, "conversation cache: parked %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", hist.size(), ms_since(t_park),
                  cache_->parked.size(), bytes_held());
@@ -355,6 +366,7 @@ void Session::reload(const Engine::SeqState& s) {
     live_ = Conv{};
     live_.len = s.tokens.size();
     live_.used = ++cache_->clock;
+    live_.lora_digest = s.lora_digest;
 }
 
 // least recently used parked conversations out until the held states and `need` more fit the budget

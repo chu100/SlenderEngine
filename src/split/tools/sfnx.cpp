@@ -47,6 +47,7 @@
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
 #include "../src/session.hpp"
+#include "../src/split_lora.hpp"
 #include "sfnx_input.hpp"
 #if defined(FNX_VISION)
 #include "strata/vision/encoder_cuda.hpp"
@@ -73,6 +74,7 @@ void say(const std::string& line) {
 struct Args {
     std::string gguf, ple_gguf, mtp_dir, draft_vocab, mmproj_path;
     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
+    std::vector<std::pair<std::string, float>> lora_specs;   // --lora FILE[:SCALE] / --lora-scaled FILE SCALE (repeatable)
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1, vision_max_tokens = 4096;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
     bool vision = false;     // GENI / BGENI: prompts with images (in-process --mmproj or SVE1 vision embeddings)
@@ -167,6 +169,35 @@ Args parse_args(int argc, char** argv) {
             const std::string s = val();
             ::setenv("SLENDER_TP_WEIGHTS", s.c_str(), 1);
             ::setenv("FNX_TP_WEIGHTS", s.c_str(), 1);
+        }
+        else if (k == "--lora") {
+            const std::string raw = val();
+            std::string path = raw;
+            float scale = 1.0f;
+            const size_t colon = raw.rfind(':');
+            if (colon != std::string::npos && colon > 0 && colon + 1 < raw.size()) {
+                const std::string suf = raw.substr(colon + 1);
+                const bool win_drive = (colon == 1 && (raw[2] == '\\' || raw[2] == '/'));
+                if (!win_drive && suf.find('/') == std::string::npos && suf.find('\\') == std::string::npos) {
+                    char* end = nullptr;
+                    const float v = std::strtof(suf.c_str(), &end);
+                    if (end != suf.c_str() && *end == '\0' && std::isfinite(v)) {
+                        path = raw.substr(0, colon);
+                        scale = v;
+                    }
+                }
+            }
+            if (path.empty()) throw std::runtime_error("--lora needs a file path");
+            a.lora_specs.emplace_back(std::move(path), scale);
+        }
+        else if (k == "--lora-scaled") {
+            const std::string p = val();
+            const std::string s = val();
+            char* end = nullptr;
+            const float sc = std::strtof(s.c_str(), &end);
+            if (end == s.c_str() || *end != '\0' || !std::isfinite(sc))
+                throw std::runtime_error("--lora-scaled needs a finite float scale (got '" + s + "')");
+            a.lora_specs.emplace_back(p, sc);
         }
         else if (k == "--layer-split") val();   // Strata's layer split; sFNX splits every layer across the cards
         else if (k == "--rope-scale") {   // YaRN for a longer context: the engine reads it as FNX_ROPE_SCALE
@@ -1470,6 +1501,7 @@ int main(int argc, char** argv) {
     const auto t_load = std::chrono::steady_clock::now();
     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
     std::optional<fnx::Model> m;
+    std::optional<fnx::SplitLoraSet> lora;
     std::optional<fnx::Mtp> mtp;
     std::optional<fnx::df2::Bridge> df2;
     std::optional<fnx::Engine> e;
@@ -1479,6 +1511,13 @@ int main(int argc, char** argv) {
     bool vision_inproc = false;
     try {
         m.emplace(a.gguf.c_str(), fnx::Load::PLAIN, nullptr, nullptr, a.ple_gguf);
+        if (!a.lora_specs.empty()) {
+            lora.emplace();
+            std::string lerr;
+            if (!lora->load(*m, a.lora_specs, lerr))
+                throw std::runtime_error("LoRA: " + lerr);
+            std::fprintf(stderr, "slenderengine: LoRA loaded: %s\n", lora->summary().c_str());
+        }
 #if defined(FNX_VISION)
         if (!a.no_mmproj) {
             std::string diag;
@@ -1529,6 +1568,7 @@ int main(int argc, char** argv) {
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
         e.emplace(*m, a.max_ctx, a.batch);
+        if (lora && !lora->empty()) e->attach_lora(*lora);
         if (mtp) e->mtp_attach(*mtp);
         else e->df2_attach(*df2);
     } catch (const std::exception& ex) {

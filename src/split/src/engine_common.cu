@@ -1,6 +1,8 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "split_lora.hpp"
+#include "strata/kernels/lora.hpp"
 
 #include <cuda_runtime.h>
 
@@ -466,6 +468,13 @@ void Engine::embed_token(int tok, int cell, float* out) const {
         const float d = h2f(dh);
         for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
     }
+    if (lora_ && lora_->has_token_embd()) {
+        lora_->add_token_embd(tok, out, N);
+    }
+}
+
+uint64_t Engine::lora_digest() const {
+    return lora_ ? lora_->digest() : 0ull;
 }
 
 void Engine::dump_dev(const std::string& name, int layer, const float* p, int T, int n) {
@@ -577,6 +586,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         if (im.cell + im.n <= pos_) s->images.push_back(Image{im.cell, im.n, im.nx, im.ny, nullptr});
     if (kv) ensure_pages(pos_);
     s->kv = kv;
+    s->lora_digest = lora_digest();
     s->host.assign(NCARD, nullptr);
     s->bytes.assign(NCARD, 0);
     const unsigned half = (tag_ + 1u) & 1u;
@@ -600,6 +610,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
 
 void Engine::load_state(const SeqState& s) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("load_state: a window is not committed");
+    if (s.lora_digest != lora_digest()) throw std::runtime_error("load_state: LoRA adapter digest mismatch");
     if ((int) s.tokens.size() + 1 > max_ctx_) throw std::runtime_error("load_state: the state does not fit the context");
     if (!s.kv && (history_.size() < s.tokens.size() || !std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())))
         throw std::runtime_error("load_state: a checkpoint of another sequence (the engine does not hold its K/V)");
@@ -715,6 +726,9 @@ void Engine::materialize_head_logits(int T) const {
         const CardW& w = m_.cards[c];
         ck(cudaSetDevice(b.dev), "set");
         dense(w.out, b.xq, b.head_logits, b, n);
+        if (lora_ && lora_->card(c).output_weight) {
+            strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, n, b.lora_h, N, w.v1 - w.v0, b.st);
+        }
     }
     for (int c = 0; c < NCARD; ++c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");

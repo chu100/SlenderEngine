@@ -5,6 +5,8 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "peer_probe.hpp"
+#include "split_lora.hpp"
+#include "strata/kernels/lora.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1593,17 +1595,47 @@ void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) co
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
 
+void Engine::attach_lora(const SplitLoraSet& lora) {
+    if (lora.empty()) {
+        lora_ = nullptr;
+        return;
+    }
+    lora_ = &lora;
+    if (lora.has_output()) {
+        head_screen_on_ = false;
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf* b = cb_[c];
+        const CardW& w = m_.cards[c];
+        ck(cudaSetDevice(b->dev), "cudaSetDevice");
+        b->lora_h = dalloc<float>((size_t) MAXT * (size_t) lora.max_rank());
+        const int y32_w = (std::max)(w.nv() * HS, w.ff1 - w.ff0);
+        b->lora_y32 = dalloc<float>((size_t) MAXT * (size_t) y32_w);
+    }
+    prefill_alloc_lora(lora.max_rank());
+}
+
 // an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
+                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, int layer_idx) {
+    const strata::core::LoraLayer* ll = (lora_ && layer_idx >= 0 && layer_idx < NL) ? lora_->card(b.ring.card).layer(layer_idx) : nullptr;
     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are);
     // dense-attention layers (e.g. Qwen4 built-in blk.40 MTP without QSA indexer) skip it cleanly.
     const bool use_qsa = (L.idx_wq != nullptr || L.idx_qk.s.q != nullptr);
     if (use_qsa) {
-        if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
-        qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
-            b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
+        if (ll && (ll->idx_q || ll->idx_k)) {
+            if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+            else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+            if (ll->idx_q) strata::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
+            if (ll->idx_k) strata::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
+            qsa(nullptr, nullptr, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
+                b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
+        } else {
+            if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+            qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
+                b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
+        }
     }
     if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
         L.wq.n_out + L.wk.n_out + L.wv.n_out >= (FNX_QWEN4 ? 1 : 8192)) {   // q, k and v in one launch
@@ -1616,6 +1648,11 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wk, b.xq, b.k, b, T);
         dense(L.wv, b.xq, b.v, b, T);
     }
+    if (ll) {
+        if (ll->attn_q) strata::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
+        if (ll->attn_k) strata::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
+        if (ll->attn_v) strata::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
+    }
     if (qsa_kv_hshard()) {
         attn_prep_append_1kv(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, T, ctl, m_.eps, rope_of(b.mrope), b.st);
         attn_1kv(b.qg, kc, vc, b.pg, b.att, ctl, T, b.att_part, b.st,
@@ -1627,20 +1664,39 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
     }
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
     dense(L.wo, b.xq, b.bo_a, b, T);
+    if (ll && ll->attn_output) {
+        strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+    }
 }
 
 // the FFN half: the hc read with the attention half's write folded in, the shared expert (in the router's and the
 // routed gate|up's launches on Q4_K layers, else on the second stream beside the router), the routing and the routed
 // experts, the weighted sum across the cards into b.bo_f
-void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl) {
+void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int layer_idx) {
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
+    const int lyr = layer_idx;
+    const strata::core::LoraLayer* ll = (lora_ && lyr >= 0 && lyr < NL) ? lora_->card(b.ring.card).layer(lyr) : nullptr;
+    const bool sh_lora = (ll != nullptr && ll->shexp.any());
+    const bool moe_lora = (ll != nullptr && ll->moe.any());
+    const bool router_lora = (ll != nullptr && ll->router != nullptr);
     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
     static const bool sh_all = env_int("FNX_SH_FUSE", 1) != 0;
-    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q4_1 || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
-    if (!sh_in) {
+    const bool sh_in = !sh_lora && (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q4_1 || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+    if (sh_lora) {
+        // Shared-expert LoRA runs on b.st so b.lora_h and b.lora_y32 never race across streams.
+        q8s_gemv(L.sh_gu.s, 2 * ffs, N, b.xq, b.sh_gu, 2 * ffs, T, b.st);
+        if (ll->shexp.gate) strata::kernels::lora_add_f32(b.mixed, *ll->shexp.gate, b.sh_gu, T, b.lora_h, N, 2 * ffs, b.st);
+        if (ll->shexp.up) strata::kernels::lora_add_f32(b.mixed, *ll->shexp.up, b.sh_gu + ffs, T, b.lora_h, N, 2 * ffs, b.st);
+        swiglu_stacked_q8_1(b.sh_gu, b.sh_hq, ffs, T, b.st);
+        q8s_gemv(L.sh_down.s, N, ffs, b.sh_hq, b.part + (size_t) P * N, N, T, b.st);
+        if (ll->shexp.down) {
+            swiglu_stacked_f32(b.sh_gu, b.lora_y32, ffs, T, b.st);
+            strata::kernels::lora_add_f32(b.lora_y32, *ll->shexp.down, b.part + (size_t) P * N, T, b.lora_h, ffs, N, b.st);
+        }
+    } else if (!sh_in) {
         ck(cudaEventRecord(b.fork, b.st), "fork");
         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
         q8s_gemv(L.sh_gu.s, 2 * ffs, N, b.xq, b.sh_gu, 2 * ffs, T, b.st2);
@@ -1648,13 +1704,19 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         q8s_gemv(L.sh_down.s, N, ffs, b.sh_hq, b.part + (size_t) P * N, N, T, b.st2);
         ck(cudaEventRecord(b.join, b.st2), "join");
     }
-    const int lyr = (int) (&L - w.L.data());
     // experts in RAM: the router's last block plans this window's slots (the prefetch probe scores the picks against
     // the slots as they were, so with it the plan runs after, in moe_cache)
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
-    const bool plan_in_router = live && !b.probe_cnt;
+    const bool plan_in_router = live && !b.probe_cnt && !router_lora;
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, L.router_bf16);
+    if (router_lora) {
+        strata::kernels::lora_add_f32(b.mixed, *ll->router, b.logits, T, b.lora_h, N, NEXP + 1, b.st);
+        route_from_logits(b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st);
+    }
+    if (ll && ll->shexp_gate_inp) {
+        strata::kernels::lora_add_f32(b.mixed, *ll->shexp_gate_inp, b.logits + NEXP, T, b.lora_h, N, NEXP + 1, b.st);
+    }
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
         if (b.route_trace) fnx::route_trace(b.topi, P, l, b.route_trace, b.route_trace_len, b.route_trace_cap, b.st);
@@ -1671,11 +1733,20 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
     }
     static const bool moe_fuse_act = env_int("FNX_MOE_FUSE_ACT", FNX_QWEN4 ? 1 : 0) != 0;
-    const bool fuse_act = moe_fuse_act && (ffs % 32 == 0) && (ffs <= FF_CARD_MAX) && (P <= MAXT * TOPK);
+    const bool fuse_act = !moe_lora && moe_fuse_act && (ffs % 32 == 0) && (ffs <= FF_CARD_MAX) && (P <= MAXT * TOPK);
     if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N, fuse_act);
     else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr, fuse_act);
+    if (ll && ll->moe.gate) {
+        lora_moe_jobs_add<Job>(b.mixed, false, false, b.jobs_gu, b.njobs, P, *ll->moe.gate, b.gu, N, 2 * ffs, b.st);
+    }
+    if (ll && ll->moe.up) {
+        lora_moe_jobs_add<Job>(b.mixed, false, false, b.jobs_gu, b.njobs, P, *ll->moe.up, b.gu + ffs, N, 2 * ffs, b.st);
+    }
     moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, fuse_act);
-    if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+    if (ll && ll->moe.down) {
+        lora_moe_jobs_add<Job>(b.gu, false, true, b.jobs_dn, b.njobs, P, *ll->moe.down, b.part, 2 * ffs, N, b.st);
+    }
+    if (!sh_in && !sh_lora) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     RingMoe m;
     m.part = b.part;
     m.topw = b.topw;
@@ -1708,7 +1779,11 @@ void Engine::enqueue(int T, bool dumps) {
                 apply = false;
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
+                if (lora_ && lora_->card(c).ple_key)
+                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
+                if (lora_ && lora_->card(c).ple_value)
+                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
                 ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
                          b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
             }
@@ -1717,6 +1792,7 @@ void Engine::enqueue(int T, bool dumps) {
 #if FNX_DF2
             if (c == 0 && df2_ && df2_->block_input_tap()) df2_tap_window(l, T);
 #endif
+            const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows on Flash-Next, < 8192 on Qwen4)
@@ -1730,22 +1806,33 @@ void Engine::enqueue(int T, bool dumps) {
                     dense(L.qkvz, b.xq, b.qkvz, b, T);
                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
                 }
+                if (ll) {
+                    const int rs_qkvz = ch + nv * HS;
+                    if (ll->attn_qkv) strata::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->attn_gate) strata::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->ssm_alpha) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->ssm_beta) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
+                }
+                float* y32 = (ll && ll->ssm_out) ? b.lora_y32 : nullptr;
                 if (recover_ssm_ && T > 1) {
                     const size_t c_off = (size_t) rec_idx * MAXT * nv * HS;
                     const size_t k_off = (size_t) rec_idx * MAXT * w.nk * HS;
                     const size_t d_off = (size_t) rec_idx * MAXT * nv;
                     gdn_core_recover(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl,
                                      b.gdn_scratch, b.rec_corr + c_off, b.rec_k_norm + k_off, b.rec_decay + d_off,
-                                     b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
+                                     b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, y32);
                 } else {
                     if (T > 1 && !b.snap[l])
                         throw std::runtime_error("FNX_RECOVER_SSM: multi-row speculative window (T > 1) requires snap_block");
                     gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
-                             b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
+                             b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, y32);
                 }
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                if (ll && ll->ssm_out) {
+                    strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+                }
             } else {
-                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
+                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l, l);
             }
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
@@ -1754,7 +1841,7 @@ void Engine::enqueue(int T, bool dumps) {
         dd("hc_mixed", l, cb_[0]->mixed, N);
         dd("mixer_out", l, cb_[0]->bo_a, N);
         // ---- FFN half
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l); });
 #if FNX_DF2
         if (df2_ && !df2_->block_input_tap()) df2_tap_window(l, T);
 #endif
@@ -1788,6 +1875,9 @@ void Engine::enqueue(int T, bool dumps) {
 #endif
         {
             dense(w.out, b.xq, b.head_logits, b, T);
+            if (lora_ && lora_->card(c).output_weight) {
+                strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
+            }
             argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         }
     });
@@ -1816,7 +1906,11 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 apply = false;
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
+                if (lora_ && lora_->card(c).ple_key)
+                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
+                if (lora_ && lora_->card(c).ple_value)
+                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
                 for (int r = 0; r < T; ++r)   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
                     ple_post(b.R + (size_t) r * D, b.ple_key + (size_t) r * D, b.ple_val + (size_t) r * N, w.ple_norm_key, w.ple_norm_query,
                              w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
@@ -1824,23 +1918,39 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
             if (!is_attn(l)) {
-                const int nv = w.nv();
+                const int nv = w.nv(), ch = w.conv_ch();
                 if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= (FNX_QWEN4 ? 1 : 4096) && L.qkvz.n_out < 8192) {
                     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
                 } else {
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
                     dense(L.qkvz, b.xq, b.qkvz, b, T);
                 }
+                if (ll) {
+                    const int rs_qkvz = ch + nv * HS;
+                    if (ll->attn_qkv) strata::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->attn_gate) strata::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->ssm_alpha) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->ssm_beta) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
+                }
                 float** rec = b.lane_gdn[(size_t) T];
                 const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
-                gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st);
+                float* y32 = (ll && ll->ssm_out) ? b.lora_y32 : nullptr;
+                gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st, y32);
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                if (ll && ll->ssm_out) {
+                    strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+                }
             } else {
                 const bool use_qsa = (L.idx_wq != nullptr || L.idx_qk.s.q != nullptr);
                 if (use_qsa) {
                     if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                     else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+                    if (ll) {
+                        if (ll->idx_q) strata::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
+                        if (ll->idx_k) strata::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
+                    }
                 }
                 if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
                     L.wq.n_out + L.wk.n_out + L.wv.n_out >= (FNX_QWEN4 ? 1 : 8192)) {
@@ -1852,6 +1962,11 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                     dense(L.wq, b.xq, b.qg, b, T);
                     dense(L.wk, b.xq, b.k, b, T);
                     dense(L.wv, b.xq, b.v, b, T);
+                }
+                if (ll) {
+                    if (ll->attn_q) strata::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
+                    if (ll->attn_k) strata::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
+                    if (ll->attn_v) strata::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
                 }
                 const int mp = max_ctx_ / 4;
                 const int nq_run = b.pg.hshard ? w.nq : NQH;
@@ -1885,11 +2000,14 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 }
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.xq, b.bo_a, b, T);
+                if (ll && ll->attn_output) {
+                    strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+                }
             }
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         ++call;
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l); });
         ++call;
     }
 #if FNX_DF2 && !FNX_HIP && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
@@ -1903,7 +2021,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
         }
     }
 #endif
-    each([&](int, CardBuf& b, const CardW& w) {
+    each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
 #if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
         if (head_screen_on_ && T <= 8) {
@@ -1913,6 +2031,9 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
 #endif
         {
             dense(w.out, b.xq, b.head_logits, b, T);
+            if (lora_ && lora_->card(c).output_weight) {
+                strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
+            }
             argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         }
     });
@@ -1942,7 +2063,11 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 apply = false;
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
                 dense(w.ple_key, b.xq, b.ple_key, b, T);
+                if (lora_ && lora_->card(c).ple_key)
+                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_key, b.ple_key, T, b.lora_h, N, D, b.st);
                 dense(w.ple_value, b.xq, b.ple_val, b, T);
+                if (lora_ && lora_->card(c).ple_value)
+                    strata::kernels::lora_add_f32(b.ple_emb, *lora_->card(c).ple_value, b.ple_val, T, b.lora_h, N, N, b.st);
                 for (int i = 0; i < nl; ++i) {   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
                     const size_t r = (size_t) sg.r0[(size_t) i];
                     ple_post(b.R + r * D, b.ple_key + r * D, b.ple_val + r * N, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv,
@@ -1955,29 +2080,45 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 #if FNX_DF2
             if (c == 0 && df2_ && df2_->block_input_tap()) df2_tap_window(l, T);
 #endif
+            const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
             if (!is_attn(l)) {
-                const int nv = w.nv();
+                const int nv = w.nv(), ch = w.conv_ch();
                 if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= (FNX_QWEN4 ? 1 : 4096) && L.qkvz.n_out < 8192) {
                     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
                 } else {
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
                     dense(L.qkvz, b.xq, b.qkvz, b, T);
                 }
+                if (ll) {
+                    const int rs_qkvz = ch + nv * HS;
+                    if (ll->attn_qkv) strata::kernels::lora_add_f32(b.mixed, *ll->attn_qkv, b.qkvz, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->attn_gate) strata::kernels::lora_add_f32(b.mixed, *ll->attn_gate, b.qkvz + ch, T, b.lora_h, N, rs_qkvz, b.st);
+                    if (ll->ssm_alpha) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_alpha, b.ab, T, b.lora_h, N, 2 * nv, b.st);
+                    if (ll->ssm_beta) strata::kernels::lora_add_f32(b.mixed, *ll->ssm_beta, b.ab + nv, T, b.lora_h, N, 2 * nv, b.st);
+                }
                 float** rec = b.lane_gdn[(size_t) T];
+                float* y32 = (ll && ll->ssm_out) ? b.lora_y32 : nullptr;
                 for (const RowGroup& g : sg.groups) {
                     if (g.count > 1 && !b.snap[l])
                         throw std::runtime_error("FNX_RECOVER_SSM: multi-row speculative verify_rows (count > 1) requires snap_block (unset FNX_RECOVER_SSM_NO_SNAP)");
                     const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) T] + g.s0,
                                       b.seg_row0[(size_t) T] + g.s0, b.snap[l], b.hsnap[l]};
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,
-                                  g.count, eps, b.st);
+                                  g.count, eps, b.st, y32);
                 }
                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                if (ll && ll->ssm_out) {
+                    strata::kernels::lora_add_f32(b.lora_y32, *ll->ssm_out, b.bo_a, T, b.lora_h, nv * HS, N, b.st);
+                }
             } else {
                 const bool use_qsa = (L.idx_wq != nullptr || L.idx_qk.s.q != nullptr);
                 if (use_qsa) {
                     if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                     else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+                    if (ll) {
+                        if (ll->idx_q) strata::kernels::lora_add_f32(b.mixed, *ll->idx_q, b.qsa_y, T, b.lora_h, N, qsa_rows(), b.st);
+                        if (ll->idx_k) strata::kernels::lora_add_f32(b.mixed, *ll->idx_k, b.qsa_y + 512, T, b.lora_h, N, qsa_rows(), b.st);
+                    }
                 }
                 if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
                     L.wq.n_out + L.wk.n_out + L.wv.n_out >= (FNX_QWEN4 ? 1 : 8192)) {
@@ -1989,6 +2130,11 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     dense(L.wq, b.xq, b.qg, b, T);
                     dense(L.wk, b.xq, b.k, b, T);
                     dense(L.wv, b.xq, b.v, b, T);
+                }
+                if (ll) {
+                    if (ll->attn_q) strata::kernels::lora_add_f32(b.mixed, *ll->attn_q, b.qg, T, b.lora_h, N, L.wq.n_out, b.st);
+                    if (ll->attn_k) strata::kernels::lora_add_f32(b.mixed, *ll->attn_k, b.k, T, b.lora_h, N, L.wk.n_out, b.st);
+                    if (ll->attn_v) strata::kernels::lora_add_f32(b.mixed, *ll->attn_v, b.v, T, b.lora_h, N, L.wv.n_out, b.st);
                 }
                 const int mp = max_ctx_ / 4;
                 const int nq_run = b.pg.hshard ? w.nq : NQH;
@@ -2023,11 +2169,14 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 }
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.xq, b.bo_a, b, T);
+                if (ll && ll->attn_output) {
+                    strata::kernels::lora_add_f32(b.att, *ll->attn_output, b.bo_a, T, b.lora_h, w.nq * HD, N, b.st);
+                }
             }
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
         ++call;
-        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
+        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l); });
 #if FNX_DF2
         if (df2_ && !df2_->block_input_tap()) df2_tap_window(l, T);
 #endif
@@ -2044,7 +2193,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         }
     }
 #endif
-    each([&](int, CardBuf& b, const CardW& w) {
+    each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
 #if FNX_QWEN4 && defined(FNX_DF2) && FNX_DF2 && !FNX_HIP
         if (head_screen_on_ && T <= 8) {
@@ -2054,6 +2203,9 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 #endif
         {
             dense(w.out, b.xq, b.head_logits, b, T);
+            if (lora_ && lora_->card(c).output_weight) {
+                strata::kernels::lora_add_f32(b.mixed, *lora_->card(c).output_weight, b.head_logits, T, b.lora_h, N, w.v1 - w.v0, b.st);
+            }
             argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         }
     });

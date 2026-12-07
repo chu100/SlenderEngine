@@ -12,6 +12,8 @@
 #include "engine_impl.hpp"
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
+#include "split_lora.hpp"
+#include "strata/kernels/lora.hpp"
 #if FNX_HIP
 #include "hip/rccl.h"
 #endif
@@ -596,6 +598,7 @@ struct Engine::Pf {
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
     float *logits, *topw, *gu, *part, *shg;
     __half* shh;
+    uint16_t* lora_h = nullptr;       // [pf_c_][max_rank] F16 LoRA scratch (allocated only when lora_ != nullptr)
     int *topi, *cnt, *jbase, *njobs;
     BigJob *jobs_gu, *jobs_dn;
     float *qkvz, *ab, *y32;
@@ -1591,6 +1594,10 @@ void Engine::prefill_alloc() {
                 }
         }
         p->alloc_bytes = pf_card_bytes;
+        if (lora_ && !lora_->empty() && lora_->max_rank() > 0) {
+            p->lora_h = palloc<uint16_t>((size_t) pf_c_ * (size_t) lora_->max_rank());
+            p->alloc_bytes = pf_card_bytes;
+        }
         pf_[c] = p;
         if (env_flag("FNX_PF_TIMING"))
             std::fprintf(stderr, "prefill buffers on card %d: %zu MiB (%zu MiB free before)\n", c, pf_card_bytes >> 20, free0 >> 20);
@@ -1709,6 +1716,18 @@ void Engine::prefill_alloc() {
     if (seq0 < 0 || seq0 > (long long) UINT32_MAX)
         throw std::runtime_error("FNX_PF_SEQ_START: want 0.." + std::to_string(UINT32_MAX) + ", got " + std::to_string(seq0));
     pf_seq_reset((unsigned) seq0);
+}
+
+void Engine::prefill_alloc_lora(int max_rank) {
+    if (max_rank <= 0 || pf_.empty()) return;
+    for (int c = 0; c < NCARD; ++c) {
+        Pf* p = pf_[(size_t) c];
+        if (!p || p->lora_h != nullptr) continue;
+        ckc(cudaSetDevice(p->dev), "set");
+        pf_card_bytes = p->alloc_bytes;
+        p->lora_h = palloc<uint16_t>((size_t) pf_c_ * (size_t) max_rank);
+        p->alloc_bytes = pf_card_bytes;
+    }
 }
 
 size_t Engine::pf_stage_bytes(int c) const {
@@ -2015,6 +2034,25 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         pf_gemm_bf16(p, wbf, NEXP + 1, N, xbf, cw, p.logits, NEXP + 1);
                     }
 #endif
+                    if (lora_ && !lora_->empty() && p.lora_h != nullptr) {
+                        const int card_idx = b.ring.card;
+                        for (const LoraGemmShape& sh : lora_->prefill_dense_shapes(card_idx)) {
+                            ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                             sh.rank, cw, sh.in_dim, &one,
+                                             p.wh, CUDA_R_16F, sh.in_dim,
+                                             p.xh, CUDA_R_16F, sh.in_dim, &zero,
+                                             p.lora_h, CUDA_R_16F, sh.rank,
+                                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "warm lora stage1");
+                            if ((size_t) cw * (size_t) sh.out_dim <= (size_t) pf_c_ * (size_t) D) {
+                                ckb(cublasGemmEx(p.blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                                 sh.out_dim, cw, sh.rank, &one,
+                                                 p.wh, CUDA_R_16F, sh.out_dim,
+                                                 p.lora_h, CUDA_R_16F, sh.rank, &one,
+                                                 p.up32, CUDA_R_32F, sh.out_dim,
+                                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "warm lora stage2");
+                            }
+                        }
+                    }
                 }
                 ckc(cudaStreamSynchronize(b.st), "warm cublas C");
             });
@@ -2110,6 +2148,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         p.att_pend = -1;
         pf_attn_finish(p, c, rows, j & 1, b.st, b.ring.err);
         pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st);
+        if (lora_) {
+            if (const strata::core::LoraLayer* ll = lora_->card(c).layer(l); ll && ll->attn_output) {
+                strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_output, p.boak[j], rows, p.lora_h, w.nq * HD, N, p.blas, b.st);
+            }
+        }
         if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows, hs && l >= PLE_LAYER);   // the last layer's sum: unused
     };
     // FNX_PF_HCSPLIT: layer l's attention half (half 0) or FFN half (1) reads its hyper-connection on this card's rows of chunk j (use(j) done) and starts the
@@ -2235,7 +2278,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     hc_write(p.R, p.bo_f, p.inj_f, C, s);
                     apply = false;
                     pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
+                    if (lora_ && lora_->card(c).ple_key)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_key, p.ple_key, C, p.lora_h, w.ple_key.n_in, w.ple_key.n_out, p.blas, s);
                     pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
+                    if (lora_ && lora_->card(c).ple_value)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *lora_->card(c).ple_value, p.ple_val, C, p.lora_h, w.ple_value.n_in, w.ple_value.n_out, p.blas, s);
                     // per group (the conv history runs row by row); ple_tmp holds a group's gated and normed rows
                     for (int g = 0; g < ng; ++g) {
                         const int r0 = g * MAXT, Tg = std::min(MAXT, C - r0);
@@ -2252,21 +2299,38 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (lo < C) df2_prompt_tap(df2_slot_[(size_t) l], pos0[(size_t) j] + lo, lo, C - lo, b, p.mixed, nullptr, nullptr);
                 }
 #endif
+                const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
+                    if (ll && ll->attn_qkv)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_qkv, p.qkvz, C, p.lora_h, N, rs_qkvz, p.blas, s);
+                    if (ll && ll->attn_gate)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_gate, p.qkvz + ch, C, p.lora_h, N, rs_qkvz, p.blas, s);
                     pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
+                    if (ll && ll->ssm_alpha)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->ssm_alpha, p.ab, C, p.lora_h, N, 2 * nv, p.blas, s);
+                    if (ll && ll->ssm_beta)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->ssm_beta, p.ab + nv, C, p.lora_h, N, 2 * nv, p.blas, s);
                     gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
                                p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
                     pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
+                    if (ll && ll->ssm_out)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->ssm_out, p.bo_a, C, p.lora_h, nv * HS, N, p.blas, s);
                 } else {
                     finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
                     const int nq_run = b.pg.hshard ? w.nq : NQH;
                     const int nkv_run = qsa_kv_hshard() ? w.nkv : NKVH;
                     pf_dense(p, L.wq.s, nq_run * 2 * HD, N, p.mixed, C, p.qg, nq_run * 2 * HD, s);
+                    if (ll && ll->attn_q)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_q, p.qg, C, p.lora_h, N, nq_run * 2 * HD, p.blas, s);
                     pf_dense_xh(p, L.wk.s, nkv_run * HD, N, C, p.k, nkv_run * HD, s);
+                    if (ll && ll->attn_k)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_k, p.k, C, p.lora_h, N, nkv_run * HD, p.blas, s);
                     pf_dense_xh(p, L.wv.s, nkv_run * HD, N, C, p.v, nkv_run * HD, s);
+                    if (ll && ll->attn_v)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_v, p.v, C, p.lora_h, N, nkv_run * HD, p.blas, s);
                     attn_prep(p.qg, p.k, L.q_norm, L.k_norm, nq_run, nkv_run, p.ctl, C, eps, rope_of(b.mrope), s);
                     if (qsa_kv_hshard()) kv_append_1kv(p.k, p.v, b.kc[l], b.vc[l], b.pg, C, p.ctl, s);
                     else kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
@@ -2283,6 +2347,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
                     pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
 #endif
+                    if (ll && ll->idx_q)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->idx_q, p.yidx, C, p.lora_h, N, qsa_rows(), p.blas, s);
+                    if (ll && ll->idx_k)
+                        strata::kernels::lora_prefill_add_f16(p.xh, *ll->idx_k, p.yidx + 512, C, p.lora_h, N, qsa_rows(), p.blas, s);
                     qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.qsa_ring[l], b.qsa_pooled[l], b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
                     // qsa_pf_rows (FNX_PF_QSA_ROWS), or attn_rows() when the decode attention takes the groups too
@@ -2311,6 +2379,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                             else pf_attention(p, b, b.kc[l], b.vc[l], c, C, s);
                         }
                         pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s);
+                        if (ll && ll->attn_output)
+                            strata::kernels::lora_prefill_add_f16(p.xh, *ll->attn_output, p.bo_a, C, p.lora_h, w.nq * HD, N, p.blas, s);
                     }
                 }
             });
@@ -2348,8 +2418,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 continue;
             }
             // ---- FFN half
-            each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+            each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
+                const strata::core::LoraLayer* ll = lora_ ? lora_->card(c).layer(l) : nullptr;
                 cudaStream_t s = b.st;
                 const int P = C * TOPK, ffs = w.ff1 - w.ff0;
                 DW gu_e = L.gu_e, down_e = L.down_e;
@@ -2372,6 +2443,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 } else {
                     pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
                 }
+                if (ll && ll->router)
+                    strata::kernels::lora_prefill_add_f16(p.xh, *ll->router, p.logits, C, p.lora_h, N, NEXP + 1, p.blas, s);
+                if (ll && ll->shexp_gate_inp)
+                    strata::kernels::lora_prefill_add_f16(p.xh, *ll->shexp_gate_inp, p.logits + NEXP, C, p.lora_h, N, NEXP + 1, p.blas, s);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                 ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
                 k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
@@ -2380,18 +2455,36 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
                 if (p.moe_q8) {
                     moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
+                    if (ll && ll->moe.gate)
+                        lora_moe_jobs_add<BigJob>(p.mixed, false, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.gate, p.gu, N, 2 * ffs, s);
+                    if (ll && ll->moe.up)
+                        lora_moe_jobs_add<BigJob>(p.mixed, false, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.up, p.gu + ffs, N, 2 * ffs, s);
                     moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
+                    if (ll && ll->moe.down)
+                        lora_moe_jobs_add<BigJob>(p.gu, false, true, p.jobs_dn, p.njobs, pf_jobs_, *ll->moe.down, p.part, 2 * ffs, N, s);
                 } else {
                     moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
+                    if (ll && ll->moe.gate)
+                        lora_moe_jobs_add<BigJob>(p.xh, true, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.gate, p.gu, N, 2 * ffs, s);
+                    if (ll && ll->moe.up)
+                        lora_moe_jobs_add<BigJob>(p.xh, true, false, p.jobs_gu, p.njobs, pf_jobs_, *ll->moe.up, p.gu + ffs, N, 2 * ffs, s);
                     swiglu_h16(p.gu, ffs, P, p.h16, s);
                     moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                    if (ll && ll->moe.down)
+                        lora_moe_jobs_add<BigJob>(p.h16, true, false, p.jobs_dn, p.njobs, pf_jobs_, *ll->moe.down, p.part, ffs, N, s);
                 }
                 if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                 // the shared expert: rows P + t of part
                 pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
+                if (ll && ll->shexp.gate)
+                    strata::kernels::lora_prefill_add_f16(p.xh, *ll->shexp.gate, p.shg, C, p.lora_h, N, 2 * ffs, p.blas, s);
+                if (ll && ll->shexp.up)
+                    strata::kernels::lora_prefill_add_f16(p.xh, *ll->shexp.up, p.shg + ffs, C, p.lora_h, N, 2 * ffs, p.blas, s);
                 k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);
                 launch_q8s_f16(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh, s);
                 pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
+                if (ll && ll->shexp.down)
+                    strata::kernels::lora_prefill_add_f16(p.shh, *ll->shexp.down, p.part + (size_t) P * N, C, p.lora_h, ffs, N, p.blas, s);
                 ckc(cudaGetLastError(), "ffn");
             });
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {

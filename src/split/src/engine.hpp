@@ -26,6 +26,7 @@ struct Refused : std::runtime_error {
 
 struct CardBuf;
 struct CardPool;
+class SplitLoraSet;
 
 // FNX_BATCH_DRAFTS: what a batched window carries besides each lane's next token: nothing (0: one row a lane,
 // Engine::step), the lanes' n-gram lookup drafts (lookup), or those and the draft layer's chain, the draft layer then
@@ -85,6 +86,11 @@ public:
     void set_images(const std::vector<Image>& images);
     struct Pf;       // per-card buffers of the batched path
     struct PfRing;   // its chunk sums on the copy engines
+
+    // Multi-GPU LoRA adapters (split_lora.hpp): attach after Engine construction and before warm_graphs().
+    void attach_lora(const SplitLoraSet& lora);
+    const SplitLoraSet* lora() const { return lora_; }
+    uint64_t lora_digest() const;
 
     // the draft layer: its buffers and K/V on every card. Make the Mtp before this Engine: the Engine sizes its arena
     // from the VRAM left after the draft layer's weights are already on the cards
@@ -199,6 +205,7 @@ public:
         std::vector<int> tokens;
         std::vector<Image> images;    // its images (rows null)
         bool kv = false;
+        uint64_t lora_digest = 0;     // active LoRA digest when saved (0 when no LoRA)
         std::vector<void*> host;      // per card
         std::vector<size_t> bytes;    // per card
         size_t total() const;
@@ -384,6 +391,7 @@ private:
     void mtp_enqueue(int T);
     void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T);
     const Mtp* mtp_ = nullptr;
+    const SplitLoraSet* lora_ = nullptr;
     std::vector<Pf*> pf_;
     // FNX_PF_RCCL (AMD, hip/rccl.h): the prompt's chunk sums through RCCL, loaded at run time; rccl_ holds the library and the communicators (null: the host exchange)
     std::shared_ptr<void> rccl_;
@@ -396,6 +404,7 @@ private:
     // read ~20% faster than at 1024 for ~1.1 GiB more a card; Q4 at 262k makes room with FNX_EXPERT_RAM_GIB) and its jobs
     int pf_c_ = 4096, pf_jobs_ = 0;
     void prefill_alloc();
+    void prefill_alloc_lora(int max_rank);
     // the prompt path's two stages for the experts in RAM: their size follows where the experts are, so they are
     // allocated once that is final (Engine::Engine, after the arena's sizing has placed any more of them in RAM)
     size_t pf_stage_bytes(int c) const;
@@ -423,8 +432,8 @@ private:
     // pieces of a layer, for the main layers and the draft layer
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T) const;
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
-    void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);
+                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, int layer_idx = -1);
+    void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int layer_idx = -1);
 #if FNX_27B
     // the 27B's window (s27_engine.cu): the layers and head over T rows, one sequence's or a batched window's (lanes),
     // with the recurrent core each kind runs

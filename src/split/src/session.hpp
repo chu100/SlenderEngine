@@ -81,6 +81,7 @@ struct CachedConv {
     std::vector<std::shared_ptr<Engine::SeqState>> ckpts;
     size_t len = 0;   // its tokens
     long used = 0;    // last use, for eviction
+    uint64_t lora_digest = 0;   // active LoRA digest when cached (0 when no LoRA)
 };
 // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
 // another

@@ -3150,7 +3150,7 @@ void gdn_recover_ssm_commit_all(float* const* S_arr, const float* corr_all, cons
 }
 
 void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st) {
+                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st, float* y32) {
     if (T < 1 || T > MAXT) throw std::runtime_error("gdn_core_lanes: T out of range");
     if (!gl.S || !gl.hist || !gl.ctl) throw std::runtime_error("gdn_core_lanes: no lane rows");
     int8_t* tq;
@@ -3158,12 +3158,12 @@ void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, cons
     twin_of(yq, nv * HS, tq, td);
     k_gdn_core<1><<<dim3(nv * GDN_Q, T), GDN_THREADS, 0, (cudaStream_t) st>>>(qkvz, ab, nullptr, convw, dt, a, nw, nullptr, (block_q8_1*) yq,
                                                                               nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td,
-                                                                              nullptr, gl);
+                                                                              y32, gl);
     ck_launch("gdn_core_lanes");
 }
 
 void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st) {
+                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32) {
     if (nseg < 1 || T < 1 || nseg * T > MAXT) throw std::runtime_error("gdn_core_segs: segments out of range");
     if (!gl.S || !gl.hist || !gl.ctl || !gl.row0 || !gl.snap || !gl.hsnap) throw std::runtime_error("gdn_core_segs: no segment rows");
     cudaStream_t s = (cudaStream_t) st;
@@ -3171,7 +3171,7 @@ void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const
     float* td;
     twin_of(yq, nv * HS, tq, td);
 #define FNX_GDN(t) k_gdn_core<t><<<dim3(nv * GDN_Q, nseg), GDN_THREADS, 0, s>>>(qkvz, ab, nullptr, convw, dt, a, nw, nullptr, (block_q8_1*) yq, \
-                                                                          nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td, nullptr, gl)
+                                                                          nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td, y32, gl)
     switch (T) {
         case 1: FNX_GDN(1); break;
         case 2: FNX_GDN(2); break;
@@ -3704,5 +3704,281 @@ void add_streams(const float* h, const float* e, float* R, int T, void* st) {
     k_add_streams<<<dim3((D + 255) / 256, T), 256, 0, (cudaStream_t) st>>>(h, e, R);
     ck_launch("add_streams");
 }
+
+namespace {
+
+__global__ void __launch_bounds__(256) k_swiglu_stacked_f32(const float* __restrict__ gu, float* __restrict__ out_h, int ffs, int T) {
+    const int total = T * ffs;
+    for (int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x); idx < total; idx += static_cast<int>(gridDim.x) * 256) {
+        const int t = idx / ffs;
+        const int i = idx % ffs;
+        const float g = gu[static_cast<size_t>(t) * static_cast<size_t>(2 * ffs) + static_cast<size_t>(i)];
+        const float u = gu[static_cast<size_t>(t) * static_cast<size_t>(2 * ffs) + static_cast<size_t>(ffs + i)];
+        out_h[static_cast<size_t>(idx)] = (g / (1.0f + __expf(-g))) * u;
+    }
+}
+
+__global__ void k_topk_stride_nexp1(const float* __restrict__ logits, int* __restrict__ topi, float* __restrict__ topw) {
+    __shared__ float p[NEXP];
+    __shared__ float sh[32];
+    __shared__ int si[32];
+    const int t = static_cast<int>(blockIdx.x), e = static_cast<int>(threadIdx.x);
+    const float l = logits[static_cast<size_t>(t) * static_cast<size_t>(NEXP + 1) + static_cast<size_t>(e)];
+    const float m = block_max(l, sh);
+    const float ex = __expf(l - m);
+    const float z = block_sum(ex, sh);
+    p[e] = ex / z;
+    __syncthreads();
+    float sel_sum = 0.f;
+    for (int k = 0; k < TOPK; ++k) {
+        float v = p[e];
+        int idx = e;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        __syncthreads();
+        if ((e & 31) == 0) { sh[e >> 5] = v; si[e >> 5] = idx; }
+        __syncthreads();
+        if (e == 0) {
+            float bv = sh[0];
+            int bi = si[0];
+            for (int w = 1; w < NEXP / 32; ++w)
+                if (sh[w] > bv || (sh[w] == bv && si[w] < bi)) { bv = sh[w]; bi = si[w]; }
+            topi[t * TOPK + k] = bi;
+            topw[t * TOPK + k] = bv;
+            p[bi] = -1.0f;
+        }
+        __syncthreads();
+    }
+    if (e == 0) {
+        for (int k = 0; k < TOPK; ++k) sel_sum += topw[t * TOPK + k];
+        for (int k = 0; k < TOPK; ++k) topw[t * TOPK + k] /= sel_sum;
+    }
+}
+
+__global__ void k_jobs_zero_ctr(const int* __restrict__ topi, int T, Job* __restrict__ gu, Job* __restrict__ dn, int* __restrict__ njobs) {
+    int nj = 0;
+    for (int t = 0; t < T; ++t)
+        for (int k = 0; k < TOPK; ++k) {
+            const int e = topi[t * TOPK + k], pair = t * TOPK + k;
+            int j = 0;
+            while (j < nj && gu[j].w != e) ++j;
+            if (j == nj) { gu[j].w = e; gu[j].n = 0; dn[j].w = e; dn[j].n = 0; ++nj; }
+            gu[j].y[gu[j].n] = t;
+            gu[j].out[gu[j].n] = pair;
+            ++gu[j].n;
+            dn[j].y[dn[j].n] = pair;
+            dn[j].out[dn[j].n] = pair;
+            ++dn[j].n;
+        }
+    njobs[0] = nj;
+    njobs[1] = 0;
+}
+
+template <bool X_F16, bool SWIGLU_GU>
+__device__ __forceinline__ float read_moe_lora_x(const void* x, int row, int ldx, int in_dim, int i) {
+    if constexpr (SWIGLU_GU) {
+        const float* r = static_cast<const float*>(x) + static_cast<size_t>(row) * static_cast<size_t>(ldx);
+        const float g = r[i];
+        const float u = r[in_dim + i];
+        return (g / (1.0f + __expf(-g))) * u;
+    } else if constexpr (X_F16) {
+        return __half2float(static_cast<const __half*>(x)[static_cast<size_t>(row) * static_cast<size_t>(ldx) + static_cast<size_t>(i)]);
+    } else {
+        return static_cast<const float*>(x)[static_cast<size_t>(row) * static_cast<size_t>(ldx) + static_cast<size_t>(i)];
+    }
+}
+
+// 3D MoE LoRA over Job / BigJob lists: CUDA-graph-safe, STACK 0 / LOCAL 0 (zero local arrays).
+template <typename JobT, bool X_F16, bool SWIGLU_GU>
+__global__ void __launch_bounds__(256, 2) k_lora_moe_jobs_add(
+    const void* __restrict__ x, const JobT* __restrict__ jobs, const int* __restrict__ njobs,
+    const __half* __restrict__ A_all, const __half* __restrict__ B_T_all, const float* __restrict__ scales,
+    int in_dim, int out_dim, int rank, int n_expert,
+    float* __restrict__ y, int ldx, int ldy) {
+    const int j = static_cast<int>(blockIdx.x);
+    if (j >= njobs[0]) return;
+    const JobT* job = jobs + j;
+    const int e = job->w;
+    const int n = job->n;
+    if (n <= 0 || e < 0 || e >= n_expert) return;
+
+    const __half* A_e = A_all + static_cast<size_t>(e) * static_cast<size_t>(rank) * static_cast<size_t>(in_dim);
+    const __half* B_T_e = B_T_all + static_cast<size_t>(e) * static_cast<size_t>(rank) * static_cast<size_t>(out_dim);
+
+    __shared__ float sh_h[16][32];
+    __shared__ float sh_red[4][8];
+    __shared__ int sh_xrow[16];
+    __shared__ int sh_yrow[16];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    for (int m0 = 0; m0 < n; m0 += 16) {
+        const int nm = (n - m0) < 16 ? (n - m0) : 16;
+        if (tid < nm) {
+            sh_xrow[tid] = job->y[m0 + tid];
+            sh_yrow[tid] = job->out[m0 + tid];
+        }
+        __syncthreads();
+
+        for (int k0 = 0; k0 < rank; k0 += 32) {
+            const int nk = (rank - k0) < 32 ? (rank - k0) : 32;
+
+            // Phase A: compute sh_h[0..nm-1][0..nk-1] = scales[k] * dot(h, A_e[k]).
+            if (nm * nk <= 8) {
+                for (int m = 0; m < nm; ++m) {
+                    const int xrow = sh_xrow[m];
+                    for (int kb = 0; kb < nk; kb += 4) {
+                        const int kc = (nk - kb) < 4 ? (nk - kb) : 4;
+                        const __half* ab = A_e + static_cast<size_t>(k0 + kb) * static_cast<size_t>(in_dim);
+                        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+                        for (int i = tid; i < in_dim; i += 256) {
+                            const float xv = read_moe_lora_x<X_F16, SWIGLU_GU>(x, xrow, ldx, in_dim, i);
+                            r0 = fmaf(xv, __half2float(ab[i]), r0);
+                            if (kc > 1) r1 = fmaf(xv, __half2float(ab[static_cast<size_t>(in_dim) + i]), r1);
+                            if (kc > 2) r2 = fmaf(xv, __half2float(ab[static_cast<size_t>(2 * in_dim) + i]), r2);
+                            if (kc > 3) r3 = fmaf(xv, __half2float(ab[static_cast<size_t>(3 * in_dim) + i]), r3);
+                        }
+                        r0 = wsum(r0);
+                        if (kc > 1) r1 = wsum(r1);
+                        if (kc > 2) r2 = wsum(r2);
+                        if (kc > 3) r3 = wsum(r3);
+                        if (lane == 0) {
+                            sh_red[0][warp] = r0;
+                            if (kc > 1) sh_red[1][warp] = r1;
+                            if (kc > 2) sh_red[2][warp] = r2;
+                            if (kc > 3) sh_red[3][warp] = r3;
+                        }
+                        __syncthreads();
+                        if (warp == 0 && lane < kc) {
+                            const float sum = sh_red[lane][0] + sh_red[lane][1] + sh_red[lane][2] + sh_red[lane][3] +
+                                              sh_red[lane][4] + sh_red[lane][5] + sh_red[lane][6] + sh_red[lane][7];
+                            sh_h[m][kb + lane] = sum * scales[k0 + kb + lane];
+                        }
+                        __syncthreads();
+                    }
+                }
+            } else {
+                const int m_chunks = (nm + 3) >> 2;
+                const int n_tasks = m_chunks * nk;
+                for (int task = warp; task < n_tasks; task += 8) {
+                    const int kl = task % nk;
+                    const int mb = (task / nk) * 4;
+                    const int mc = (nm - mb) < 4 ? (nm - mb) : 4;
+                    const __half* ak = A_e + static_cast<size_t>(k0 + kl) * static_cast<size_t>(in_dim);
+                    const float sc = scales[k0 + kl];
+                    const int xr0 = sh_xrow[mb + 0];
+                    const int xr1 = mc > 1 ? sh_xrow[mb + 1] : xr0;
+                    const int xr2 = mc > 2 ? sh_xrow[mb + 2] : xr0;
+                    const int xr3 = mc > 3 ? sh_xrow[mb + 3] : xr0;
+                    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+                    for (int i = lane; i < in_dim; i += 32) {
+                        const float av = __half2float(ak[i]);
+                        r0 = fmaf(read_moe_lora_x<X_F16, SWIGLU_GU>(x, xr0, ldx, in_dim, i), av, r0);
+                        if (mc > 1) r1 = fmaf(read_moe_lora_x<X_F16, SWIGLU_GU>(x, xr1, ldx, in_dim, i), av, r1);
+                        if (mc > 2) r2 = fmaf(read_moe_lora_x<X_F16, SWIGLU_GU>(x, xr2, ldx, in_dim, i), av, r2);
+                        if (mc > 3) r3 = fmaf(read_moe_lora_x<X_F16, SWIGLU_GU>(x, xr3, ldx, in_dim, i), av, r3);
+                    }
+                    r0 = wsum(r0);
+                    if (mc > 1) r1 = wsum(r1);
+                    if (mc > 2) r2 = wsum(r2);
+                    if (mc > 3) r3 = wsum(r3);
+                    if (lane == 0) {
+                        sh_h[mb + 0][kl] = r0 * sc;
+                        if (mc > 1) sh_h[mb + 1][kl] = r1 * sc;
+                        if (mc > 2) sh_h[mb + 2][kl] = r2 * sc;
+                        if (mc > 3) sh_h[mb + 3][kl] = r3 * sc;
+                    }
+                }
+                __syncthreads();
+            }
+
+            // Phase B: read B_T_e[k, o] once per up to 8 rows and accumulate into y.
+            for (int o = tid; o < out_dim; o += 256) {
+                for (int mb = 0; mb < nm; mb += 8) {
+                    const int mc = (nm - mb) < 8 ? (nm - mb) : 8;
+                    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                    float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
+                    for (int kl = 0; kl < nk; ++kl) {
+                        const float bv = __half2float(B_T_e[static_cast<size_t>(k0 + kl) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)]);
+                        c0 = fmaf(sh_h[mb + 0][kl], bv, c0);
+                        if (mc > 1) c1 = fmaf(sh_h[mb + 1][kl], bv, c1);
+                        if (mc > 2) c2 = fmaf(sh_h[mb + 2][kl], bv, c2);
+                        if (mc > 3) c3 = fmaf(sh_h[mb + 3][kl], bv, c3);
+                        if (mc > 4) c4 = fmaf(sh_h[mb + 4][kl], bv, c4);
+                        if (mc > 5) c5 = fmaf(sh_h[mb + 5][kl], bv, c5);
+                        if (mc > 6) c6 = fmaf(sh_h[mb + 6][kl], bv, c6);
+                        if (mc > 7) c7 = fmaf(sh_h[mb + 7][kl], bv, c7);
+                    }
+                    y[static_cast<size_t>(sh_yrow[mb + 0]) * static_cast<size_t>(ldy) + static_cast<size_t>(o)] += c0;
+                    if (mc > 1) y[static_cast<size_t>(sh_yrow[mb + 1]) * static_cast<size_t>(ldy) + static_cast<size_t>(o)] += c1;
+                    if (mc > 2) y[static_cast<size_t>(sh_yrow[mb + 2]) * static_cast<size_t>(ldy) + static_cast<size_t>(o)] += c2;
+                    if (mc > 3) y[static_cast<size_t>(sh_yrow[mb + 3]) * static_cast<size_t>(ldy) + static_cast<size_t>(o)] += c3;
+                    if (mc > 4) y[static_cast<size_t>(sh_yrow[mb + 4]) * static_cast<size_t>(ldy) + static_cast<size_t>(o)] += c4;
+                    if (mc > 5) y[static_cast<size_t>(sh_yrow[mb + 5]) * static_cast<size_t>(ldy) + static_cast<size_t>(o)] += c5;
+                    if (mc > 6) y[static_cast<size_t>(sh_yrow[mb + 6]) * static_cast<size_t>(ldy) + static_cast<size_t>(o)] += c6;
+                    if (mc > 7) y[static_cast<size_t>(sh_yrow[mb + 7]) * static_cast<size_t>(ldy) + static_cast<size_t>(o)] += c7;
+                }
+            }
+            if (k0 + 32 < rank || m0 + 16 < n) __syncthreads();
+        }
+    }
+}
+
+}  // namespace
+
+void swiglu_stacked_f32(const float* gu, float* out_h, int ffs, int T, void* st) {
+    if (T <= 0 || ffs <= 0) return;
+    const int total = T * ffs;
+    const unsigned blocks = static_cast<unsigned>((std::min)((total + 255) / 256, 4096));
+    k_swiglu_stacked_f32<<<blocks, 256, 0, (cudaStream_t) st>>>(gu, out_h, ffs, T);
+    ck_launch("swiglu_stacked_f32");
+}
+
+void route_from_logits(const float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_down, int* njobs, void* st) {
+    k_topk_stride_nexp1<<<T, NEXP, 0, (cudaStream_t) st>>>(logits, topi, topw);
+    k_jobs_zero_ctr<<<1, 1, 0, (cudaStream_t) st>>>(topi, T, jobs_gu, jobs_down, njobs);
+    ck_launch("route_from_logits");
+}
+
+template <typename JobT>
+void lora_moe_jobs_add(const void* x, bool x_is_f16, bool apply_swiglu_from_gu,
+                       const JobT* jobs, const int* njobs, int njobs_cap,
+                       const void* d_a, const void* d_b_t, const float* d_scales,
+                       int in_dim, int out_dim, int rank, int n_expert,
+                       float* y, int ldx, int ldy, void* st) {
+    if (njobs_cap <= 0 || rank <= 0 || in_dim <= 0 || out_dim <= 0 || n_expert <= 0 ||
+        !x || !jobs || !njobs || !d_a || !d_b_t || !d_scales || !y) {
+        return;
+    }
+    const int sx = ldx > 0 ? ldx : (apply_swiglu_from_gu ? (2 * in_dim) : in_dim);
+    const int sy = ldy > 0 ? ldy : out_dim;
+    cudaStream_t s = static_cast<cudaStream_t>(st);
+    const auto* a16 = static_cast<const __half*>(d_a);
+    const auto* bt16 = static_cast<const __half*>(d_b_t);
+    if (apply_swiglu_from_gu) {
+        k_lora_moe_jobs_add<JobT, false, true><<<static_cast<unsigned>(njobs_cap), 256, 0, s>>>(
+            x, jobs, njobs, a16, bt16, d_scales, in_dim, out_dim, rank, n_expert, y, sx, sy);
+    } else if (x_is_f16) {
+        k_lora_moe_jobs_add<JobT, true, false><<<static_cast<unsigned>(njobs_cap), 256, 0, s>>>(
+            x, jobs, njobs, a16, bt16, d_scales, in_dim, out_dim, rank, n_expert, y, sx, sy);
+    } else {
+        k_lora_moe_jobs_add<JobT, false, false><<<static_cast<unsigned>(njobs_cap), 256, 0, s>>>(
+            x, jobs, njobs, a16, bt16, d_scales, in_dim, out_dim, rank, n_expert, y, sx, sy);
+    }
+    ck_launch("lora_moe_jobs_add");
+}
+
+template void lora_moe_jobs_add<Job>(const void*, bool, bool, const Job*, const int*, int,
+                                     const void*, const void*, const float*, int, int, int, int,
+                                     float*, int, int, void*);
+template void lora_moe_jobs_add<BigJob>(const void*, bool, bool, const BigJob*, const int*, int,
+                                        const void*, const void*, const float*, int, int, int, int,
+                                        float*, int, int, void*);
 }  // namespace fnx
 #endif

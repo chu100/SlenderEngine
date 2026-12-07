@@ -44,6 +44,8 @@ struct CardBuf {
     float *gu, *part;
     float* sh_gu;                     // the shared expert: [T][gate | up]
     void* sh_hq;                      // its h as q8_1
+    float* lora_h = nullptr;          // [MAXT][max_rank] FP32 LoRA scratch (allocated only when LoRA attached)
+    float* lora_y32 = nullptr;        // [MAXT][max(nv*HS, ffs)] FP32 GDN/shexp output for LoRA (allocated only when LoRA attached)
     float *ple_emb, *ple_key, *ple_val;
     float* head_logits;
     void* head_screen_scr = nullptr;  // shared 2-bit Q8S screen Stage1->Stage2 scratch (ncols <= 8)

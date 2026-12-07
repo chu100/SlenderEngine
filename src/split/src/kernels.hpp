@@ -118,11 +118,11 @@ struct GdnLanes {
 };
 // gdn_core over those rows at once (qkvz, ab and yq rows by window row; no cut-back snapshots: one row per lane)
 void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st);
+                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st, float* y32 = nullptr);
 // gdn_core over nseg segments of T rows each (gl with row0, snap and hsnap): each segment's rows chain through its lane's
 // state as a window of T rows on that lane alone, its snapshots written for a cut-back
 void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st);
+                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32 = nullptr);
 // the same over a prompt chunk of C rows (y32 only, no snapshots): ctl is the chunk's (position, tag) list, its ng groups
 // of MAXT rows from ctl[2]; xc (C rows of ch), sq (C x nv x 4) and chw (gdn_prompt_work_floats: the sub-chunk path's
 // state-free parts, FNX_PF_GDN_CHUNK) are scratch
@@ -339,6 +339,20 @@ void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njo
               bool pre_hq = false);
 // T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as q8_1 rows of ffs (the shared expert)
 void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
+// T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as fp32 rows of ffs (shared expert down LoRA)
+void swiglu_stacked_f32(const float* gu, float* out_h, int ffs, int T, void* st);
+// Re-route top-TOPK experts from logits [T][NEXP + 1] (after router LoRA) and rebuild Job lists (leaves njobs[1] = 0).
+void route_from_logits(const float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_down, int* njobs, void* st);
+// 3D MoE LoRA over Job / BigJob lists (CUDA-graph-safe, 0 spills):
+//   - apply_swiglu_from_gu == true: reads FP32 [gate | up] from x (ldx = 2*in_dim), computes silu(gate)*up in registers.
+//   - x_is_f16 == true: reads FP16 activations from x (e.g. prefill p.xh / p.h16).
+//   - Adds B_T[e, r, out_dim] * (scales[r] * dot(h, A[e, r, in_dim])) into y[job.out[m] * ldy + 0..out_dim-1].
+template <typename JobT>
+void lora_moe_jobs_add(const void* x, bool x_is_f16, bool apply_swiglu_from_gu,
+                       const JobT* jobs, const int* njobs, int njobs_cap,
+                       const void* d_a, const void* d_b_t, const float* d_scales,
+                       int in_dim, int out_dim, int rank, int n_expert,
+                       float* y, int ldx, int ldy, void* st);
 // the weighted sum of the expert rows, read by the ring in place of x when part is not null
 struct RingMoe {
     const float* part = nullptr;
