@@ -1038,38 +1038,32 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(StateT* 
         for (int r = 0; r < RPG; ++r) gdn_state_store<StateT>(&base[r * row_stride], s[r]);
     }
 }
-// y = oc * rsqrt(mean(oc^2) + eps) * gamma * sigmoid(z) per head and token: gdn_step_norm_multi_kernel's tail with its
-// code shape (S x RG threads; rg 0 holds oc, the other row groups contribute 0 to wsum), reading oc from y
+// y = oc * rsqrt(mean(oc^2) + eps) * gamma * sigmoid(z) per head and token: 128 threads (4 warps of 32 cols)
+// preserving the exact 4-warp __shfl_xor_sync butterfly + wsum[0..3] reduction order of gdn_step_norm_multi_kernel.
 template<bool Q>
-__global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
-                                                             float eps, float* __restrict__ y, int h_v, int T,
-                                                             const int32_t* __restrict__ n_keep, int t_out_begin,
-                                                             GdnQ81* __restrict__ xq) {
-    __shared__ float wsum[S * RG / 32];
-    const int head = blockIdx.x, t = blockIdx.y + t_out_begin, col = threadIdx.x, rg = threadIdx.y;
-    const int tid = rg * S + col;
+__global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
+                                                         float eps, float* __restrict__ y, int h_v, int T,
+                                                         const int32_t* __restrict__ n_keep, int t_out_begin,
+                                                         GdnQ81* __restrict__ xq) {
+    __shared__ float wsum[S / 32];
+    const int head = blockIdx.x, t = blockIdx.y + t_out_begin, col = threadIdx.x;
     const int n = n_keep ? *n_keep : T;
     if (t >= n) return;
     const int value_dim = S * h_v;
-    float oc = 0.0f, sq_part = 0.0f;
-    if (rg == 0) {
-        oc = y[(size_t) t * value_dim + head * S + col];
-        sq_part = oc * oc;
-    }
+    const float oc = y[(size_t) t * value_dim + head * S + col];
+    float sq_part = oc * oc;
     for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
-    if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+    if ((col & 31) == 0) wsum[col >> 5] = sq_part;
     __syncthreads();
-    if (rg == 0) {
-        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-        const float scale = rsqrtf(ss / (float) S + eps);
-        const float zz = z[(size_t) t * value_dim + head * S + col];
-        if constexpr (Q) {
-            const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
-            y[(size_t) t * value_dim + head * S + col] = yv;
-            gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
-        } else {
-            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
-        }
+    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    const float scale = rsqrtf(ss / (float) S + eps);
+    const float zz = z[(size_t) t * value_dim + head * S + col];
+    if constexpr (Q) {
+        const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+        y[(size_t) t * value_dim + head * S + col] = yv;
+        gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+    } else {
+        y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
     }
 }
 
@@ -1896,12 +1890,12 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream,
                        bool state_bf16) {
-    // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here
+    // Batched multi-layer commit (gdn_step_commit_layers_kernel uses the exact 0-ULP gdn_step_commit_body recurrence
+    // as gdn_state_replay_kernel, so it runs under STRATA_GDN_SPLIT=1 too; keep COMMIT_SPLIT=0 and DBG_GDN=1 as opt-outs).
     static const bool per_layer = [] {
-        const char* sp = std::getenv("STRATA_GDN_SPLIT");
         const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
         const char* dbg = std::getenv("STRATA_DBG_GDN");
-        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+        return (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
     }();
     // n_max: the window's rows (kVerifyLongT with --lookup-max-t; both kernels loop over the kept rows, no per-row arrays)
     if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyLongT || n_keep == nullptr ||
@@ -2084,8 +2078,8 @@ void gdn_step_norm_multi_t(float* state, const float* h, int conv_channels, cons
                     reinterpret_cast<StateT*>(state), h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep,
                     t_out_begin, nullptr);
             const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
-            if (xq) gdn_out_norm_kernel<true><<<ng, dim3(S, RG), 0, cs>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
-            else gdn_out_norm_kernel<false><<<ng, dim3(S, RG), 0, cs>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
+            if (xq) gdn_out_norm_kernel<true><<<ng, dim3(S, 1), 0, cs>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
+            else gdn_out_norm_kernel<false><<<ng, dim3(S, 1), 0, cs>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
         }
         check("gdn_step_norm_multi (split)");
         return;

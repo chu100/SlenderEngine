@@ -444,7 +444,8 @@ public:
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
-    bool capture(int T, std::string& err);
+    bool capture(int T, std::string& err, bool force_full_logits = false);
+    bool want_samp_graph(int T, bool measure) const;
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
@@ -537,9 +538,9 @@ private:
     /// single-request window, `keep_t` > 0) the least-recently-used graphs of other window sizes (ties: largest first,
     /// #3702): a freed size is captured again when it is next used.
     bool instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key, const char* what,
-                              std::string& err, int keep_t = -1, unsigned long long flags = 0);
+                              std::string& err, int keep_t = -1, unsigned long long flags = 0, bool keep_samp = false);
     /// Free the least-recently-used window graph other than `keep_t` (and the prelaunched one); `evicted`: there was one.
-    bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
+    bool evict_window_graph(int keep_t, bool& evicted, std::string& err, bool keep_samp = false);
     bool no_window_eviction_ = false;   ///< capture_all wants every size at once: it must not free one to capture another
     // STRATA_GRAPH_PRIO (record_window / capture): the captured tails of the priority streams at their joins and the
     // main stream's tails at their forks, so that a capture that dropped the stream priorities can be repaired per
@@ -623,6 +624,7 @@ private:
     uint32_t* hdrop_d_ = nullptr;
     bool handoff_failed(std::string& err) const;   ///< the bounded hand-off wait timed out in the last window
     int prelaunched_ = 0;                ///< prelaunch ran for a window of this size: run skips staging + launch
+    bool prelaunched_samp_ = false;      ///< ... and launched exec_samp_ (full logits) rather than exec_ / exec_nr_
     /// The overlapped split: stage this window's inputs and launch its graph now (the graph waits on the hand-off
     /// flag); `run` then only serves the host side.  Called on a helper thread while the previous stage runs.
     bool prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
@@ -685,10 +687,14 @@ private:
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
-    bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    cudaGraphExec_t exec_samp_[2][strata::kernels::kVerifyLongT + 1] = {}; // lazy full-logits variant for sampled requests when bit-plane greedy head is active
+    bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {},
+         launched_samp_[2][strata::kernels::kVerifyLongT + 1] = {};        ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     uint64_t graph_last_used_[2][strata::kernels::kVerifyLongT + 1] = {};
     uint64_t graph_last_used_nr_[2][strata::kernels::kVerifyLongT + 1] = {};
+    uint64_t graph_last_used_samp_[2][strata::kernels::kVerifyLongT + 1] = {};
     uint64_t graph_use_tick_ = 0;
+    bool rec_force_full_logits_ = false;   ///< record_window: bypass 2-stage bit-plane greedy head and compute full logits in one pass
     bool sampler_warmed_ = false;   ///< split_scratch allocated on cs_ (safe to queue sample_tokens ahead of doorbell sync)
     int sel_long_ = 0;
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the

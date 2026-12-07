@@ -1175,6 +1175,9 @@ Verifier::~Verifier() {
     for (auto& row : exec_nr_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
+    for (auto& row : exec_samp_)
+        for (auto& e : row)
+            if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -1373,6 +1376,9 @@ bool Verifier::has_captured_graphs() const {
         for (cudaGraphExec_t e : row)
             if (e != nullptr) return true;
     for (const auto& row : exec_nr_)
+        for (cudaGraphExec_t e : row)
+            if (e != nullptr) return true;
+    for (const auto& row : exec_samp_)
         for (cudaGraphExec_t e : row)
             if (e != nullptr) return true;
     return !exec_bm_.empty() || !save_bm_.empty();
@@ -3163,7 +3169,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             qsa_share_selection_tail(sel_ + (size_t) first * cap_, step_ + first * kStepCount, len, cap_, ns);
 #endif
                         if (resolve_kv)
-                            qsa_kv_resolve(sx, *g_, sel_ + (size_t) first * cap_, step_ + first * kStepCount, len, cap_, ns);
+                            qsa_kv_resolve(sx, *g_, sel_ + (size_t) first * cap_, step_ + first * kStepCount, len, cap_, ns, len >= 2);
                     }
                 };
                 if (rows_ok) {
@@ -3286,7 +3292,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 11, grp);
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
+                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs, mtp_share);
                 stamp(l, 12, grp);
                 if (qbr) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);
@@ -4012,16 +4018,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
       constexpr int kHeadChunkT = kVerifyMaxT < kFusedGrWideT ? kVerifyMaxT : kFusedGrWideT;
       // Queue 11B (Item D2-wire): 2-stage 0-ULP exact Q8_0 bit-plane greedy head inside captured non-batch
-      // graphs and all-greedy batch graphs (sampled batch graphs use single-pass full-logits q80_bp_mmvq_inplace).
+      // graphs and all-greedy batch graphs (sampled non-batch graphs use exec_samp_ with rec_force_full_logits_,
+      // and sampled batch graphs use single-pass full-logits q80_bp_mmvq_inplace).
       const bool use_bp_head =
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-          verify_bp_head_on() && head_ != nullptr && head_->loaded() && head_->bitplane_ready() &&
+          !rec_force_full_logits_ && verify_bp_head_on() && head_ != nullptr && head_->loaded() && head_->bitplane_ready() &&
           (!batch_rec_ || batch_bp_rec_) && T >= 1 && T <= strata::kernels::kQ80BpMaxCols && tap_file_ == nullptr &&
           strata::kernels::q80_bp_supported((int) N, T);
 #else
           false;
 #endif
-      if (!batch_rec_) bp_head_used_[T] = use_bp_head;
+      if (!batch_rec_ && !rec_force_full_logits_) bp_head_used_[T] = use_bp_head;
       for (int h0 = 0; h0 < T; h0 += kHeadChunkT) {
         const int HT = std::min(T - h0, kHeadChunkT);   // this chunk's columns: h0 .. h0 + HT
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
@@ -4273,9 +4280,26 @@ void Verifier::refresh_ar() {
     }
 }
 
-bool Verifier::capture(int T, std::string& err) {
+bool Verifier::want_samp_graph(int T, bool measure) const {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    return !ar_off_ && !batch_rec_ && g_ != nullptr && le_ >= g_->n_layers &&
+           head_ != nullptr && head_->loaded() && head_->bitplane_ready() && verify_bp_head_on() &&
+           head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || measure) &&
+           T >= 1 && T <= strata::kernels::kQ80BpMaxCols && tap_file_ == nullptr &&
+           strata::kernels::q80_bp_supported((int) g_->n_embd, T);
+#else
+    (void) T;
+    (void) measure;
+    return false;
+#endif
+}
+
+bool Verifier::capture(int T, std::string& err, bool force_full_logits) {
     const auto cap_t0 = std::chrono::steady_clock::now();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
+    cudaGraphExec_t& exec_t = force_full_logits
+        ? exec_samp_[sel_long_][T]
+        : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
     if (exec_t != nullptr) return true;
     if (commit_pending_) {
         commit_pending_ = false;
@@ -4285,7 +4309,8 @@ bool Verifier::capture(int T, std::string& err) {
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
-            std::fprintf(stderr, "strata verify: capturing the %d-token window (%zu MiB of VRAM free)\n", T, free_b >> 20);
+            std::fprintf(stderr, "strata verify: capturing the %d-token window%s (%zu MiB of VRAM free)\n", T,
+                         force_full_logits ? " (sampled)" : "", free_b >> 20);
         else
             (void) cudaGetLastError();
     }
@@ -4300,6 +4325,12 @@ bool Verifier::capture(int T, std::string& err) {
     prio_forks_.clear();
     prio_tails_.clear();
 #endif
+    struct FullLogitsGuard {
+        bool& flag;
+        bool prev;
+        FullLogitsGuard(bool& f, bool v) : flag(f), prev(f) { flag = v; }
+        ~FullLogitsGuard() { flag = prev; }
+    } full_logits_guard(rec_force_full_logits_, force_full_logits);
     std::string rerr;
     const bool ok = record_window(T, cs_, rerr);
     cudaGraph_t graph = nullptr;
@@ -4430,13 +4461,14 @@ bool Verifier::capture(int T, std::string& err) {
         std::fprintf(stderr, "strata tdr-probe: the %d-token window graph has %zu nodes, %zu of them kernels\n", T, nn, nk);
     }
 #endif
-    const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
+    const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags, force_full_logits);
     cudaGraphDestroy(graph);
     if (!made) return false;
-    (ar_off_ ? graph_last_used_nr_ : graph_last_used_)[sel_long_][T] = ++graph_use_tick_;
+    (force_full_logits ? graph_last_used_samp_ : (ar_off_ ? graph_last_used_nr_ : graph_last_used_))[sel_long_][T] = ++graph_use_tick_;
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
-    std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,
+    std::fprintf(stderr, "strata verify: captured the %d-token window%s (upload %s, sync %s) in %.1f ms\n", T,
+                 force_full_logits ? " (sampled)" : "",
                  cudaGetErrorString(ue), cudaGetErrorString(us),
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count());
     // The upload only warms the graph; the first launch does it otherwise. A failed one (out of memory on a full card)
@@ -4780,8 +4812,10 @@ bool Verifier::chain_overlap() const {
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     prelaunched_ = 0;
+    prelaunched_samp_ = false;
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
-    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];   // #871: the variant the previous stage refreshed
+    const bool use_samp = want_samp_graph(T, spec_measure_);
+    cudaGraphExec_t exec_t = use_samp ? exec_samp_[sel_long_][T] : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);   // #871: the variant the previous stage refreshed
     if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
@@ -4801,9 +4835,10 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
-    (ar_off_ ? graph_last_used_nr_ : graph_last_used_)[sel_long_][T] = ++graph_use_tick_;
+    (use_samp ? graph_last_used_samp_ : (ar_off_ ? graph_last_used_nr_ : graph_last_used_))[sel_long_][T] = ++graph_use_tick_;
     (void) cudaStreamQuery(cs_);
     prelaunched_ = T;
+    prelaunched_samp_ = use_samp;
     return true;
 }
 
@@ -4856,12 +4891,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // the overlapped split launched this stage's window already: keep the graph variant (#871) chosen for it then,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;
+    const bool pre_samp = pre && prelaunched_samp_;
     prelaunched_ = 0;
+    prelaunched_samp_ = false;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
-    if (!capture(T, err) || !capture_commit(err)) return false;
+    const bool use_samp = pre ? pre_samp : want_samp_graph(T, measure);
+    if (!capture(T, err, use_samp) || !capture_commit(err)) return false;
     const bool chain = chain_overlap();
     if (!pre && chain) {   // capture every downstream overlapped stage up front on this thread before Stage 0 launches
         for (Verifier* cur = this; cur->chain_overlap(); cur = cur->next_) {
@@ -4869,7 +4907,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const OnDevice on_next(nx->device_);
             nx->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
             nx->sel_long_ = sel_long_;
-            if (!nx->capture(T, err) || !nx->capture_commit(err)) return false;
+            const bool nx_samp = nx->want_samp_graph(T, nx->spec_measure_);
+            if (!nx->capture(T, err, nx_samp) || !nx->capture_commit(err)) return false;
         }
     }
     VDBG("captured; staging\n");
@@ -4893,7 +4932,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
-    bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
+    bool& graph_launched = use_samp ? launched_samp_[sel_long_][T] : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T]);
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
@@ -4916,7 +4955,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     Clock::time_point probe_t0 = Clock::now();
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     bool early_sampled = false;
-    (ar_off_ ? graph_last_used_nr_ : graph_last_used_)[sel_long_][T] = ++graph_use_tick_;
+    (use_samp ? graph_last_used_samp_ : (ar_off_ ? graph_last_used_nr_ : graph_last_used_))[sel_long_][T] = ++graph_use_tick_;
     if (!pre) {
         if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -4960,7 +4999,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
-        launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
+        launch_o.emplace(use_samp ? exec_samp_[sel_long_][T] : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]), cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
         if (probe_this) {
@@ -4972,7 +5011,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
 #else
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
+        const cudaError_t le = cudaGraphLaunch(use_samp ? exec_samp_[sel_long_][T] : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]), cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
@@ -4992,7 +5031,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             !(sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT) &&
             (!sampled || sampler_warmed_);
         if (early_sample_ok) {
-            head_logits_materialized_ = !bp_head_used_[T];
+            head_logits_materialized_ = use_samp || !bp_head_used_[T];
             if (!head_logits_materialized_ && !materialize_head_logits(T, false, err)) {
                 (void) release_gpu_waits(5000);
                 return false;
@@ -5275,7 +5314,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ++windows;
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
-    if (!early_sampled) head_logits_materialized_ = !bp_head_used_[T];
+    if (!early_sampled) head_logits_materialized_ = use_samp || !bp_head_used_[T];
     if (!early_sampled && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || measure)) {
         if (!head_logits_materialized_ && !materialize_head_logits(T, false, err)) return false;
         SamplerParams sp = sampling_;
@@ -6206,24 +6245,46 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     return true;
 }
 
-bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
+bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err, bool keep_samp) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 1) return true;
-    bool have[strata::kernels::kVerifyLongT + 1] = {};
+    bool have_main[strata::kernels::kVerifyLongT + 1] = {};
+    bool have_samp[strata::kernels::kVerifyLongT + 1] = {};
     const int top = (std::min)(max_t_, (int) strata::kernels::kVerifyLongT);
-    for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
-    uint64_t* last_used = (ar_off_ ? graph_last_used_nr_ : graph_last_used_)[sel_long_];
-    const int victim = strata::core::pick_window_victim_lru(have, last_used, top, keep_t, prelaunched_);
-    if (victim == 0) return true;
+    for (int t = 1; t <= top; ++t) {
+        have_main[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
+        have_samp[t] = exec_samp_[sel_long_][t] != nullptr;
+    }
+    uint64_t* last_main = (ar_off_ ? graph_last_used_nr_ : graph_last_used_)[sel_long_];
+    uint64_t* last_samp = graph_last_used_samp_[sel_long_];
+    const int v_main = strata::core::pick_window_victim_lru(
+        have_main, last_main, top, keep_samp ? 0 : keep_t, prelaunched_samp_ ? 0 : prelaunched_);
+    const int v_samp = strata::core::pick_window_victim_lru(
+        have_samp, last_samp, top, keep_samp ? keep_t : 0, prelaunched_samp_ ? prelaunched_ : 0);
+    if (v_main == 0 && v_samp == 0) return true;
+    bool pick_samp = false;
+    int victim = v_main;
+    if (v_main == 0) {
+        pick_samp = true;
+        victim = v_samp;
+    } else if (v_samp != 0) {
+        const uint64_t u_main = last_main[v_main];
+        const uint64_t u_samp = last_samp[v_samp];
+        if (u_samp < u_main || (u_samp == u_main && v_samp >= v_main)) {
+            pick_samp = true;
+            victim = v_samp;
+        }
+    }
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before window graph eviction failed";
         return false;
     }
-    cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim];
+    cudaGraphExec_t& e = pick_samp ? exec_samp_[sel_long_][victim]
+                                   : (ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim]);
     cudaGraphExecDestroy(e);
     e = nullptr;
-    (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
-    last_used[victim] = 0;
+    (pick_samp ? launched_samp_ : (ar_off_ ? launched_nr_ : launched_))[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+    (pick_samp ? last_samp : last_main)[victim] = 0;
     evicted = true;
     return true;
 }
@@ -6325,7 +6386,7 @@ void Verifier::apply_node_priorities(cudaGraph_t graph, int T) {
 }
 
 bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key,
-                                   const char* what, std::string& err, int keep_t, unsigned long long flags) {
+                                   const char* what, std::string& err, int keep_t, unsigned long long flags, bool keep_samp) {
     // #997: every layout of active slots keeps its own graph pair (20-30 MiB each on an L40S), and with an expert cache
     // sized to the reserve the next window graph - a batch layout or a one-request window captured on first use - can
     // find no VRAM left: free the least recently used layouts until it fits (they are captured again when needed)
@@ -6360,13 +6421,15 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
             const int top = (std::min)(max_t_, (int) strata::kernels::kVerifyLongT);
             auto live_graphs = [&]() {
                 int n = 0;
-                for (int t = 1; t <= top; ++t)
+                for (int t = 1; t <= top; ++t) {
                     if ((ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr) ++n;
+                    if (exec_samp_[sel_long_][t] != nullptr) ++n;
+                }
                 return n;
             };
             int pro_freed = 0;
             for (bool evicted = true; live_graphs() >= cap && evicted;) {
-                if (!evict_window_graph(keep_t, evicted, err)) return false;
+                if (!evict_window_graph(keep_t, evicted, err, keep_samp)) return false;
                 if (evicted) ++pro_freed;
             }
             if (pro_freed > 0)
@@ -6379,7 +6442,7 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
         constexpr size_t kWddmGraphHeadroom = 256ull << 20;
         int wddm_freed = 0;
         for (bool evicted = true; strata::core::device_free_bytes() < kWddmGraphHeadroom && evicted;) {
-            if (!evict_window_graph(keep_t, evicted, err)) return false;
+            if (!evict_window_graph(keep_t, evicted, err, keep_samp)) return false;
             if (evicted) ++wddm_freed;
         }
         if (wddm_freed > 0)
@@ -6406,7 +6469,7 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     int freed_sizes = 0;
     for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted && keep_t > 0;) {
         (void) cudaGetLastError();
-        if (!evict_window_graph(keep_t, evicted, err)) return false;
+        if (!evict_window_graph(keep_t, evicted, err, keep_samp)) return false;
         if (evicted) {
             ++freed_sizes;
             ie = cudaGraphInstantiate(&got, graph, flags);

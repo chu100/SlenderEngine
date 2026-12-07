@@ -14131,28 +14131,51 @@ int main(int argc, char** argv) {
             for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048, df2_block_in);
         };
 #endif
-        if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
-            std::string why_not;
-            df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
+        std::string df2_why_not;
+        bool df2_on_last = false;
+        bool df2_chain = false;
+        if (use_df2) {   // DFlash2 in the serve loop: bind before bit-plane head repacking, prepare after
+            df2.set_max_drafts((o.mtp_max_t > 0 ? (std::min)(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
             df2_offer_head();
             // where the drafter's weights come from: the last stage's card by default (its head rows and embedding path), as the MTP's
-            const bool df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
-            const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
-            if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
-            else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
-            else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1) ||
-                     !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
-                     !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not)
-                                 : sp.reserve_taps(df2.tap_layers(),
-                                                   low_vram_profile && o.prefill_chunk > 0
-                                                       ? (std::min)((int64_t) 2048, o.prefill_chunk)
-                                                       : (int64_t) 2048,
-                                                   g.n_embd, why_not, df2_block_in))) {
-                if (why_not.empty()) why_not = "the drafter could not be set up";
+            df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
+            df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
+            if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) df2_why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
+            else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) df2_why_not = "the verifier keeps no taps here";
+            else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), df2_why_not, df2_first ? last_st->dev : -1)) {
+                if (df2_why_not.empty()) df2_why_not = "the drafter could not be set up";
             }
-            if (!why_not.empty()) {
+        }
+#endif
+        // Item D2-inplace-wire: zero-extra-VRAM Q8_0 bit-plane LM head repacking, strictly AFTER mtp.bind() & df2.bind()
+        // and BEFORE df2.prepare() / slot_df2->prepare() / slot_mtp->prepare_chain() so initial graph captures see the
+        // final bit-plane layout with no Round-1 recapture stall.
+        if (bitplane_inplace_wanted()) {
+            strata::core::NativeHead& bp_head = (multi_gpu && last_st != nullptr) ? last_st->head : native_head;
+            if (bp_head.loaded() && bp_head.type() == 8 && !bp_head.bitplane_ready() && !bp_head.on_host()) {
+                const strata::core::OnDevice on_bp(multi_gpu && last_st != nullptr ? last_st->dev : primary_device);
+                std::string bp_err;
+                if (!bp_head.enable_bitplane_inplace(bp_err)) {
+                    std::fprintf(stderr, "strata serve: Q8_0 bit-plane inplace skipped (%s); keeping standard head\n",
+                                 bp_err.c_str());
+                }
+            }
+        }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2) {
+            if (df2_why_not.empty() &&
+                (!df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), df2_why_not) ||
+                 !(multi_gpu ? df2_stage_prompt_taps_reserve(df2_why_not)
+                             : sp.reserve_taps(df2.tap_layers(),
+                                               low_vram_profile && o.prefill_chunk > 0
+                                                   ? (std::min)((int64_t) 2048, o.prefill_chunk)
+                                                   : (int64_t) 2048,
+                                               g.n_embd, df2_why_not, df2_block_in)))) {
+                if (df2_why_not.empty()) df2_why_not = "the drafter could not be set up";
+            }
+            if (!df2_why_not.empty()) {
                 std::fprintf(stderr, "strata serve: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring 0.25 GiB, "
-                                     "a draft head 0.2 GiB, 0.1 GiB of prompt staging); --vram-reserve-mib 1900 keeps it. The MTP drafts instead.\n", why_not.c_str());
+                                     "a draft head 0.2 GiB, 0.1 GiB of prompt staging); --vram-reserve-mib 1900 keeps it. The MTP drafts instead.\n", df2_why_not.c_str());
                 if (df2_solo) {   // --draft-fallback none: there is no MTP to draft instead
                     std::fprintf(stderr, "strata serve: --draft-fallback none: no MTP is loaded, so the start ends here\n");
                     return 1;
@@ -14212,18 +14235,6 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
-                }
-            }
-        }
-        // Item D2-inplace-wire: zero-extra-VRAM Q8_0 bit-plane LM head repacking, strictly AFTER mtp.bind() & df2.bind().
-        if (bitplane_inplace_wanted()) {
-            strata::core::NativeHead& bp_head = (multi_gpu && last_st != nullptr) ? last_st->head : native_head;
-            if (bp_head.loaded() && bp_head.type() == 8 && !bp_head.bitplane_ready() && !bp_head.on_host()) {
-                const strata::core::OnDevice on_bp(multi_gpu && last_st != nullptr ? last_st->dev : primary_device);
-                std::string bp_err;
-                if (!bp_head.enable_bitplane_inplace(bp_err)) {
-                    std::fprintf(stderr, "strata serve: Q8_0 bit-plane inplace skipped (%s); keeping standard head\n",
-                                 bp_err.c_str());
                 }
             }
         }
@@ -24275,7 +24286,19 @@ int main(int argc, char** argv) {
                 df2.note_context_tokens(prompt32.data(), (int) prompt32.size());
             }
         }
-        if (use_df2) df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
+#endif
+        // Item D2-inplace-wire: zero-extra-VRAM Q8_0 bit-plane LM head repacking, strictly AFTER mtp.bind() & df2.bind()
+        // and BEFORE df2.prepare() so DFlash2's initial graph capture sees the final bit-plane layout (no Round-1 recapture).
+        if (bitplane_inplace_wanted() && native_head.loaded() && native_head.type() == 8 &&
+            !native_head.bitplane_ready() && !native_head.on_host()) {
+            std::string bp_err;
+            if (!native_head.enable_bitplane_inplace(bp_err)) {
+                std::fprintf(stderr, "strata generate: Q8_0 bit-plane inplace skipped (%s); keeping standard head\n",
+                             bp_err.c_str());
+            }
+        }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2) df2.set_max_drafts((o.mtp_max_t > 0 ? (std::min)(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
         if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
@@ -24290,15 +24313,6 @@ int main(int argc, char** argv) {
             return 1;
         }
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
-        // Item D2-inplace-wire: zero-extra-VRAM Q8_0 bit-plane LM head repacking, strictly AFTER mtp.bind() & df2.bind().
-        if (bitplane_inplace_wanted() && native_head.loaded() && native_head.type() == 8 &&
-            !native_head.bitplane_ready() && !native_head.on_host()) {
-            std::string bp_err;
-            if (!native_head.enable_bitplane_inplace(bp_err)) {
-                std::fprintf(stderr, "strata generate: Q8_0 bit-plane inplace skipped (%s); keeping standard head\n",
-                             bp_err.c_str());
-            }
-        }
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)

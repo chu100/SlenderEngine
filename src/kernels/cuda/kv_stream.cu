@@ -86,8 +86,27 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
+__device__ __forceinline__ void resolve_probe_block(const KvStreamMap& m, int b, int epoch, int n, int& lookups,
+                                                    int* s_nmiss) {
+    ++lookups;
+    const int sl = m.page_table[b];
+    if (sl >= 0) {
+        m.slot_stamp[sl] = epoch;
+        m.slot_ref[sl] = 1;
+    } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+        const int idx = atomicAdd(s_nmiss, 1);
+        if (idx < n) {
+            m.miss_block[idx] = b;
+        } else {
+            atomicExch(&m.page_table[b], -1);
+            m.ctl[3] = 1;
+        }
+    }
+}
+
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
-                                                     const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+                                                     const int32_t* __restrict__ steps, int n_q, int cap, int page_size,
+                                                     bool mtp_share) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
@@ -96,25 +115,34 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
     const int n = (int) m.n_slots;
     int lookups = 0;
-    for (int q = 0; q < n_q; ++q) {
-        const int width = steps[q * kStepCount + kStepWidth];
-        const int32_t* qi = ids + (long long) q * cap;
-        for (int i = threadIdx.x; i < width; i += RT) {
-            const int b = qi[i] / page_size;
-            if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
-            ++lookups;
-            const int sl = m.page_table[b];
-            if (sl >= 0) {
-                m.slot_stamp[sl] = epoch;
-                m.slot_ref[sl] = 1;
-            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                const int idx = atomicAdd(&s_nmiss, 1);
-                if (idx < n) {
-                    m.miss_block[idx] = b;
-                } else {
-                    atomicExch(&m.page_table[b], -1);
-                    m.ctl[3] = 1;
-                }
+    if (mtp_share && n_q > 1) {
+        // Under qsa_share_selection_tail, rows 1..n_q-1 copy from row 0 and append at most n_q-1 new causal
+        // positions at the tail. Pass 1 scans row 0; Pass 2 scans only the tail [max(0, w_last - n_q), w_last)
+        // of row n_q-1, covering the exact union of referenced blocks across rows 0..n_q-1 in both short- and
+        // long-context regimes.
+        const int w0 = steps[kStepWidth];
+        for (int i = threadIdx.x; i < w0; i += RT) {
+            const int b = ids[i] / page_size;
+            if (i > 0 && ids[i - 1] / page_size == b) continue;
+            resolve_probe_block(m, b, epoch, n, lookups, &s_nmiss);
+        }
+        const int q_last = n_q - 1;
+        const int w_last = steps[q_last * kStepCount + kStepWidth];
+        const int start = w_last > n_q ? (w_last - n_q) : 0;
+        const int32_t* ql = ids + (long long) q_last * cap;
+        for (int i = start + threadIdx.x; i < w_last; i += RT) {
+            const int b = ql[i] / page_size;
+            if (i > start && ql[i - 1] / page_size == b) continue;
+            resolve_probe_block(m, b, epoch, n, lookups, &s_nmiss);
+        }
+    } else {
+        for (int q = 0; q < n_q; ++q) {
+            const int width = steps[q * kStepCount + kStepWidth];
+            const int32_t* qi = ids + (long long) q * cap;
+            for (int i = threadIdx.x; i < width; i += RT) {
+                const int b = qi[i] / page_size;
+                if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+                resolve_probe_block(m, b, epoch, n, lookups, &s_nmiss);
             }
         }
     }
@@ -225,7 +253,7 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
-                       void* stream) {
+                       void* stream, bool mtp_share) {
     if (n_q <= 0) return;
     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         std::fprintf(stderr, "kv_stream: a block's scale run must be a multiple of 16 bytes\n");
@@ -239,10 +267,17 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size,
+                                                        mtp_share);
     check("resolve");
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
+}
+
+void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                       const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                       void* stream) {
+    kv_stream_resolve(m, slots, host, fmt, ids, steps, n_q, cap, s, stream, false);
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {

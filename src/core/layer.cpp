@@ -1403,14 +1403,28 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 }
 
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
-                    int64_t cap, void* stream) {
+                    int64_t cap, void* stream, bool mtp_share) {
     if (st.kv_mode == 3) {
         // SharedKvPool reserves and syncs the fixed-address device subpage table on the host before graph launch / prefill.
         return;
     }
     if (st.kv_mode != 1) return;
+#if !defined(STRATA_GPU_METAL)
+    if (mtp_share) {
+        strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
+                                           qsa_shapes(g), stream, true);
+        return;
+    }
+#else
+    (void) mtp_share;
+#endif
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
+}
+
+void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
+                    int64_t cap, void* stream) {
+    qsa_kv_resolve(st, g, ids, steps, n_q, cap, stream, false);
 }
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);    uint64_t n = 0;    n += (uint64_t) q8k_bytes(g.n_embd);    n += (uint64_t) (g.n_embd / 32) * 34;
