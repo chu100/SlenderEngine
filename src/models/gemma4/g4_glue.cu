@@ -24,7 +24,7 @@ namespace strata::models::gemma4::gpu {
     do {                                                                                                               \
         cudaError_t e_ = (x);                                                                                          \
         if (e_ != cudaSuccess) {                                                                                       \
-            std::fprintf(stderr, "g4: %s failed: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__);       \
+            std::fprintf(stderr, "slenderengine: %s failed: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__);       \
             std::exit(1);                                                                                              \
         }                                                                                                              \
     } while (0)
@@ -258,7 +258,7 @@ void embed_row(const W& w, int tok, float scale, float* out) {
     case 30: k_row<30><<<4, 128>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
     case 1: k_row<1><<<4, 128>>>(w.d, w.row_bytes, tok, w.n_in, scale, out); break;
     case T_Q8_0_BP422: k_row_bp422<<<(unsigned) ((w.n_in + 255) / 256), 256>>>(w.d, w.n_in, w.n_out, tok, scale, out); break;
-    default: std::fprintf(stderr, "g4: token_embd type %d has no row reader\n", w.type); std::exit(1);
+    default: std::fprintf(stderr, "slenderengine: token_embd type %d has no row reader\n", w.type); std::exit(1);
     }
     G4CK(cudaGetLastError());
 }
@@ -270,7 +270,7 @@ void gemv(const W& w, const float* x, float* y, const int* ids, int n_sel, size_
     if (quant && act_q8) {
         const int n = w.n_in, sel = x_stride ? n_sel : 1;
         if ((size_t) n * (size_t) sel > act_cap) {
-            std::fprintf(stderr, "g4: activation scratch too small (%zu x %d > %zu)\n", (size_t) n, sel, act_cap);
+            std::fprintf(stderr, "slenderengine: activation scratch too small (%zu x %d > %zu)\n", (size_t) n, sel, act_cap);
             std::exit(1);
         }
         k_act_q8<<<dim3((n / 32 + kThreads / 32 - 1) / (kThreads / 32), sel), kThreads>>>(x, x_stride, n, act_buf);
@@ -287,7 +287,7 @@ void gemv(const W& w, const float* x, float* y, const int* ids, int n_sel, size_
     case 12: k_gemv<12><<<grid, kThreads>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
     case 14: k_gemv<14><<<grid, kThreads>>>(w.d, w.row_bytes, eb, ids, w.n_in, x, x_stride, y, w.n_out); break;
     default:
-        std::fprintf(stderr, "g4: no GEMV for ggml type %d\n", w.type);
+        std::fprintf(stderr, "slenderengine: no GEMV for ggml type %d\n", w.type);
         std::exit(1);
     }
     G4CK(cudaGetLastError());

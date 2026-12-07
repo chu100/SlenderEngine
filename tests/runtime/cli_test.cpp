@@ -25,6 +25,8 @@
 
 #include "strata/runtime/cli.hpp"
 
+#include "strata/platform/test_temp.hpp"
+
 namespace {
 
 int checks = 0;
@@ -50,15 +52,7 @@ struct Line {
 };
 
 std::string write_temp(const std::string& name, const std::string& text) {
-    std::error_code ec;
-    std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
-    if (ec) dir = std::filesystem::current_path(ec);
-#if defined(_WIN32)
-    const long long pid = (long long) _getpid();
-#else
-    const long long pid = (long long) getpid();
-#endif
-    const std::string path = (dir / (std::to_string(pid) + "_" + name)).string();
+    const std::string path = (strata::test_util::temp_root() / (strata::test_util::unique_tag() + "_" + name)).string();
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     f.write(text.data(), (std::streamsize) text.size());
     return path;
@@ -72,6 +66,7 @@ int parse(std::initializer_list<const char*> parts, strata::runtime::EngineOpts&
 }  // namespace
 
 int main() {
+    try {
     using strata::runtime::context_from_args;
 
     // ---- MR-7c: --max-context / --ctx, both spellings, wherever it sits on the line
@@ -299,5 +294,9 @@ int main() {
 
     std::fprintf(stderr, "runtime cli: %d checks passed\n", checks);
     return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "runtime_cli_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }
 

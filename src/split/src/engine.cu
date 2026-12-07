@@ -464,10 +464,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                                  ")");
     if (rc.S) {
         rope_ = yarn_rope(m_.rope_base, rc.orig, rc.S, NROT);
-        std::fprintf(stderr, "fnx: rope scaling YaRN x%.4f%s: n_ctx_orig %lld, pairs %.0f..%.0f of %d blended, mscale %.4f\n", rc.S,
+        std::fprintf(stderr, "slenderengine: rope scaling YaRN x%.4f%s: n_ctx_orig %lld, pairs %.0f..%.0f of %d blended, mscale %.4f\n", rc.S,
                      rc.from_model ? " (the model's own)" : "", rc.orig, rope_.c_low, rope_.c_high, NROT / 2, rope_.mscale);
         if (!rc.from_model && max_ctx <= m_.ctx_train)
-            std::fprintf(stderr, "fnx: note: context %d is within the trained %d: the scaling changes every position's rotary "
+            std::fprintf(stderr, "slenderengine: note: context %d is within the trained %d: the scaling changes every position's rotary "
                          "and no length needs it\n", max_ctx, m_.ctx_train);
     }
     attn_i8_set_default(m_.g.iq_experts());   // the int8 prompt attention: on for the IQ3_S-type files, off for the others
@@ -536,7 +536,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             rows = pick.rows;
             pf_pass_pick_ = pick.pass;
             if (pick.rows != 8192 || pick.pass != 4)
-                std::fprintf(stderr, "fnx: prompt path: %d rows, %d chunks a pass (the cards hold %zu MiB free after the weights, the K/V pool %zu MiB)\n", pick.rows, pick.pass,
+                std::fprintf(stderr, "slenderengine: prompt path: %d rows, %d chunks a pass (the cards hold %zu MiB free after the weights, the K/V pool %zu MiB)\n", pick.rows, pick.pass,
                              free_min >> 20, kv_max >> 20);
         }
 #endif
@@ -560,10 +560,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         std::vector<int> devs;
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
         const PeerDecision pd = peer_decide(env_raw("FNX_PEER"), PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
-        if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
+        if (!pd.line.empty()) std::fprintf(stderr, "slenderengine: %s\n", pd.line.c_str());
         peer_on = pd.use;
         peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
-        if (peer_on) std::fprintf(stderr, "fnx: peer push: %s%s pushed into the peers' memory\n", peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
+        if (peer_on) std::fprintf(stderr, "slenderengine: peer push: %s%s pushed into the peers' memory\n", peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
         {   // RCCL for the prompt sums: constant RCCL_DEFAULT_ON (off until the screens say otherwise), FNX_PF_RCCL=0/1 overrides
             const RcclDecision rd = rccl_decide(env_raw("FNX_PF_RCCL"), peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
                 std::shared_ptr<RcclState> st;
@@ -571,12 +571,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 rccl_ = st;
                 return true;
             });
-            if (!rd.line.empty()) std::fprintf(stderr, "fnx: %s\n", rd.line.c_str());
+            if (!rd.line.empty()) std::fprintf(stderr, "slenderengine: %s\n", rd.line.c_str());
             rccl_on_ = rd.use;
         }
         // the prompt chunk sums through the peers' device memory (needs the peer push; RCCL, when it is in use, does the sums instead): FNX_PF_PEER=0 keeps the host exchange
         pf_peer_ = peer_on && !rccl_on_ && env_int("FNX_PF_PEER", 1) != 0;
-        if (pf_peer_) std::fprintf(stderr, "fnx: peer push: the prompt chunk sums are pushed into the peers' device memory\n");
+        if (pf_peer_) std::fprintf(stderr, "slenderengine: peer push: the prompt chunk sums are pushed into the peers' device memory\n");
     }
     // Non-throwing fine-grained peer mailbox allocator: if any card fails allocation, gracefully fall back
     // to mapped host-staged exchange (hxalloc) across all cards instead of crashing or hanging.
@@ -600,14 +600,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
         const PeerDecision pd = peer_decide(env_raw("FNX_PEER"), true,
                                             [&](std::string& why) { return strata::kernels::strata_cuda_peer_enable_and_probe(devs, why); });
-        if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
+        if (!pd.line.empty()) std::fprintf(stderr, "slenderengine: %s\n", pd.line.c_str());
         peer_on = pd.use;
         peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
         if (peer_on)
-            std::fprintf(stderr, "fnx: peer push (CUDA PLX P2P): %s%s pushed into the peers' memory\n",
+            std::fprintf(stderr, "slenderengine: peer push (CUDA PLX P2P): %s%s pushed into the peers' memory\n",
                          peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
         pf_peer_ = peer_on && env_int("FNX_PF_PEER", 1) != 0;
-        if (pf_peer_) std::fprintf(stderr, "fnx: peer push (CUDA PLX P2P): the prompt chunk sums are pushed into the peers' device memory\n");
+        if (pf_peer_) std::fprintf(stderr, "slenderengine: peer push (CUDA PLX P2P): the prompt chunk sums are pushed into the peers' device memory\n");
     }
     auto try_pxalloc = [&](size_t bytes) -> void* {
         void* p = strata::kernels::strata_cuda_peer_alloc(bytes);
@@ -621,7 +621,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     };
 #else
     if (const char* p = env_raw("FNX_PEER"); p != nullptr && std::strcmp(p, "0") != 0)
-        std::fprintf(stderr, "fnx: FNX_PEER requested on HOSTRING build: falling back cleanly to page-locked host-staged exchange "
+        std::fprintf(stderr, "slenderengine: FNX_PEER requested on HOSTRING build: falling back cleanly to page-locked host-staged exchange "
                              "(use strata::kernels::P2pAllReduceContext for CUDA PLX P2P)\n");
 #endif
     recover_ssm_ = env_int("FNX_RECOVER_SSM", FNX_QWEN4 ? 1 : 0) != 0;
@@ -653,7 +653,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->inj_f = dalloc<float>(MAXT * HC);
         b->hcs = dalloc<float>(hc_scratch_floats(MAXT));
         if (const int g = hc_prepare(b->hcs); g < hc_blocks())
-            std::fprintf(stderr, "fnx: card %d: %d SMs: the hc read runs its %d blocks of work on %d\n", c, g, hc_blocks(), g);
+            std::fprintf(stderr, "slenderengine: card %d: %d SMs: the hc read runs its %d blocks of work on %d\n", c, g, hc_blocks(), g);
         if (env_raw("FNX_HC_BAR_WRAP")) {
             const long long n = env_int("FNX_HC_BAR_WRAP", 0);
             if (n <= 0 || n > 0xffffffffLL) throw std::runtime_error("FNX_HC_BAR_WRAP: want a barrier count > 0, got " + std::to_string(n));
@@ -749,12 +749,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 b->snap_block = nullptr;
                 b->snap_block_bytes = 0;
                 if (c == 0)
-                    std::fprintf(stderr, "fnx: RecoverSSM: %.2f MiB/card scratch (skipped %.1f MiB snap_block)\n", rec_mib, snap_mib);
+                    std::fprintf(stderr, "slenderengine: RecoverSSM: %.2f MiB/card scratch (skipped %.1f MiB snap_block)\n", rec_mib, snap_mib);
             } else {
                 b->snap_block = dalloc<float>(snap_floats * n_rec);
                 b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
                 if (c == 0)
-                    std::fprintf(stderr, "fnx: RecoverSSM: active (%.2f MiB/card scratch, zero-snap T>1 verify)\n", rec_mib);
+                    std::fprintf(stderr, "slenderengine: RecoverSSM: active (%.2f MiB/card scratch, zero-snap T>1 verify)\n", rec_mib);
             }
         } else {
             b->snap_block = dalloc<float>(snap_floats * n_rec);
@@ -808,7 +808,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
 #if FNX_HIP || (defined(FNX_CUDA_PEER) && FNX_CUDA_PEER)
     if (peer_on && !peer_alloc_ok) {
-        std::fprintf(stderr, "fnx: peer mailbox allocation failed on at least one card: falling back to host-staged exchange for all %d cards\n", NCARD);
+        std::fprintf(stderr, "slenderengine: peer mailbox allocation failed on at least one card: falling back to host-staged exchange for all %d cards\n", NCARD);
         peer_on = false;
         pf_peer_ = false;
         for (int c = 0; c < NCARD; ++c) {
@@ -820,7 +820,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
     if (!peer_on)
-        std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
+        std::fprintf(stderr, "slenderengine: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
                              "no peer probe, IOMMU and BAR1 checks skipped\n");
     for (int c = 0; c < NCARD; ++c) {
         cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
@@ -843,7 +843,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         cb_[c]->att_ring.peer = onehop && peer_on && (peer_parts & 2) != 0;
     }
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
-        std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
+        std::fprintf(stderr, "slenderengine: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
     // the prompt path's buffers now, so the arena below is sized from what is left after them
     prefill_alloc();
     // FNX_ARENA: the pool's own pages are those, or as many as every card's free VRAM holds beside the arena pool's
@@ -880,7 +880,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             if (!more) break;
             if (round == 8) throw std::runtime_error("FNX_ARENA: VRAM still short after placing the experts again 8 times");
             // two 32 GB cards are short by design; on three or more the experts fit unless something else holds VRAM
-            std::fprintf(stderr, "fnx: VRAM short by %zu MiB on a card%s: %d more of the coldest experts to RAM\n", short_mib,
+            std::fprintf(stderr, "slenderengine: VRAM short by %zu MiB on a card%s: %d more of the coldest experts to RAM\n", short_mib,
                          NCARD >= 3 ? " (another process on it?)" : "", more);
             m.free_experts();
             m.ram_extra += more;
@@ -936,7 +936,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             arena_fill(c, b->st);
             size_t fr = 0, tot = 0;
             ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-            std::fprintf(stderr, "fnx: arena: card %d: %zu MiB free after its arena\n", c, fr >> 20);
+            std::fprintf(stderr, "slenderengine: arena: card %d: %zu MiB free after its arena\n", c, fr >> 20);
         } else {
             b->n_pages = n_pages;
             b->pool = dalloc<uint16_t>((size_t) b->n_pages * eng_kvp_page(c));
@@ -980,14 +980,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                           (double) ec.n[p] * ec.slot_bytes[p] / (1ull << 30));
             per += buf;
         }
-        std::fprintf(stderr, "fnx: arena: the K/V pool's own %d pages (%d positions), up to %d (%d positions) by lending the slots of %s\n",
+        std::fprintf(stderr, "slenderengine: arena: the K/V pool's own %d pages (%d positions), up to %d (%d positions) by lending the slots of %s\n",
                      arena_base_, arena_base_ * KVP_POS, arena_cap_, arena_cap_ * KVP_POS, per.c_str());
     }
     if (qsa_kv_hshard()) {
-        std::fprintf(stderr, "fnx: QSA KV+Q head sharding active (TP%d: %d KV head + %d Q heads/card, 0 attention P2P merges)\n",
+        std::fprintf(stderr, "slenderengine: QSA KV+Q head sharding active (TP%d: %d KV head + %d Q heads/card, 0 attention P2P merges)\n",
                      NCARD, m.cards[0].nkv, m.cards[0].nq);
     } else if (qsa_hshard()) {
-        std::fprintf(stderr, "fnx: QSA Q-head sharding active (FNX_QSA_HSHARD=1: %d Q heads/card, replicated KV, 0 attention P2P merges)\n",
+        std::fprintf(stderr, "slenderengine: QSA Q-head sharding active (FNX_QSA_HSHARD=1: %d Q heads/card, replicated KV, 0 attention P2P merges)\n",
                      m.cards[0].nq);
     }
     if (env_raw("FNX_RING_TAG_START")) {
@@ -1010,7 +1010,7 @@ void Engine::clear_rings() {
         if (!pf_.empty()) pf_clear_ring(c);
     }
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
-    std::fprintf(stderr, "fnx: ring tags reached %u: the rings' buffers cleared, tags start again\n", tag_max_);
+    std::fprintf(stderr, "slenderengine: ring tags reached %u: the rings' buffers cleared, tags start again\n", tag_max_);
     tag_max_ = 1;
 }
 
@@ -1170,7 +1170,7 @@ void Engine::arena_set(int w) {
         per += (c ? " / " : "") + std::to_string(now[(size_t) c]);
         gib = std::max(gib, (double) now[(size_t) c] * ec.slot_bytes[ec.arena_pool] / (1ull << 30));
     }
-    std::fprintf(stderr, "fnx: arena: K/V pool %d -> %d pages (own %d, at most %d); slots lent %s (up to %.2f GiB of a card's experts in RAM), in %.1f ms\n",
+    std::fprintf(stderr, "slenderengine: arena: K/V pool %d -> %d pages (own %d, at most %d); slots lent %s (up to %.2f GiB of a card's experts in RAM), in %.1f ms\n",
                  old, w, arena_base_, arena_cap_, per.c_str(), gib,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
@@ -1307,7 +1307,7 @@ int Engine::add_lane() {
     if (start < 0 && arena_w_ + n <= arena_cap_) {
         start = arena_w_;
         arena_set(arena_w_ + n);
-        std::fprintf(stderr, "fnx: arena: lane %zu's block at pages %d..%d, lent for good (no run of %d free pages below)\n", lanes_.size(),
+        std::fprintf(stderr, "slenderengine: arena: lane %zu's block at pages %d..%d, lent for good (no run of %d free pages below)\n", lanes_.size(),
                      start, start + n - 1, n);
     }
     if (start < 0) throw std::runtime_error("add_lane: no run of " + std::to_string(n) + " free pages in the K/V pool");
@@ -1510,7 +1510,7 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
                         }
                         break;
                     default:
-                        throw std::runtime_error("fnx: unsupported PLE table type " + std::to_string(pt.type));
+                        throw std::runtime_error("slenderengine: unsupported PLE table type " + std::to_string(pt.type));
                 }
             }
         }
@@ -2018,7 +2018,7 @@ void Engine::df2_attach(df2::Bridge& br) {
         const int tap_l = block_in ? (req + 1) : req;
         df2_slot_[(size_t) tap_l] = (int) i;
     }
-    std::fprintf(stderr, "fnx: dflash2 tap style: %s (target layers", block_in ? "block-input" : "output");
+    std::fprintf(stderr, "slenderengine: dflash2 tap style: %s (target layers", block_in ? "block-input" : "output");
     for (int req : br.tap_layers()) std::fprintf(stderr, " %d", req);
     std::fprintf(stderr, " -> tapped");
     for (int req : br.tap_layers()) std::fprintf(stderr, " %d", block_in ? (req + 1) : req);

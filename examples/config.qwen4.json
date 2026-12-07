@@ -3,7 +3,7 @@
   "//usage": "slenderengine --config examples/config.qwen4.json --pack path/to/pack --native path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --mtp path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
   "//sizing": "Defaults below (max-context=32768, batch=12, kv=int8, expert-cache=auto) target 16 GB+ GPUs. On 12 GB GPUs, lower batch to 4-8 (or max-context to 16384 / kv to q4_0) to leave headroom for the VRAM expert cache.",
   "//ple": "NVMe/SSD Engram tables stream with --ple-io direct by default (pass --ple-io mmap or --ple-io ram on the CLI to override).",
-  "//vision": "Multimodal image reading uses strata-vision with mmproj-F16.gguf (preferred over mmproj-BF16.gguf on RTX 40/50 GPUs with --gpu --flash-attn on) via serve/server.py.",
+  "//vision": "Multimodal image reading uses the built-in in-process CUDA vision encoder with --mmproj (auto-discovers sibling mmproj-F16.gguf / mmproj-BF16.gguf; 0 MiB VRAM at rest).",
 
   "pack": "models/Qwen4-35B-A3B-Q8_0/pack",
   "native": "models/Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",

@@ -106,7 +106,7 @@ Gguf::Gguf(const std::string& first, OpenMode mode) {
             const std::string p = m[1].str() + num + m[3].str() + m[4].str() + m[5].str();
             if (mode == OpenMode::AllowMissingPle && i == n && n >= 2 && access(p.c_str(), R_OK) != 0) {
                 std::fprintf(stderr,
-                             "fnx: GGUF split %s not found; assuming it only holds "
+                             "slenderengine: GGUF split %s not found; assuming it only holds "
                              "per_layer_token_embd.weight (supplied via --ple-gguf)\n",
                              p.c_str());
                 continue;

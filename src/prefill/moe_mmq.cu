@@ -450,7 +450,7 @@ bool fits(int t, int64_t w_rows) {
             static bool said[GGML_TYPE_COUNT] = {};
             if (t >= 0 && t < GGML_TYPE_COUNT && !said[t]) {
                 said[t] = true;
-                std::fprintf(stderr, "strata: prompt kernels: llama.cpp's MMQ has no tile for %s (%lld rows) on GPU %d "
+                std::fprintf(stderr, "slenderengine: prompt kernels: llama.cpp's MMQ has no tile for %s (%lld rows) on GPU %d "
                                      "(cc %d, %zu bytes of shared memory per block): that product takes the non-MMQ path "
                                      "(#420)\n", type_label((int) t), (long long) w_rows, id, cc, smpbo);
             }
@@ -711,7 +711,7 @@ int direct_mode() {
             const int m = std::atoi(v);
             if (m != 1 && m != 2) return 0;
             if (!tab_built()) {
-                std::fprintf(stderr, "strata: STRATA_MMQ_DIRECT=%d is ignored: this build has no pointer-table MMQ "
+                std::fprintf(stderr, "slenderengine: STRATA_MMQ_DIRECT=%d is ignored: this build has no pointer-table MMQ "
                                      "(CUDA with STRATA_MMQ_TAB only)\n", m);
                 return 0;
             }

@@ -18,6 +18,8 @@
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/direct_file.hpp"
 
+#include "strata/platform/test_temp.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -235,7 +237,8 @@ void client(ng::PleReader& rd, const Spec& s, const Picker& pk, const std::strin
 }
 
 bool run_config(const std::string& dir, const Spec& s, const Config& c, double seconds, uint32_t seed) {
-    const std::string path = dir + "/ple_stress_" + std::to_string(s.rb) + "_" + std::to_string(s.header) + ".bin";
+    const std::string path = dir + "/ple_stress_" + std::to_string(s.rb) + "_" + std::to_string(s.header) + "_" +
+                             std::to_string(strata::test_util::current_pid()) + ".bin";
     std::mt19937 rng(seed);
     Picker pk(s, rng);
     ng::PleReader rd;
@@ -287,7 +290,7 @@ bool run_config(const std::string& dir, const Spec& s, const Config& c, double s
 /// After a failed read the reader must keep failing (collect returns false) and must not hang.
 void error_does_not_hang(const std::string& dir) {
     const Spec s{"error", 90, 192, 20000, 0};
-    const std::string path = dir + "/ple_stress_error.bin";
+    const std::string path = dir + "/ple_stress_error_" + strata::test_util::unique_tag() + ".bin";
     if (!make_table(path, s)) { CHECK(false, "cannot write %s", path.c_str()); return; }
     for (bool threaded : {true, false}) {
         if (!make_table(path, s)) { CHECK(false, "cannot rewrite %s", path.c_str()); return; }
@@ -321,7 +324,8 @@ void error_does_not_hang(const std::string& dir) {
         CHECK((r & 2) == 0 && (r & 4) == 0, "a ticket after the failure succeeded (mask %d, %s reader)", r, threaded ? "thread" : "caller");
         rd.close();
     }
-    std::filesystem::remove(path);
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
     std::printf("  error path: a failed read fails the next tickets too, none hangs\n");
 }
 #endif
@@ -393,7 +397,7 @@ void big_offsets(const std::string& dir) {
         fill_row(r, RB, b.data());
         pieces.emplace_back(HEADER + (uint64_t) r * RB, std::move(b));
     }
-    const std::string path = dir + "/ple_stress_big.bin";
+    const std::string path = dir + "/ple_stress_big_" + strata::test_util::unique_tag() + ".bin";
     if (!make_sparse(path, size, pieces)) {
         std::fprintf(stderr, "  big table: cannot create the sparse file here, skipped\n");
         return;
@@ -430,7 +434,8 @@ void big_offsets(const std::string& dir) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string dir = std::filesystem::temp_directory_path().string();
+    try {
+    std::string dir = strata::test_util::temp_root().string();
     double seconds = 0.3;
     bool big = false, only_error = false;
     for (int i = 1; i < argc; ++i) {
@@ -443,14 +448,15 @@ int main(int argc, char** argv) {
     }
     // a file system without direct reads (tmpfs on an older kernel): say so and skip
     {
-        const std::string probe = dir + "/ple_stress_probe.bin";
+        const std::string probe = dir + "/ple_stress_probe_" + strata::test_util::unique_tag() + ".bin";
         const Spec s{"probe", 90, 192, 1000, 0};
         if (!make_table(probe, s)) { std::fprintf(stderr, "cannot write in %s\n", dir.c_str()); return 2; }
         ng::PleReader rd;
         std::string err;
         const bool ok = rd.open(probe, s.header, s.n_rows, 4, 0, err, true, s.rb);
         rd.close();
-        std::filesystem::remove(probe);
+        std::error_code rm_ec;
+        std::filesystem::remove(probe, rm_ec);
         if (!ok) {
             std::printf("SKIP: direct reads are not possible in %s (%s)\n", dir.c_str(), err.c_str());
             return 77;
@@ -477,13 +483,15 @@ int main(int argc, char** argv) {
     uint32_t seed = 1;
     for (const Spec& s : specs) {
         if (only_error) break;
-        const std::string path = dir + "/ple_stress_" + std::to_string(s.rb) + "_" + std::to_string(s.header) + ".bin";
+        const std::string path = dir + "/ple_stress_" + std::to_string(s.rb) + "_" + std::to_string(s.header) + "_" +
+                             std::to_string(strata::test_util::current_pid()) + ".bin";
         if (!make_table(path, s)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
         for (const Config& c : cfgs) {
             if (!run_config(dir, s, c, seconds, ++seed)) return 2;
             if (g_fail.load() > 0) break;
         }
-        std::filesystem::remove(path);
+        std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
         if (g_fail.load() > 0) break;
     }
 #if !defined(_WIN32)
@@ -492,4 +500,8 @@ int main(int argc, char** argv) {
     if (big && g_fail.load() == 0) big_offsets(dir);
     std::printf("ple_reader stress: %s\n", g_fail.load() ? "FAILED" : "OK");
     return g_fail.load() ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ple_reader_stress_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

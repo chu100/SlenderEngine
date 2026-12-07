@@ -24,7 +24,7 @@ namespace strata::models::gemma4::gpu {
     do {                                                                                                               \
         cudaError_t e_ = (x);                                                                                          \
         if (e_ != cudaSuccess) {                                                                                       \
-            std::fprintf(stderr, "g4: fast: %s failed: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__); \
+            std::fprintf(stderr, "slenderengine: fast: %s failed: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__); \
             std::exit(1);                                                                                              \
         }                                                                                                              \
     } while (0)
@@ -467,7 +467,7 @@ void launch_fp32_gemv(int type, const void* w0, const void* w1, size_t row_bytes
     case T_Q6_K: k_fp32_gemv_q6_k<Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     case T_BF16: k_fp32_gemv_bf16<Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     default:
-        std::fprintf(stderr, "g4: fp32_gemv: unsupported ggml type %d\n", type);
+        std::fprintf(stderr, "slenderengine: fp32_gemv: unsupported ggml type %d\n", type);
         std::exit(1);
     }
     FCK(cudaGetLastError());
@@ -1006,7 +1006,7 @@ void launch_fp32_gemm_small_nt(int type, const uint8_t* p0, const uint8_t* p1, s
     case T_Q6_K: k_fp32_gemm_small_q6_k<NT, Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     case T_BF16: k_fp32_gemm_small_bf16<NT, Pair, FuseGeGLU><<<grid, block, 0, s>>>(p0, p1, row_bytes, x, y0, y1, n_in, n_out); break;
     default:
-        std::fprintf(stderr, "g4: fp32_gemm_small: unsupported ggml type %d\n", type);
+        std::fprintf(stderr, "slenderengine: fp32_gemm_small: unsupported ggml type %d\n", type);
         std::exit(1);
     }
     FCK(cudaGetLastError());
@@ -1032,7 +1032,7 @@ void launch_fp32_gemm_small(int type, const void* w0, const void* w1, size_t row
     case 7: launch_fp32_gemm_small_nt<7, Pair, FuseGeGLU>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
     case 8: launch_fp32_gemm_small_nt<8, Pair, FuseGeGLU>(type, p0, p1, row_bytes, x, y0, y1, n_in, n_out, s); break;
     default:
-        std::fprintf(stderr, "g4: fp32_gemm_small: unsupported T=%d (max %d)\n", T, kMaxVerify);
+        std::fprintf(stderr, "slenderengine: fp32_gemm_small: unsupported T=%d (max %d)\n", T, kMaxVerify);
         std::exit(1);
     }
 }
@@ -1900,7 +1900,7 @@ void embed_row_dev(const W& w, const G4StepArgs* d_args, float scale, float* out
     case T_BF16: k_embed_row_dev<T_BF16><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_args, w.n_in, scale, out); break;
     case T_Q8_0_BP422: k_embed_row_dev_bp422<<<grid, 256, 0, s>>>(w.d, w.n_in, w.n_out, d_args, scale, out); break;
     default:
-        std::fprintf(stderr, "g4: embed_row_dev: unsupported ggml type %d\n", w.type);
+        std::fprintf(stderr, "slenderengine: embed_row_dev: unsupported ggml type %d\n", w.type);
         std::exit(1);
     }
     FCK(cudaGetLastError());
@@ -2665,7 +2665,7 @@ void embed_rows_small(const W& w, const int32_t* d_toks, int T, float scale, flo
     case T_BF16: k_embed_rows_small<T_BF16><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_toks, w.n_in, scale, out); break;
     case T_Q8_0_BP422: k_embed_rows_small_bp422<<<grid, 256, 0, s>>>(w.d, w.n_in, w.n_out, d_toks, scale, out); break;
     default:
-        std::fprintf(stderr, "g4: embed_rows_small: unsupported ggml type %d\n", w.type);
+        std::fprintf(stderr, "slenderengine: embed_rows_small: unsupported ggml type %d\n", w.type);
         std::exit(1);
     }
     FCK(cudaGetLastError());
@@ -2743,7 +2743,7 @@ void route_and_plan_batch(const float* logits, const float* down_scale, const ui
         return;
     }
     if (T > kMaxVerify) {
-        std::fprintf(stderr, "g4: route_and_plan_batch: T=%d > kMaxVerify=%d\n", T, kMaxVerify);
+        std::fprintf(stderr, "slenderengine: route_and_plan_batch: T=%d > kMaxVerify=%d\n", T, kMaxVerify);
         std::exit(1);
     }
     k_route_and_plan_batch<<<1, (unsigned) (T * 32), 0, (cudaStream_t) stream>>>(
@@ -3143,7 +3143,7 @@ void route_plan_and_ring(const float* logits, const float* down_scale, const flo
                          int32_t* ent_dst, int32_t* ent_tok, uint64_t* eptr, float* x_dev, int32_t* ids_dev,
                          G4MoeBell* bell_dev, uint32_t* d_seq, uint32_t* d_layer_rang, void* stream) {
     if (T <= 0 || T > kMaxVerify) {
-        std::fprintf(stderr, "g4: route_plan_and_ring: invalid T=%d\n", T);
+        std::fprintf(stderr, "slenderengine: route_plan_and_ring: invalid T=%d\n", T);
         std::exit(1);
     }
     k_route_plan_and_ring<<<1, 256, 0, (cudaStream_t) stream>>>(

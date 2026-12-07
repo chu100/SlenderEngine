@@ -15,6 +15,7 @@
 // alignment), so the test needs neither gguf-py nor a shard.  The file is closed before it is removed:
 // on Windows an open mapping keeps it.
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/platform/test_temp.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -57,13 +58,14 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names, bool hea
         put<uint64_t>(b, 32 * i);    // offset from data_start
     }
     if (!header_only) b.resize((b.size() + 31) / 32 * 32 + 32 * names.size(), 0);
-    const auto path = std::filesystem::temp_directory_path() / "strata_gguf_reader_test.gguf";
+    const auto path = strata::test_util::unique_temp_path("strata_gguf_reader_test", ".gguf");
     std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
     return path;
 }
 }  // namespace
 
 int main() {
+    try {
     std::printf("gguf_reader_test\n");
     {
         const auto path = write_gguf({"blk.0.attn_q.weight", "blk.0.attn_k.weight"});
@@ -77,7 +79,8 @@ int main() {
         } catch (const std::exception& e) {
             err = e.what();
         }
-        std::filesystem::remove(path);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
         check(err.empty() && n == 2 && both, "distinct names: the file opens and find() sees both tensors");
     }
     {
@@ -88,7 +91,8 @@ int main() {
         } catch (const std::exception& e) {
             err = e.what();
         }
-        std::filesystem::remove(path);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
         check(!err.empty(), "the same name twice: refused at open");
         check(err.find("blk.0.attn_q.weight") != std::string::npos, "  the error names the tensor");
         check(err.find(path.filename().string()) != std::string::npos, "  the error names the file");
@@ -107,7 +111,8 @@ int main() {
         } catch (const std::exception& e) {
             err = e.what();
         }
-        std::filesystem::remove(path);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
         check(err.empty() && n == 0, "no tensors, ends before the aligned data start: the file opens");
         check(err.empty() && start == size, "  data_start() is the file size (nothing to read past it)");
         if (!err.empty()) std::printf("  (%s)\n", err.c_str());
@@ -120,10 +125,15 @@ int main() {
         } catch (const std::exception& e) {
             err = e.what();
         }
-        std::filesystem::remove(path);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
         check(err.find("data section starts past EOF") != std::string::npos,
               "one tensor, ends before the aligned data start: refused at open");
     }
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "gguf_reader_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

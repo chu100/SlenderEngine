@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+#include "strata/platform/test_temp.hpp"
+
 namespace fs = std::filesystem;
 using strata::core::NativeDense;
 using strata::core::WeightTable;
@@ -37,8 +39,7 @@ void check(bool ok, const std::string& what) {
 struct TempDir {
     fs::path path;
     TempDir() {
-        path = fs::temp_directory_path() /
-               ("strata-ple-key-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        path = strata::test_util::unique_temp_path("strata-ple-key-test");
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -100,6 +101,7 @@ void load(const fs::path& pack, const std::string& shard, Loaded& l) {
 }  // namespace
 
 int main() {
+    try {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("native_dense_ple_key_test: no CUDA device, skipped\n");
@@ -166,4 +168,8 @@ int main() {
 
     std::printf(g_fail ? "native_dense_ple_key_test: %d FAILED\n" : "native_dense_ple_key_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "native_dense_ple_key_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

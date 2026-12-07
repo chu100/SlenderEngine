@@ -168,6 +168,7 @@ namespace strata::core { void session_set_skip_single_token_scratch(bool skip); 
 #include <tlhelp32.h>
 #include <dbghelp.h>
 #include <io.h>
+#include <process.h>
 #else
 #include <unistd.h>
 #include <cerrno>
@@ -388,7 +389,7 @@ char g_crash_path[512] = "";
 void crash_bt_handler(int sig) {
     void* frames[48];
     const int n = backtrace(frames, 48);
-    const char msg[] = "strata: fatal signal, call stack:\n";
+    const char msg[] = "slenderengine: fatal signal, call stack:\n";
     int fd = 2;
     if (g_crash_path[0] != '\0') {
         const int f = open(g_crash_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
@@ -524,7 +525,7 @@ cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_
     static const bool kernel = [] {
         const char* e = std::getenv("STRATA_HIP_ADAPT_KERNEL_COPY");
         const bool on = e != nullptr && e[0] == '1';
-        if (on) std::fprintf(stderr, "strata: STRATA_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps copy with a kernel, not SDMA (#884)\n");
+        if (on) std::fprintf(stderr, "slenderengine: STRATA_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps copy with a kernel, not SDMA (#884)\n");
         return on;
     }();
     if (kernel && bytes % 16 == 0 && ((uintptr_t) src & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
@@ -716,7 +717,7 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.out_layer), home.cache->device_slot(slot),
                             (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.out_layer), cudaMemcpyDeviceToHost,
                             home.stream); e != cudaSuccess) {
-            std::fprintf(stderr, "strata: copy back of layer %d slot %d (device %d) failed: %s\n", (int) s.out_layer,
+            std::fprintf(stderr, "slenderengine: copy back of layer %d slot %d (device %d) failed: %s\n", (int) s.out_layer,
                          (int) slot, home.dev, cudaGetErrorString(e));
             return false;
         }
@@ -730,13 +731,13 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         for (const SwapHome& u : used) {
             const strata::core::OnDevice on(u.dev);
             if (const cudaError_t e = cudaStreamSynchronize(u.stream); e != cudaSuccess) {
-                std::fprintf(stderr, "strata: copy back sync (device %d) failed: %s\n", u.dev, cudaGetErrorString(e));
+                std::fprintf(stderr, "slenderengine: copy back sync (device %d) failed: %s\n", u.dev, cudaGetErrorString(e));
                 return false;
             }
         }
         for (const Staged& x : staged)
             if (!src.stage_exchange(x.layer, x.in, x.out, x.q, x.out_layer)) {
-                std::fprintf(stderr, "strata: stage_exchange refused layer %d in %d out_layer %d out %d\n", (int) x.layer,
+                std::fprintf(stderr, "slenderengine: stage_exchange refused layer %d in %d out_layer %d out %d\n", (int) x.layer,
                              (int) x.in, (int) x.out_layer, (int) x.out);
                 return false;
             }
@@ -1214,7 +1215,7 @@ void usage() {
                  "\n"
                  "  Note: --serve starts the headless stdin/stdout engine worker (READY / GEN protocol).\n"
                  "        For the browser Web UI & OpenAI/Anthropic HTTP API (default port 8095), run:\n"
-                 "          python3 -m serve.server --engine strata --config <server-config.json> --port 8095\n"
+                 "          python3 -m serve.server --engine slenderengine --config <server-config.json> --port 8095\n"
                  "\n"
                  "Core options:\n"
                  "  --model PATH, -m PATH  GGUF file (shard 1 for split models) or safetensors dir (alias: --native)\n"
@@ -1225,6 +1226,8 @@ void usage() {
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
                  "                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine\n"
+                 "  --tp [N]             tensor-parallel multi-GPU split across N cards (default: --gpu count or 2);\n"
+                 "                       dispatches transparently to sibling slenderengine-split[-qwen4]-N\n"
                  "  --families           print compiled model families and exit\n"
                  "  --version, -V        print engine version and exit\n"
                  "  --help-env           print canonical SLENDER_* environment variables and exit\n"
@@ -1677,7 +1680,7 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
         // anything keyed on the layer index, which is exactly what a cache profile is, would have been wrong.
         const int32_t layer_idx = (int32_t) (t->d.layers - 1);
         if (layer_idx < 0 || layer_idx >= 48) {
-            std::fprintf(stderr, "strata generate: the routing trace saw layer %d, outside 0..47\n", layer_idx);
+            std::fprintf(stderr, "slenderengine: the routing trace saw layer %d, outside 0..47\n", layer_idx);
             return;
         }
         const int32_t rec[2] = {layer_idx, (int32_t) k};
@@ -2111,7 +2114,7 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
     if (want_stacks) stall_stacks::collect();   // first: the stacks as they were when the stall was noticed
 #endif
     strata::core::Progress& p = strata::core::progress();
-    std::fprintf(f, "strata serve: stall report (engine %s): stage \"%s\" for %lld s; %llu layers served since the "
+    std::fprintf(f, "slenderengine serve: stall report (engine %s): stage \"%s\" for %lld s; %llu layers served since the "
                     "last finished step (0 = stopped, more = slow)\n", STRATA_VERSION, stage_text().c_str(),
                  (long long) ((strata::core::progress_now_ms() - p.since_ms.load()) / 1000),
                  (unsigned long long) layers_during);
@@ -2201,11 +2204,11 @@ static void uma_refuse_chunk_if_full(int64_t chunk, bool borrows, double cache_g
     if (borrows || chunk <= 16384 || spill_discrete_gpu() || std::getenv("STRATA_PF_OWN_PROBE_OFF") != nullptr) return;
     std::string why;
     if (uma_launch_probe(why)) {
-        if (std::getenv("STRATA_TRACE") != nullptr) std::fprintf(stderr, "strata trace: the launch probe passed with a %lld-token chunk\n", (long long) chunk);
+        if (std::getenv("STRATA_TRACE") != nullptr) std::fprintf(stderr, "slenderengine trace: the launch probe passed with a %lld-token chunk\n", (long long) chunk);
         return;
     }
     const int64_t next = strata::core::gfx12_chunk_step_down(chunk);
-    std::fprintf(stderr, "strata generate: a %lld-token prompt chunk does not fit beside the %.1f GiB expert cache on this GPU (%s): use --prefill auto:%lld, or a smaller --expert-cache\n",
+    std::fprintf(stderr, "slenderengine: a %lld-token prompt chunk does not fit beside the %.1f GiB expert cache on this GPU (%s): use --prefill auto:%lld, or a smaller --expert-cache\n",
                  (long long) chunk, cache_gib, why.c_str(), (long long) next);
     std::fflush(stderr);
     std::_Exit(2);
@@ -2218,14 +2221,14 @@ void mem_mark(const char* where) {
     if (env == nullptr) return;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    std::fprintf(stderr, "strata trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
+    std::fprintf(stderr, "slenderengine trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
     // STRATA_TRACE=2: also wait for the device here and name the first step after which it reports an error.  A
     // "sticky" failure (#2013: unspecified launch failure surfacing in a later, unrelated call) is then pinned to
     // the step that ran the faulting work.  Only a diagnostic: it adds a synchronisation per mark.
     if (env[0] == '2') {
         const cudaError_t sync_e = cudaDeviceSynchronize();
         const cudaError_t last_e = cudaGetLastError();
-        std::fprintf(stderr, "strata trace: device %s after %s (sync: %s, last error: %s)\n",
+        std::fprintf(stderr, "slenderengine trace: device %s after %s (sync: %s, last error: %s)\n",
                      sync_e == cudaSuccess && last_e == cudaSuccess ? "ok" : "ERROR", where, cudaGetErrorString(sync_e),
                      cudaGetErrorString(last_e));
     }
@@ -2286,7 +2289,7 @@ bool adapt_evict_sync() {
 int64_t res_check(const int32_t* d_res, const std::vector<int32_t>& host_res, std::vector<int32_t>& back,
                   int64_t n_expert, int64_t window) {
     if (cudaMemcpy(back.data(), d_res, host_res.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        std::fprintf(stderr, "strata: res check: the read-back failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+        std::fprintf(stderr, "slenderengine: res check: the read-back failed: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 0;
     }
     static int printed = 0;
@@ -2296,7 +2299,7 @@ int64_t res_check(const int32_t* d_res, const std::vector<int32_t>& host_res, st
             ++bad;
             if (printed < 20) {
                 ++printed;
-                std::fprintf(stderr, "strata: res check: window %lld layer %lld expert %lld: host %d, device %d\n",
+                std::fprintf(stderr, "slenderengine: res check: window %lld layer %lld expert %lld: host %d, device %d\n",
                              (long long) window, (long long) (i / (size_t) n_expert), (long long) (i % (size_t) n_expert),
                              (int) host_res[i], (int) back[i]);
             }
@@ -2343,7 +2346,7 @@ static void print_startup_gpu_report(const std::vector<int>& devices) {
 #else
     const uint32_t self = (uint32_t) getpid();
 #endif
-    std::fprintf(stderr, "strata generate: GPU memory right now (best effort):\n%s\n",
+    std::fprintf(stderr, "slenderengine: GPU memory right now (best effort):\n%s\n",
                  gr::format_gpu_memory_report(cards, self).c_str());
 }
 
@@ -2495,7 +2498,7 @@ ConvStateSizes conv_state_sizes(const strata::core::ModelGeometry& g, const stra
 bool checkpoint_save(ConvCheckpoint& c, const strata::core::SessionState& ss, const strata::core::ModelGeometry& g) {
     std::string error;
     if (strata::core::conversation_checkpoint_save(c, ss, g, error)) return true;
-    std::fprintf(stderr, "strata serve: checkpoint save: %s\n", error.c_str());   // the caller's ERR has no reason
+    std::fprintf(stderr, "slenderengine serve: checkpoint save: %s\n", error.c_str());   // the caller's ERR has no reason
     return false;
 }
 
@@ -2512,7 +2515,7 @@ bool checkpoint_failure_is_survivable() {
 bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionState& ss, const strata::core::ModelGeometry& g) {
     std::string error;
     if (strata::core::conversation_checkpoint_restore(c, ss, g, error)) return true;
-    std::fprintf(stderr, "strata serve: checkpoint restore: %s\n", error.c_str());
+    std::fprintf(stderr, "slenderengine serve: checkpoint restore: %s\n", error.c_str());
     return false;
 }
 
@@ -2655,7 +2658,7 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
             }
             const strata::MetaValue* hint = f.get("controlvector.model_hint");
             if (hint != nullptr && hint->s != "qwen4exp")
-                std::fprintf(stderr, "strata generate: %s was made for '%s', not qwen4exp\n", path.c_str(), hint->s.c_str());
+                std::fprintf(stderr, "slenderengine: %s was made for '%s', not qwen4exp\n", path.c_str(), hint->s.c_str());
             int found = 0;
             for (const strata::TensorInfo& t : f.tensors()) {
                 if (t.name.rfind("direction.", 0) != 0) continue;
@@ -2718,7 +2721,7 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
     summary = std::string(o.cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) +
               (single >= 0 ? ":single" + std::to_string(single) : "");
     // the line llama.cpp's patched build prints, so a log shows the same thing
-    std::fprintf(stderr, "strata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
+    std::fprintf(stderr, "slenderengine: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
                  o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
     return true;
 }
@@ -2892,7 +2895,7 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
     const cpu::ExpertLayout& lay = cpu::expert_layout();
     const cpu::CpuTopology topo = cpu::detect_cpu_topology(true, cpu::PoolAffinity::PCores);
     if (!topo.is_hybrid) {
-        std::fprintf(stderr, "strata generate: --pool-affinity measure: this CPU is not a hybrid one; the layout stays all\n");
+        std::fprintf(stderr, "slenderengine: --pool-affinity measure: this CPU is not a hybrid one; the layout stays all\n");
         return cpu::PoolAffinity::All;
     }
     constexpr int kExperts = 2, kTok = 4, kRounds = 10, kBlocks = 3;
@@ -2908,7 +2911,7 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
             blobs[(size_t) l * kExperts + (size_t) j] = b;
         }
     if (!have) {
-        std::fprintf(stderr, "strata generate: --pool-affinity measure needs a native pack with its experts in RAM; "
+        std::fprintf(stderr, "slenderengine: --pool-affinity measure needs a native pack with its experts in RAM; "
                              "the layout stays all\n");
         return cpu::PoolAffinity::All;
     }
@@ -2970,7 +2973,7 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
     std::sort(p_ms, p_ms + kBlocks);
     const double a = all_ms[kBlocks / 2], p = p_ms[kBlocks / 2];
     const bool take_p = p <= a * 1.10;
-    std::fprintf(stderr, "strata generate: --pool-affinity measure: %d experts x %d tokens per layer over %lld layers: "
+    std::fprintf(stderr, "slenderengine: --pool-affinity measure: %d experts x %d tokens per layer over %lld layers: "
                          "all (%d workers) %.2f ms, p-cores (%d workers) %.2f ms (medians of %d) -> %s\n",
                  kExperts, kTok, (long long) nl, n_workers[0], a, n_workers[1], p, kBlocks, take_p ? "p-cores" : "all");
     return take_p ? cpu::PoolAffinity::PCores : cpu::PoolAffinity::All;
@@ -3396,7 +3399,7 @@ static void prime_hw_queues() {
         // STRATA_HIP_QUEUE_PRIME still is.
         const char* cap = std::getenv("GPU_MAX_HW_QUEUES");
         if (cap != nullptr && std::atoi(cap) >= 1 && std::atoi(cap) <= 2) {
-            std::fprintf(stderr, "strata generate: GPU queues not primed: GPU_MAX_HW_QUEUES=%s leaves none for the draft stream "
+            std::fprintf(stderr, "slenderengine: GPU queues not primed: GPU_MAX_HW_QUEUES=%s leaves none for the draft stream "
                                  "(STRATA_HIP_QUEUE_PRIME=nn primes them anyway)\n", cap);
             return;
         }
@@ -3421,7 +3424,7 @@ static void prime_hw_queues() {
     for (cudaStream_t s : ss) cudaStreamDestroy(s);
     cudaFree(buf);
     (void) cudaGetLastError();
-    std::fprintf(stderr, "strata generate: opened %zu GPU queues in a fixed order (STRATA_HIP_QUEUE_PRIME=0 turns it off)\n", ss.size());
+    std::fprintf(stderr, "slenderengine: opened %zu GPU queues in a fixed order (STRATA_HIP_QUEUE_PRIME=0 turns it off)\n", ss.size());
 }
 #endif
 
@@ -3445,7 +3448,7 @@ static bool gated_proposal_usable(bool serial_single_device, int lookup_chain, i
     static bool warned = false;
     if (!warned) {
         warned = true;
-        std::fprintf(stderr, "strata: STRATA_SPEC_PROB=1 keeps the older acceptance rule in this run (%s). That rule's output "
+        std::fprintf(stderr, "slenderengine: STRATA_SPEC_PROB=1 keeps the older acceptance rule in this run (%s). That rule's output "
                              "distribution is off when the confidence gate fails; STRATA_SPEC_PROB_GATE=top is exact here.\n", why);
     }
     return false;
@@ -3514,7 +3517,7 @@ static bool prepare_gated_window(strata::core::gated::Packet& packet,
 // and starts the engine again on the next request, like any engine death.
 // STRATA_INJECT_FATAL=N (a test hook, off when unset): the Nth decode window fails with the text of a real fatal error, the same way.
 [[noreturn]] static void exit_gpu_fatal(const std::string& what) {
-    std::fprintf(stderr, "strata serve: fatal GPU error (%s): the engine ends so that the server can start it again\n", what.c_str());
+    std::fprintf(stderr, "slenderengine serve: fatal GPU error (%s): the engine ends so that the server can start it again\n", what.c_str());
     std::fflush(stderr);
     std::printf("ERR fatal GPU error: %s\n", what.c_str());
     std::fflush(stdout);
@@ -3559,7 +3562,7 @@ static void exit_if_gpu_fatal(const std::string& err) {
 //    28 GB or more: an explicit ceiling skips the #2090 RAM guard, which was measured for the full --resident-experts copy.
 static void apply_fork_defaults(int argc, char** argv) {
     if (!strata::platform::fork_defaults_on()) {
-        std::fprintf(stderr, "strata: STRATA_FORK_DEFAULTS=0: upstream's defaults\n");
+        std::fprintf(stderr, "slenderengine: STRATA_FORK_DEFAULTS=0: upstream's defaults\n");
         return;
     }
     std::string applied;
@@ -3805,10 +3808,163 @@ int main(int argc, char** argv) {
 #else
                 setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
 #endif
-                std::fprintf(stderr, "strata: CUDA_VISIBLE_DEVICES=%s set without CUDA_DEVICE_ORDER: using PCI_BUS_ID "
+                std::fprintf(stderr, "slenderengine: CUDA_VISIBLE_DEVICES=%s set without CUDA_DEVICE_ORDER: using PCI_BUS_ID "
                                      "to match nvidia-smi (set CUDA_DEVICE_ORDER=FASTEST_FIRST to keep CUDA's default)\n",
                              cvd);
             }
+#endif
+        }
+    }
+    // ---- Unified CLI entrypoint: transparent `--tp [N]` tensor-parallel dispatch ----
+    {
+        bool want_tp = false;
+        bool has_help = false;
+        int tp_n = 0;
+        std::string gpu_arg;
+        std::string model_arg;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+                has_help = true;
+            } else if (std::strcmp(argv[i], "--tp") == 0) {
+                want_tp = true;
+                if (i + 1 < argc && argv[i + 1][0] != '\0') {
+                    bool all_dig = true;
+                    for (const char* q = argv[i + 1]; *q; ++q) {
+                        if (*q < '0' || *q > '9') { all_dig = false; break; }
+                    }
+                    if (all_dig) tp_n = std::atoi(argv[++i]);
+                }
+            } else if (std::strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) {
+                gpu_arg = argv[++i];
+            } else if ((std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--model") == 0 ||
+                        std::strcmp(argv[i], "-m") == 0) && i + 1 < argc) {
+                model_arg = argv[++i];
+            }
+        }
+        if (want_tp && !has_help) {
+            auto count_csv = [](const std::string& s) -> int {
+                if (s.empty()) return 0;
+                int c = 1;
+                for (char ch : s) if (ch == ',') ++c;
+                return c;
+            };
+            if (tp_n <= 0) {
+                tp_n = count_csv(gpu_arg);
+                if (tp_n < 2) {
+                    if (const char* cvd = std::getenv("CUDA_VISIBLE_DEVICES"); cvd && cvd[0]) {
+                        const int n_env = count_csv(cvd);
+                        if (n_env >= 2) tp_n = n_env;
+                    }
+                }
+                if (tp_n < 2) tp_n = 2;
+            }
+            bool prefer_flash_next = false;
+            if (!model_arg.empty()) {
+                try {
+                    const strata::GgufFile meta(strata::gguf_first_shard_path(model_arg));
+                    const strata::MetaValue* arch = meta.get("general.architecture");
+                    const std::string pfx = arch ? arch->s : std::string();
+                    const strata::MetaValue* ec = !pfx.empty() ? meta.get(pfx + ".expert_count") : nullptr;
+                    const strata::MetaValue* bc = !pfx.empty() ? meta.get(pfx + ".block_count") : nullptr;
+                    if (ec && ec->is_num() && ec->u == 512 && bc && bc->is_num() && bc->u == 48) {
+                        prefer_flash_next = true;
+                    }
+                } catch (const std::exception&) {
+                }
+            }
+            std::filesystem::path exe_dir;
+#if defined(_WIN32)
+            char self_buf[MAX_PATH] = {};
+            if (GetModuleFileNameA(nullptr, self_buf, MAX_PATH) > 0) {
+                exe_dir = std::filesystem::path(self_buf).parent_path();
+            }
+#elif defined(__linux__)
+            char self_buf[4096] = {};
+            const ssize_t nread = ::readlink("/proc/self/exe", self_buf, sizeof(self_buf) - 1);
+            if (nread > 0) {
+                self_buf[nread] = '\0';
+                exe_dir = std::filesystem::path(self_buf).parent_path();
+            }
+#endif
+            if (exe_dir.empty() && argc > 0 && argv[0] != nullptr) {
+                std::error_code ec;
+                exe_dir = std::filesystem::weakly_canonical(argv[0], ec).parent_path();
+            }
+            const std::string ns = std::to_string(tp_n);
+#if defined(_WIN32)
+            const std::string ext = ".exe";
+#else
+            const std::string ext;
+#endif
+            std::vector<std::string> cands;
+            if (prefer_flash_next) {
+                cands = {
+                    "slenderengine-split-" + ns + ext,
+                    "strata-split-" + ns + ext,
+                    "slenderengine-split-qwen4-" + ns + ext,
+                    "strata-split-qwen4-" + ns + ext,
+                };
+            } else {
+                cands = {
+                    "slenderengine-split-qwen4-" + ns + ext,
+                    "slenderengine-split-" + ns + ext,
+                    "strata-split-qwen4-" + ns + ext,
+                    "strata-split-" + ns + ext,
+                };
+            }
+            std::filesystem::path target;
+            std::error_code ec;
+            for (const std::string& name : cands) {
+                const std::filesystem::path p = exe_dir / name;
+                if (std::filesystem::is_regular_file(p, ec)) {
+                    target = p;
+                    break;
+                }
+            }
+            if (target.empty()) {
+                std::fprintf(stderr,
+                             "slenderengine: --tp %d requested, but no sibling %s or %s was found in %s\n",
+                             tp_n, cands[0].c_str(), cands[1].c_str(), exe_dir.string().c_str());
+                return 2;
+            }
+            std::vector<std::string> child_args;
+            child_args.push_back(target.string());
+            for (int i = 1; i < argc; ++i) {
+                if (std::strcmp(argv[i], "--tp") == 0) {
+                    if (i + 1 < argc && argv[i + 1][0] != '\0') {
+                        bool all_dig = true;
+                        for (const char* q = argv[i + 1]; *q; ++q) {
+                            if (*q < '0' || *q > '9') { all_dig = false; break; }
+                        }
+                        if (all_dig) ++i;
+                    }
+                    continue;
+                }
+                if (std::strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) {
+                    ++i;   // CUDA_VISIBLE_DEVICES already set above
+                    continue;
+                }
+                child_args.emplace_back(argv[i]);
+            }
+            std::vector<char*> child_argv;
+            child_argv.reserve(child_args.size() + 1);
+            for (auto& s : child_args) child_argv.push_back(s.data());
+            child_argv.push_back(nullptr);
+            std::fflush(stdout);
+            std::fflush(stderr);
+#if defined(_WIN32)
+            const intptr_t rc = _spawnv(_P_WAIT, target.string().c_str(), child_argv.data());
+            if (rc < 0) {
+                std::fprintf(stderr, "slenderengine: failed to launch %s: %s\n",
+                             target.string().c_str(), std::strerror(errno));
+                return 1;
+            }
+            return (int) rc;
+#else
+            ::execv(target.string().c_str(), child_argv.data());
+            std::fprintf(stderr, "slenderengine: failed to exec %s: %s\n",
+                         target.string().c_str(), std::strerror(errno));
+            return 1;
 #endif
         }
     }
@@ -3925,11 +4081,11 @@ int main(int argc, char** argv) {
         }
         else if (a == "--bench-pp") {
             o.bench_pp = std::atoll(next("--bench-pp"));
-            if (o.bench_pp < 0) { std::fprintf(stderr, "strata generate: --bench-pp needs N >= 0\n"); return 2; }
+            if (o.bench_pp < 0) { std::fprintf(stderr, "slenderengine: --bench-pp needs N >= 0\n"); return 2; }
         }
         else if (a == "--bench-tg") {
             o.bench_tg = std::atoll(next("--bench-tg"));
-            if (o.bench_tg < 0) { std::fprintf(stderr, "strata generate: --bench-tg needs N >= 0\n"); return 2; }
+            if (o.bench_tg < 0) { std::fprintf(stderr, "slenderengine: --bench-tg needs N >= 0\n"); return 2; }
         }
         else if (a == "--rope-scaling") o.rope_scaling = next("--rope-scaling");
         else if (a == "--rope-scale") o.rope_scale = std::atof(next("--rope-scale"));
@@ -4011,7 +4167,7 @@ int main(int argc, char** argv) {
             char* end = nullptr;
             const long tasks = std::strtol(v, &end, 10);
             if (end == v || *end != '\0' || tasks < 0 || tasks > strata::kernels::cpu::ExpertPool::kMaxTasks) {
-                std::fprintf(stderr, "strata generate: --pool-tasks expects an integer in 0..4096 (0 = automatic)\n");
+                std::fprintf(stderr, "slenderengine: --pool-tasks expects an integer in 0..4096 (0 = automatic)\n");
                 return 2;
             }
             o.pool_tasks = (int) tasks;
@@ -4019,7 +4175,7 @@ int main(int argc, char** argv) {
         else if (a == "--host-core") {
             o.host_core = next("--host-core");
             if (o.host_core != "first" && o.host_core != "last" && o.host_core != "sibling") {
-                std::fprintf(stderr, "strata generate: unknown --host-core value '%s' (expected first, last or sibling)\n",
+                std::fprintf(stderr, "slenderengine: unknown --host-core value '%s' (expected first, last or sibling)\n",
                              o.host_core.c_str());
                 return 2;
             }
@@ -4030,7 +4186,7 @@ int main(int argc, char** argv) {
             std::string aerr;
             strata::aux_cpus::Config acfg;
             if (!strata::aux_cpus::parse_spec(o.aux_cpus, acfg, aerr)) {
-                std::fprintf(stderr, "strata generate: %s\n", aerr.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", aerr.c_str());
                 return 2;
             }
         }
@@ -4042,7 +4198,7 @@ int main(int argc, char** argv) {
             else if (v == "all") o.pool_affinity = strata::kernels::cpu::PoolAffinity::All;
             else if (v == "measure") o.pool_measure = true;
             else {
-                std::fprintf(stderr, "strata generate: unknown --pool-affinity value '%s' (expected auto, p-cores, all or measure)\n", v.c_str());
+                std::fprintf(stderr, "slenderengine: unknown --pool-affinity value '%s' (expected auto, p-cores, all or measure)\n", v.c_str());
                 return 2;
             }
         }
@@ -4166,7 +4322,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (path.empty()) {
-                std::fprintf(stderr, "strata generate: --lora needs a file path\n");
+                std::fprintf(stderr, "slenderengine: --lora needs a file path\n");
                 return 2;
             }
             o.lora_specs.emplace_back(std::move(path), scale);
@@ -4177,7 +4333,7 @@ int main(int argc, char** argv) {
             char* end = nullptr;
             const float sc = std::strtof(s.c_str(), &end);
             if (end == s.c_str() || *end != '\0' || !std::isfinite(sc)) {
-                std::fprintf(stderr, "strata generate: --lora-scaled needs a finite float scale (got '%s')\n", s.c_str());
+                std::fprintf(stderr, "slenderengine: --lora-scaled needs a finite float scale (got '%s')\n", s.c_str());
                 return 2;
             }
             o.lora_specs.emplace_back(p, sc);
@@ -4185,7 +4341,7 @@ int main(int argc, char** argv) {
         else if (a == "--vision-max-tokens") {
             o.vision_max_tokens = std::atoi(next("--vision-max-tokens"));
             if (o.vision_max_tokens <= 0) {
-                std::fprintf(stderr, "strata generate: --vision-max-tokens needs a positive integer\n");
+                std::fprintf(stderr, "slenderengine: --vision-max-tokens needs a positive integer\n");
                 return 2;
             }
         }
@@ -4234,7 +4390,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-hnorm") {
             const std::string v = next("--mtp-hnorm");
             if (v != "pooled" && v != "stream") {
-                std::fprintf(stderr, "strata generate: --mtp-hnorm takes pooled or stream\n");
+                std::fprintf(stderr, "slenderengine: --mtp-hnorm takes pooled or stream\n");
                 return 2;
             }
             o.mtp_hnorm_stream = v == "stream";
@@ -4242,7 +4398,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-q4") {
             o.mtp_q4 = next("--mtp-q4");
             if (o.mtp_q4 != "all" && o.mtp_q4 != "proj" && o.mtp_q4 != "head") {
-                std::fprintf(stderr, "strata generate: --mtp-q4 takes all, proj or head\n");
+                std::fprintf(stderr, "slenderengine: --mtp-q4 takes all, proj or head\n");
                 return 2;
             }
         }
@@ -4264,7 +4420,7 @@ int main(int argc, char** argv) {
                     o.draft = "dflash2";
                     o.draft_model = dv;
                 } else {
-                    std::fprintf(stderr, "strata generate: --draft takes mtp, dflash2, auto, or a DFlash2 pack/GGUF path (got '%s')\n", dv.c_str());
+                    std::fprintf(stderr, "slenderengine: --draft takes mtp, dflash2, auto, or a DFlash2 pack/GGUF path (got '%s')\n", dv.c_str());
                     std::exit(2);
                 }
             }
@@ -4277,14 +4433,14 @@ int main(int argc, char** argv) {
             o.draft_tap = next("--draft-tap");
             strata::core::tap_plan::Style st{};
             if (!strata::core::tap_plan::parse_style(o.draft_tap.c_str(), &st)) {
-                std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
+                std::fprintf(stderr, "slenderengine: --draft-tap takes output or block-input\n");
                 std::exit(2);
             }
         }
         else if (a == "--draft-fallback") {
             o.draft_fallback = next("--draft-fallback");
             if (o.draft_fallback != "mtp" && o.draft_fallback != "none") {
-                std::fprintf(stderr, "strata generate: --draft-fallback takes mtp or none\n");
+                std::fprintf(stderr, "slenderengine: --draft-fallback takes mtp or none\n");
                 std::exit(2);
             }
         }
@@ -4357,7 +4513,7 @@ int main(int argc, char** argv) {
                 pos = comma + 1;
             }
             if (o.ssd_stripe_dirs.size() < 2) {
-                std::fprintf(stderr, "strata generate: --ssd-stripe requires at least 2 comma-separated directories (DIR1,DIR2)\n");
+                std::fprintf(stderr, "slenderengine: --ssd-stripe requires at least 2 comma-separated directories (DIR1,DIR2)\n");
                 return 2;
             }
         }
@@ -4376,13 +4532,13 @@ int main(int argc, char** argv) {
         else if (a == "--no-resident-experts") o.no_resident_experts = true;
         else if (a == "--ram-keep-gib") {
             const double gib = std::atof(next("--ram-keep-gib"));
-            if (!(gib >= 0.0)) { std::fprintf(stderr, "strata generate: --ram-keep-gib needs N >= 0\n"); return 2; }
+            if (!(gib >= 0.0)) { std::fprintf(stderr, "slenderengine: --ram-keep-gib needs N >= 0\n"); return 2; }
             o.ram_keep = strata::core::ram_keep_from_gib(gib);
             ram_keep_by_flag = true;
         }
         else if (a == "--resident-budget-gib") {
             const double gib = std::atof(next("--resident-budget-gib"));
-            if (!(gib > 0.0)) { std::fprintf(stderr, "strata generate: --resident-budget-gib needs N > 0\n"); return 2; }
+            if (!(gib > 0.0)) { std::fprintf(stderr, "slenderengine: --resident-budget-gib needs N > 0\n"); return 2; }
             o.resident_budget = (uint64_t) (gib * 1073741824.0);
             o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
             o.resident_headroom = 4ull << 30;
@@ -4519,7 +4675,7 @@ int main(int argc, char** argv) {
     }
 #endif
     if (!o.prefill_cap_warn.empty() && !o.prefill_cap_warn_skip)
-        std::fprintf(stderr, "strata: WARNING --prefill %s: prompt chunks of 8192 tokens or more crashed the engine "
+        std::fprintf(stderr, "slenderengine: WARNING --prefill %s: prompt chunks of 8192 tokens or more crashed the engine "
                              "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
@@ -4558,7 +4714,7 @@ int main(int argc, char** argv) {
         o.adapt_async_given = 0;
         if (!o.adapt_every_given) { o.adapt_every = 0; o.adapt_every_given = true; }
         if (o.pcie_frac < 0.0) o.pcie_frac = 0.0;
-        std::fprintf(stderr, "strata: --deterministic active (adapt_every=%d, adapt_async=0, adapt_fetch=0, "
+        std::fprintf(stderr, "slenderengine: --deterministic active (adapt_every=%d, adapt_async=0, adapt_fetch=0, "
                              "pcie_frac=%.2f, pcie_balance=0, pcie_auto=off, prefill_cpu=0, q8tc_splitk=0)\n",
                      o.adapt_every, o.pcie_frac);
     }
@@ -4611,7 +4767,7 @@ int main(int argc, char** argv) {
                         o.prefill_auto_picked = true;
                         o.no_prefill_borrow = true;
                     }
-                    std::fprintf(stderr, "strata generate: low-VRAM GPU profile ON (%.2f GiB total, %.2f GiB free): "
+                    std::fprintf(stderr, "slenderengine: low-VRAM GPU profile ON (%.2f GiB total, %.2f GiB free): "
                                          "STRATA_DEQUANT_SIDE=0, STRATA_KV_STAGE=0, --gdn-state bf16, --prefill %lld, --kv-resident %lld "
                                          "(STRATA_LOW_VRAM_PROFILE=0 opts out)\n",
                                  (double) init_vram_total / 1073741824.0, (double) init_vram_free / 1073741824.0,
@@ -4666,12 +4822,12 @@ int main(int argc, char** argv) {
                                          long_ctx_tight);
         strata::core::qsa_set_rope_on_host(rope_on_host);
         if (idx_fp16) {
-            std::fprintf(stderr, "strata generate: QSA idx_pooled FP16 ON (-50%% indexer VRAM, -160 MiB at 262K; "
+            std::fprintf(stderr, "slenderengine: QSA idx_pooled FP16 ON (-50%% indexer VRAM, -160 MiB at 262K; "
                                  "STRATA_IDX_FP16=0 opts out)\n");
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         if (rope_on_host && o.max_context >= 65536) {
-            std::fprintf(stderr, "strata generate: QSA RoPE table on pinned host RAM ON (-64 MiB VRAM at 262K, "
+            std::fprintf(stderr, "slenderengine: QSA RoPE table on pinned host RAM ON (-64 MiB VRAM at 262K, "
                                  "0-ULP identical; STRATA_ROPE_ON_HOST=0 opts out)\n");
         }
 #endif
@@ -4746,7 +4902,7 @@ int main(int argc, char** argv) {
                 o.prefill_chunk = top;
                 o.prefill_gfx12_16k = true;
                 o.prefill_raise_who = "NVIDIA";
-                std::fprintf(stderr, "strata generate: NVIDIA: --prefill auto may take chunks up to %lld (STRATA_NV_CHUNK=0 keeps 8192, =16 keeps 16384)\n", (long long) top);
+                std::fprintf(stderr, "slenderengine: NVIDIA: --prefill auto may take chunks up to %lld (STRATA_NV_CHUNK=0 keeps 8192, =16 keeps 16384)\n", (long long) top);
             }
         }
         (void) cudaGetLastError();
@@ -4771,7 +4927,7 @@ int main(int argc, char** argv) {
             o.prefill_auto_max = top;
             o.prefill_chunk = top;
             o.prefill_gfx12_16k = true;
-            std::fprintf(stderr, "strata generate: gfx12: --prefill auto may take chunks up to %lld (STRATA_GFX12_CHUNK=16 keeps 16384, =0 keeps 8192)\n", (long long) top);
+            std::fprintf(stderr, "slenderengine: gfx12: --prefill auto may take chunks up to %lld (STRATA_GFX12_CHUNK=16 keeps 16384, =0 keeps 8192)\n", (long long) top);
         }
         (void) cudaGetLastError();
     }
@@ -4784,7 +4940,7 @@ int main(int argc, char** argv) {
             for (int d = 0; d < n_dev; ++d) {
                 cudaDeviceProp wp{};
                 if (cudaGetDeviceProperties(&wp, d) == cudaSuccess && wp.warpSize != 64) {
-                    std::fprintf(stderr, "strata generate: this engine was built for gfx906 (wave64, STRATA_HIP_GFX906), but GPU %d "
+                    std::fprintf(stderr, "slenderengine: this engine was built for gfx906 (wave64, STRATA_HIP_GFX906), but GPU %d "
                                          "(%s) has %d-lane waves: use the ready-made engine for that card, or hide it "
                                          "(HIP_VISIBLE_DEVICES)\n", d, wp.name, wp.warpSize);
                     return 2;
@@ -4821,7 +4977,7 @@ int main(int argc, char** argv) {
             std::vector<int> cpus;
             std::string perr;
             if (strata::kernels::cpu::parse_pool_cores(pc, cpus, perr)) strata::kernels::cpu::set_pool_cores(cpus);
-            else std::fprintf(stderr, "strata generate: --pool-cores: %s; the pool uses its default placement\n", perr.c_str());
+            else std::fprintf(stderr, "slenderengine: --pool-cores: %s; the pool uses its default placement\n", perr.c_str());
         }
     }
     {   // --aux-cpus / STRATA_AUX_CPUS: read the CPUs this process may use now, before any thread is pinned; the plan
@@ -4831,7 +4987,7 @@ int main(int argc, char** argv) {
             if (const char* e = std::getenv("STRATA_AUX_CPUS")) ac = e;
         std::string aerr;
         if (!strata::aux_cpus::configure(ac, aerr)) {
-            std::fprintf(stderr, "strata generate: STRATA_AUX_CPUS: %s\n", aerr.c_str());
+            std::fprintf(stderr, "slenderengine: STRATA_AUX_CPUS: %s\n", aerr.c_str());
             return 2;
         }
     }
@@ -4854,10 +5010,10 @@ int main(int argc, char** argv) {
             constexpr double GiB = 1073741824.0;
             const auto mem = strata::core::sample_host_memory();
             if (!mem) {
-                std::fprintf(stderr, "strata generate: memory guard: the available RAM cannot be read; parking and session "
+                std::fprintf(stderr, "slenderengine: memory guard: the available RAM cannot be read; parking and session "
                                      "save/restore are refused\n");
             } else {
-                std::fprintf(stderr, "strata generate: memory guard: limit %.1f GiB (source: %s), current %.1f GiB, "
+                std::fprintf(stderr, "slenderengine: memory guard: limit %.1f GiB (source: %s), current %.1f GiB, "
                                      "reclaimable cache credited %.1f GiB; available %.1f GiB (MemAvailable %.1f GiB%s), "
                                      "floor %lld MiB\n",
                              (double) mem->limit / GiB, strata::core::memory_source_name(mem->source),
@@ -4869,7 +5025,7 @@ int main(int argc, char** argv) {
         }
     }
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
-        std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
+        std::fprintf(stderr, "slenderengine serve: warning: conversation caching is disabled by %s\n",
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
     // parking with --layer-split saves every stage (SavedConversation::stage_images)
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
@@ -4894,7 +5050,7 @@ int main(int argc, char** argv) {
         cudaGetLastError();
         if (n_vis_gpu >= 2) {
             o.layer_split = "auto";
-            std::fprintf(stderr, "strata generate: --gpu %s with --serve: auto-enabling --layer-split auto across %d GPUs\n",
+            std::fprintf(stderr, "slenderengine: --gpu %s with --serve: auto-enabling --layer-split auto across %d GPUs\n",
                          o.gpu_list.c_str(), n_vis_gpu);
         }
     }
@@ -4925,7 +5081,7 @@ int main(int argc, char** argv) {
         if (ok && !split_auto && split_devs.empty() && split_at.size() == 1) split_devs.push_back(0);   // one GPU
         split_same = ok && split_devs.size() == 1 && split_devs[0] == 0 && !split_auto;
         if (split_same && o.conversation_cache_mib > 0 && o.conversation_cache_slots > 0 && o.prompt_cache > 0) {
-            std::fprintf(stderr, "strata serve: conversation parking does not support a layer split on one GPU "
+            std::fprintf(stderr, "slenderengine serve: conversation parking does not support a layer split on one GPU "
                                  "(--split-device 0); disable parking with --conversation-cache-mib 0\n");
             return 2;
         }
@@ -4942,16 +5098,16 @@ int main(int argc, char** argv) {
                     (void) cudaGetLastError();
                 }
                 if (usable) { kept.push_back(d); continue; }
-                std::fprintf(stderr, "strata generate: short of GPU memory: CUDA%d has only %.2f GiB free, too little to hold a share of the model beside its context, a working cache "
+                std::fprintf(stderr, "slenderengine: short of GPU memory: CUDA%d has only %.2f GiB free, too little to hold a share of the model beside its context, a working cache "
                                      "and the prompt buffers (%.1f GiB at least): the layer split runs without it\n",
                              d, (double) fb_c / 1073741824.0, (double) strata::program::split_walk::kMinCardMib / 1024.0);
             }
             if (kept.empty())
-                std::fprintf(stderr, "strata generate: short of GPU memory: no other card has room, so the model runs on CUDA0 alone with the experts that do not fit in RAM\n");
+                std::fprintf(stderr, "slenderengine: short of GPU memory: no other card has room, so the model runs on CUDA0 alone with the experts that do not fit in RAM\n");
             split_devs = kept;
         }
         if (ok && split_auto && split_devs.empty()) {
-            std::fprintf(stderr, "strata generate: --layer-split auto: one GPU visible, so no split\n");
+            std::fprintf(stderr, "slenderengine: --layer-split auto: one GPU visible, so no split\n");
             o.layer_split.clear();
             split_auto = false;
         } else if (ok) {
@@ -4963,7 +5119,7 @@ int main(int argc, char** argv) {
             }
         }
         if (!ok) {
-            std::fprintf(stderr, "strata generate: --layer-split K[,K2..]|auto needs --serve, rising K from 2, and one "
+            std::fprintf(stderr, "slenderengine: --layer-split K[,K2..]|auto needs --serve, rising K from 2, and one "
                                  "distinct GPU per K in --split-device (1..%d; or 0 with one K: the same GPU). K is the "
                                  "FIRST LAYER of each later GPU, not a count of layers per card: \"24,36,42\" for 4 "
                                  "GPUs, not \"24,12,6,6\" (got \"%s\")\n", n_dev - 1, o.layer_split.c_str());
@@ -4975,13 +5131,13 @@ int main(int argc, char** argv) {
     // primary is device 0 - refuse the combination rather than mis-place a stage.  The peer tier takes the
     // primary into account (peer_experts.cpp).
     if (primary_device != 0 && !o.layer_split.empty()) {
-        std::fprintf(stderr, "strata generate: STRATA_PRIMARY_DEVICE %d is not supported with a layer split yet\n",
+        std::fprintf(stderr, "slenderengine: STRATA_PRIMARY_DEVICE %d is not supported with a layer split yet\n",
                      primary_device);
         return 2;
     }
     bool split_own_auto = false;   // #340: the split keeps own prompt buffers by its rule (not --no-prefill-borrow)
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
-        std::fprintf(stderr, "strata generate: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts\n");
+        std::fprintf(stderr, "slenderengine: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts\n");
         return 2;
     }
     // Multi-GPU layer split defaults to `--expert-cache auto` unless the user explicitly passed `--expert-cache 0`,
@@ -5002,7 +5158,7 @@ int main(int argc, char** argv) {
     }
     const bool auto_profile_elig = o.expert_cache != 0 && o.spec >= 2 && !o.cpu_oracle_q8_0 && !o.no_pool;
     if (o.resident_cpu_experts && (!o.mmap_experts || (o.expert_profile.empty() && !auto_profile_elig))) {
-        std::fprintf(stderr, "strata generate: --resident-cpu-experts requires --mmap-experts and either a static --expert-profile or an auto-synthesized profile (--expert-cache != 0, --spec >= 2)\n");
+        std::fprintf(stderr, "slenderengine: --resident-cpu-experts requires --mmap-experts and either a static --expert-profile or an auto-synthesized profile (--expert-cache != 0, --spec >= 2)\n");
         return 2;
     }
     const bool remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
@@ -5076,11 +5232,11 @@ int main(int argc, char** argv) {
             if (own) {
                 o.no_prefill_borrow = true;
                 split_own_auto = true;
-                std::fprintf(stderr, "strata generate: layer split: every stage keeps its own prompt buffers (~%lld MiB "
+                std::fprintf(stderr, "slenderengine: layer split: every stage keeps its own prompt buffers (~%lld MiB "
                                      "each, %lld-token chunks)%s\n", (long long) reserve_mib, (long long) own_chunk,
                              v ? " (STRATA_SPLIT_OWN=1)" : "");
             } else if (!why.empty()) {
-                std::fprintf(stderr, "strata generate: layer split: the prompt paths borrow from the caches (%s)\n",
+                std::fprintf(stderr, "slenderengine: layer split: the prompt paths borrow from the caches (%s)\n",
                              why.c_str());
             }
         }
@@ -5093,7 +5249,7 @@ int main(int argc, char** argv) {
             while (next_free < n_vis &&
                    std::find(split_devs.begin(), split_devs.end(), next_free) != split_devs.end()) ++next_free;
             if (next_free >= n_vis) {
-                std::fprintf(stderr, "strata generate: --expert-cache-remote with a layer split needs a GPU that runs no "
+                std::fprintf(stderr, "slenderengine: --expert-cache-remote with a layer split needs a GPU that runs no "
                                      "stage (%d visible, %zu used by the split)\n", n_vis, split_devs.size() + 1);
                 return 2;
             }
@@ -5101,7 +5257,7 @@ int main(int argc, char** argv) {
         }
         std::string devs;
         for (const int d : split_devs) devs += (devs.empty() ? "" : ",") + std::to_string(d);
-        std::fprintf(stderr, "strata generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
+        std::fprintf(stderr, "slenderengine: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
     }
 #if defined(STRATA_USE_HIP)
@@ -5114,7 +5270,7 @@ int main(int argc, char** argv) {
             if (o.expert_cache_remote[(size_t) r] > 0) used.push_back(remote_dev[r]);
         for (const int d : used) {
             if (const std::string why = strata::core::gpu_arch_problem(d); !why.empty()) {
-                std::fprintf(stderr, "strata generate: %s\n", why.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", why.c_str());
                 return 1;
             }
         }
@@ -5153,7 +5309,7 @@ int main(int argc, char** argv) {
         o.stop_eos = true;
     }
     if (!have_tokens) {
-        std::fprintf(stderr, "strata generate: --tokens (or --bench-pp / --serve) is required (this build has no "
+        std::fprintf(stderr, "slenderengine: --tokens (or --bench-pp / --serve) is required (this build has no "
                              "tokenizer; see the header of src/program/generate.cpp)\n");
         usage();
         return 2;
@@ -5161,21 +5317,21 @@ int main(int argc, char** argv) {
     if (o.mtp.empty() && o.draft != "dflash2" &&
         (!o.mtp_q4.empty() || !o.mtp_draft_vocab.empty() || o.mtp_max_t_given || o.mtp_hnorm_stream)) {
         std::fprintf(stderr,
-                     "strata generate: WARNING: --mtp-q4/--mtp-draft-vocab/--mtp-max-t/--mtp-hnorm has no effect "
+                     "slenderengine: WARNING: --mtp-q4/--mtp-draft-vocab/--mtp-max-t/--mtp-hnorm has no effect "
                      "without --mtp <shard1.gguf>; speculative MTP drafting is OFF (pass --mtp <shard1.gguf> to "
                      "enable Qwen4's built-in blk.40 MTP drafter)\n");
     }
 
     if ((o.ple_io != "direct" && o.ple_io != "mmap" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
-        std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
+        std::fprintf(stderr, "slenderengine: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
     if (o.kv == "f16") o.kv = "fp16";
     if (o.kv == "q4") o.kv = "q4_0";
     if (o.kv == "q8_0" || o.kv == "q8" || o.kv == "i8") o.kv = "int8";
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+        std::fprintf(stderr, "slenderengine: --kv must be fp16, int8, q4_0 or k8v4\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
@@ -5185,10 +5341,10 @@ int main(int argc, char** argv) {
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
     strata::core::qsa_set_kv_int8_rotate(kv_rot != nullptr && kv_rot[0] == '1');
     if (kv_rot != nullptr && kv_rot[0] == '1' && o.kv == "int8")
-        std::fprintf(stderr, "strata generate: STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation (opt-in)\n");
+        std::fprintf(stderr, "slenderengine: STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation (opt-in)\n");
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     if (o.kv_resident < 0) {
-        std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
+        std::fprintf(stderr, "slenderengine: --kv-resident must be >= 0\n");
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
@@ -5239,7 +5395,7 @@ int main(int argc, char** argv) {
     const int spec_cap = o.lookup_max_t > 0 && o.suffix_draft > 0 ? (int) strata::kernels::kVerifyLongT
                                                                   : (int) strata::kernels::kVerifyNarrowT;
     if (o.spec > spec_cap) {
-        std::fprintf(stderr, "strata generate: --spec %d: a speculative window holds 2..%d tokens\n", o.spec, spec_cap);
+        std::fprintf(stderr, "slenderengine: --spec %d: a speculative window holds 2..%d tokens\n", o.spec, spec_cap);
         return 1;
     }
     // dflash2-kern: right after the start the resident experts are the profile's, not this text's; a speculative round carries
@@ -5285,7 +5441,7 @@ int main(int argc, char** argv) {
                             (void) check_present;
                             ple_supplied_ok = true;
                             std::fprintf(stderr,
-                                         "strata generate: GGUF split %s not found; assuming it only holds "
+                                         "slenderengine: GGUF split %s not found; assuming it only holds "
                                          "per_layer_token_embd.weight (supplied via --ple-gguf %s)\n",
                                          missing_shards[0].c_str(), o.ple_gguf.c_str());
                         }
@@ -5309,7 +5465,7 @@ int main(int argc, char** argv) {
                 const strata::GgufFile meta(o.native_shards.front());
                 const std::string why = strata::model_family_not_supported(strata::model_family(meta));
                 if (strata::model_family(meta) != strata::ModelFamily::Unknown && !why.empty()) {
-                    std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), why.c_str());
+                    std::fprintf(stderr, "slenderengine: --native %s: %s\n", o.native_preset.c_str(), why.c_str());
                     return 2;
                 }
             }
@@ -5321,11 +5477,11 @@ int main(int argc, char** argv) {
                 if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
             }
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
+            std::fprintf(stderr, "slenderengine: --native %s: %s\n", o.native_preset.c_str(), e.what());
             return 2;
         }
         if (o.no_ple || o.ple_gguf.empty()) {
-            std::fprintf(stderr, "strata generate: --native requires --ple-gguf (the PLE key is native too), and no "
+            std::fprintf(stderr, "slenderengine: --native requires --ple-gguf (the PLE key is native too), and no "
                                  "shard of the model holds per_layer_token_embd.weight\n");
             return 2;
         }
@@ -5355,19 +5511,19 @@ int main(int argc, char** argv) {
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
-        std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
+        std::fprintf(stderr, "slenderengine: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
         return 2;
     }
     if (o.no_ple && !o.ple_gguf.empty()) {
-        std::fprintf(stderr, "strata generate: --no-ple and --ple-gguf are mutually exclusive\n");
+        std::fprintf(stderr, "slenderengine: --no-ple and --ple-gguf are mutually exclusive\n");
         return 2;
     }
     if (o.native_ple_postops && o.no_ple) {
-        std::fprintf(stderr, "strata generate: --native-ple-postops requires PLE enabled\n");
+        std::fprintf(stderr, "slenderengine: --native-ple-postops requires PLE enabled\n");
         return 2;
     }
     if (!o.no_ple && o.ple_gguf.empty()) {
-        std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
+        std::fprintf(stderr, "slenderengine: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
     }
     auto collect_mmproj_dirs = [&]() -> std::vector<std::string> {
@@ -5398,19 +5554,19 @@ int main(int argc, char** argv) {
             if (!found.empty()) {
                 o.mmproj_path = found;
                 o.vision = true;
-                std::fprintf(stderr, "strata vision: auto-discovered mmproj: %s\n", o.mmproj_path.c_str());
+                std::fprintf(stderr, "slenderengine vision: auto-discovered mmproj: %s\n", o.mmproj_path.c_str());
             }
         }
     }
 #endif
     if (!o.cli_images.empty() && !o.cli_emb.empty()) {
-        std::fprintf(stderr, "strata generate: --image and --emb are mutually exclusive\n");
+        std::fprintf(stderr, "slenderengine: --image and --emb are mutually exclusive\n");
         return 2;
     }
     if (!o.serve && !o.cli_images.empty()) {
 #if defined(STRATA_HAVE_VISION)
         if (o.mmproj_path.empty()) {
-            std::fprintf(stderr, "strata generate: --image requires --mmproj <path> (or a sibling mmproj-F16.gguf / mmproj-BF16.gguf)\n");
+            std::fprintf(stderr, "slenderengine: --image requires --mmproj <path> (or a sibling mmproj-F16.gguf / mmproj-BF16.gguf)\n");
             return 2;
         }
         // If CLI --tokens has single <|image_pad|> placeholders (1 per --image), auto-expand them to each image's
@@ -5430,7 +5586,7 @@ int main(int argc, char** argv) {
             strata::vision::Mmproj mp_hdr;
             std::string mh_err;
             if (!mp_hdr.open(o.mmproj_path, mh_err, "qwen3vl_merger")) {
-                std::fprintf(stderr, "strata vision: cannot open mmproj %s: %s\n", o.mmproj_path.c_str(), mh_err.c_str());
+                std::fprintf(stderr, "slenderengine vision: cannot open mmproj %s: %s\n", o.mmproj_path.c_str(), mh_err.c_str());
                 return 2;
             }
             strata::vision::Geometry vg;
@@ -5447,14 +5603,14 @@ int main(int argc, char** argv) {
             for (size_t k = 0; k < o.cli_images.size(); ++k) {
                 std::FILE* f = std::fopen(o.cli_images[k].c_str(), "rb");
                 if (!f) {
-                    std::fprintf(stderr, "strata vision: cannot open %s\n", o.cli_images[k].c_str());
+                    std::fprintf(stderr, "slenderengine vision: cannot open %s\n", o.cli_images[k].c_str());
                     return 2;
                 }
                 std::fseek(f, 0, SEEK_END);
                 const long sz = std::ftell(f);
                 if (sz <= 0 || sz > (256l << 20)) {
                     std::fclose(f);
-                    std::fprintf(stderr, "strata vision: invalid or oversized image %s\n", o.cli_images[k].c_str());
+                    std::fprintf(stderr, "slenderengine vision: invalid or oversized image %s\n", o.cli_images[k].c_str());
                     return 2;
                 }
                 std::rewind(f);
@@ -5462,18 +5618,18 @@ int main(int argc, char** argv) {
                 const size_t got = std::fread(raw.data(), 1, (size_t) sz, f);
                 std::fclose(f);
                 if (got != (size_t) sz) {
-                    std::fprintf(stderr, "strata vision: short read on %s\n", o.cli_images[k].c_str());
+                    std::fprintf(stderr, "slenderengine vision: short read on %s\n", o.cli_images[k].c_str());
                     return 2;
                 }
                 strata::vision::Image img;
                 std::string derr;
                 if (!strata::vision::decode_image(raw.data(), raw.size(), img, derr)) {
-                    std::fprintf(stderr, "strata vision: decode failed (%s): %s\n", o.cli_images[k].c_str(), derr.c_str());
+                    std::fprintf(stderr, "slenderengine vision: decode failed (%s): %s\n", o.cli_images[k].c_str(), derr.c_str());
                     return 2;
                 }
                 const strata::vision::Size canvas = strata::vision::fit_size(img.w, img.h, vg);
                 if (canvas.w <= 0 || canvas.h <= 0) {
-                    std::fprintf(stderr, "strata vision: fit_size failed for %s\n", o.cli_images[k].c_str());
+                    std::fprintf(stderr, "slenderengine vision: fit_size failed for %s\n", o.cli_images[k].c_str());
                     return 2;
                 }
                 const int64_t fside = (int64_t) vg.patch * (int64_t) vg.merge;
@@ -5493,18 +5649,18 @@ int main(int argc, char** argv) {
             o.tokens = std::move(expanded);
         }
 #else
-        std::fprintf(stderr, "strata generate: --image requires CUDA build with strata_vision\n");
+        std::fprintf(stderr, "slenderengine: --image requires CUDA build with strata_vision\n");
         return 2;
 #endif
     }
     // P7 audit: positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
-        std::fprintf(stderr, "strata generate: --max-context must be below 2^31\n");
+        std::fprintf(stderr, "slenderengine: --max-context must be below 2^31\n");
         return 2;
     }
     if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
         o.tokens.size() > (size_t) (o.max_context - o.max_new)) {
-        std::fprintf(stderr, "strata generate: positive --max-new and --max-context must fit the prompt and generation\n");
+        std::fprintf(stderr, "slenderengine: positive --max-new and --max-context must fit the prompt and generation\n");
         return 2;
     }
     // THE ROPE KNOBS (rope_scaling.hpp).  Anything invalid dies here, at second zero, rather than becoming a
@@ -5519,7 +5675,7 @@ int main(int argc, char** argv) {
         else if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
         else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
         else if (!o.rope_scaling.empty()) {
-            std::fprintf(stderr, "strata generate: --rope-scaling must be none, linear or yarn (got '%s')\n",
+            std::fprintf(stderr, "slenderengine: --rope-scaling must be none, linear or yarn (got '%s')\n",
                          o.rope_scaling.c_str());
             return 2;
         }
@@ -5527,22 +5683,22 @@ int main(int argc, char** argv) {
         for (const double v : {o.rope_scale, o.rope_freq_base, o.rope_freq_scale, o.yarn_orig_ctx, o.yarn_ext_factor,
                                o.yarn_attn_factor, o.yarn_beta_fast, o.yarn_beta_slow})
             if (!std::isfinite(v)) {
-                std::fprintf(stderr, "strata generate: a rope scaling knob is not a finite number (%g)\n", v);
+                std::fprintf(stderr, "slenderengine: a rope scaling knob is not a finite number (%g)\n", v);
                 return 2;
             }
         // 0 is the absent default; an explicit factor must extend, not shrink
         if (o.rope_scale != 0 && o.rope_scale < 1.0) {
-            std::fprintf(stderr, "strata generate: --rope-scale %g must be >= 1 (it extends the context, not shrinks it)\n",
+            std::fprintf(stderr, "slenderengine: --rope-scale %g must be >= 1 (it extends the context, not shrinks it)\n",
                          o.rope_scale);
             return 2;
         }
         if (o.rope_freq_base != 0 && o.rope_freq_base <= 1.0) {
-            std::fprintf(stderr, "strata generate: --rope-freq-base must be a base above 1 (0 = the model's)\n");
+            std::fprintf(stderr, "slenderengine: --rope-freq-base must be a base above 1 (0 = the model's)\n");
             return 2;
         }
         if (o.rope_freq_scale < 0 || o.yarn_orig_ctx < 0 || o.yarn_ext_factor < -1.0 || o.yarn_attn_factor <= 0 ||
             o.yarn_beta_fast <= 0 || o.yarn_beta_slow <= 0) {
-            std::fprintf(stderr, "strata generate: invalid rope scaling knob (see usage: --yarn-ext-factor <0 = auto, "
+            std::fprintf(stderr, "slenderengine: invalid rope scaling knob (see usage: --yarn-ext-factor <0 = auto, "
                                  "--yarn-orig-ctx 0 = default, the rest positive)\n");
             return 2;
         }
@@ -5553,39 +5709,39 @@ int main(int argc, char** argv) {
                                            [](int slots) { return slots < 0; }) ||
         (o.expert_cache_remote[1] > 0 && o.expert_cache_remote[0] == 0) ||
         (o.expert_cache_remote[2] > 0 && o.expert_cache_remote[1] == 0)) {
-        std::fprintf(stderr, "strata generate: invalid sampling or resource parameter\n");
+        std::fprintf(stderr, "slenderengine: invalid sampling or resource parameter\n");
         return 2;
     }
     if (o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer") {
-        std::fprintf(stderr, "strata generate: --expert-cache-remote-placement must be stripe or layer\n");
+        std::fprintf(stderr, "slenderengine: --expert-cache-remote-placement must be stripe or layer\n");
         return 2;
     }
     if (o.remote_expert_opt && !o.serve) {
-        std::fprintf(stderr, "strata generate: --remote-expert-opt requires --serve\n");
+        std::fprintf(stderr, "slenderengine: --remote-expert-opt requires --serve\n");
         return 2;
     }
     // the peer tier is the second card's only user: a layer split or a remote expert cache would put a second engine
     // part (and a second copy of the same experts) on it
     if (o.peer_device >= 1 && (!o.layer_split.empty() || o.expert_cache_remote[0] > 0)) {
-        std::fprintf(stderr, "strata generate: --peer-device cannot be combined with %s\n",
+        std::fprintf(stderr, "slenderengine: --peer-device cannot be combined with %s\n",
                      !o.layer_split.empty() ? "--layer-split (use one or the other)"
                                             : "--expert-cache-device1..3 (the peer tier already caches experts there)");
         return 2;
     }
 
     if (o.native_flash_attn_short && o.max_context > 256) {
-        std::fprintf(stderr, "strata generate: --native-flash-attn-short requires --max-context <=256\n");
+        std::fprintf(stderr, "slenderengine: --native-flash-attn-short requires --max-context <=256\n");
         return 2;
     }
     if (o.native_flash_attn_short && (o.gpu_only_full || o.graph_only || o.gpu_stages)) {
-        std::fprintf(stderr, "strata generate: --native-flash-attn-short requires the normal decode loop for status validation\n");
+        std::fprintf(stderr, "slenderengine: --native-flash-attn-short requires the normal decode loop for status validation\n");
         return 2;
     }
     // The whole-model graph measurements replay every layer through CUDA0's session, which a layer split carves to
     // CUDA0's own range - the answer would read another stage's state.  Refused here rather than at the call, so
     // the reason is visible before 55 GB is loaded.
     if (multi_gpu && (o.gpu_only_full || o.gpu_stages)) {
-        std::fprintf(stderr, "strata generate: --gpu-only-full and --gpu-stages replay the whole model through one "
+        std::fprintf(stderr, "slenderengine: --gpu-only-full and --gpu-stages replay the whole model through one "
                              "session, which a layer split does not have; run them without --layer-split\n");
         return 2;
     }
@@ -5601,16 +5757,16 @@ int main(int argc, char** argv) {
                 }
             }
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "strata generate: --native-head-gguf %s: %s\n", o.native_head_gguf.c_str(), e.what());
+            std::fprintf(stderr, "slenderengine: --native-head-gguf %s: %s\n", o.native_head_gguf.c_str(), e.what());
             return 2;
         }
     }
     if (o.native_ple_key && (o.native_dense_gguf.empty() || o.no_ple)) {
-        std::fprintf(stderr, "strata generate: --native-ple-key requires PLE and --native-dense-gguf\n");
+        std::fprintf(stderr, "slenderengine: --native-ple-key requires PLE and --native-dense-gguf\n");
         return 2;
     }
     if (o.cpu_oracle_q8_0 && (o.expert_cache != 0 || !o.expert_profile.empty())) {
-        std::fprintf(stderr, "strata generate: --cpu-oracle-q8-0 cannot be combined with --expert-cache or --expert-profile until the GPU expert contract matches\n");
+        std::fprintf(stderr, "slenderengine: --cpu-oracle-q8-0 cannot be combined with --expert-cache or --expert-profile until the GPU expert contract matches\n");
         return 2;
     }
 
@@ -5633,7 +5789,7 @@ int main(int argc, char** argv) {
 #else
     if (!strata::kernels::cpu::cpu_avx2_ok() && isa_floor[0] == '\0') {
 #endif
-        std::fprintf(stderr, "strata generate: this CPU (%s) does not support AVX2 with FMA and F16C, which this engine's "
+        std::fprintf(stderr, "slenderengine: this CPU (%s) does not support AVX2 with FMA and F16C, which this engine's "
                              "CPU expert kernels need; Strata runs on Intel Haswell (2013), AMD Zen (2017) or newer. "
                              "Older CPUs are EXPERIMENTAL and slow: setup compiles an engine for them on this PC "
                              "(STRATA_ISA_FLOOR, see \"Older CPUs\" in docs/INSTALL.md)\n",
@@ -5643,23 +5799,23 @@ int main(int argc, char** argv) {
     if (isa_floor[0] != '\0') {
         const bool avx_floor = std::strcmp(isa_floor, "avx") == 0;
         if (avx_floor ? !strata::kernels::cpu::cpu_avx1_ok() : !strata::kernels::cpu::cpu_sse42_ok()) {
-            std::fprintf(stderr, "strata generate: this engine is the older-CPU build for %s, which this CPU (%s) does "
+            std::fprintf(stderr, "slenderengine: this engine is the older-CPU build for %s, which this CPU (%s) does "
                                  "not have%s\n", avx_floor ? "AVX" : "SSE4.2 with POPCNT",
                          strata::kernels::cpu::cpu_name().c_str(),
                          avx_floor ? "; compile it with STRATA_ISA_FLOOR=none" : "");
             return 2;
         }
         if (!strata::kernels::cpu::cpu_avx2_ok())
-            std::fprintf(stderr, "strata generate: EXPERIMENTAL older-CPU build (ggml-cpu for %s): this CPU has no AVX2, "
+            std::fprintf(stderr, "slenderengine: EXPERIMENTAL older-CPU build (ggml-cpu for %s): this CPU has no AVX2, "
                                  "so the CPU's experts run on ggml-cpu's kernels - expect it to be slow\n", isa_floor);
         else
-            std::fprintf(stderr, "strata generate: this is the older-CPU build (ggml-cpu for %s); this CPU has AVX2, "
+            std::fprintf(stderr, "slenderengine: this is the older-CPU build (ggml-cpu for %s); this CPU has AVX2, "
                                  "and the normal build is faster on it\n", isa_floor);
     }
 
 #else
     if (o.cpu_oracle_q8_0) {
-        std::fprintf(stderr, "strata generate: --cpu-oracle-q8-0 is the x86 Q8_0 activation contract; this CPU uses the "
+        std::fprintf(stderr, "slenderengine: --cpu-oracle-q8-0 is the x86 Q8_0 activation contract; this CPU uses the "
                              "scalar quantizer\n");
         return 2;
     }
@@ -5681,17 +5837,17 @@ int main(int argc, char** argv) {
                 int64_t k0 = g0.n_expert_used;
                 std::string gerr;
                 if (!strata::core::geometry_from_gguf(mg, g0, k0, gerr)) {
-                    std::fprintf(stderr, "strata generate: %s\n", gerr.c_str());
+                    std::fprintf(stderr, "slenderengine: %s\n", gerr.c_str());
                     return 1;
                 }
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata generate: reading geometry from %s: %s\n",
+                std::fprintf(stderr, "slenderengine: reading geometry from %s: %s\n",
                              o.native_preset.c_str(), e.what());
                 return 1;
             }
         }
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err, g0.n_embd, g0.n_ff)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
@@ -5701,7 +5857,7 @@ int main(int argc, char** argv) {
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
             if (!strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
-                std::fprintf(stderr, "strata generate: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
+                std::fprintf(stderr, "slenderengine: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
                                      "engine has no GPU kernels for\n", (long long) l,
                              strata::ggml_type_name((uint32_t) f.gu_type), strata::ggml_type_name((uint32_t) f.d_type),
                              f.gu_type, f.d_type);
@@ -5720,7 +5876,7 @@ int main(int argc, char** argv) {
         // kernels but have not been run end to end with such a pack: said here, not refused (the P2P prompt peer
         // says the same in Prefill::set_peer).  The former opt-in STRATA_APR is no longer read.
         if (strata::kernels::cpu::hadamard_spec().any()) {
-            std::fprintf(stderr, "strata generate: APR pack: Hadamard-folded experts (block %d)\n",
+            std::fprintf(stderr, "slenderengine: APR pack: Hadamard-folded experts (block %d)\n",
                          strata::kernels::cpu::hadamard_spec().block);
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
             int dev = 0;
@@ -5729,7 +5885,7 @@ int main(int argc, char** argv) {
                 std::string arch(p.gcnArchName);
                 if (const size_t colon = arch.find(':'); colon != std::string::npos) arch.resize(colon);
                 if (arch != "gfx1151")
-                    std::fprintf(stderr, "strata generate: warning: Hadamard-folded experts are validated end to end "
+                    std::fprintf(stderr, "slenderengine: warning: Hadamard-folded experts are validated end to end "
                                          "on gfx1151 among AMD GPUs, not yet on %s\n", arch.c_str());
             } else {
                 (void) cudaGetLastError();
@@ -5749,16 +5905,16 @@ int main(int argc, char** argv) {
         int n_vis = 0;
         if (cudaGetDeviceCount(&n_vis) != cudaSuccess || primary_device >= n_vis) {
             cudaGetLastError();
-            std::fprintf(stderr, "strata generate: STRATA_PRIMARY_DEVICE=%d: no such visible device (%d visible)\n",
+            std::fprintf(stderr, "slenderengine: STRATA_PRIMARY_DEVICE=%d: no such visible device (%d visible)\n",
                          primary_device, n_vis);
             return 2;
         }
         if (cudaSetDevice(primary_device) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: STRATA_PRIMARY_DEVICE=%d: cudaSetDevice failed: %s\n",
+            std::fprintf(stderr, "slenderengine: STRATA_PRIMARY_DEVICE=%d: cudaSetDevice failed: %s\n",
                          primary_device, cudaGetErrorString(cudaGetLastError()));
             return 1;
         }
-        std::fprintf(stderr, "strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
+        std::fprintf(stderr, "slenderengine: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
     }
     // ---- STRATA_EXPERT_NIBBLE=1 keeps the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as 4-bit codes in their VRAM
     // slots (strata/core/expert_nibble.hpp).  Unset or 0: nothing here runs, no table is set, and every slot size below is
@@ -5779,7 +5935,7 @@ int main(int argc, char** argv) {
         }
         if (!why.empty()) {
             // a warning, not a refusal: this start goes on as it would without the switch (the usual GGUF slots)
-            std::fprintf(stderr, "strata generate: WARNING: STRATA_EXPERT_NIBBLE is off for this start: %s; the expert slots "
+            std::fprintf(stderr, "slenderengine: WARNING: STRATA_EXPERT_NIBBLE is off for this start: %s; the expert slots "
                                  "stay GGUF blocks\n", why.c_str());
             nib::set_layers({});
         } else {
@@ -5795,7 +5951,7 @@ int main(int argc, char** argv) {
                 ++by_fmt[v.gu_type == nib::kIQ2_S ? 0 : v.gu_type == nib::kIQ3_XXS ? 1 : 2];
                 more += (v.slot_bytes - (v.raw_bytes + 255) / 256 * 256) * (uint64_t) lay.n_expert;
             }
-            std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: %lld of %lld layers keep their gate/up experts as 4-bit "
+            std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: %lld of %lld layers keep their gate/up experts as 4-bit "
                                  "codes in VRAM (IQ2_S %lld, IQ3_XXS %lld, IQ3_S %lld), %.2f GiB more VRAM than their GGUF "
                                  "blobs for all %lld experts of each; the adaptive tier is off (--adapt-swaps 0)%s\n",
                          (long long) n_on, (long long) lay.n_layers, (long long) by_fmt[0], (long long) by_fmt[1],
@@ -5813,10 +5969,10 @@ int main(int argc, char** argv) {
         // allocating GPU0 weights or mapping the large host expert arena.
         double free_gib = 0;
         if (!strata::core::RemoteExperts::preflight(remote_dev[r], free_gib, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
+        std::fprintf(stderr, "slenderengine: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
                      remote_dev[r], free_gib);
     }
     // plan v0.3 P6: the PCIe share of the missed experts, measured per kind of pack (the paper, finding on PCIe).
@@ -5852,7 +6008,7 @@ int main(int argc, char** argv) {
             o.pcie_frac = base;
         } else if (!native_pack) {
             o.pcie_frac = base;
-            std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s); the canonical pack "
+            std::fprintf(stderr, "slenderengine: PCIe probe: %.1f GB/s host->device (best of %s); the canonical pack "
                                  "starts at pcie_frac %.2f and refines it from the CPU pool's speed\n", bw, bursts.c_str(), base);
 #if !defined(STRATA_USE_HIP)
             o.pcie_frac_auto = !o.deterministic && o.layer_split.empty();
@@ -5860,7 +6016,7 @@ int main(int argc, char** argv) {
 #endif
         } else if (bw > 0.0) {
             o.pcie_frac = pcie_frac_for_gbps(bw, base);
-            std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
+            std::fprintf(stderr, "slenderengine: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
                                  "(default %.2f)\n", bw, bursts.c_str(), o.pcie_frac, base);
             // 0.1.43: split opt-in + gfx12 default-on (decode_defaults_arch_ok).  Other HIP parts: STRATA_PCIE_FRAC_DEFAULT=auto
             // turns the refinement on (pcie_auto_fork_arch_ok); the pool timings and miss counts it reads are engine-generic.
@@ -5870,7 +6026,7 @@ int main(int argc, char** argv) {
             o.pcie_probe_gbps = bw;
         } else {
             o.pcie_frac = base;
-            std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
+            std::fprintf(stderr, "slenderengine: PCIe probe failed -> pcie_frac default %.2f\n", base);
         }
     }
     // STRATA_PCIE_BALANCE=1 (opt-in): each verify layer's PCIe count from measured costs (Verifier::set_pcie_balance)
@@ -5895,7 +6051,7 @@ int main(int argc, char** argv) {
         if (!strata::kernels::cpu::cpu_features().usable()) {
             std::error_code ec;
             const std::filesystem::path pk(o.pack);
-            std::fprintf(stderr, "strata generate: %s has no native_experts.txt, so it is read as the canonical Q2_0 "
+            std::fprintf(stderr, "slenderengine: %s has no native_experts.txt, so it is read as the canonical Q2_0 "
                                  "pack, whose CPU kernel needs AVX-512.\n"
                                  "        An NVFP4, i-quant or Unsloth pack has that file in the folder given as --pack "
                                  "and runs on an AVX2 CPU as well;\n",
@@ -5908,7 +6064,7 @@ int main(int argc, char** argv) {
         }
         strata::kernels::cpu::cpu_require_expert_support();
     } else if (!strata::kernels::cpu::cpu_avx512_ok())
-        std::fprintf(stderr, "strata generate: this CPU has no AVX-512: the expert kernels run on %s "
+        std::fprintf(stderr, "slenderengine: this CPU has no AVX-512: the expert kernels run on %s "
                              "(multi-token for the i-quant gate/up rows)\n",
                      !strata::kernels::cpu::cpu_avx2_ok()
                          ? (strata::kernels::cpu::cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr
@@ -5926,7 +6082,7 @@ int main(int argc, char** argv) {
         if (o.gdn_state == "bf16") return strata::core::GdnStateDtype::BF16;
         if (o.gdn_state == "f32") return strata::core::GdnStateDtype::F32;
         if (o.gdn_state != "auto") {
-            std::fprintf(stderr, "strata generate: WARNING: unknown --gdn-state '%s', using f32\n", o.gdn_state.c_str());
+            std::fprintf(stderr, "slenderengine: WARNING: unknown --gdn-state '%s', using f32\n", o.gdn_state.c_str());
             return strata::core::GdnStateDtype::F32;
         }
         const char* env = std::getenv("STRATA_GDN_STATE");
@@ -5951,7 +6107,7 @@ int main(int argc, char** argv) {
     // Wave 6 W6-B: native packs run verify windows only (never single-token session_capture/session_token).
     strata::core::session_set_skip_single_token_scratch(native_pack && !o.gpu_only_full);
     if (gdn_dtype == strata::core::GdnStateDtype::BF16) {
-        std::fprintf(stderr, "strata generate: GDN recurrent state: BF16 (-50%% GDN state VRAM, FP32 recurrence math)\n");
+        std::fprintf(stderr, "slenderengine: GDN recurrent state: BF16 (-50%% GDN state VRAM, FP32 recurrence math)\n");
     }
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
@@ -5972,12 +6128,12 @@ int main(int argc, char** argv) {
                 strata::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
                 std::string gerr;
                 if (!strata::core::geometry_from_gguf(model_gguf, g, K, gerr)) {
-                    std::fprintf(stderr, "strata generate: %s\n", gerr.c_str());
+                    std::fprintf(stderr, "slenderengine: %s\n", gerr.c_str());
                     return 1;
                 }
                 const std::string mismatch = strata::core::compiled_geometry_mismatch(g);
                 if (!mismatch.empty()) {
-                    std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
+                    std::fprintf(stderr, "slenderengine: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
                     return 1;
                 }
                 const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
@@ -5987,7 +6143,7 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata generate: reading the model's geometry from %s: %s\n",
+                std::fprintf(stderr, "slenderengine: reading the model's geometry from %s: %s\n",
                              o.native_preset.c_str(), e.what());
                 return 1;
             }
@@ -6002,7 +6158,7 @@ int main(int argc, char** argv) {
             if (gguf_rope_type == "linear") rope_cfg.type = RST::Linear;
             else if (gguf_rope_type == "yarn") rope_cfg.type = RST::YaRN;
             else if (gguf_rope_type != "none") {
-                std::fprintf(stderr, "strata generate: %s carries rope.scaling.type '%s' - none, linear or yarn only\n",
+                std::fprintf(stderr, "slenderengine: %s carries rope.scaling.type '%s' - none, linear or yarn only\n",
                              o.native_preset.c_str(), gguf_rope_type.c_str());
                 return 2;
             }
@@ -6029,14 +6185,14 @@ int main(int argc, char** argv) {
             rope_cfg = strata::kernels::RopeScaling{};
             rope_cfg.freq_base = base;
             if (knobs)
-                std::fprintf(stderr, "strata generate: note: no rope scaling is active (none), so --rope-scale, "
+                std::fprintf(stderr, "slenderengine: note: no rope scaling is active (none), so --rope-scale, "
                                      "--rope-freq-scale and the --yarn-* knobs have no effect\n");
         }
         // THE RESOLVED CONFIG IS VALIDATED AS A WHOLE, with the one rule every rotation site also applies
         // (rope_scaling.hpp): the CLI ranges above cannot see a model-file value, nor a combination such as a
         // --rope-freq-scale that turns the resolved factor non-finite.
         if (const char* why = strata::kernels::rope_scaling_invalid(rope_cfg)) {
-            std::fprintf(stderr, "strata generate: invalid rope scaling configuration: %s (type %s, factor %g, "
+            std::fprintf(stderr, "slenderengine: invalid rope scaling configuration: %s (type %s, factor %g, "
                                  "freq_scale %g, base %g, original context %g)\n",
                          why, rope_cfg.type == RST::YaRN ? "yarn" : rope_cfg.type == RST::Linear ? "linear" : "none",
                          rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.orig_ctx);
@@ -6046,20 +6202,20 @@ int main(int argc, char** argv) {
         if (rope_cfg.type != RST::None) {
             const char* tn = rope_cfg.type == RST::YaRN ? "yarn" : "linear";
             std::fprintf(stderr,
-                         "strata generate: rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), "
+                         "slenderengine: rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), "
                          "--max-context %lld against a trained context of %.0f\n",
                          tn, rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.mscale(),
                          (long long) o.max_context, rope_cfg.orig_ctx);
             if ((double) o.max_context <= rope_cfg.orig_ctx)
                 std::fprintf(stderr,
-                             "strata generate: note: the context is within the trained %.0f - no position needs the "
+                             "slenderengine: note: the context is within the trained %.0f - no position needs the "
                              "extension, and the resolved scaling still applies to every angle\n",
                              rope_cfg.orig_ctx);
             // only when there IS a magnitude correction: YaRN's log term (ext_factor != 0) or an explicit
             // --yarn-attn-factor; plain linear (mscale 1) has none, and saying otherwise was TODO 22
             if (rope_cfg.mscale() != 1.0)
                 std::fprintf(stderr,
-                             "strata generate: note: the %s magnitude correction scales cos and sin by %.6f "
+                             "slenderengine: note: the %s magnitude correction scales cos and sin by %.6f "
                              "at every position\n",
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
@@ -6067,7 +6223,7 @@ int main(int argc, char** argv) {
     for (size_t ti = 0; ti < o.tokens.size(); ++ti) {
         if (o.tokens[ti] < 0 || o.tokens[ti] >= g.n_vocab) {
             std::fprintf(stderr,
-                         "strata generate: prompt token[%zu]=%lld is out of range [0, %lld)\n",
+                         "slenderengine: prompt token[%zu]=%lld is out of range [0, %lld)\n",
                          ti, (long long) o.tokens[ti], (long long) g.n_vocab);
             return 2;
         }
@@ -6124,18 +6280,18 @@ int main(int argc, char** argv) {
         }
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
-            std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
+            std::fprintf(stderr, "slenderengine: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
         if (!native_embed.load(o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf}, g.n_embd,
                                g.n_vocab, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         strata::core::set_native_embed(&native_embed);
-        std::fprintf(stderr, "strata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
+        std::fprintf(stderr, "slenderengine: native pack: %s experts (largest blob %.2f MB), token embedding "
                              "%s %s (%.0f MiB, %.1f s)\n",
                      o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
                      strata::ggml_type_name((uint32_t) native_embed.type()),
@@ -6174,7 +6330,7 @@ int main(int argc, char** argv) {
                     if (strata::core::read_expert_profile(pstr, g.n_layers, g.n_expert, probe_pairs, probe_slots, probe_err)) {
                         o.expert_profile = pstr;
                         if (o.expert_cache == 0 && !o.expert_cache_given) o.expert_cache = -1;
-                        std::fprintf(stderr, "strata generate: auto-loaded %lldx%lld expert profile (%s)\n",
+                        std::fprintf(stderr, "slenderengine: auto-loaded %lldx%lld expert profile (%s)\n",
                                      (long long) g.n_layers, (long long) g.n_expert, o.expert_profile.c_str());
                         found_prof = true;
                         break;
@@ -6184,7 +6340,7 @@ int main(int argc, char** argv) {
         }
     }
     if (multi_gpu && o.expert_profile.empty() && !auto_profile_elig) {
-        std::fprintf(stderr, "strata generate: a layer split across GPUs needs --expert-profile (or --expert-cache != 0 and --spec >= 2 for auto-synthesized placement)\n");
+        std::fprintf(stderr, "slenderengine: a layer split across GPUs needs --expert-profile (or --expert-cache != 0 and --spec >= 2 for auto-synthesized placement)\n");
         return 2;
     }
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
@@ -6193,7 +6349,7 @@ int main(int argc, char** argv) {
     if (!o.keep_canonical) {
         if (!o.native_dense_gguf.empty() &&
             !strata::core::NativeDense::served_names(o.native_dense_gguf, o.native_ple_key, skip, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         if (!o.native_head_gguf.empty()) skip.insert("output.weight");
@@ -6201,7 +6357,7 @@ int main(int argc, char** argv) {
         if (!native_pack) skip.erase("blk.1.ple_key.weight");
         // #326: a --compat-bf16 pack (OrcaRouter IQ3_XXS) keeps its BF16 key in the arena
         if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         if (native_pack) skip.insert("token_embd.weight");
@@ -6310,14 +6466,14 @@ int main(int argc, char** argv) {
                 if (sw::split_feasible(base_room.data(), ndl, g.n_layers, per_layer_f, wm.head_mib + wm.drafter_mib)) break;
                 int worst = 1;
                 for (int i = 2; i < ndl; ++i) if (base_room[(size_t) i] < base_room[(size_t) worst]) worst = i;
-                std::fprintf(stderr, "strata generate: short of GPU memory: even with the drafter and the head moved off, %d cards with %.2f GiB of room in all cannot hold the %lld layers "
+                std::fprintf(stderr, "slenderengine: short of GPU memory: even with the drafter and the head moved off, %d cards with %.2f GiB of room in all cannot hold the %lld layers "
                                      "(%.2f GiB): the layer split runs without CUDA%d\n", ndl, (double) sum_room / 1024.0, (long long) g.n_layers,
                              (double) (per_layer_f * g.n_layers) / 1024.0, devs[(size_t) worst]);
                 devs.erase(devs.begin() + worst);
                 free_mib.erase(free_mib.begin() + worst);
             }
             if (short_any && devs.size() == 1) {
-                std::fprintf(stderr, "strata generate: short of GPU memory: no other card has room, so the model runs on CUDA%d alone with the experts that do not fit in RAM\n", devs[0]);
+                std::fprintf(stderr, "slenderengine: short of GPU memory: no other card has room, so the model runs on CUDA%d alone with the experts that do not fit in RAM\n", devs[0]);
                 multi_gpu = false;
                 split_auto = false;
                 split_devs.clear();
@@ -6342,7 +6498,7 @@ int main(int argc, char** argv) {
                     std::string ks;
                     int64_t run = 0;
                     for (int i = 0; i + 1 < nd; ++i) { run += share[(size_t) i]; at.push_back(run); ks += (ks.empty() ? "" : ",") + std::to_string(run); }
-                    std::fprintf(stderr, "strata generate: short of GPU memory: CUDA%d has %.2f GiB free and a layer split card needs about %.2f GiB beside a full copy of the dense weights "
+                    std::fprintf(stderr, "slenderengine: short of GPU memory: CUDA%d has %.2f GiB free and a layer split card needs about %.2f GiB beside a full copy of the dense weights "
                                          "(%.2f GiB): the split is chosen from what each card has free (--layer-split %s) and every card loads only the dense weights of its own layers "
                                          "(STRATA_STAGE_TRIM=0 keeps the copies)\n",
                                  short_dev, (double) short_free / 1024.0,
@@ -6367,7 +6523,7 @@ int main(int argc, char** argv) {
     }
     const bool stage_trim = trim_asked && multi_gpu && !split_auto && !split_at.empty();
     if (o.trim_stage_weights && !multi_gpu)
-        std::fprintf(stderr, "strata generate: --trim-stage-weights needs a layer split across GPUs (ignored)\n");
+        std::fprintf(stderr, "slenderengine: --trim-stage-weights needs a layer split across GPUs (ignored)\n");
     // Only `--layer-split auto` WITH the trim asked loads the later stages' weights after the split search (they can
     // only be trimmed once the split is known).  Every other run keeps the 0.1.39 order: weights first, then the
     // search - so without the trim nothing about a split moves.
@@ -6395,7 +6551,7 @@ int main(int argc, char** argv) {
     if (stage_trim) {
         add_foreign(0, split_at[0], skip, o.mmap_experts);
         strata::core::NativeDense::set_layer_range(0, (int) split_at[0]);
-        std::fprintf(stderr, "strata generate: layer split: CUDA0 loads the dense weights of layers 0-%lld only\n",
+        std::fprintf(stderr, "slenderengine: layer split: CUDA0 loads the dense weights of layers 0-%lld only\n",
                      (long long) split_at[0] - 1);
     }
     // STRATA_HC_REQ8=1 (opt-in, changes the output): the hyper-connection projections are not loaded as BF16;
@@ -6403,13 +6559,13 @@ int main(int argc, char** argv) {
     // goes to the expert cache like any other.  (Upstream's STRATA_HC_Q8 is a different thing: the GGUF's Q8_0 bytes.)
     const bool hc_req8_env = std::getenv("STRATA_HC_REQ8") != nullptr && std::atoi(std::getenv("STRATA_HC_REQ8")) != 0;
     if (hc_req8_env && multi_gpu)
-        std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
+        std::fprintf(stderr, "slenderengine: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
                              "projections are used\n");
     const bool hc_q8 = hc_req8_env && !multi_gpu;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
     if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
-        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
         return 1;
     }
     void* arena = nullptr;
@@ -6425,7 +6581,7 @@ int main(int argc, char** argv) {
             if ((cudaGetDeviceCount(&n_hip) != cudaSuccess || n_hip < 1) && ::access("/dev/kfd", F_OK) == 0 &&
                 ::access("/dev/kfd", R_OK | W_OK) != 0) {
                 cudaGetLastError();
-                std::fprintf(stderr, "strata generate: no GPU is visible (%s) and this user cannot open /dev/kfd "
+                std::fprintf(stderr, "slenderengine: no GPU is visible (%s) and this user cannot open /dev/kfd "
                                      "(permission denied): it is not another program holding the GPU. Add your user to "
                                      "the render and video groups - sudo usermod -aG render,video $USER - then log out "
                                      "and in again\n", cudaGetErrorString(ce));
@@ -6435,7 +6591,7 @@ int main(int argc, char** argv) {
 #endif
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
-        std::fprintf(stderr, "strata generate: cudaMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
+        std::fprintf(stderr, "slenderengine: cudaMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
                              "MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert "
                              "caches: another program (or an engine that is still exiting) holds the rest - "
                              "nvidia-smi / rocm-smi lists them\n",
@@ -6460,16 +6616,16 @@ int main(int argc, char** argv) {
     };
     strata::core::WeightTable wt;
     if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
-        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
         return 1;
     }
     if (hc_q8) {
         uint64_t qb = 0;
-        if (!wt.load_hc_q8(o.pack, qb, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
-        std::fprintf(stderr, "strata generate: STRATA_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, "
+        if (!wt.load_hc_q8(o.pack, qb, err)) { std::fprintf(stderr, "slenderengine: %s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "slenderengine: STRATA_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, "
                              "%llu MiB\n", (unsigned long long) (qb >> 20));
     }
-    std::fprintf(stderr, "strata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
+    std::fprintf(stderr, "slenderengine: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
                          "skipped: served natively)\n",
                  (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
     mem_mark("the pack weights");
@@ -6477,10 +6633,10 @@ int main(int argc, char** argv) {
     strata::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
         if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
-            std::fprintf(stderr, "strata generate: native dense projections: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: native dense projections: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
+        std::fprintf(stderr, "slenderengine: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
     }
     // ---- THE LAYER SPLIT'S SPILL WALK, STEP 1: THE TRIM.  CUDA0 holds the whole dense set now; every later card is about to load a copy of it (3.5 GiB for IQ3_S), which on a
@@ -6505,7 +6661,7 @@ int main(int argc, char** argv) {
             if (cudaMemGetInfo(&fb_w, &tb_w) != cudaSuccess) { (void) cudaGetLastError(); continue; }
             const bool last_w = i + 1 == split_devs.size();
             if (strata::program::split_walk::trim_needed((int64_t) (fb_w >> 20), wm, last_w)) {
-                std::fprintf(stderr, "strata generate: short of GPU memory: CUDA%d has %.2f GiB free and a layer split card needs about %.2f GiB beside a full copy of the dense weights "
+                std::fprintf(stderr, "slenderengine: short of GPU memory: CUDA%d has %.2f GiB free and a layer split card needs about %.2f GiB beside a full copy of the dense weights "
                                      "(%.2f GiB): each later card loads only the dense weights of its own layers (STRATA_STAGE_TRIM=0 keeps the copy)\n",
                              split_devs[i], (double) fb_w / 1073741824.0, (double) strata::program::split_walk::untrimmed_need_mib(wm, last_w) / 1024.0,
                              (double) wm.dense_mib / 1024.0);
@@ -6549,7 +6705,7 @@ int main(int argc, char** argv) {
             if (!found.empty()) {
                 o.mmproj_path = found;
                 o.vision = true;
-                std::fprintf(stderr, "strata vision: auto-discovered mmproj: %s (0 MiB VRAM at rest)\n",
+                std::fprintf(stderr, "slenderengine vision: auto-discovered mmproj: %s (0 MiB VRAM at rest)\n",
                              o.mmproj_path.c_str());
             }
         }
@@ -6567,7 +6723,7 @@ int main(int argc, char** argv) {
         if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
             cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                 cudaSuccess) {
-            std::fprintf(stderr, "strata generate: cannot allocate the image position table\n");
+            std::fprintf(stderr, "slenderengine: cannot allocate the image position table\n");
             return 1;
         }
         strata::kernels::mrope_table_set(d_mrope);
@@ -6579,7 +6735,7 @@ int main(int argc, char** argv) {
     if (!o.cvec_files.empty()) {
         std::string ce;
         if (!load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
-            std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
+            std::fprintf(stderr, "slenderengine: control vector: %s\n", ce.c_str());
             return 2;
         }
     }
@@ -6596,7 +6752,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_LORA)
         std::string lerr;
         if (!lora_set.load(o.lora_specs, "", (int) g.n_layers, lerr)) {
-            std::fprintf(stderr, "strata generate: --lora: %s\n", lerr.c_str());
+            std::fprintf(stderr, "slenderengine: --lora: %s\n", lerr.c_str());
             return 2;
         }
         lora_set.attach_to_weights(wt);
@@ -6609,14 +6765,14 @@ int main(int argc, char** argv) {
                           o.lora_specs.size(), lora_set.max_rank(), (unsigned long long) lora_digest);
             lora_info = lbuf;
         }
-        std::fprintf(stderr, "strata generate: %s\n", lora_summary.c_str());
+        std::fprintf(stderr, "slenderengine: %s\n", lora_summary.c_str());
 #else
-        std::fprintf(stderr, "strata generate: --lora requires a CUDA/HIP build with STRATA_HAVE_LORA\n");
+        std::fprintf(stderr, "slenderengine: --lora requires a CUDA/HIP build with STRATA_HAVE_LORA\n");
         return 2;
 #endif
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
-        std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
+        std::fprintf(stderr, "slenderengine: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
         return 2;
     }
@@ -6632,7 +6788,7 @@ int main(int argc, char** argv) {
     // 0.805 us inside a graph.  **That is an ~8x penalty on every launch in the engine.**
     cudaStream_t main_stream = nullptr;
     if (cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking) != cudaSuccess) {
-        std::fprintf(stderr, "strata generate: cannot create the main stream\n");
+        std::fprintf(stderr, "slenderengine: cannot create the main stream\n");
         return 1;
     }
     void* const main_cs = (void*) main_stream;
@@ -6650,12 +6806,12 @@ int main(int argc, char** argv) {
     if (!o.dump_halves.empty()) {
         half_dump = std::fopen(o.dump_halves.c_str(), "wb");
         if (half_dump == nullptr) {
-            std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_halves.c_str());
+            std::fprintf(stderr, "slenderengine: cannot write %s\n", o.dump_halves.c_str());
             return 1;
         }
         const size_t n = (size_t) g.n_layers * (size_t) half_stride;
         if (cudaHostAlloc((void**) &half_stage, n * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: cannot pin the half-dump staging buffer\n");
+            std::fprintf(stderr, "slenderengine: cannot pin the half-dump staging buffer\n");
             return 1;
         }
         ss.block.dump = half_stage;
@@ -6663,7 +6819,7 @@ int main(int argc, char** argv) {
 
     strata::core::Doorbell db;
     if (strata::core::doorbell_init(g, K, db) == 0) {
-        std::fprintf(stderr, "strata generate: doorbell_init failed\n");
+        std::fprintf(stderr, "slenderengine: doorbell_init failed\n");
         return 1;
     }
     ss.db = &db;
@@ -6689,11 +6845,11 @@ int main(int argc, char** argv) {
                 try {
                     const strata::GgufModel gm(o.native_shards);
                     if (!strata::kernels::ple_consts_from_gguf(gm, ple_consts, cerr)) {
-                        std::fprintf(stderr, "strata generate: %s\n", cerr.c_str());
+                        std::fprintf(stderr, "slenderengine: %s\n", cerr.c_str());
                         return 1;
                     }
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "strata generate: reading PLE metadata from %s: %s\n",
+                    std::fprintf(stderr, "slenderengine: reading PLE metadata from %s: %s\n",
                                  o.native_shards.front().c_str(), e.what());
                     return 1;
                 }
@@ -6702,17 +6858,17 @@ int main(int argc, char** argv) {
                     const strata::GgufFile pf(o.ple_gguf);
                     if (!strata::kernels::ple_consts_from_gguf(pf, ple_consts, cerr,
                                                                pf.find("per_layer_token_embd.weight"))) {
-                        std::fprintf(stderr, "strata generate: %s\n", cerr.c_str());
+                        std::fprintf(stderr, "slenderengine: %s\n", cerr.c_str());
                         return 1;
                     }
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "strata generate: reading PLE metadata from %s: %s\n",
+                    std::fprintf(stderr, "slenderengine: reading PLE metadata from %s: %s\n",
                                  o.ple_gguf.c_str(), e.what());
                     return 1;
                 }
             }
             if (ple_consts.n_embd != (int) g.n_embd) {
-                std::fprintf(stderr, "strata generate: PLE n_embd (%d, head_dim=%d) disagrees with model n_embd (%lld)\n",
+                std::fprintf(stderr, "slenderengine: PLE n_embd (%d, head_dim=%d) disagrees with model n_embd (%lld)\n",
                              ple_consts.n_embd, ple_consts.head_dim, (long long) g.n_embd);
                 return 1;
             }
@@ -6736,7 +6892,7 @@ int main(int argc, char** argv) {
             if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
         }
         if (!ple_table.open(o.ple_gguf, err, pio, (int) g.n_embd)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         // 0.2.7 (R9700 measurement): keep the table resident in RAM when the PC can afford it.  The rows of a
@@ -6786,11 +6942,11 @@ int main(int argc, char** argv) {
                                  (double) *available / (1ull << 30));
                 } else {
                     // Back to what was asked for; a table that cannot be mapped must not stop the engine.
-                    std::fprintf(stderr, "strata generate: resident PLE table failed (%s); keeping direct reads\n",
+                    std::fprintf(stderr, "slenderengine: resident PLE table failed (%s); keeping direct reads\n",
                                  ram_err.c_str());
                     pio = direct_pio;
                     if (!ple_table.open(o.ple_gguf, err, pio, (int) g.n_embd)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                        std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                         return 1;
                     }
                 }
@@ -6802,7 +6958,7 @@ int main(int argc, char** argv) {
             constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
             const double rps = ple_direct_rows_per_s(ple_table);
             if (rps >= kSlowRowsPerS)
-                std::fprintf(stderr, "strata generate: PLE direct read probe: %.0f rows/s (fine)\n", rps);
+                std::fprintf(stderr, "slenderengine: PLE direct read probe: %.0f rows/s (fine)\n", rps);
             if (rps > 0 && rps < kSlowRowsPerS) {
                 // #1984 #1971 #2040: on no platform is the switch made on its own.  Windows: the mapped reads stalled prompts (the first chunk waits for 16 serial page faults
                 // a token from a cold table with no progress mark).  Linux SATA SSD: the 15K rows/s bar is NVMe-calibrated, a SATA SSD
@@ -6811,7 +6967,7 @@ int main(int argc, char** argv) {
                 bool auto_mmap = !o.ple_io_explicit;
                 if (const char* am = std::getenv("STRATA_PLE_AUTO_MMAP"); am == nullptr || std::atoi(am) == 0) auto_mmap = false;
                 if (auto_mmap) {
-                    std::fprintf(stderr, "strata generate: --ple-io direct measures slow here (%.0f rows/s, about %.0f MB/s of "
+                    std::fprintf(stderr, "slenderengine: --ple-io direct measures slow here (%.0f rows/s, about %.0f MB/s of "
                                          "random 4 KiB reads): using --ple-io mmap instead (the OS file cache holds the pages; "
                                          "--ple-io direct forces the old mode, --ple-io ram keeps the table in RAM)\n",
                                  rps, rps * 4096.0 / 1e6);
@@ -6819,11 +6975,11 @@ int main(int argc, char** argv) {
                     pio.mode = strata::kernels::PleIo::Mmap;
                     pio.keepalive_ms = 0;
                     if (!ple_table.open(o.ple_gguf, err, pio, (int) g.n_embd)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                        std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                         return 1;
                     }
                 } else {
-                    std::fprintf(stderr, "strata generate: WARNING: --ple-io direct measures slow here (%.0f rows/s, about %.0f "
+                    std::fprintf(stderr, "slenderengine: WARNING: --ple-io direct measures slow here (%.0f rows/s, about %.0f "
                                          "MB/s of random 4 KiB reads): a prompt can spend minutes reading layer 1 and trip the "
                                          "stall watchdog (#1425, #1629). --ple-io mmap was 40-100x faster on some DRAM-less NVMe drives but 7x slower on a SATA SSD (#2040), so it is not chosen for you; "
                                          "--ple-io ram needs the RAM for the table%s\n", rps, rps * 4096.0 / 1e6,
@@ -6837,23 +6993,23 @@ int main(int argc, char** argv) {
             // can take longer than the stall watchdog's 60 s for one prompt chunk's rows.  Recommended, not forced.
             std::string dev;
             if (!under_wddm() && on_rotational_disk(o.ple_gguf, dev) == 1)   // (WSL's virtual disk says rotational)
-                std::fprintf(stderr, "strata generate: WARNING: the n-gram table (%s) is on a rotational disk (%s): "
+                std::fprintf(stderr, "slenderengine: WARNING: the n-gram table (%s) is on a rotational disk (%s): "
                                      "--ple-io direct reads it at random and can stall a prompt for minutes (#605). "
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
                                      "recommended\n", o.ple_gguf.c_str(), dev.c_str());
         }
 #endif
         if (pio.lock)
-            std::fprintf(stderr, "strata generate: PLE table %s (%s) in %.1f s\n",
+            std::fprintf(stderr, "slenderengine: PLE table %s (%s) in %.1f s\n",
                          ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
                          ple_auto_ram ? "--ple-io ram chosen by the residency policy" : "--ple-io ram",
                          std::chrono::duration<double>(Clock::now() - tpl).count());
         if (pio.keepalive_ms > 0)
-            std::fprintf(stderr, "strata generate: the SSD is kept awake while rows are read: one page of the table after "
+            std::fprintf(stderr, "slenderengine: the SSD is kept awake while rows are read: one page of the table after "
                                  "%.0f ms without a read, until %.0f s after the last request "
                                  "(STRATA_SSD_KEEPALIVE=0 turns it off)\n", pio.keepalive_ms, pio.keepalive_window_s);
         else if (pio.mode == strata::kernels::PleIo::Direct)
-            std::fprintf(stderr, "strata generate: SSD keep-alive off: the SSD may fall asleep between reads\n");
+            std::fprintf(stderr, "slenderengine: SSD keep-alive off: the SSD may fall asleep between reads\n");
         const strata::core::WeightRef* wk = wt.find("blk.1.ple_key.weight");
         const strata::core::WeightRef* wv = wt.find("blk.1.ple_value.weight");
         const strata::core::WeightRef* wnk = wt.find("blk.1.ple_norm_key.weight");
@@ -6861,7 +7017,7 @@ int main(int argc, char** argv) {
         const strata::core::WeightRef* wnc = wt.find("blk.1.ple_norm_conv.weight");
         const strata::core::WeightRef* wc = wt.find("blk.1.ple_conv1d.weight");
         if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
-            std::fprintf(stderr, "strata generate: the pack has no blk.1.ple_* tensors, so the PLE cannot be "
+            std::fprintf(stderr, "slenderengine: the pack has no blk.1.ple_* tensors, so the PLE cannot be "
                                  "wired - and running without it is a DIFFERENT MODEL (LEDGER L123)\n");
             return 1;
         }
@@ -6876,7 +7032,7 @@ int main(int argc, char** argv) {
         }
         if (o.native_ple_key && wk->quantized()) {
             if (!wk->native_data || !strata::kernels::native_mmvq_supported(wk->native_type) || !wk->native_q8_1) {
-                std::fprintf(stderr, "strata generate: native PLE key is absent or incompatible (type=%d)\n",
+                std::fprintf(stderr, "slenderengine: native PLE key is absent or incompatible (type=%d)\n",
                              wk->native_type);
                 return 1;
             }
@@ -6896,7 +7052,7 @@ int main(int argc, char** argv) {
         const bool f16 = wc->kind == strata::core::WeightKind::F16InF32 ||
                          (wc->kind == strata::core::WeightKind::Verbatim && wc->code_bits == 0);
         if (!f16 || wc->bytes != (uint64_t) wc->elements * 2) {
-            std::fprintf(stderr, "strata generate: blk.1.ple_conv1d.weight is not stored as F16 (pack index kind %d, "
+            std::fprintf(stderr, "slenderengine: blk.1.ple_conv1d.weight is not stored as F16 (pack index kind %d, "
                                  "%llu B for %lld values); the PLE conv1d kernel reads F16 - repack with "
                                  "tools/iq_pack.py\n",
                          (int) wc->kind, (unsigned long long) wc->bytes, (long long) wc->elements);
@@ -6907,7 +7063,7 @@ int main(int argc, char** argv) {
         for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {
             if (ple_consts.offset[h] > ple_table.rows() ||
                 ple_consts.vocab[h] > ple_table.rows() - ple_consts.offset[h]) {
-                std::fprintf(stderr, "strata generate: PLE head %d range [%llu, +%llu) exceeds table rows (%llu)\n",
+                std::fprintf(stderr, "slenderengine: PLE head %d range [%llu, +%llu) exceeds table rows (%llu)\n",
                              h, (unsigned long long) ple_consts.offset[h], (unsigned long long) ple_consts.vocab[h],
                              (unsigned long long) ple_table.rows());
                 return 1;
@@ -6926,21 +7082,21 @@ int main(int argc, char** argv) {
             strata::kernels::ple_block_scratch_bytes((int) g.n_embd) + (uint64_t) g.hc_dim() * sizeof(float));
         if (cudaMalloc((void**) &ple_emb_dev, (size_t) g.n_embd * 4) != cudaSuccess ||
             cudaMalloc((void**) &ple_scratch, ple_scratch_bytes) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
+            std::fprintf(stderr, "slenderengine: the PLE buffers failed\n");
             return 1;
         }
         ss.ple.emb_dev = ple_emb_dev;
         ss.ple.scratch = ple_scratch;
     } else {
         std::fprintf(stderr,
-                     "strata generate: PLE OFF by explicit --no-ple diagnostic request.\n"
+                     "slenderengine: PLE OFF by explicit --no-ple diagnostic request.\n"
                      "  The tokens below are NOT this model's; this is only useful for A/B measurement.\n");
     }
 
     float* d_parts = nullptr;
     if (cudaMalloc(&d_parts, (size_t) K * g.n_embd * 4) != cudaSuccess ||
         cudaMemset(d_parts, 0, (size_t) K * g.n_embd * 4) != cudaSuccess) {
-        std::fprintf(stderr, "strata generate: the parts buffer failed\n");
+        std::fprintf(stderr, "slenderengine: the parts buffer failed\n");
         return 1;
     }
 
@@ -6955,7 +7111,7 @@ int main(int argc, char** argv) {
         const bool remote = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
         if (remote || o.expert_profile.empty() ||
             !strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, prof, pslots, perr)) {
-            std::fprintf(stderr, "strata generate: --split-skip-if-fits: %s; the split stays\n",
+            std::fprintf(stderr, "slenderengine: --split-skip-if-fits: %s; the split stays\n",
                          remote ? "remote expert caches are in use" : perr.empty() ? "no expert profile" : perr.c_str());
         } else {
             const auto& lay = strata::kernels::cpu::expert_layout();
@@ -6971,7 +7127,7 @@ int main(int argc, char** argv) {
             cudaDeviceProp dp{};
             cudaGetDeviceProperties(&dp, primary_device);
             if (pairs_bytes <= room) {
-                std::fprintf(stderr, "strata generate: layer split skipped (--split-skip-if-fits): CUDA0 (%s) holds all "
+                std::fprintf(stderr, "slenderengine: layer split skipped (--split-skip-if-fits): CUDA0 (%s) holds all "
                                      "%zu profiled pairs (%.2f GiB) with the session (%.2f GiB, %lld-token context), "
                                      "the drafter and the reserve: %.2f GiB free, %.2f GiB to spare - one GPU\n",
                              dp.name, prof.size(), (double) pairs_bytes / 1073741824.0, (double) session / 1073741824.0,
@@ -6983,7 +7139,7 @@ int main(int argc, char** argv) {
                 split_at.clear();
                 o.layer_split.clear();
             } else {
-                std::fprintf(stderr, "strata generate: --split-skip-if-fits: CUDA0 (%s) would hold only %.2f of the "
+                std::fprintf(stderr, "slenderengine: --split-skip-if-fits: CUDA0 (%s) would hold only %.2f of the "
                                      "profile's %.2f GiB (%.2f GiB free, %.2f GiB for the session, drafter and "
                                      "reserve): the split stays\n", dp.name,
                              (double) std::max<int64_t>(room, 0) / 1073741824.0, (double) pairs_bytes / 1073741824.0,
@@ -7004,7 +7160,7 @@ int main(int argc, char** argv) {
         return df2_solo ? df2_vocab_file : o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab;
     };
     if (o.draft == "dflash2" && o.draft_auto && o.draft_fallback == "none") {
-        std::fprintf(stderr, "strata generate: --draft auto keeps both drafters (a request picks one); --draft-fallback none is for --draft dflash2\n");
+        std::fprintf(stderr, "slenderengine: --draft auto keeps both drafters (a request picks one); --draft-fallback none is for --draft dflash2\n");
         return 2;
     }
     if (o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp") {   // (unset or none)
@@ -7013,11 +7169,11 @@ int main(int argc, char** argv) {
             return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
         }();
         if (o.spec < 2 || o.draft_model.empty()) {
-            std::fprintf(stderr, "strata generate: --draft dflash2 needs --draft-model PACK and --spec 2 or more\n");
+            std::fprintf(stderr, "slenderengine: --draft dflash2 needs --draft-model PACK and --spec 2 or more\n");
             return 2;
         }
         if (o.mtp.empty() && o.mtp_draft_vocab.empty() && !strata::core::Dflash2Drafter::head_native() && !df2_screen_ok) {
-            std::fprintf(stderr, "strata generate: --draft dflash2 drafts without the MTP layer (--draft-fallback mtp loads it too) and needs --draft-model PACK, --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR, for DIR/draft_vocab.bin)\n");
+            std::fprintf(stderr, "slenderengine: --draft dflash2 drafts without the MTP layer (--draft-fallback mtp loads it too) and needs --draft-model PACK, --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR, for DIR/draft_vocab.bin)\n");
             return 2;
         }
         if (!strata::core::Dflash2Drafter::head_native() && !(o.mtp.empty() && o.mtp_draft_vocab.empty() && df2_screen_ok)) {   // without the vocabulary subset the DFlash2 runs its 2-bit screened full Q8_0 head (q80_screen) when enabled.
@@ -7033,10 +7189,10 @@ int main(int argc, char** argv) {
                 return std::filesystem::exists(p, vec);
             });
             if (!dv.ok) {
-                std::fprintf(stderr, "strata generate: %s\n", dv.why.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", dv.why.c_str());
                 return 2;
             }
-            if (dv.packaged) std::fprintf(stderr, "strata generate: --draft dflash2: no draft vocabulary in the MTP folder: using the packaged default subset %s\n", dv.path.c_str());
+            if (dv.packaged) std::fprintf(stderr, "slenderengine: --draft dflash2: no draft vocabulary in the MTP folder: using the packaged default subset %s\n", dv.path.c_str());
             df2_vocab_file = dv.path;
         }
         o.mtp.clear();
@@ -7085,13 +7241,13 @@ int main(int argc, char** argv) {
 #endif
         const bool helpers_a = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
         if (on && o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp")
-            std::fprintf(stderr, "strata generate: --pipeline-windows is off by default here: DFlash2 drafts from the finished window's taps on "
+            std::fprintf(stderr, "slenderengine: --pipeline-windows is off by default here: DFlash2 drafts from the finished window's taps on "
                                  "every stage (--draft mtp keeps the pipeline)\n");
         on = on && !o.mtp.empty() && o.spec >= 2 && !batch_blocks_pw && o.peer_device < 0 && !helpers_a && !o.adapt_async &&
              !(o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp");
         o.pipeline_windows = on ? 2 : 0;
         if (on)
-            std::fprintf(stderr, "strata generate: --pipeline-windows 2 is on by default for a layer split of %zu stages "
+            std::fprintf(stderr, "slenderengine: --pipeline-windows 2 is on by default for a layer split of %zu stages "
                                  "(--pipeline-windows 0 or STRATA_PIPELINE_AUTO=0 turns it off)\n", split_devs.size() + 1);
     }
     if (o.pipeline_windows > 0) {
@@ -7110,10 +7266,10 @@ int main(int argc, char** argv) {
                         : helpers ? "not with the helper caches (--expert-cache-device1..3, --remote-expert-opt)"
                         : nullptr;
         if (off != nullptr) {
-            std::fprintf(stderr, "strata generate: --pipeline-windows %d is off: %s\n", o.pipeline_windows, off);
+            std::fprintf(stderr, "slenderengine: --pipeline-windows %d is off: %s\n", o.pipeline_windows, off);
             o.pipeline_windows = 0;
         } else if (o.batch != 0) {
-            std::fprintf(stderr, "strata generate: --pipeline-windows %d stays on for the solo path beside %d batch slots "
+            std::fprintf(stderr, "slenderengine: --pipeline-windows %d stays on for the solo path beside %d batch slots "
                                  "(STRATA_PW_WITH_BATCH=1); batch windows run without it\n", o.pipeline_windows, o.batch);
         } else if (!pw_auto && o.pipeline_windows >= 2 && split_devs.size() == 1) {
             // #2637: the default (above) takes two stages only with the draft layer on the first card (mtp_first); asked for by
@@ -7121,7 +7277,7 @@ int main(int argc, char** argv) {
             const char* e0 = std::getenv("STRATA_MTP_STAGE0");
             const bool first_card = mtp_first_ok && (e0 != nullptr ? std::atoi(e0) != 0 : mtp_first_default_on());
             if (!first_card)
-                std::fprintf(stderr, "strata generate: note: --pipeline-windows %d on a layer split of two stages without the draft layer "
+                std::fprintf(stderr, "slenderengine: note: --pipeline-windows %d on a layer split of two stages without the draft layer "
                                      "on the first card (%s): the draft chain then shares the last card with its window and the "
                                      "pipeline lost to the serial loop on 2x R9700 before 0.1.44 (docs/MULTI_GPU.md); kept as asked, "
                                      "--pipeline-windows 0 turns it off\n", o.pipeline_windows,
@@ -7140,10 +7296,10 @@ int main(int argc, char** argv) {
             add_foreign(lb, le, skip_s, false);
             strata::core::NativeDense::set_layer_range((int) lb, (int) le);
             if (!strata::core::WeightTable::pool_bytes(o.pack, pool_s, err, &skip_s)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return false;
             }
-            std::fprintf(stderr, "strata generate: layer split: CUDA%d loads the dense weights of layers %lld-%lld only\n",
+            std::fprintf(stderr, "slenderengine: layer split: CUDA%d loads the dense weights of layers %lld-%lld only\n",
                          st.dev, (long long) lb, (long long) le - 1);
         } else {
             skip_s = skip;
@@ -7154,7 +7310,7 @@ int main(int argc, char** argv) {
             cudaGetLastError();
             size_t free_b = 0, total_b = 0;   // #486: what that card had free
             cudaMemGetInfo(&free_b, &total_b);
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d weights: %s (%llu MiB needed, %llu MiB of %llu "
+            std::fprintf(stderr, "slenderengine: layer split, CUDA%d weights: %s (%llu MiB needed, %llu MiB of %llu "
                                  "MiB free on that card)\n", st.dev,
                          err.empty() ? "the weight arena does not fit" : err.c_str(),
                          (unsigned long long) (pool_s >> 20), (unsigned long long) (free_b >> 20),
@@ -7169,7 +7325,7 @@ int main(int argc, char** argv) {
             return false;
         }
         if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key)) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
+            std::fprintf(stderr, "slenderengine: layer split, CUDA%d native dense projections: %s\n", st.dev,
                          err.c_str());
             return false;
         }
@@ -7181,7 +7337,7 @@ int main(int argc, char** argv) {
         st.dev = split_devs[i];
         double free_gib = 0;
         if (!strata::core::RemoteExperts::preflight(st.dev, free_gib, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         const strata::core::OnDevice on(st.dev);
@@ -7198,12 +7354,12 @@ int main(int argc, char** argv) {
         if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&st.adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&st.adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d: its streams failed\n", st.dev);
+            std::fprintf(stderr, "slenderengine: layer split, CUDA%d: its streams failed\n", st.dev);
             return 1;
         }
         // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
         if (!strata::kernels::cvec_replicate(err)) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
+            std::fprintf(stderr, "slenderengine: layer split, CUDA%d: %s\n", st.dev, err.c_str());
             return 1;
         }
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
@@ -7212,7 +7368,7 @@ int main(int argc, char** argv) {
             if (cudaMalloc(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
                 cudaMemcpy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                     cudaSuccess) {
-                std::fprintf(stderr, "strata generate: layer split, CUDA%d: the image position table failed\n", st.dev);
+                std::fprintf(stderr, "slenderengine: layer split, CUDA%d: the image position table failed\n", st.dev);
                 return 1;
             }
             strata::kernels::mrope_table_set(st.mrope);
@@ -7225,13 +7381,13 @@ int main(int argc, char** argv) {
             const double bw = probe_pcie_h2d_gbps(&bursts);
             if (bw > 0.0) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
             st.link_gbps = bw;
-            std::fprintf(stderr, "strata generate: layer split: CUDA%d PCIe probe %.1f GB/s (best of %s) -> pcie_frac "
+            std::fprintf(stderr, "slenderengine: layer split: CUDA%d PCIe probe %.1f GB/s (best of %s) -> pcie_frac "
                                  "%.2f\n", st.dev, bw, bursts.c_str(), st.pcie_frac);
         }
         if (!late_weights) {
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            std::fprintf(stderr, "strata generate: layer split: CUDA%d holds its weights; %.2f GiB free (its session "
+            std::fprintf(stderr, "slenderengine: layer split: CUDA%d holds its weights; %.2f GiB free (its session "
                                  "follows the split search)\n", st.dev, (double) fb / 1073741824.0);
         }
     }
@@ -7281,10 +7437,10 @@ int main(int argc, char** argv) {
                 }
             }
             if (non_p2p_links == 0) {
-                std::fprintf(stderr, "strata generate: multi-GPU transport: P2P direct enabled across %zu GPUs (min %.1f GB/s)\n",
+                std::fprintf(stderr, "slenderengine: multi-GPU transport: P2P direct enabled across %zu GPUs (min %.1f GB/s)\n",
                              nd, min_stage_bw < 1e29 ? min_stage_bw : 0.0);
             } else {
-                std::fprintf(stderr, "strata generate: multi-GPU transport: non-P2P pinned-host staging active on %zu/%zu links (works without P2P)\n",
+                std::fprintf(stderr, "slenderengine: multi-GPU transport: non-P2P pinned-host staging active on %zu/%zu links (works without P2P)\n",
                              non_p2p_links, stage_links);
             }
         }
@@ -7292,7 +7448,7 @@ int main(int argc, char** argv) {
 #elif defined(STRATA_USE_HIP)
     if (multi_gpu && !stages.empty()) {
         const size_t stage_links = stages.size();
-        std::fprintf(stderr, "strata generate: multi-GPU transport: non-P2P pinned-host staging active on %zu/%zu links (works without P2P)\n",
+        std::fprintf(stderr, "slenderengine: multi-GPU transport: non-P2P pinned-host staging active on %zu/%zu links (works without P2P)\n",
                      stage_links, stage_links);
     }
 #endif
@@ -7318,7 +7474,7 @@ int main(int argc, char** argv) {
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
         if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
@@ -7351,18 +7507,18 @@ int main(int argc, char** argv) {
                 out.insert(out.end(), moved.begin(), moved.end());
                 out.insert(out.end(), profile.begin() + (long) fill, profile.end());
                 profile.swap(out);
-                std::fprintf(stderr, "strata generate: STRATA_PEER_HOT %.2f: %zu of the first %zu ranked pairs moved "
+                std::fprintf(stderr, "slenderengine: STRATA_PEER_HOT %.2f: %zu of the first %zu ranked pairs moved "
                                      "behind rank %zu (the peer's)\n", f, n_moved, at, fill);
             }
         }
-        std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
+        std::fprintf(stderr, "slenderengine: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
     } else if (o.expert_cache != 0 && o.spec >= 2 && !o.cpu_oracle_q8_0 && !o.no_pool) {
         profile.reserve((size_t) g.n_layers * (size_t) g.n_expert);
         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e)
             for (int32_t l = 0; l < (int32_t) g.n_layers; ++l)
                 profile.emplace_back(l, e);
-        std::fprintf(stderr, "strata generate: no --expert-profile given; starting from balanced per-layer initial "
+        std::fprintf(stderr, "slenderengine: no --expert-profile given; starting from balanced per-layer initial "
                              "placement (adaptive tier will learn hot experts)\n");
     }
     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
@@ -7479,7 +7635,7 @@ int main(int argc, char** argv) {
         const strata::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
         if (const cudaError_t e = cudaMemGetInfo(&fb, &tb); e != cudaSuccess)
-            std::fprintf(stderr, "strata generate: layer split: CUDA%d free memory: %s\n", dev < 0 ? 0 : dev,
+            std::fprintf(stderr, "slenderengine: layer split: CUDA%d free memory: %s\n", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
         const int64_t pf = search && split_own_auto && !place_with_reserve ? 0 : split_pf_mib;
         // what a later stage allocates after its cache and nothing prices (cuBLAS, the modules and the MMQ pool the prompt path warms up, ~250 MiB measured): the single card prices
@@ -7560,7 +7716,7 @@ int main(int argc, char** argv) {
                 if (f > 0.0) bw_gbps = std::max(1.0, bw_gbps * f);
             }
             layer_ms[(size_t) i] = 0.33 * 820.0 / bw_gbps;
-            std::fprintf(stderr, "strata generate: layer split auto: CUDA%d VRAM BW %.0f GB/s -> %.2f ms per layer, "
+            std::fprintf(stderr, "slenderengine: layer split auto: CUDA%d VRAM BW %.0f GB/s -> %.2f ms per layer, "
                                  "%.2f GiB free before its session carve\n", dev, bw_gbps, layer_ms[(size_t) i],
                          (double) cap[(size_t) i] / 1073741824.0);
         }
@@ -7584,7 +7740,7 @@ int main(int argc, char** argv) {
             const double bw = link_gbps[(size_t) i];
             if (split_uniform) link_scale[(size_t) i] = 1.0;
             else if (link_abs) link_scale[(size_t) i] = bw > 0.0 ? std::clamp(20.0 / bw, 1.0, 64.0) : 1.0;
-            std::fprintf(stderr, "strata generate: layer split auto: CUDA%d link %.1f GB/s -> miss cost x%.2f\n",
+            std::fprintf(stderr, "slenderengine: layer split auto: CUDA%d link %.1f GB/s -> miss cost x%.2f\n",
                          i == 0 ? 0 : stages[(size_t) i - 1]->dev, bw, link_scale[(size_t) i]);
         }
         const double miss_ms = std::getenv("STRATA_SPLIT_MISS_MS") ? std::atof(std::getenv("STRATA_SPLIT_MISS_MS")) : 190.0;
@@ -8017,7 +8173,7 @@ int main(int argc, char** argv) {
                     stage_floors.clear();
                     share_pick = !best.empty();
                     if (share_pick)
-                        std::fprintf(stderr, "strata generate: layer split auto: K=%s would give a stage fewer than %lld layers "
+                        std::fprintf(stderr, "slenderengine: layer split auto: K=%s would give a stage fewer than %lld layers "
                                              "(a tiny expert cache there clamps the prompt chunk of every card, #1616) and "
                                              "leave that card idle; chose K=%s instead, which gives each card at least its "
                                              "share of the layers by its room for experts (%.1f ms per decode window, not %.1f; "
@@ -8034,12 +8190,12 @@ int main(int argc, char** argv) {
                 min_stage_layers = 1;
                 if (best.empty()) {
                     best = first; best_ms = first_ms;
-                    std::fprintf(stderr, "strata generate: layer split auto: K=%s gives a stage fewer than %lld layers (a "
+                    std::fprintf(stderr, "slenderengine: layer split auto: K=%s gives a stage fewer than %lld layers (a "
                                          "tiny expert cache clamps the prompt chunk, #1616), but no placement with at least "
                                          "that many layers can start; keeping it\n", fmt(first).c_str(),
                                  (long long) strata::program::split_rules::kMinStageLayers);
                 } else {
-                    std::fprintf(stderr, "strata generate: layer split auto: K=%s would give a stage fewer than %lld layers "
+                    std::fprintf(stderr, "slenderengine: layer split auto: K=%s would give a stage fewer than %lld layers "
                                          "(a tiny expert cache there clamps the prompt chunk of every card, #1616); chose "
                                          "K=%s instead (%.1f ms per decode window, not %.1f)\n", fmt(first).c_str(),
                                  (long long) strata::program::split_rules::kMinStageLayers, fmt(best).c_str(), best_ms,
@@ -8056,11 +8212,11 @@ int main(int argc, char** argv) {
                 const int64_t le = i + 1 < ns ? at[(size_t) i] : g.n_layers;
                 const uint64_t cn = chunk_bytes(lb, c);
                 const int64_t room_mib = (int64_t) (stage_left(i, lb, le) >> 20);
-                std::fprintf(stderr, "strata generate:   CUDA%d: a 512-token prompt needs %lld MiB of its own buffers "
+                std::fprintf(stderr, "slenderengine:   CUDA%d: a 512-token prompt needs %lld MiB of its own buffers "
                                      "(+512 MiB headroom); %lld MiB is left for them after its session and cache\n",
                              dev, (long long) (cn >> 20), (long long) room_mib);
             }
-            std::fprintf(stderr, "strata generate: to make room: a smaller --max-context, --prefill 512, a smaller "
+            std::fprintf(stderr, "slenderengine: to make room: a smaller --max-context, --prefill 512, a smaller "
                                  "--vram-reserve-mib, an explicit --layer-split, or close other programs using the GPU\n");
         };
         // THE LAYER SPLIT'S SPILL WALK, STEP 2: THE KV WINDOW DOWN.  No placement can start the prompt path with the window asked for: the sessions of the cards are smaller with a
@@ -8073,7 +8229,7 @@ int main(int argc, char** argv) {
                 strata::core::qsa_set_kv_resident(w);
                 search();
                 if (!best.empty()) {
-                    std::fprintf(stderr, "strata generate: short of GPU memory: the KV window is %lld cells a layer in VRAM instead of %s, the rest is read from RAM: the context "
+                    std::fprintf(stderr, "slenderengine: short of GPU memory: the KV window is %lld cells a layer in VRAM instead of %s, the rest is read from RAM: the context "
                                          "(%lld tokens) is unchanged\n", (long long) w,
                                  kv_asked > 0 ? std::to_string((long long) kv_asked).c_str() : "the whole context", (long long) o.max_context);
                     break;
@@ -8087,19 +8243,19 @@ int main(int argc, char** argv) {
         if (best.empty()) {
             // recommend, never force: with nothing startable on paper the search runs again without the gate, so the
             // run is as it was before the gate, and what is short is said
-            std::fprintf(stderr, "strata generate: layer split auto: no placement can start the prompt path on the "
+            std::fprintf(stderr, "slenderengine: layer split auto: no placement can start the prompt path on the "
                                  "figures here; choosing by decode speed alone\n");
             gate_on = false;
             search();
             if (!best.empty()) split_diagnosis(best);
         }
         if (best.empty()) {
-            std::fprintf(stderr, "strata generate: --layer-split auto: no valid split for %d GPUs (this model has %lld layers)\n",
+            std::fprintf(stderr, "slenderengine: --layer-split auto: no valid split for %d GPUs (this model has %lld layers)\n",
                          ns, (long long) g.n_layers);
             return 2;
         }
         if (!carve_ok) {   // `carve_bytes` reports through `err`; it is called from the search, which cannot return
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         // Stage-3 lm_head + MTP drafter rebalance: on 4+ equal-VRAM/speed GPUs (e.g. 4x 16 GB running 40-layer Qwen4),
@@ -8138,7 +8294,7 @@ int main(int argc, char** argv) {
                         s += (s.empty() ? "" : "/") + std::to_string(g.n_layers - prev);
                         return s;
                     };
-                    std::fprintf(stderr, "strata generate: layer split auto: rebalanced last stage (lm_head + MTP drafter): "
+                    std::fprintf(stderr, "slenderengine: layer split auto: rebalanced last stage (lm_head + MTP drafter): "
                                          "K=%s (%s) -> K=%s (%s)\n",
                                  fmt_cuts(best).c_str(), fmt_counts(best).c_str(),
                                  fmt_cuts(rebal).c_str(), fmt_counts(rebal).c_str());
@@ -8153,7 +8309,7 @@ int main(int argc, char** argv) {
         split_at = best;
         std::string ks;
         for (const int64_t k : split_at) ks += (ks.empty() ? "" : ",") + std::to_string(k);
-        std::fprintf(stderr, "strata generate: layer split auto: K=%s - predicted %.1f ms per decode window; the caches "
+        std::fprintf(stderr, "slenderengine: layer split auto: K=%s - predicted %.1f ms per decode window; the caches "
                              "hold %lld of %zu profiled pairs (~%.1f%% of the routed mass), best of %lld placements\n",
                      ks.c_str(), best_ms, (long long) best_held, profile.size(), 100.0 * best_mass, (long long) tried);
         // #1428: a near tie on a mixed pair.  The model prices a decode window only (the prompt path is not in it), and on
@@ -8182,7 +8338,7 @@ int main(int argc, char** argv) {
                 if (alt != nullptr) {
                     std::string as;
                     for (const int64_t k : *alt) as += (as.empty() ? "" : ",") + std::to_string(k);
-                    std::fprintf(stderr, "strata generate: layer split auto: NEAR TIE - K=%s is predicted %.1f ms per decode "
+                    std::fprintf(stderr, "slenderengine: layer split auto: NEAR TIE - K=%s is predicted %.1f ms per decode "
                                          "window, within %.1f%% of K=%s (%.1f ms); the cards differ, so the prediction may not "
                                          "rank them (it prices decode, not the prompt). To try the other: --layer-split %s\n",
                                  as.c_str(), alt_ms, 100.0 * (alt_ms / best_ms - 1.0), ks.c_str(), best_ms, as.c_str());
@@ -8192,7 +8348,7 @@ int main(int argc, char** argv) {
     }
     for (size_t i = 0; i < split_at.size(); ++i)
         if (split_at[i] >= g.n_layers) {
-            std::fprintf(stderr, "strata generate: --layer-split: layer %lld is past the last (%lld)\n",
+            std::fprintf(stderr, "slenderengine: --layer-split: layer %lld is past the last (%lld)\n",
                          (long long) split_at[i], (long long) (g.n_layers - 1));
             return 2;
         }
@@ -8239,11 +8395,11 @@ int main(int argc, char** argv) {
                 const uint64_t took = before > fb ? (uint64_t) (before - fb) : 0;
                 const uint64_t priced = carve_bytes(st.lb, st.le);
                 if (priced < took || priced - took > took / 20)
-                    std::fprintf(stderr, "strata generate: layer split, CUDA%d: WARNING the split search priced this "
+                    std::fprintf(stderr, "slenderengine: layer split, CUDA%d: WARNING the split search priced this "
                                          "stage's weights at %llu MiB, it took %llu MiB\n", st.dev,
                                  (unsigned long long) (priced >> 20), (unsigned long long) (took >> 20));
             }
-            std::fprintf(stderr, "strata generate: layer split: CUDA%d holds its weights; %.2f GiB free (its session "
+            std::fprintf(stderr, "slenderengine: layer split: CUDA%d holds its weights; %.2f GiB free (its session "
                                  "follows)\n", st.dev, (double) fb / 1073741824.0);
         }
 
@@ -8268,7 +8424,7 @@ int main(int argc, char** argv) {
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
             if (asked && !on)
-                std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
+                std::fprintf(stderr, "slenderengine: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
@@ -8276,7 +8432,7 @@ int main(int argc, char** argv) {
         }
         if (o.shared_kv_pool && !multi_gpu) {
             if (o.kv != "int8") {
-                std::fprintf(stderr, "strata generate: --shared-kv-pool enforces --kv int8 floor (overriding --kv %s)\n", o.kv.c_str());
+                std::fprintf(stderr, "slenderengine: --shared-kv-pool enforces --kv int8 floor (overriding --kv %s)\n", o.kv.c_str());
                 o.kv = "int8";
             }
             strata::core::qsa_set_kv_int8(true);
@@ -8295,31 +8451,31 @@ int main(int argc, char** argv) {
             pcfg.active_gdn_slots = std::max<int64_t>(1, o.batch > 0 ? o.batch : 1);
             std::string pool_err;
             if (!shared_kv_pool.init(pcfg, &pool_err)) {
-                std::fprintf(stderr, "strata generate: %s\n", pool_err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", pool_err.c_str());
                 return 1;
             }
             strata::core::qsa_set_shared_kv_pool(&shared_kv_pool);
             shared_kv_pool.log_kv_ledger(stderr, nullptr);
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0, false, gdn_dtype)) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: session state allocation failed\n");
+            std::fprintf(stderr, "slenderengine: session state allocation failed\n");
             return 1;
         }
         if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0, nullptr, gdn_dtype) == 0) {
-            std::fprintf(stderr, "strata generate: session_init failed\n");
+            std::fprintf(stderr, "slenderengine: session_init failed\n");
             return 1;
         }
         if (shared_kv_pool.initialized()) {
             const int main_kv_slot = shared_kv_pool.alloc_slot();
             if (main_kv_slot < 0) {
-                std::fprintf(stderr, "strata generate: SharedKvPool::alloc_slot failed for primary session\n");
+                std::fprintf(stderr, "slenderengine: SharedKvPool::alloc_slot failed for primary session\n");
                 return 1;
             }
             for (int64_t ord = 0; ord < ss.qsa_alloc; ++ord)
                 strata::core::qsa_state_attach_shared_pool(ss.qsa_states[ss.qsa_ord0 + ord], &shared_kv_pool, main_kv_slot, ord, main_cs);
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+            std::fprintf(stderr, "slenderengine: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM\n",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
@@ -8329,15 +8485,15 @@ int main(int argc, char** argv) {
         // path or the verifier reads it (--serve zeroes it per request when nothing is reused)
         strata::core::session_zero(ss, g, nullptr, main_cs);
         if (cudaDeviceSynchronize() != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: zeroing the session state failed\n");
+            std::fprintf(stderr, "slenderengine: zeroing the session state failed\n");
             return 1;
         }
         if (!o.ple_gguf.empty()) {
             if (!ss.ple.ready()) {
-                std::fprintf(stderr, "strata generate: the PLE run is not ready after construction\n");
+                std::fprintf(stderr, "slenderengine: the PLE run is not ready after construction\n");
                 return 1;
             }
-            std::fprintf(stderr, "strata generate: PLE on, table %llu rows of %s (%s, head_dim=%d, %u B/row, io=%s)\n",
+            std::fprintf(stderr, "slenderengine: PLE on, table %llu rows of %s (%s, head_dim=%d, %u B/row, io=%s)\n",
                          (unsigned long long) ple_table.rows(), o.ple_gguf.c_str(), ple_table.format(),
                          ple_table.head_dim(), ple_table.row_bytes(),
                          ple_table.mode() == strata::kernels::PleIo::Direct ? "direct" : (ple_table.locked() ? "ram" : "mmap"));
@@ -8350,21 +8506,21 @@ int main(int argc, char** argv) {
         void* sbuf_s = nullptr;
         if (cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le, false, gdn_dtype)) != cudaSuccess ||
             strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le, nullptr, gdn_dtype) == 0) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d: the session state failed\n", st.dev);
+            std::fprintf(stderr, "slenderengine: layer split, CUDA%d: the session state failed\n", st.dev);
             return 1;
         }
         const bool last = i + 1 == stages.size();
         const strata::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
             (last && !o.native_head_gguf.empty() && !st.head.load(o.native_head_shards, g.n_embd, wo_s->ne1, err))) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d head: %s%s\n", st.dev,
+            std::fprintf(stderr, "slenderengine: layer split, CUDA%d head: %s%s\n", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str(),
                          wo_s == nullptr ? "" : vram_free_note().c_str());
             return 1;
         }
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
-        std::fprintf(stderr, "strata generate: layer split: CUDA%d holds its weights, session [%lld, %lld)%s; "
+        std::fprintf(stderr, "slenderengine: layer split: CUDA%d holds its weights, session [%lld, %lld)%s; "
                              "%.2f GiB free\n", st.dev, (long long) st.lb, (long long) st.le,
                      last ? " and the head" : "", (double) fb / 1073741824.0);
     }
@@ -8445,7 +8601,7 @@ int main(int argc, char** argv) {
         if (why == nullptr && !stages.empty() && remote_caches)
             why = "it is not run with helper expert caches on a layer split";
         if (why != nullptr) {
-            std::fprintf(stderr, "strata generate: WARNING: %s is off: %s\n", batch_df2_wanted ? "STRATA_BATCH_DF2 (the slots' DFlash2 drafts)" : "--batch-mtp", why);
+            std::fprintf(stderr, "slenderengine: WARNING: %s is off: %s\n", batch_df2_wanted ? "STRATA_BATCH_DF2 (the slots' DFlash2 drafts)" : "--batch-mtp", why);
             batch_mtp = false;
         }
     }
@@ -8503,12 +8659,12 @@ int main(int argc, char** argv) {
         const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
                         : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
         if (off != nullptr) {
-            std::fprintf(stderr, "strata generate: WARNING: --batch %d is off: %s\n", o.batch, off);
+            std::fprintf(stderr, "slenderengine: WARNING: --batch %d is off: %s\n", o.batch, off);
             o.batch = 0;
         } else if (o.batch > cap && !batch_mtp) {
             const int n = slots_in_windows(o.batch);
             if (n < o.batch) {
-                std::fprintf(stderr, "strata generate: WARNING: --batch %d: a batch window holds at most %d rows, so %d "
+                std::fprintf(stderr, "slenderengine: WARNING: --batch %d: a batch window holds at most %d rows, so %d "
                                      "slots\n", o.batch, cap, n);
                 o.batch = n;
             }
@@ -8526,20 +8682,20 @@ int main(int argc, char** argv) {
         if (groups_said == r.groups) return;   // (the second call, once the slots that fit are known, says nothing new)
         groups_said = r.groups;
         if (r.serial == strata::program::batch_groups::Serial::TwoCardsSerialFaster)
-            std::fprintf(stderr, "strata generate: --batch-groups auto: 1 group of %d slot%s - %s; --batch-groups %d asks for the "
+            std::fprintf(stderr, "slenderengine: --batch-groups auto: 1 group of %d slot%s - %s; --batch-groups %d asks for the "
                                  "pipelined groups\n", o.batch, o.batch == 1 ? "" : "s",
                          strata::program::batch_groups::serial_what(r.serial), r.would_be);
         else if (r.serial != strata::program::batch_groups::Serial::None)
-            std::fprintf(stderr, "strata generate: --batch-groups auto: 1 group of %d slot%s - %s does not run in pipelined "
+            std::fprintf(stderr, "slenderengine: --batch-groups auto: 1 group of %d slot%s - %s does not run in pipelined "
                                  "groups; --batch-groups %d would pipeline them and turn it off\n", o.batch,
                          o.batch == 1 ? "" : "s", strata::program::batch_groups::serial_what(r.serial), r.would_be);
         else
-            std::fprintf(stderr, "strata generate: --batch-groups auto: %d group%s of %d slot%s\n", r.groups,
+            std::fprintf(stderr, "slenderengine: --batch-groups auto: %d group%s of %d slot%s\n", r.groups,
                          r.groups == 1 ? "" : "s", o.batch / r.groups, o.batch / r.groups == 1 ? "" : "s");
     };
     if (o.batch > 0) resolve_groups_auto();
     if (o.batch > 0 && o.batch_groups > 1 && (stages.empty() || o.batch % o.batch_groups != 0)) {
-        std::fprintf(stderr, "strata generate: WARNING: --batch-groups %d needs a layer split and to divide --batch %d; "
+        std::fprintf(stderr, "slenderengine: WARNING: --batch-groups %d needs a layer split and to divide --batch %d; "
                              "one group\n", o.batch_groups, o.batch);
         o.batch_groups = 1;
     }
@@ -8564,7 +8720,7 @@ int main(int argc, char** argv) {
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
-                    std::fprintf(stderr, "strata generate: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "
+                    std::fprintf(stderr, "slenderengine: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "
                                          "(%.2f GiB each, %.2f GiB free); %d slot%s\n", o.batch, b, dev,
                                  (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
                     fit = b;
@@ -8583,19 +8739,19 @@ int main(int argc, char** argv) {
             cudaDeviceSynchronize();
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
+            std::fprintf(stderr, "slenderengine: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
                          (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         if (fit < 2) {
-            std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
+            std::fprintf(stderr, "slenderengine: WARNING: --batch is off: not two slot sessions fit (a smaller "
                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
             bslot_ss.clear();
             o.batch = 0;
         } else {
             const int n = slots_in_windows(fit);   // (the slots that fit are held to kVerifyMaxT rows per group too)
             if (n < fit) {
-                std::fprintf(stderr, "strata generate: WARNING: --batch: %d slot sessions fit, and a batch window holds "
+                std::fprintf(stderr, "slenderengine: WARNING: --batch: %d slot sessions fit, and a batch window holds "
                                      "at most %d rows, so %d slots\n", fit, (int) strata::kernels::kVerifyMaxT, n);
                 for (auto& v : bslot_ss) v.resize((size_t) n);
                 fit = n;
@@ -8604,7 +8760,7 @@ int main(int argc, char** argv) {
             resolve_groups_auto();   // (the slots that fit may not be the ones asked for)
             if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) o.batch_groups = 1;
             // the sessions' VRAM is the expert cache's: say what it costs (docs/BATCHING.md has the measured trade)
-            std::fprintf(stderr, "strata generate: --batch %d: the slot sessions take %.2f GiB of VRAM on CUDA0 that the "
+            std::fprintf(stderr, "slenderengine: --batch %d: the slot sessions take %.2f GiB of VRAM on CUDA0 that the "
                                  "expert cache would otherwise hold\n", o.batch,
                          (double) bytes0 * o.batch / 1073741824.0);
         }
@@ -8629,10 +8785,10 @@ int main(int argc, char** argv) {
             why = buf;
         }
         if (why != nullptr) {
-            std::fprintf(stderr, "strata generate: WARNING: STRATA_PIPED_MTP is off: %s\n", why);
+            std::fprintf(stderr, "slenderengine: WARNING: STRATA_PIPED_MTP is off: %s\n", why);
             piped_mtp = false;
         } else {
-            std::fprintf(stderr, "strata generate: STRATA_PIPED_MTP: %d pipelined group%s of %d slot%s draft up to %d MTP "
+            std::fprintf(stderr, "slenderengine: STRATA_PIPED_MTP: %d pipelined group%s of %d slot%s draft up to %d MTP "
                                  "proposal%s per slot each window\n", o.batch_groups, o.batch_groups == 1 ? "" : "s",
                          o.batch / o.batch_groups, o.batch / o.batch_groups == 1 ? "" : "s", pm_drafts,
                          pm_drafts > 1 ? "s" : "");
@@ -8670,7 +8826,7 @@ int main(int argc, char** argv) {
         const strata::prefill::KvaConfig& kc = strata::prefill::kva_config();
         strata::prefill::KvaEngine& ke = strata::prefill::kva_engine();
         if (kc.explicit_on && !strata::prefill::kKvaBackend)
-            std::fprintf(stderr, "strata generate: STRATA_KVA is set, but this build has no state-only late-layer path; "
+            std::fprintf(stderr, "slenderengine: STRATA_KVA is set, but this build has no state-only late-layer path; "
                                  "every prompt is read exactly\n");
         if (kc.on) {
             if (multi_gpu) ke.blocked = "a layer split across GPUs";
@@ -8678,7 +8834,7 @@ int main(int argc, char** argv) {
             else if (o.peer_device >= 0) ke.blocked = "a peer device (--peer-device)";
             if (!ke.blocked.empty()) {
                 if (kc.explicit_on)
-                    std::fprintf(stderr, "strata generate: KVA (the approximate late-layer prompt read) is off here: %s\n",
+                    std::fprintf(stderr, "slenderengine: KVA (the approximate late-layer prompt read) is off here: %s\n",
                                  ke.blocked.c_str());
             }
             mtp.enable_cell_floor(kc.wants_cell_floor(ke, !o.mtp.empty() && o.spec >= 2));
@@ -8709,7 +8865,7 @@ int main(int argc, char** argv) {
             const uint64_t need = strata::program::split_walk::draft_layer_need_bytes(layer_b, head_b);   // + the cache the loan needs (214 slots, 543 MiB) + what is allocated after it and the drafter beyond DFlash2 (measured: DFlash2 alone ends 391 MiB free, MTP 41 at the same cache)
             if (!fec1 && !fec2 && strata::program::split_walk::draft_layer_short(free_now, layer_b, head_b)) {
                 const std::string card = split_walk_drafter ? "CUDA" + std::to_string(draft_dev < 0 ? 0 : draft_dev) + ": " : std::string();
-                std::fprintf(stderr, "strata generate: short of GPU memory: %s%.2f GiB is free, and the draft layer (%.2f GiB), the head (%.2f GiB) and a working cache "
+                std::fprintf(stderr, "slenderengine: short of GPU memory: %s%.2f GiB is free, and the draft layer (%.2f GiB), the head (%.2f GiB) and a working cache "
                                      "need about %.2f GiB: this start runs without the draft layer (decode is slower; STRATA_MTP_KEEP=1 keeps it)\n",
                              card.c_str(), (double) free_now / 1073741824.0, (double) layer_b / 1073741824.0, (double) head_b / 1073741824.0, (double) need / 1073741824.0);
                 o.mtp.clear();
@@ -8730,7 +8886,7 @@ int main(int argc, char** argv) {
             }
             const uint64_t need_df = strata::program::split_walk::dflash2_need_bytes(pack_b, head_b / 2);
             if (!fec3 && free_df > 0 && free_df < need_df) {
-                std::fprintf(stderr, "strata generate: short of GPU memory: CUDA%d: %.2f GiB is free, and DFlash2 (%.2f GiB with its buffers and draft head) and a working cache need about "
+                std::fprintf(stderr, "slenderengine: short of GPU memory: CUDA%d: %.2f GiB is free, and DFlash2 (%.2f GiB with its buffers and draft head) and a working cache need about "
                                      "%.2f GiB: this start runs without a drafter (decode is slower; STRATA_MTP_KEEP=1 keeps it)\n",
                              dev_df < 0 ? 0 : dev_df, (double) free_df / 1073741824.0, (double) pack_b / 1073741824.0 + 0.45, (double) need_df / 1073741824.0);
                 df2_solo = false;
@@ -8741,7 +8897,7 @@ int main(int argc, char** argv) {
     }
     if (!o.mtp.empty() || df2_solo) {   // (df2_solo: o.mtp is empty and no MTP layer is loaded; only the DFlash2 block below runs)
         if (o.spec < 2) {
-            std::fprintf(stderr, "strata generate: --mtp is ignored without --spec T (T >= 2)\n");
+            std::fprintf(stderr, "slenderengine: --mtp is ignored without --spec T (T >= 2)\n");
             o.mtp.clear();
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
@@ -8757,7 +8913,7 @@ int main(int argc, char** argv) {
                 if (cudaGetDeviceProperties(&mp, mdev) == cudaSuccess &&
                     mp.totalGlobalMem > 0 && mp.totalGlobalMem <= (13ull << 30)) {
                     o.mtp_q4 = "all";
-                    std::fprintf(stderr, "strata generate: GPU has %.1f GiB VRAM (<= 12 GB class): auto-enabling "
+                    std::fprintf(stderr, "slenderengine: GPU has %.1f GiB VRAM (<= 12 GB class): auto-enabling "
                                          "--mtp-q4 all to free ~350 MiB VRAM for expert slots (STRATA_MTP_Q4_AUTO=0 opts out)\n",
                                  (double) mp.totalGlobalMem / 1073741824.0);
                 } else {
@@ -8780,7 +8936,7 @@ int main(int argc, char** argv) {
         // longer window up in parts)
         const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
-        if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
+        if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "slenderengine: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) {
             mtp.set_ple_session(&ss);
             // Item D5-wire: speculative background NVMe Engram / PLE row prefetch during MTP drafting.
@@ -8822,7 +8978,7 @@ int main(int argc, char** argv) {
 #endif
                         const int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major);
                         if (cap > 0 && o.spec > cap) {
-                            std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
+                            std::fprintf(stderr, "slenderengine: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
                                          o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
                             o.spec = cap;
                             const int df2_spec_w = (o.mtp_max_t > 0 ? (std::min)(o.mtp_max_t, o.spec) : o.spec);
@@ -8833,24 +8989,24 @@ int main(int argc, char** argv) {
                         }
 #if !defined(STRATA_USE_HIP)
                         if (o.draft_cap == 0 && strata::core::dflash2_small_nvidia(true, dp.totalGlobalMem))
-                            std::fprintf(stderr, "strata generate: --draft dflash2: on a 12 GB NVIDIA card the MTP drafter was faster in most measurements "
+                            std::fprintf(stderr, "slenderengine: --draft dflash2: on a 12 GB NVIDIA card the MTP drafter was faster in most measurements "
                                                  "(code prompts at a window of 6 gained 3%%); continuing as asked\n");
 #endif
                     }
                 } else if (df2_solo) {
-                    std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: %s. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here%s\n",
+                    std::fprintf(stderr, "slenderengine: --draft dflash2 --draft-fallback none: %s. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here%s\n",
                                  err.c_str(), vram_free_note().c_str());
                     return 1;
                 } else {
-                    std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM (the pack 0.76 GiB, its buffers and K/V ring "
+                    std::fprintf(stderr, "slenderengine: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM (the pack 0.76 GiB, its buffers and K/V ring "
                                          "0.25 GiB, a draft head 0.2 GiB); start with --vram-reserve-mib 1900 to keep it (the expert cache then gives up about 2.5%% "
                                          "of its experts to the CPU), or a smaller --max-context. The MTP drafts instead.\n", err.c_str());
                 }
             } else if (df2_solo) {
-                std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: DFlash2 is off here: %s; there is no MTP to draft instead, so the start ends here\n", why);
+                std::fprintf(stderr, "slenderengine: --draft dflash2 --draft-fallback none: DFlash2 is off here: %s; there is no MTP to draft instead, so the start ends here\n", why);
                 return 1;
             } else {
-                std::fprintf(stderr, "strata generate: --draft dflash2 is off: %s; the MTP drafts instead\n", why);
+                std::fprintf(stderr, "slenderengine: --draft dflash2 is off: %s; the MTP drafts instead\n", why);
             }
             // DFlash2 did not start: the MTP drafts, with its own window (the wider --spec was DFlash2's), when --draft-mtp-spec names it
             if (!use_df2 && o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;
@@ -8861,7 +9017,7 @@ int main(int argc, char** argv) {
                 for (int b = 0; b < o.batch; ++b) {
                     auto d = std::make_unique<strata::core::Dflash2Drafter>();
                     if (!d->clone_alloc(df2, e2)) {
-                        std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: slot %d drafter: %s%s\n", b, e2.c_str(), vram_free_note().c_str());
+                        std::fprintf(stderr, "slenderengine: STRATA_BATCH_DF2: slot %d drafter: %s%s\n", b, e2.c_str(), vram_free_note().c_str());
                         return 1;
                     }
                     slot_df2.push_back(std::move(d));
@@ -8869,11 +9025,11 @@ int main(int argc, char** argv) {
                 batch_df2 = true;
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
-                std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: %d slot drafters on CUDA%d (%.0f MiB of private K/V ring and buffers each, sharing the "
+                std::fprintf(stderr, "slenderengine: STRATA_BATCH_DF2: %d slot drafters on CUDA%d (%.0f MiB of private K/V ring and buffers each, sharing the "
                                      "solo drafter's pack); %.2f GiB free there\n", (int) slot_df2.size(), df2.device(),
                              (double) slot_df2.front()->vram_bytes() / 1048576.0, (double) fb / 1073741824.0);
             } else {
-                std::fprintf(stderr, "strata generate: WARNING: STRATA_BATCH_DF2 is off: DFlash2 is not running\n");
+                std::fprintf(stderr, "slenderengine: WARNING: STRATA_BATCH_DF2 is off: DFlash2 is not running\n");
                 batch_mtp = false;
             }
         }
@@ -8891,7 +9047,7 @@ int main(int argc, char** argv) {
                 // (mtp_first: the solo drafter is on the first stage's card, so slot b's is carved from its first-stage session)
                 strata::core::SessionState& slot_s = mtp_first ? *bslot_ss[0][(size_t) b] : *bslot_ss.back()[(size_t) b];
                 if (!d->load(o.mtp, draft_geometry, slot_s, o.spec, err, o.mtp_window, &mtp)) {
-                    std::fprintf(stderr, "strata generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
+                    std::fprintf(stderr, "slenderengine: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
                 }
@@ -8925,7 +9081,7 @@ int main(int argc, char** argv) {
                 mtp.set_batch_slots(slot_ptrs.data(), (int) slot_ptrs.size());
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
-                std::fprintf(stderr, "strata generate: --batch-mtp: %d slot drafters on CUDA%d (%.0f MiB of private K/V "
+                std::fprintf(stderr, "slenderengine: --batch-mtp: %d slot drafters on CUDA%d (%.0f MiB of private K/V "
                                      "state and buffers each, sharing the solo drafter's weights); %.2f GiB free there\n",
                              (int) slot_mtp.size(), mtp.device(), (double) slot_mtp.front()->vram_bytes() / 1048576.0,
                              (double) fb / 1073741824.0);
@@ -8939,16 +9095,16 @@ int main(int argc, char** argv) {
     // arena registers tens of GiB of host pages, like the drafter above - WDDM then refused the head's cudaMalloc on
     // a 16 GB card with the desktop on the iGPU ("native head upload: out of memory" with GiBs free).
     const strata::core::WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
+    if (wo == nullptr) { std::fprintf(stderr, "slenderengine: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err)) {
-            std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
+            std::fprintf(stderr, "slenderengine: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: experimental native Q5_K head, %llu bytes, in %.1f s\n",
+        std::fprintf(stderr, "slenderengine: experimental native Q5_K head, %llu bytes, in %.1f s\n",
                      (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
     }
@@ -8987,7 +9143,7 @@ int main(int argc, char** argv) {
     float* d_logits = nullptr;
     if ((!native_pack || o.gpu_only_full) && cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
         (void) cudaGetLastError();
-        std::fprintf(stderr, "strata generate: the logits buffer failed%s\n", vram_free_note().c_str());
+        std::fprintf(stderr, "slenderengine: the logits buffer failed%s\n", vram_free_note().c_str());
         return 1;
     }
     bool prefill_head_alias_bound = false;
@@ -9003,16 +9159,16 @@ int main(int argc, char** argv) {
                         : !native_head.loaded() ? "it needs the native output head"
                         : nullptr;
         if (why != nullptr) {
-            std::fprintf(stderr, "strata generate: --prefill-head-alias is unavailable: %s\n", why);
+            std::fprintf(stderr, "slenderengine: --prefill-head-alias is unavailable: %s\n", why);
             return 2;
         }
         if (!mtp.bind(wt, &native_head, nullptr, err)) {
-            std::fprintf(stderr, "strata generate: --prefill-head-alias: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: --prefill-head-alias: %s\n", err.c_str());
             return 1;
         }
         native_head.unload();
         prefill_head_alias_bound = true;
-        std::fprintf(stderr, "strata generate: --prefill-head-alias: the %llu-byte output head is prompt workspace\n",
+        std::fprintf(stderr, "slenderengine: --prefill-head-alias: the %llu-byte output head is prompt workspace\n",
                      (unsigned long long) native_head.weight_bytes());
     }
     // Create the additional contexts after MTP has secured CUDA0 memory, but
@@ -9020,10 +9176,10 @@ int main(int argc, char** argv) {
     for (int r = 1; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && !early_remote) {
         double free_gib = 0;
         if (!strata::core::RemoteExperts::preflight(remote_dev[r], free_gib, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
+        std::fprintf(stderr, "slenderengine: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
                      remote_dev[r], free_gib);
     }
 
@@ -9056,7 +9212,7 @@ int main(int argc, char** argv) {
         if (!named) cudaGetLastError();
         const char* name = named && p.name[0] ? p.name : "(an unnamed GPU)";
 #if defined(STRATA_USE_HIP)
-        std::fprintf(stderr, "strata generate: GPU %d: %s (%s)\n", dev, name, named ? p.gcnArchName : "?");
+        std::fprintf(stderr, "slenderengine: GPU %d: %s (%s)\n", dev, name, named ? p.gcnArchName : "?");
         // the first prompt's one-time hipBLAS library loads (about 2.5 s), done on a thread while the expert arena loads
         if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
         // (RDNA4's matrix-core prompt attention is the default since 148-amd: the engine says so once, at its first prompt;
@@ -9066,7 +9222,7 @@ int main(int argc, char** argv) {
         if (HMODULE h = GetModuleHandleA("amdhip64_7.dll")) {
             char path[MAX_PATH] = {};
             if (GetModuleFileNameA(h, path, MAX_PATH) > 0) {
-                std::fprintf(stderr, "strata generate: HIP runtime %s\n", path);
+                std::fprintf(stderr, "slenderengine: HIP runtime %s\n", path);
                 // #1261: the bundled runtime sits beside the exe, but Windows bound the import to another copy (the AMD
                 // driver's, in System32, was seen with a different build): kernels of this engine can then fail
                 // (hipErrorInvalidDeviceFunction in the prompt GEMMs).  Said, not changed - the import is bound before main.
@@ -9077,7 +9233,7 @@ int main(int argc, char** argv) {
                     beside = (cut == std::string::npos ? std::string() : beside.substr(0, cut + 1)) + "amdhip64_7.dll";
                     if (GetFileAttributesA(beside.c_str()) != INVALID_FILE_ATTRIBUTES &&
                         _stricmp(beside.c_str(), path) != 0) {
-                        std::fprintf(stderr, "strata generate: WARNING: the HIP runtime in use is not the bundled one beside "
+                        std::fprintf(stderr, "slenderengine: WARNING: the HIP runtime in use is not the bundled one beside "
                                              "the engine (%s): if prompts fail with hipErrorInvalidDeviceFunction, tell the "
                                              "maintainers with this log (#1261)\n",
                                      beside.c_str());
@@ -9089,7 +9245,7 @@ int main(int argc, char** argv) {
                                                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
                         const DWORD le = probe != nullptr ? 0 : GetLastError();
                         if (probe != nullptr) FreeLibrary(probe);
-                        std::fprintf(stderr, "strata generate: the bundled runtime beside the engine %s (GetLastError %lu)%s\n",
+                        std::fprintf(stderr, "slenderengine: the bundled runtime beside the engine %s (GetLastError %lu)%s\n",
                                      probe != nullptr ? "loads on its own" : "does NOT load", (unsigned long) le,
                                      le == 126 ? ": a DLL it imports is missing from the engine's folder (rocm_kpack.dll, "
                                                  "msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll); run START-HERE.bat "
@@ -9100,7 +9256,7 @@ int main(int argc, char** argv) {
         }
 #endif
 #else
-        std::fprintf(stderr, "strata generate: GPU %d: %s, compute capability %d.%d%s\n", dev, name,
+        std::fprintf(stderr, "slenderengine: GPU %d: %s, compute capability %d.%d%s\n", dev, name,
                      strata::cc_major_of(p.major), strata::cc_minor_of(p.minor),
                      strata::emulated_cc() ? " (STRATA_EMULATE_CC: a test mode, the card is emulated)" : "");
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // a CUDA toolkit mismatch; the gfx906 HIP build has no CUDART_VERSION
@@ -9108,7 +9264,7 @@ int main(int argc, char** argv) {
             // CMake resolved to the system's CUDA 12 one) reads cudaDeviceProp shifted - silently, and slowly
             int rt = 0;
             if (cudaRuntimeGetVersion(&rt) == cudaSuccess && rt / 1000 != CUDART_VERSION / 1000)
-                std::fprintf(stderr, "strata generate: WARNING: this engine was compiled with CUDA %d.%d headers but "
+                std::fprintf(stderr, "slenderengine: WARNING: this engine was compiled with CUDA %d.%d headers but "
                                      "loaded a CUDA %d.%d runtime (libcudart): GPU properties can read wrong and some "
                                      "kernels go unused. Rebuild it against one toolkit (cmake -DCUDAToolkit_ROOT=<the "
                                      "toolkit>, with its libcudart.so present) (#542)\n",
@@ -9118,7 +9274,7 @@ int main(int argc, char** argv) {
 #endif
         const std::string e = strata::core::device_code_error();
         if (!e.empty()) {
-            std::fprintf(stderr, "strata generate: this engine has no code for %s (sm_%d%d): %s - rebuild it for this "
+            std::fprintf(stderr, "slenderengine: this engine has no code for %s (sm_%d%d): %s - rebuild it for this "
                                  "card (setup does: START-HERE.bat --setup)\n", name, p.major, p.minor, e.c_str());
             return 1;
         }
@@ -9175,7 +9331,7 @@ int main(int argc, char** argv) {
             if ((double) total_vram_cap > (double) alay.total * 1.05) {
                 o.mmap_experts = true;
                 all_vram_skip_arena = true;
-                std::fprintf(stderr, "strata generate: all experts fit in multi-GPU VRAM (%.2f GiB available across %d GPUs vs %.2f GiB experts); "
+                std::fprintf(stderr, "slenderengine: all experts fit in multi-GPU VRAM (%.2f GiB available across %d GPUs vs %.2f GiB experts); "
                                      "skipping host RAM expert arena (STRATA_FORCE_ARENA=1 overrides)\n",
                              (double) total_vram_cap / 1073741824.0, ns_cap, (double) alay.total / 1073741824.0);
             }
@@ -9250,7 +9406,7 @@ int main(int argc, char** argv) {
             src.set_fetch_threads(std::atoi(v));
         if (!src.open(o.pack, g.n_layers, g.n_expert, err)) {
             if (ram_fallback_taken || all_vram_skip_arena || o.resident_experts_auto) {   // #4846 / multi-GPU skip / auto complement: fall back to loading the arena
-                std::fprintf(stderr, "strata generate: the experts cannot be read from the file (%s): loading the expert arena\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: the experts cannot be read from the file (%s): loading the expert arena\n", err.c_str());
                 o.mmap_experts = false;
                 if (ram_fallback_resident || o.resident_experts_auto) {
                     o.resident_cpu_experts = o.resident_pin = o.resident_soft = ram_fallback_resident = o.resident_experts_auto = false;
@@ -9262,10 +9418,10 @@ int main(int argc, char** argv) {
                 again = true;
                 continue;
             }
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: experts via mmap (%s; %s)\n",
+        std::fprintf(stderr, "slenderengine: experts via mmap (%s; %s)\n",
                      all_vram_skip_arena ? "all experts fit in multi-GPU VRAM; skipped host RAM expert arena"
                      : o.resident_experts_auto ? "auto --resident-experts (RAM complement mode)"
                      : ram_fallback_taken ? "not enough RAM for the expert arena: the same source as --mmap-experts" : "--mmap-experts",
@@ -9283,11 +9439,11 @@ int main(int argc, char** argv) {
             set_env_if_unset("STRATA_DIRECT_AHEAD", "2");
             std::string why;
             const bool ub = src.set_unbuffered(o.resident_budget, why);
-            std::fprintf(stderr, "strata generate: the file tier reads %s (%s)\n",
+            std::fprintf(stderr, "slenderengine: the file tier reads %s (%s)\n",
                          ub ? "unbuffered" : "through the file cache", why.c_str());
         } else if (const char* env = std::getenv("STRATA_UNBUFFERED_LOAD"); env != nullptr && env[0] != '\0' &&
                    env[0] != '0') {
-            std::fprintf(stderr, "strata generate: the file tier reads through the file cache (STRATA_UNBUFFERED_LOAD=%s "
+            std::fprintf(stderr, "slenderengine: the file tier reads through the file cache (STRATA_UNBUFFERED_LOAD=%s "
                                  "ignored: without --resident-budget-gib the file cache holds the experts)\n", env);
         }
 #if defined(_WIN32)
@@ -9296,10 +9452,10 @@ int main(int argc, char** argv) {
         if (o.resident_cpu_experts && !src.unbuffered()) {
             std::string why;
             if (src.begin_startup_unbuffered(why))
-                std::fprintf(stderr, "strata generate: the GPU cache's fill and the RAM copy read unbuffered (%s)\n",
+                std::fprintf(stderr, "slenderengine: the GPU cache's fill and the RAM copy read unbuffered (%s)\n",
                              why.c_str());
             else if (why.find("STRATA_STARTUP_UNBUFFERED") == std::string::npos)
-                std::fprintf(stderr, "strata generate: the GPU cache's fill and the RAM copy read through the mapping "
+                std::fprintf(stderr, "slenderengine: the GPU cache's fill and the RAM copy read through the mapping "
                                      "(%s)\n", why.c_str());
         }
 #endif
@@ -9312,7 +9468,7 @@ int main(int argc, char** argv) {
         const bool io_pf_default = (io_pf_env == nullptr || io_pf_env[0] == '\0') && src.linux_io_defaults();
 #if defined(__linux__)
         if ((io_pf_env == nullptr || io_pf_env[0] == '\0') && !io_pf_default && !src.linux_file_defaults() && !src.unbuffered())
-            std::fprintf(stderr, "strata generate: file tier (experts.bin): io prefetch stays off by default here: the page cache has room "
+            std::fprintf(stderr, "slenderengine: file tier (experts.bin): io prefetch stays off by default here: the page cache has room "
                                  "for %.0f%% of the experts (it helps from 55%%: 32 GB-class RAM, decode +20..34%% measured); "
                                  "STRATA_IO_PREFETCH=1 turns it on anyway\n", src.cache_room_ratio() * 100.0);
 #endif
@@ -9332,22 +9488,22 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "slenderengine: file tier io prefetch ON (SLENDER_IO_PREFETCH=1): whole-blob preads on %s I/O threads\n",
                              th != nullptr ? th : "8");
             if (src.io_prefetch() && src.io_sched())
-                std::fprintf(stderr, "strata generate: io prefetch scheduling ON (STRATA_IO_PF_SCHED=1): a deadline per read, "
+                std::fprintf(stderr, "slenderengine: io prefetch scheduling ON (STRATA_IO_PF_SCHED=1): a deadline per read, "
                                      "confidence admission (STRATA_IO_PF_MINCONF), a per-window byte budget (STRATA_IO_PF_BUDGET_MB / _FRAC)\n");
             if (!src.io_prefetch() && !io_pf_default)
-                std::fprintf(stderr, "strata generate: STRATA_IO_PREFETCH=1 is not available here (Linux mapped file tier "
+                std::fprintf(stderr, "slenderengine: STRATA_IO_PREFETCH=1 is not available here (Linux mapped file tier "
                                      "only, not with unbuffered reads); the file tier reads as before\n");
             if (src.io_prefetch()) {   // recommend, never force: the engine runs as asked
                 const char* st = std::getenv("STRATA_IO_PF_STAGE");
                 if (st != nullptr && std::atoi(st) != 0)
-                    std::fprintf(stderr, "strata generate: note: STRATA_IO_PF_STAGE=1 (staging) measured faster only on a 32 GB-class "
+                    std::fprintf(stderr, "slenderengine: note: STRATA_IO_PF_STAGE=1 (staging) measured faster only on a 32 GB-class "
                                          "box (+25%% on an RTX 3060, 32 GB); it was slower at 16 GB and on an iGPU (docs/DETAILS.md, file tier I/O)\n");
 #if defined(STRATA_USE_HIP)
                 int igpu_dev = 0;
                 cudaDeviceProp igpu_p{};
                 if (cudaGetDevice(&igpu_dev) == cudaSuccess && cudaGetDeviceProperties(&igpu_p, igpu_dev) == cudaSuccess &&
                     igpu_p.integrated != 0 && o.adapt_every > 0 && o.adapt_swaps > 0)
-                    std::fprintf(stderr, "strata generate: WARNING: STRATA_IO_PREFETCH=1 with the adaptive tier on an AMD iGPU (%s): "
+                    std::fprintf(stderr, "slenderengine: WARNING: STRATA_IO_PREFETCH=1 with the adaptive tier on an AMD iGPU (%s): "
                                          "GPU resets were seen with this combination under memory pressure (Radeon 780M); "
                                          "--adapt-every 100000 avoided them. Continuing as asked.\n", igpu_p.gcnArchName);
                 else
@@ -9361,7 +9517,7 @@ int main(int argc, char** argv) {
     } else {
         arena_src.set_gguf(o.native_preset);   // plan v0.3 P6: a native pack may take its experts from shard 1
         if (!o.ssd_stripe_dirs.empty())
-            std::fprintf(stderr, "strata generate: note: --ssd-stripe applies to the file-backed expert tier (--mmap-experts / --resident-budget-gib); all experts are loading into the RAM arena\n");
+            std::fprintf(stderr, "slenderengine: note: --ssd-stripe applies to the file-backed expert tier (--mmap-experts / --resident-budget-gib); all experts are loading into the RAM arena\n");
         // Under WDDM (Windows, WSL2), a multi-GPU run (a layer split, or remote experts) starts with at most 8 GiB of
         // mapped host pages: pinning all of it into two contexts leaves WDDM refusing every later allocation -
         // measured on the 5080 + 3090 rig: cudaMemGetInfo and the next cudaMalloc fail.  Unregistered layers remain
@@ -9371,10 +9527,10 @@ int main(int argc, char** argv) {
         const bool pin_wddm_cap = pin_env < 0 && (o.expert_cache_remote[0] > 0 || multi_gpu) && under_wddm();
         const uint64_t pin_limit = pin_env >= 0 ? (uint64_t) pin_env << 30 : pin_wddm_cap ? (8ull << 30) : 0;
         if (pin_env >= 0)
-            std::fprintf(stderr, "strata generate: STRATA_ARENA_PIN_GIB=%d: %s\n", pin_env,
+            std::fprintf(stderr, "slenderengine: STRATA_ARENA_PIN_GIB=%d: %s\n", pin_env,
                          pin_env == 0 ? "the whole expert arena is pinned" : "the expert arena's pinning is capped");
         else if (pin_wddm_cap)
-            std::fprintf(stderr, "strata generate: multi-GPU under WDDM: at most 8 GiB of the expert arena is pinned "
+            std::fprintf(stderr, "slenderengine: multi-GPU under WDDM: at most 8 GiB of the expert arena is pinned "
                                  "(STRATA_ARENA_PIN_GIB changes it)\n");
         // ---- STRATA_PIN_BY_NEED=1 (default off: the prefix pinning above, byte-identical).  WDDM does not let the
         // pin grow past ~RAM/2, and the prefix spends it on layers 0-31 whatever the GPU holds: layers 32-47 stay 100 %
@@ -9404,7 +9560,7 @@ int main(int argc, char** argv) {
                                               [](int n) { return n > 0; }) ? "not with helper caches on other GPUs"
                                 : nullptr;
             if (off_why != nullptr) {
-                std::fprintf(stderr, "strata generate: pin by need: off (%s); the prefix pinning stays\n", off_why);
+                std::fprintf(stderr, "slenderengine: pin by need: off (%s); the prefix pinning stays\n", off_why);
             } else {
                 const auto& pl = strata::kernels::cpu::expert_layout();
                 size_t skip = profile.size();
@@ -9454,7 +9610,7 @@ int main(int argc, char** argv) {
                 // what the cap leaves over goes to the pairs taken as GPU-resident (last in line): the adaptive tier
                 // swaps them out as the conversation moves, and the prompt read streams whatever is not resident then
                 pin_cand.insert(pin_cand.end(), profile.begin(), profile.begin() + (long) skip);
-                std::fprintf(stderr, "strata generate: pin by need: %zu of the %zu ranked pairs taken as GPU-resident "
+                std::fprintf(stderr, "slenderengine: pin by need: %zu of the %zu ranked pairs taken as GPU-resident "
                                      "(STRATA_PIN_BY_NEED_SKIP=<n> sets it), %zu candidates to pin\n",
                              skip, profile.size(), pin_nonres);
                 arena_src.set_pin_priority(pin_cand, pin_nonres);
@@ -9476,7 +9632,7 @@ int main(int argc, char** argv) {
         arena_src.ram_keep_bytes = o.ram_keep;
         arena_src.hard_limit_headroom_bytes = ram_fallback_headroom;
         if (o.ram_keep > 0)
-            std::fprintf(stderr, "strata generate: --ram-keep-gib %.2f: the expert arena is used only if %.2f GiB of RAM stay available after it; "
+            std::fprintf(stderr, "slenderengine: --ram-keep-gib %.2f: the expert arena is used only if %.2f GiB of RAM stay available after it; "
                                  "otherwise the RAM copy of the hottest experts leaves %.2f GiB free (the larger of that and the %.0f GiB safety headroom, "
                                  "STRATA_RESIDENT_HEADROOM_GIB decides when set)\n",
                          (double) o.ram_keep / 1073741824.0, (double) o.ram_keep / 1073741824.0, (double) ram_fallback_headroom / 1073741824.0,
@@ -9531,7 +9687,7 @@ int main(int argc, char** argv) {
         strata::core::pin_reserve_release_soft();
         if (!arena_ok && (arena_src.ram_short() || instant_ram_short)) {
             // one plain line, one next step; the numbers are in err
-            std::fprintf(stderr, "strata generate: not enough RAM for the expert arena (%s): this run reads the experts from the "
+            std::fprintf(stderr, "slenderengine: not enough RAM for the expert arena (%s): this run reads the experts from the "
                                  "file, like --mmap-experts (slower; the answers are the same). To get the arena back, free that RAM "
                                  "and start again\n", err.c_str());
             o.mmap_experts = true;
@@ -9554,7 +9710,7 @@ int main(int argc, char** argv) {
             continue;
         }
         if (!arena_ok) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         if (!pin_cand.empty()) {
@@ -9568,16 +9724,16 @@ int main(int argc, char** argv) {
             }
             int64_t pcie_layers = 0;
             for (int64_t l = 0; l < g.n_layers; ++l) pcie_layers += arena_src.pcie_layer(l) ? 1 : 0;
-            std::fprintf(stderr, "strata generate: pin by need: %zu ranges, %.2f GiB pinned, %.1f %% of the non-resident "
+            std::fprintf(stderr, "slenderengine: pin by need: %zu ranges, %.2f GiB pinned, %.1f %% of the non-resident "
                                  "experts (%lld of %lld layers have a PCIe share)\n",
                          arena_src.pin_ranges(), (double) pin_b / 1073741824.0,
                          cand_b > 0 ? 100.0 * (double) pin_b / (double) cand_b : 0.0, (long long) pcie_layers,
                          (long long) g.n_layers);
         }
         if (!arena_src.ram_warning().empty())   // #633: said before the load's numbers, which it explains
-            std::fprintf(stderr, "strata generate: WARNING: %s\n", arena_src.ram_warning().c_str());
-        std::fprintf(stderr, "strata generate: expert arena: %s\n", arena_src.note().c_str());
-        std::fprintf(stderr, "strata generate: loaded %.2f GiB at %.2f GiB/s\n",
+            std::fprintf(stderr, "slenderengine: WARNING: %s\n", arena_src.ram_warning().c_str());
+        std::fprintf(stderr, "slenderengine: expert arena: %s\n", arena_src.note().c_str());
+        std::fprintf(stderr, "slenderengine: loaded %.2f GiB at %.2f GiB/s\n",
                      (double) strata::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
                      arena_src.load_gib_per_second());
         // A rate under ~0.2 GiB/s is not the hardware.  Task Scheduler / service contexts throttle this
@@ -9588,7 +9744,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32   // a Windows launch context; elsewhere a load this slow is the disk
         if (arena_src.load_gib_per_second() > 0.0 && arena_src.load_gib_per_second() < 0.2) {
             std::fprintf(stderr,
-                         "strata generate: hint: ~24x below what this hardware streams from a normal "
+                         "slenderengine: hint: ~24x below what this hardware streams from a normal "
                          "launch. If Strata is started by Task Scheduler or a service, register the task "
                          "with Priority 4 (Normal) and 'Run with highest privileges' - the scheduler's "
                          "defaults (Below normal + a least-privilege token) throttle the load. See "
@@ -9608,9 +9764,9 @@ int main(int argc, char** argv) {
         if (cudaLaunchHostFunc(nullptr, [](void*) {}, nullptr) != cudaSuccess ||
             cudaStreamSynchronize(nullptr) != cudaSuccess) {
             (void) cudaGetLastError();
-            std::fprintf(stderr, "strata generate: could not warm up the GPU host-callback thread (continuing)\n");
+            std::fprintf(stderr, "slenderengine: could not warm up the GPU host-callback thread (continuing)\n");
         } else {
-            std::fprintf(stderr, "strata generate: GPU host-callback thread started before host-core pinning\n");
+            std::fprintf(stderr, "slenderengine: GPU host-callback thread started before host-core pinning\n");
         }
     }
 #endif
@@ -9622,7 +9778,7 @@ int main(int argc, char** argv) {
             o.pool_affinity = strata::kernels::cpu::PoolAffinity::PCores;
             const int p_workers = (std::max)(1, htopo.p_cores - 1);
             std::fprintf(stderr,
-                         "strata generate: hybrid CPU (%dP+%dE): using P-cores only (%d workers + host) to avoid "
+                         "slenderengine: hybrid CPU (%dP+%dE): using P-cores only (%d workers + host) to avoid "
                          "E-core barrier stalls (--pool-affinity all overrides)\n",
                          htopo.p_cores, htopo.e_cores, p_workers);
         }
@@ -9656,7 +9812,7 @@ int main(int argc, char** argv) {
                     pf_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,
                     strata::kernels::cpu::PoolAffinity::All, o.pool_tasks, /*auxiliary=*/true);
                 std::fprintf(stderr,
-                             "strata generate: hybrid CPU (%dP+%dE): dedicated prefill pool with PoolAffinity::All "
+                             "slenderengine: hybrid CPU (%dP+%dE): dedicated prefill pool with PoolAffinity::All "
                              "(%d workers%s, leaving 2 cores headroom for stager/PCIe; decode pool stays %d P-core workers; "
                              "STRATA_PREFILL_POOL_ALL=0 disables)\n",
                              pool.p_cores(), pool.e_cores(), prefill_pool_owned->workers(),
@@ -9665,20 +9821,20 @@ int main(int argc, char** argv) {
         }
     }
     strata::kernels::cpu::ExpertPool* const prefill_pool = prefill_pool_owned ? prefill_pool_owned.get() : &pool;
-    std::fprintf(stderr, "strata generate: CPU pool tasks/phase: %d%s, participating threads: %d\n",
+    std::fprintf(stderr, "slenderengine: CPU pool tasks/phase: %d%s, participating threads: %d\n",
                  o.pool_tasks ? o.pool_tasks : 3 * (pool.workers() + (pool.host_works() ? 1 : 0)),
                  o.pool_tasks ? " (capped by rows)" : " (automatic)",
                  pool.workers() + (pool.host_works() ? 1 : 0));
     if (pool.plan_limit()[0] != '\0' && !pool.explicit_cores())   // the default count: what it was bounded by (a configured count is never changed; --pool-cores has its own line below)
-        std::fprintf(stderr, "strata generate: CPU pool: %d workers by default (%d physical cores, %d logical processors; bounded by %s)\n",
+        std::fprintf(stderr, "slenderengine: CPU pool: %d workers by default (%d physical cores, %d logical processors; bounded by %s)\n",
                      pool.workers(), pool.plan_cores(), pool.plan_logical(), pool.plan_limit());
     if (srcp == &arena_src && strata::kernels::cpu::active_numa_split().on && !strata::kernels::cpu::active_numa_split().test)
-        std::fprintf(stderr, "strata generate: NUMA split on, but this model's experts come from the arena path: memory is "
+        std::fprintf(stderr, "slenderengine: NUMA split on, but this model's experts come from the arena path: memory is "
                              "not placed per node (known limitation)\n");
     if (pool.is_hybrid() && pool.affinity() != strata::kernels::cpu::PoolAffinity::All) {
         const char* aff_str = pool.affinity() == strata::kernels::cpu::PoolAffinity::PCores ? "p-cores" :
                               pool.affinity() == strata::kernels::cpu::PoolAffinity::All ? "all" : "auto";
-        std::fprintf(stderr, "strata generate: hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s\n",
+        std::fprintf(stderr, "slenderengine: hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s\n",
                      pool.p_cores(), pool.p_threads(), pool.e_cores(), pool.workers(), aff_str);
     }
     {   // where the threads run (--host-core)
@@ -9688,14 +9844,14 @@ int main(int argc, char** argv) {
         std::string on;
         for (int i = 0; i < pool.workers() && i < (int) wc.size(); ++i)
             on += (i > 0 ? "," : "") + std::to_string(wc[(size_t) i]);
-        std::fprintf(stderr, "strata generate: %d pool workers on logical processors %s, the host thread on %d%s "
+        std::fprintf(stderr, "slenderengine: %d pool workers on logical processors %s, the host thread on %d%s "
                              "(--host-core %s)\n", pool.workers(), on.c_str(), ht.host_core,
                      pool.host_works() ? " (draining too)" : "",
                      strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Last      ? "last"
                      : strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Sibling ? "sibling"
                                                                                                              : "first");
         // the same facts in plain words, and whether each worker has a physical core of its own
-        std::fprintf(stderr, "strata generate: %s\n", pool.placement_line().c_str());
+        std::fprintf(stderr, "slenderengine: %s\n", pool.placement_line().c_str());
         // --aux-cpus: the plan, now the workers' CPUs are known; the threads that exist already (the CUDA driver's) move
         // now when it is on, the ones created later pin themselves (strata/platform/aux_cpus.hpp)
         const size_t nw = std::min<size_t>((size_t) pool.workers(), wc.size());
@@ -9715,7 +9871,7 @@ int main(int argc, char** argv) {
     const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
         : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
     if (pipe_first > 0)
-        std::fprintf(stderr, "strata generate: --pipeline-windows %d: %lld MiB of CUDA0 kept out of the expert cache "
+        std::fprintf(stderr, "slenderengine: --pipeline-windows %d: %lld MiB of CUDA0 kept out of the expert cache "
                              "(the second verifier%s)\n", o.pipeline_windows, (long long) (pipe_first >> 20),
                      o.pipeline_windows >= 2 ? ", the GDN snapshots" : "");
     // The MiB the prompt path's OWN buffers (no loan) take, which the cache sizing leaves out.  0.1.39's rule is
@@ -9773,7 +9929,7 @@ int main(int argc, char** argv) {
                 const uint64_t reserve = strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());
                 const uint64_t room = strata::core::uma_cache_room_bytes((uint64_t) uh.available, reserve);
                 if (reserve > 0 && room < (uint64_t) free_b) {
-                    std::fprintf(stderr, "strata generate: expert cache auto: this GPU shares system RAM: %.2f GiB free on the GPU, but the OS has "
+                    std::fprintf(stderr, "slenderengine: expert cache auto: this GPU shares system RAM: %.2f GiB free on the GPU, but the OS has "
                                          "%.2f GiB available; %.2f GiB stay for the desktop, so the cache is sized from %.2f GiB "
                                          "(STRATA_UMA_RESERVE_GIB changes the reserve, --expert-cache N sets the cache)\n",
                                  (double) free_b / 1073741824.0, (double) uh.available / 1073741824.0,
@@ -9804,7 +9960,7 @@ int main(int argc, char** argv) {
             size_t fb_now = 0, tb_now = 0;
             // #1709: a 16 GB card (RX 9070 XT, 7800 XT) reports 15.9 GiB, just under 16: the floor is for 15 GiB and up
             if (cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess && tb_now >= (15ull << 30)) {
-                std::fprintf(stderr, "strata generate: expert cache auto: Windows keeps %d MiB free after the cache on a card "
+                std::fprintf(stderr, "slenderengine: expert cache auto: Windows keeps %d MiB free after the cache on a card "
                                      "this size (the default %d MiB left 323 MiB on a 20 GB card and Windows paged, #1376); "
                                      "--vram-reserve-mib N sets it\n", kWddmAutoReserveMib, o.vram_reserve_mib);
                 o.vram_reserve_mib = kWddmAutoReserveMib;
@@ -9821,7 +9977,7 @@ int main(int argc, char** argv) {
             const bool wr_given = wr_env != nullptr && wr_env[0] != '\0';
             const int wddm_reserve = wr_given ? (std::max)(0, std::atoi(wr_env)) : kWddmCudaReserveMib;
             if (wr_given || o.vram_reserve_mib != wddm_reserve) {
-                std::fprintf(stderr, "strata generate: expert cache auto: Windows CUDA keeps %d MiB free "
+                std::fprintf(stderr, "slenderengine: expert cache auto: Windows CUDA keeps %d MiB free "
                                      "(was %d MiB) to stay inside WDDM local VRAM budget during graph capture; "
                                      "--vram-reserve-mib N or STRATA_WDDM_RESERVE_MIB sets it\n",
                              wddm_reserve, o.vram_reserve_mib);
@@ -9829,7 +9985,7 @@ int main(int argc, char** argv) {
             }
 #elif !defined(STRATA_GPU_METAL)
             if (low_vram_profile && o.vram_reserve_mib > 220) {
-                std::fprintf(stderr, "strata generate: expert cache auto: low-VRAM GPU keeps 220 MiB free "
+                std::fprintf(stderr, "slenderengine: expert cache auto: low-VRAM GPU keeps 220 MiB free "
                                      "(was %d MiB; --vram-reserve-mib N sets it)\n", o.vram_reserve_mib);
                 o.vram_reserve_mib = 220;
             }
@@ -9857,14 +10013,14 @@ int main(int argc, char** argv) {
         // again after it was given back.  1500 slots is the cache the identity gates run with; --expert-cache N sets another.
         constexpr int64_t kMetalAutoCacheSlots = 1500;
         if (slots > kMetalAutoCacheSlots) {
-            std::fprintf(stderr, "strata generate: expert cache auto: %d slots, not %lld: on a Mac the engine reads its experts from its own arena and "
+            std::fprintf(stderr, "slenderengine: expert cache auto: %d slots, not %lld: on a Mac the engine reads its experts from its own arena and "
                                  "this cache would only hold memory the arena and the prompt buffers need (--expert-cache N sets it)\n",
                          (int) kMetalAutoCacheSlots, (long long) slots);
             slots = kMetalAutoCacheSlots;
         }
 #endif
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
-        std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
+        std::fprintf(stderr, "slenderengine: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head%s) -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20),
                      auto_slots.late_priced ? ", +256 MiB for what is allocated after the cache" : "", o.expert_cache);
@@ -9881,7 +10037,7 @@ int main(int argc, char** argv) {
                 const int64_t host_headroom = (int64_t) strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());   // the OS, the desktop and request-time CPU work
                 const int64_t cache_b = (int64_t) o.expert_cache * blob;
                 if (cache_b > (int64_t) hm.available - host_headroom)
-                    std::fprintf(stderr, "strata generate: WARNING: this GPU shares system RAM, and the cache above (%.2f GiB) is "
+                    std::fprintf(stderr, "slenderengine: WARNING: this GPU shares system RAM, and the cache above (%.2f GiB) is "
                                          "more than the host memory available now (%.2f GiB) less 4 GiB for the OS: the system may "
                                          "run out of memory; --expert-cache N sets the cache by hand\n",
                                  (double) cache_b / 1073741824.0, (double) hm.available / 1073741824.0);
@@ -9897,7 +10053,7 @@ int main(int argc, char** argv) {
             constexpr int64_t kTightKeep = 16;
             const int64_t tight_min = ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + kTightKeep;
             if (tight_min < min_slots) {
-                std::fprintf(stderr, "strata generate: short of GPU memory: the cache (%d slots) is too small to lend the prompt path 256-token buffers and keep %lld more: "
+                std::fprintf(stderr, "slenderengine: short of GPU memory: the cache (%d slots) is too small to lend the prompt path 256-token buffers and keep %lld more: "
                                      "the loan keeps %lld, prompts are read in smaller chunks, expect them to be slower\n",
                              o.expert_cache, (long long) min_slots, (long long) kTightKeep);
                 min_slots = tight_min;
@@ -9926,7 +10082,7 @@ int main(int argc, char** argv) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
                 int64_t s2 = ((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
                 if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
-                std::fprintf(stderr, "strata generate: expert cache auto: the %d MiB reserve leaves too few slots on "
+                std::fprintf(stderr, "slenderengine: expert cache auto: the %d MiB reserve leaves too few slots on "
                                      "this card (a working cache needs %lld): a %d MiB reserve instead -> %lld slots\n",
                              o.vram_reserve_mib, (long long) min_slots, r, (long long) s2);
                 o.vram_reserve_mib = r;
@@ -9952,7 +10108,7 @@ int main(int argc, char** argv) {
                 if (s >= 64) break;
             }
             if (pick_slots >= 1) {
-                std::fprintf(stderr, "strata generate: short of GPU memory: the cache cannot lend the prompt path its buffers, so the prompt path keeps its own "
+                std::fprintf(stderr, "slenderengine: short of GPU memory: the cache cannot lend the prompt path its buffers, so the prompt path keeps its own "
                                      "(%lld MiB for %lld-token chunks) and the cache is %lld slots (%lld MiB): more is read from RAM and the SSD, expect it to be slower\n",
                              (long long) pick_own, (long long) pick_chunk, (long long) pick_slots, (long long) ((pick_slots * blob) >> 20));
                 o.expert_cache = (int) pick_slots;
@@ -9976,7 +10132,7 @@ int main(int argc, char** argv) {
                 pf_borrow = false;
                 o.prefill_auto = false;
                 if (o.prefill_chunk <= 0 || o.prefill_chunk > 256) o.prefill_chunk = 256;
-                std::fprintf(stderr, "strata generate: low-VRAM 0-slot expert cache: keeping output.weight in VRAM "
+                std::fprintf(stderr, "slenderengine: low-VRAM 0-slot expert cache: keeping output.weight in VRAM "
                                      "(%lld MiB free after dense+head+state+KV+drafter >= 180 MiB); 100%% of routed experts "
                                      "run from CPU RAM/NVMe, prefill chunk %lld\n",
                              (long long) (room_after_draft >> 20), (long long) o.prefill_chunk);
@@ -10005,10 +10161,10 @@ int main(int argc, char** argv) {
                     }
                 }
                 o.expert_cache = (int) std::max<int64_t>(s4, 0);
-                std::fprintf(stderr, "strata generate: short of GPU memory: the cache had no room, so the output head (%llu MiB) moves to pinned host memory and is read over PCIe for "
+                std::fprintf(stderr, "slenderengine: short of GPU memory: the cache had no room, so the output head (%llu MiB) moves to pinned host memory and is read over PCIe for "
                                      "every logits row: decode is slower; the cache is now %d slots\n", (unsigned long long) (native_head.weight_bytes() >> 20), o.expert_cache);
             } else {
-                std::fprintf(stderr, "strata generate: short of GPU memory: the output head stays in VRAM (%s)\n", herr.empty() ? "type or build not movable" : herr.c_str());
+                std::fprintf(stderr, "slenderengine: short of GPU memory: the output head stays in VRAM (%s)\n", herr.empty() ? "type or build not movable" : herr.c_str());
             }
         }
         if (o.expert_cache == 0 && !zero_slot_keep_head) {
@@ -10024,7 +10180,7 @@ int main(int argc, char** argv) {
                     ? ", a smaller --vram-reserve-mib (" + std::to_string(o.vram_reserve_mib) + " now; " +
                           std::to_string(kSmallReserveMib) + " is enough on a small card)"
                     : std::string();
-            std::fprintf(stderr, "strata generate: no VRAM is left for the expert cache: it needs at least %lld slots "
+            std::fprintf(stderr, "slenderengine: no VRAM is left for the expert cache: it needs at least %lld slots "
                                  "(%lld MiB), about %lld MiB more than this card has free. To make room: a smaller "
                                  "--max-context (the session, mostly its KV cache, takes %lld MiB at %lld tokens), "
                                  "--kv q4_0, the English draft subset (setup --draft-vocab en; the draft head takes "
@@ -10044,7 +10200,7 @@ int main(int argc, char** argv) {
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) nibble_max_slot_bytes(), 0);
         if (o.expert_cache > fit) {
             // a WARNING that names the knob: the user asked for this size, and gets fewer slots
-            std::fprintf(stderr, "strata generate: WARNING: layer split: --expert-cache %d leaves no room for the "
+            std::fprintf(stderr, "slenderengine: WARNING: layer split: --expert-cache %d leaves no room for the "
                                  "prompt path's buffers (%lld MiB) and the %d MiB reserve on CUDA0: %lld slots instead "
                                  "(a smaller --vram-reserve-mib leaves more of them)\n", o.expert_cache,
                          (long long) prefill_mib, o.vram_reserve_mib, (long long) fit);
@@ -10085,7 +10241,7 @@ int main(int argc, char** argv) {
                 for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
             }
             o.expert_cache = (int) sized_slots.size();
-            std::fprintf(stderr, "strata generate: per-layer slots use each layer's blob: %d uniform slots "
+            std::fprintf(stderr, "slenderengine: per-layer slots use each layer's blob: %d uniform slots "
                                  "(%.2f GiB) -> %d slots, %lld per layer (%.2f GiB)\n",
                          asked, (double) budget / 1073741824.0, o.expert_cache, (long long) q,
                          (double) ((uint64_t) q * per_layer_bytes) / 1073741824.0);
@@ -10110,7 +10266,7 @@ int main(int argc, char** argv) {
         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
         if (!auto_cache && o.expert_cache > 0 && sized_slots.size() == profile.size() && (size_t) o.expert_cache > profile.size())
-            std::fprintf(stderr, "strata generate: WARNING: --expert-cache %d is more than the %zu pairs of the profile %s: "
+            std::fprintf(stderr, "slenderengine: WARNING: --expert-cache %d is more than the %zu pairs of the profile %s: "
                                  "%zu slots (the profile is the ceiling on a native pack; a profile that ranks every "
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
                          profile.size(), o.expert_profile.empty() ? "(auto balanced)" : o.expert_profile.c_str(), profile.size());
@@ -10136,7 +10292,7 @@ int main(int argc, char** argv) {
                 const size_t fb = strata::core::device_free_bytes();
                 const int64_t room_mib = fb > used_b ? (int64_t) ((fb - used_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
                 const bool fits = room_mib >= own_mib + kNoBorrowKeepMib;
-                std::fprintf(stderr, "strata generate: every expert fits the cache; the prompt path's own buffers (%lld MiB for a %lld-token chunk) %s "
+                std::fprintf(stderr, "slenderengine: every expert fits the cache; the prompt path's own buffers (%lld MiB for a %lld-token chunk) %s "
                                      "(%lld MiB left beside the %d MiB reserve, %lld MiB kept free)%s\n",
                              (long long) own_mib, (long long) chunk, fits ? "fit" : "do not fit", (long long) room_mib, o.vram_reserve_mib,
                              (long long) kNoBorrowKeepMib, fits ? ": no loan of cache slots" : ": the loan stays");
@@ -10168,7 +10324,7 @@ int main(int argc, char** argv) {
         if (why == nullptr) why = "it is NVIDIA-only for now";
 #endif
         if (why != nullptr) {
-            std::fprintf(stderr, "strata generate: --vram-elastic is off: %s\n", why);
+            std::fprintf(stderr, "slenderengine: --vram-elastic is off: %s\n", why);
             o.vram_elastic = false;
         } else {
             xcache.set_segment_bytes(o.vram_segment_mib << 20);
@@ -10178,9 +10334,9 @@ int main(int argc, char** argv) {
     xcache.set_slot_guard(slot_guard);
     if (slot_guard > 0 && o.expert_cache > 0) {
         if (!sized_slots.empty())
-            std::fprintf(stderr, "strata generate: +%lld B guard per sized slot (STRATA_MMQ_DIRECT)\n", (long long) slot_guard);
+            std::fprintf(stderr, "slenderengine: +%lld B guard per sized slot (STRATA_MMQ_DIRECT)\n", (long long) slot_guard);
         else   // xcache.open below: every slot is the largest blob's size, and no guard is added
-            std::fprintf(stderr, "strata generate: uniform expert slots, no guard (STRATA_MMQ_DIRECT): an expert is read "
+            std::fprintf(stderr, "slenderengine: uniform expert slots, no guard (STRATA_MMQ_DIRECT): an expert is read "
                                  "in its slot where the slot's slack covers the over-read\n");
     }
     if (o.expert_cache > 0) {
@@ -10253,13 +10409,13 @@ int main(int argc, char** argv) {
 #endif
                 if (auto_cache && failed < 8 && shrink_to(cache_bytes() / 4 * 3)) {
                     ++failed;
-                    std::fprintf(stderr, "strata generate: %s%s; trying a smaller expert cache: %d slots\n", err.c_str(),
+                    std::fprintf(stderr, "slenderengine: %s%s; trying a smaller expert cache: %d slots\n", err.c_str(),
                                  commit, o.expert_cache);
                     continue;
                 }
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
 #if defined(_WIN32)
-                std::fprintf(stderr, "strata generate: on Windows the graphics card's memory also needs room in the page "
+                std::fprintf(stderr, "slenderengine: on Windows the graphics card's memory also needs room in the page "
                                      "file: set it to \"System managed\" (System > About > Advanced system settings > "
                                      "Performance > Advanced > Virtual memory), or lower --expert-cache\n");
 #endif
@@ -10283,18 +10439,18 @@ int main(int argc, char** argv) {
             if (free_b < ((size_t) 16 << 20))
                 give = std::max<int64_t>(give, ++zero_reads <= 2 ? 1ll << 30 : xcache.bytes() / 4);
             const int64_t keep_bytes = xcache.bytes() - give;
-            std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (reserve %d MiB); "
+            std::fprintf(stderr, "slenderengine: only %lld MiB free once the slots are written (reserve %d MiB); "
                                  "shrinking the expert cache\n", (long long) (free_b >> 20), o.vram_reserve_mib);
             xcache.close();
             if (!shrink_to(keep_bytes)) break;
         }
         if (failed > 0 && o.expert_cache > 0)
-            std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
+            std::fprintf(stderr, "slenderengine: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
     }
     if (o.expert_cache > 0) {
-        std::fprintf(stderr, "strata generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
+        std::fprintf(stderr, "slenderengine: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
         mem_mark("opening the expert cache");
         xcache.set_per_layer_admission(o.expert_cache_per_layer);
@@ -10305,7 +10461,7 @@ int main(int argc, char** argv) {
         // forced on 2,557 tokens (bench/results/2026-09-27-cache-parity): 95-98% same top-1, and perplexity equal
         // (on - off = -0.005 +- 0.005 nats). Neither output is more correct than the other.
         std::fprintf(stderr,
-                     "strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,\n"
+                     "slenderengine: the GPU computes the experts in the cache; it rounds differently from the CPU,\n"
                      "                 so a reply can differ slightly from a run without the cache (same quality:\n"
                      "                 bench/results/2026-09-27-cache-parity).\n");
         if (o.expert_cache_per_layer) {
@@ -10357,7 +10513,7 @@ int main(int argc, char** argv) {
             int64_t conv = 0;
             for (int64_t i = 0; i < want; ++i) conv += nib::layer(profile[(size_t) i].first).on ? 1 : 0;
             if (conv > 0 && !nib_x.begin(xcache, conv, err)) {
-                std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: %s\n", err.c_str());
                 return 1;
             }
         }
@@ -10382,7 +10538,7 @@ int main(int argc, char** argv) {
             const bool nib_pair = nib_x.active() && nib::layer(pl).on;   // STRATA_EXPERT_NIBBLE
             if (b == nullptr || !(nib_pair ? nib_x.add(pl, pe, slot, b, err)
                                            : xcache.fill_slot_blocking(slot, b, err, bb))) {
-                std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
+                std::fprintf(stderr, "slenderengine: the profile fill failed at pair %lld: %s\n",
                              (long long) i, err.c_str());
                 return 1;
             }
@@ -10391,7 +10547,7 @@ int main(int argc, char** argv) {
             ++prefilled;
         }
         if (nib_x.active() && !nib_x.finish(err)) {
-            std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA0: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: CUDA0: %s\n", err.c_str());
             return 1;
         }
         const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
@@ -10403,7 +10559,7 @@ int main(int argc, char** argv) {
             !xcache.verify_slot(xcache.slot_of(first_l, first_e),
                                 srcp->blob_stable(first_l, first_e), err,
                                 (int64_t) lay_fill.blob_bytes(first_l, first_e))) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         if (nib_x.active() && nib_x.n > 0) {
@@ -10413,18 +10569,18 @@ int main(int argc, char** argv) {
             while (c < (size_t) want && !nib::layer(profile[c].first).on) ++c;
             if (!nib_x.check(profile[c].first, profile[c].second, srcp->blob_stable(profile[c].first, profile[c].second),
                              err)) {
-                std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA0: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: CUDA0: %s\n", err.c_str());
                 return 1;
             }
             std::set<int32_t> ls;
             for (const auto& pr : nib_x.pairs) ls.insert(pr.first);
-            std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA0: %lld slots of %zu layers transcoded to 4-bit "
+            std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: CUDA0: %lld slots of %zu layers transcoded to 4-bit "
                                  "codes (%.2f s; every item round-tripped, every slot's GGUF blocks rebuilt and compared, "
                                  "slot hashes recorded); layer %d expert %d read back\n", (long long) nib_x.n, ls.size(),
                          nib_x.seconds, (int) profile[c].first, (int) profile[c].second);
         }
         mem_mark("the profile fill");
-        std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
+        std::fprintf(stderr, "slenderengine: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
                              "slot 0 verified\n",
                      (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), fill_s,
                      fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
@@ -10458,7 +10614,7 @@ int main(int argc, char** argv) {
                 h = strata::core::fnv1a64((const uint8_t*) v, sizeof v, h);
                 h = strata::core::fnv1a64((const uint8_t*) &sh[i], sizeof sh[i], h);
             }
-            std::fprintf(stderr, "strata generate: expert cache checksum %016llx (%zu slots%s)\n", (unsigned long long) h,
+            std::fprintf(stderr, "slenderengine: expert cache checksum %016llx (%zu slots%s)\n", (unsigned long long) h,
                          sl.size(), copy_ok ? "" : ", A READ-BACK FAILED");
         }
     }
@@ -10487,18 +10643,18 @@ int main(int argc, char** argv) {
             const uint64_t head_mib = st.head.weight_bytes() >> 20;
             if (st.head.to_host(herr)) {
                 room = stage_room(st.dev, true, false);
-                std::fprintf(stderr, "strata generate: short of GPU memory: CUDA%d: the cache would have no room, so the output head (%llu MiB) moves to pinned host memory and is read over "
+                std::fprintf(stderr, "slenderengine: short of GPU memory: CUDA%d: the cache would have no room, so the output head (%llu MiB) moves to pinned host memory and is read over "
                                      "PCIe for every logits row: decode is slower; the room for experts is now %.2f GiB\n",
                              st.dev, (unsigned long long) head_mib, (double) room / 1073741824.0);
             } else {
-                std::fprintf(stderr, "strata generate: short of GPU memory: CUDA%d: the output head stays in VRAM (%s)\n", st.dev,
+                std::fprintf(stderr, "slenderengine: short of GPU memory: CUDA%d: the output head stays in VRAM (%s)\n", st.dev,
                              herr.empty() ? "type or build not movable" : herr.c_str());
             }
         }
         {
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB\n",
+            std::fprintf(stderr, "slenderengine: layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB\n",
                          st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
         }
         std::vector<int64_t> sized;
@@ -10521,14 +10677,14 @@ int main(int argc, char** argv) {
             if (stage_open || attempt >= 3) break;
             (void) cudaGetLastError();
             const size_t keep = sized.size() * 9 / 10;
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s; trying %zu of %zu slots "
+            std::fprintf(stderr, "slenderengine: layer split, CUDA%d expert cache: %s; trying %zu of %zu slots "
                                  "(try %d of 3)\n", st.dev, err.c_str(), keep, sized.size(), attempt + 1);
             if (keep == 0) break;
             st.cache.close();
             sized.resize(keep);
         }
         if (!stage_open) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s\n", st.dev,
+            std::fprintf(stderr, "slenderengine: layer split, CUDA%d expert cache: %s\n", st.dev,
                          sized.empty() ? "no room" : err.c_str());
             return 1;
         }
@@ -10538,7 +10694,7 @@ int main(int argc, char** argv) {
             int64_t conv = 0;
             for (const auto& pr : st.profile) conv += nib::layer(pr.first).on ? 1 : 0;
             if (conv > 0 && !nib_c.begin(st.cache, conv, err)) {
-                std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA%d: %s\n", st.dev, err.c_str());
+                std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: CUDA%d: %s\n", st.dev, err.c_str());
                 return 1;
             }
         }
@@ -10550,14 +10706,14 @@ int main(int argc, char** argv) {
             const bool nib_pair = nib_c.active() && nib::layer(pr.first).on;   // STRATA_EXPERT_NIBBLE
             if (b == nullptr || !(nib_pair ? nib_c.add(pr.first, pr.second, slot, b, err)
                                            : st.cache.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first)))) {
-                std::fprintf(stderr, "strata generate: layer split, CUDA%d profile fill failed at pair %lld: %s\n",
+                std::fprintf(stderr, "slenderengine: layer split, CUDA%d profile fill failed at pair %lld: %s\n",
                              st.dev, (long long) filled, err.c_str());
                 return 1;
             }
             ++filled;
         }
         if (nib_c.active() && !nib_c.finish(err)) {
-            std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA%d: %s\n", st.dev, err.c_str());
+            std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: CUDA%d: %s\n", st.dev, err.c_str());
             return 1;
         }
         // (STRATA_EXPERT_NIBBLE: a converted slot holds 4-bit codes, not the blob's bytes - the 4-bit check below is its check)
@@ -10565,7 +10721,7 @@ int main(int argc, char** argv) {
                             !st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
                                                   srcp->blob_stable(st.profile[0].first, st.profile[0].second), err,
                                                   (int64_t) lay.blob_bytes(st.profile[0].first)))) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s\n", st.dev,
+            std::fprintf(stderr, "slenderengine: layer split, CUDA%d expert cache: %s\n", st.dev,
                          filled == 0 ? "nothing filled" : err.c_str());
             return 1;
         }
@@ -10574,23 +10730,23 @@ int main(int argc, char** argv) {
             while (c < st.profile.size() && !nib::layer(st.profile[c].first).on) ++c;
             const auto& pc = st.profile[c];
             if (!nib_c.check(pc.first, pc.second, srcp->blob_stable(pc.first, pc.second), err)) {
-                std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA%d: %s\n", st.dev, err.c_str());
+                std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: CUDA%d: %s\n", st.dev, err.c_str());
                 return 1;
             }
             std::set<int32_t> ls;
             for (const auto& pr : nib_c.pairs) ls.insert(pr.first);
-            std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA%d: %lld slots of %zu layers transcoded to 4-bit "
+            std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: CUDA%d: %lld slots of %zu layers transcoded to 4-bit "
                                  "codes (%.2f s; every item round-tripped, every slot's GGUF blocks rebuilt and compared, "
                                  "slot hashes recorded); layer %d expert %d read back\n", st.dev, (long long) nib_c.n,
                          ls.size(), nib_c.seconds, (int) pc.first, (int) pc.second);
         }
-        std::fprintf(stderr, "strata generate: layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
+        std::fprintf(stderr, "slenderengine: layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
                              "(%.2f GiB), %lld of its %zu profiled pairs; slot 0 verified\n",
                      st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
                      (long long) filled, st.profile.size());
     }
     if (multi_gpu)
-        std::fprintf(stderr, "strata generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
+        std::fprintf(stderr, "slenderengine: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
     // THE LAYER SPLIT'S SPILL WALK, STEP 4: THE LOAN KEEPS 16.  A stage whose cache is too small to lend the prompt path a 256-token chunk and keep 128 slots behind makes the path
     // allocate its own buffers on top (more than the reserve): the same short card as the single card's, which keeps 16 slots instead (the cache is smaller, prompts are read in
     // smaller chunks, the start works).  Never on a card with room: it only fires when a cache is below the usual loan.
@@ -10600,7 +10756,7 @@ int main(int argc, char** argv) {
             const int64_t blob_s = (int64_t) nibble_max_slot_bytes();
             const int64_t need_s = ((int64_t) strata::prefill::Prefill::bytes_needed(g, stp->ss, 256) + blob_s - 1) / blob_s + g_lend_keep;
             if ((int64_t) stp->cache.slots() < need_s) {
-                std::fprintf(stderr, "strata generate: short of GPU memory: CUDA%d: the cache (%lld slots) is too small to lend the prompt path 256-token buffers and keep %lld more: "
+                std::fprintf(stderr, "slenderengine: short of GPU memory: CUDA%d: the cache (%lld slots) is too small to lend the prompt path 256-token buffers and keep %lld more: "
                                      "the loan keeps 16, prompts are read in smaller chunks, expect them to be slower\n",
                              stp->dev, (long long) stp->cache.slots(), (long long) g_lend_keep);
                 g_lend_keep = 16;
@@ -10628,7 +10784,7 @@ int main(int argc, char** argv) {
                     ++missing;
                 }
             if (missing > 0) {
-                std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE refuses the start: layer %lld has %lld of its %lld "
+                std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE refuses the start: layer %lld has %lld of its %lld "
                                      "experts out of CUDA%d's VRAM (expert %lld the first) - every expert must be resident "
                                      "(a profile that ranks every pair and room on the card; STRATA_EXPERT_NIBBLE_SKIP="
                                      "<layers> keeps some layers' smaller GGUF slots)\n", (long long) l, (long long) missing,
@@ -10638,7 +10794,7 @@ int main(int argc, char** argv) {
         }
         xcache.seal();
         for (auto& stp : stages) stp->cache.seal();
-        std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: all %lld experts of all %lld layers are VRAM-resident; "
+        std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: all %lld experts of all %lld layers are VRAM-resident; "
                              "the expert caches are sealed (nothing writes a slot from here on)\n",
                      (long long) g.n_expert, (long long) g.n_layers);
     }
@@ -10684,14 +10840,14 @@ int main(int argc, char** argv) {
             }
         }
         if (probe_ok) {
-            std::fprintf(stderr, "strata generate: layer split auto: L2 probe: the split is startable on the live free figures\n");
+            std::fprintf(stderr, "slenderengine: layer split auto: L2 probe: the split is startable on the live free figures\n");
         } else {
-            std::fprintf(stderr, "strata generate: layer split auto: L2 probe: CUDA%d cannot start the prompt path: "
+            std::fprintf(stderr, "slenderengine: layer split auto: L2 probe: CUDA%d cannot start the prompt path: "
                                  "a 512-token chunk needs %lld MiB of its own buffers (+512 MiB headroom) with %lld MiB "
                                  "free, and its %lld-slot cache cannot lend it (needs %lld slots)\n",
                          probe_dev, (long long) (probe_need >> 20), (long long) (probe_fb >> 20),
                          (long long) probe_slots, (long long) probe_est);
-            std::fprintf(stderr, "strata generate: to make room: a smaller --max-context, --prefill 512, a smaller "
+            std::fprintf(stderr, "slenderengine: to make room: a smaller --max-context, --prefill 512, a smaller "
                                  "--vram-reserve-mib, an explicit --layer-split, or close other programs using the GPU\n");
         }
     }
@@ -10702,7 +10858,7 @@ int main(int argc, char** argv) {
     const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
     if (o.expert_cache_remote[0] > 0) {
         if (o.expert_cache <= 0 || profile.empty() || o.no_pool) {
-            std::fprintf(stderr, "strata generate: remote experts need --expert-profile, "
+            std::fprintf(stderr, "slenderengine: remote experts need --expert-profile, "
                                  "a CUDA0 expert cache and the expert pool\n");
             return 2;
         }
@@ -10725,7 +10881,7 @@ int main(int argc, char** argv) {
                 for (int64_t l = 0; l < g.n_layers; ++l)
                     if (!seen[(size_t) l * (size_t) g.n_expert + (size_t) e])
                         ranked.emplace_back((int32_t) l, (int32_t) e);
-            std::fprintf(stderr, "strata generate: remote ranking: %zu profiled pairs, "
+            std::fprintf(stderr, "slenderengine: remote ranking: %zu profiled pairs, "
                                  "%zu other pairs to fill CUDA1..3\n", profile.size(), ranked.size() - profile.size());
         }
         std::array<std::vector<std::pair<int32_t, int32_t>>, 3> by_device;
@@ -10760,7 +10916,7 @@ int main(int argc, char** argv) {
                 by_device[(size_t) target].push_back(pair);
                 next = (target + 1) % devices;
             }
-            std::fprintf(stderr, "strata generate: remote ranks %s across %d CUDA devices\n",
+            std::fprintf(stderr, "slenderengine: remote ranks %s across %d CUDA devices\n",
                          o.expert_cache_remote_placement == "layer" ? "grouped by layer" : "striped", devices);
         } else {
             by_device[0] = std::move(ranked);
@@ -10775,10 +10931,10 @@ int main(int argc, char** argv) {
             if (!remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
                      g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err,
                      o.expert_cache_remote_auto[(size_t) r])) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 1;
             }
-            std::fprintf(stderr, "strata generate: CUDA%d: %lld additional experts, %.2f GiB; "
+            std::fprintf(stderr, "slenderengine: CUDA%d: %lld additional experts, %.2f GiB; "
                                  "results return through pinned host rows\n", remote_dev[r],
                          (long long) remote_experts[(size_t) r].resident(), remote_experts[(size_t) r].gib());
         }
@@ -10788,22 +10944,22 @@ int main(int argc, char** argv) {
     strata::core::PeerExperts peer;
     if (o.peer_device >= 1) {
         if (profile.empty() || srcp == nullptr || o.expert_cache <= 0) {
-            std::fprintf(stderr, "strata generate: --peer-device needs --expert-profile and the expert cache\n");
+            std::fprintf(stderr, "slenderengine: --peer-device needs --expert-profile and the expert cache\n");
             return 1;
         }
         const auto tp0 = Clock::now();
         if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib, o.peer_slots,
                        err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: peer GPU %d: %lld experts, %.2f GiB (filled in %.1f s); with the primary's "
+        std::fprintf(stderr, "slenderengine: peer GPU %d: %lld experts, %.2f GiB (filled in %.1f s); with the primary's "
                              "%lld that is %lld of %lld on the GPUs\n", o.peer_device, (long long) peer.resident(), peer.gib(),
                      std::chrono::duration<double>(Clock::now() - tp0).count(), (long long) xcache.slots(),
                      (long long) (peer.resident() + xcache.slots()), (long long) (g.n_layers * g.n_expert));
     }
 
-    if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+    if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "slenderengine: %s\n", err.c_str()); return 1; }
     Drive drive;
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
@@ -10852,7 +11008,7 @@ int main(int argc, char** argv) {
     const char* guesser_path = std::getenv("STRATA_LOOKAHEAD_GUESSER");
     if (top4 && (srcp != &src || !src.direct_ahead_enabled() || at_shadow || fs_ahead ||
                  guesser_path == nullptr || *guesser_path == '\0')) {
-        std::fprintf(stderr, "strata generate: eligible top-four read-ahead requires the live file source and a guesser\n");
+        std::fprintf(stderr, "slenderengine: eligible top-four read-ahead requires the live file source and a guesser\n");
         return 1;
     }
     if (srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats || at_shadow) &&
@@ -10870,27 +11026,27 @@ int main(int argc, char** argv) {
         const char* kv = std::getenv("STRATA_LOOKAHEAD_K");
         if (ok && lookahead.start(std::move(routers), g.n_embd, g.n_expert, top4 ? 10 : (kv ? std::atoi(kv) : (int) g.n_expert_used), srcp, err, fs_ahead || la_stats || at_shadow)) {
             if (top4 && !lookahead.configure_top4(src, guesser_path, err)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 1;
             }
-            if (top4) std::fprintf(stderr, "strata generate: eligible top-four SSD read-ahead active\n");
+            if (top4) std::fprintf(stderr, "slenderengine: eligible top-four SSD read-ahead active\n");
             drive.d.lookahead = &lookahead;
             if (la_stats) lookahead.enable_stats(g.n_layers);
             if (const char* dv = std::getenv("STRATA_IO_PREFETCH_DEPTH"); dv != nullptr && std::atoi(dv) > 0)
                 lookahead.set_depth(std::atoi(dv));
             else if (srcp == &src && src.io_prefetch())
                 lookahead.set_depth(2);
-            std::fprintf(stderr, "strata generate: routing-aware prefetch on (the next layer's router%s)\n",
+            std::fprintf(stderr, "slenderengine: routing-aware prefetch on (the next layer's router%s)\n",
                          fs_ahead ? ", feeding the Foresight swap space" : ", file tier");
         } else {
             (void) cudaGetLastError();
-            std::fprintf(stderr, "strata generate: routing-aware prefetch off (%s)\n",
+            std::fprintf(stderr, "slenderengine: routing-aware prefetch off (%s)\n",
                          ok ? err.c_str() : "the routers are not BF16 in the arena");
             err.clear();
         }
     }
     if (top4 && drive.d.lookahead != &lookahead) {
-        std::fprintf(stderr, "strata generate: eligible top-four read-ahead could not start\n");
+        std::fprintf(stderr, "slenderengine: eligible top-four read-ahead could not start\n");
         return 1;
     }
     // ---- R4.2c: THE HIT PATH.  Every one of these is required for `hits_ready()`, which is all-or-nothing on
@@ -10921,7 +11077,7 @@ int main(int argc, char** argv) {
                 // every chunk, and the reason enabling the cache changed the tokens.
                 cudaMalloc((void**) &d_hit_q8_scale, (size_t) (g.n_embd / 32) * sizeof(float)) != cudaSuccess ||
                 cudaMalloc((void**) &d_hit_out, (size_t) K * g.n_embd * 4) != cudaSuccess) {
-                std::fprintf(stderr, "strata generate: the R4 hit path could not allocate its device buffers\n");
+                std::fprintf(stderr, "slenderengine: the R4 hit path could not allocate its device buffers\n");
                 return 1;
             }
             drive.d.hit_scratch = hit_scratch;
@@ -10936,14 +11092,14 @@ int main(int argc, char** argv) {
             drive.d.h_slot.resize((size_t) K);
             cudaEvent_t hit_done = nullptr;
             if (cudaEventCreate(&hit_done) != cudaSuccess) {
-                std::fprintf(stderr, "strata generate: the hit path could not create its probe event\n");
+                std::fprintf(stderr, "slenderengine: the hit path could not create its probe event\n");
                 return 1;
             }
             drive.d.hit_done = (void*) hit_done;
             drive.d.hit_poke = !o.no_hit_poke;
             drive.d.h_dst.resize((size_t) K);
             mem_mark("the R4 hit path");
-            std::fprintf(stderr, "strata generate: R4 hit path ON - resident experts are computed on the GPU\n");
+            std::fprintf(stderr, "slenderengine: R4 hit path ON - resident experts are computed on the GPU\n");
         }
     }
     // ---- P0.S8: the routing trace.  Only meaningful with the pool running, because the ids arrive through
@@ -10954,13 +11110,13 @@ int main(int argc, char** argv) {
     // "every stage is free".  Refusing is the fix.
     if (o.stage_timing) {
         if (!o.no_capture) {
-            std::fprintf(stderr, "strata generate: --stage-timing records CUDA events inside the layer path, "
+            std::fprintf(stderr, "slenderengine: --stage-timing records CUDA events inside the layer path, "
                                  "and an event record inside a stream capture is silently dropped. Pass "
                                  "--no-capture as well.\n");
             return 2;
         }
         if (!strata::core::stage_timing_enable()) {
-            std::fprintf(stderr, "strata generate: stage_timing_enable failed\n");
+            std::fprintf(stderr, "slenderengine: stage_timing_enable failed\n");
             return 1;
         }
         strata::core::stage_timing_name(0, "gr_read (attn)");
@@ -10985,13 +11141,13 @@ int main(int argc, char** argv) {
     std::FILE* routing = nullptr;
     if (!o.dump_routing.empty()) {
         if (o.no_pool) {
-            std::fprintf(stderr, "strata generate: --dump-routing needs the expert pool; the routed ids reach "
+            std::fprintf(stderr, "slenderengine: --dump-routing needs the expert pool; the routed ids reach "
                                  "the host through the doorbell the pool reads. Drop --no-pool.\n");
             return 2;
         }
         routing = std::fopen(o.dump_routing.c_str(), "wb");
         if (routing == nullptr) {
-            std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_routing.c_str());
+            std::fprintf(stderr, "slenderengine: cannot write %s\n", o.dump_routing.c_str());
             return 1;
         }
         drive.routing = routing;
@@ -11002,7 +11158,7 @@ int main(int argc, char** argv) {
     strata::core::HitFn hit_fn =
         (o.no_pool || o.expert_cache <= 0 || native_pack) ? nullptr : &strata::core::expert_hit_run;
     void* pool_user = o.no_pool ? nullptr : (void*) &drive;
-    std::fprintf(stderr, "strata generate: %d expert-pool workers%s%s\n", pool.workers(),
+    std::fprintf(stderr, "slenderengine: %d expert-pool workers%s%s\n", pool.workers(),
                  pool.host_works() ? " + the host thread" : "",
                  o.no_pool ? " (UNUSED: --no-pool)" : "");
 
@@ -11028,7 +11184,7 @@ int main(int argc, char** argv) {
         // stage's state - a split runs its layers on the stages' verifiers (serve) or prefill stage chain
         if (!strata::core::session_capture(wt, g, ss, d_parts, gr, err, /*split=*/o.gpu_stages, 0,
                                            multi_gpu ? split_at[0] : -1)) {
-            std::fprintf(stderr, "strata generate: session_capture: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: session_capture: %s\n", err.c_str());
             return 1;
         }
     }
@@ -11044,7 +11200,7 @@ int main(int argc, char** argv) {
     // Refusing is the fix.  `--no-pool` is the explicit way to say "I want the GPU-only floor".
     if (o.no_capture && !o.no_pool) {
         std::fprintf(stderr,
-                     "strata generate: --no-capture runs `session_token`, which has NO CPU expert pool hook, so "
+                     "slenderengine: --no-capture runs `session_token`, which has NO CPU expert pool hook, so "
                      "the routed experts would silently contribute nothing. Pass --no-pool as well if the "
                      "GPU-only floor is what you want.\n");
         return 2;
@@ -11054,19 +11210,19 @@ int main(int argc, char** argv) {
     // than as a mistake.  `--no-capture` without `--no-pool` is already refused above, so this catches the pair.
     if (o.no_capture && !o.dump_layers.empty()) {
         std::fprintf(stderr,
-                     "strata generate: --dump-layers is written by `session_loop`; `--no-capture` runs "
+                     "slenderengine: --dump-layers is written by `session_loop`; `--no-capture` runs "
                      "`session_token` instead, which never fills the staging buffer. Drop one of the two.\n");
         return 2;
     }
     if (o.no_capture && !o.dump_halves.empty()) {
         std::fprintf(stderr,
-                     "strata generate: --dump-halves is CAPTURED into the layer graphs, so it needs the "
+                     "slenderengine: --dump-halves is CAPTURED into the layer graphs, so it needs the "
                      "captured path; `--no-capture` never records it. Drop one of the two.\n");
         return 2;
     }
 
     mem_mark("the expert cache and the graphs");
-    std::fprintf(stderr, "strata generate: session is up (engine %s)\n", STRATA_VERSION);
+    std::fprintf(stderr, "slenderengine: session is up (engine %s)\n", STRATA_VERSION);
     auto run_head = [&](void* stream) -> bool {
         if (d_logits == nullptr) { err = "run_head: d_logits was not allocated"; return false; }
         if (!native_head.loaded())
@@ -11076,7 +11232,7 @@ int main(int argc, char** argv) {
     };
     float* d_emb = nullptr;
     if (cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
-        std::fprintf(stderr, "strata generate: the embedding buffer failed\n");
+        std::fprintf(stderr, "slenderengine: the embedding buffer failed\n");
         return 1;
     }
     // **`sample_tokens` TAKES DEVICE POINTERS.**  It is a kernel launch; `logits` and `out` are both read and
@@ -11085,7 +11241,7 @@ int main(int argc, char** argv) {
     // illegal access on a weight plane.  Nothing in the parameter names said device.
     int* d_next = nullptr;
     if (cudaMalloc(&d_next, sizeof(int)) != cudaSuccess) {
-        std::fprintf(stderr, "strata generate: the sampler output buffer failed\n");
+        std::fprintf(stderr, "slenderengine: the sampler output buffer failed\n");
         return 1;
     }
 
@@ -11096,7 +11252,7 @@ int main(int argc, char** argv) {
     void* token_stream = o.stream_token ? main_cs : nullptr;
     auto put_input = [&](int64_t tok, int64_t pos) -> bool {
         if (!strata::core::embed_row(wt, g, tok, d_emb, token_stream, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return false;
         }
         if (pos == 0) {
@@ -11105,7 +11261,7 @@ int main(int argc, char** argv) {
             for (int64_t c = 0; c < g.hc; ++c)
                 if (cudaMemcpyAsync(ss.R + (size_t) c * g.n_embd, d_emb, (size_t) g.n_embd * 4,
                                     cudaMemcpyDeviceToDevice, (cudaStream_t) token_stream) != cudaSuccess) {
-                    std::fprintf(stderr, "strata generate: the residual broadcast failed\n");
+                    std::fprintf(stderr, "slenderengine: the residual broadcast failed\n");
                     return false;
                 }
         }
@@ -11122,9 +11278,9 @@ int main(int argc, char** argv) {
     // per request instead
     if (!o.serve) {
         if (sp.greedy || sp.temperature <= 0.0f)
-            std::fprintf(stderr, "strata generate: sampling greedy\n");
+            std::fprintf(stderr, "slenderengine: sampling greedy\n");
         else
-            std::fprintf(stderr, "strata generate: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
+            std::fprintf(stderr, "slenderengine: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
                          (double) sp.temperature, sp.top_k > 0 && sp.top_k < 64 ? sp.top_k : 64, (double) sp.top_p,
                          (unsigned long long) sp.seed);
     }
@@ -11137,12 +11293,12 @@ int main(int argc, char** argv) {
     const int64_t dump_positions = (int64_t) o.tokens.size() - 1 + o.max_new;
     if (!o.dump_logits.empty()) {
         if (dump_positions > INT32_MAX || n_vocab > INT32_MAX) {
-            std::fprintf(stderr, "strata generate: logits dump dimensions exceed int32\n");
+            std::fprintf(stderr, "slenderengine: logits dump dimensions exceed int32\n");
             return 2;
         }
         dump = std::fopen(o.dump_logits.c_str(), "wb");
         if (dump == nullptr) {
-            std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_logits.c_str());
+            std::fprintf(stderr, "slenderengine: cannot write %s\n", o.dump_logits.c_str());
             return 1;
         }
         // **THE COUNT IS `n_prompt - 1 + max_new`, NOT `n_prompt + max_new`.**  The loop writes one row per
@@ -11166,12 +11322,12 @@ int main(int argc, char** argv) {
     if (!o.dump_layers.empty()) {
         layer_dump = std::fopen(o.dump_layers.c_str(), "wb");
         if (layer_dump == nullptr) {
-            std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_layers.c_str());
+            std::fprintf(stderr, "slenderengine: cannot write %s\n", o.dump_layers.c_str());
             return 1;
         }
         if (cudaHostAlloc((void**) &layer_stage, layer_floats * sizeof(float), cudaHostAllocDefault) !=
             cudaSuccess) {
-            std::fprintf(stderr, "strata generate: cannot pin the layer-dump staging buffer\n");
+            std::fprintf(stderr, "slenderengine: cannot pin the layer-dump staging buffer\n");
             return 1;
         }
     }
@@ -11211,7 +11367,7 @@ int main(int argc, char** argv) {
         double mix = 0, ffn = 0, post = 0;
         if (!strata::core::session_replay_stages(g, 0, 0, ss, gr, main_cs, mix, ffn, post, err)) {
             // #610: a native (IQ) pack captures no per-layer graphs; the serve path times its window's stages
-            std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(),
+            std::fprintf(stderr, "slenderengine: %s%s\n", err.c_str(),
                          native_pack ? " - a native (IQ) pack has no per-layer graphs to replay. Its decode window's GPU "
                                        "stages are printed per request by the serve path instead: STRATA_VERIFY_PROFILE=1 "
                                        "STRATA_DECODE_TIMING=1 with --serve (docs/DETAILS.md, \"Where a decode window's "
@@ -11222,7 +11378,7 @@ int main(int argc, char** argv) {
         double t_mix = 0, t_ffn = 0, t_post = 0;
         for (int r = 0; r < reps; ++r) {
             if (!strata::core::session_replay_stages(g, 0, 0, ss, gr, main_cs, mix, ffn, post, err)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 1;
             }
             t_mix += mix;
@@ -11253,7 +11409,7 @@ int main(int argc, char** argv) {
             double f2 = 0, p2 = 0;
             for (int r = 0; r < reps; ++r) {
                 if (!strata::core::session_replay_stages_per_layer(g, 0, 0, ss, gr, main_cs, per, f2, p2, err)) {
-                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                    std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                     return 1;
                 }
                 for (int64_t l = 0; l < g.n_layers; ++l) acc[(size_t) l] += per[(size_t) l];
@@ -11285,7 +11441,7 @@ int main(int argc, char** argv) {
             std::vector<double> acc5(5, 0.0), per, s5;
             for (int r = 0; r < reps; ++r) {
                 if (!strata::core::session_replay_stage_prefixes(g, 0, 0, ss, gr, main_cs, s5, per, err)) {
-                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                    std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                     return 1;
                 }
                 for (int k = 0; k < 5; ++k) acc5[(size_t) k] += s5[(size_t) k];
@@ -11326,7 +11482,7 @@ int main(int argc, char** argv) {
                     double acc = 0, one = 0;
                     for (int r = 0; r < reps; ++r) {
                         if (!strata::core::session_replay_stage_sweep(g, 0, 0, ss, gr, main_cs, k, one, err)) {
-                            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                             return 1;
                         }
                         acc += one;
@@ -11358,23 +11514,23 @@ int main(int argc, char** argv) {
         strata::core::doorbell_reset(db);
         // one warm pass so the first launch does not pay for page mapping
         if (!strata::core::session_replay(g, 0, 0, ss, gr, main_cs, err)) {
-            std::fprintf(stderr, "strata generate: session_replay warm: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: session_replay warm: %s\n", err.c_str());
             return 1;
         }
         if (cudaDeviceSynchronize() != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: session_replay warm faulted\n");
+            std::fprintf(stderr, "slenderengine: session_replay warm faulted\n");
             return 1;
         }
         const int reps = 20;
         const Clock::time_point t0 = Clock::now();
         for (int r = 0; r < reps; ++r) {
             if (!strata::core::session_replay(g, 0, 0, ss, gr, main_cs, err)) {
-                std::fprintf(stderr, "strata generate: session_replay: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: session_replay: %s\n", err.c_str());
                 return 1;
             }
         }
         if (cudaDeviceSynchronize() != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: session_replay faulted: %s\n", cudaGetErrorString(cudaGetLastError()));
+            std::fprintf(stderr, "slenderengine: session_replay faulted: %s\n", cudaGetErrorString(cudaGetLastError()));
             return 1;
         }
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / (double) reps;
@@ -11401,22 +11557,22 @@ int main(int argc, char** argv) {
         for (int r = -1; r < reps; ++r) {          // r == -1 is the warm pass, not counted
             const Clock::time_point t0 = Clock::now();
             if (!strata::core::session_replay_full(g, 0, 0, ss, gr, main_cs, err)) {
-                std::fprintf(stderr, "strata generate: session_replay_full: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: session_replay_full: %s\n", err.c_str());
                 return 1;
             }
             // The sync is INSIDE the interval on purpose: it is the wait for the GPU, so t1 - t0 is GPU time.
             if (cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
-                std::fprintf(stderr, "strata generate: gpu-only-full layers faulted: %s\n",
+                std::fprintf(stderr, "slenderengine: gpu-only-full layers faulted: %s\n",
                              cudaGetErrorString(cudaGetLastError()));
                 return 1;
             }
             const Clock::time_point t1 = Clock::now();
             if (!run_head(main_cs)) {
-                std::fprintf(stderr, "strata generate: gpu-only-full lm_head: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: gpu-only-full lm_head: %s\n", err.c_str());
                 return 1;
             }
             if (cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
-                std::fprintf(stderr, "strata generate: gpu-only-full head faulted: %s\n",
+                std::fprintf(stderr, "slenderengine: gpu-only-full head faulted: %s\n",
                              cudaGetErrorString(cudaGetLastError()));
                 return 1;
             }
@@ -11451,7 +11607,7 @@ int main(int argc, char** argv) {
     // passing a default-constructed one is an error rather than a fallback.  (It was, and the guard caught it -
     // which is the point of the guard.)  One allocation at setup either way.
     if (!loop_scratch.init((size_t) K * g.n_embd * 4, err)) {
-        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
         return 1;
     }
     // Plan v0.3 P3: the whole token as ONE graph whenever nothing needs a host step between the ring and post[l]
@@ -11492,7 +11648,7 @@ int main(int argc, char** argv) {
         if (cudaMalloc((void**) &d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_count, sizeof(int32_t)) != cudaSuccess ||
             res_put(d_res) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: the device residency table could not be staged\n");
+            std::fprintf(stderr, "slenderengine: the device residency table could not be staged\n");
             return 1;
         }
         thits.d_res = d_res;
@@ -11510,7 +11666,7 @@ int main(int argc, char** argv) {
                     if (host_res[i] != strata::core::kNotResident)
                         released += srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
             if (released > 0)
-                std::fprintf(stderr, "strata generate: expert arena: %.2f GiB of VRAM-held experts handed back to the OS\n",
+                std::fprintf(stderr, "slenderengine: expert arena: %.2f GiB of VRAM-held experts handed back to the OS\n",
                              (double) released / (1024.0 * 1024.0 * 1024.0));
             rss_probe("after the release");
             int64_t pf = 0;
@@ -11527,7 +11683,7 @@ int main(int argc, char** argv) {
             if (cudaMalloc((void**) &st->d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
                 res_put(st->d_res) !=
                     cudaSuccess) {
-                std::fprintf(stderr, "strata generate: layer split: CUDA%d residency table failed\n", st->dev);
+                std::fprintf(stderr, "slenderengine: layer split: CUDA%d residency table failed\n", st->dev);
                 return 1;
             }
         }
@@ -11541,17 +11697,17 @@ int main(int argc, char** argv) {
         thits.scratch = drive.d.hit_scratch;
         thits.hit_out = drive.d.hit_out;
         drive.d.host_res = host_res.data();
-        std::fprintf(stderr, "strata generate: token graph hit path: %lld resident experts, decided on the device\n",
+        std::fprintf(stderr, "slenderengine: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
         (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
         if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
                                                  tgraph, err, thits.on() ? &thits : nullptr)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: token graph captured (48 layers, one launch per token)\n");
+        std::fprintf(stderr, "slenderengine: token graph captured (48 layers, one launch per token)\n");
     }
 
     // ================================ WHERE THE HOST TERM GOES, PER TOKEN ================================
@@ -11734,7 +11890,7 @@ int main(int argc, char** argv) {
             auto_ceiling = std::min<int64_t>(auto_ceiling, next);
             o.prefill_auto_max = std::min<int64_t>(o.prefill_auto_max, next);
             o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, next);
-            std::fprintf(stderr, "strata generate: %s: prompt chunks stay at %lld: %lld would lend %lld more cache slots "
+            std::fprintf(stderr, "slenderengine: %s: prompt chunks stay at %lld: %lld would lend %lld more cache slots "
                                  "(%llu MiB more held in RAM during a prompt), and %llu MiB of RAM is available for %llu MiB "
                                  "of resident experts plus that (#2090; %s=1 takes the default ceiling anyway)\n",
                          o.prefill_raise_who, (long long) next, (long long) cand, (long long) extra_slots, (unsigned long long) extra_mib,
@@ -11926,7 +12082,7 @@ int main(int argc, char** argv) {
         }
         pp::Pick pick = pp::choose(host, tier, tokens, opts, 0);
         std::fprintf(stderr, "%s\n", pp::describe(pick, host, tokens).c_str());
-        std::fprintf(stderr, "strata: prefill plan inputs: %.1f GiB experts, %.1f GiB in the GPU caches, %.1f GiB RAM copy "
+        std::fprintf(stderr, "slenderengine: prefill plan inputs: %.1f GiB experts, %.1f GiB in the GPU caches, %.1f GiB RAM copy "
                              "(%lld lend slots kept), file tier %.1f GiB; %.1f GiB available for the page cache%s; PCIe %.1f GB/s; "
                              "drive %.2f GB/s (%s); a %lld-token prompt\n",
                      (double) total / pp::kGiB, (double) gpu_cache_bytes / pp::kGiB, (double) ram_copy / pp::kGiB,
@@ -11965,7 +12121,7 @@ int main(int argc, char** argv) {
         if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
         // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
         if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0) kvg.floor = std::atoll(v);
-        std::fprintf(stderr, "strata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
+        std::fprintf(stderr, "slenderengine: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
                              "cache (%lld slots) gives the K/V room below slot %lld as the context grows\n",
                      (long long) kvg.cells, (long long) o.max_context,
                      (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
@@ -12041,7 +12197,7 @@ int main(int argc, char** argv) {
         // a device-to-device cudaMemcpy does not wait for the copy: the moves still read the slots given up, and a
         // chunk unmapped under a copy faults it (the error then sticks to whatever runs next)
         if (gave > 0 && cudaDeviceSynchronize() != cudaSuccess) {
-            std::fprintf(stderr, "strata: moving experts for the K/V failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+            std::fprintf(stderr, "slenderengine: moving experts for the K/V failed: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
         }
         {
@@ -12053,7 +12209,7 @@ int main(int argc, char** argv) {
         }
         if (gave > 0 &&
             cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
-            std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+            std::fprintf(stderr, "slenderengine: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
         }
         int64_t fresh = 0;
@@ -12074,14 +12230,14 @@ int main(int argc, char** argv) {
         ++kvg.grows;
         if (xcache.slru_active() && kvg.lo < xcache.slru_usable_slots())
             xcache.clamp_slru_usable(kvg.lo);
-        std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
+        std::fprintf(stderr, "slenderengine: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
                              "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
                      (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
                      (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
                      (long long) xcache.slots(),
                      fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
         if (!ok)
-            std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
+            std::fprintf(stderr, "slenderengine: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));
         return ok;
     };
@@ -12110,7 +12266,7 @@ int main(int argc, char** argv) {
                     kvg.spare.pop_back();
                     return h;
                 }))
-                std::fprintf(stderr, "strata: the expert cache could not take its VRAM back from the K/V\n");
+                std::fprintf(stderr, "slenderengine: the expert cache could not take its VRAM back from the K/V\n");
         }
         const int64_t lo0 = kvg.lo;
         while (kvg.lo < kvg.top) {   // a slot whose chunks are all mapped again holds an expert again
@@ -12142,7 +12298,7 @@ int main(int argc, char** argv) {
             }
         }
         if (cudaDeviceSynchronize() != cudaSuccess) {
-            std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+            std::fprintf(stderr, "slenderengine: refilling the expert cache failed: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
         }
         for (const auto& [i, s] : filled) host_res[i] = s;
@@ -12152,7 +12308,7 @@ int main(int argc, char** argv) {
         for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
         kvg.spare.clear();
         ++kvg.trims;
-        std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
+        std::fprintf(stderr, "slenderengine: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
                              "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
         return true;
     };
@@ -12171,7 +12327,7 @@ int main(int argc, char** argv) {
     // there the steps that overwrite something a window may still read wait for those windows (see adapt_tick);
     // STRATA_PIPELINE_ADAPT_ASYNC=0 keeps the blocking tier beside it instead.
     auto adapt_async_off = [&](const char* why) {
-        std::fprintf(stderr, "strata generate: --adapt-async 1 is off (%s): the blocking adaptive tier\n", why);
+        std::fprintf(stderr, "slenderengine: --adapt-async 1 is off (%s): the blocking adaptive tier\n", why);
         o.adapt_async = 0;
     };
     // Where the asynchronous tier could run on its own (CUDA, one GPU, the expert arena, no batch slots), the engine measures
@@ -12196,13 +12352,13 @@ int main(int argc, char** argv) {
         aa.resident_cpu_experts = o.resident_cpu_experts;
         if (strata::core::adapt_async_solo_default(aa)) {
             o.adapt_async = 1;
-            std::fprintf(stderr, "strata generate: --adapt-async 1 on by default for single-GPU %s solo "
+            std::fprintf(stderr, "slenderengine: --adapt-async 1 on by default for single-GPU %s solo "
                                  "(--adapt-async 0 or STRATA_ADAPT_ASYNC=0 disables)\n",
                          o.resident_cpu_experts ? "resident-experts" : "resident-arena");
         } else if (o.batch_groups <= 1 &&
                    strata::core::adapt_async_batch_default(aa, nullptr, o.resident_cpu_experts)) {
             o.adapt_async = 1;
-            std::fprintf(stderr, "strata generate: --adapt-async 1 on by default for single-GPU %s --batch "
+            std::fprintf(stderr, "slenderengine: --adapt-async 1 on by default for single-GPU %s --batch "
                                  "(--adapt-async 0 or STRATA_ADAPT_ASYNC=0 disables)\n",
                          o.resident_cpu_experts ? "resident-experts" : "resident-arena");
         } else {
@@ -12231,7 +12387,7 @@ int main(int argc, char** argv) {
     if (o.serve && o.batch > 0 && o.batch_groups > 1 && multi_gpu) {
         const int every = strata::program::batch_groups::pipe_adapt_every(std::getenv("STRATA_PIPE_ADAPT_EVERY"));
         if (every > 0)
-            std::fprintf(stderr, "strata batch: STRATA_PIPE_ADAPT_EVERY=%d: the pipelined groups run an adaptive-tier round "
+            std::fprintf(stderr, "slenderengine batch: STRATA_PIPE_ADAPT_EVERY=%d: the pipelined groups run an adaptive-tier round "
                                  "every %d group windows (the pipeline empties for it)%s\n", every, every,
                          o.adapt_every <= 0 || o.adapt_swaps <= 0 ? " - but the adaptive tier is off" : "");
     }
@@ -12249,7 +12405,7 @@ int main(int argc, char** argv) {
         const int ring = strata::program::split_ring_slots(std::getenv("STRATA_SPLIT_RING"), res_share);
         if (ring > 0) {
             strata::prefill::Prefill::set_ring_override(ring);
-            std::fprintf(stderr, "strata serve: layer split: %.0f%% of the experts resident, the prompt path's "
+            std::fprintf(stderr, "slenderengine serve: layer split: %.0f%% of the experts resident, the prompt path's "
                                  "streamed ring %d slots\n", 100.0 * res_share, ring);
         }
     };
@@ -12356,7 +12512,7 @@ int main(int argc, char** argv) {
             resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from, o.resident_headroom,
                                                    strata::core::FileExpertSource::kResidentWhatFits, &rank_all);
             if (resident_ok)
-                std::fprintf(stderr, "strata generate: WARNING: the whole resident RAM mode does not fit (%s); %.2f "
+                std::fprintf(stderr, "slenderengine: WARNING: the whole resident RAM mode does not fit (%s); %.2f "
                                      "GiB of the experts the GPU does not hold, the hottest by the expert profile, are "
                                      "kept in RAM and the rest are read from the model folder through the OS file "
                                      "cache\n",
@@ -12370,9 +12526,9 @@ int main(int argc, char** argv) {
             std::string why;
             const auto end_t0 = std::chrono::steady_clock::now();
             startup_kept = !src.end_startup_unbuffered(why);
-            if (startup_kept) std::fprintf(stderr, "strata generate: WARNING: %s\n", why.c_str());
+            if (startup_kept) std::fprintf(stderr, "slenderengine: WARNING: %s\n", why.c_str());
             else
-                std::fprintf(stderr, "strata generate: the startup reads are done: experts.bin mapped again (%.0f ms)\n",
+                std::fprintf(stderr, "slenderengine: the startup reads are done: experts.bin mapped again (%.0f ms)\n",
                              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - end_t0).count());
         }
         // #669 / #765: a big chunk lends many cache slots to the prompt path, and each lent slot's expert is read back
@@ -12382,7 +12538,7 @@ int main(int argc, char** argv) {
         // the advice there is a larger budget, not a smaller chunk (the budget used to keep none of it whatever the chunk)
         if (resident_ok && lend_from >= 0 && (o.prefill_chunk > 8192 || o.resident_budget > 0) && xcache.slots() > lend_from &&
             src.resident_lent_slots() < xcache.slots() - lend_from)
-            std::fprintf(stderr, "strata generate: WARNING: a prompt chunk of %lld tokens lends %lld cache slots to the "
+            std::fprintf(stderr, "slenderengine: WARNING: a prompt chunk of %lld tokens lends %lld cache slots to the "
                                  "prompt path, but only %lld of their experts fit in RAM: the others are read from the "
                                  "SSD on every chunk, and prompts can read ~3x slower than with --prefill auto (#669). "
                                  "%s keeps them all in RAM\n",
@@ -12413,10 +12569,10 @@ int main(int argc, char** argv) {
             if (o.adapt_async && !src.exchange_pinned())
                 adapt_async_off("the exchange buffers could not be page-locked");
             if (o.adapt_every > 0 && o.adapt_swaps > 0 && !src.reserve_exchanges(exch_n, err)) {
-                std::fprintf(stderr, "strata generate: CPU expert residency: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: CPU expert residency: %s\n", err.c_str());
                 return 1;
             }
-            std::fprintf(stderr, "strata generate: resident RAM mode: %.2f GiB of experts in RAM (%s), %lld in the GPU "
+            std::fprintf(stderr, "slenderengine: resident RAM mode: %.2f GiB of experts in RAM (%s), %lld in the GPU "
                                  "cache; adaptive swaps %s\n",
                          (double) src.resident_bytes() / 1073741824.0,
                          src.complement_pinned() ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
@@ -12427,22 +12583,22 @@ int main(int argc, char** argv) {
                 [] { const char* v = std::getenv("STRATA_LOOKAHEAD"); return v == nullptr || v[0] == '\0'; }()) {
                 drive.d.lookahead = nullptr;
                 lookahead.stop();
-                std::fprintf(stderr, "strata generate: routing-aware prefetch off (all non-GPU experts are resident in RAM; "
+                std::fprintf(stderr, "slenderengine: routing-aware prefetch off (all non-GPU experts are resident in RAM; "
                                      "STRATA_LOOKAHEAD=1 forces on)\n");
             }
         } else if (o.resident_soft) {
-            std::fprintf(stderr, "strata generate: WARNING: the resident RAM mode does not fit (%s); the experts the "
+            std::fprintf(stderr, "slenderengine: WARNING: the resident RAM mode does not fit (%s); the experts the "
                                  "GPU does not hold are read from the model folder through the OS file cache "
                                  "(--mmap-experts), which is slower when the RAM cannot keep them\n", err.c_str());
         } else if (o.resident_budget > 0) {
             // #403: a RAM budget that cannot be kept is not a reason to stop - the experts it would have held are
             // read from the files like the ones outside it (pin_cache_complement leaves nothing half-built)
-            std::fprintf(stderr, "strata generate: WARNING: the RAM budget (--resident-budget-gib) cannot be kept (%s); "
+            std::fprintf(stderr, "slenderengine: WARNING: the RAM budget (--resident-budget-gib) cannot be kept (%s); "
                                  "every expert the GPU does not hold is read from the model files %s "
                                  "(--mmap-experts), which is slower\n", err.c_str(),
                          src.unbuffered() ? "with unbuffered I/O" : "through the OS file cache");
         } else {
-            std::fprintf(stderr, "strata generate: CPU expert residency: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: CPU expert residency: %s\n", err.c_str());
             return 1;
         }
         // #577: the unbuffered choice above was made before the RAM copy existed, from the budget asked for; now the
@@ -12463,7 +12619,7 @@ int main(int argc, char** argv) {
             std::string why;
             const bool was = src.unbuffered();
             const bool ub = src.recheck_unbuffered(why);
-            std::fprintf(stderr, "strata generate: the file tier reads %s%s (%s)\n",
+            std::fprintf(stderr, "slenderengine: the file tier reads %s%s (%s)\n",
                          ub ? "unbuffered" : "through the file cache", ub == was ? "" : " (changed)", why.c_str());
             // MODEL-UPDATE round 2 (opt-in STRATA_PROMPT_DIRECT=1): the prompt path's batched reads unbuffered while
             // decode keeps the file cache (z440, UD-Q4_K_XL, 39 GiB budget: all-unbuffered doubled the 6K prompt but
@@ -12471,7 +12627,7 @@ int main(int argc, char** argv) {
             if (!ub && [] { const char* v = std::getenv("STRATA_PROMPT_DIRECT"); return v != nullptr && v[0] == '1'; }()) {
                 std::string pw;
                 const bool pd = src.open_prompt_direct(pw);
-                std::fprintf(stderr, "strata generate: the prompt path's expert reads %s\n",
+                std::fprintf(stderr, "slenderengine: the prompt path's expert reads %s\n",
                              pd ? "go unbuffered (STRATA_PROMPT_DIRECT=1)" : ("stay buffered: " + pw).c_str());
             }
         }
@@ -12487,14 +12643,14 @@ int main(int argc, char** argv) {
         std::string why;
         const bool dropped = src.drop_mapping(why);
         experts_mapping_dropped = dropped;
-        std::fprintf(stderr, "strata generate: the mapped view of the experts %s (%s)\n",
+        std::fprintf(stderr, "slenderengine: the mapped view of the experts %s (%s)\n",
                      dropped ? "is closed" : "stays open", why.c_str());
         // --ple-io mmap / ram maps the PLE shard for the whole run; when that shard also holds experts, NTFS still runs
         // the unbuffered reads of that one file one at a time (the default --ple-io direct keeps no mapping)
         const bool ple_mapped = !o.ple_gguf.empty() &&
                                 (o.ple_io != "direct" || ple_table.mode() != strata::kernels::PleIo::Direct);
         if (dropped && src.gguf_mode() && ple_mapped)
-            std::fprintf(stderr, "strata generate: note: --ple-io %s keeps %s mapped; if that shard holds experts, their "
+            std::fprintf(stderr, "slenderengine: note: --ple-io %s keeps %s mapped; if that shard holds experts, their "
                                  "reads stay serialized (--ple-io direct, the default, keeps no mapping)\n",
                          ple_table.mode() == strata::kernels::PleIo::Direct ? o.ple_io.c_str()
                              : (ple_table.locked() ? "ram" : "mmap"),
@@ -12514,7 +12670,7 @@ int main(int argc, char** argv) {
             ec.clear();
         }
         if (same_file) {
-            std::fprintf(stderr, "strata generate: WARNING (Windows NTFS): --ple-io direct opens %s unbuffered while "
+            std::fprintf(stderr, "slenderengine: WARNING (Windows NTFS): --ple-io direct opens %s unbuffered while "
                                  "the expert source keeps the same GGUF mapped, which serializes NTFS direct I/O; "
                                  "consider --ple-io mmap or --ple-io ram\n",
                          o.ple_gguf.c_str());
@@ -12542,10 +12698,10 @@ int main(int argc, char** argv) {
         if (v.arm) return true;
         const char* ev = std::getenv("STRATA_PREFILL_CPU_SHARE");
         if (ev == nullptr)
-            std::fprintf(stderr, "strata: the CPU prefill share is not armed by default: %s. STRATA_PREFILL_CPU_SHARE=auto "
+            std::fprintf(stderr, "slenderengine: the CPU prefill share is not armed by default: %s. STRATA_PREFILL_CPU_SHARE=auto "
                                  "turns it on anyway\n", v.why.c_str());
         else if (std::strcmp(ev, "0") != 0)
-            std::fprintf(stderr, "strata: WARNING STRATA_PREFILL_CPU_SHARE=%s is set and kept, but %s: the share can slow "
+            std::fprintf(stderr, "slenderengine: WARNING STRATA_PREFILL_CPU_SHARE=%s is set and kept, but %s: the share can slow "
                                  "prompts or fail on a machine this short of memory (STRATA_PREFILL_CPU_SHARE=0 turns it off)\n",
                          ev, v.why.c_str());
         return false;
@@ -12607,16 +12763,16 @@ int main(int argc, char** argv) {
                     if (!bslot_ss.empty()) {
                         for (auto& u : bslot_ss[0]) u->ple.p2p_pool = &ple_p2p_pool;
                     }
-                    std::fprintf(stderr, "strata generate: PLE P2P pool: %s\n", ple_p2p_pool.summary().c_str());
+                    std::fprintf(stderr, "slenderengine: PLE P2P pool: %s\n", ple_p2p_pool.summary().c_str());
                 } else if (p2p_mode == 1) {
-                    std::fprintf(stderr, "strata generate: WARNING: STRATA_PLE_P2P=1 unavailable (%s); "
+                    std::fprintf(stderr, "slenderengine: WARNING: STRATA_PLE_P2P=1 unavailable (%s); "
                                          "falling back to host PleTable\n", ple_p2p_err.c_str());
                 }
             }
         }
 #else
         if (p2p_mode == 1) {
-            std::fprintf(stderr, "strata generate: WARNING: STRATA_PLE_P2P=1 is CUDA-only; falling back to host PleTable\n");
+            std::fprintf(stderr, "slenderengine: WARNING: STRATA_PLE_P2P=1 is CUDA-only; falling back to host PleTable\n");
         }
 #endif
     }
@@ -12628,17 +12784,17 @@ int main(int argc, char** argv) {
         strata::vision::Mmproj mp;
         std::string verr;
         if (!mp.open(o.mmproj_path, verr, "qwen3vl_merger")) {
-            std::fprintf(stderr, "strata vision: cannot open mmproj %s: %s\n", o.mmproj_path.c_str(), verr.c_str());
+            std::fprintf(stderr, "slenderengine vision: cannot open mmproj %s: %s\n", o.mmproj_path.c_str(), verr.c_str());
             return 2;
         }
         if (mp.hp().proj != (int) g.n_embd) {
-            std::fprintf(stderr, "strata vision: mmproj projection width (%d) differs from model n_embd (%lld)\n",
+            std::fprintf(stderr, "slenderengine vision: mmproj projection width (%d) differs from model n_embd (%lld)\n",
                          mp.hp().proj, (long long) g.n_embd);
             return 2;
         }
         auto enc = std::make_unique<strata::vision::CudaEncoder>();
         if (!enc->stage(mp, true, verr)) {
-            std::fprintf(stderr, "strata vision: staging mmproj failed: %s\n", verr.c_str());
+            std::fprintf(stderr, "slenderengine vision: staging mmproj failed: %s\n", verr.c_str());
             return 2;
         }
         const int vp = mp.hp().patch;
@@ -12646,7 +12802,7 @@ int main(int argc, char** argv) {
         const int vproj = mp.hp().proj;
         mp.release();
         std::fprintf(stderr,
-                     "strata vision: projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
+                     "slenderengine vision: projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
                      "merge=%dx%d, proj=%d)\n",
                      o.mmproj_path.c_str(), (double) enc->weights_bytes() / 1048576.0,
                      enc->is_pinned() ? "pinned" : "pageable", vp, vm, vm, vproj);
@@ -12654,7 +12810,7 @@ int main(int argc, char** argv) {
     }
 #else
     if (!o.mmproj_path.empty()) {
-        std::fprintf(stderr, "strata vision: --mmproj requires CUDA build with strata_vision\n");
+        std::fprintf(stderr, "slenderengine vision: --mmproj requires CUDA build with strata_vision\n");
         return 2;
     }
 #endif
@@ -12758,7 +12914,7 @@ int main(int argc, char** argv) {
                     if (got == 0) break;
                     if (got != 5 || (uint32_t) hdr[0] != 0x31455653u || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
                         (int64_t) hdr[2] * (int64_t) hdr[3] != (int64_t) hdr[1] || hdr[4] != (int32_t) g.n_embd) {
-                        ve = "bad embeddings file (expected strata-vision records of width " +
+                        ve = "bad embeddings file (expected SVE1 vision embeddings of width " +
                              std::to_string((long long) g.n_embd) + ")";
                         break;
                     }
@@ -13166,7 +13322,7 @@ int main(int argc, char** argv) {
             return false;
         }
         std::fprintf(stderr,
-                     "strata vision: encoded %zu image(s) (%lld tokens) in %.1f ms [%s, transient %.1f MiB (%s) -> "
+                     "slenderengine vision: encoded %zu image(s) (%lld tokens) in %.1f ms [%s, transient %.1f MiB (%s) -> "
                      "0 MiB, d_img_embd %.2f MiB, %zu slots borrowed/refilled in %.1f ms]\n",
                      K, (long long) total_rows, enc_ms, strata::vision::exec_mode_name(enc_plan.mode),
                      (double) enc_plan.vram_bytes / 1048576.0, slab_src, (double) embd_bytes / 1048576.0, n_borrowed,
@@ -13301,7 +13457,7 @@ int main(int argc, char** argv) {
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
-            std::fprintf(stderr, "strata serve: needs --spec T and --prefill CHUNK (and a fillable "
+            std::fprintf(stderr, "slenderengine serve: needs --spec T and --prefill CHUNK (and a fillable "
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
             return 2;
         }
@@ -13325,7 +13481,7 @@ int main(int argc, char** argv) {
             srcp != nullptr && !multi_gpu && stages.empty() && o.batch <= 0 && !prefill_helpers.empty()) {
             prefill_helper_src = std::make_unique<strata::core::RemotePrefillSource>(*srcp, prefill_helpers);
             prefill_src = prefill_helper_src.get();
-            std::fprintf(stderr, "strata serve: the prompt path reads the experts a helper cache holds from that "
+            std::fprintf(stderr, "slenderengine serve: the prompt path reads the experts a helper cache holds from that "
                                  "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
         }
         strata::prefill::Prefill sp;
@@ -13362,9 +13518,9 @@ int main(int argc, char** argv) {
                                          (2ull << 30);   // checkpoints and prompt staging
                 const auto cv = strata::platform::host_limits::commit_verdict((uint64_t) cs.ullAvailPageFile,
                                                                               (uint64_t) cs.ullTotalPageFile, planned, 4ull << 30);
-                std::fprintf(stderr, "strata serve: Windows commit: %.1f GiB left of a %.1f GiB limit (RAM + page file)\n",
+                std::fprintf(stderr, "slenderengine serve: Windows commit: %.1f GiB left of a %.1f GiB limit (RAM + page file)\n",
                              (double) cs.ullAvailPageFile / 1073741824.0, (double) cs.ullTotalPageFile / 1073741824.0);
-                if (cv.warn) std::fprintf(stderr, "strata serve: %s\n", cv.text.c_str());
+                if (cv.warn) std::fprintf(stderr, "slenderengine serve: %s\n", cv.text.c_str());
             }
         }
 #endif
@@ -13373,12 +13529,12 @@ int main(int argc, char** argv) {
         static const bool share_batch = [] { const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH"); return v == nullptr || v[0] != '0'; }();
         const bool share_pool = (o.batch <= 0 || share_batch) && !o.no_pool;
         if (share_batch && o.batch > 0 && !o.no_pool)
-            std::fprintf(stderr, "strata serve: STRATA_PREFILL_CPU_SHARE_BATCH=1: the prompt path may use the CPU pool beside the "
+            std::fprintf(stderr, "slenderengine serve: STRATA_PREFILL_CPU_SHARE_BATCH=1: the prompt path may use the CPU pool beside the "
                                  "%lld batch slots, for a read with no slot decoding\n", (long long) o.batch);
         bool share_has_work = strata::prefill::share_rules::default_share_has_work(
             (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
         if (!share_has_work)
-            std::fprintf(stderr, "strata serve: every expert is in the GPU cache (%lld of %lld): the CPU prefill share has "
+            std::fprintf(stderr, "slenderengine serve: every expert is in the GPU cache (%lld of %lld): the CPU prefill share has "
                                  "nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
                          (long long) xcache.slots(), (long long) (g.n_layers * g.n_expert));
         if (share_pool && stages.empty() && !multi_gpu && share_has_work && !share_default_ok()) share_has_work = false;   // H11
@@ -13583,10 +13739,10 @@ int main(int argc, char** argv) {
 #endif
                         }
                         chunk = scan(nullptr);
-                        std::fprintf(stderr, "strata serve: small expert cache: the unfused prompt path does not fit here; the default path stays (chunk %lld tokens)\n",
+                        std::fprintf(stderr, "slenderengine serve: small expert cache: the unfused prompt path does not fit here; the default path stays (chunk %lld tokens)\n",
                                      (long long) chunk);
                     } else
-                    std::fprintf(stderr, "strata serve: small expert cache: the default prompt path would read in chunks of %lld tokens (under %lld), "
+                    std::fprintf(stderr, "slenderengine serve: small expert cache: the default prompt path would read in chunks of %lld tokens (under %lld), "
                                          "so prompts read with the %s experts%s (chunk %lld tokens); STRATA_PF_SMALL=0 keeps the default path, "
                                          "STRATA_PF_FUSED / STRATA_PREFILL_LAYER_MAJOR set by hand win\n",
                                  (long long) chunk_default, (long long) strata::kSmallCardChunkBelow,
@@ -13655,14 +13811,14 @@ int main(int argc, char** argv) {
                     }
                     const std::string pct =
                         o.prefill_auto ? ", and lend at most " + std::to_string(kAutoLendPct) + "%" : "";
-                    std::fprintf(stderr, "strata serve: WARNING: prompt chunk %lld tokens, not %lld: CUDA%d (%s) "
+                    std::fprintf(stderr, "slenderengine serve: WARNING: prompt chunk %lld tokens, not %lld: CUDA%d (%s) "
                                          "has %lld expert-cache slots, and a %lld-token chunk borrows %lld of them "
                                          "(it must keep 128%s) - prompts read slower than on CUDA0 alone (#448)\n",
                                  (long long) chunk_vram, (long long) alone, dev, prop.name,
                                  (long long) p.cache->slots(), (long long) alone,
                                  (long long) part_slots(p, alone), pct.c_str());
                     // the helper tiers start at CUDA1 without a split (and are enabled in order)
-                    std::fprintf(stderr, "strata serve:   a card this small can serve as a helper expert cache "
+                    std::fprintf(stderr, "slenderengine serve:   a card this small can serve as a helper expert cache "
                                          "instead of a split stage: without --layer-split, with %s "
                                          "(docs/SECOND_GPU.md)\n",
                                  dev == 1 ? "--expert-cache-device1 N" : "--expert-cache-device1..3 N, in order");
@@ -13674,16 +13830,16 @@ int main(int argc, char** argv) {
                     // under stream_all_min() gets STAGE, and STRATA_PREFILL_RING overrides both.  This is what
                     // `init` lays out, and what the INFO line reports to the Monitor tab.
                 {
-                    std::fprintf(stderr, "strata serve: prompt chunk auto: %lld tokens, a %lld-slot ring\n",
+                    std::fprintf(stderr, "slenderengine serve: prompt chunk auto: %lld tokens, a %lld-slot ring\n",
                                  (long long) chunk,
                                  (long long) strata::prefill::Prefill::ring_slots_for(chunk));
                     if (pf_plan_chunk > 0)
-                        std::fprintf(stderr, "strata serve: prompts longer than %lld tokens read in equal chunks of at most %lld "
+                        std::fprintf(stderr, "slenderengine serve: prompts longer than %lld tokens read in equal chunks of at most %lld "
                                              "(the host-aware plan); shorter ones in one chunk\n",
                                      (long long) chunk, (long long) pf_plan_chunk);
                 }
                 else if (chunk != o.prefill_chunk)
-                    std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens so its buffers fit in "
+                    std::fprintf(stderr, "slenderengine serve: prompt chunk %lld -> %lld tokens so its buffers fit in "
                                          "every expert cache\n", (long long) o.prefill_chunk, (long long) chunk);
                 o.prefill_chunk = chunk;
                 for (PfPart& p : pf_parts) {
@@ -13707,7 +13863,7 @@ int main(int argc, char** argv) {
                         if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
                         const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, chunk, srcp != nullptr);
                         if ((uint64_t) fb >= need + (3ull << 29)) {
-                            std::fprintf(stderr, "strata serve:   CUDA%d keeps its own prompt buffers (%.2f GiB of "
+                            std::fprintf(stderr, "slenderengine serve:   CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                                  "%.2f GiB free): no loan\n", p.dev < 0 ? 0 : p.dev,
                                          (double) need / 1073741824.0, (double) fb / 1073741824.0);
                             p.first = -1;
@@ -13725,10 +13881,10 @@ int main(int argc, char** argv) {
                 // here and so do we, rather than refusing to start - but say what every stage has, because a split
                 // stage that has to allocate these on top of a cache that already filled its VRAM will not fit,
                 // and `init` would otherwise report only that the buffers do not fit.
-                std::fprintf(stderr, "strata serve: no stage can lend the prompt path its %lld-token buffers, so "
+                std::fprintf(stderr, "slenderengine serve: no stage can lend the prompt path its %lld-token buffers, so "
                                      "each stage allocates its own:\n", (long long) o.prefill_chunk);
                 for (const PfPart& p : pf_parts)
-                    std::fprintf(stderr, "strata serve:   CUDA%d has %lld slots, and a %lld-token chunk needs "
+                    std::fprintf(stderr, "slenderengine serve:   CUDA%d has %lld slots, and a %lld-token chunk needs "
                                          "the last %lld of them\n", p.dev < 0 ? 0 : p.dev,
                                  (long long) p.cache->slots(), (long long) o.prefill_chunk,
                                  (long long) part_slots(p, o.prefill_chunk));
@@ -13757,7 +13913,7 @@ int main(int argc, char** argv) {
             if (const char* cv = std::getenv("STRATA_HEAD_ALIAS_CHUNK"); cv != nullptr && std::atoll(cv) > 0) {
                 const int64_t c = std::atoll(cv);
                 if (strata::prefill::Prefill::bytes_needed(g, ss, c) + (512ull << 20) <= free_b + borrow_bytes) o.prefill_chunk = c;
-                else std::fprintf(stderr, "strata serve: STRATA_HEAD_ALIAS_CHUNK=%lld does not fit: staying at %lld\n", (long long) c, (long long) o.prefill_chunk);
+                else std::fprintf(stderr, "slenderengine serve: STRATA_HEAD_ALIAS_CHUNK=%lld does not fit: staying at %lld\n", (long long) c, (long long) o.prefill_chunk);
             }
             // STRATA_HEAD_ALIAS_NARROW=1 (opt-in): borrow only the tail slots this chunk's buffers need, as a loan without the alias does, not
             // slot 1 on.  The slots below it stay resident through the prompt, so those experts aren't streamed and aren't refilled.  A buffer that
@@ -13772,11 +13928,11 @@ int main(int argc, char** argv) {
                     lend_first = p0.first;
                     borrow = xcache.device_slot(lend_first);
                     borrow_bytes = part_bytes(p0, lend_first);
-                    std::fprintf(stderr, "strata serve: STRATA_HEAD_ALIAS_NARROW: a %lld-token chunk borrows the last %lld of %lld slots\n",
+                    std::fprintf(stderr, "slenderengine serve: STRATA_HEAD_ALIAS_NARROW: a %lld-token chunk borrows the last %lld of %lld slots\n",
                                  (long long) o.prefill_chunk, (long long) (p0.cache->slots() - lend_first), (long long) p0.cache->slots());
                 }
             }
-            std::fprintf(stderr, "strata serve: prompt chunk head alias: %lld tokens with %lld MiB borrowed and "
+            std::fprintf(stderr, "slenderengine serve: prompt chunk head alias: %lld tokens with %lld MiB borrowed and "
                                  "%lld MiB free\n",
                          (long long) o.prefill_chunk, (long long) (borrow_bytes >> 20), (long long) (free_b >> 20));
         }
@@ -13808,7 +13964,7 @@ int main(int argc, char** argv) {
             return (int64_t) n;
         }();
         if (mtp_room_min == -2) {
-            std::fprintf(stderr, "strata generate: STRATA_MTP_ROOM_MIN=%s is not a token count (0: every request)\n",
+            std::fprintf(stderr, "slenderengine: STRATA_MTP_ROOM_MIN=%s is not a token count (0: every request)\n",
                          std::getenv("STRATA_MTP_ROOM_MIN"));
             return 2;
         }
@@ -13820,15 +13976,15 @@ int main(int argc, char** argv) {
                             : mtp.experts_bytes() == 0 ? "the drafter's 512 experts are not this drafter's to lend"
                             : nullptr;
             if (why != nullptr && !strata::platform::g_fork_mtp_room) {
-                std::fprintf(stderr, "strata generate: STRATA_MTP_ROOM_MIN is unavailable: %s\n", why);
+                std::fprintf(stderr, "slenderengine: STRATA_MTP_ROOM_MIN is unavailable: %s\n", why);
                 return 2;
             }
             if (why != nullptr) {   // the fork's default, not the caller's: left out, the prompt reads as it would without it
-                std::fprintf(stderr, "strata generate: the fork's default MTP prompt room is left out: %s\n", why);
+                std::fprintf(stderr, "slenderengine: the fork's default MTP prompt room is left out: %s\n", why);
             } else {
                 const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
                 mtp_room_slots = blob > 0 ? (int) std::min<int64_t>(mtp.experts_bytes() / blob, 4096) : 0;
-                std::fprintf(stderr, "strata serve: STRATA_MTP_ROOM_MIN=%lld: a request that reads %lld prompt tokens or "
+                std::fprintf(stderr, "slenderengine serve: STRATA_MTP_ROOM_MIN=%lld: a request that reads %lld prompt tokens or "
                                      "more points the prompt path's ring on CUDA%d at the drafter's %llu MiB of experts "
                                      "(%d slots past its own) for as long as it is read, and the decode's own bytes are back "
                                      "before the first window\n",
@@ -13859,7 +14015,7 @@ int main(int argc, char** argv) {
                             : df2.pack_base() == nullptr ? "the drafter's pack is not its own to lend"
                             : nullptr;
             if (why != nullptr) {
-                std::fprintf(stderr, "strata generate: STRATA_DF2_ROOM_MIN is unavailable: %s\n", why);
+                std::fprintf(stderr, "slenderengine: STRATA_DF2_ROOM_MIN is unavailable: %s\n", why);
             } else {
                 const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
                 df2_room_slots = blob > 0 ? (int) std::min<int64_t>((int64_t) (df2.pack_bytes() / (uint64_t) blob), 4096) : 0;
@@ -13867,7 +14023,7 @@ int main(int argc, char** argv) {
                     df2_room_min = (int64_t) nv;
                     df2_room_base = df2.pack_base();
                     df2_room_bytes = df2.pack_bytes();
-                    std::fprintf(stderr, "strata serve: STRATA_DF2_ROOM_MIN=%lld: a request that reads %lld prompt tokens or more points the "
+                    std::fprintf(stderr, "slenderengine serve: STRATA_DF2_ROOM_MIN=%lld: a request that reads %lld prompt tokens or more points the "
                                          "prompt path's ring at the DFlash2 pack's %llu MiB (%d slots past its own) for as long as it is read; "
                                          "the drafter's weights are back, at the same address, before the first window\n",
                                  (long long) nv, (long long) nv, (unsigned long long) (df2_room_bytes >> 20), df2_room_slots);
@@ -13898,7 +14054,7 @@ int main(int argc, char** argv) {
             if (cv != nullptr && cv[0] == '1') {
                 if (pf_parts.size() != 1 || pf_parts[0].first < 0 || o.prefill_chunk <= 0 || o.prefill_head_alias ||
                     (pr_mtp && (multi_gpu || (mtp.device() != pf_parts[0].dev && pf_parts[0].dev >= 0)))) {
-                    std::fprintf(stderr, "strata serve: STRATA_%s_ROOM_CHUNK is unavailable: it needs one prompt path with a loan on the "
+                    std::fprintf(stderr, "slenderengine serve: STRATA_%s_ROOM_CHUNK is unavailable: it needs one prompt path with a loan on the "
                                          "drafter's card (no layer split, no --prefill-head-alias)\n", pr_mtp ? "MTP" : "DF2");
                 } else {
                     const PfPart& p0 = pf_parts[0];
@@ -13906,7 +14062,7 @@ int main(int argc, char** argv) {
                     uint64_t heads = 0;   // STRATA_DF2_ROOM_HEAD: the output head and the draft head's rows (its file's token count)
                     if (const char* hv = std::getenv(pr_mtp ? "STRATA_MTP_ROOM_HEAD" : "STRATA_DF2_ROOM_HEAD"); hv != nullptr && hv[0] == '1') {
                         if (native_head.room_base() == nullptr) {
-                            std::fprintf(stderr, "strata serve: STRATA_%s_ROOM_HEAD is unavailable: it needs the native output head in VRAM, "
+                            std::fprintf(stderr, "slenderengine serve: STRATA_%s_ROOM_HEAD is unavailable: it needs the native output head in VRAM, "
                                                  "as read from the model file\n", pr_mtp ? "MTP" : "DF2");
                         } else {
                             pr_head_on = true;
@@ -13932,7 +14088,7 @@ int main(int argc, char** argv) {
                             pr_chunk_max = c;
                     if (pr_chunk_max > o.prefill_chunk) {
                         pr_chunk_on = true;
-                        std::fprintf(stderr, "strata serve: STRATA_%s_ROOM_CHUNK: a roomed prompt reads in chunks of up to %lld tokens "
+                        std::fprintf(stderr, "slenderengine serve: STRATA_%s_ROOM_CHUNK: a roomed prompt reads in chunks of up to %lld tokens "
                                              "(%lld without the room): the loan's %.2f GiB and the %s %.2f GiB%s%.2f GiB\n", pr_mtp ? "MTP" : "DF2",
                                      (long long) pr_chunk_max, (long long) o.prefill_chunk, (double) loan / 1073741824.0,
                                      pr_mtp ? "drafter's experts'" : "pack's", (double) pr_bytes / 1073741824.0,
@@ -13950,11 +14106,11 @@ int main(int argc, char** argv) {
                         const int64_t cur_ring = strata::prefill::Prefill::ring_slots_for(o.prefill_chunk);
                         if (pr_mtp && cur_ring >= 64) {
                             mtp_room_slots = 0;
-                            std::fprintf(stderr, "strata serve: STRATA_MTP_ROOM_CHUNK: no chunk larger than %lld fits and the ring "
+                            std::fprintf(stderr, "slenderengine serve: STRATA_MTP_ROOM_CHUNK: no chunk larger than %lld fits and the ring "
                                                  "already has %lld slots: prompt room disabled\n",
                                          (long long) o.prefill_chunk, (long long) cur_ring);
                         } else {
-                            std::fprintf(stderr, "strata serve: STRATA_%s_ROOM_CHUNK: no chunk larger than %lld fits the loan and the %s: "
+                            std::fprintf(stderr, "slenderengine serve: STRATA_%s_ROOM_CHUNK: no chunk larger than %lld fits the loan and the %s: "
                                                  "the room stays extra ring slots\n",
                                          pr_mtp ? "MTP" : "DF2", (long long) o.prefill_chunk, pr_mtp ? "drafter's experts" : "pack");
                         }
@@ -13993,19 +14149,19 @@ int main(int argc, char** argv) {
                 room += (room.empty() ? "" : ", ") + std::string(b);
             }
             if (!why.empty()) {
-                std::fprintf(stderr, "strata serve: STRATA_EXPERT_NIBBLE refuses the start: %s (STRATA_EXPERT_NIBBLE_SKIP=<layers> "
+                std::fprintf(stderr, "slenderengine serve: STRATA_EXPERT_NIBBLE refuses the start: %s (STRATA_EXPERT_NIBBLE_SKIP=<layers> "
                                      "keeps some layers' GGUF blocks and their smaller slots)\n", why.c_str());
                 return 1;
             }
-            std::fprintf(stderr, "strata serve: STRATA_EXPERT_NIBBLE: prompt chunk %lld, no loan; free after the prompt "
+            std::fprintf(stderr, "slenderengine serve: STRATA_EXPERT_NIBBLE: prompt chunk %lld, no loan; free after the prompt "
                                  "buffers: %s\n", (long long) o.prefill_chunk, room.c_str());
         }
         if (any_loan) {
             if (borrow != nullptr)
-                std::fprintf(stderr, "strata serve: the prompt path borrows %lld CUDA0 cache slots (%.2f GiB)\n",
+                std::fprintf(stderr, "slenderengine serve: the prompt path borrows %lld CUDA0 cache slots (%.2f GiB)\n",
                              (long long) (xcache.slots() - lend_first), (double) borrow_bytes / 1073741824.0);
             for (size_t i = 1; i < pf_parts.size(); ++i)   // one loan per stage, from that stage's own cache
-                if (pf_parts[i].first >= 0) std::fprintf(stderr, "strata serve:   CUDA%d prompt path borrows %lld of its %lld slots (%.2f GiB)\n",
+                if (pf_parts[i].first >= 0) std::fprintf(stderr, "slenderengine serve:   CUDA%d prompt path borrows %lld of its %lld slots (%.2f GiB)\n",
                              pf_parts[i].dev, (long long) (pf_parts[i].cache->slots() - pf_parts[i].first),
                              (long long) pf_parts[i].cache->slots(),
                              (double) part_bytes(pf_parts[i], pf_parts[i].first) / 1073741824.0);
@@ -14018,18 +14174,18 @@ int main(int argc, char** argv) {
                 for (size_t i = 1; i < pf_parts.size(); ++i)
                     if (pf_parts[i].first >= 0) borrowed += pf_parts[i].cache->slots() - pf_parts[i].first;
                 const int64_t kept = src.resident_lent_slots();
-                std::fprintf(stderr, "strata serve: lend sizing: the prompt path borrows %lld slots (ring %lld slots at "
+                std::fprintf(stderr, "slenderengine serve: lend sizing: the prompt path borrows %lld slots (ring %lld slots at "
                                      "chunk %lld), %lld of them keep their experts in RAM too\n",
                              (long long) borrowed,
                              (long long) strata::prefill::Prefill::ring_slots_for(o.prefill_chunk),
                              (long long) o.prefill_chunk, (long long) kept);
                 if (kept < borrowed)
-                    std::fprintf(stderr, "strata serve: WARNING: %lld of the %lld borrowed slots have no RAM copy: "
+                    std::fprintf(stderr, "slenderengine serve: WARNING: %lld of the %lld borrowed slots have no RAM copy: "
                                          "their experts are streamed from the model file during every chunk\n",
                                  (long long) (borrowed - kept), (long long) borrowed);
             }
         } else {
-            std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
+            std::fprintf(stderr, "slenderengine serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
         }
         rss_probe("the prompt path set up");
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next.
@@ -14087,7 +14243,7 @@ int main(int argc, char** argv) {
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
             if (mtp_room_slots > 0 && room_path == nullptr)   // the drafter's card holds none of the prompt paths
-                std::fprintf(stderr, "strata serve: prompt room: no prompt path runs on CUDA%d, the drafter's card: the "
+                std::fprintf(stderr, "slenderengine serve: prompt room: no prompt path runs on CUDA%d, the drafter's card: the "
                                      "prompt reads with its own ring\n", mtp.device());
             return 0;
         };
@@ -14125,7 +14281,7 @@ int main(int argc, char** argv) {
             const bool keep_chunk_uma = o.prefill_own_keep_chunk && !own_check_restored;
             if (!own_fits(o.prefill_chunk, dev, need, fb)) {
               if (keep_chunk_uma) {
-                std::fprintf(stderr, "strata serve: a %lld-token chunk's prompt buffers need %lld MiB, %lld MiB are reported free: kept (this GPU's memory is the "
+                std::fprintf(stderr, "slenderengine serve: a %lld-token chunk's prompt buffers need %lld MiB, %lld MiB are reported free: kept (this GPU's memory is the "
                                      "unified pool; STRATA_PF_OWN_CHECK=1 steps the chunk down by that figure)\n",
                              (long long) o.prefill_chunk, (long long) (need >> 20), (long long) (fb >> 20));
               } else {
@@ -14136,7 +14292,7 @@ int main(int argc, char** argv) {
                     if (s < o.prefill_chunk && own_fits(s, d2, n2, f2)) { c = s; break; }
                 }
                 if (c > 0) {
-                    std::fprintf(stderr, "strata serve: a %lld-token chunk's prompt buffers need %lld MiB on CUDA%d, "
+                    std::fprintf(stderr, "slenderengine serve: a %lld-token chunk's prompt buffers need %lld MiB on CUDA%d, "
                                          "%lld MiB free: %lld-token chunks\n", (long long) o.prefill_chunk,
                                  (long long) (need >> 20), dev, (long long) (fb >> 20), (long long) c);
                     o.prefill_chunk = c;
@@ -14152,7 +14308,7 @@ int main(int argc, char** argv) {
             for (const int64_t c : kStepChunks)
                 if (c < o.prefill_chunk) { next = c; break; }
             if (r == 2 && next > 0) {
-                std::fprintf(stderr, "strata serve: %s: trying a %lld-token chunk\n", err.c_str(), (long long) next);
+                std::fprintf(stderr, "slenderengine serve: %s: trying a %lld-token chunk\n", err.c_str(), (long long) next);
                 // start the prompt paths over (a failed init may hold buffers), and consume the failed allocation's
                 // error: it is sticky, and the next launch check would report "out of memory" for a kernel
                 for (auto& stp : stages) {
@@ -14176,9 +14332,9 @@ int main(int argc, char** argv) {
                 err.clear();
                 continue;
             }
-            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine serve: %s\n", err.c_str());
             if (err.find("fit") != std::string::npos)   // #85: say what frees VRAM
-                std::fprintf(stderr, "strata serve: the GPU has too little free VRAM for the prompt path: turn images "
+                std::fprintf(stderr, "slenderengine serve: the GPU has too little free VRAM for the prompt path: turn images "
                                      "off (setup: --vision no), close other programs using the GPU, use a shorter "
                                      "context, or read prompts in smaller chunks (--prefill 512)\n");
             return 1;
@@ -14191,7 +14347,7 @@ int main(int argc, char** argv) {
             if (peer.valid() && o.peer_prefill_rows != 0) {
                 const int64_t rows = o.peer_prefill_rows > 0 ? o.peer_prefill_rows : o.prefill_chunk * K / 2;
                 if (!sp.set_peer(&peer, rows, err)) {
-                    std::fprintf(stderr, "strata serve: %s - the prompt path stays on the primary GPU\n", err.c_str());
+                    std::fprintf(stderr, "slenderengine serve: %s - the prompt path stays on the primary GPU\n", err.c_str());
                     err.clear();
                     (void) cudaGetLastError();   // (as above)
                 }
@@ -14204,7 +14360,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < paths.size(); ++i) {
                     const strata::core::OnDevice on(paths[i].second);
                     if (!paths[i].first->set_stage_helper(paths[(i + 1) % paths.size()].first, err)) {
-                        std::fprintf(stderr, "strata serve: %s - stage %zu reads its prompts alone\n", err.c_str(), i);
+                        std::fprintf(stderr, "slenderengine serve: %s - stage %zu reads its prompts alone\n", err.c_str(), i);
                         err.clear();
                     }
                 }
@@ -14236,7 +14392,7 @@ int main(int argc, char** argv) {
                         if (r >= first_s) { r = strata::core::kNotResident; ++n; }
                     }
                 evicted += n;
-                std::fprintf(stderr, "strata serve:   CUDA%d keeps %lld slots for %lld-token prompts (%lld experts "
+                std::fprintf(stderr, "slenderengine serve:   CUDA%d keeps %lld slots for %lld-token prompts (%lld experts "
                                      "no longer resident)\n", p.dev < 0 ? 0 : p.dev,
                              (long long) (p.cache->slots() - first_s), (long long) S, (long long) n);
             }
@@ -14265,7 +14421,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
         if (const strata::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
-            std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
+            std::fprintf(stderr, "slenderengine serve: the penalty-history allocation failed\n");
             return 1;
         }
         strata::core::Verifier ver;
@@ -14280,7 +14436,7 @@ int main(int argc, char** argv) {
             if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &lo, &hi);
             if (margin > 0.0f) {
                 mtp.set_route_resident(thits.d_res + (size_t) (g.n_layers - 1) * (size_t) g.n_expert, margin, lo, hi);
-                std::fprintf(stderr, "strata generate: STRATA_ROUTE_RESIDENT_MTP: the MTP draft's router is biased toward layer %lld's resident experts (margin %g, ranks %d-%d; experimental)\n",
+                std::fprintf(stderr, "slenderengine: STRATA_ROUTE_RESIDENT_MTP: the MTP draft's router is biased toward layer %lld's resident experts (margin %g, ranks %d-%d; experimental)\n",
                              (long long) (g.n_layers - 1), margin, lo, hi);
             }
         }
@@ -14301,7 +14457,7 @@ int main(int argc, char** argv) {
         const int n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
         // a layer split's hand-off buffers (and its pipelined windows) hold kVerifyMaxT rows: --lookup-max-t stops there
         if (n_stages > 1 && o.spec > strata::kernels::kVerifyNarrowT) {
-            std::fprintf(stderr, "strata serve: --lookup-max-t %d: a layer split's windows stop at %d tokens\n",
+            std::fprintf(stderr, "slenderengine serve: --lookup-max-t %d: a layer split's windows stop at %d tokens\n",
                          o.lookup_max_t, strata::kernels::kVerifyNarrowT);
             o.spec = strata::kernels::kVerifyNarrowT;
         }
@@ -14325,7 +14481,7 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on(stages[(size_t) st - 1]->dev);
                 ok_p = cudaStreamCreateWithFlags(&pl_stream[(size_t) st], cudaStreamNonBlocking) == cudaSuccess;
             }
-            if (!ok_p) { std::fprintf(stderr, "strata serve: --pipeline-windows: stream creation failed\n"); return 1; }
+            if (!ok_p) { std::fprintf(stderr, "slenderengine serve: --pipeline-windows: stream creation failed\n"); return 1; }
             for (int st = 0; st < n_stages; ++st)
                 for (int par = 0; par < 2; ++par) {
                     stage_ver_p(st, par).set_stream(pl_stream[(size_t) st]);
@@ -14349,7 +14505,7 @@ int main(int argc, char** argv) {
                 float* hh = nullptr;
                 if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
                     cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: the layer-split hand-off allocation failed\n");
+                    std::fprintf(stderr, "slenderengine serve: the layer-split hand-off allocation failed\n");
                     return 1;
                 }
                 std::memset(hh, 0, hb);
@@ -14367,14 +14523,14 @@ int main(int argc, char** argv) {
             // --pipeline-windows (#859) runs its own overlapped loop with its own hand-offs: the two do not mix
             const bool overlap = overlap_asked && !split_same && o.pipeline_windows == 0;
             if (overlap_explicit && overlap_asked && o.pipeline_windows > 0)
-                std::fprintf(stderr, "strata serve: STRATA_SPLIT_OVERLAP is off beside --pipeline-windows %d "
+                std::fprintf(stderr, "slenderengine serve: STRATA_SPLIT_OVERLAP is off beside --pipeline-windows %d "
                                      "(that loop overlaps the stages itself)\n", o.pipeline_windows);
             std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr), hflag_d((size_t) n_stages - 1, nullptr);
             if (overlap)
                 for (size_t i = 0; i < hflag_h.size(); ++i) {
                     if (cudaHostAlloc((void**) &hflag_h[i], 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
                         cudaHostGetDevicePointer((void**) &hflag_d[i], hflag_h[i], 0) != cudaSuccess) {
-                        std::fprintf(stderr, "strata serve: the layer-split hand-off flag allocation failed\n");
+                        std::fprintf(stderr, "slenderengine serve: the layer-split hand-off flag allocation failed\n");
                         return 1;
                     }
                     std::memset(hflag_h[i], 0, 64);
@@ -14450,7 +14606,7 @@ int main(int argc, char** argv) {
                     split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
                 }
                 if (!ok_s) {
-                    std::fprintf(stderr, "strata serve: layer split, stage %d: %s\n", st + 1, err.c_str());
+                    std::fprintf(stderr, "slenderengine serve: layer split, stage %d: %s\n", st + 1, err.c_str());
                     return 1;
                 }
             }
@@ -14464,7 +14620,7 @@ int main(int argc, char** argv) {
                 overlap_note = " (overlapped: STRATA_SPLIT_OVERLAP=1, " + std::to_string(n_stages - 1) +
                                (n_stages == 2 ? " boundary)" : " boundaries)");
             }
-            std::fprintf(stderr, "strata serve: layer split: layers %s, one hand-off per window%s\n", plan_s.c_str(),
+            std::fprintf(stderr, "slenderengine serve: layer split: layers %s, one hand-off per window%s\n", plan_s.c_str(),
                          overlap_note.c_str());
         }
         // Queue 9 (9.2 / 9.5): flat [n_layers * n_expert] UVA host-expert pointer table for primary/pipelined verifiers
@@ -14494,7 +14650,7 @@ int main(int argc, char** argv) {
                 float* hh = nullptr;
                 if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
                     cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: --pipeline-windows: the second hand-off allocation failed\n");
+                    std::fprintf(stderr, "slenderengine serve: --pipeline-windows: the second hand-off allocation failed\n");
                     return 1;
                 }
                 std::memset(hh, 0, hb);
@@ -14515,7 +14671,7 @@ int main(int argc, char** argv) {
                 vs.n_slots = gs.cache.slots();
                 gs.ver_b.set_pcie_frac_hint(gs.pcie_frac);
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
-                    std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
+                    std::fprintf(stderr, "slenderengine serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
                                  gs.dev, st + 1, err.c_str());
                     return 1;
@@ -14524,7 +14680,7 @@ int main(int argc, char** argv) {
                     gs.ver_b.set_host_expert_ptrs(q9_host_ptrs_main.data(), (int64_t) q9_host_ptrs_main.size());
                 if (last && !mtp_first && cudaMalloc((void**) &pl_mtp_R, (size_t) strata::kernels::kVerifyNarrowT * (size_t) (g.hc * g.n_embd) *
                                                                sizeof(float)) != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: --pipeline-windows: the drafter's row buffer does not fit\n");
+                    std::fprintf(stderr, "slenderengine serve: --pipeline-windows: the drafter's row buffer does not fit\n");
                     return 1;
                 }
             }
@@ -14532,7 +14688,7 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on_m(mtp.device());
                 if (cudaMalloc((void**) &pl_mtp_R, (size_t) strata::kernels::kVerifyNarrowT * (size_t) (g.hc * g.n_embd) *
                                                        sizeof(float)) != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: --pipeline-windows: the drafter's row buffer does not fit\n");
+                    std::fprintf(stderr, "slenderengine serve: --pipeline-windows: the drafter's row buffer does not fit\n");
                     return 1;
                 }
             }
@@ -14541,7 +14697,7 @@ int main(int argc, char** argv) {
             if (!lora_set.empty()) ver_b.set_lora(&lora_set);
 #endif
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
-                std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
+                std::fprintf(stderr, "slenderengine serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
                 return 1;
             }
@@ -14573,7 +14729,7 @@ int main(int argc, char** argv) {
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
-            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine serve: %s\n", err.c_str());
             return 1;
         }
         if (!q9_host_ptrs_main.empty())
@@ -14682,7 +14838,7 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on_bp(multi_gpu && last_st != nullptr ? last_st->dev : primary_device);
                 std::string bp_err;
                 if (!bp_head.enable_bitplane_inplace(bp_err)) {
-                    std::fprintf(stderr, "strata serve: Q8_0 bit-plane inplace skipped (%s); keeping standard head\n",
+                    std::fprintf(stderr, "slenderengine serve: Q8_0 bit-plane inplace skipped (%s); keeping standard head\n",
                                  bp_err.c_str());
                 }
             }
@@ -14700,10 +14856,10 @@ int main(int argc, char** argv) {
                 if (df2_why_not.empty()) df2_why_not = "the drafter could not be set up";
             }
             if (!df2_why_not.empty()) {
-                std::fprintf(stderr, "strata serve: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring 0.25 GiB, "
+                std::fprintf(stderr, "slenderengine serve: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring 0.25 GiB, "
                                      "a draft head 0.2 GiB, 0.1 GiB of prompt staging); --vram-reserve-mib 1900 keeps it. The MTP drafts instead.\n", df2_why_not.c_str());
                 if (df2_solo) {   // --draft-fallback none: there is no MTP to draft instead
-                    std::fprintf(stderr, "strata serve: --draft-fallback none: no MTP is loaded, so the start ends here\n");
+                    std::fprintf(stderr, "slenderengine serve: --draft-fallback none: no MTP is loaded, so the start ends here\n");
                     return 1;
                 }
                 use_df2 = false;
@@ -14711,7 +14867,7 @@ int main(int argc, char** argv) {
             } else {
                 if (multi_gpu) df2_stage_prompt_taps_install();
                 else sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
-                std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, graphs captured in %.0f ms); windows up to %d tokens; %s%s\n",
+                std::fprintf(stderr, "slenderengine serve: DFlash2 drafter on (%s, graphs captured in %.0f ms); windows up to %d tokens; %s%s\n",
                              o.draft_model.c_str(), df2.ms_capture, o.spec, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback",
                              df2_chain ? (std::string("; layer split: the drafter is on CUDA") + std::to_string(df2.device()) + " (" + (df2_on_last ? "last" : "first") +
                                           " stage), the other stages' taps are gathered onto it").c_str() : "");
@@ -14727,13 +14883,13 @@ int main(int argc, char** argv) {
         if (batch_df2 && use_df2) {   // the slot drafters bind to the solo drafter's head and embedding and capture their graphs on their own landing
             for (size_t b = 0; b < slot_df2.size(); ++b) {
                 auto& d = *slot_df2[b];
-                if (!d.clone_bind(df2, err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
+                if (!d.clone_bind(df2, err)) { std::fprintf(stderr, "slenderengine serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
                 d.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
-                if (!d.prepare(d.landing(), err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
+                if (!d.prepare(d.landing(), err)) { std::fprintf(stderr, "slenderengine serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
             }
-            std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: %zu slot drafters ready (batch windows carry each slot's token and its spare-row drafts)\n", slot_df2.size());
+            std::fprintf(stderr, "slenderengine serve: STRATA_BATCH_DF2: %zu slot drafters ready (batch windows carry each slot's token and its spare-row drafts)\n", slot_df2.size());
         } else if (batch_df2) {   // the solo drafter did not start (a fallback is loaded): the slots decode without drafts
-            std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2 is off: DFlash2 did not start\n");
+            std::fprintf(stderr, "slenderengine serve: STRATA_BATCH_DF2 is off: DFlash2 did not start\n");
             batch_df2 = false;
             batch_mtp = false;
         }
@@ -14750,7 +14906,7 @@ int main(int argc, char** argv) {
                 float* r = nullptr;
                 const size_t bytes = (size_t) o.spec * (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
                 if (cudaMalloc((void**) &r, bytes) != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: batch MTP slot %d residual buffer does not fit%s\n",
+                    std::fprintf(stderr, "slenderengine serve: batch MTP slot %d residual buffer does not fit%s\n",
                                  b, vram_free_note().c_str());
                     return 1;
                 }
@@ -14758,7 +14914,7 @@ int main(int argc, char** argv) {
                 if (!slot_mtp[(size_t) b]->bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
                                                 &mtp) ||
                     (piped_mtp && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP: the chain graphs
-                    std::fprintf(stderr, "strata serve: batch MTP slot %d: %s%s\n", b, err.c_str(),
+                    std::fprintf(stderr, "slenderengine serve: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
                 }
@@ -14772,13 +14928,13 @@ int main(int argc, char** argv) {
                 strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                 if (!vk.init_slots(ptrs, err)) {
-                    std::fprintf(stderr, "strata serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
+                    std::fprintf(stderr, "slenderengine serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
                     return 1;
                 }
                 // STRATA_PIPED_MTP: the rows a group's commit replays after the verdict, one hand-off row each
                 if (piped_mtp && bslot_ss.size() > 1 &&
                     !vk.init_deferred_commit(std::max<int>(strata::kernels::kVerifyNarrowT, (1 + pm_drafts) * o.batch), err)) {
-                    std::fprintf(stderr, "strata serve: STRATA_PIPED_MTP, stage %zu: %s\n", k + 1, err.c_str());
+                    std::fprintf(stderr, "slenderengine serve: STRATA_PIPED_MTP, stage %zu: %s\n", k + 1, err.c_str());
                     return 1;
                 }
             }
@@ -14837,7 +14993,7 @@ int main(int argc, char** argv) {
                 sn.state = (void*) sst.gdn_state;
                 const strata::core::OnDevice on(sn.dev);
                 if (cudaMalloc((void**) &sn.buf[0], sn.bytes) != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: --pipeline-windows 2: the GDN snapshot of stage %d (%.1f MiB) does "
+                    std::fprintf(stderr, "slenderengine serve: --pipeline-windows 2: the GDN snapshot of stage %d (%.1f MiB) does "
                                          "not fit; the decode stays serial\n", st + 1, (double) sn.bytes / 1048576.0);
                     cudaGetLastError();
                     sn.buf[0] = nullptr;
@@ -14858,7 +15014,7 @@ int main(int argc, char** argv) {
             }
         }
         if (pipe)
-            std::fprintf(stderr, "strata serve: --pipeline-windows %d: two verifiers per stage, %d stages overlap across "
+            std::fprintf(stderr, "slenderengine serve: --pipeline-windows %d: two verifiers per stage, %d stages overlap across "
                                  "windows%s\n", o.pipeline_windows, n_stages,
                          !pl_snap_ok ? "" : pl_snap_overlap ? " (decode too; the GDN snapshots beside the window)"
                                                             : " (decode too; the GDN snapshot on the critical path)");
@@ -14962,7 +15118,7 @@ int main(int argc, char** argv) {
                     const auto before = cache_room;
                     if (ple_table.unlock()) {
                         cache_room = strata::core::available_host_bytes();
-                        std::fprintf(stderr, "strata serve: PLE table lock given back: the lock left %.1f GiB of RAM for the conversation cache, "
+                        std::fprintf(stderr, "slenderengine serve: PLE table lock given back: the lock left %.1f GiB of RAM for the conversation cache, "
                                              "%.1f GiB without it (the table stays cached; --conversation-cache-mib N and --ple-io ram are kept as asked)\n",
                                      before ? (double) *before / (1ull << 30) : 0.0, cache_room ? (double) *cache_room / (1ull << 30) : 0.0);
                     }
@@ -14981,13 +15137,13 @@ int main(int argc, char** argv) {
                     conv_cache_capped = true;
                 }
                 if (o.conversation_cache_mib > 0)
-                    std::fprintf(stderr, "strata serve: conversation cache sized from the free RAM: %lld MiB%s for up to %d parked "
+                    std::fprintf(stderr, "slenderengine serve: conversation cache sized from the free RAM: %lld MiB%s for up to %d parked "
                                          "conversations, so an agent's next turn reuses its prompt (--conversation-cache-mib N sets it, 0 turns it off)\n",
                                  (long long) o.conversation_cache_mib,
                                  conv_cache_capped ? " (capped at 1024 MiB to keep RAM for resident experts)" : "",
                                  o.conversation_cache_slots);
                 else
-                    std::fprintf(stderr, "strata serve: conversation cache off: not enough free RAM to park conversations "
+                    std::fprintf(stderr, "slenderengine serve: conversation cache off: not enough free RAM to park conversations "
                                          "(--conversation-cache-mib N asks for one anyway)\n");
             } else {
                 o.conversation_cache_mib = 0;
@@ -15140,7 +15296,7 @@ int main(int argc, char** argv) {
             // cache is full, evict the long conversation they were interleaved with (oldest first) - the reuse it
             // wanted.  Returning true is the same non-error skip the byte-budget and RAM-floor paths below take.
             if (!conversations.wants((int64_t) src.ids.size())) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%zu tokens, below the %lld "
+                std::fprintf(stderr, "slenderengine serve: conversation cache: skip parking (%zu tokens, below the %lld "
                                      "minimum; parked=%zu)\n",
                              src.ids.size(), (long long) o.conversation_cache_min_tokens, conversations.size());
                 return true;
@@ -15148,7 +15304,7 @@ int main(int argc, char** argv) {
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
             if (const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec))
-                std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
+                std::fprintf(stderr, "slenderengine serve: conversation cache: dropped %zu superseded cop%s of this "
                              "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
             // A layer split parks one image per stage: the first stage's (with the draft layer's K/V) and one per
             // later stage (without it - the draft ring is saved once).  The checkpoints are MOVED apart into their
@@ -15172,7 +15328,7 @@ int main(int argc, char** argv) {
             auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids)   // never another conversation's K/V
                                         : strata::core::ConversationKvReuse{};
             if (retained_n > 0 && reuse.unchanged_tokens < retained_n)
-                std::fprintf(stderr, "strata serve: conversation cache: retained K/V reused for %lld of its %lld tokens "
+                std::fprintf(stderr, "slenderengine serve: conversation cache: retained K/V reused for %lld of its %lld tokens "
                                      "(the rest is not this conversation's)\n", (long long) reuse.unchanged_tokens,
                              (long long) retained_n);
             std::vector<strata::core::ConversationKvReuse> stage_reuse = std::move(reuse.stages);
@@ -15186,7 +15342,7 @@ int main(int argc, char** argv) {
                 const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
                 size_t b = 0;
                 if (!strata::core::conversation_snapshot_bytes(view_k, *src.stage_sessions[k], g, draft_of(k), b, err)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (stage CUDA%d: %s)\n",
+                    std::fprintf(stderr, "slenderengine serve: conversation cache: skip parking (stage CUDA%d: %s)\n",
                                  st->dev, err.c_str());
                     err.clear();
                     return true;
@@ -15206,7 +15362,7 @@ int main(int argc, char** argv) {
             }
             size_t estimate = 0;
             if (!strata::core::conversation_snapshot_bytes(view, src.session, g, draft0, estimate, err)) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n", err.c_str());
+                std::fprintf(stderr, "slenderengine serve: conversation cache: skip parking (%s)\n", err.c_str());
                 err.clear(); // A recoverable miss must not poison the batched draft prefill's error channel.
                 return true;
             }
@@ -15225,7 +15381,7 @@ int main(int argc, char** argv) {
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
             if (!conversations.make_room(estimate, held)) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
+                std::fprintf(stderr, "slenderengine serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
                 return true;
             }
@@ -15255,13 +15411,13 @@ int main(int argc, char** argv) {
                        conversations.evict_oldest())
                     ++evicted;
                 if (!admit()) {
-                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
+                    std::fprintf(stderr, "slenderengine serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size());
                     return true;
                 }
                 if (evicted)
-                    std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s to admit this snapshot (%zu MiB plus %lld MiB floor)\n",
+                    std::fprintf(stderr, "slenderengine serve: conversation cache: evicted %zu parked conversation%s to admit this snapshot (%zu MiB plus %lld MiB floor)\n",
                                  evicted, evicted == 1 ? "" : "s", additional >> 20,
                                  (long long) o.conversation_cache_min_free_mib);
                 strata::core::SavedConversation image;
@@ -15305,20 +15461,20 @@ int main(int argc, char** argv) {
                 const auto mem_after = strata::core::sample_host_memory();
                 if (!strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
+                    std::fprintf(stderr, "slenderengine serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
                 }
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held);
-                std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
+                std::fprintf(stderr, "slenderengine serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
                              stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
             } catch (const std::bad_alloc&) {
                 // The active state has not been touched. Continue with normal
                 // prompt processing rather than killing a serving process.
-                std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
+                std::fprintf(stderr, "slenderengine serve: conversation cache: allocation failed; skip parking\n");
             }
             return true;
         };
@@ -15336,7 +15492,7 @@ int main(int argc, char** argv) {
         auto park_current = [&](size_t held) -> bool {
             try { return park_current_body(held); }
             catch (const std::bad_alloc&) {
-                std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
+                std::fprintf(stderr, "slenderengine serve: conversation cache: allocation failed; skip parking\n");
                 return true;
             }
         };
@@ -15355,7 +15511,7 @@ int main(int argc, char** argv) {
         auto nonfinite_hit = [&](const strata::core::Verifier& v, const char* what) -> bool {
             const int row = v.nonfinite_row();
             if (row < 0) return false;
-            std::fprintf(stderr, "strata serve: non-finite logits (#879) in a %s window at position %lld (row %d): its "
+            std::fprintf(stderr, "slenderengine serve: non-finite logits (#879) in a %s window at position %lld (row %d): its "
                                  "tokens are not emitted, the request ends (DONE nonfinite) and the next request reads "
                                  "its prompt from token 0\n", what, (long long) v.nonfinite_pos(), row);
             std::fflush(stderr);
@@ -15475,7 +15631,7 @@ int main(int argc, char** argv) {
                     ++req_times.ckpts;
                     req_times.sync_ms += sync_part[0];
                     req_times.save_ms += wall - sync_part[0];
-                    std::fprintf(stderr, "strata trace: checkpoint at %lld: sync %.1f ms, save %.1f ms (%zu stage(s)%s, "
+                    std::fprintf(stderr, "slenderengine trace: checkpoint at %lld: sync %.1f ms, save %.1f ms (%zu stage(s)%s, "
                                          "each%s ms, %s)\n", (long long) L, sync_part[0], wall - sync_part[0], n,
                                  ckpt_threads_env() ? " at once" : "", each.c_str(),
                                  reused ? "into a dropped checkpoint's vectors" : "new vectors");
@@ -15507,7 +15663,7 @@ int main(int argc, char** argv) {
                     ++req_times.ckpts;
                     req_times.sync_ms += sync_ms;
                     req_times.save_ms += save_ms;
-                    std::fprintf(stderr, "strata trace: checkpoint at %lld: sync %.1f ms, save %.1f ms (%zu stage(s))\n",
+                    std::fprintf(stderr, "slenderengine trace: checkpoint at %lld: sync %.1f ms, save %.1f ms (%zu stage(s))\n",
                                  (long long) L, sync_ms, save_ms, stages.size() + 1);
                 }
             }
@@ -15559,7 +15715,7 @@ int main(int argc, char** argv) {
             if (ckpt_trace && checks.size() < before_evict) {
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - te0).count();
                 req_times.evict_ms += ms;
-                std::fprintf(stderr, "strata trace: checkpoint at %lld: %zu evicted in %.1f ms\n", (long long) L,
+                std::fprintf(stderr, "slenderengine trace: checkpoint at %lld: %zu evicted in %.1f ms\n", (long long) L,
                              before_evict - checks.size(), ms);
             }
             return true;
@@ -15597,10 +15753,10 @@ int main(int argc, char** argv) {
                     if (!said && (batched || (e.empty() && why != nullptr))) {
                         said = true;
                         if (batched)
-                            std::fprintf(stderr, "strata serve: draft layer prompt K/V batched on CUDA%d (E-9 on the layer "
+                            std::fprintf(stderr, "slenderengine serve: draft layer prompt K/V batched on CUDA%d (E-9 on the layer "
                                                  "split, K/V mode %d)\n", stages.back()->dev, mtp.kv_state().kv_mode);
                         else
-                            std::fprintf(stderr, "strata serve: STRATA_SPLIT_MTP_BATCH=1 declined, the drafter's own pass "
+                            std::fprintf(stderr, "slenderengine serve: STRATA_SPLIT_MTP_BATCH=1 declined, the drafter's own pass "
                                                  "runs: %s\n", why);
                     }
                 }
@@ -15618,7 +15774,7 @@ int main(int argc, char** argv) {
             }
 #endif
             if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr)
-                std::fprintf(stderr, "strata serve: DRAFT_PREFILL path=%s mode=%d cells=%lld\n",
+                std::fprintf(stderr, "slenderengine serve: DRAFT_PREFILL path=%s mode=%d cells=%lld\n",
                              batched ? "batched" : "token", mtp.kv_state().kv_mode, (long long) T);
             // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
             const int64_t done = p0 + T;
@@ -15662,7 +15818,7 @@ int main(int argc, char** argv) {
                         e = "saving a conversation checkpoint failed" + ckpt_why;
                         return false;
                     }
-                    std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
+                    std::fprintf(stderr, "slenderengine serve: checkpoint at %lld skipped: its state could not be copied out (see "
                                          "above); the request goes on without it\n", (long long) done);
                 }
                 if (periodic_checkpoint) pp_next_check = done + o.prompt_cache_every;
@@ -15685,7 +15841,7 @@ int main(int argc, char** argv) {
                         // #3350: the copy ran out of memory (not the GPU): leave this part out. The set at `done` is then
                         // incomplete and the checkpoint is skipped below, as for a part that was never made
                         if (!checkpoint_failure_is_survivable()) { e = "saving a checkpoint part failed"; return false; }
-                        std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: stage %zu's state could not be copied "
+                        std::fprintf(stderr, "slenderengine serve: checkpoint at %lld skipped: stage %zu's state could not be copied "
                                              "out (see above); the request goes on without it\n", (long long) done, i);
                         std::lock_guard<std::mutex> lk(part_mu);
                         part_at[done].resize(stages.size() + 1);   // (marks the set as seen; its empty parts make it incomplete)
@@ -15749,7 +15905,7 @@ int main(int argc, char** argv) {
                 const double ceil_f = o.batch > 0 ? (o.pcie_probe_gbps <= 18.0 ? 0.05 : 0.15) : pcie_share_max();
                 const double floor_f = o.batch > 0 ? 0.0 : 0.10;
                 const double f0 = std::min(ceil_f, std::max(floor_f, std::round(o.pcie_probe_gbps / (o.pcie_probe_gbps + k * r) * 20.0) / 20.0));
-                std::fprintf(stderr, "strata serve: PCIe share: start %.2f from %d pool workers (assumed %.0f GB/s of expert bytes) and the %.1f GB/s link (was %.2f)\n",
+                std::fprintf(stderr, "slenderengine serve: PCIe share: start %.2f from %d pool workers (assumed %.0f GB/s of expert bytes) and the %.1f GB/s link (was %.2f)\n",
                              f0, pool.workers(), r, o.pcie_probe_gbps, o.pcie_frac);
                 o.pcie_frac = f0;
             }
@@ -15792,15 +15948,15 @@ int main(int argc, char** argv) {
                                            o.peer_device < 0;
             const bool tail_default_ok = tail_default_path && !nvfp4_experts;
             if (tail_default_path && nvfp4_experts)
-                std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP is off by default with NVFP4 experts (it moved an NVFP4 "
+                std::fprintf(stderr, "slenderengine serve: STRATA_ROUTE_TAIL_SKIP is off by default with NVFP4 experts (it moved an NVFP4 "
                                      "pack's answers by about as much as its quantization does); STRATA_ROUTE_TAIL_SKIP=7 turns it on\n");
             if (tse == nullptr && nearly_all_cached && o.batch == 0 && o.peer_device < 0 && decode_defaults_arch_ok())
-                std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP is off by default: %.1f%% of the experts are in the GPU cache, so "
+                std::fprintf(stderr, "slenderengine serve: STRATA_ROUTE_TAIL_SKIP is off by default: %.1f%% of the experts are in the GPU cache, so "
                                      "few are missed and skipping them costs more draft acceptance than it saves; "
                                      "STRATA_ROUTE_TAIL_SKIP=7 turns it on\n", 100.0 * (double) cached_experts / (double) host_res.size());
             if (tail_default_ok) strata::core::set_tail_skip_rank(7);
             if (strata::core::tail_skip_rank() > 0 && !all_experts_resident)
-                std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP=%d is ON%s: a missed expert that every token of a verify window routes at rank %d or "
+                std::fprintf(stderr, "slenderengine serve: STRATA_ROUTE_TAIL_SKIP=%d is ON%s: a missed expert that every token of a verify window routes at rank %d or "
                                      "lower is skipped (+10..20%% decode on 12-16 GB cards that miss experts, answers differ slightly from 0.1.41); "
                                      "STRATA_ROUTE_TAIL_SKIP=0 turns it off\n", strata::core::tail_skip_rank(),
                              tse == nullptr ? " (default)" : "", strata::core::tail_skip_rank());
@@ -15849,7 +16005,7 @@ int main(int argc, char** argv) {
                 const bool wt = strata::core::resolve_write_through_tail(true);
                 drive.d.slru_init(drive.d.usage.size(), wt);
                 const double pct = slru_usable_total > 0 ? 100.0 * (double) slru_tail_total / (double) slru_usable_total : 0.0;
-                std::fprintf(stderr, "strata serve: SLRU recency tail: %lld slots (%.1f%% of %lld usable, %lld protected LFU core; write-through=%d)\n",
+                std::fprintf(stderr, "slenderengine serve: SLRU recency tail: %lld slots (%.1f%% of %lld usable, %lld protected LFU core; write-through=%d)\n",
                              (long long) slru_tail_total, pct, (long long) slru_usable_total,
                              (long long) slru_core_total, wt ? 1 : 0);
             }
@@ -15896,7 +16052,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (why.empty() && src.kv_lend_setup(arrays, why)) kv_lend = true;
-                if (!kv_lend) std::fprintf(stderr, "strata serve: STRATA_KV_LEND=1 is off: %s\n", why.c_str());
+                if (!kv_lend) std::fprintf(stderr, "slenderengine serve: STRATA_KV_LEND=1 is off: %s\n", why.c_str());
             }
         }
         // the first block a request must keep: every cell it can write (prompt + max_new), the window past it and a margin
@@ -15925,7 +16081,7 @@ int main(int argc, char** argv) {
                                   ? pcie_auto.window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate)
                                   : (pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses), -1.0);
             if (nf < 0.0) return;
-            std::fprintf(stderr, "strata serve: PCIe share: the CPU pool takes %.0f us per missed expert (%.1f GB/s of expert bytes), "
+            std::fprintf(stderr, "slenderengine serve: PCIe share: the CPU pool takes %.0f us per missed expert (%.1f GB/s of expert bytes), "
                                  "the link %.1f GB/s -> pcie_frac %.2f (was %.2f; --pcie-frac N fixes it, "
                                  "STRATA_PCIE_FRAC_DEFAULT=old keeps the start-up rule)\n",
                          tc_us, rate, pcie_auto.link_gbps, nf, o.pcie_frac);
@@ -15949,7 +16105,7 @@ int main(int argc, char** argv) {
                 split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
                 gs.ver.set_pcie_frac_hint(gs.pcie_frac);
                 if (pipe) gs.ver_b.set_pcie_frac_hint(gs.pcie_frac);
-                std::fprintf(stderr, "strata serve: PCIe share: stage %d (link %.1f GB/s) -> pcie_frac %.2f\n", st + 1,
+                std::fprintf(stderr, "slenderengine serve: PCIe share: stage %d (link %.1f GB/s) -> pcie_frac %.2f\n", st + 1,
                              gs.link_gbps, gs.pcie_frac);
             }
         };
@@ -15992,7 +16148,7 @@ int main(int argc, char** argv) {
         std::vector<double> heat;
         if (!o.expert_profile_save.empty() && !all_experts_resident) {
             if (drive.d.usage.empty() || host_res.empty())
-                std::fprintf(stderr, "strata serve: --expert-profile-save needs the adaptive tier (--adapt-every and "
+                std::fprintf(stderr, "slenderengine serve: --expert-profile-save needs the adaptive tier (--adapt-every and "
                                      "--adapt-swaps above 0) and --expert-profile: nothing will be saved\n");
             else
                 heat.assign(drive.d.usage.size(), 0.0);
@@ -16000,7 +16156,7 @@ int main(int argc, char** argv) {
         Clock::time_point profile_saved_at = Clock::now();
         cudaStream_t adapt_stream = nullptr;
         if (cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
-            std::fprintf(stderr, "strata serve: cannot create the refill stream\n");
+            std::fprintf(stderr, "slenderengine serve: cannot create the refill stream\n");
             return 1;
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
@@ -16049,7 +16205,7 @@ int main(int argc, char** argv) {
                 const bool sig_copy = !(asig != nullptr && asig[0] == 'h');
 #endif
                 if (aov_why == nullptr && !sig_copy)
-                    std::fprintf(stderr, "strata serve: adaptive overlap signal: host functions%s\n",
+                    std::fprintf(stderr, "slenderengine serve: adaptive overlap signal: host functions%s\n",
                                  asig == nullptr ? " (the Windows default, #2188; STRATA_ADAPT_SIGNAL=copy: a stream-ordered copy)" : "");
                 if (aov_why == nullptr && sig_copy) {
                     // the landing of each layer's copies is told by a stream-ordered D2H copy of the layer number into pinned memory
@@ -16063,7 +16219,7 @@ int main(int argc, char** argv) {
                         *(volatile int32_t*) hp = -1;
                         agate.hland = (volatile int32_t*) hp;
                         agate.dvals = vals;
-                        std::fprintf(stderr, "strata serve: adaptive overlap signal: stream-ordered copies (STRATA_ADAPT_SIGNAL=host: a host function)\n");
+                        std::fprintf(stderr, "slenderengine serve: adaptive overlap signal: stream-ordered copies (STRATA_ADAPT_SIGNAL=host: a host function)\n");
                     } else { (void) cudaGetLastError(); }
                 }
             }
@@ -16204,7 +16360,7 @@ int main(int argc, char** argv) {
             res_bad += bad;
             res_bad_windows += bad > 0;
             if ((res_windows & 255) == 0 || (bad > 0 && res_bad_windows <= 4))
-                std::fprintf(stderr, "strata serve: res check: %lld windows, %lld with mismatches (%lld entries), "
+                std::fprintf(stderr, "slenderengine serve: res check: %lld windows, %lld with mismatches (%lld entries), "
                                      "%lld layer-windows with CPU experts and no activation published\n",
                              (long long) res_windows, (long long) res_bad_windows, (long long) res_bad,
                              (long long) drive.d.stale_x);
@@ -16226,7 +16382,7 @@ int main(int argc, char** argv) {
             ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
             for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
             if (drive.d.evict_sync && adapt_evict_sync())
-                std::fprintf(stderr, "strata serve: the adaptive tier's evictions reach the device's table before the next "
+                std::fprintf(stderr, "slenderengine serve: the adaptive tier's evictions reach the device's table before the next "
                                      "window (STRATA_ADAPT_EVICT_SYNC=0: when its copies land)\n");
         }
         // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
@@ -16543,7 +16699,7 @@ int main(int argc, char** argv) {
                     adapt_copy_h2d(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
                                    (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer),
                                    gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: adaptive swap copy failed (layer %d, slot %d, pinned %d): %s\n",
+                    std::fprintf(stderr, "slenderengine serve: adaptive swap copy failed (layer %d, slot %d, pinned %d): %s\n",
                                  (int) s.layer, (int) slot, pin_live.empty() ? 0 : 1, cudaGetErrorString(cudaGetLastError()));
                     return false;
                 }
@@ -16572,7 +16728,7 @@ int main(int argc, char** argv) {
             }
             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
                                                             adapt_stream, dma_mode) != cudaSuccess) {
-                std::fprintf(stderr, "strata serve: adaptive swap copy failed (batched): %s\n",
+                std::fprintf(stderr, "slenderengine serve: adaptive swap copy failed (batched): %s\n",
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
@@ -16596,7 +16752,7 @@ int main(int argc, char** argv) {
                 std::string perr;
                 if (!peer.adapt(drive.d.usage.data(), r0.data(),
                                 o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps, perr)) {
-                    std::fprintf(stderr, "strata serve: %s\n", perr.c_str());
+                    std::fprintf(stderr, "slenderengine serve: %s\n", perr.c_str());
                     return false;
                 }
             }
@@ -16725,11 +16881,11 @@ int main(int argc, char** argv) {
             for (auto& st : stages) ahomes.push_back({&st->cache, st->adapt_stream, st->adapt_ev, st->dev, false});
             if (o.adapt_async) {
                 ajob = std::make_unique<JobThread>();
-                std::fprintf(stderr, "strata serve: adaptive tier asynchronous (--adapt-async 1): up to %lld swaps per round, "
+                std::fprintf(stderr, "slenderengine serve: adaptive tier asynchronous (--adapt-async 1): up to %lld swaps per round, "
                                      "a round every %d windows%s\n", (long long) a_cap, o.adapt_every,
                              a_arena ? " (arena: copy-in only)" : "");
             } else {
-                std::fprintf(stderr, "strata serve: adaptive tier: blocking, and the asynchronous tier is tried once the session "
+                std::fprintf(stderr, "slenderengine serve: adaptive tier: blocking, and the asynchronous tier is tried once the session "
                                      "shows the swaps hold the windows up (--adapt-async 0 or STRATA_ADAPT_ASYNC=0: never)\n");
             }
         }
@@ -16893,7 +17049,7 @@ int main(int argc, char** argv) {
                     if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer), h.cache->device_slot(w.slot),
                                                               (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer),
                                                               cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
-                        std::fprintf(stderr, "strata serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
+                        std::fprintf(stderr, "slenderengine serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
                                      (int) w.out_layer, (int) w.slot, h.dev, cudaGetErrorString(e));
                         a_err = true;
                     }
@@ -16915,7 +17071,7 @@ int main(int argc, char** argv) {
                 if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer), h.cache->device_slot(w.slot),
                                                           (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer),
                                                           cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
+                    std::fprintf(stderr, "slenderengine serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
                                  (int) w.out_layer, (int) w.slot, h.dev, cudaGetErrorString(e));
                     a_err = true;
                 }
@@ -16929,7 +17085,7 @@ int main(int argc, char** argv) {
             if (a_arena) {   // the arena's blob, pinned or not (a pageable one blocks the job thread, not the host)
                 const uint8_t* b = arena_src.blob_at(w.layer, w.in);   // (blob() counts reads_: not from this thread)
                 if (b == nullptr) {
-                    std::fprintf(stderr, "strata serve: adaptive tier: layer %d expert %d is not in the arena\n",
+                    std::fprintf(stderr, "slenderengine serve: adaptive tier: layer %d expert %d is not in the arena\n",
                                  (int) w.layer, (int) w.in);
                     a_err = true;
                 }
@@ -16939,14 +17095,14 @@ int main(int argc, char** argv) {
                 if (const uint8_t* b = src.resident_blob(w.layer, w.in)) return b;
             // pageable, or not in the RAM copy: through a bounce buffer (an async copy)
             if (a_no_bounce) {
-                std::fprintf(stderr, "strata serve: adaptive tier: layer %d expert %d missing from pinned complement\n",
+                std::fprintf(stderr, "slenderengine serve: adaptive tier: layer %d expert %d missing from pinned complement\n",
                              (int) w.layer, (int) w.in);
                 a_err = true;
                 return nullptr;
             }
             uint8_t* bb = src.exchange_buffer(a_cap + w.j);
             if (bb == nullptr || !src.copy_blob(w.layer, w.in, bb)) {
-                std::fprintf(stderr, "strata serve: adaptive tier: layer %d expert %d could not be read\n", (int) w.layer,
+                std::fprintf(stderr, "slenderengine serve: adaptive tier: layer %d expert %d could not be read\n", (int) w.layer,
                              (int) w.in);
                 a_err = true;
                 return nullptr;
@@ -16960,7 +17116,7 @@ int main(int argc, char** argv) {
             if (const cudaError_t e = cudaMemcpyAsync(h.cache->device_slot(w.slot), b,
                                                       (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer),
                                                       cudaMemcpyHostToDevice, h.stream); e != cudaSuccess) {
-                std::fprintf(stderr, "strata serve: adaptive tier: copy of layer %d into slot %d (CUDA%d) failed: %s\n",
+                std::fprintf(stderr, "slenderengine serve: adaptive tier: copy of layer %d into slot %d (CUDA%d) failed: %s\n",
                              (int) w.layer, (int) w.slot, h.dev, cudaGetErrorString(e));
                 a_err = true;
             }
@@ -17146,7 +17302,7 @@ int main(int argc, char** argv) {
                         const size_t out = (size_t) w.out_layer * g.n_expert + w.out;
                         if (host_res[out] != w.slot) continue;   // the table moved since the snapshot: not this one
                         if (w.exchange && !src.stage_exchange(w.layer, w.in, w.out, w.j, w.out_layer)) {
-                            std::fprintf(stderr, "strata serve: adaptive tier: stage_exchange refused layer %d in %d out_layer %d out %d\n",
+                            std::fprintf(stderr, "slenderengine serve: adaptive tier: stage_exchange refused layer %d in %d out_layer %d out %d\n",
                                          (int) w.layer, (int) w.in, (int) w.out_layer, (int) w.out);
                             return false;
                         }
@@ -17268,7 +17424,7 @@ int main(int argc, char** argv) {
                 for (int st = 0; st < (int) ahomes.size(); ++st) a_gap(st);
                 if (a_res_dirty) res_upload();
             } else {   // the loop did not drain (a window failed): the round cannot go on, the next tick says so
-                std::fprintf(stderr, "strata serve: adaptive tier: a window is still in flight after the pipelined loop\n");
+                std::fprintf(stderr, "slenderengine serve: adaptive tier: a window is still in flight after the pipelined loop\n");
                 a_err = true;
             }
             a_pl_idle = nullptr;
@@ -17287,10 +17443,10 @@ int main(int argc, char** argv) {
             const auto ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
                                                                    profile_loaded);
             if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
-                std::fprintf(stderr, "strata serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(),
+                std::fprintf(stderr, "slenderengine serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(),
                              why);
             else
-                std::fprintf(stderr, "strata serve: the expert profile was not saved: %s\n", e.c_str());
+                std::fprintf(stderr, "slenderengine serve: the expert profile was not saved: %s\n", e.c_str());
             profile_saved_at = Clock::now();
         };
         // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
@@ -17402,7 +17558,7 @@ int main(int argc, char** argv) {
             static bool t0_set = false;
             if (!t0_set) { t0 = Clock::now(); t0_set = true; }
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            std::fprintf(stderr, "strata trace: %s %lld %lld %.1f ms\n", what, a, b, ms);
+            std::fprintf(stderr, "slenderengine trace: %s %lld %lld %.1f ms\n", what, a, b, ms);
             std::fflush(stderr);
         };
         {
@@ -17416,29 +17572,29 @@ int main(int argc, char** argv) {
             // the driver page GPU memory, and a verify graph spinning on a host flag then never finishes
             const int64_t free_mib = (int64_t) (free_b >> 20);
             if (free_mib >= 256) {
-                std::fprintf(stderr, "strata serve: %lld MiB of VRAM free with everything loaded\n", (long long) free_mib);
+                std::fprintf(stderr, "slenderengine serve: %lld MiB of VRAM free with everything loaded\n", (long long) free_mib);
 #ifdef _WIN32
                 if (free_mib < 512 && o.prefill_auto)   // #1275: said, never changed (the chunk is the operator's to cap)
-                    std::fprintf(stderr, "strata serve: that is little room for the verify windows' buffers under WDDM; if the "
+                    std::fprintf(stderr, "slenderengine serve: that is little room for the verify windows' buffers under WDDM; if the "
                                          "engine exits right after this line, --prefill auto:8192 (a smaller prompt chunk "
                                          "borrows fewer cache slots) or a larger --vram-reserve-mib leaves more\n");
 #endif
                 rss_probe("serving");
             } else if (reserve_adapted) {
                 // #496: the reserve was already lowered to make the cache fit - a bigger one would leave it no room
-                std::fprintf(stderr, "strata serve: WARNING: %lld MiB of VRAM free with everything loaded - this card "
+                std::fprintf(stderr, "slenderengine serve: WARNING: %lld MiB of VRAM free with everything loaded - this card "
                                      "only just fits the model (the VRAM reserve was lowered to %d MiB so the expert "
                                      "cache fits): requests may stall. Close other programs that use the GPU, or lower "
                                      "--max-context\n", (long long) free_mib, o.vram_reserve_mib);
             } else {
-                std::fprintf(stderr, "strata serve: %lld MiB of VRAM free with everything loaded - LOW: requests may stall;"
+                std::fprintf(stderr, "slenderengine serve: %lld MiB of VRAM free with everything loaded - LOW: requests may stall;"
                                      " add --vram-reserve-mib %lld to the config's args (or lower --max-context)\n",
                              (long long) free_mib, (long long) (o.vram_reserve_mib + 512 - free_mib));
                 // #781 / #831: an explicit --expert-cache N is a byte budget that is not checked against the VRAM once
                 // the slots are written (auto is), so on a card it fills a smaller N is the cure: a few hundred slots
                 // can be the difference between 14 and 100 tok/s under WDDM.  Said, never changed.
                 if (!auto_cache)
-                    std::fprintf(stderr, "strata serve: the expert cache was set with --expert-cache (%lld slots): a "
+                    std::fprintf(stderr, "slenderengine serve: the expert cache was set with --expert-cache (%lld slots): a "
                                          "smaller one - or --expert-cache auto, which checks the free VRAM once the "
                                          "slots are written - leaves room; decode can be several times slower with the "
                                          "card this full\n", (long long) xcache.slots());
@@ -17454,10 +17610,10 @@ int main(int argc, char** argv) {
                 const int64_t sf_mib = (int64_t) (sf >> 20);
                 const int later_reserve = o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
                 if (sf_mib >= 512)
-                    std::fprintf(stderr, "strata serve: CUDA%d: %lld MiB of VRAM free with everything loaded\n", stp->dev,
+                    std::fprintf(stderr, "slenderengine serve: CUDA%d: %lld MiB of VRAM free with everything loaded\n", stp->dev,
                                  (long long) sf_mib);
                 else
-                    std::fprintf(stderr, "strata serve: CUDA%d: %lld MiB of VRAM free with everything loaded - LOW: its window "
+                    std::fprintf(stderr, "slenderengine serve: CUDA%d: %lld MiB of VRAM free with everything loaded - LOW: its window "
                                          "graphs are captured on first use and need room too, and %s; add "
                                          "--vram-reserve-later-mib %lld to the config's args (or lower --max-context)\n",
                                  stp->dev, (long long) sf_mib,
@@ -17475,7 +17631,7 @@ int main(int argc, char** argv) {
                     rin.pipe_window_mib = kPipeWindowMib;
                     const std::string why = strata::program::gpu_report::planned_vs_free_text(
                         strata::program::stage_reserve::reserve_mib(rin), sf_mib);
-                    if (!why.empty()) std::fprintf(stderr, "strata serve: CUDA%d: %s\n", stp->dev, why.c_str());
+                    if (!why.empty()) std::fprintf(stderr, "slenderengine serve: CUDA%d: %s\n", stp->dev, why.c_str());
                 }
             }
         }
@@ -17573,7 +17729,7 @@ int main(int argc, char** argv) {
                             if (now - io_active_at < std::chrono::seconds(10)) {
                                 if (!io_noted) {
                                     io_noted = true;
-                                    std::fprintf(stderr, "strata serve: no step finished for %d s, but the file tier is still being read "
+                                    std::fprintf(stderr, "slenderengine serve: no step finished for %d s, but the file tier is still being read "
                                                          "(slow storage or low RAM): waiting up to %d s in all (STRATA_WATCHDOG_IO_S) (#1407)\n",
                                                  limit, io_limit);
                                 }
@@ -17582,7 +17738,7 @@ int main(int argc, char** argv) {
                         }
                         // a blocking step's explicit allowance (session files): still within it, not yet stuck
                         if (strata::core::progress_now_ms() < p.allow_until_ms.load()) continue;
-                        std::fprintf(stderr, "strata serve: no progress for %d s during a request (%s) - stopping "
+                        std::fprintf(stderr, "slenderengine serve: no progress for %d s during a request (%s) - stopping "
                                              "the engine so the server starts it again (issue #29)%s\n",
                                      limit, stage_text().c_str(),
                                      launch_blocking() ? "; CUDA_LAUNCH_BLOCKING=1 is set, and no verify window can "
@@ -17633,7 +17789,7 @@ int main(int argc, char** argv) {
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
         if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
         if (o.lookup_max_t > 0)
-            std::fprintf(stderr, "strata serve: --lookup-max-t %d: MTP windows up to %d tokens, window sizes %s\n",
+            std::fprintf(stderr, "slenderengine serve: --lookup-max-t %d: MTP windows up to %d tokens, window sizes %s\n",
                          o.lookup_max_t, S_mtp, size_list(policy.sizes(), S).c_str());
         // --lookup-max-t: a lookup window's graph is captured before its round; a size whose graph finds no VRAM is
         // dropped for good (the policy never picks it again) and the round takes the next smaller allowed size.
@@ -17644,7 +17800,7 @@ int main(int argc, char** argv) {
                 if (ver.prepare(t, no_vram, err)) return t;
                 if (!no_vram) return -1;
                 policy.disable(t);
-                std::fprintf(stderr, "strata serve: no VRAM for the %d-token window graph: that size is dropped, "
+                std::fprintf(stderr, "slenderengine serve: no VRAM for the %d-token window graph: that size is dropped, "
                                      "sizes left %s (a larger --vram-reserve-mib keeps it)\n", t,
                              size_list(policy.sizes(), S).c_str());
                 t = policy.fit(t - 1);
@@ -17761,7 +17917,7 @@ int main(int argc, char** argv) {
             }
             relend();
             cudaMemGetInfo(&free_b, &total_b);
-            std::fprintf(stderr, "strata serve: VRAM %lld MiB kept free: the expert cache %lld -> %lld of %lld slots "
+            std::fprintf(stderr, "slenderengine serve: VRAM %lld MiB kept free: the expert cache %lld -> %lld of %lld slots "
                                  "(%.2f of %.2f GiB), %lld MiB free now, prompt chunk %lld, in %.0f ms%s\n",
                          reserve, (long long) before, (long long) xcache.slots(), (long long) xcache.full_slots(),
                          (double) xcache.mapped_bytes() / 1073741824.0, (double) xcache.full_bytes() / 1073741824.0,
@@ -18046,23 +18202,23 @@ int main(int argc, char** argv) {
             if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
-                std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
+                std::fprintf(stderr, "slenderengine serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
                                      "conversation holds checkpoints the slot does not; it stays)\n", b);
                 return;
             }
             if (use_mtp && !batch_mtp) {   // no draft K/V of its own: an image without it would not restore beside the drafter
-                std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (its %zu tokens "
+                std::fprintf(stderr, "slenderengine serve: conversation cache: slot %d not parked before its overwrite (its %zu tokens "
                                      "have no per-slot draft K/V without --batch-mtp)\n", b, sl.ids.size());
                 return;
             }
             if (cudaDeviceSynchronize() != cudaSuccess) {
-                std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (device sync "
+                std::fprintf(stderr, "slenderengine serve: conversation cache: slot %d not parked before its overwrite (device sync "
                                      "failed)\n", b);
                 return;
             }
             std::string why;
             if (batch_mtp && !batch_df2 && !slot_mtp[(size_t) b]->idle(why)) {
-                std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (%s)\n",
+                std::fprintf(stderr, "slenderengine serve: conversation cache: slot %d not parked before its overwrite (%s)\n",
                              b, why.c_str());
                 return;
             }
@@ -18077,12 +18233,12 @@ int main(int argc, char** argv) {
                 if (park_source(src, 0)) return;
                 // the snapshot failed (the copy's own memory, as in #3350): the slot is not touched, so go on without
                 // the image; a non-sticky allocation error is cleared, a sticky one comes back from the next call
-                std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (%s)\n",
+                std::fprintf(stderr, "slenderengine serve: conversation cache: slot %d not parked before its overwrite (%s)\n",
                              b, err.empty() ? "the snapshot failed" : err.c_str());
                 err.clear();
                 (void) checkpoint_failure_is_survivable();
             } catch (const std::bad_alloc&) {
-                std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
+                std::fprintf(stderr, "slenderengine serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
@@ -18142,7 +18298,7 @@ int main(int argc, char** argv) {
                         cudaMemcpyAsync(d.landing(), d.deferred_row(q.p - 1), row_bytes, cudaMemcpyHostToDevice, d.stream()) != cudaSuccess ||
                         !d.draft(d.landing(), 1, q.p - 1, q.x, dd, pp, err)) {
                         if (err.empty()) err = "the deferred rows do not end at the slot's position";
-                        std::fprintf(stderr, "strata batch: DFlash2 slot %d: catch-up failed (%s): no drafts for it this round\n", b, err.c_str());
+                        std::fprintf(stderr, "slenderengine batch: DFlash2 slot %d: catch-up failed (%s): no drafts for it this round\n", b, err.c_str());
                         err.clear();
                         df2_extra[b] = 0;
                         continue;
@@ -18293,7 +18449,7 @@ int main(int argc, char** argv) {
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
                 for (int r = first[t]; r < first[t] + (batch_mtp ? nrow[t] : 1); ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
-                    std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends "
+                    std::fprintf(stderr, "slenderengine batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
                                  (long long) pos[first[t]]);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
@@ -18452,7 +18608,7 @@ int main(int argc, char** argv) {
                 else if (!drive.d.usage.empty())
                     std::snprintf(adapt_txt, sizeof adapt_txt, "; adaptive tier: %lld rounds, %lld experts swapped in",
                                   (long long) bt_adapt_rounds, (long long) bt_adapt_swaps);
-                std::fprintf(stderr, "strata batch: %lld windows, avg %.2f rows, %.2f ms/window = run %.2f (CUDA0 GPU-reach "
+                std::fprintf(stderr, "slenderengine batch: %lld windows, avg %.2f rows, %.2f ms/window = run %.2f (CUDA0 GPU-reach "
                                      "wait %.2f + CPU experts %.2f) + commit %.2f + emit %.2f + adapt wait %.2f; per stage "
                                      "(ms/window): %s; per layer-window: CPU experts %.2f, VRAM hits %.2f, PCIe %.2f; routed "
                                      "entries per window: VRAM %.1f (%.1f%%), PCIe %.1f (%.1f%%), CPU %.1f (%.1f%%)%s; %.1f rows/s "
@@ -18473,12 +18629,12 @@ int main(int argc, char** argv) {
                     int64_t cu = 0, cr = 0, dr = 0;
                     double cm = 0;
                     for (const auto& dsl : slot_df2) { cu += dsl->n_catchups; cr += dsl->n_catchup_rows; dr += dsl->n_deferred_rows; cm += dsl->ms_catchup; }
-                    std::fprintf(stderr, "strata batch: DFlash2 slots: %lld rows deferred (no spare window row), %lld catch-ups replayed %lld rows in %.1f ms (%.2f ms each)\n",
+                    std::fprintf(stderr, "slenderengine batch: DFlash2 slots: %lld rows deferred (no spare window row), %lld catch-ups replayed %lld rows in %.1f ms (%.2f ms each)\n",
                                  (long long) dr, (long long) cu, (long long) cr, cm, cu > 0 ? cm / (double) cu : 0.0);
                 }
 #endif
                 if (batch_mtp)   // each slot-window offers one proposal and yields 1 + (accepted) tokens
-                    std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
+                    std::fprintf(stderr, "slenderengine batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
                                  (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
                                  100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
@@ -18500,12 +18656,12 @@ int main(int argc, char** argv) {
                           pmtp_rows_per_group <= batch_max_t();
         if (piped && batch_mtp && !pmtp)   // #1413: said, not silent
             std::fprintf(stderr,
-                         "strata generate: WARNING: --batch-groups %d runs the pipelined path, which builds one row per slot: "
+                         "slenderengine: WARNING: --batch-groups %d runs the pipelined path, which builds one row per slot: "
                          "--batch-mtp's per-slot MTP drafts do not run there (their drafters still hold VRAM, about 0.9 GB per "
                          "slot). Drop --batch-mtp, or use --batch-groups 1.\n", o.batch_groups);
         if (GS > strata::kernels::kVerifyMaxT && !batch_mtp) {   // (slots_in_windows keeps it so: a group's window is
             // PGroup's rows, and the serial windows reach only the first kVerifyMaxT slots)
-            std::fprintf(stderr, "strata generate: --batch %d in %d group%s: more than %d rows per window\n",
+            std::fprintf(stderr, "slenderengine: --batch %d in %d group%s: more than %d rows per window\n",
                          o.batch, std::max(o.batch_groups, 1), o.batch_groups > 1 ? "s" : "",
                          (int) strata::kernels::kVerifyMaxT);
             return 1;
@@ -18552,7 +18708,7 @@ int main(int argc, char** argv) {
             const strata::core::OnDevice on_last(stage_verifier(n_pipe - 1).device());
             for (cudaEvent_t& e : pm_copied)
                 if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: STRATA_PIPED_MTP: event creation failed\n");
+                    std::fprintf(stderr, "slenderengine serve: STRATA_PIPED_MTP: event creation failed\n");
                     return 1;
                 }
         }
@@ -18620,7 +18776,7 @@ int main(int argc, char** argv) {
                 if (vk.nonfinite_in(t)) {
                     const int b = G.rows[t];
                     BSlot& sl = bs[(size_t) b];
-                    std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends (BDONE "
+                    std::fprintf(stderr, "slenderengine batch: non-finite logits (#879) in slot %d at position %lld: it ends (BDONE "
                                          "nonfinite) and the next request reads its prompt from token 0\n", b, (long long) sl.p);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
@@ -18767,7 +18923,7 @@ int main(int argc, char** argv) {
                     BSlot& sl = bs[(size_t) (gi * GS + t)];
                     if (!sl.active) continue;
                     if (vk.nonfinite_in(t)) {   // #879: the slot ends, nothing emitted
-                        std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it "
+                        std::fprintf(stderr, "slenderengine batch: non-finite logits (#879) in slot %d at position %lld: it "
                                              "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
                                      gi * GS + t, (long long) sl.p);
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
@@ -18802,7 +18958,7 @@ int main(int argc, char** argv) {
                 }
                 std::fflush(stdout);
                 if (rows_wait != nullptr) {
-                    std::fprintf(stderr, "strata trace: first rows %.1f ms after %s\n",
+                    std::fprintf(stderr, "slenderengine trace: first rows %.1f ms after %s\n",
                                  std::chrono::duration<double, std::milli>(Clock::now() - rows_wait_t).count(), rows_wait);
                     rows_wait = nullptr;
                 }
@@ -18998,7 +19154,7 @@ int main(int argc, char** argv) {
                     if (pc.on()) pc.drain(line, in_flight, std::chrono::duration<double, std::milli>(Clock::now() - td).count());
                     if (trace) {   // STRATA_TRACE: what the drain before this line cost (BGEN: an admission's first phase)
                         line_drain_ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
-                        std::fprintf(stderr, "strata trace: drain for %.*s: %d groups in flight, %.1f ms\n",
+                        std::fprintf(stderr, "slenderengine trace: drain for %.*s: %d groups in flight, %.1f ms\n",
                                      (int) std::min(line.find(' '), line.size()), line.c_str(), in_flight, line_drain_ms);
                         const bool timed = in_flight > 0 && line.rfind("BYIELD", 0) == 0;
                         rows_wait = timed ? "the drain for BYIELD started" : nullptr;
@@ -19014,7 +19170,7 @@ int main(int argc, char** argv) {
                 const bool line_is_txt = line.rfind("BGEN ", 0) == 0 || line.rfind("GEN ", 0) == 0;
                 if ((line_is_img && (batch_on() || (piped && pipe_inflight()))) ||
                     (line_is_txt && active_vision_slots() > 0)) {
-                    std::fprintf(stderr, "strata batch: deferring %s until active %s slot(s) drain (shared d_mrope)\n",
+                    std::fprintf(stderr, "slenderengine batch: deferring %s until active %s slot(s) drain (shared d_mrope)\n",
                                  line_is_img ? "vision request" : "text request",
                                  line_is_img ? "batch" : "vision");
                     while ((line_is_img && (batch_on() || (piped && pipe_inflight()))) ||
@@ -19062,7 +19218,7 @@ int main(int argc, char** argv) {
             }
             if (line.rfind("BYIELD", 0) == 0) {   // for a prompt read that has ended meanwhile
                 if (trace && piped)
-                    std::fprintf(stderr, "strata trace: BYIELD dropped, %d groups in flight\n",
+                    std::fprintf(stderr, "slenderengine trace: BYIELD dropped, %d groups in flight\n",
                                  (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
                 continue;
             }
@@ -19126,7 +19282,7 @@ int main(int argc, char** argv) {
                     static int64_t low_said_at = INT64_MAX;
                     if (vf < kVramSafeMib && vf + 128 <= low_said_at) {
                         low_said_at = vf;
-                        std::fprintf(stderr, "strata serve: WARNING: only %lld MiB of VRAM free at the start of this request "
+                        std::fprintf(stderr, "slenderengine serve: WARNING: only %lld MiB of VRAM free at the start of this request "
                                              "(below %lld MiB): when the card is this full the driver can page GPU memory "
                                              "to system RAM, decode falls to a few tok/s and a window may never finish "
                                              "(#2065). Add --vram-reserve-mib %lld to the config's args, or lower "
@@ -19158,7 +19314,7 @@ int main(int argc, char** argv) {
                 auto ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
                 auto refuse = [&](const std::string& why, strata::core::SessionError kind = strata::core::SessionError::invalid,
                                   bool published = false) {
-                    std::fprintf(stderr, "strata serve: session %s %s: %s\n", save ? "save" : "restore", path.c_str(),
+                    std::fprintf(stderr, "slenderengine serve: session %s %s: %s\n", save ? "save" : "restore", path.c_str(),
                                  why.c_str());
                     std::string one = why;   // one protocol line
                     for (char& c : one) if (c == '\n' || c == '\r') c = ' ';
@@ -19244,7 +19400,7 @@ int main(int argc, char** argv) {
                                 if (tail_ckpt_len >= 0 && std::none_of(checks.begin(), checks.end(), [&](const auto& c) {
                                         return int64_t(c.ids.size()) == tail_ckpt_len;
                                     })) tail_ckpt_len = -1;
-                                std::fprintf(stderr, "strata serve: save reclaimed %zu checkpoints, %zu parked, "
+                                std::fprintf(stderr, "slenderengine serve: save reclaimed %zu checkpoints, %zu parked, "
                                                      "%zu host bytes; checking RAM again\n",
                                              freed.checkpoints, freed.parked, freed.bytes);
                             }
@@ -19287,13 +19443,13 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         if (st.dir_flush_unsupported)
-                            std::fprintf(stderr, "strata serve: session saved to %s; this filesystem cannot flush a "
+                            std::fprintf(stderr, "slenderengine serve: session saved to %s; this filesystem cannot flush a "
                                                  "folder, so the new name is not flushed\n", path.c_str());
                     } catch (const std::bad_alloc&) {
                         refuse("not enough RAM to save the session", strata::core::SessionError::memory);
                         continue;
                     }
-                    std::fprintf(stderr, "strata serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
+                    std::fprintf(stderr, "slenderengine serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
                                  "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
                                  path.c_str(), ms(), capture_ms);
                     std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
@@ -19351,7 +19507,7 @@ int main(int argc, char** argv) {
                         strata::core::ConversationRestore::restored) {
                         // validated above: a failure here is a transfer failure, after device writes began - never
                         // decode from a partial state; the server starts the engine again
-                        std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", path.c_str(),
+                        std::fprintf(stderr, "slenderengine serve: session restore %s: transfer failed: %s\n", path.c_str(),
                                      err.c_str());
                         std::printf("FATAL restoring the session file failed after the device state was changed: %s\n",
                                     err.c_str());
@@ -19367,11 +19523,11 @@ int main(int argc, char** argv) {
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
                         const size_t n_parked = conversations.clear();
-                        std::fprintf(stderr, "strata serve: after non-finite logits (#879): the restored session "
+                        std::fprintf(stderr, "slenderengine serve: after non-finite logits (#879): the restored session "
                                              "replaces the live one; dropped %zu parked conversation%s\n", n_parked,
                                      n_parked == 1 ? "" : "s");
                     }
-                    std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
+                    std::fprintf(stderr, "slenderengine serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
                                  "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
                                  ms(), read_ms);
                     std::printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
@@ -19658,7 +19814,7 @@ int main(int argc, char** argv) {
                                 "captured verify graphs would read freed memory\n");
                     return 1;
                 }
-                std::fprintf(stderr, "strata serve: --prefill-head-alias: output head restored in %.1f ms before decode\n",
+                std::fprintf(stderr, "slenderengine serve: --prefill-head-alias: output head restored in %.1f ms before decode\n",
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
                 return 0;
             };
@@ -19675,7 +19831,7 @@ int main(int argc, char** argv) {
                 const bool head_back = pr_mtp && native_head.room_lent();   // STRATA_MTP_ROOM_HEAD: read from the model file again, same address
                 if (head_back && !native_head.room_reclaim(e)) return false;
                 mtp_room_open = false;
-                std::fprintf(stderr, "strata serve: prompt room (%s): the drafter's experts are the decode's again in "
+                std::fprintf(stderr, "slenderengine serve: prompt room (%s): the drafter's experts are the decode's again in "
                                      "%.1f ms%s\n", why, ms_exp,
                              head_back ? (", the output head is back in " + std::to_string((int) (std::chrono::duration<double, std::milli>(Clock::now() - t0).count() - ms_exp + 0.5)) + " ms").c_str() : "");
                 return true;
@@ -19745,7 +19901,7 @@ int main(int argc, char** argv) {
                 room_taps.clear();
                 room_rows = 0;
                 room_pos0 = -1;
-                std::fprintf(stderr, "strata serve: prompt room (%s): the DFlash2 pack's weights are back in %.1f ms%s, %lld tap rows handed over (%.1f ms in all)\n",
+                std::fprintf(stderr, "slenderengine serve: prompt room (%s): the DFlash2 pack's weights are back in %.1f ms%s, %lld tap rows handed over (%.1f ms in all)\n",
                              why, ms_pack, head_back ? (", the output head in " + std::to_string((int) (ms_head + 0.5)) + " ms").c_str() : "",
                              (long long) rows, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
 #else
@@ -19781,7 +19937,7 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 arm_prompt_helpers();   // the rebuild above dropped them (they live inside the layout)
-                std::fprintf(stderr, "strata serve: --prefill-head-alias: prompt workspace rebuilt in %.1f ms\n",
+                std::fprintf(stderr, "slenderengine serve: --prefill-head-alias: prompt workspace rebuilt in %.1f ms\n",
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
                 lc.pf0 = sp.stats();   // a new prompt path: its counters start again
                 tr("head out");
@@ -19839,7 +19995,7 @@ int main(int argc, char** argv) {
                         sl.checks.clear();
                         ++n_slots;
                     }
-                std::fprintf(stderr, "strata serve: after non-finite logits (#879): dropped the live session, %zu "
+                std::fprintf(stderr, "slenderengine serve: after non-finite logits (#879): dropped the live session, %zu "
                                      "checkpoint%s, %zu parked conversation%s and %zu idle slot%s (%zu running slot%s "
                                      "not kept after their reply); reading this prompt from token 0\n", n_checks,
                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
@@ -19947,7 +20103,7 @@ int main(int argc, char** argv) {
                     const std::vector<ImgKey> now = imgs_below(req_imgs, deep);
                     size_t k = 0;
                     while (k < now.size() && k < deep_imgs->size() && now[k] == (*deep_imgs)[k]) ++k;
-                    std::fprintf(stderr, "strata serve: conversation cache: the state at %lld tokens has this prompt's "
+                    std::fprintf(stderr, "slenderengine serve: conversation cache: the state at %lld tokens has this prompt's "
                                          "tokens but picture %zu (at token %lld) is not the same as when it was saved "
                                          "(its embeddings changed): it cannot be reused (#2228)\n", (long long) deep,
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
@@ -19968,14 +20124,14 @@ int main(int argc, char** argv) {
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
             if (incoming && incoming->stage_images.size() != stages.size()) {
-                std::fprintf(stderr, "strata serve: conversation cache: discard snapshot (stage count)\n");
+                std::fprintf(stderr, "slenderengine serve: conversation cache: discard snapshot (stage count)\n");
                 incoming.reset();
             }
             if (incoming) for (size_t i = 0; i < stages.size(); ++i) {
                 const strata::core::OnDevice on(stages[i]->dev);
                 if (!strata::core::conversation_snapshot_validate(incoming->stage_images[i], stages[i]->ss, g,
                         use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err)) {   // the draft: the last stage's
-                    std::fprintf(stderr, "strata serve: conversation cache: discard invalid stage snapshot (%s)\n",
+                    std::fprintf(stderr, "slenderengine serve: conversation cache: discard invalid stage snapshot (%s)\n",
                                  err.c_str());
                     incoming.reset();
                     err.clear();
@@ -19984,7 +20140,7 @@ int main(int argc, char** argv) {
             }
             if (incoming && !strata::core::conversation_snapshot_validate(*incoming, ss, g,
                     use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err)) {
-                std::fprintf(stderr, "strata serve: conversation cache: discard invalid snapshot (%s)\n", err.c_str());
+                std::fprintf(stderr, "slenderengine serve: conversation cache: discard invalid snapshot (%s)\n", err.c_str());
                 incoming.reset();
                 err.clear();
             }
@@ -20017,7 +20173,7 @@ int main(int argc, char** argv) {
                                                                strata::program::conv_cache::kRestoreFirstUseMib << 20)) {
                     for (size_t k = 0; k < restore_free.size(); ++k)
                         if (!restore_ready[k] && restore_free[k] < (strata::program::conv_cache::kRestoreFirstUseMib << 20)) tight = (int) k;
-                    std::fprintf(stderr, "strata serve: conversation cache: skip restore (%s has %lld MiB free and no copy stream "
+                    std::fprintf(stderr, "slenderengine serve: conversation cache: skip restore (%s has %lld MiB free and no copy stream "
                                          "yet, which needs up to %lld MiB); rereading the prompt\n",
                                  tight <= 0 ? "CUDA0" : ("stage " + std::to_string(tight)).c_str(),
                                  (long long) (tight >= 0 ? restore_free[(size_t) tight] >> 20 : 0),
@@ -20025,7 +20181,7 @@ int main(int argc, char** argv) {
                     auto retry = std::move(*incoming);
                     incoming.reset();
                     if (!conversations.put(std::move(retry)))
-                        std::fprintf(stderr, "strata serve: conversation cache: could not return the skipped snapshot\n");
+                        std::fprintf(stderr, "slenderengine serve: conversation cache: could not return the skipped snapshot\n");
                     err.clear();
                 }
             }
@@ -20034,7 +20190,7 @@ int main(int argc, char** argv) {
                 if (donor == nullptr ||
                     !strata::core::conversation_snapshot_validate(*donor, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
                                                                   err)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
+                    std::fprintf(stderr, "slenderengine serve: conversation cache: cannot borrow from a parked conversation "
                                          "(%s)\n", err.empty() ? "gone" : err.c_str());
                     borrow = false;
                     err.clear();
@@ -20068,7 +20224,7 @@ int main(int argc, char** argv) {
                                            (int64_t) live.size() >= resume && (int64_t) live.size() - resume <= park_tail_max &&
                                            (int64_t) ids.size() >= resume && std::equal(live.begin(), live.begin() + resume, ids.begin());
             if (same_conversation)
-                std::fprintf(stderr, "strata serve: conversation cache: not parking %zu tokens: this request continues them with the last %lld rewritten\n",
+                std::fprintf(stderr, "slenderengine serve: conversation cache: not parking %zu tokens: this request continues them with the last %lld rewritten\n",
                              live.size(), (long long) ((int64_t) live.size() - resume));
             // STRATA_PARK_ASYNC: the checkpoints this request drops after its park - all of them when another state
             // comes in (a parked conversation, a borrow, a batch slot) or the cvec changes, else the ones off this
@@ -20095,7 +20251,7 @@ int main(int argc, char** argv) {
                 if (blocked) {
                     // the outgoing conversation fits only in the donor's room: it keeps its place, the donor is
                     // taken whole as before (it was validated above)
-                    std::fprintf(stderr, "strata serve: conversation cache: no room beside the parked conversation "
+                    std::fprintf(stderr, "slenderengine serve: conversation cache: no room beside the parked conversation "
                                          "this request starts with; taking it instead of borrowing\n");
                     borrow = false;
                     if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
@@ -20115,7 +20271,7 @@ int main(int argc, char** argv) {
                 const auto t0 = Clock::now();
                 if (!copy_from_slot(slot_source, slot_ck, err)) {
                     // the main session may be half written: read this prompt from the start
-                    std::fprintf(stderr, "strata batch: restoring slot %d failed (%s); reading the prompt\n",
+                    std::fprintf(stderr, "slenderengine batch: restoring slot %d failed (%s); reading the prompt\n",
                                  slot_source, err.c_str());
                     err.clear();
                     live.clear();
@@ -20176,7 +20332,7 @@ int main(int argc, char** argv) {
                             }
                         }
                     } catch (const std::bad_alloc&) {
-                        std::fprintf(stderr, "strata batch: slot %d: its shorter checkpoints were not all copied (out of "
+                        std::fprintf(stderr, "slenderengine batch: slot %d: its shorter checkpoints were not all copied (out of "
                                              "memory); the rest are skipped\n", slot_source);
                     }
                     if (slot_ck != nullptr) {
@@ -20193,7 +20349,7 @@ int main(int argc, char** argv) {
                     live_imgs.clear();
                     resume = slot_tokens;
                     from_live = true;
-                    std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
+                    std::fprintf(stderr, "slenderengine batch: slot %d gave back %lld tokens of this conversation (%s) in "
                                  "%.1f ms\n", slot_source, (long long) slot_tokens,
                                  slot_ck != nullptr ? "its turn checkpoint" : "all it holds",
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -20230,7 +20386,7 @@ int main(int argc, char** argv) {
                 resume = parked.tokens;
                 from_live = false;
                 conversations.count_borrow();
-                std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a parked "
+                std::fprintf(stderr, "slenderengine serve: conversation cache: borrowed %lld tokens from a parked "
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.borrowed());
@@ -20265,7 +20421,7 @@ int main(int argc, char** argv) {
                         std::printf("ERR verifying restored draft KV: %s\n", err.c_str());
                         return 1;
                     }
-                    std::fprintf(stderr, "strata serve: SNAPSHOT_VERIFY draft=%016llx cells=%lld mode=%d source=%s resident=%lld\n",
+                    std::fprintf(stderr, "slenderengine serve: SNAPSHOT_VERIFY draft=%016llx cells=%lld mode=%d source=%s resident=%lld\n",
                                  (unsigned long long) draft_hash, (long long) draft_kv.cells,
                                  mtp.kv_state().kv_mode, "ram",
                                  (long long) (mtp.kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size));
@@ -20290,7 +20446,7 @@ int main(int argc, char** argv) {
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
                 lent_slot = -1;   // (the main session holds the parked conversation now)
-                std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu\n",
+                std::fprintf(stderr, "slenderengine serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu\n",
                              (long long) resume, from_live ? "live" : "checkpoint",
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
@@ -20357,7 +20513,7 @@ int main(int argc, char** argv) {
                         cudaStreamSynchronize(st->stream);
                     }
                     reread_to = resume;
-                    std::fprintf(stderr, "strata serve: STRATA_CKPT_REREAD: reading %lld tokens again instead of "
+                    std::fprintf(stderr, "slenderengine serve: STRATA_CKPT_REREAD: reading %lld tokens again instead of "
                                          "restoring\n", (long long) resume);
                 } else if (c == nullptr || !checkpoint_restore(*c, ss, g) || c->stage_parts.size() != stages.size() ||
                            [&] {
@@ -20381,7 +20537,7 @@ int main(int argc, char** argv) {
                     lent_slot = -1;
                 }
                 if (lent && trace)
-                    std::fprintf(stderr, "strata trace: the checkpoint at %lld restored from slot %d's%s\n",
+                    std::fprintf(stderr, "slenderengine trace: the checkpoint at %lld restored from slot %d's%s\n",
                                  (long long) resume, lent_slot >= 0 ? lent_slot : admit_slot,
                                  lent_slot >= 0 ? "" : " (moved back into the chain)");
             }
@@ -20401,7 +20557,7 @@ int main(int argc, char** argv) {
                             resume_plan_at = 0;
                             resume_plan_end = resume;
                         } else {
-                            std::fprintf(stderr, "strata serve: STRATA_CKPT_REREAD: the checkpoint is inside a "
+                            std::fprintf(stderr, "slenderengine serve: STRATA_CKPT_REREAD: the checkpoint is inside a "
                                                  "segment that started at %lld, so a read from 0 has other chunks\n",
                                          (long long) k.plan.from);
                         }
@@ -20432,11 +20588,11 @@ int main(int argc, char** argv) {
                 bool cold = false;
                 df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
                 if (df2.last_rebuilt > 0)
-                    std::fprintf(stderr, "strata serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",
+                    std::fprintf(stderr, "slenderengine serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",
                                  df2.last_swapped ? "a parked conversation came back: " : "", (long long) df2.last_rebuilt, df2.last_ms,
                                  df2.last_missing >= 64 ? " (the rest were never logged)" : "");
                 if (cold && df2.last_missing >= 64)   // (a few rows missing are not worth a line: they are counted in the ring stats)
-                    std::fprintf(stderr, "strata serve: DFlash2: %lld context rows of the window are not the drafter's to give (a conversation it has no log of: edited, "
+                    std::fprintf(stderr, "slenderengine serve: DFlash2: %lld context rows of the window are not the drafter's to give (a conversation it has no log of: edited, "
                                          "from a session file, or its log was evicted): it drafts poorly for the first rounds (the answers are the same)\n",
                                  (long long) std::max<int64_t>(df2.last_missing, 1));
                 if (df2.head_screen_mapped()) {
@@ -20465,13 +20621,13 @@ int main(int argc, char** argv) {
             if (mtp_room_slots > 0 && room_path != nullptr && room_needed(mtp_room_min) && mtp.experts_resident()) {
                 const auto room_t0 = Clock::now();
                 if (!mtp.experts_lend(err)) {
-                    std::fprintf(stderr, "strata serve: prompt room: %s: this prompt reads as it always did\n", err.c_str());
+                    std::fprintf(stderr, "slenderengine serve: prompt room: %s: this prompt reads as it always did\n", err.c_str());
                 } else {
                     room_path->set_ring_room_active(true);   // before the loan: a relayout re-carves with the room
                     mtp_room_open = true;
                     if (pr_mtp && pr_head_on && !native_head.room_lend(err))   // STRATA_MTP_ROOM_HEAD: without it the roomed chunk steps down to what fits
-                        std::fprintf(stderr, "strata serve: prompt room: the output head stays: %s\n", err.c_str());
-                    std::fprintf(stderr, "strata serve: prompt room: %lld tokens to read, the prompt path's ring is the "
+                        std::fprintf(stderr, "slenderengine serve: prompt room: the output head stays: %s\n", err.c_str());
+                    std::fprintf(stderr, "slenderengine serve: prompt room: %lld tokens to read, the prompt path's ring is the "
                                          "drafter's %llu MiB (%d slots past its own, lent in %.1f ms)\n",
                                  (long long) (n - read_from),
                                  (unsigned long long) (mtp.experts_bytes() >> 20), mtp_room_slots,
@@ -20483,12 +20639,12 @@ int main(int argc, char** argv) {
             if (df2_room_slots > 0 && room_path != nullptr && use_df2 && room_needed(df2_room_min) && !df2.room_lent()) {
                 const auto room_t0 = Clock::now();
                 if (!df2.room_lend(err)) {
-                    std::fprintf(stderr, "strata serve: prompt room: %s: this prompt reads as it always did\n", err.c_str());
+                    std::fprintf(stderr, "slenderengine serve: prompt room: %s: this prompt reads as it always did\n", err.c_str());
                 } else {
                     room_path->set_ring_room_active(true);   // before the loan: a relayout re-carves with the room
                     df2_room_open = true;
                     if (pr_head_on && !native_head.room_lend(err))   // STRATA_DF2_ROOM_HEAD: without it the roomed chunk steps down to what fits
-                        std::fprintf(stderr, "strata serve: prompt room: the output head stays: %s\n", err.c_str());
+                        std::fprintf(stderr, "slenderengine serve: prompt room: the output head stays: %s\n", err.c_str());
                     room_saved_taps = sp.on_taps;
                     room_taps.clear();
                     room_rows = 0;
@@ -20505,7 +20661,7 @@ int main(int argc, char** argv) {
                         room_rows += rows;
                         return true;
                     };
-                    std::fprintf(stderr, "strata serve: prompt room: %lld tokens to read, the prompt path's ring is the DFlash2 pack's %llu MiB "
+                    std::fprintf(stderr, "slenderengine serve: prompt room: %lld tokens to read, the prompt path's ring is the DFlash2 pack's %llu MiB "
                                          "(%d slots past its own, lent in %.1f ms)\n",
                                  (long long) (n - read_from), (unsigned long long) (df2_room_bytes >> 20), df2_room_slots,
                                  std::chrono::duration<double, std::milli>(Clock::now() - room_t0).count());
@@ -20541,7 +20697,7 @@ int main(int argc, char** argv) {
             if (short_read_off_once) {   // #3465: the request after non-finite logits in a prompt window
                 short_read_off_once = false;
                 req_short_read = 0;
-                std::fprintf(stderr, "strata serve: after non-finite logits in a prompt window (#3465): this request reads its "
+                std::fprintf(stderr, "slenderengine serve: after non-finite logits in a prompt window (#3465): this request reads its "
                                      "whole prompt through the batched path, none of it through the verify windows\n");
             }
             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
@@ -20921,7 +21077,7 @@ int main(int argc, char** argv) {
                                  std::chrono::duration<double>(Clock::now() - t_v).count());
                 }
                 if (trace && n_parts > 0) {
-                    std::fprintf(stderr, "strata trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
+                    std::fprintf(stderr, "slenderengine trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
                                  (long long) n_lent, (long long) n_parts,
                                  std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
                     std::fflush(stderr);
@@ -20987,7 +21143,7 @@ int main(int argc, char** argv) {
                             const lr::ScopedTail st_tail(tail_r);
                             if (p.sp->relayout(want_r, p.cache->device_slot(first), part_bytes(p, first), e, rooms, room_b, nr)) break;
                             if (want_r - 256 <= o.prefill_chunk) return false;
-                            std::fprintf(stderr, "strata serve: STRATA_%s_ROOM_CHUNK: a chunk of %lld does not fit the room (%s): trying %lld\n",
+                            std::fprintf(stderr, "slenderengine serve: STRATA_%s_ROOM_CHUNK: a chunk of %lld does not fit the room (%s): trying %lld\n",
                                          pr_mtp ? "MTP" : "DF2", (long long) want_r, e.c_str(), (long long) (want_r - 256));
                             want_r -= 256;
                             tail_r = lr::segment_tail(tokens, want_r, floor_t);
@@ -21007,7 +21163,7 @@ int main(int argc, char** argv) {
                                 }
                             }
                         p.lent_chunk = want_r;
-                        std::fprintf(stderr, "strata serve: STRATA_%s_ROOM_CHUNK: this prompt reads in chunks of %lld tokens, its buffers in "
+                        std::fprintf(stderr, "slenderengine serve: STRATA_%s_ROOM_CHUNK: this prompt reads in chunks of %lld tokens, its buffers in "
                                              "the loan and the %s%s\n", pr_mtp ? "MTP" : "DF2", (long long) want_r,
                                      pr_mtp ? "MTP drafter's experts" : "DFlash2 pack",
                                      nr > 1 ? (pr_mtp ? " and the output head" : " and the heads") : "");
@@ -21052,11 +21208,11 @@ int main(int argc, char** argv) {
                             return false;
                         }
                         if (want_p != want)
-                            std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: its "
+                            std::fprintf(stderr, "slenderengine serve: prompt chunk %lld -> %lld tokens for this request: its "
                                          "buffers do not fit the slots that can be lent (#2090)\n", (long long) want,
                                          (long long) want_p);
                         if (need_p > p.cache->slots() - p.first)   // the case that ended the engine before (#2090)
-                            std::fprintf(stderr, "strata serve: the loan for a chunk of %lld tokens (%lld slots) is larger than the "
+                            std::fprintf(stderr, "slenderengine serve: the loan for a chunk of %lld tokens (%lld slots) is larger than the "
                                          "auto chunk's (%lld slots): starting it earlier (#2090)\n", (long long) want_p,
                                          (long long) need_p, (long long) (p.cache->slots() - p.first));
                         first = (int32_t) (p.cache->slots() - need_p);
@@ -21094,7 +21250,7 @@ int main(int argc, char** argv) {
                 if (trace) {
                     int64_t n_lent = 0;
                     for (const PfPart& p : pf_parts) n_lent += (int64_t) p.lent.size();
-                    std::fprintf(stderr, "strata trace: lent %lld slots for %lld tokens in %.1f ms\n", (long long) n_lent,
+                    std::fprintf(stderr, "slenderengine trace: lent %lld slots for %lld tokens in %.1f ms\n", (long long) n_lent,
                                  (long long) want, std::chrono::duration<double, std::milli>(Clock::now() - t_ln).count());
                     std::fflush(stderr);
                 }
@@ -21129,7 +21285,7 @@ int main(int argc, char** argv) {
                 static const bool on = [] { const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH"); return v == nullptr || v[0] != '0'; }();
                 if (on && said < 4) {
                     ++said;
-                    std::fprintf(stderr, "strata batch: CPU share for this read: %s (%d slot(s) decoding)\n", busy > 0 ? "off" : "on", busy);
+                    std::fprintf(stderr, "slenderengine batch: CPU share for this read: %s (%d slot(s) decoding)\n", busy > 0 ? "off" : "on", busy);
                 }
             };
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
@@ -21146,7 +21302,7 @@ int main(int argc, char** argv) {
                             rp.chunk <= sp.chunk() && Prefill::pipe_key(rp.pipe) == Prefill::pipe_key(Prefill::pipe_setting())) {
                             plan = rp;
                         } else {
-                            std::fprintf(stderr, "strata prefill: the read going on at %lld is not the segment "
+                            std::fprintf(stderr, "slenderengine prefill: the read going on at %lld is not the segment "
                                                  "[%lld, %lld) it was planned in (%lld-token chunks): planned again\n",
                                          (long long) a0, (long long) rp.from, (long long) rp.to, (long long) rp.chunk);
                         }
@@ -21214,12 +21370,12 @@ int main(int argc, char** argv) {
                         bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
                     }
                     const auto tco = Clock::now();
-                    std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
+                    std::fprintf(stderr, "slenderengine batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
                                  used.size(), (long long) lead.n);
                     std::fflush(stderr);
                     if (!sp.run_multi(segs, ce)) {
                         if (ce.rfind("prefill: multi-prompt read declined", 0) == 0) {   // nothing was read: the usual run
-                            std::fprintf(stderr, "strata batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
+                            std::fprintf(stderr, "slenderengine batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
                             ce.clear();
                             return sp.run(lead.tokens, lead.n, lead.pos0, ce);
                         }
@@ -21234,7 +21390,7 @@ int main(int argc, char** argv) {
                         std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
                     }
                     std::fflush(stdout);
-                    std::fprintf(stderr, "strata batch: co-read: %zu more prompt(s) read in the same pass as this request's %lld tokens "
+                    std::fprintf(stderr, "slenderengine batch: co-read: %zu more prompt(s) read in the same pass as this request's %lld tokens "
                                          "(%.0f ms)\n", used.size(), (long long) lead.n,
                                  std::chrono::duration<double, std::milli>(Clock::now() - tco).count());
                     return true;
@@ -21266,7 +21422,7 @@ int main(int argc, char** argv) {
                     if (df2_park) {
                         std::string pe;
                         if (!df2.park(pe)) {
-                            std::fprintf(stderr, "strata serve: STRATA_DF2_PARK: the drafter stays on the card for this prompt (%s)\n", pe.c_str());
+                            std::fprintf(stderr, "slenderengine serve: STRATA_DF2_PARK: the drafter stays on the card for this prompt (%s)\n", pe.c_str());
                         } else {
                             parked_now = true;
                             park_saved = sp.on_taps;
@@ -21312,7 +21468,7 @@ int main(int argc, char** argv) {
                                 cudaFree(dt);
                             }
                         }
-                        std::fprintf(stderr, "strata serve: STRATA_DF2_PARK: %lld prompt tokens read with the drafter parked (%.0f MiB; park %.0f ms, "
+                        std::fprintf(stderr, "slenderengine serve: STRATA_DF2_PARK: %lld prompt tokens read with the drafter parked (%.0f MiB; park %.0f ms, "
                                              "back %.0f ms in all, %lld recaptures), %lld tap rows handed over\n",
                                      (long long) (r - q), (double) df2.park_bytes() / 1048576.0, df2.ms_park, df2.ms_unpark,
                                      (long long) df2.n_recaptures, (long long) park_rows);
@@ -21385,7 +21541,7 @@ int main(int argc, char** argv) {
                     reader.join();
                     in_prompt_read = false;
                     conc_read = false;
-                    std::fprintf(stderr, "strata batch: read %lld tokens on a thread of its own in %.0f ms; the slots ran %lld windows meanwhile\n",
+                    std::fprintf(stderr, "slenderengine batch: read %lld tokens on a thread of its own in %.0f ms; the slots ran %lld windows meanwhile\n",
                                  (long long) (r - q), std::chrono::duration<double, std::milli>(Clock::now() - tc).count(),
                                  (long long) (bt_windows - windows0));
                     if (!step_ok) {
@@ -21433,14 +21589,14 @@ int main(int argc, char** argv) {
                                 sl.checks.push_back(c);
                         yielded_at = q;
                         yielded_slot = ys;
-                        std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
+                        std::fprintf(stderr, "slenderengine batch: the prompt read gives way at %lld of %lld tokens; slot %d "
                                              "holds it (copied in %.1f ms)\n", (long long) q, (long long) n, ys,
                                      std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
                         err = "yield";
                         return true;
                     }
                     if (can) bs[(size_t) ys].cached = false;   // half written
-                    std::fprintf(stderr, "strata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
+                    std::fprintf(stderr, "slenderengine batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
                                  (long long) n, ye.empty() ? "" : ": ", ye.c_str());
                     return false;
                 };
@@ -21477,7 +21633,7 @@ int main(int argc, char** argv) {
                     s.staged_source = srcp == &src && src.stages_blobs();
                     s.other_source = srcp != &src && srcp != &arena_src;
                     if (const char* why = strata::program::concurrent_read_off(s)) {
-                        std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT is off beside %s\n", why);
+                        std::fprintf(stderr, "slenderengine batch: STRATA_PIPED_CONCURRENT is off beside %s\n", why);
                         return false;
                     }
                     return true;
@@ -21496,7 +21652,7 @@ int main(int argc, char** argv) {
                     // can wait for the device, #31)
                     if (use_mtp && !mtp.reserve_prefill(C, e)) return false;
                     if (!sp.reserve_uploads(C))
-                        std::fprintf(stderr, "strata batch: the prompt path's pinned upload slots could not be "
+                        std::fprintf(stderr, "slenderengine batch: the prompt path's pinned upload slots could not be "
                                              "reserved (they grow at first use)\n");
                     // where the read's thread and the doorbell thread run: on Linux a thread inherits its creator's
                     // CPUs, and the host thread is pinned to the one core the pool leaves it, so both would share that
@@ -21524,7 +21680,7 @@ int main(int argc, char** argv) {
                         static bool said = false;
                         if (!said) {
                             said = true;
-                            std::fprintf(stderr, "strata batch: test: the read's and the doorbell threads start on the "
+                            std::fprintf(stderr, "slenderengine batch: test: the read's and the doorbell threads start on the "
                                                  "host thread's %zu CPU set(s)%s\n", host_cpu_sets.size(),
                                          conc_unpin ? ", then leave them (the fix)"
                                                     : " and stay there (as on Linux)");
@@ -21535,7 +21691,7 @@ int main(int argc, char** argv) {
                     // the first prompt on the host thread) work during the read too: off that core as well (Linux)
                     if (conc_unpin && !strata::aux_cpus::enabled())
                         if (const int moved = strata::aux_cpus::release_host_inheritors(); moved > 0)
-                            std::fprintf(stderr, "strata batch: %d threads that ran on the host thread's core moved off "
+                            std::fprintf(stderr, "slenderengine batch: %d threads that ran on the host thread's core moved off "
                                                  "it, for reads beside the slots\n", moved);
                     auto conc_thread_cpus = [&] {
                         strata::aux_cpus::pin_current_thread();
@@ -21698,7 +21854,7 @@ int main(int argc, char** argv) {
                                           k + 1, (long long) w, host);
                             per += b;
                         }
-                        std::fprintf(stderr, "strata batch: read %lld tokens on a thread of its own in %.0f ms "
+                        std::fprintf(stderr, "slenderengine batch: read %lld tokens on a thread of its own in %.0f ms "
                                              "(concurrent, to %lld of %lld); the slots decoded %lld rows meanwhile "
                                              "(%.1f rows/s; %s)\n",
                                      (long long) (q - q0), read_ms, (long long) q, (long long) n,
@@ -21773,7 +21929,7 @@ int main(int argc, char** argv) {
                         const int64_t rows0 = pipe_rows;
                         const auto tl = Clock::now();
                         if (!piped_decode(lead, e)) return false;
-                        std::fprintf(stderr, "strata batch: a read right after a read: the slots decoded %lld rows in "
+                        std::fprintf(stderr, "slenderengine batch: a read right after a read: the slots decoded %lld rows in "
                                              "%.0f ms first\n", (long long) (pipe_rows - rows0),
                                      std::chrono::duration<double, std::milli>(Clock::now() - tl).count());
                     }
@@ -21810,7 +21966,7 @@ int main(int argc, char** argv) {
                     // every decode budget ends in pipe_drain - so the part read can give way there as off the pipeline)
                     if (pr_on) {   // the pipelined pieces: the slots decode through the pipeline, then it is drained
                         if (!batch_on()) {
-                            std::fprintf(stderr, "strata batch: piped read %lld tokens in %.0f ms (to %lld of %lld)\n",
+                            std::fprintf(stderr, "slenderengine batch: piped read %lld tokens in %.0f ms (to %lld of %lld)\n",
                                          (long long) piece_tokens, piece_ms, (long long) q, (long long) n);
                             continue;
                         }
@@ -21819,7 +21975,7 @@ int main(int argc, char** argv) {
                         const int64_t rows0 = pipe_rows;
                         const auto td = Clock::now();
                         if (!piped_decode(budget, e)) return false;
-                        std::fprintf(stderr, "strata batch: piped read %lld tokens in %.0f ms (to %lld of %lld), "
+                        std::fprintf(stderr, "slenderengine batch: piped read %lld tokens in %.0f ms (to %lld of %lld), "
                                              "then the slots decoded %lld rows in %.0f ms\n", (long long) piece_tokens,
                                      piece_ms, (long long) q, (long long) n, (long long) (pipe_rows - rows0),
                                      std::chrono::duration<double, std::milli>(Clock::now() - td).count());
@@ -21836,7 +21992,7 @@ int main(int argc, char** argv) {
                     ++il_parts;
                     il_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
                     if (trace) {
-                        std::fprintf(stderr, "strata trace: prompt chunk to %lld, then the slots decoded %.0f ms\n",
+                        std::fprintf(stderr, "slenderengine trace: prompt chunk to %lld, then the slots decoded %.0f ms\n",
                                      (long long) q, std::chrono::duration<double, std::milli>(Clock::now() - td).count());
                         std::fflush(stderr);
                     }
@@ -21885,7 +22041,7 @@ int main(int argc, char** argv) {
                 const bool want = req_aux_cpus < 0 ? aux_start : req_aux_cpus != 0;
                 strata::aux_cpus::set_enabled(want);
                 if (want != was_on)
-                    std::fprintf(stderr, "strata serve: aux cpus %s for this request%s\n", strata::aux_cpus::enabled() ? "ON" : "off",
+                    std::fprintf(stderr, "slenderengine serve: aux cpus %s for this request%s\n", strata::aux_cpus::enabled() ? "ON" : "off",
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
@@ -21968,14 +22124,14 @@ int main(int argc, char** argv) {
             };
             if (req_pin > 0) {
                 if (o.prompt_cache < 3 || !req_ckpt)
-                    std::fprintf(stderr, "strata serve: pin=%lld ignored: %s\n", (long long) req_pin,
+                    std::fprintf(stderr, "slenderengine serve: pin=%lld ignored: %s\n", (long long) req_pin,
                                  req_ckpt ? "it needs --prompt-cache 3 or more" : "ckpt=0 keeps no checkpoint");
                 else if (req_pin >= n - 1)
-                    std::fprintf(stderr, "strata serve: pin=%lld ignored: the prefix must be shorter than the prompt "
+                    std::fprintf(stderr, "slenderengine serve: pin=%lld ignored: the prefix must be shorter than the prompt "
                                  "(%lld tokens)\n", (long long) req_pin, (long long) n);
                 else if (req_pin > read_from) pin_at = req_pin;
                 else if (!pin_checkpoint(req_pin))
-                    std::fprintf(stderr, "strata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
+                    std::fprintf(stderr, "slenderengine serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
@@ -22042,10 +22198,10 @@ int main(int argc, char** argv) {
                 if (trace) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
                     (win ? req_times.windows_ms : req_times.read_ms) += ms;
-                    std::fprintf(stderr, "strata trace: read %lld tokens (%s) in %.1f ms\n", (long long) (read_to - at),
+                    std::fprintf(stderr, "slenderengine trace: read %lld tokens (%s) in %.1f ms\n", (long long) (read_to - at),
                                  win ? "windows" : "batched", ms);
                     if (merge_at >= 0)
-                        std::fprintf(stderr, "strata trace: the first window takes the last %lld prompt tokens\n",
+                        std::fprintf(stderr, "slenderengine trace: the first window takes the last %lld prompt tokens\n",
                                      (long long) (n - merge_at));
                     std::fflush(stderr);
                 }
@@ -22061,7 +22217,7 @@ int main(int argc, char** argv) {
                 }
                 if (!sp_ok) {
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
-                        std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+                        std::fprintf(stderr, "slenderengine serve: %s\n", err.c_str());
                         std::printf("ERR %s\n", err.c_str());
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
                         // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
@@ -22082,13 +22238,13 @@ int main(int argc, char** argv) {
                         std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;
                     }
-                    std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
+                    std::fprintf(stderr, "slenderengine serve: checkpoint at %lld skipped: its state could not be copied out (see "
                                          "above); the request goes on without it\n", (long long) to);
                 }
                 if (to == pin_at && !pin_checkpoint(pin_at))
-                    std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+                    std::fprintf(stderr, "slenderengine serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
                 if (trace && to == message_at)
-                    std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
+                    std::fprintf(stderr, "slenderengine serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
             if (!refill(err)) {
@@ -22134,7 +22290,7 @@ int main(int argc, char** argv) {
             if (head_restore() != 0) return 1;
             tr("prompt done (slots refilled)");
             if (il_parts > 0)
-                std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
+                std::fprintf(stderr, "slenderengine batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
@@ -22254,7 +22410,7 @@ int main(int argc, char** argv) {
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
                 if (said.insert(pl_serial).second)
-                    std::fprintf(stderr, "strata serve: --pipeline-windows: a request with %s decodes serially\n",
+                    std::fprintf(stderr, "slenderengine serve: --pipeline-windows: a request with %s decodes serially\n",
                                  pl_serial);
             }
             if (pl_want && pl_serial == nullptr && !cancelled && produced_n < max_new) {
@@ -22329,7 +22485,7 @@ int main(int argc, char** argv) {
                 // window in flight keeps spinning on a flag nobody raises, and the tier's thread can finish (the
                 // asynchronous tier's job does host work alone: it ends)
                 auto die = [&](const std::string& m) -> int {
-                    std::fprintf(stderr, "strata serve: pipelined decode: %s\n", m.c_str());
+                    std::fprintf(stderr, "slenderengine serve: pipelined decode: %s\n", m.c_str());
                     strata::core::diag_pipeline_fn().store(nullptr);
                     strata::core::release_gpu_waits(stderr);
                     if (pl_adapt_thr.joinable()) pl_adapt_thr.join();
@@ -23015,7 +23171,7 @@ int main(int argc, char** argv) {
                                     if (wr.start > 4) wr.start = 4;
                                     static bool df2_nvme_said = false;
                                     if (!df2_nvme_said) {
-                                        std::fprintf(stderr, "strata serve: DFlash2 NVMe cap: capping verify width to T=4 "
+                                        std::fprintf(stderr, "slenderengine serve: DFlash2 NVMe cap: capping verify width to T=4 "
                                                              "(file miss rate %.1f%% >= 3.5%%; STRATA_DF2_NVME_CAP=0 disables)\n",
                                                      p_nvme * 100.0);
                                         df2_nvme_said = true;
@@ -23366,7 +23522,7 @@ int main(int argc, char** argv) {
                         const std::string path = std::string(fl) + "." + std::to_string(fl_n++);
                         std::FILE* f = ver.copy_logits(merged ? T - 1 : 0, row.data()) ? std::fopen(path.c_str(), "wb") : nullptr;
                         if (f == nullptr || std::fwrite(row.data(), sizeof(float), row.size(), f) != row.size())
-                            std::fprintf(stderr, "strata serve: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", path.c_str());
+                            std::fprintf(stderr, "slenderengine serve: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", path.c_str());
                         if (f) std::fclose(f);
                     }
                 }
@@ -23546,17 +23702,17 @@ int main(int argc, char** argv) {
                     const auto act = asw.window(asw_ms, asw_wait_ms, a + 1);
                     if (act == strata::core::AdaptAsyncSelf::Action::ToAsync) {
                         ajob = std::make_unique<JobThread>();
-                        std::fprintf(stderr, "strata serve: adaptive tier: the swaps held the windows up by %.1f%% (%.2f ms per "
+                        std::fprintf(stderr, "slenderengine serve: adaptive tier: the swaps held the windows up by %.1f%% (%.2f ms per "
                                              "token): trying the asynchronous tier for a while\n",
                                      100.0 * asw.wait_fraction(), asw.measure_ms_per_token());
                     } else if (act == strata::core::AdaptAsyncSelf::Action::ToBlocking) {
                         adapt_quiesce();
                         ajob.reset();
-                        std::fprintf(stderr, "strata serve: adaptive tier: the asynchronous tier was slower (%.2f against "
+                        std::fprintf(stderr, "slenderengine serve: adaptive tier: the asynchronous tier was slower (%.2f against "
                                              "%.2f ms per token): back to the blocking tier for this session\n",
                                      asw.trial_ms_per_token(), asw.measure_ms_per_token());
                     } else if (was_trial && asw.kept()) {
-                        std::fprintf(stderr, "strata serve: adaptive tier: the asynchronous tier stays on (%.2f against %.2f ms "
+                        std::fprintf(stderr, "slenderengine serve: adaptive tier: the asynchronous tier stays on (%.2f against %.2f ms "
                                              "per token)\n", asw.trial_ms_per_token(), asw.measure_ms_per_token());
                     }
                 }
@@ -23665,7 +23821,7 @@ int main(int argc, char** argv) {
                     else std::fprintf(stderr, "strata decode GPU stages, stage %d (ms/window):%s\n", st, pr.c_str());
                 }
             }
-            if (drive.d.fs) std::fprintf(stderr, "strata serve: %s\n", drive.d.fs->report().c_str());
+            if (drive.d.fs) std::fprintf(stderr, "slenderengine serve: %s\n", drive.d.fs->report().c_str());
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)
@@ -23681,7 +23837,7 @@ int main(int argc, char** argv) {
                 live.assign(cur.begin(), cur.begin() + pp_reached);
                 live_imgs = imgs_below(req_imgs, pp_reached);
                 live_ok = true;
-                std::fprintf(stderr, "strata serve: cancelled request keeps its conversation: %lld tokens live\n",
+                std::fprintf(stderr, "slenderengine serve: cancelled request keeps its conversation: %lld tokens live\n",
                              (long long) pp_reached);
             }
             if (nib::config().recheck && nib::any_on() && !cancelled) {
@@ -23697,12 +23853,12 @@ int main(int argc, char** argv) {
                     checked += nib_st[i].n;
                 }
                 if (!ok) {
-                    std::fprintf(stderr, "strata serve: STRATA_EXPERT_NIBBLE_RECHECK: %s\n", rerr.c_str());
+                    std::fprintf(stderr, "slenderengine serve: STRATA_EXPERT_NIBBLE_RECHECK: %s\n", rerr.c_str());
                     if (bad_layer >= 0) nib::fatal(bad_layer, "STRATA_EXPERT_NIBBLE_RECHECK", "a slot changed after the load");
                     std::fflush(stderr);
                     std::abort();
                 }
-                std::fprintf(stderr, "strata serve: STRATA_EXPERT_NIBBLE_RECHECK: %lld 4-bit slots hash as at load (%.0f ms)\n",
+                std::fprintf(stderr, "slenderengine serve: STRATA_EXPERT_NIBBLE_RECHECK: %lld 4-bit slots hash as at load (%.0f ms)\n",
                              (long long) checked, std::chrono::duration<double, std::milli>(Clock::now() - rt0).count());
             }
             static const bool state_hash = std::getenv("STRATA_STATE_HASH") != nullptr;
@@ -23751,7 +23907,7 @@ int main(int argc, char** argv) {
                         std::snprintf(b, sizeof(b), "%04llx ", (unsigned long long) (hash_dev((const uint8_t*) ss.gdn_state + i * per, per, 1469598103934665603ull) & 0xffff));
                         s += b;
                     }
-                    std::fprintf(stderr, "strata serve: STATE_HASH_GDN %s\n", s.c_str());
+                    std::fprintf(stderr, "slenderengine serve: STATE_HASH_GDN %s\n", s.c_str());
                 }
                 uint64_t h_ple = hash_dev(ss.ple_hist, ss.ple_hist ? z.ple : 0, 1469598103934665603ull);
                 uint64_t h_tail = 1469598103934665603ull, h_pool = h_tail, h_kv = h_tail, h_stale = h_tail;
@@ -23807,7 +23963,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR reading state fingerprint\n");
                     return 1;
                 }
-                std::fprintf(stderr, "strata serve: STATE_HASH L=%lld gdn=%016llx ple=%016llx tail=%016llx pooled=%016llx "
+                std::fprintf(stderr, "slenderengine serve: STATE_HASH L=%lld gdn=%016llx ple=%016llx tail=%016llx pooled=%016llx "
                                      "kv=%016llx mtp=%016llx stale=%016llx dead=%016llx pooled_full=%016llx ple_prev=%d,%d\n", (long long) L,
                              (unsigned long long) h_gdn, (unsigned long long) h_ple, (unsigned long long) h_tail,
                              (unsigned long long) h_pool, (unsigned long long) h_kv, (unsigned long long) h_mtp,
@@ -23852,7 +24008,7 @@ int main(int argc, char** argv) {
                 const auto tc0 = Clock::now();
                 if (cont) park_slot(admit_slot);   // the conversation the slot holds, before this one overwrites it
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
-                    std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
+                    std::fprintf(stderr, "slenderengine serve: batch admission failed: %s\n", err.c_str());
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
                     cont = false;
                 }
@@ -23889,7 +24045,7 @@ int main(int argc, char** argv) {
                         float pp[strata::core::Dflash2Drafter::kDrafts];
                         if (!ver.gather_taps(d.landing(), d.device(), 0, 1, 0, d.stream(), err) ||
                             !d.draft(d.landing(), 1, sl.p - 1, sl.x, dd, pp, err)) {
-                            std::fprintf(stderr, "strata batch: DFlash2 admission for slot %d failed: %s\n", admit_slot, err.c_str());
+                            std::fprintf(stderr, "slenderengine batch: DFlash2 admission for slot %d failed: %s\n", admit_slot, err.c_str());
                             return 1;
                         }
                         for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
@@ -23901,7 +24057,7 @@ int main(int argc, char** argv) {
                         if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
                                                                         sl.p - 1, sl.draft.data(), err, nullptr,
                                                                         piped_mtp ? (float) o.spec_min_p : 0.0f, &nd)) {
-                            std::fprintf(stderr, "strata batch: MTP admission for slot %d failed: %s\n",
+                            std::fprintf(stderr, "slenderengine batch: MTP admission for slot %d failed: %s\n",
                                          admit_slot, err.c_str());
                             return 1;
                         }
@@ -23948,7 +24104,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     const auto tc4 = Clock::now();
-                    std::fprintf(stderr, "strata batch: slot %d takes %lld tokens (copied in %.1f ms)\n", admit_slot,
+                    std::fprintf(stderr, "slenderengine batch: slot %d takes %lld tokens (copied in %.1f ms)\n", admit_slot,
                                  (long long) live.size(), std::chrono::duration<double, std::milli>(tc4 - tc0).count());
                     pc.admission((long long) live.size(), prompt_ms);
                     if (trace) {   // STRATA_TRACE: the admission's phases (ms), from the drain before BGEN to this copy
@@ -23956,7 +24112,7 @@ int main(int argc, char** argv) {
                             return std::chrono::duration<double, std::milli>(b - a).count();
                         };
                         const double ck = req_times.sync_ms + req_times.save_ms + req_times.evict_ms;
-                        std::fprintf(stderr, "strata trace: admission of slot %d: drain %.1f, prompt %.1f (read %.1f, "
+                        std::fprintf(stderr, "slenderengine trace: admission of slot %d: drain %.1f, prompt %.1f (read %.1f, "
                                              "windows %.1f, %d checkpoint(s) %.1f = sync %.1f + save %.1f + evict %.1f, "
                                              "rest %.1f), first window %.1f, slot copy %.1f, slot freed %.1f, "
                                              "checkpoint copy %.1f%s\n", admit_slot, adm_drain_ms, prompt_ms,
@@ -23982,7 +24138,7 @@ int main(int argc, char** argv) {
                 std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
             else
                 std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
-            std::fprintf(stderr, "strata serve: prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), "
+            std::fprintf(stderr, "slenderengine serve: prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), "
                                  "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s\n",
                          (long long) n, (long long) resume, read_txt, prompt_ms,
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
@@ -23999,7 +24155,7 @@ int main(int argc, char** argv) {
                              (long long) (ps1.experts_resident - lc.pf0.experts_resident), (long long) (ps1.experts_cpu - lc.pf0.experts_cpu), o.prefill_head_alias ? 1 : 0);
             }
             if (serve_adapt_drain_ms >= 1.0)
-                std::fprintf(stderr, "strata serve: the request first waited %.0f ms for the adaptive tier's round in flight\n",
+                std::fprintf(stderr, "slenderengine serve: the request first waited %.0f ms for the adaptive tier's round in flight\n",
                              serve_adapt_drain_ms);
             // the VRAM share of the experts the pool looked up while decoding; experts it sent over PCIe for the GPU
             // to read (--pcie-frac) are in neither count - #588: so that share is said beside it (raising --pcie-frac
@@ -24011,31 +24167,31 @@ int main(int argc, char** argv) {
                                   "all %lld routed)", (long long) req_offload,
                                   100.0 * (double) req_offload / (double) (req_look + req_offload),
                                   (long long) (req_look + req_offload));
-                std::fprintf(stderr, "strata serve: decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups)%s\n",
+                std::fprintf(stderr, "slenderengine serve: decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups)%s\n",
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
-                std::fprintf(stderr, "strata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
+                std::fprintf(stderr, "slenderengine serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
             // the resident RAM mode, cumulative: experts read from experts.bin since the copy was made (what the plain
             // mmap mode reads through the OS file cache, from the SSD when the RAM could not keep it)
             if (src.complement_ready())
-                std::fprintf(stderr, "strata serve: resident RAM: %.2f GiB of experts in RAM, %lld exchanged with the "
+                std::fprintf(stderr, "slenderengine serve: resident RAM: %.2f GiB of experts in RAM, %lld exchanged with the "
                                      "VRAM tier, %lld blob reads from the file\n",
                              (double) src.resident_bytes() / 1073741824.0, (long long) src.exchanges(),
                              (long long) src.file_reads());
             if (ram_adapt2.on)   // 149-prefetch: the staged promotions, cumulative
-                std::fprintf(stderr, "strata serve: resident RAM (STRATA_RAM_ADAPT2): %lld promotions read on the I/O thread, "
+                std::fprintf(stderr, "slenderengine serve: resident RAM (STRATA_RAM_ADAPT2): %lld promotions read on the I/O thread, "
                                      "%lld installed, %lld skipped at the install (%lld of them: the GPU tier took one of the pair)\n",
                              (long long) src.ram_staged_reads(),
                              (long long) ram_adapt2.installed, (long long) (src.ram_install_skips() + src.ram_install_gpu()), (long long) src.ram_install_gpu());
             if (src.ram_adapts() > 0)   // STRATA_RAM_ADAPT, cumulative
-                std::fprintf(stderr, "strata serve: resident RAM: %lld experts moved in in place of unused ones, %lld of "
+                std::fprintf(stderr, "slenderengine serve: resident RAM: %lld experts moved in in place of unused ones, %lld of "
                                      "them out of a stage buffer (STRATA_RAM_ADAPT)\n", (long long) src.ram_adapts(),
                                      (long long) src.ram_staged());
             if (ajob)   // --adapt-async, cumulative (a round may still be in flight: it lands before the next request)
-                std::fprintf(stderr, "strata serve: asynchronous adaptive tier: %lld rounds, %lld experts swapped in, "
+                std::fprintf(stderr, "slenderengine serve: asynchronous adaptive tier: %lld rounds, %lld experts swapped in, "
                                      "%.1f ms per round (start to flip, between windows)",
                              (long long) a_rounds, (long long) a_swapped, a_rounds > 0 ? a_ms / (double) a_rounds : 0.0);
             if (ajob) {
@@ -24046,12 +24202,12 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "\n");
             }
             if (src.exchange_rotation())
-                std::fprintf(stderr, "strata serve: exchange rotation: %llu blocks, %llu host memcpy bytes avoided (cumulative payload)\n",
+                std::fprintf(stderr, "slenderengine serve: exchange rotation: %llu blocks, %llu host memcpy bytes avoided (cumulative payload)\n",
                              (unsigned long long)src.rotated_exchanges(),
                              (unsigned long long)src.avoided_exchange_copy_bytes());
             // CS-T: the tiers, cumulative - GPU cache hits (the decode lookups above), RAM copy, files (SSD / OS cache)
             if (srcp == &src) {
-                std::fprintf(stderr, "strata serve: expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "
+                std::fprintf(stderr, "slenderengine serve: expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "
                                      "%.1f MB read%s\n", (long long) req_hits, (long long) src.ram_reads(),
                              (long long) src.file_reads(), (double) src.file_read_bytes() / 1e6,
                              src.gguf_mode() ? " (the GGUF in place)" : "");
@@ -24064,7 +24220,7 @@ int main(int argc, char** argv) {
                 const strata::core::FileExpertSource::IoCounters ic = src.io_counters();
                 const uint64_t fb = src.file_read_bytes();
                 if (io_now.valid) {
-                    std::fprintf(stderr, "strata serve: file tier I/O this request: the OS read %.1f MB from storage (%llu major faults) for "
+                    std::fprintf(stderr, "slenderengine serve: file tier I/O this request: the OS read %.1f MB from storage (%llu major faults) for "
                                          "%.1f MB of expert reads", (double) (io_now.read_bytes - io_prev.read_bytes) / 1e6,
                                  (unsigned long long) (io_now.major_faults - io_prev.major_faults), (double) (fb - fb_prev) / 1e6);
                     if (src.io_stats())
@@ -24104,7 +24260,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (src.direct_ahead_read() > 0)   // cumulative
-                std::fprintf(stderr, "strata serve: read-ahead: %lld blobs read, %lld used by a layer, %lld never asked for, %lld too late to read\n",
+                std::fprintf(stderr, "slenderengine serve: read-ahead: %lld blobs read, %lld used by a layer, %lld never asked for, %lld too late to read\n",
                              (long long) src.direct_ahead_read(), (long long) src.direct_ahead_used(),
                              (long long) src.direct_ahead_unused(), (long long) src.direct_ahead_late());
             static const bool cold_log = std::getenv("STRATA_COLD_OVERLAP") != nullptr || std::getenv("STRATA_IO_STATS") != nullptr;
@@ -24112,7 +24268,7 @@ int main(int argc, char** argv) {
                 static strata::core::ExpertDispatch cp;
                 const strata::core::ExpertDispatch& c = drive.d;
                 const double nl = (double) std::max<int64_t>(1, c.cold_layers - cp.cold_layers);
-                std::fprintf(stderr, "strata serve: cold reads (STRATA_COLD_OVERLAP=%d) this request: %lld experts from the mapping "
+                std::fprintf(stderr, "slenderengine serve: cold reads (STRATA_COLD_OVERLAP=%d) this request: %lld experts from the mapping "
                                      "directly; %lld layers with a blob to "
                                      "read (%lld such experts, %lld ready beside them, %lld pool batches); per such layer: "
                                      "R %.3f ms, C_r %.3f ms, C_c %.3f ms, the decode waited %.3f ms; total waited %.1f ms, min(R, C_r) %.1f ms\n",
@@ -24132,7 +24288,7 @@ int main(int argc, char** argv) {
                 for (int st = 0; st < n_stages; ++st) {
                     const strata::core::Verifier& v = stage_ver(st);
                     const double w = v.windows > 0 ? (double) v.windows : 1.0;
-                    std::fprintf(stderr, "strata serve: stage %d: %lld windows; per window: wait for the GPU %.3f ms, "
+                    std::fprintf(stderr, "slenderengine serve: stage %d: %lld windows; per window: wait for the GPU %.3f ms, "
                                          "pool + plan %.3f ms, host staging %.3f ms, commit %.3f ms\n", st,
                                  (long long) v.windows, v.ms_wait / w, v.ms_pool / w, v.ms_host / w, v.ms_commit / w);
                 }
@@ -24146,29 +24302,29 @@ int main(int argc, char** argv) {
                         strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
                     miss += c.misses; look += c.lookups; over = over || c.overflow;
                 }
-                std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
+                std::fprintf(stderr, "slenderengine serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
                                      "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
                              (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
             if (sfx_windows > 0)
-                std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
+                std::fprintf(stderr, "slenderengine serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
             if (o.lookup_chain > 0)
-                std::fprintf(stderr, "strata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
+                std::fprintf(stderr, "slenderengine serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
                              (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);
             if (std::getenv("STRATA_SPEC_DEPTH") != nullptr)
-                std::fprintf(stderr, "strata serve: spec depth: accepted/tested %lld/%lld %lld/%lld %lld/%lld %lld/%lld %lld/%lld\n",
+                std::fprintf(stderr, "slenderengine serve: spec depth: accepted/tested %lld/%lld %lld/%lld %lld/%lld %lld/%lld %lld/%lld\n",
                              (long long) dp_ok[0], (long long) dp_tested[0], (long long) dp_ok[1], (long long) dp_tested[1],
                              (long long) dp_ok[2], (long long) dp_tested[2], (long long) dp_ok[3], (long long) dp_tested[3],
                              (long long) dp_ok[4], (long long) dp_tested[4]);
             if (strata::core::MtpDrafter::top2_env())
-                std::fprintf(stderr, "strata serve: mtp top2: rejected/runner-up by depth %lld/%lld %lld/%lld %lld/%lld %lld/%lld "
+                std::fprintf(stderr, "slenderengine serve: mtp top2: rejected/runner-up by depth %lld/%lld %lld/%lld %lld/%lld %lld/%lld "
                                      "of %lld windows\n", (long long) t2_rej[0], (long long) t2_hit[0], (long long) t2_rej[1],
                              (long long) t2_hit[1], (long long) t2_rej[2], (long long) t2_hit[2], (long long) t2_rej[3],
                              (long long) t2_hit[3], (long long) dec_windows);
             for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
-                std::fprintf(stderr, "strata serve: CUDA%d: %lld expert entries, %lld active layer launches, %.1f MiB returned "
+                std::fprintf(stderr, "slenderengine serve: CUDA%d: %lld expert entries, %lld active layer launches, %.1f MiB returned "
                                      "(%.1f MiB with full rows) in this request; host %.0f ms staging+launching, %.0f ms "
                                      "waiting for it in this request\n", r + 1,
                              (long long) (remote_experts[(size_t) r].computed() - remote_before[(size_t) r]),
@@ -24179,7 +24335,7 @@ int main(int argc, char** argv) {
                              remote_experts[(size_t) r].ms_wait() - wait_before[(size_t) r]);
             if (prefill_helper_src) {
                 const uint64_t blobs = prefill_helper_src->helper_blobs(), bytes = prefill_helper_src->helper_bytes();
-                std::fprintf(stderr, "strata serve: prefill helper source: %lld blobs / %.1f MiB taken from a helper's "
+                std::fprintf(stderr, "slenderengine serve: prefill helper source: %lld blobs / %.1f MiB taken from a helper's "
                                      "cache in this request\n",
                              (long long) (blobs - helper_blobs_before), (double) (bytes - helper_bytes_before) / 1048576.0);
                 helper_blobs_before = blobs;
@@ -24229,7 +24385,7 @@ int main(int argc, char** argv) {
     PreparedVision cli_vis;
     if (!o.cli_images.empty() || !o.cli_emb.empty()) {
         if (o.prefill_chunk <= 0 || n_prompt <= 1) {
-            std::fprintf(stderr, "strata generate: --image / --emb requires batched prefill (omit --prefill 0) and a multi-token prompt\n");
+            std::fprintf(stderr, "slenderengine: --image / --emb requires batched prefill (omit --prefill 0) and a multi-token prompt\n");
             return 2;
         }
         const std::vector<std::string> cli_media =
@@ -24237,7 +24393,7 @@ int main(int argc, char** argv) {
         std::string verr;
         if (!prepare_vision_inputs(cli_media, o.tokens, {}, /*allow_expand_single_pad=*/false, cli_vis, verr,
                                    [&]() { (void) res_put(d_res); }, prefill.cublas_handle())) {
-            std::fprintf(stderr, "strata vision: %s\n", verr.c_str());
+            std::fprintf(stderr, "slenderengine vision: %s\n", verr.c_str());
             return 1;
         }
         if (cli_vis.use_legacy_host) {
@@ -24302,12 +24458,12 @@ int main(int argc, char** argv) {
             }
             if (o.prefill_auto) {
                 o.prefill_chunk = k > 0 ? chunk : request_chunk(n_batched, 1024);
-                std::fprintf(stderr, "strata generate: prompt chunk auto: %lld tokens\n", (long long) o.prefill_chunk);
+                std::fprintf(stderr, "slenderengine: prompt chunk auto: %lld tokens\n", (long long) o.prefill_chunk);
             } else if (chunk != o.prefill_chunk) {
                 k = 0;                                 // a fixed chunk that does not fit: its own buffers, as before
             }
             if (k > 0 && nib::any_on()) {   // STRATA_EXPERT_NIBBLE: the lent slots would be refilled with GGUF blobs
-                std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE refuses the start: the prompt path would borrow %lld "
+                std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE refuses the start: the prompt path would borrow %lld "
                                      "cache slots (--no-prefill-borrow keeps its own buffers)\n", (long long) k);
                 return 1;
             }
@@ -24330,12 +24486,12 @@ int main(int argc, char** argv) {
                 borrow = xcache.device_slot(first);
                 borrow_bytes = xcache.slot_offsets() ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[first])
                                                      : (uint64_t) k * (uint64_t) blob;
-                std::fprintf(stderr, "strata generate: prompt path borrows %lld cache slots (%.2f GiB)\n", (long long) k,
+                std::fprintf(stderr, "slenderengine: prompt path borrows %lld cache slots (%.2f GiB)\n", (long long) k,
                              (double) borrow_bytes / 1073741824.0);
             }
         }
         if (borrow == nullptr)
-            std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
+            std::fprintf(stderr, "slenderengine: prompt path allocates its own buffers (no cache slots to borrow)\n");
         // Low-VRAM prefill head alias: unload output.weight (333-515 MiB) while the batched prompt path runs
         // (prefill never reads output.weight), then release prefill buffers and reload output.weight into VRAM
         // before Verifier::init & df2.bind so decode keeps output.weight in VRAM with zero PCIe spill.
@@ -24344,7 +24500,7 @@ int main(int argc, char** argv) {
             const uint64_t hb = native_head.weight_bytes();
             native_head.unload();
             head_unloaded_for_prefill = true;
-            std::fprintf(stderr, "strata generate: low-VRAM prefill head alias: unloaded output.weight (%llu MiB) "
+            std::fprintf(stderr, "slenderengine: low-VRAM prefill head alias: unloaded output.weight (%llu MiB) "
                                  "for prompt phase\n", (unsigned long long) (hb >> 20));
         }
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(prefill_pool);
@@ -24357,14 +24513,14 @@ int main(int argc, char** argv) {
             if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                               host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                               borrow_bytes)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 1;
             }
         }
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
         mem_mark("the prompt path's buffers");
         if (std::getenv("STRATA_TRACE") != nullptr) {   // what the buffers of this chunk take, and (Windows) the commit left
-            std::fprintf(stderr, "strata trace: the prompt path's own buffers for a %lld-token chunk: %lld MiB (bytes_needed_owned)", (long long) o.prefill_chunk,
+            std::fprintf(stderr, "slenderengine trace: the prompt path's own buffers for a %lld-token chunk: %lld MiB (bytes_needed_owned)", (long long) o.prefill_chunk,
                          (long long) (strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20));
 #if defined(_WIN32)
             MEMORYSTATUSEX ms_t{};
@@ -24376,7 +24532,7 @@ int main(int argc, char** argv) {
         }
         if (!o.mtp.empty()) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 1;
             }
             prefill.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
@@ -24409,7 +24565,7 @@ int main(int argc, char** argv) {
         }
         const Clock::time_point tp0 = Clock::now();
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         prefill.clear_device_images();
@@ -24480,14 +24636,14 @@ int main(int argc, char** argv) {
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
                 if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, err, nb)
                                                         : xcache.fill_slot_queued(slot, b, err, nb))) {
-                    std::fprintf(stderr, "strata generate: refilling a lent slot failed: %s\n", err.c_str());
+                    std::fprintf(stderr, "slenderengine: refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
                 if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
                 host_res[(size_t) i] = slot;
             }
             if (!xcache.sync_queued(err)) {
-                std::fprintf(stderr, "strata generate: refilling the lent slots failed: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: refilling the lent slots failed: %s\n", err.c_str());
                 return 1;
             }
 #if defined(_WIN32)
@@ -24495,7 +24651,7 @@ int main(int argc, char** argv) {
                 srcp->release(i / g.n_expert, i % g.n_expert);
 #endif
             res_put(d_res);
-            std::fprintf(stderr, "strata generate: %zu lent slots refilled in %.1f ms\n", lent.size(),
+            std::fprintf(stderr, "slenderengine: %zu lent slots refilled in %.1f ms\n", lent.size(),
                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
         }
 #if defined(STRATA_HAVE_DFLASH2)
@@ -24510,24 +24666,24 @@ int main(int argc, char** argv) {
         ss.ple_prev[0] = pos_start >= 2 ? (int32_t) o.tokens[(size_t) (pos_start - 2)] : -1;
         ss.ple_prev[1] = pos_start >= 1 ? (int32_t) o.tokens[(size_t) (pos_start - 1)] : -1;
         const strata::prefill::PrefillStats& ps = prefill.stats();
-        std::fprintf(stderr, "strata generate: prefill %lld tokens in %lld chunks, %.1f ms (%.1f tok/s); experts "
+        std::fprintf(stderr, "slenderengine: prefill %lld tokens in %lld chunks, %.1f ms (%.1f tok/s); experts "
                              "streamed %lld (%lld by DMA, host %.1f ms), resident %lld, on the CPU %lld (share %.2f); PLE %.1f ms\n",
                      (long long) ps.tokens, (long long) ps.chunks, ps.ms_total,
                      ps.ms_total > 0 ? 1000.0 * (double) ps.tokens / ps.ms_total : 0.0, (long long) ps.experts_streamed,
                      (long long) ps.experts_dma, ps.ms_experts_host, (long long) ps.experts_resident,
                      (long long) ps.experts_cpu, ps.cpu_share, ps.ms_ple);
         if (ps.experts_direct > 0)
-            std::fprintf(stderr, "strata generate: prompt MMQ read %lld of the %lld resident experts in their slots "
+            std::fprintf(stderr, "slenderengine: prompt MMQ read %lld of the %lld resident experts in their slots "
                                  "(STRATA_MMQ_DIRECT)\n", (long long) ps.experts_direct, (long long) ps.experts_resident);
         prefill.reset();
         if (head_unloaded_for_prefill) {
             const auto th_rel = Clock::now();
             if (!native_head.load(o.native_shards, g.n_embd, g.n_vocab, err)) {
-                std::fprintf(stderr, "strata generate: reloading native output head after prefill failed: %s\n",
+                std::fprintf(stderr, "slenderengine: reloading native output head after prefill failed: %s\n",
                              err.c_str());
                 return 1;
             }
-            std::fprintf(stderr, "strata generate: low-VRAM prefill head alias: reloaded output.weight (%llu MiB) "
+            std::fprintf(stderr, "slenderengine: low-VRAM prefill head alias: reloaded output.weight (%llu MiB) "
                                  "into VRAM in %.1f ms\n",
                          (unsigned long long) (native_head.weight_bytes() >> 20),
                          std::chrono::duration<double, std::milli>(Clock::now() - th_rel).count());
@@ -24543,7 +24699,7 @@ int main(int argc, char** argv) {
         // plan v0.3 P6: a native pack's last prompt token is the first verify window (T = 1)
         if (native_pack) { spec_pos = pos; break; }
         if (pos >= o.max_context) {
-            std::fprintf(stderr, "strata generate: ran out of context at position %lld\n", (long long) pos);
+            std::fprintf(stderr, "slenderengine: ran out of context at position %lld\n", (long long) pos);
             return 2;
         }
         // **THE TOKEN TIMER STARTS HERE, BEFORE ANY OF THE TOKEN'S WORK (A7).**  It used to start after
@@ -24568,14 +24724,14 @@ int main(int argc, char** argv) {
             strata::kernels::ngram_rows(ss.ple.token, ss.ple.prev, 1, ss.ple.consts, rows16);
             if (!ss.ple.p2p_pool->gather_dequant(primary_device, rows16, strata::kernels::PLE_N_HEADS,
                                                  ss.ple.emb_dev, token_stream)) {
-                std::fprintf(stderr, "strata generate: PLE P2P gather_dequant failed\n");
+                std::fprintf(stderr, "slenderengine: PLE P2P gather_dequant failed\n");
                 return 1;
             }
             tok_ple_p2p_done = true;
         }
 #endif
         if (!tok_ple_p2p_done && ss.ple.ready() && !strata::core::ple_issue_token(ss.ple, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         {
@@ -24590,7 +24746,7 @@ int main(int argc, char** argv) {
             tp = n;
         }
         if (!tok_ple_p2p_done && ss.ple.ready() && !strata::core::ple_finish_token(ss.ple, token_stream, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         {
@@ -24600,7 +24756,7 @@ int main(int argc, char** argv) {
         }
 
         if (pos % 256 == 0 || pos + 1 >= n_prompt - 1)
-            std::fprintf(stderr, "strata generate: position %lld, token %lld%s\n", (long long) pos, (long long) tok,
+            std::fprintf(stderr, "slenderengine: position %lld, token %lld%s\n", (long long) pos, (long long) tok,
                          pos < n_prompt ? " (prompt)" : "");
         // **`d.layers` IS THE BLOB'S LAYER AXIS, NOT A COUNTER.**  The adapter uses it to index
         // `experts.bin` as `layer * n_expert + expert`, so it MUST restart at 0 for every token.  Leaving it
@@ -24614,7 +24770,7 @@ int main(int argc, char** argv) {
         if (o.no_capture) {
             if (!strata::core::session_token(wt, g, pos, /*pos_base=*/0, ss, d_parts, main_cs,
                                              o.sync_every_layer, err)) {
-                std::fprintf(stderr, "strata generate: session_token: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: session_token: %s\n", err.c_str());
                 return 1;
             }
         } else {
@@ -24622,12 +24778,12 @@ int main(int argc, char** argv) {
             if (tgraph.captured) {
                 if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
                                                      loop_scratch.y_miss, main_cs, err)) {
-                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                    std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                     return 1;
                 }
             } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user, /*overlap=*/true, main_cs,
                                         err, layer_stage, &loop_scratch)) {
-                std::fprintf(stderr, "strata generate: session_loop: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: session_loop: %s\n", err.c_str());
                 return 1;
             }
         }
@@ -24638,7 +24794,7 @@ int main(int argc, char** argv) {
             std::fwrite(final_r_host.data(), sizeof(float), final_r_host.size(), final_r);
         }
         if (drive.d.failed) {
-            std::fprintf(stderr, "strata generate: the expert pool failed at layer %lld expert %lld: %s\n",
+            std::fprintf(stderr, "slenderengine: the expert pool failed at layer %lld expert %lld: %s\n",
                          (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
                          drive.d.fail ? drive.d.fail : "(no message)");
             return 1;
@@ -24655,7 +24811,7 @@ int main(int argc, char** argv) {
             std::fwrite(half_stage, sizeof(float), (size_t) g.n_layers * (size_t) half_stride, half_dump);
         }
         if (!run_head(token_stream)) {
-            std::fprintf(stderr, "strata generate: lm_head: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: lm_head: %s\n", err.c_str());
             return 1;
         }
         // **A CHECKPOINT AFTER THE HEAD, BECAUSE AN ASYNC FAULT IS STICKY AND LIES ABOUT WHERE IT HAPPENED.**
@@ -24664,7 +24820,7 @@ int main(int argc, char** argv) {
         // faulted had completed its own error checks successfully - because its kernels had not run yet.  A
         // sticky error surfaces at the next SYNCHRONISING call, which is whatever happens to come next.
         if (!o.stream_token && cudaDeviceSynchronize() != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: the device faulted in lm_head at position %lld: %s\n",
+            std::fprintf(stderr, "slenderengine: the device faulted in lm_head at position %lld: %s\n",
                          (long long) pos, cudaGetErrorString(cudaGetLastError()));
             return 1;
         }
@@ -24679,25 +24835,25 @@ int main(int argc, char** argv) {
         if (read_logits && (cudaMemcpyAsync(logits.data(), d_logits, (size_t) n_vocab * 4,
                                            cudaMemcpyDeviceToHost, (cudaStream_t) token_stream) != cudaSuccess ||
                             cudaStreamSynchronize((cudaStream_t) token_stream) != cudaSuccess)) {
-            std::fprintf(stderr, "strata generate: reading the logits back failed\n");
+            std::fprintf(stderr, "slenderengine: reading the logits back failed\n");
             return 1;
         }
         int bad = 0;
         if (read_logits) for (float v : logits) if (!std::isfinite(v)) ++bad;
         if (bad != 0) {
-            std::fprintf(stderr, "strata generate: %d of %lld logits are not finite at position %lld\n", bad,
+            std::fprintf(stderr, "slenderengine: %d of %lld logits are not finite at position %lld\n", bad,
                          (long long) n_vocab, (long long) pos);
             return 1;
         }
         // the header with the first row (see `hdr`): a run that dumps nothing leaves an empty file
         if (emit_logits && !hdr_written && std::fwrite(hdr, sizeof hdr, 1, dump) != 1) {
-            std::fprintf(stderr, "strata generate: cannot write logits header\n");
+            std::fprintf(stderr, "slenderengine: cannot write logits header\n");
             std::fclose(dump);
             return 1;
         }
         if (emit_logits) hdr_written = true;
         if (emit_logits && std::fwrite(logits.data(), sizeof(float), (size_t) n_vocab, dump) != (size_t) n_vocab) {
-            std::fprintf(stderr, "strata generate: cannot write logits at position %lld\n", (long long) pos);
+            std::fprintf(stderr, "slenderengine: cannot write logits at position %lld\n", (long long) pos);
             std::fclose(dump);
             return 1;
         }
@@ -24721,7 +24877,7 @@ int main(int argc, char** argv) {
         if (cudaMemcpyAsync(&next, d_next, sizeof(int), cudaMemcpyDeviceToHost,
                             (cudaStream_t) token_stream) != cudaSuccess ||
             cudaStreamSynchronize((cudaStream_t) token_stream) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: reading the sampled token back failed: %s\n",
+            std::fprintf(stderr, "slenderengine: reading the sampled token back failed: %s\n",
                          cudaGetErrorString(cudaGetLastError()));
             return 1;
         }
@@ -24732,13 +24888,13 @@ int main(int argc, char** argv) {
             const int64_t i = ss.qsa_ord0 + j;   // the global ordinal, as the session's carve names it
             const int32_t status = ss.qsa_states[i].host_step[strata::kernels::kStepCount];
             if (status != 0) {
-                std::fprintf(stderr, "strata generate: native attention status %d at QSA layer %lld, position %lld\n",
+                std::fprintf(stderr, "slenderengine: native attention status %d at QSA layer %lld, position %lld\n",
                              status, (long long) i, (long long) pos);
                 return 1;
             }
         }
         if (next < 0 || next >= n_vocab) {
-            std::fprintf(stderr, "strata generate: the sampler returned %d, outside 0..%lld\n", next,
+            std::fprintf(stderr, "slenderengine: the sampler returned %d, outside 0..%lld\n", next,
                          (long long) (n_vocab - 1));
             return 1;
         }
@@ -24790,18 +24946,18 @@ int main(int argc, char** argv) {
         };
         std::vector<int64_t> oracle, follow;
         if (!o.spec_oracle.empty() && !read_ids(o.spec_oracle, oracle)) {
-            std::fprintf(stderr, "strata generate: cannot read --spec-oracle %s\n", o.spec_oracle.c_str());
+            std::fprintf(stderr, "slenderengine: cannot read --spec-oracle %s\n", o.spec_oracle.c_str());
             return 2;
         }
         if (!o.spec_follow.empty() && !read_ids(o.spec_follow, follow)) {
-            std::fprintf(stderr, "strata generate: cannot read --spec-follow %s\n", o.spec_follow.c_str());
+            std::fprintf(stderr, "slenderengine: cannot read --spec-follow %s\n", o.spec_follow.c_str());
             return 2;
         }
         // --spec-follow: the run ends with the continuation
         const int64_t max_new = follow.empty() ? o.max_new : std::min<int64_t>(o.max_new, (int64_t) follow.size());
         int64_t follow_differ = 0, follow_emitted = 0;
         if (thits.d_res == nullptr) {
-            std::fprintf(stderr, "strata generate: --spec needs the device residency table (--expert-profile, "
+            std::fprintf(stderr, "slenderengine: --spec needs the device residency table (--expert-profile, "
                                  "--expert-cache and the token graph)\n");
             return 2;
         }
@@ -24828,7 +24984,7 @@ int main(int argc, char** argv) {
         if (!lora_set.empty()) ver.set_lora(&lora_set);
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         // Queue 9 (9.2 / 9.5): pass immutable host-expert UVA pointer table ONLY when stable_device_aliases() is true.
@@ -24847,7 +25003,7 @@ int main(int argc, char** argv) {
         }
         const bool use_mtp = !o.mtp.empty();
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         if (use_mtp) {
@@ -24860,12 +25016,12 @@ int main(int argc, char** argv) {
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && !ver.tapping()) {
-            std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
+            std::fprintf(stderr, "slenderengine: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
             use_df2 = false;
         }
         if (use_df2) df2_offer_head();
         if (use_df2 && !df2.bind(wt, &native_head, df2_vocab_path(), err)) {
-            std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
+            std::fprintf(stderr, "slenderengine: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
                                  "to the CPU). The MTP drafts instead.\n", err.c_str());
             use_df2 = false;
@@ -24884,23 +25040,23 @@ int main(int argc, char** argv) {
             !native_head.bitplane_ready() && !native_head.on_host()) {
             std::string bp_err;
             if (!native_head.enable_bitplane_inplace(bp_err)) {
-                std::fprintf(stderr, "strata generate: Q8_0 bit-plane inplace skipped (%s); keeping standard head\n",
+                std::fprintf(stderr, "slenderengine: Q8_0 bit-plane inplace skipped (%s); keeping standard head\n",
                              bp_err.c_str());
             }
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) df2.set_max_drafts((o.mtp_max_t > 0 ? (std::min)(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
         if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {
-            std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
+            std::fprintf(stderr, "slenderengine: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
                                  "to the CPU). The MTP drafts instead.\n", err.c_str());
             use_df2 = false;
         }
-        if (use_df2) std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), %s\n", o.draft_model.c_str(), df2.ms_capture, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
+        if (use_df2) std::fprintf(stderr, "slenderengine: DFlash2 drafter on (%s, graphs captured in %.0f ms), %s\n", o.draft_model.c_str(), df2.ms_capture, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
         else if (o.draft == "dflash2" && o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;   // fell back: the MTP's own window
 #endif
         if (df2_solo && !use_df2) {   // --draft-fallback none: the reason is printed above; there is no MTP to draft instead
-            std::fprintf(stderr, "strata generate: --draft-fallback none: DFlash2 did not start and no MTP is loaded, so the run ends here\n");
+            std::fprintf(stderr, "slenderengine: --draft-fallback none: DFlash2 did not start and no MTP is loaded, so the run ends here\n");
             return 1;
         }
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
@@ -24933,7 +25089,7 @@ int main(int argc, char** argv) {
             if (xcache.slru_active()) {
                 const bool wt = strata::core::resolve_write_through_tail(true);
                 drive.d.slru_init(drive.d.usage.size(), wt);
-                std::fprintf(stderr, "strata generate: SLRU recency tail: %lld slots (%.1f%% of %lld usable, %lld protected LFU core; write-through=%d)\n",
+                std::fprintf(stderr, "slenderengine: SLRU recency tail: %lld slots (%.1f%% of %lld usable, %lld protected LFU core; write-through=%d)\n",
                              (long long) xcache.slru_recency_slots(), 100.0 * xcache.slru_recency_frac(),
                              (long long) xcache.slru_usable_slots(), (long long) xcache.slru_core_slots(), wt ? 1 : 0);
             }
@@ -25042,7 +25198,7 @@ int main(int argc, char** argv) {
         double ms_adapt = 0;
         cudaStream_t adapt_stream = nullptr;
         if (!drive.d.usage.empty() && cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: cannot create the refill stream\n");
+            std::fprintf(stderr, "slenderengine: cannot create the refill stream\n");
             return 1;
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
@@ -25059,12 +25215,12 @@ int main(int argc, char** argv) {
             if (wait) cudaEventSynchronize(adapt_ev);
             else if (cudaEventQuery(adapt_ev) != cudaSuccess) {
                 if (trace_pending)
-                    std::fprintf(stderr, "strata: PENDING not landed, %zu stay non-resident this window\n",
+                    std::fprintf(stderr, "slenderengine: PENDING not landed, %zu stay non-resident this window\n",
                                  pending.size());
                 return;
             }
             if (trace_pending)
-                std::fprintf(stderr, "strata: PENDING landed, %zu experts become resident\n", pending.size());
+                std::fprintf(stderr, "slenderengine: PENDING landed, %zu experts become resident\n", pending.size());
             unpin_blobs(pin_live);
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
@@ -25123,11 +25279,11 @@ int main(int argc, char** argv) {
             static const bool trace_adapt = std::getenv("STRATA_TRACE_ADAPT") != nullptr;
             if (!pending.empty()) {
                 if (trace_adapt)
-                    std::fprintf(stderr, "strata: ADAPT round=%lld SKIPPED, %zu swaps still in flight\n",
+                    std::fprintf(stderr, "slenderengine: ADAPT round=%lld SKIPPED, %zu swaps still in flight\n",
                                  (long long) adapt_rounds, pending.size());
                 return true;   // the previous swaps are still in flight
             }
-            if (trace_adapt) std::fprintf(stderr, "strata: ADAPT round=%lld considering\n", (long long) adapt_rounds);
+            if (trace_adapt) std::fprintf(stderr, "slenderengine: ADAPT round=%lld considering\n", (long long) adapt_rounds);
             const int64_t dh = drive.d.cache_hits - adapt_prev_hits;
             const int64_t dm = (drive.d.multi_entries - adapt_prev_cpu) + (drive.d.offload_entries - adapt_prev_off);
             adapt_prev_hits = drive.d.cache_hits;
@@ -25260,7 +25416,7 @@ int main(int argc, char** argv) {
             // this (non-serve) path refills CUDA0's cache only, so its copies back read CUDA0's cache too
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps,
                                       [&](int64_t) -> SwapHome { return {&xcache, adapt_stream, -1}; })) {
-                std::fprintf(stderr, "strata generate: an adaptive refill failed (copying evicted experts back)\n");
+                std::fprintf(stderr, "slenderengine: an adaptive refill failed (copying evicted experts back)\n");
                 return false;
             }
             if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
@@ -25284,7 +25440,7 @@ int main(int argc, char** argv) {
                 const size_t blob_n = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
                 // asynchronous: the copies run while the MTP drafts; the next window waits for them
                 if (slot < 0 || b == nullptr) {
-                    std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
+                    std::fprintf(stderr, "slenderengine: an adaptive refill failed\n");
                     return false;
                 }
                 if (dma_mode != 0) {
@@ -25292,7 +25448,7 @@ int main(int argc, char** argv) {
                     cp_src.push_back(b);
                     cp_bytes.push_back(blob_n);
                 } else if (adapt_copy_h2d(xcache.device_slot(slot), b, blob_n, adapt_stream) != cudaSuccess) {
-                    std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
+                    std::fprintf(stderr, "slenderengine: an adaptive refill failed\n");
                     return false;
                 }
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
@@ -25306,12 +25462,12 @@ int main(int argc, char** argv) {
             }
             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
                                                             adapt_stream, dma_mode) != cudaSuccess) {
-                std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
+                std::fprintf(stderr, "slenderengine: an adaptive refill failed\n");
                 return false;
             }
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
             if (trace_adapt)
-                std::fprintf(stderr, "strata: ADAPT round=%lld swapped %zu of %d slots, usage decayed\n",
+                std::fprintf(stderr, "slenderengine: ADAPT round=%lld swapped %zu of %d slots, usage decayed\n",
                              (long long) adapt_rounds, swaps.size(), o.adapt_swaps);
             for (float& v : drive.d.usage) v *= o.adapt_decay;
             swaps_total += (int64_t) swaps.size();
@@ -25359,7 +25515,7 @@ int main(int argc, char** argv) {
                                   o.lookup_chain, o.adapt_swaps, o.pcie_frac != 0.0 || o.pcie_frac_auto,
                                   spec_cost || spec_uses_df2 || !t_cycle.empty() || o.spec_corrupt > 0, o.spec, o.spec_min_p);
         if (gated_proposal && !follow.empty())
-            std::fprintf(stderr, "strata generate: --spec-follow replaces outputs before acceptance (teacher-forced diagnostic, not sampling-law evidence)\n");
+            std::fprintf(stderr, "slenderengine: --spec-follow replaces outputs before acceptance (teacher-forced diagnostic, not sampling-law evidence)\n");
         strata::core::MtpDrafter::DraftResult generation;
         strata::core::gated::Packet proposal;
         {   // Non-native prefill already emitted x; draft_first(cell=p-1) samples at p.
@@ -25368,7 +25524,7 @@ int main(int argc, char** argv) {
             if (use_mtp && !first_window &&
                 !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
                                  nullptr, gated_proposal ? &generation : nullptr)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 1;
             }
         }
@@ -25376,7 +25532,7 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> fdiff((size_t) o.spec, 0);
         std::FILE* hashes = o.window_hashes.empty() ? nullptr : std::fopen(o.window_hashes.c_str(), "w");
         if (!o.window_hashes.empty() && hashes == nullptr) {
-            std::fprintf(stderr, "strata generate: cannot write %s\n", o.window_hashes.c_str());
+            std::fprintf(stderr, "slenderengine: cannot write %s\n", o.window_hashes.c_str());
             return 1;
         }
         std::vector<float> hash_rows;
@@ -25445,7 +25601,7 @@ int main(int argc, char** argv) {
                     const uint64_t b = pr.beats.load();
                     if (b != last) { last = b; ticks_at = pr.ticks.load(); since = now; continue; }
                     if (now - since < std::chrono::seconds(limit)) continue;
-                    std::fprintf(stderr, "strata generate: no progress for %d s (%s)\n", limit, stage_text().c_str());
+                    std::fprintf(stderr, "slenderengine: no progress for %d s (%s)\n", limit, stage_text().c_str());
                     stall_report(stderr, pr.ticks.load() - ticks_at);
                     strata::core::release_gpu_waits(stderr);
                     std::fflush(stderr);
@@ -25523,11 +25679,11 @@ int main(int argc, char** argv) {
                 const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                 if (kd > 0 && pk.lookup) {
                     dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
-                    if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                    if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "slenderengine: %s\n", err.c_str()); return 1; }
                 } else {
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
-                    if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                    if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::fprintf(stderr, "slenderengine: %s\n", err.c_str()); return 1; }
                     for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 }
             }
@@ -25544,7 +25700,7 @@ int main(int argc, char** argv) {
                                           (int) std::min<int64_t>(win_cap, o.max_context - p), S_mtp, (int) ver.vocab(),
                                           (float) o.spec_min_p, mtp.spec_q(), drafts.data(), dprob.data(), sbuf.data(),
                                           sfx_match, err)) {
-                    std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1;
+                    std::fprintf(stderr, "slenderengine: %s\n", err.c_str()); return 1;
                 }
                 T = proposal.T; from_sfx = proposal.from_sfx;
                 std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
@@ -25570,7 +25726,7 @@ int main(int argc, char** argv) {
                             if (wr.start > 4) wr.start = 4;
                             static bool df2_nvme_said = false;
                             if (!df2_nvme_said) {
-                                std::fprintf(stderr, "strata generate: DFlash2 NVMe cap: capping verify width to T=4 "
+                                std::fprintf(stderr, "slenderengine: DFlash2 NVMe cap: capping verify width to T=4 "
                                                      "(file miss rate %.1f%% >= 3.5%%; STRATA_DF2_NVME_CAP=0 disables)\n",
                                              p_nvme * 100.0);
                                 df2_nvme_said = true;
@@ -25624,7 +25780,7 @@ int main(int argc, char** argv) {
             const bool timed_round = !first_window;
             ++window_hist[(size_t) T];
             if (p + T > o.max_context) {
-                std::fprintf(stderr, "strata generate: ran out of context at position %lld\n", (long long) p);
+                std::fprintf(stderr, "slenderengine: ran out of context at position %lld\n", (long long) p);
                 return 2;
             }
             window[0] = x;
@@ -25656,13 +25812,13 @@ int main(int argc, char** argv) {
                     ++checked;
                     if (!same) {
                         ++bad;
-                        std::fprintf(stderr, "strata: FETCH VERIFY layer %lld expert %lld slot %d: %s\n", (long long) l,
+                        std::fprintf(stderr, "slenderengine: FETCH VERIFY layer %lld expert %lld slot %d: %s\n", (long long) l,
                                      (long long) (i % g.n_expert), (int) slot, verr.c_str());
                     }
                 }
                 drive.d.fetch_log.clear();
                 if ((checked & 1023) < 64)
-                    std::fprintf(stderr, "strata: fetch verify: %lld admitted slots read back, %lld differ\n",
+                    std::fprintf(stderr, "slenderengine: fetch verify: %lld admitted slots read back, %lld differ\n",
                                  (long long) checked, (long long) bad);
             }
             if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
@@ -25688,22 +25844,22 @@ int main(int argc, char** argv) {
                 if (T > 2 && !first_window && !gated_proposal && err.find("out of memory") != std::string::npos) {
                     win_cap = T - 1;
                     --window_hist[(size_t) T];
-                    std::fprintf(stderr, "strata generate: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T, win_cap);
+                    std::fprintf(stderr, "slenderengine: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T, win_cap);
                     err.clear();
                     goto retry_round;
                 }
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 1;
             }
             if (drive.d.failed) {
-                std::fprintf(stderr, "strata generate: the expert pool failed at layer %lld expert %lld: %s\n",
+                std::fprintf(stderr, "slenderengine: the expert pool failed at layer %lld expert %lld: %s\n",
                              (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
                              drive.d.fail ? drive.d.fail : "(no message)");
                 return 1;
             }
 #if defined(STRATA_HAVE_DFLASH2)
             if (!df2_early_err.empty()) {
-                std::fprintf(stderr, "strata generate: %s\n", df2_early_err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", df2_early_err.c_str());
                 return 1;
             }
 #endif
@@ -25740,7 +25896,7 @@ int main(int argc, char** argv) {
                     std::vector<float> row((size_t) ver.vocab());
                     std::FILE* f = ver.copy_logits(0, row.data()) ? std::fopen(fl, "wb") : nullptr;
                     if (f == nullptr || std::fwrite(row.data(), sizeof(float), row.size(), f) != row.size())
-                        std::fprintf(stderr, "strata generate: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", fl);
+                        std::fprintf(stderr, "slenderengine: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", fl);
                     if (f) std::fclose(f);
                 }
             }
@@ -25767,7 +25923,7 @@ int main(int argc, char** argv) {
             strata::core::progress_at("spec loop: commit", (int64_t) T);
             if (!ver.commit(a + 1, err)) {
                 wait_adapt_sync();
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 1;
             }
             ++rounds;
@@ -25795,7 +25951,7 @@ int main(int argc, char** argv) {
             wait_adapt_sync();
             if (!adapt_ok) return 1;
             if (!drafted) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 1;
             }
             x = outv[(size_t) a];
@@ -25818,12 +25974,12 @@ int main(int argc, char** argv) {
             if (timed_round && chain_n == 0) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             else if (timed_round) policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);
             if (rounds % 64 == 0)
-                std::fprintf(stderr, "strata generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
+                std::fprintf(stderr, "slenderengine: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                              (long long) produced.size(), (long long) rounds);
         }
         // the last commit (set_commit_async) before anything reads the session again
         if (!ver.wait_commit(err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
             return 1;
         }
         if (hashes != nullptr) std::fclose(hashes);
@@ -25956,7 +26112,7 @@ int main(int argc, char** argv) {
     }
 
     if (dump != nullptr && std::fclose(dump) != 0) {
-        std::fprintf(stderr, "strata generate: cannot finish logits dump\n");
+        std::fprintf(stderr, "slenderengine: cannot finish logits dump\n");
         return 1;
     }
     if (layer_dump != nullptr) {
@@ -25996,12 +26152,12 @@ int main(int argc, char** argv) {
         std::vector<float> mx((size_t) g.n_embd);
         if (cudaMemcpy(mx.data(), ss.block.mixed, mx.size() * sizeof(float), cudaMemcpyDeviceToHost) !=
             cudaSuccess) {
-            std::fprintf(stderr, "strata generate: reading mixed back failed\n");
+            std::fprintf(stderr, "slenderengine: reading mixed back failed\n");
             return 1;
         }
         std::FILE* mf = std::fopen(o.dump_mixed.c_str(), "wb");
         if (mf == nullptr) {
-            std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_mixed.c_str());
+            std::fprintf(stderr, "slenderengine: cannot write %s\n", o.dump_mixed.c_str());
             return 1;
         }
         std::fwrite(mx.data(), sizeof(float), mx.size(), mf);
@@ -26016,12 +26172,12 @@ int main(int argc, char** argv) {
     if (!o.dump_residual.empty()) {
         std::vector<float> R((size_t) g.hc * g.n_embd);
         if (cudaMemcpy(R.data(), ss.R, R.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: reading R back failed\n");
+            std::fprintf(stderr, "slenderengine: reading R back failed\n");
             return 1;
         }
         std::FILE* rf = std::fopen(o.dump_residual.c_str(), "wb");
         if (rf == nullptr) {
-            std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_residual.c_str());
+            std::fprintf(stderr, "slenderengine: cannot write %s\n", o.dump_residual.c_str());
             return 1;
         }
         const int32_t hdr[2] = {(int32_t) g.hc, (int32_t) g.n_embd};

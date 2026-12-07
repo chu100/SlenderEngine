@@ -34,7 +34,7 @@ std::atomic<bool> oracle_q8_0{false};
 
 [[noreturn]] void unsupported(const char* what) {
     std::fprintf(stderr,
-                 "strata: %s is x86-only (AVX2/AVX-512) and this build has no portable version.\n"
+                 "slenderengine: %s is x86-only (AVX2/AVX-512) and this build has no portable version.\n"
                  "        On this CPU use a native GGUF pack (IQ2_XS, IQ3_S, IQ4_NL, Q4_K, ...).\n",
                  what);
     std::abort();
@@ -195,7 +195,7 @@ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, 
 // aarch64 has none of the x86 kernels: these names are referenced by shared code but reached only behind
 // the x86 feature checks (all of them report unsupported here).
 [[noreturn]] static void cpu_kernel_unreachable(const char* name) {
-    std::fprintf(stderr, "strata: %s is an x86 kernel and cannot run on this CPU\n", name);
+    std::fprintf(stderr, "slenderengine: %s is an x86 kernel and cannot run on this CPU\n", name);
     std::abort();
 }
 void act_quant_q8_1_avx1(const float* x, int n, ActQ& a) { cpu_kernel_unreachable("act_quant_q8_1_avx1"); }

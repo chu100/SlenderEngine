@@ -2264,7 +2264,7 @@ class Runner:
         try:
             log = read_config(self.config_path).get("log") if self.config_path else None
             lines = Path(str(log) + ".split-engine").read_text(encoding="utf-8", errors="replace").splitlines() if log else []
-            why = next((ln.strip() for ln in reversed(lines) if ln.lstrip().startswith("sfnx:")), "")
+            why = next((ln.strip() for ln in reversed(lines) if ln.lstrip().startswith(("slenderengine:", "sfnx:"))), "")
         except Exception:                                    # noqa: BLE001 - the reason is a convenience
             why = ""
         text = "The all-cards split engine could not start" + (f" ({why})" if why else "") + "; running the normal layer split."
@@ -2832,9 +2832,9 @@ def explain_engine_exit(result: dict, config: Path | None, marks: dict | None = 
     # a card that ran out of memory: the engine's own line is the cause (the picture reader's "ggml_cuda_init: ... no CUDA-capable device", which it prints when the
     # cards are full and it runs on the processor, matched "failed" and used to be the last line shown)
     vram_cause = vram_fit.engine_stop_reason(lines)
-    cause = vram_cause or next((x for x in reversed(lines) if CAUSE_LINE.search(x) and not x.lstrip().startswith(("strata generate: ", "strata serve: expert"))), None)
+    cause = vram_cause or next((x for x in reversed(lines) if CAUSE_LINE.search(x) and not x.lstrip().startswith(("strata generate: ", "strata serve: expert", "slenderengine: ", "slenderengine serve: expert"))), None)
     cause = (cause or (lines[-1] if lines else "")).strip()
-    cause = re.sub(r"^(\[strata\]\s*)?(\d{4}-\d\d-\d\d[ T][\d:.]+\s*)?", "", cause)[:240]
+    cause = re.sub(r"^(\[(?:strata|slenderengine)\]\s*)?(\d{4}-\d\d-\d\d[ T][\d:.]+\s*)?", "", cause)[:240]
     state, why = result.get("state"), result.get("error") or result.get("message")
     if why == "startup_wait_expired":
         stage = "The model did not finish loading in time"
@@ -2849,7 +2849,7 @@ def explain_engine_exit(result: dict, config: Path | None, marks: dict | None = 
         real = next((x for x in reversed(lines) if any(p.search(x) for p, _ in KNOWN_CAUSES)), None)
         if real:
             hsa = None
-            cause = re.sub(r"^(\[strata\]\s*)?(\d{4}-\d\d-\d\d[ T][\d:.]+\s*)?", "", real.strip())[:240]
+            cause = re.sub(r"^(\[(?:strata|slenderengine)\]\s*)?(\d{4}-\d\d-\d\d[ T][\d:.]+\s*)?", "", real.strip())[:240]
         else:
             cause = ""
     text = stage + (f": {cause}" if cause else ".")

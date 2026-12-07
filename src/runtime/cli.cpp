@@ -193,7 +193,7 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
-            if (i + 1 >= argc) { std::fprintf(stderr, "strata-q36: %s needs a value\n", a.c_str()); std::exit(2); }
+            if (i + 1 >= argc) { std::fprintf(stderr, "slenderengine: %s needs a value\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
         // strata's names where they mean the same thing (the family switch passes strata's command line on)
@@ -228,7 +228,7 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
             // a number of drafts; Flash-Next's "--mtp <draft layer dir>" means nothing for this family
             const std::string v = next();
             if (!v.empty() && std::isdigit((unsigned char) v[0])) o.mtp_d = std::atoi(v.c_str());
-            else std::fprintf(stderr, "strata-q36: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N "
+            else std::fprintf(stderr, "slenderengine: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N "
                                       "drafts)\n", v.c_str());
         }
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
@@ -307,7 +307,7 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
             std::string err;
             std::vector<std::string> args;
             if (!strata::runtime::load_config(path, args, err)) {
-                std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 2;
             }
             o.config_args = std::move(args);
@@ -316,7 +316,7 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
             const bool val = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
-            std::fprintf(stderr, "strata-q36: ignoring %s%s%s (not an option of this engine)\n", a.c_str(),
+            std::fprintf(stderr, "slenderengine: ignoring %s%s%s (not an option of this engine)\n", a.c_str(),
                          val ? " " : "", val ? argv[i + 1] : "");
             if (val) ++i;
         } else {
@@ -333,8 +333,8 @@ int parse_engine_args(int argc, char** argv, EngineOpts& o) {
 }
 
 int check_engine_args(const EngineOpts& o) {
-    if (o.mtp_d < 0 || o.mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
-    if (o.chunk < 0 || o.chunk > 4096 || o.ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
+    if (o.mtp_d < 0 || o.mtp_d > 7) { std::fprintf(stderr, "slenderengine: --mtp takes 0 .. 7 drafts\n"); return 2; }
+    if (o.chunk < 0 || o.chunk > 4096 || o.ctx < 256) { std::fprintf(stderr, "slenderengine: bad --chunk / --max-context\n"); return 2; }
     return 0;
 }
 

@@ -33,12 +33,12 @@ int restore_normal_io_priority(std::FILE* log) {
     ULONG want = 2;
     if (set(GetCurrentProcess(), kProcessIoPriority, &want, sizeof want) != 0) {
         if (log != nullptr)
-            std::fprintf(log, "strata: this program runs at a low disk priority (inherited from the program that started it) "
+            std::fprintf(log, "slenderengine: this program runs at a low disk priority (inherited from the program that started it) "
                               "and Windows did not let it go back to normal; reading the model can be several times slower (#4733)\n");
         return (int) now;
     }
     if (log != nullptr)
-        std::fprintf(log, "strata: the program that started the engine runs at a low disk priority, which the engine inherits and "
+        std::fprintf(log, "slenderengine: the program that started the engine runs at a low disk priority, which the engine inherits and "
                           "which makes model reads several times slower; the engine's disk priority is back to normal (#4733)\n");
     return (int) now;
 #else

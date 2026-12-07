@@ -58,7 +58,7 @@ std::vector<int32_t> parse_ids(const std::string& s) {
 int run_bench(ModelBackend& be, int bench_pp, int bench_tg) {
     NoopSink sink;
     Session* s = be.session(0);
-    if (!s) { std::fprintf(stderr, "strata-q36: the backend has no session\n"); return 1; }
+    if (!s) { std::fprintf(stderr, "slenderengine: the backend has no session\n"); return 1; }
     ProposalHooks* prop = be.proposals();
     const bool use_spec = prop != nullptr && prop->drafts() > 0;
     const int spec_drafts = use_spec ? prop->drafts() : 0;
@@ -113,7 +113,7 @@ int run_tokens(ModelBackend& be, std::string tokens, std::string force, std::str
                const std::vector<int32_t>& eos_ids, bool stop_on_eos) {
     const std::vector<int32_t> prompt = parse_ids(tokens), forced = parse_ids(force);
     if (prompt.empty()) {
-        std::fprintf(stderr, "strata-q36: --tokens, --serve or --bench-pp is required\n");
+        std::fprintf(stderr, "slenderengine: --tokens, --serve or --bench-pp is required\n");
         return 2;
     }
     if (!forced.empty()) {
@@ -125,13 +125,13 @@ int run_tokens(ModelBackend& be, std::string tokens, std::string force, std::str
     };
     FILE* ff = dump.empty() ? nullptr : std::fopen(dump.c_str(), "wb");
     Session* s = be.session(0);
-    if (!s) { std::fprintf(stderr, "strata-q36: the backend has no session\n"); if (ff) std::fclose(ff); return 1; }
+    if (!s) { std::fprintf(stderr, "slenderengine: the backend has no session\n"); if (ff) std::fclose(ff); return 1; }
     NoopSink sink;
     std::vector<float> lg((size_t) be.vocab());
     std::vector<int32_t> gen;
     const auto t0 = std::chrono::steady_clock::now();
     if (!s->prefill(prompt.data(), (int64_t) prompt.size(), sink)) {
-        std::fprintf(stderr, "strata-q36: the prompt read failed\n");
+        std::fprintf(stderr, "slenderengine: the prompt read failed\n");
         if (ff) std::fclose(ff);
         return 1;
     }
@@ -169,7 +169,7 @@ int run_tokens(ModelBackend& be, std::string tokens, std::string force, std::str
             } else {
                 const Row r{0, {nx, 0}, 1};
                 if (!s->step(&r, 1)) {
-                    std::fprintf(stderr, "strata-q36: the decode step failed\n");
+                    std::fprintf(stderr, "slenderengine: the decode step failed\n");
                     if (ff) std::fclose(ff);
                     return 1;
                 }
@@ -190,7 +190,7 @@ int run_tokens(ModelBackend& be, std::string tokens, std::string force, std::str
             const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : (int32_t) a;
             const Row r{0, {nx, 0}, 1};
             if (!s->step(&r, 1)) {
-                std::fprintf(stderr, "strata-q36: the decode step failed\n");
+                std::fprintf(stderr, "slenderengine: the decode step failed\n");
                 if (ff) std::fclose(ff);
                 return 1;
             }
@@ -200,7 +200,7 @@ int run_tokens(ModelBackend& be, std::string tokens, std::string force, std::str
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);
     std::printf("\n");
-    std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
+    std::fprintf(stderr, "slenderengine: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
                  prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), gen.size(), ms_since(t1),
                  gen.size() / (ms_since(t1) / 1000.0));
     be.print_profile();   // M2: nothing unless the backend was asked for its ledger

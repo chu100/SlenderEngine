@@ -90,6 +90,11 @@ public:
     /// error to report.
     virtual std::string load(const std::string& path, const std::vector<int32_t>& ids,
                              const std::vector<uint64_t>& keys) = 0;
+    /// Optional variant that may expand single image-placeholder tokens in `ids` to match the encoded image token counts.
+    virtual std::string load_expand(const std::string& path, std::vector<int32_t>& ids,
+                                    const std::vector<uint64_t>& keys) {
+        return load(path, ids, keys);
+    }
     /// The next prompt has no pictures.
     virtual void clear() = 0;
 };

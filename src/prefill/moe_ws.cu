@@ -147,7 +147,7 @@ void down(const Layer& L, void* stream) {
             const bool f = fast() == 1;
             if (f) {   // once per process: the switch is on and the WS path runs
                 static const bool said = [] {
-                    std::fprintf(stderr, "strata prefill: STRATA_WS_FAST=1: the weight-stationary IQ4_NL down's 32-token "
+                    std::fprintf(stderr, "slenderengine prefill: STRATA_WS_FAST=1: the weight-stationary IQ4_NL down's 32-token "
                                          "tier with switched token pairs and transposed dy (the same Dm bits)\n");
                     return true;
                 }();

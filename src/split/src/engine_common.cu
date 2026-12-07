@@ -334,29 +334,29 @@ void Engine::warm_graphs() {
     use_lane(0);
     reset();
     // the prompt path's buffers (and cuBLAS's) with a read of two chunks, every lane's rotary table
-    std::fprintf(stderr, "fnx: warm: prompt path (1100 tokens) ...\n");
+    std::fprintf(stderr, "slenderengine: warm: prompt path (1100 tokens) ...\n");
     prefill(std::vector<int>(1100, tok), tok);
-    std::fprintf(stderr, "fnx: warm: prompt path done\n");
+    std::fprintf(stderr, "slenderengine: warm: prompt path done\n");
     reset();
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");
         for (LaneDev& D : b->lanes)
             if (!D.mrope_buf) D.mrope_buf = dalloc<int>((size_t) max_ctx_ * 3);
     }
-    std::fprintf(stderr, "fnx: warm: verify windows ...\n");
+    std::fprintf(stderr, "slenderengine: warm: verify windows ...\n");
     for (int T = 1; T <= MAXT; ++T) {
         verify(std::vector<int>((size_t) T, tok));
         commit(1);
-        if (T == 1 || T == MAXT) std::fprintf(stderr, "fnx: warm: verify %d rows done\n", T);
+        if (T == 1 || T == MAXT) std::fprintf(stderr, "slenderengine: warm: verify %d rows done\n", T);
     }
     if (mtp_)
         for (int T = 1; T <= MAXT; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
 #if FNX_DF2
     if (df2_) {
         std::string err;
-        std::fprintf(stderr, "fnx: warm: dflash2 graphs ...\n");
+        std::fprintf(stderr, "slenderengine: warm: dflash2 graphs ...\n");
         if (!df2_->prepare(err)) throw std::runtime_error("warm_graphs: dflash2 prepare: " + err);
-        std::fprintf(stderr, "fnx: warm: dflash2 graphs done\n");
+        std::fprintf(stderr, "slenderengine: warm: dflash2 graphs done\n");
     }
 #endif
     for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
@@ -369,7 +369,7 @@ void Engine::warm_graphs() {
         const auto t0 = std::chrono::steady_clock::now();
         unsigned long n_cap = 0;
         double ms_cap = 0.0;
-        std::fprintf(stderr, "fnx: warm: precapture of the uniform batched windows ...\n");
+        std::fprintf(stderr, "slenderengine: warm: precapture of the uniform batched windows ...\n");
         for (int n = 1; n <= (int) lanes.size(); ++n)
             for (int k = 1; n * k <= MAXT; ++k) {
                 if (n == 1 && k == 1) continue;   // the one-row window is step()'s, warmed above
@@ -381,7 +381,7 @@ void Engine::warm_graphs() {
         if (n_cap) warm_capture_ms = ms_cap / (double) n_cap;
         long total = 0;
         for (const auto& v : cb_[0]->batch_cache) total += (long) v.size();
-        std::fprintf(stderr, "fnx: warm: precapture done: %lu captures, %.1f ms each, %ld graphs held, %.1f s\n", n_cap, warm_capture_ms, total,
+        std::fprintf(stderr, "slenderengine: warm: precapture done: %lu captures, %.1f ms each, %ld graphs held, %.1f s\n", n_cap, warm_capture_ms, total,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     } else if (lanes.size() > 1 && batch_drafts() != BatchDrafts::off)
         for (int T = 2; T <= MAXT; ++T) {
@@ -1237,7 +1237,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         if (trace) {
             std::string t;
             for (size_t i = 0; i < lanes.size(); ++i) t += " " + std::to_string(lanes[i]) + ":" + std::to_string(counts[i]);
-            std::fprintf(stderr, "fnx: %s verify_rows T=%d lanes:rows%s (%.1f ms)\n", eager ? "eager" : "capture", T, t.c_str(),
+            std::fprintf(stderr, "slenderengine: %s verify_rows T=%d lanes:rows%s (%.1f ms)\n", eager ? "eager" : "capture", T, t.c_str(),
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count());
         }
     }
@@ -1260,20 +1260,20 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             rows_sum += (unsigned long) T;
             if (last_capture_ms > 0.0) ++ncap, cap_ms += last_capture_ms;
             if (nw % 200 == 0) {
-                std::fprintf(stderr, "fnx: batch stats: %lu windows, %lu captured (%.1f ms each), %.1f rows a window, %.2f ms a window since the first\n", nw,
+                std::fprintf(stderr, "slenderengine: batch stats: %lu windows, %lu captured (%.1f ms each), %.1f rows a window, %.2f ms a window since the first\n", nw,
                              ncap, ncap ? cap_ms / (double) ncap : 0.0, (double) rows_sum / (double) nw,
                              std::chrono::duration<double, std::milli>(now - t_first).count() / (double) nw);
-                std::fprintf(stderr, "fnx: captures since start (n, host ms): verify_rows %lu %.0f, draft %lu %.0f, window %lu %.0f, batch step %lu %.0f\n",
+                std::fprintf(stderr, "slenderengine: captures since start (n, host ms): verify_rows %lu %.0f, draft %lu %.0f, window %lu %.0f, batch step %lu %.0f\n",
                              cap_stat[0].n, cap_stat[0].ms, cap_stat[1].n, cap_stat[1].ms, cap_stat[2].n, cap_stat[2].ms, cap_stat[3].n,
                              cap_stat[3].ms);
-                std::fprintf(stderr, "fnx: verify_rows windows since start (n, mean host ms, mean gpu ms): held graph %lu %.1f %.1f, captured %lu %.1f %.1f, eager %lu %.1f %.1f\n",
+                std::fprintf(stderr, "slenderengine: verify_rows windows since start (n, mean host ms, mean gpu ms): held graph %lu %.1f %.1f, captured %lu %.1f %.1f, eager %lu %.1f %.1f\n",
                              win_stat[0].n, win_stat[0].ms / (double) std::max(1UL, win_stat[0].n), win_stat[0].gpu_ms / (double) std::max(1UL, win_stat[0].n),
                              win_stat[1].n, win_stat[1].ms / (double) std::max(1UL, win_stat[1].n), win_stat[1].gpu_ms / (double) std::max(1UL, win_stat[1].n),
                              win_stat[2].n, win_stat[2].ms / (double) std::max(1UL, win_stat[2].n), win_stat[2].gpu_ms / (double) std::max(1UL, win_stat[2].n));
                 {
                     const char* nm[3] = {"held graph", "captured", "eager"};
                     for (int kd = 0; kd < 3; ++kd) {
-                        std::string row = std::string("fnx: verify_rows host ms by rows, ") + nm[kd] + " (rows:count:ms):";
+                        std::string row = std::string("slenderengine: verify_rows host ms by rows, ") + nm[kd] + " (rows:count:ms):";
                         for (int k = 1; k <= MAXT; ++k)
                             if (win_stat_t[kd][k].n) {
                                 char buf[48];
@@ -1283,7 +1283,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
                         std::fprintf(stderr, "%s\n", row.c_str());
                     }
                 }
-                std::string tab = "fnx: batch stats by rows (rows:count:ms):";
+                std::string tab = "slenderengine: batch stats by rows (rows:count:ms):";
                 for (int k = 1; k <= MAXT; ++k)
                     if (cnt_t[k]) {
                         char buf[48];

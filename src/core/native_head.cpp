@@ -202,7 +202,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 host = hp;
                 weights = dp;
                 status = cudaSuccess;
-                std::fprintf(stderr, "strata generate: short of GPU memory: the output head (%llu MiB) stays in pinned host memory and is read over PCIe for every logits row: "
+                std::fprintf(stderr, "slenderengine: short of GPU memory: the output head (%llu MiB) stays in pinned host memory and is read over PCIe for every logits row: "
                                      "decode is slower%s", (unsigned long long) (bytes >> 20), "\n");
             } else {
                 if (hp) cudaFreeHost(hp);
@@ -229,7 +229,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
         }
         if (head_fast_load())
-            std::fprintf(stderr, "strata: native head: parse %.1f ms, upload %.1f ms (%.0f MiB)\n",
+            std::fprintf(stderr, "slenderengine: native head: parse %.1f ms, upload %.1f ms (%.0f MiB)\n",
                          std::chrono::duration<double, std::milli>(t1 - t0).count(),
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count(),
                          bytes / 1048576.0);
@@ -296,7 +296,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                                     bp_xq_ = xq;
                                     bp_vram_bytes_ = need;
                                     std::fprintf(stderr,
-                                                 "strata: native head: 2-stage exact Q8_0 bit-plane ready "
+                                                 "slenderengine: native head: 2-stage exact Q8_0 bit-plane ready "
                                                  "(N=%d, V=%d, %.1f MiB hi-plane, 76.5%% Stage-1 traffic)\n",
                                                  n_in_, n_out_, (double) hi_b / 1048576.0);
                                 } else {
@@ -317,7 +317,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                         (void) cudaGetLastError();
                         if (bp_env != nullptr && bp_env[0] == '1') {
                             std::fprintf(stderr,
-                                         "strata: native head: STRATA_Q80_BP_HEAD=1 skipped (%.0f MiB free, needs %.0f MiB + 512 MiB headroom)\n",
+                                         "slenderengine: native head: STRATA_Q80_BP_HEAD=1 skipped (%.0f MiB free, needs %.0f MiB + 512 MiB headroom)\n",
                                          have_free ? (double) free_b / 1048576.0 : 0.0, (double) need / 1048576.0);
                         }
                     }
@@ -488,7 +488,7 @@ bool NativeHead::room_reclaim(std::string& err) {
     ms_room_reclaim += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (room_verify()) {
         const uint64_t now = device_sum(weights_, bytes_);
-        std::fprintf(stderr, "strata: native head room: STRATA_DF2_ROOM_VERIFY: the reloaded head %s the head as loaded (%016llx)\n",
+        std::fprintf(stderr, "slenderengine: native head room: STRATA_DF2_ROOM_VERIFY: the reloaded head %s the head as loaded (%016llx)\n",
                      now == room_sum_ && now != 0 ? "matches" : "DOES NOT MATCH", (unsigned long long) now);
         if (now != room_sum_ || now == 0) { err = "native head room: the reloaded head differs from the one loaded"; return false; }
     }
@@ -573,7 +573,7 @@ bool NativeHead::enable_bitplane_inplace(std::string& err) {
     room_sum_ = 0;   // bytes in weights_ changed from raw Q8_0 to 4+2+2 bit-planes
     bp_vram_bytes_ = (uint64_t) sc_b + (uint64_t) xq_b;
     std::fprintf(stderr,
-                 "strata: native head: Q8_0 bit-plane repacked IN PLACE (N=%d, V=%d, 0 extra weight VRAM, %.1f MiB scratch)\n",
+                 "slenderengine: native head: Q8_0 bit-plane repacked IN PLACE (N=%d, V=%d, 0 extra weight VRAM, %.1f MiB scratch)\n",
                  n_in_, n_out_, (double) bp_vram_bytes_ / 1048576.0);
     return true;
 }
@@ -686,7 +686,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             if (have_free && (uint64_t) free_b > bytes_ + ((uint64_t) 512 << 20) &&
                 cudaMalloc(&d, bytes_) == cudaSuccess) {
                 if (cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) == cudaSuccess) {
-                    std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_VRAM=1: %llu MiB placed in VRAM "
+                    std::fprintf(stderr, "slenderengine: native embedding: STRATA_EMBED_VRAM=1: %llu MiB placed in VRAM "
                                          "(%llu MiB were free)\n",
                                  (unsigned long long) (bytes_ >> 20), (unsigned long long) (free_b >> 20));
                     dev_ = d;   // host_ stays null: the destructor frees dev_
@@ -698,7 +698,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 (void) cudaFree(d);
             }
             (void) cudaGetLastError();
-            std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_VRAM=1 not taken (%llu MiB free, the table "
+            std::fprintf(stderr, "slenderengine: native embedding: STRATA_EMBED_VRAM=1 not taken (%llu MiB free, the table "
                                  "needs %llu MiB plus 512 MiB): kept in mapped host memory\n",
                          (unsigned long long) (have_free ? free_b >> 20 : 0), (unsigned long long) (bytes_ >> 20));
         }
@@ -718,7 +718,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                       cudaGetErrorString(host_err) + ", nor place it in VRAM";
                 return false;
             }
-            std::fprintf(stderr, "strata: native embedding: cannot pin %llu MiB, kept in VRAM instead\n",
+            std::fprintf(stderr, "slenderengine: native embedding: cannot pin %llu MiB, kept in VRAM instead\n",
                          (unsigned long long) (bytes_ >> 20));
             dev_ = d;
         } else {
@@ -741,7 +741,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 }
                 cudaFreeHost(host_);   // the destructor frees dev_ when host_ is null
                 host_ = nullptr;
-                std::fprintf(stderr, "strata: native embedding: no device alias for the mapped table, kept in VRAM\n");
+                std::fprintf(stderr, "slenderengine: native embedding: no device alias for the mapped table, kept in VRAM\n");
             }
 #else
             if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) {

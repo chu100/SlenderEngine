@@ -3833,7 +3833,7 @@ int pick_ww(int64_t n, int n_expert, bool staged, bool wide, int kq, bool kqd_ge
             const char* cls = pk.why == Why::kS121 ? "s121" : pk.why == Why::kS120Small ? "s120 small"
                             : pk.why == Why::kStaged ? "staged" : pk.why == Why::kS86Wide ? "s86 wide"
                             : pk.why == Why::kS86Kq ? "s86 kq" : pk.why == Why::kS120Kq ? "s120 kq" : "s120";
-            std::fprintf(stderr, "strata: fused tile: rows %lld experts %d avg %.1f %s yes -> ww %d\n",
+            std::fprintf(stderr, "slenderengine: fused tile: rows %lld experts %d avg %.1f %s yes -> ww %d\n",
                          (long long) n, n_expert, avg, cls, pk.ww);
         }
     }

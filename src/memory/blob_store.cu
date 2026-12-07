@@ -162,13 +162,13 @@ bool arena(const std::string& model, const std::vector<Layer*>& layers, int64_t 
     const size_t total = kHeader + host;
     if (!header_matches(path, key, total)) {
         const auto t0 = Clock::now();
-        std::fprintf(stderr, "strata-q36: writing the expert blob cache %s (%.2f GiB, once per model file)...\n",
+        std::fprintf(stderr, "slenderengine: writing the expert blob cache %s (%.2f GiB, once per model file)...\n",
                      path.c_str(), (double) host / (1 << 30));
         if (!build(path, key, layers, ne, why)) return false;
-        std::fprintf(stderr, "strata-q36: expert blob cache written in %.1f s\n", ms_since(t0) / 1000.0);
+        std::fprintf(stderr, "slenderengine: expert blob cache written in %.1f s\n", ms_since(t0) / 1000.0);
     }
     if (!map(path, total, out, why)) return false;
-    std::fprintf(stderr, "strata-q36: experts mapped from %s (file-backed: cold pages can leave RAM and come back from "
+    std::fprintf(stderr, "slenderengine: experts mapped from %s (file-backed: cold pages can leave RAM and come back from "
                  "the SSD)\n", path.c_str());
     return true;
 }

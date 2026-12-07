@@ -891,7 +891,7 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
     cudaMemcpy(dense4_, host.data(), (size_t) total, cudaMemcpyHostToDevice);
     dense4_bytes_ = total;
     vram_ += total;
-    std::fprintf(stderr, "strata mtp: --mtp-q4: %zu projections as Q4_0 (%.1f MiB)\n", plan.size(), (double) total / 1048576.0);
+    std::fprintf(stderr, "slenderengine mtp: --mtp-q4: %zu projections as Q4_0 (%.1f MiB)\n", plan.size(), (double) total / 1048576.0);
     return true;
 #else
     (void) blob;
@@ -1004,7 +1004,7 @@ bool MtpDrafter::upload_dense(const std::vector<uint8_t>& blob, std::string& err
     cudaMemcpy(dense_, src_ptr, upload_bytes, cudaMemcpyHostToDevice);
     if (any_dropped) {
         tensors_ = std::move(kept);
-        std::fprintf(stderr, "strata mtp: dense weights compacted %.1f -> %.1f MiB (dropped %.1f MiB unused%s)\n",
+        std::fprintf(stderr, "slenderengine mtp: dense weights compacted %.1f -> %.1f MiB (dropped %.1f MiB unused%s)\n",
                      (double) blob.size() / 1048576.0, (double) upload_bytes / 1048576.0,
                      (double) ((int64_t) blob.size() - (int64_t) upload_bytes) / 1048576.0,
                      dense4_ != nullptr ? " Q8_0 decode projections/indexer" : " indexer/BF16 HC");
@@ -1015,7 +1015,7 @@ bool MtpDrafter::upload_dense(const std::vector<uint8_t>& blob, std::string& err
         for (const auto& t : tensors_)
             if (t.kind == "q8_0" && is_hc_weight_tensor(t.name)) { ++hc_q8_cnt; hc_q8_bytes += t.bytes; }
         if (hc_q8_cnt == 6) {
-            std::fprintf(stderr, "strata mtp: 3 hyper-connections in Q8_0 (%.1f MiB; gr_down_q8_v2/gr_up_q8_v2)\n",
+            std::fprintf(stderr, "slenderengine mtp: 3 hyper-connections in Q8_0 (%.1f MiB; gr_down_q8_v2/gr_up_q8_v2)\n",
                          (double) hc_q8_bytes / 1048576.0);
         }
     }
@@ -1493,7 +1493,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     return false;
                 }
                 const double qsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - qt0).count();
-                std::fprintf(stderr, "strata mtp: --mtp-q4: quantized %lld draft experts (%d/%d -> %s): "
+                std::fprintf(stderr, "slenderengine mtp: --mtp-q4: quantized %lld draft experts (%d/%d -> %s): "
                                      "%.1f MiB VRAM (was %.1f MiB) in %.2f s\n",
                              (long long) NE, gu_t, d_t, dst_label ? dst_label : "Q",
                              (double) bytes / 1048576.0, (double) ((uint64_t) NE * src_l.bytes) / 1048576.0, qsec);
@@ -1612,7 +1612,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 }
         vram_ += packed_bytes;
         if (packed > 0)
-            std::fprintf(stderr, "strata mtp: %d of %zu projections on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1, %.1f "
+            std::fprintf(stderr, "slenderengine mtp: %d of %zu projections on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1, %.1f "
                                  "MiB more VRAM)\n", packed, sizeof(kRequiredQ8) / sizeof(kRequiredQ8[0]),
                          (double) packed_bytes / 1048576.0);
     }
@@ -1634,7 +1634,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
     if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
         if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
-        std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
+        std::fprintf(stderr, "slenderengine mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
         cudaGetLastError();
         cudaFree(state_arena_);
         st_ = QsaState{};
@@ -1823,12 +1823,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     if (shared != nullptr) {
-        std::fprintf(stderr, "strata mtp: shared draft weights%s, %.1f MiB of private state and buffers\n",
+        std::fprintf(stderr, "slenderengine mtp: shared draft weights%s, %.1f MiB of private state and buffers\n",
                      owns_arena_ ? "" : " and scratch", (double) vram_ / 1048576.0);
     } else {
         const double dense_vram = (double) (dense_bytes_ + dense4_bytes_);
         const double dense_read = (double) read_dense_bytes;
-        std::fprintf(stderr, "strata mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
+        std::fprintf(stderr, "slenderengine mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
                      (double) vram_ / 1048576.0, (double) g.n_expert * blob_bytes_ / 1048576.0,
                      dense_vram / 1048576.0, files_s,
                      files_s > 0 ? ((double) g.n_expert * blob_bytes_ + dense_read) /
@@ -1918,12 +1918,12 @@ std::string MtpDrafter::resolve_vocab_file(bool log) const {
         for (const auto& c : cands) {
             if (regular_file_exists(c)) {
                 const std::string found = c.lexically_normal().string();
-                if (log) std::fprintf(stderr, "strata mtp: auto-discovered draft vocab %s\n", found.c_str());
+                if (log) std::fprintf(stderr, "slenderengine mtp: auto-discovered draft vocab %s\n", found.c_str());
                 return found;
             }
         }
         if (log)
-            std::fprintf(stderr, "strata mtp: WARNING: draft vocab '%s' (%s) not found; falling back to full head\n",
+            std::fprintf(stderr, "slenderengine mtp: WARNING: draft vocab '%s' (%s) not found; falling back to full head\n",
                          dvocab_path_.c_str(), fname);
         return {};
     }
@@ -1937,7 +1937,7 @@ std::string MtpDrafter::resolve_vocab_file(bool log) const {
             }
         }
         if (log)
-            std::fprintf(stderr, "strata mtp: WARNING: cannot open draft vocab '%s'; falling back to full head\n",
+            std::fprintf(stderr, "slenderengine mtp: WARNING: cannot open draft vocab '%s'; falling back to full head\n",
                          dvocab_path_.c_str());
         return {};
     }
@@ -1965,7 +1965,7 @@ std::string MtpDrafter::resolve_vocab_file(bool log) const {
         for (const auto& c : cands) {
             if (regular_file_exists(c)) {
                 const std::string found = c.lexically_normal().string();
-                if (log) std::fprintf(stderr, "strata mtp: auto-discovered draft vocab %s\n", found.c_str());
+                if (log) std::fprintf(stderr, "slenderengine mtp: auto-discovered draft vocab %s\n", found.c_str());
                 return found;
             }
         }
@@ -2195,7 +2195,7 @@ bool MtpDrafter::setup_coupled(std::string& err, const MtpDrafter* shared) {
     const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
     const size_t scratch = strata::kernels::coupled_draft_scratch_bytes((int) nv);
     if (scratch == 0) {
-        std::fprintf(stderr, "strata mtp: STRATA_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
+        std::fprintf(stderr, "slenderengine mtp: STRATA_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
                              "argmax drafts\n", (long long) nv);
         return true;
     }
@@ -2240,13 +2240,13 @@ bool MtpDrafter::setup_coupled(std::string& err, const MtpDrafter* shared) {
     }
     coupled_ok_ = true;
     if (spec_prob_env())
-        std::fprintf(stderr, "strata mtp: probabilistic draft acceptance on (STRATA_SPEC_PROB): sampled requests draft by "
+        std::fprintf(stderr, "slenderengine mtp: probabilistic draft acceptance on (STRATA_SPEC_PROB): sampled requests draft by "
                              "sampling the draft head's distribution over %lld tokens; %s\n", (long long) nv,
                      spec_gate_pick()
                          ? "pick gate: masked mu offers, min(1, p/mu) acceptance and (p-mu)+ rejection/NULL residuals"
                          : "top gate (compatibility): q offers, min(1, p/q) acceptance and (p-q)+ rejection residuals");
     else
-        std::fprintf(stderr, "strata mtp: coupled draft sampling on (STRATA_SPEC_COUPLED): sampled requests draft with the "
+        std::fprintf(stderr, "slenderengine mtp: coupled draft sampling on (STRATA_SPEC_COUPLED): sampled requests draft with the "
                              "target's chain and Philox draw over %lld tokens\n", (long long) nv);
     return true;
 }
@@ -2280,7 +2280,7 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
         std::snprintf(b, sizeof(b), " and %.0f MiB is free", (double) free_b / 1048576.0);
         free_s = b;
     }
-    std::fprintf(stderr, "strata mtp: the draft head over %lld tokens needs %.0f MiB of VRAM%s.\n",
+    std::fprintf(stderr, "slenderengine mtp: the draft head over %lld tokens needs %.0f MiB of VRAM%s.\n",
                  (long long) n_tokens, mib(n_tokens), free_s.c_str());
     struct Subset { const char* name; int64_t tokens; const char* what; };
     static const Subset smaller[] = {{"cyrillic", 58963, "English, code and the Cyrillic script"},
@@ -2294,13 +2294,13 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
             opts += b;
         }
     if (!opts.empty())
-        std::fprintf(stderr, "strata mtp: hint: a smaller draft vocabulary needs less VRAM: %s. Start once with it - "
+        std::fprintf(stderr, "slenderengine mtp: hint: a smaller draft vocabulary needs less VRAM: %s. Start once with it - "
                              "START-HERE.bat --draft-vocab en (Windows) or ./setup.sh --draft-vocab en - and the model "
                              "keeps it (\"draft_vocab\" in its strata-*.json config); or a smaller --context in "
                              "setup.\n",
                      opts.c_str());
     else
-        std::fprintf(stderr, "strata mtp: hint: this is already the smallest shipped draft vocabulary: a smaller "
+        std::fprintf(stderr, "slenderengine mtp: hint: this is already the smallest shipped draft vocabulary: a smaller "
                              "--context (or closing what else uses the GPU) leaves it room.\n");
 }
 }  // namespace
@@ -2423,7 +2423,7 @@ bool MtpDrafter::build_q4_head(const NativeHead* head, const std::vector<uint8_t
     dhead_plain_ = false;
     dhead_bytes_ = q4_bytes;
     vram_ += q4_bytes + raw.size();
-    std::fprintf(stderr, "strata mtp: --mtp-q4: %s head over %lld tokens as Q4_0 (%.1f MiB VRAM, was %.1f MiB)\n",
+    std::fprintf(stderr, "slenderengine mtp: --mtp-q4: %s head over %lld tokens as Q4_0 (%.1f MiB VRAM, was %.1f MiB)\n",
                  full_head ? "full" : "draft", (long long) n_dvocab_, (double) q4_bytes / 1048576.0,
                  (double) (n_dvocab_ * in_row) / 1048576.0);
     return true;
@@ -2491,12 +2491,12 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         const std::string vf = resolve_vocab_file(true);
         if (!vf.empty()) {
             if (!read_file(vf, raw)) {
-                std::fprintf(stderr, "strata mtp: WARNING: failed to read draft vocab '%s'; falling back to full head\n",
+                std::fprintf(stderr, "slenderengine mtp: WARNING: failed to read draft vocab '%s'; falling back to full head\n",
                              vf.c_str());
                 raw.clear();
             } else if (raw.size() < 4 || raw.size() % 4 != 0) {
                 std::fprintf(stderr,
-                             "strata mtp: WARNING: draft vocab '%s' has invalid size %zu bytes; falling back to full head\n",
+                             "slenderengine mtp: WARNING: draft vocab '%s' has invalid size %zu bytes; falling back to full head\n",
                              vf.c_str(), raw.size());
                 raw.clear();
             } else {
@@ -2514,7 +2514,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 }
                 if (bad_idx >= 0) {
                     std::fprintf(stderr,
-                                 "strata mtp: WARNING: draft vocab '%s' has out-of-bounds token id %d at index %lld "
+                                 "slenderengine mtp: WARNING: draft vocab '%s' has out-of-bounds token id %d at index %lld "
                                  "(n_vocab=%lld); rejecting draft vocab and falling back to full head\n",
                                  vf.c_str(), bad_id, (long long) bad_idx, (long long) n_vocab_);
                     raw.clear();
@@ -2578,7 +2578,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     dyn_flushed_ = 0;
                     built_screen = true;
                     std::fprintf(stderr,
-                                 "strata mtp: 2-bit mapped Q8_0 draft head over %lld base + %lld dynamic OOV tokens "
+                                 "slenderengine mtp: 2-bit mapped Q8_0 draft head over %lld base + %lld dynamic OOV tokens "
                                  "(%.1f MiB proxy, K=%d, zero head copy%s)\n",
                                  (long long) n_base, (long long) n_cap, (double) dscreen_bytes_ / 1048576.0,
                                  dscreen_k_, q4_head_ ? ", replaces --mtp-q4 head" : "");
@@ -2592,7 +2592,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 if (dyn_ids_dev_) { cudaFree(dyn_ids_dev_); dyn_ids_dev_ = nullptr; }
                 dvocab_host_.clear();
                 owns_dscreen_scr_ = false;
-                std::fprintf(stderr, "strata mtp: 2-bit mapped draft head unavailable; falling back to gathered draft head\n");
+                std::fprintf(stderr, "slenderengine mtp: 2-bit mapped draft head unavailable; falling back to gathered draft head\n");
             }
         }
 #endif
@@ -2686,10 +2686,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 dyn_pending_.clear();
                 dyn_flushed_ = 0;
                 if (n_cap > 0) {
-                    std::fprintf(stderr, "strata mtp: draft head over %lld base + %lld dynamic OOV tokens (%.1f MiB)\n",
+                    std::fprintf(stderr, "slenderengine mtp: draft head over %lld base + %lld dynamic OOV tokens (%.1f MiB)\n",
                                  (long long) n_base, (long long) n_cap, (double) dhead_bytes_ / 1048576.0);
                 } else {
-                    std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
+                    std::fprintf(stderr, "slenderengine mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
                                  (double) dhead_bytes_ / 1048576.0);
                 }
                 dhead_type_ = head->type();
@@ -2706,7 +2706,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                                                                     "MTP draft head"))
                 {
                     dhead_plain_ = false;
-                    std::fprintf(stderr, "strata mtp: the draft head on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1)\n");
+                    std::fprintf(stderr, "slenderengine mtp: the draft head on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1)\n");
                 }
         }
     }
@@ -2843,7 +2843,7 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
     }
 #undef MTP_GET_NODES
 #undef MTP_NODE_TYPE
-    std::fprintf(stderr, "strata mtp: the %s graph has %zu nodes:", what, nn);
+    std::fprintf(stderr, "slenderengine mtp: the %s graph has %zu nodes:", what, nn);
     for (auto& k : kinds) std::fprintf(stderr, "\n %4d x %.110s", k.second, k.first.c_str());
     std::fprintf(stderr, "\n");
 #endif
@@ -3782,7 +3782,7 @@ bool MtpDrafter::capture_chain(int T, int steps, bool need_prob, std::string& er
         if (root_graph) cudaGraphDestroy(root_graph);
         const cudaError_t ce = cudaGetLastError();
         cond_graph_ok_ = false;
-        std::fprintf(stderr, "strata mtp: conditional chain graph unavailable (%s); falling back to unconditional chain\n",
+        std::fprintf(stderr, "slenderengine mtp: conditional chain graph unavailable (%s); falling back to unconditional chain\n",
                      ce != cudaSuccess ? cudaGetErrorString(ce) : "unsupported");
     }
 #endif
@@ -3915,7 +3915,7 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     // the records' pinned upload slots too (#1996's ring grows a slot at its first larger upload: a pinned free and
     // allocation, which take the driver's lock)
     if (!pf_ring_.reserve((size_t) (n * per_row) * sizeof(int32_t)))
-        std::fprintf(stderr, "strata mtp: the prompt records' pinned upload slots could not be reserved (they grow at "
+        std::fprintf(stderr, "slenderengine mtp: the prompt records' pinned upload slots could not be reserved (they grow at "
                              "first use)\n");
     if (pf_cap_ >= n * per_row) return true;
     if (pf_dev_) cudaFree(pf_dev_);

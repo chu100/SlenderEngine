@@ -122,9 +122,13 @@ public:
             while (std::getline(std::cin, l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 if (l == "STOP") { stop_.store(true); continue; }
-                std::lock_guard<std::mutex> lk(mu_);
-                lines_.push_back(l);
-                cv_.notify_one();
+                const bool quit = (l == "QUIT");
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    lines_.push_back(std::move(l));
+                    cv_.notify_one();
+                }
+                if (quit) return;
             }
             std::lock_guard<std::mutex> lk(mu_);
             eof_ = true;
@@ -147,6 +151,7 @@ public:
             }
             if (!have) { window(); continue; }
             if (line.empty()) continue;
+            if (line == "QUIT") return 0;
             if (line.rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(line.c_str() + 6);
                 if (b >= 0 && b < (int) slots_.size()) slots_[(size_t) b].stop = true;
@@ -284,7 +289,7 @@ private:
                 if (fin) {
                     std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
                     if (sl.offered > 0)
-                        std::fprintf(stderr, "strata batch: slot %d: %lld of %lld MTP proposals accepted\n", b, sl.accepted,
+                        std::fprintf(stderr, "slenderengine batch: slot %d: %lld of %lld MTP proposals accepted\n", b, sl.accepted,
                                      sl.offered);
                     sl.active = false;
                     --n_active_;
@@ -545,7 +550,7 @@ private:
             emb.assign(p, (size_t) (e - p));
             p = const_cast<char*>(e);
         }
-        const std::vector<int32_t> ids = strata::runtime::parse_ids(p);
+        std::vector<int32_t> ids = strata::runtime::parse_ids(p);
         if (max_new < 1 || ids.empty() || (geni && emb.empty())) {
             std::printf("ERR bad request: max_new or the ids\n");
             std::fflush(stdout);
@@ -577,8 +582,15 @@ private:
         Session& ss = *sess_[(size_t) s];
         if (geni) {
             if (PictureHooks* ph = ss.pictures()) {
-                const std::string ve = ph->load(emb, ids, img_keys);
+                const std::string ve = ph->load_expand(emb, ids, img_keys);
                 if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
+                if ((int64_t) ids.size() + max_new > capacity()) {
+                    ph->clear();
+                    std::printf("ERR prompt (%zu tokens) + max_new (%lld) exceeds the context (%lld)\n", ids.size(), max_new,
+                                (long long) capacity());
+                    std::fflush(stdout);
+                    return;
+                }
             }
         } else if (PictureHooks* ph = ss.pictures()) {
             ph->clear();
@@ -662,7 +674,7 @@ private:
             got = prefill(ss, ids.data() + reuse, fresh, sink);
         }
         if (from_ck)
-            std::fprintf(stderr, "strata serve: continued from the prompt checkpoint (%zu tokens)\n", reuse);
+            std::fprintf(stderr, "slenderengine serve: continued from the prompt checkpoint (%zu tokens)\n", reuse);
         ss.held().insert(ss.held().end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         // (the pictures a cancelled read cut in two cannot be continued: the next read starts over)
         if (cancelled) {
@@ -729,7 +741,7 @@ private:
             }
             std::printf("BADM %d %d\n", slot, cont ? 1 : 0);
             std::fflush(stdout);
-            std::fprintf(stderr, "strata batch: slot %d takes a prompt of %zu tokens = %zu reused + %lld read in %.0f ms (%.1f "
+            std::fprintf(stderr, "slenderengine batch: slot %d takes a prompt of %zu tokens = %zu reused + %lld read in %.0f ms (%.1f "
                          "tok/s)%s\n", slot, ids.size(), reuse, (long long) fresh, prompt_ms,
                          prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, cont ? "" : ", done at once");
             return;
@@ -850,19 +862,19 @@ private:
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
                     decode_ms, finish, accepted, offered, reuse, (long long) fresh);
         std::fflush(stdout);
-        std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
+        std::fprintf(stderr, "slenderengine serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
                      "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n", s, ids.size(), reuse,
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
                      decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish);
         if (proposals_ && proposals_->draft_pmin() > 0) {   // M6
             long long skipped = 0, total = 0;
             proposals_->draft_stats(skipped, total);
-            std::fprintf(stderr, "strata-q36: DRAFT_PMIN %.3f skipped %lld of %lld drafts\n",
+            std::fprintf(stderr, "slenderengine: DRAFT_PMIN %.3f skipped %lld of %lld drafts\n",
                          (double) proposals_->draft_pmin(), skipped, total);
             proposals_->reset_draft_stats();
         }
         if (host_timing && produced > 0)
-            std::fprintf(stderr, "strata-q36: host timing over %lld tokens (%lld sampled, %lld from device candidates), ms a token: "
+            std::fprintf(stderr, "slenderengine: host timing over %lld tokens (%lld sampled, %lld from device candidates), ms a token: "
                          "process %.3f, wait for the backend %.3f, logits copy %.3f, sample %.3f, emit %.3f; total decode %.3f\n",
                          produced, tm_n, tm_gpu, tm_proc / produced, tm_wait / produced, tm_copy / produced, tm_samp / produced,
                          tm_emit / produced, decode_ms / produced);

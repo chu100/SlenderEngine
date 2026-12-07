@@ -9,6 +9,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/direct_file.hpp"
+#include "strata/platform/test_temp.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -114,7 +115,7 @@ uint32_t gguf_type_id(const char* name) {
 
 // `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies)
 std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, uint64_t claimed_rows = 0) {
-    const std::string path = dir + "/ple_format_selftest.gguf";
+    const std::string path = dir + "/ple_format_selftest_" + strata::test_util::unique_tag() + ".gguf";
     std::ofstream out(path, std::ios::binary);
     if (!out) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return {}; }
     const auto le = [](auto value, int bytes) {
@@ -216,7 +217,8 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
             CHECK(bad == 0, "%s: %s: gather_batch differs in %zu rows", f.name, name, bad);
         }
     }
-    std::filesystem::remove(path);
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
 }
 
 /// A table whose header does not match the file is refused with a message, never read past its end (#865): one row
@@ -242,7 +244,8 @@ void bad_sizes_are_refused(const std::string& dir) {
                 CHECK(!err.empty(), "%s: refused without a message (%s)", f.name, c.what);
                 CHECK(!t.is_open(), "%s: left open after refusing (%s)", f.name, c.what);
             }
-            std::filesystem::remove(path);
+            std::error_code rm_ec;
+            std::filesystem::remove(path, rm_ec);
         }
     }
 }
@@ -465,7 +468,7 @@ void all_formats_round_trip(const std::string& dir) {
 // size run here is the correctness evidence for lifting ngram.cpp's "Q5_0 PLE requires --ple-io mmap" refusal.
 int selftest(const std::string& dir, uint32_t rb) {
     const uint32_t N = 500000;                          // 45 MB: large enough for thousands of distinct pages
-    const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + ".bin";
+    const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + "_" + strata::test_util::unique_tag() + ".bin";
     if (!make_table(path, N, rb)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
     std::mt19937 rng(7);
     for (bool thr : {false, true})
@@ -575,7 +578,8 @@ int selftest(const std::string& dir, uint32_t rb) {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         CHECK(rd.snapshot().keepalive_reads == 0, "keep-alive without the worker thread");
     }
-    std::filesystem::remove(path);
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
     std::printf("ple_reader selftest (row_bytes=%u): %s\n", rb, g_fail ? "FAILED" : "OK");
     return g_fail ? 1 : 0;
 }
@@ -650,8 +654,9 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
 }  // namespace
 
 int main(int argc, char** argv) {
+    try {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // (progress lines survive a crash)
-    std::string gguf, dir = std::filesystem::temp_directory_path().string(), tokens;
+    std::string gguf, dir = strata::test_util::temp_root().string(), tokens;
     int rows = 20000;
     uint32_t inflight = 64;
     bool direct_first = false;
@@ -712,4 +717,8 @@ int main(int argc, char** argv) {
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, sync_submit);
     std::fprintf(stderr, "nothing to do\n");
     return 2;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ple_reader_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

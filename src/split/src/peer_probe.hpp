@@ -59,13 +59,13 @@ inline std::vector<std::string> peer_report(const std::vector<PeerRate>& r, int 
     const auto fits = [&](int n) {
         if (n < 0 || n >= (int) sizeof line) throw std::logic_error("peer_report: a line past " + std::to_string(sizeof line) + " bytes");
     };
-    fits(std::snprintf(line, sizeof line, "fnx: kernel stores between the cards: %zu pairs, %.1f to %.1f GB/s (%zu KiB a pair)", r.size(), lo,
+    fits(std::snprintf(line, sizeof line, "slenderengine: kernel stores between the cards: %zu pairs, %.1f to %.1f GB/s (%zu KiB a pair)", r.size(), lo,
                        hi, PEER_PROBE_BYTES >> 10));
     std::vector<std::string> out{line};
     for (const PeerRate& p : r)
         if (peer_gbs(p.us) < PEER_SLOW_GBS) {
             fits(std::snprintf(line, sizeof line,
-                               "fnx: warning: card %d -> card %d stores at %.2f GB/s (%zu KiB in %.0f us), under %.0f GB/s: the "
+                               "slenderengine: warning: card %d -> card %d stores at %.2f GB/s (%zu KiB in %.0f us), under %.0f GB/s: the "
                                "engine runs, but every sum that crosses this link waits on it. Check the link "
                                "(nvidia-smi topo -p2p r; lspci -vv, LnkSta)",
                                p.from, p.to, peer_gbs(p.us), PEER_PROBE_BYTES >> 10, p.us, PEER_SLOW_GBS));

@@ -433,7 +433,7 @@ if(STRATA_BUILD_TESTS)
   # the hipBLASLt tuning header's architecture gate: RDNA4 siblings share solution IDs, RDNA3 siblings share
   # theirs, cross-family pairs and version mismatches stay rejected (synthetic tables: no model, no GPU)
   add_executable(tuning_header_arch_family_test tests/prefill/tuning_header_arch_family_test.cpp)
-  target_include_directories(tuning_header_arch_family_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+  target_include_directories(tuning_header_arch_family_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill" "${CMAKE_CURRENT_SOURCE_DIR}/include")
   add_test(NAME tuning_header_arch_family_test COMMAND tuning_header_arch_family_test)
 
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
@@ -1027,12 +1027,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
   # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
-  add_executable(strata-q36ref src/qwen35/q36ref.cu)
+  add_executable(strata-q36ref EXCLUDE_FROM_ALL src/qwen35/q36ref.cu)
   target_include_directories(strata-q36ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-q36ref PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   # MM2a: Gemma 4 26B-A4B's reference path (plain kernels, experts in VRAM + pinned host memory), checked against
   # llama.cpp by tools/gemma4/
-  add_executable(strata-g4ref src/gemma4/g4ref.cu)
+  add_executable(strata-g4ref EXCLUDE_FROM_ALL src/gemma4/g4ref.cu)
   target_include_directories(strata-g4ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-g4ref PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   # V1-Vision-Encoder: in-process 2-slot double-buffered layer-streaming CUDA Vision Encoder (Qwen4 + Gemma 4 mmproj,
@@ -1092,7 +1092,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                 src/models/gemma4/g4_bp_head.cu
                                 PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   endif()
-  add_executable(g4_run src/models/gemma4/g4_run.cpp)
+  add_executable(g4_run EXCLUDE_FROM_ALL src/models/gemma4/g4_run.cpp)
   target_include_directories(g4_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
                                             ${_strata_gpu_include_directories})
   target_link_libraries(g4_run PRIVATE strata_gemma4 ${_strata_gpu_runtime_target})
@@ -1257,6 +1257,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # MM2b-3 (G1a): src/models/backends.cpp names every family, so the manifest's library links each family's module.
   target_link_libraries(strata_qwen35 PRIVATE strata_runtime strata_memory strata_inkling2 strata_minicpm5 strata_gemma4
                                   strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
+    target_link_libraries(strata_qwen35 PRIVATE strata_vision)
+    target_compile_definitions(strata_qwen35 PRIVATE STRATA_Q36_HAVE_VISION=1)
+  endif()
   if(STRATA_NATIVE_EXPERTS)
     # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
     target_link_libraries(strata_qwen35 PRIVATE strata_kernels_cpu)
@@ -1265,7 +1269,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # translation units must see one layout, so the definition travels with the module.
     target_compile_definitions(strata_memory PRIVATE STRATA_Q36_CPU_POOL=1)
   endif()
-  add_executable(strata-q36 src/models/qwen36/q36_main.cpp)
+  add_executable(strata-q36 EXCLUDE_FROM_ALL src/models/qwen36/q36_main.cpp)
   strata_utf8_manifest(strata-q36)
   target_link_libraries(strata-q36 PRIVATE strata_qwen35 ${_strata_gpu_runtime_target})
   target_link_libraries(strata PRIVATE strata_qwen35)

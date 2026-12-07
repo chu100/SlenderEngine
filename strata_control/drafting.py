@@ -845,7 +845,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
 
 # --------------------------------------------------------------------------------------------------- what the engine said
 
-_ON = re.compile(r"DFlash2 drafter on\b|sfnx: DFlash2 on card 0\b")      # (the second line is the all-cards split engine's)
+_ON = re.compile(r"DFlash2 drafter on\b|(?:sfnx|slenderengine): DFlash2 on card 0\b")      # (the second line is the all-cards split engine's)
 
 
 def fallback_note(log_text: str) -> str:

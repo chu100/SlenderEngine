@@ -279,7 +279,7 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
 
 def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_dir: str | None, draft_vocab: str, context: int,
                  lanes: int = DEFAULT_LANES, vision: bool = False, cache_mib: int = CONVERSATION_CACHE_MIB, dflash2_pack: str | None = None,
-                 ple_gguf: str | None = None) -> dict:
+                 ple_gguf: str | None = None, mmproj: str | None = None, no_mmproj: bool = False) -> dict:
     """The run config for strata-split: `base` is the normal run config (its tokenizer, port, log, model name, GPUs and everything else
     stay), and it is kept whole under "split_fallback" so the server can start the normal layer split if this engine refuses."""
     if not decision.use_split:
@@ -293,7 +293,11 @@ def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_d
                    "--spec", "6", "--lookup", "15", "--conversation-cache-mib", str(cache_mib), "--batch", str(min(MAX_LANES, max(lanes, 1)))]
     if ple_gguf:
         cfg["args"].extend(["--ple-gguf", ple_gguf])
-    if vision:
+    if no_mmproj:
+        cfg["args"].append("--no-mmproj")
+    elif mmproj:
+        cfg["args"].extend(["--mmproj", mmproj])
+    elif vision:
         cfg["args"].append("--vision")
     # every expert in the cards' memory, no expert cache, no arena: the engine reads these two at start
     cfg["env"] = {**(base.get("env") or {}), "FNX_ARENA": "0", "FNX_EXPERT_RAM_GIB": "off"}
@@ -592,8 +596,11 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     if not vocab:
         return Decision(False, ["draft_vocab_en.bin is missing"], d.cards)
     lanes = int(cfg.get("parallel") or _flag(args, "--batch") or (AMD_DEFAULT_LANES if amd else DEFAULT_LANES))
+    mmproj = cfg.get("mmproj") or _flag(args, "--mmproj")
+    no_mmproj = bool(cfg.get("no_mmproj")) or "--no-mmproj" in args or "--no-vision" in args
     new = split_config(cfg, d, exe=exe, native=native, mtp_dir=mtp, draft_vocab=vocab, context=context, lanes=lanes,
-                       vision=bool(cfg.get("vision")) or "--vision" in args, dflash2_pack=df2_pack, ple_gguf=ple_gguf)
+                       vision=bool(cfg.get("vision")) or "--vision" in args, dflash2_pack=df2_pack, ple_gguf=ple_gguf,
+                       mmproj=str(mmproj) if mmproj else None, no_mmproj=no_mmproj)
     cfg.clear()
     cfg.update(new)
     return d
@@ -638,11 +645,12 @@ def exe_finder(cfg: dict):
             real = EC.expand(exe, cfg, full=False) if EC.is_reference(exe) else exe
         except Exception:                                    # noqa: BLE001 - no engine to look beside: no split
             return None
-        prefix = "strata-split-qwen4" if model == "qwen4" else "strata-split"
-        for name in ((f"{prefix}-{n}-{arch}", f"{prefix}-{n}-amd") if arch else ((f"{prefix}-{n}-sm{cc}",) if cc else ()) + (f"{prefix}-{n}",)):
-            p = pathlib.Path(str(real)).parent / name
-            if p.is_file():
-                return str(p)
+        prefixes = ("slenderengine-split-qwen4", "strata-split-qwen4") if model == "qwen4" else ("slenderengine-split", "strata-split")
+        for prefix in prefixes:
+            for name in ((f"{prefix}-{n}-{arch}", f"{prefix}-{n}-amd") if arch else ((f"{prefix}-{n}-sm{cc}",) if cc else ()) + (f"{prefix}-{n}",)):
+                p = pathlib.Path(str(real)).parent / name
+                if p.is_file():
+                    return str(p)
         return None
 
     return exe_for

@@ -50,6 +50,12 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #endif
+#if defined(STRATA_Q36_HAVE_VISION)
+#include "strata/vision/encoder_cuda.hpp"
+#include "strata/vision/encoder_region.hpp"
+#include "strata/vision/mmproj.hpp"
+#include "strata/vision/preprocess.hpp"
+#endif
 
 #include <cublas_v2.h>
 #if !defined(STRATA_USE_HIP)
@@ -78,6 +84,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -173,13 +180,13 @@ q36moe_run_fn q36_ggml_moe() {
         if (!path || !path[0]) return nullptr;
 #if defined(_WIN32)
         HMODULE h = LoadLibraryExA(path, nullptr, 0x00000008 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
-        if (!h) { std::fprintf(stderr, "strata-q36: STRATA_Q36_GGML_MOE: cannot load %s\n", path); std::exit(1); }
+        if (!h) { std::fprintf(stderr, "slenderengine: STRATA_Q36_GGML_MOE: cannot load %s\n", path); std::exit(1); }
         auto init = (int (*)(int)) (void*) GetProcAddress(h, "q36moe_init");
         auto run = (q36moe_run_fn) (void*) GetProcAddress(h, "q36moe_run");
         int dev = 0;
         cudaGetDevice(&dev);
-        if (!init || !run || init(dev) != 0) { std::fprintf(stderr, "strata-q36: STRATA_Q36_GGML_MOE: %s did not start\n", path); std::exit(1); }
-        std::fprintf(stderr, "strata-q36: STRATA_Q36_GGML_MOE: prompt experts on %s\n", path);
+        if (!init || !run || init(dev) != 0) { std::fprintf(stderr, "slenderengine: STRATA_Q36_GGML_MOE: %s did not start\n", path); std::exit(1); }
+        std::fprintf(stderr, "slenderengine: STRATA_Q36_GGML_MOE: prompt experts on %s\n", path);
         return run;
 #else
         return nullptr;
@@ -197,7 +204,7 @@ static void q36_fault_mark(const char* where) {   // STRATA_Q36_FAULTS=1: the pr
     PROCESS_MEMORY_COUNTERS pmc{};
     pmc.cb = sizeof(pmc);
     if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
-        std::fprintf(stderr, "strata-q36: faults %s: %lu, working set %.2f GiB\n", where, (unsigned long) pmc.PageFaultCount,
+        std::fprintf(stderr, "slenderengine: faults %s: %lu, working set %.2f GiB\n", where, (unsigned long) pmc.PageFaultCount,
                      pmc.WorkingSetSize / 1073741824.0);
 #else
     (void) where;
@@ -242,7 +249,7 @@ void q36_pin_worker(const char* who) {
 #endif
         if (lp >= 0 && lp < 64) {
             const unsigned long long old = SetThreadAffinityMask(GetCurrentThread(), 1ull << lp);
-            std::fprintf(stderr, "strata-q36: %s pinned to logical processor %d (%s)\n", who, lp, old ? "ok" : "failed");
+            std::fprintf(stderr, "slenderengine: %s pinned to logical processor %d (%s)\n", who, lp, old ? "ok" : "failed");
         }
     }
     if (const char* v = std::getenv("STRATA_Q36_HO_PRIO"); v && v[0] == '1') SetThreadPriority(GetCurrentThread(), 1);
@@ -3350,7 +3357,7 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
             for (int j = 0; j < 32; ++j) h[b * 32 + j] = d * (float) (int8_t) q[2 + j];
         }
     } else {
-        std::fprintf(stderr, "strata-q36: %s is %s, expected F32, BF16, F16 or Q8_0\n", t.name.c_str(), t.type_name());
+        std::fprintf(stderr, "slenderengine: %s is %s, expected F32, BF16, F16 or Q8_0\n", t.name.c_str(), t.type_name());
         std::exit(1);
     }
     float* d = nullptr;
@@ -3431,7 +3438,7 @@ bool load_gemma4(Model& m, std::string& err) {
     auto find = [&](const std::string& name, size_t& sh) -> const strata::TensorInfo* {
         const strata::TensorInfo* t = gm.find(name, &sh);
         if (!t) {
-            std::fprintf(stderr, "strata-q36: missing %s\n", name.c_str());
+            std::fprintf(stderr, "slenderengine: missing %s\n", name.c_str());
             std::exit(1);
         }
         return t;
@@ -3451,7 +3458,7 @@ bool load_gemma4(Model& m, std::string& err) {
         w.n_in = (int) t->shape[0];
         w.n_out = (int) t->shape[1];
         if (!K::native_mmvq_supported(w.type)) {
-            std::fprintf(stderr, "strata-q36: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
+            std::fprintf(stderr, "slenderengine: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
             std::exit(1);
         }
         const uint64_t nb = strata::tensor_payload_bytes(*t);
@@ -3535,7 +3542,7 @@ bool load_gemma4(Model& m, std::string& err) {
     }
     int n_swa = 0;
     for (const Layer& y : m.layers) n_swa += y.mix == Mix::GemmaSWA ? 1 : 0;
-    std::fprintf(stderr, "strata-q36: %s: Gemma 4, %lld layers (%d sliding, window %d; %lld global), %lld experts (top %lld), "
+    std::fprintf(stderr, "slenderengine: %s: Gemma 4, %lld layers (%d sliding, window %d; %lld global), %lld experts (top %lld), "
                  "%.2f GiB on the GPU in %.1f s (the routed experts are placed after the engine's buffers)\n", m.path.c_str(),
                  (long long) g.n_layers, n_swa, m.window, (long long) g.n_layers - n_swa, (long long) g.n_expert,
                  (long long) m.top_k, (double) bytes / (1 << 30), ms_since(t0) / 1000.0);
@@ -3578,7 +3585,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
         const strata::TensorInfo* t = gm.find(name, &s);
         if (!t) {
-            std::fprintf(stderr, "strata-q36: missing %s\n", name.c_str());
+            std::fprintf(stderr, "slenderengine: missing %s\n", name.c_str());
             std::exit(1);
         }
         return t;
@@ -3597,7 +3604,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         w.n_in = (int) t->shape[0];
         w.n_out = (int) t->shape[1];
         if (!K::native_mmvq_supported(w.type)) {
-            std::fprintf(stderr, "strata-q36: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
+            std::fprintf(stderr, "slenderengine: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
             std::exit(1);
         }
         const uint64_t nb = strata::tensor_payload_bytes(*t);
@@ -3717,7 +3724,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             if (cudaHostAlloc((void**) &hp, nb, cudaHostAllocMapped) == cudaSuccess &&
                 cudaHostGetDevicePointer((void**) &d, hp, 0) == cudaSuccess) {
                 std::memcpy(hp, gm.shard(s).tensor_data(*t), nb);
-                std::fprintf(stderr, "strata-q36: token embeddings in pinned host memory (%.2f GiB of VRAM left to the "
+                std::fprintf(stderr, "slenderengine: token embeddings in pinned host memory (%.2f GiB of VRAM left to the "
                              "experts)\n", (double) nb / (1 << 30));
             } else {
                 (void) cudaGetLastError();
@@ -3733,7 +3740,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         }
         m.embd = d;
     }
-    std::fprintf(stderr, "strata-q36: %s: %zu tensors (layout checked), %.2f GiB on the GPU in %.1f s (the routed "
+    std::fprintf(stderr, "slenderengine: %s: %zu tensors (layout checked), %.2f GiB on the GPU in %.1f s (the routed "
                  "experts are placed after the engine's buffers)\n", path.c_str(), checked, (double) bytes / (1 << 30),
                  ms_since(t0) / 1000.0);
     return true;
@@ -3853,6 +3860,10 @@ struct Engine {
     bool map_on = false;                // this forward's embeddings take picture rows
     std::vector<int32_t> img_map;       // the request's cell -> picture row (-1: text)
     int64_t img_prompt_cells = 0;       // the request's prompt length: cells below it use the table
+#if defined(STRATA_Q36_HAVE_VISION)
+    std::unique_ptr<strata::vision::CudaEncoder> vision_enc;   // staged in host RAM (0 MiB VRAM at rest)
+#endif
+    int vision_max_tokens = 4096;
 
     // ---- the hybrid mode (Model::hybrid): per state index (the layers, then the MTP block) the slot tables; a
     // batch of up to hybrid_t rows runs its VRAM-resident experts on the GPU and the others on the CPU pool, side by
@@ -4080,7 +4091,7 @@ struct Engine {
     void w0_print_reset(double ms_copy, double ms_samp) {
         if (w0_steps > 0) {
             const double n = (double) w0_steps;
-            std::fprintf(stderr, "strata-q36: W0 %lld speculative steps, %.2f drafts offered, %.2f accepted, first MTP call %.2f rows; "
+            std::fprintf(stderr, "slenderengine: W0 %lld speculative steps, %.2f drafts offered, %.2f accepted, first MTP call %.2f rows; "
                          "ms a step: tail of the last step %.3f, draft pass 0 %.3f, later draft passes %.3f, verify window %.3f, "
                          "draws %.3f (logits copy %.3f, sample %.3f), commit %.3f; sum %.3f\n", w0_steps, (double) w0_d / n,
                          (double) w0_acc / n, (double) w0_rows0 / n, w0_ms[0] / n, w0_ms[1] / n, w0_ms[2] / n, w0_ms[3] / n,
@@ -4093,7 +4104,7 @@ struct Engine {
             if (c.n + c.zero == 0) continue;
             const double n = (double) c.n, den = n * c.sxx - c.sx * c.sx;
             const double slope = den > 0 ? (n * c.sxy - c.sx * c.sy) / den : 0.0, icpt = n > 0 ? (c.sy - slope * c.sx) / n : 0.0;
-            std::fprintf(stderr, "strata-q36: W0 CPU experts (%s): %lld calls with misses, %lld with none; a call: %.2f jobs, "
+            std::fprintf(stderr, "slenderengine: W0 CPU experts (%s): %lld calls with misses, %lld with none; a call: %.2f jobs, "
                          "%.2f missed entries, %.1f us; fit %.1f us + %.1f us a job; us by jobs 1..8+:", nm[k], c.n, c.zero,
                          n > 0 ? c.sx / n : 0.0, n > 0 ? c.sm / n : 0.0, n > 0 ? 1000.0 * c.sy / n : 0.0, 1000.0 * icpt, 1000.0 * slope);
             for (int b = 1; b <= 8; ++b) std::fprintf(stderr, " %.0f(%lld)", c.bn[b] ? 1000.0 * c.bms[b] / c.bn[b] : 0.0, c.bn[b]);
@@ -4735,27 +4746,27 @@ struct Engine {
             if (const char* pv = std::getenv("STRATA_Q36_SP_PREFILL"); pv && pv[0] == '1') {
                 sp_pf = true;
                 if (const char* f = std::getenv("STRATA_Q36_SP_PF_FRAC")) sp_pf_frac = std::max(0.05f, std::min(1.0f, (float) std::atof(f)));
-                std::fprintf(stderr, "strata-q36: STRATA_Q36_SP_PREFILL=1: prompt chunks past the window read the 4096 cells "
+                std::fprintf(stderr, "slenderengine: STRATA_Q36_SP_PREFILL=1: prompt chunks past the window read the 4096 cells "
                              "before them and %.0f%% of the other far pages (up to the FP16 block)\n", sp_pf_frac * 100.0);
             }
-            std::fprintf(stderr, "strata-q36: STRATA_Q36_SPARSE=1: decode past the window reads the recent %d cells and %.0f%% of the "
+            std::fprintf(stderr, "slenderengine: STRATA_Q36_SPARSE=1: decode past the window reads the recent %d cells and %.0f%% of the "
                          "other far pages (by estimated attention mass); compact cache %.0f MiB\n", sp_recent, sp_frac * 100.0,
                          (double) kv_bytes((size_t) g.n_head_kv * sp_cap * g.head_dim) * 2 / (1 << 20));
         }
         if (const char* rv = std::getenv("STRATA_Q36_KVR6"); rv && rv[0] == '1' && kvr_nseg > kvr_nwin) {
             if (kv_qb() != 32) {
-                std::fprintf(stderr, "strata-q36: STRATA_Q36_KVR6=1 needs STRATA_Q36_KV=q8_0\n");
+                std::fprintf(stderr, "slenderengine: STRATA_Q36_KVR6=1 needs STRATA_Q36_KV=q8_0\n");
                 std::exit(1);
             }
             r6_on = true;
             r6_sealed = kvr_nwin * KvRam::kSeg;
             CK(cudaMalloc(&r6_tmp, (size_t) kR6Batch * g.n_head_kv * 2 * std::max(kR6Bytes, kR6Tile * (256 + 16))));
-            std::fprintf(stderr, "strata-q36: STRATA_Q36_KVR6=1: far cells sealed into KVarN-6 records (208 of 272 bytes a "
+            std::fprintf(stderr, "slenderengine: STRATA_Q36_KVR6=1: far cells sealed into KVarN-6 records (208 of 272 bytes a "
                          "cell) as the context passes them\n");
         }
         size_t n_attn = 0;
         for (size_t li = 0; li < ns; ++li) n_attn += sess[0].kc[li] ? 1 : 0;
-        std::fprintf(stderr, "strata-q36: STRATA_Q36_KV_RAM=1: %d of %d cells in VRAM (%.2f GiB), the rest in pinned RAM as "
+        std::fprintf(stderr, "slenderengine: STRATA_Q36_KV_RAM=1: %d of %d cells in VRAM (%.2f GiB), the rest in pinned RAM as "
                      "the context reaches it (%.2f GiB at the full context)\n", kvr_nwin * KvRam::kSeg, ctx,
                      (double) kvr_nwin * kvr_segbytes * 2 * n_attn / (1 << 30),
                      (double) (kvr_nseg - kvr_nwin) * kvr_segbytes * 2 * n_attn / (1 << 30));
@@ -4852,7 +4863,7 @@ struct Engine {
                     void* dp = nullptr;
                     if (cudaHostAlloc(&hp, kvr_segbytes, cudaHostAllocMapped) != cudaSuccess ||
                         cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess) {
-                        std::fprintf(stderr, "strata-q36: STRATA_Q36_KV_RAM: no pinned host memory for cells %d+ (%.0f MiB)\n",
+                        std::fprintf(stderr, "slenderengine: STRATA_Q36_KV_RAM: no pinned host memory for cells %d+ (%.0f MiB)\n",
                                      s * KvRam::kSeg, (double) kvr_segbytes / (1 << 20));
                         std::exit(1);
                     }
@@ -4982,7 +4993,7 @@ struct Engine {
         CK(cudaMemGetInfo(&f0, &tot));
         alloc_set(big_set, big_T, dalloc(set_floats(big_T)));
         CK(cudaMemGetInfo(&f1, &tot));
-        std::fprintf(stderr, "strata-q36: prompt-chunk buffers %.2f GiB (VRAM free %.2f -> %.2f GiB)\n",
+        std::fprintf(stderr, "slenderengine: prompt-chunk buffers %.2f GiB (VRAM free %.2f -> %.2f GiB)\n",
                      (double) set_floats(big_T) * 4 / (1 << 30), (double) f0 / (1 << 30), (double) f1 / (1 << 30));
     }
     /// before a batch of T rows: the chunk-sized set above kSmallT rows (its extra slots given up first), else the small one
@@ -5006,11 +5017,11 @@ struct Engine {
         kvr_on = kv_ram().on;
         if (kvr_on) {
             if (!kvq8()) {
-                std::fprintf(stderr, "strata-q36: STRATA_Q36_KV_RAM=1 needs an 8-bit cache: STRATA_Q36_KV=q8_0 or int8\n");
+                std::fprintf(stderr, "slenderengine: STRATA_Q36_KV_RAM=1 needs an 8-bit cache: STRATA_Q36_KV=q8_0 or int8\n");
                 std::exit(1);
             }
             if (n_sess > 1) {
-                std::fprintf(stderr, "strata-q36: STRATA_Q36_KV_RAM=1 runs one session (no --batch / \"parallel\")\n");
+                std::fprintf(stderr, "slenderengine: STRATA_Q36_KV_RAM=1 runs one session (no --batch / \"parallel\")\n");
                 std::exit(1);
             }
             ctx = (ctx + KvRam::kSeg - 1) / KvRam::kSeg * KvRam::kSeg;   // whole segments
@@ -5051,7 +5062,7 @@ struct Engine {
         CK(cudaMalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
         x16 = dalloc_t<__half>(T * (size_t) max_in);
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, st) != CUBLAS_STATUS_SUCCESS) {
-            std::fprintf(stderr, "strata-q36: cuBLAS handle failed\n");
+            std::fprintf(stderr, "slenderengine: cuBLAS handle failed\n");
             std::exit(1);
         }
         if (model.arch == Model::Arch::Gemma4 && std::getenv("STRATA_Q36_ATT_MFLOATS") == nullptr)
@@ -5060,14 +5071,14 @@ struct Engine {
         sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
         if (fa2q8_on()) {   // STRATA_Q36_FA2_Q8: the prompt attention reads the 8-bit cache itself
-            std::fprintf(stderr, "strata-q36: STRATA_Q36_FA2_Q8=1: no FP16 copy of the cache (%.2f GiB left to the experts)\n",
+            std::fprintf(stderr, "slenderengine: STRATA_Q36_FA2_Q8=1: no FP16 copy of the cache (%.2f GiB left to the experts)\n",
                          2.0 * (double) g.n_head_kv * (double) ctx * (double) g.head_dim * 2.0 / (1 << 30));
         } else if (!kv16()) {   // the f32 / 8-bit cache's FP16 copy for the prompt GEMMs (an f16 cache is read in place)
             size_t cells = kvr_on ? (size_t) std::min(ctx, kv_ram().win) : (size_t) ctx;   // KV_RAM: one block
             if (fa2seg() > 0) {   // R5: one segment (KV_RAM: the window's room, for the blocked path)
                 cells = kvr_on ? std::max(cells, (size_t) std::min(ctx, fa2seg())) : (size_t) std::min(ctx, fa2seg());
                 fa2_sml = dalloc(T * g.n_head * 2);
-                std::fprintf(stderr, "strata-q36: STRATA_Q36_FA2_SEG=%d: the prompt attention in segments (FP16 copy %.2f GiB instead of %.2f)\n",
+                std::fprintf(stderr, "slenderengine: STRATA_Q36_FA2_SEG=%d: the prompt attention in segments (FP16 copy %.2f GiB instead of %.2f)\n",
                              fa2seg(), 4.0 * (double) g.n_head_kv * (double) cells * (double) g.head_dim / (1 << 30),
                              4.0 * (double) g.n_head_kv * (double) ctx * (double) g.head_dim / (1 << 30));
             }
@@ -5090,7 +5101,7 @@ struct Engine {
             lm_H = dalloc(cap * T * N);
             lm_tok = dalloc_t<int32_t>(cap * T);
             lm_pos = dalloc_t<int32_t>(cap);
-            std::fprintf(stderr, "strata-q36: STRATA_Q36_LM=1: prompts layer-major in super-chunks of %d x %zu tokens "
+            std::fprintf(stderr, "slenderengine: STRATA_Q36_LM=1: prompts layer-major in super-chunks of %d x %zu tokens "
                          "(%.2f GiB of VRAM)\n", lm_chunks, T, (double) lm_chunks * T * N * 8 / (1 << 30));
         }
         // (Gemma 4: the prompt experts on the native grouped kernels until MM2b-5 gives MMQ the GeGLU)
@@ -5116,7 +5127,7 @@ struct Engine {
             CK(cudaMalloc(&mq_hq, MMQ::q8_bytes(ne, g.n_ff)));
             // mq_gu / mq_h: in the buffer sets (alloc_set)
         }
-        std::fprintf(stderr, "strata-q36: prompt experts on %s\n", use_mmq ? "MMQ (int8)" : "the native grouped kernels");
+        std::fprintf(stderr, "slenderengine: prompt experts on %s\n", use_mmq ? "MMQ (int8)" : "the native grouped kernels");
         {
             std::string gerr;
             int64_t big = 0;
@@ -5130,7 +5141,7 @@ struct Engine {
                 big = std::max<int64_t>(big, (int64_t) m->eh_proj.n_in * m->eh_proj.n_out);
             }
             if (!gemm.init(st, big, gerr)) {
-                std::fprintf(stderr, "strata-q36: prompt GEMM: %s\n", gerr.c_str());
+                std::fprintf(stderr, "slenderengine: prompt GEMM: %s\n", gerr.c_str());
                 std::exit(1);
             }
         }
@@ -5190,11 +5201,11 @@ struct Engine {
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
             if (n_sess > 1)
-                std::fprintf(stderr, "strata-q36: %d sessions (--batch): %.2f GiB of VRAM each at a context of %d (%.2f GiB in "
+                std::fprintf(stderr, "slenderengine: %d sessions (--batch): %.2f GiB of VRAM each at a context of %d (%.2f GiB in "
                              "all), %.2f GiB free before them\n", n_sess, (double) per / (1 << 30), ctx,
                              (double) per * n_sess / (1 << 30), (double) fr0 / (1 << 30));
             if (n_sess > 1 && per * (size_t) n_sess + ((size_t) 1 << 30) > fr0) {
-                std::fprintf(stderr, "strata-q36: not enough VRAM for %d slots at a context of %d (%.2f GiB each, %.2f GiB "
+                std::fprintf(stderr, "slenderengine: not enough VRAM for %d slots at a context of %d (%.2f GiB each, %.2f GiB "
                              "free): use fewer slots (\"parallel\" / --batch) or a shorter --max-context\n", n_sess, ctx,
                              (double) per / (1 << 30), (double) fr0 / (1 << 30));
                 std::exit(1);
@@ -5205,12 +5216,12 @@ struct Engine {
         if (model.arch == Model::Arch::Gemma4) {
             size_t b = 0;
             for (const Layer& L : m->layers) b += kv_bytes(kv_layer_vals(L)) * 2;
-            std::fprintf(stderr, "strata-q36: KV cache %s, %.2f GiB per session at a context of %d (sliding layers: a ring "
+            std::fprintf(stderr, "slenderengine: KV cache %s, %.2f GiB per session at a context of %d (sliding layers: a ring "
                          "of %d cells)\n", kv_name(), (double) b / (1 << 30), ctx, m->window);
         } else {
             size_t n_attn = m->has_mtp ? 1 : 0;
             for (const Layer& L : m->layers) n_attn += L.attn ? 1 : 0;
-            std::fprintf(stderr, "strata-q36: KV cache %s%s, %.2f GiB per session at a context of %d\n", kv_name(),
+            std::fprintf(stderr, "slenderengine: KV cache %s%s, %.2f GiB per session at a context of %d\n", kv_name(),
                          kvq8() ? (kv_dot8() ? " (int8 dot scores)" : " (float scores)") : "",
                          (double) kv_bytes((size_t) g.n_head_kv * g.head_dim * ctx) * 2 * n_attn / (1 << 30), ctx);
         }
@@ -5267,7 +5278,7 @@ struct Engine {
                 CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
                 for (auto& row : split_pub)
                     for (auto& e : row) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-                std::fprintf(stderr, "strata-q36: STRATA_Q36_ROWS_SPLIT=1: batch windows as %d pipelined parts (%d stream%s)\n",
+                std::fprintf(stderr, "slenderengine: STRATA_Q36_ROWS_SPLIT=1: batch windows as %d pipelined parts (%d stream%s)\n",
                              split_parts(), split_streams(), split_streams() > 1 ? "s" : "");
             }
         }
@@ -5282,7 +5293,7 @@ struct Engine {
         CK(cudaDeviceSynchronize());   // every legacy-stream cudaMemset of the buffers above is done
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "strata-q36: context %d cells, prompt chunk %d%s, %.2f GiB of VRAM free\n", ctx, tmax,
+        std::fprintf(stderr, "slenderengine: context %d cells, prompt chunk %d%s, %.2f GiB of VRAM free\n", ctx, tmax,
                      m->has_mtp ? ", MTP block loaded" : "", (double) fr / (1 << 30));
     }
 
@@ -5342,7 +5353,7 @@ struct Engine {
         const float one = 1.0f, zero = 0.0f;
         if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &one, W, n_in, xin, n_in, &zero, out, n_out) !=
             CUBLAS_STATUS_SUCCESS) {
-            std::fprintf(stderr, "strata-q36: cublasSgemm failed\n");
+            std::fprintf(stderr, "slenderengine: cublasSgemm failed\n");
             std::exit(1);
         }
     }
@@ -5361,7 +5372,7 @@ struct Engine {
             if (!v) return 0;
             const std::string s(v);
             const int r = s == "noattn" ? 1 : s == "nomoe" ? 2 : s == "nomoecopy" ? 3 : s == "nocpu" ? 4 : s == "nodense" ? 5 : 0;
-            if (r) std::fprintf(stderr, "strata-q36: STRATA_Q36_ORACLE=%s: diagnostic run, the output is garbage (timing only)\n", v);
+            if (r) std::fprintf(stderr, "slenderengine: STRATA_Q36_ORACLE=%s: diagnostic run, the output is garbage (timing only)\n", v);
             return r;
         }();
         return o;
@@ -5949,7 +5960,7 @@ struct Engine {
             hipDeviceProp_t prop{};
             if (!f || rocblas_get_version_string(rver, sizeof rver) != rocblas_status_success ||
                 hipGetDeviceProperties(&prop, 0) != hipSuccess) {
-                std::fprintf(stderr, "strata-q36: STRATA_Q36_ATT_TUNING: cannot read %s; default kernels\n", path);
+                std::fprintf(stderr, "slenderengine: STRATA_Q36_ATT_TUNING: cannot read %s; default kernels\n", path);
                 return r;
             }
             std::string dev(prop.gcnArchName), line, arch, ver;
@@ -5962,7 +5973,7 @@ struct Engine {
                 if (!(in >> a)) continue;
                 if (!header) {
                     if (a != "STRATA_Q36_ATT_TUNING_V1" || !(in >> arch >> ver) || arch != dev || ver != rver) {
-                        std::fprintf(stderr, "strata-q36: STRATA_Q36_ATT_TUNING: %s was made for %s / rocBLAS %s, this is "
+                        std::fprintf(stderr, "slenderengine: STRATA_Q36_ATT_TUNING: %s was made for %s / rocBLAS %s, this is "
                                      "%s / %s; default kernels\n", path, arch.c_str(), ver.c_str(), dev.c_str(), rver);
                         return r;
                     }
@@ -5975,7 +5986,7 @@ struct Engine {
             for (auto& v : r.rows) std::sort(v.begin(), v.end());
             if (!header || rocblas_create_handle(&r.rb) != rocblas_status_success) return r;
             r.on = true;
-            std::fprintf(stderr, "strata-q36: attention GEMM table %s: %zu scores rows, %zu values rows\n", path,
+            std::fprintf(stderr, "slenderengine: attention GEMM table %s: %zu scores rows, %zu values rows\n", path,
                          r.rows[0].size(), r.rows[1].size());
             return r;
         }();
@@ -6015,7 +6026,7 @@ struct Engine {
         if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, P, &one, V, CUDA_R_16F, HD, 0, P16, CUDA_R_16F,
                                        ldp, (long long) nt * ldp, &zero, out, CUDA_R_16F, H * HD, HD, G, CUBLAS_COMPUTE_32F,
                                        CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
-            std::fprintf(stderr, "strata-q36: attention values GEMM failed\n");
+            std::fprintf(stderr, "slenderengine: attention values GEMM failed\n");
             std::exit(1);
         }
     }
@@ -6103,7 +6114,7 @@ struct Engine {
                                 CUDA_R_16F, HD, 0, q16 + ((size_t) t0 * H + kvh * G) * HD, CUDA_R_16F, H * HD, HD, &zero,
                                 att_p16 + (size_t) kvh * G * nt * ldp, CUDA_R_16F, ldp, (long long) nt * ldp, G,
                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
-                            std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
+                            std::fprintf(stderr, "slenderengine: attention scores GEMM failed\n");
                             std::exit(1);
                         }
                     }
@@ -6140,7 +6151,7 @@ struct Engine {
                     if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, Pb, nt, HD, &one, Kh, CUDA_R_16F, HD, 0, Qh,
                                                    CUDA_R_16F, H * HD, HD, &zero, Sh, CUDA_R_32F, ldp, (long long) nt * ldp, G,
                                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
-                        std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
+                        std::fprintf(stderr, "slenderengine: attention scores GEMM failed\n");
                         std::exit(1);
                     }
                 }
@@ -6154,7 +6165,7 @@ struct Engine {
                     if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, Pb, &one, Vh, CUDA_R_16F, HD, 0, Sh,
                                                    CUDA_R_16F, ldp, (long long) nt * ldp, &zero, Oh, CUDA_R_32F, H * HD, HD, G,
                                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
-                        std::fprintf(stderr, "strata-q36: attention values GEMM failed\n");
+                        std::fprintf(stderr, "slenderengine: attention values GEMM failed\n");
                         std::exit(1);
                     }
                 }
@@ -6387,7 +6398,7 @@ struct Engine {
                                 CUDA_R_16F, HD, 0, q16 + ((size_t) t0 * H + kvh * G) * HD, CUDA_R_16F, H * HD, HD, &zero,
                                 att_p16 + (size_t) kvh * G * nt * ldp, CUDA_R_16F, ldp, (long long) nt * ldp, G,
                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
-                            std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
+                            std::fprintf(stderr, "slenderengine: attention scores GEMM failed\n");
                             std::exit(1);
                         }
                     }
@@ -6414,7 +6425,7 @@ struct Engine {
                                                    0, Qh, CUDA_R_16F, H * HD, HD, &zero, Sh, CUDA_R_32F, ldp,
                                                    (long long) nt * ldp, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
                         CUBLAS_STATUS_SUCCESS) {
-                        std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
+                        std::fprintf(stderr, "slenderengine: attention scores GEMM failed\n");
                         std::exit(1);
                     }
                 }
@@ -6428,7 +6439,7 @@ struct Engine {
                                                    0, Sh, CUDA_R_16F, ldp, (long long) nt * ldp, &zero, Oh, CUDA_R_32F,
                                                    H * HD, HD, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
                         CUBLAS_STATUS_SUCCESS) {
-                        std::fprintf(stderr, "strata-q36: attention values GEMM failed\n");
+                        std::fprintf(stderr, "slenderengine: attention values GEMM failed\n");
                         std::exit(1);
                     }
                 }
@@ -6635,7 +6646,7 @@ struct Engine {
                 Q36MoeArgs ga{1, L.L.gu_type, L.L.d_type, wbase, wbase + L.L.down_off, 0, 0, L.stride, ne, N, FF, Kp,
                               (int64_t) T, h, ids, mq_gu, mq_h, eparts};
                 CK(cudaStreamSynchronize(st));
-                if (gm(&ga) != 0) { std::fprintf(stderr, "strata-q36: STRATA_Q36_GGML_MOE: the expert product failed\n"); std::exit(1); }
+                if (gm(&ga) != 0) { std::fprintf(stderr, "slenderengine: STRATA_Q36_GGML_MOE: the expert product failed\n"); std::exit(1); }
                 pmark("moe: experts (ggml MUL_MAT_ID)");
                 if (lhy(li) && (!lm_active || lm_last)) stream_done();
                 prow = nullptr;
@@ -7341,7 +7352,7 @@ struct Engine {
     }
     const uint8_t* stream_take(int li) {
         if (stream_pos >= (int) stream_seq.size() || stream_seq[(size_t) stream_pos] != li) {
-            std::fprintf(stderr, "strata-q36: the expert stream is out of step (layer %d)\n", li);
+            std::fprintf(stderr, "slenderengine: the expert stream is out of step (layer %d)\n", li);
             std::exit(1);
         }
         const int b = stream_pos % 2;
@@ -8731,7 +8742,7 @@ struct Engine {
         hy_wait_ms = fwd_small_ms = 0;
         fwd_small_n = 0;
         reset();
-        std::fprintf(stderr, "strata-q36: warmed up in %.1f s (one prompt chunk, a decode step%s)\n",
+        std::fprintf(stderr, "slenderengine: warmed up in %.1f s (one prompt chunk, a decode step%s)\n",
                      ms_since(t0) / 1000.0, mtp_d > 0 ? ", a speculative step" : "");
     }
 
@@ -8835,7 +8846,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         m.packed.clear();
         E.reset_graphs();
         CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "strata-q36: the packed Q8_0 decode copies (%.2f GiB) given back so that every routed "
+        std::fprintf(stderr, "slenderengine: the packed Q8_0 decode copies (%.2f GiB) given back so that every routed "
                      "expert fits in VRAM (STRATA_Q36_KEEP_PACKED=1 keeps them and runs the hybrid mode)\n",
                      (double) packed_bytes / (1 << 30));
     }
@@ -8859,7 +8870,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             CK(cudaMemGetInfo(&fr, &tot));
             budget2 = fr > small_reserve ? fr - small_reserve : 0;
             mtp_only = total_main + ((size_t) 64 << 20) <= budget2;
-            std::fprintf(stderr, "strata-q36: the experts nearly fit: the attention scores buffer at 64 MB and the VRAM "
+            std::fprintf(stderr, "slenderengine: the experts nearly fit: the attention scores buffer at 64 MB and the VRAM "
                          "reserve at 256 MiB (instead of 768) so that every main layer's experts fit; a driver or "
                          "another program needing more VRAM later can make it fail - --expert-vram GiB sets the experts' "
                          "budget instead\n");
@@ -8900,7 +8911,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             }
             L->n_slots = (int) ne;
         }
-        std::fprintf(stderr, "strata-q36: every routed expert in VRAM (%.2f GiB) in %.1f s\n", (double) total / (1 << 30),
+        std::fprintf(stderr, "slenderengine: every routed expert in VRAM (%.2f GiB) in %.1f s\n", (double) total / (1 << 30),
                      ms_since(t0) / 1000.0);
         return true;
     }
@@ -8992,7 +9003,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             arena = const_cast<uint8_t*>(bm.base);   // never written below: `mapped` skips the fill
             mapped = true;
         } else {
-            std::fprintf(stderr, "strata-q36: no expert blob cache (%s): a private copy in RAM\n", why.c_str());
+            std::fprintf(stderr, "slenderengine: no expert blob cache (%s): a private copy in RAM\n", why.c_str());
             arena = (uint8_t*) std::malloc(host);
         }
         if (!arena) {
@@ -9017,7 +9028,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             }
             std::fclose(f);
         }
-        std::fprintf(stderr, "strata-q36: STRATA_Q36_SLOT_LOAD %s: %s\n", lv,
+        std::fprintf(stderr, "slenderengine: STRATA_Q36_SLOT_LOAD %s: %s\n", lv,
                      E.slot_seed.empty() ? "not read (missing or another layout): slots as usual" : "first slots from the saved counts");
     }
     for (size_t li = 0; li < all.size(); ++li) {
@@ -9087,7 +9098,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // V-TIER (Q36-V, STRATA_Q36_TIER_GIB=<GiB>): pinned copies of the non-resident experts up to the budget; see Engine::tier_on
     if (const char* gv = std::getenv("STRATA_Q36_TIER_GIB"); gv && std::atof(gv) > 0) {
         if (!mapped) {
-            std::fprintf(stderr, "strata-q36: STRATA_Q36_TIER_GIB needs the file-mapped blob cache (the experts are %s): off\n",
+            std::fprintf(stderr, "slenderengine: STRATA_Q36_TIER_GIB needs the file-mapped blob cache (the experts are %s): off\n",
                          pinned ? "pinned" : "a private copy");
         } else {
             const auto tt0 = Clock::now();
@@ -9159,7 +9170,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                 E.tw.thr = std::thread([pe] { pe->tier_loop(); });
             }
             q36_fault_mark("after the tier fill");
-            std::fprintf(stderr, "strata-q36: STRATA_Q36_TIER_GIB=%s: %d of up to %d non-resident experts a layer in pinned memory "
+            std::fprintf(stderr, "slenderengine: STRATA_Q36_TIER_GIB=%s: %d of up to %d non-resident experts a layer in pinned memory "
                          "(%.2f GiB, %d layers%s), %zu filled in %.1f s\n", gv, K, max_non, got / 1073741824.0, layers,
                          layers_short ? ", some layers without: pinning failed" : "", fill.size(), ms_since(tt0) / 1000.0);
         }
@@ -9168,7 +9179,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // uploads above) leave the working set; see Engine::trim_on
     if (const char* tv = std::getenv("STRATA_Q36_TRIM"); tv && (tv[0] == '1' || tv[0] == '2')) {
         if (!mapped) {
-            std::fprintf(stderr, "strata-q36: STRATA_Q36_TRIM=1 needs the file-mapped blob cache (the experts are %s): off\n",
+            std::fprintf(stderr, "slenderengine: STRATA_Q36_TRIM=1 needs the file-mapped blob cache (the experts are %s): off\n",
                          pinned ? "pinned" : "a private copy");
         } else {
             E.trim_on = true;
@@ -9186,7 +9197,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                     bytes += L.L.bytes;
                 }
             }
-            std::fprintf(stderr, "strata-q36: STRATA_Q36_TRIM=%d: %zu resident experts' host copies out of the working set "
+            std::fprintf(stderr, "slenderengine: STRATA_Q36_TRIM=%d: %zu resident experts' host copies out of the working set "
                          "(%.2f GiB); %s\n", E.trim_mode, n, bytes / 1073741824.0,
                          E.trim_mode == 1 ? "prompts stream them from their slots, decode swaps trimmed"
                                           : "again after each streamed prompt, decode swaps left alone");
@@ -9233,9 +9244,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                 q36_pin_worker("the handoff worker");
                 pe->ho_worker_loop();
             });
-            std::fprintf(stderr, "strata-q36: STRATA_Q36_HO_THREAD=1: the CPU experts on a host thread of their own\n");
+            std::fprintf(stderr, "slenderengine: STRATA_Q36_HO_THREAD=1: the CPU experts on a host thread of their own\n");
         }
-        std::fprintf(stderr, "strata-q36: STRATA_Q36_HANDOFF=1: small forwards enqueued whole, each hybrid layer's GPU part "
+        std::fprintf(stderr, "slenderengine: STRATA_Q36_HANDOFF=1: small forwards enqueued whole, each hybrid layer's GPU part "
                      "waits for its CPU rows in mapped memory (%.1f MiB)\n", (double) (ns * R * Kp * (N + 1) * 4) / (1 << 20));
     }
     if (const char* gv = std::getenv("STRATA_Q36_HO_GRAPH"); gv && gv[0] == '1' && E.ho && graph_flag) {   // (KV_RAM: graphs only while the context is inside the window)
@@ -9243,7 +9254,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         CK(cudaMemcpy(E.ho_ep_d, &E.ho_ep, 4, cudaMemcpyHostToDevice));
         E.ho_graph = true;
         E.use_graph = true;
-        std::fprintf(stderr, "strata-q36: STRATA_Q36_HO_GRAPH=1: the hybrid decode step as a CUDA graph\n");
+        std::fprintf(stderr, "slenderengine: STRATA_Q36_HO_GRAPH=1: the hybrid decode step as a CUDA graph\n");
     }
     if (const char* rv = std::getenv("STRATA_Q36_REBAL_ASYNC"); rv && rv[0] == '1') {
         if (const char* lv = std::getenv("STRATA_Q36_REBAL_LAG")) E.ra_lag = std::max(1, std::atoi(lv));
@@ -9252,7 +9263,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         Engine* pe = &E;
         E.ra_on = true;
         E.ra.thr = std::thread([pe] { pe->ra_loop(); });
-        std::fprintf(stderr, "strata-q36: STRATA_Q36_REBAL_ASYNC=1: decode rebalance copies on their own thread and stream, "
+        std::fprintf(stderr, "slenderengine: STRATA_Q36_REBAL_ASYNC=1: decode rebalance copies on their own thread and stream, "
                      "the incoming experts used %d tokens later\n", E.ra_lag);
     }
     E.host_pinned = pinned;
@@ -9267,7 +9278,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             const char* sv = std::getenv("STRATA_Q36_RING_STREAMS");
             const int nstr = sv ? std::max(1, std::atoi(sv)) : 1;   // two streams measured slower (pp4096 467 vs 515)
             E.streamer = std::make_unique<ExpertStreamer>(E.cst, mib << 20, 6, thr, nstr);
-            std::fprintf(stderr, "strata-q36: prompt expert stream through a pinned ring (6 x %zu MiB, %d copy threads)\n",
+            std::fprintf(stderr, "slenderengine: prompt expert stream through a pinned ring (6 x %zu MiB, %d copy threads)\n",
                          mib, thr);
         }
         for (int b = 0; b < 2; ++b) {
@@ -9325,13 +9336,13 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                 placed += got;
                 layers_with += got > 0;
             }
-            std::fprintf(stderr, "strata-q36: %d extra decode slots in the staging buffers%s (%d per layer on %d layers), "
+            std::fprintf(stderr, "slenderengine: %d extra decode slots in the staging buffers%s (%d per layer on %d layers), "
                          "dropped while a prompt streams\n", placed, nreg > 2 ? " and the prompt-chunk buffers" : "", per,
                          layers_with);
         }
     }
     E.pool = std::make_unique<C::ExpertPool>(threads);
-    if (std::getenv("STRATA_Q36_POOL_INFO")) std::fprintf(stderr, "strata-q36: %s\n", E.pool->placement_line().c_str());
+    if (std::getenv("STRATA_Q36_POOL_INFO")) std::fprintf(stderr, "slenderengine: %s\n", E.pool->placement_line().c_str());
     CK(cudaDeviceSynchronize());
     if (split) {
         size_t vram = 0;
@@ -9341,16 +9352,16 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                 vram += all[li]->stride * (size_t) ne + kMmqTail;
                 ++nf;
             }
-        std::fprintf(stderr, "strata-q36: Gemma 4 layer split: the experts of %d layers in VRAM (%.2f GiB), of %d layers in %s "
+        std::fprintf(stderr, "slenderengine: Gemma 4 layer split: the experts of %d layers in VRAM (%.2f GiB), of %d layers in %s "
                      "host memory (%.2f GiB) on %d CPU threads; %.1f s\n", nf, (double) vram / (1 << 30), (int) all.size() - nf,
                      pinned ? "pinned" : mapped ? "file-mapped" : "pageable", (double) host / (1 << 30),
                      E.pool->workers() + (E.pool->host_works() ? 1 : 0), ms_since(t0) / 1000.0);
     } else if (mtp_only)
-        std::fprintf(stderr, "strata-q36: every main layer's routed experts in VRAM (%.2f GiB); the MTP block's: %d of "
+        std::fprintf(stderr, "slenderengine: every main layer's routed experts in VRAM (%.2f GiB); the MTP block's: %d of "
                      "%lld in VRAM, the rest on the CPU pool (its drafts only)\n", (double) total_main / (1 << 30), S,
                      (long long) ne);
     else
-    std::fprintf(stderr, "strata-q36: hybrid experts: %d of %lld per layer in VRAM (%.2f GiB), all %.2f GiB in %s host "
+    std::fprintf(stderr, "slenderengine: hybrid experts: %d of %lld per layer in VRAM (%.2f GiB), all %.2f GiB in %s host "
                  "memory, the rest of a batch of <= %d rows on %d CPU threads, bigger prompt chunks streamed (%.2f GiB "
                  "staging); %.1f s\n", S, (long long) ne, (double) S * per_slot / (1 << 30), (double) host / (1 << 30),
                  pinned ? "pinned" : mapped ? "file-mapped" : "pageable", E.hybrid_t, E.pool->workers() + (E.pool->host_works() ? 1 : 0),
@@ -9518,33 +9529,228 @@ struct ImgReq {
     int32_t delta = 0;               // the text after the prompt: rotary position = cell + delta
 };
 
-/// Reads a strata-vision file (one or more records: int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats, in prompt
-/// order) and lays the pictures over the prompt's <|image_pad|> runs.  Positions as mtmd's: text counts up by one; a
-/// picture's cells take (t, h, w) = (p, p + row, p + column) and the text after it continues at p + max(nx, ny).  "" or
-/// the error.  `keys`: the server's key for each picture (img_keys=), else the embeddings' hash.
-std::string build_images(const std::string& path, const std::vector<int32_t>& ids, int64_t n_embd,
-                         const std::vector<uint64_t>& keys, ImgReq& r) {
-    struct Img { int64_t n, nx, ny; size_t off; };
-    std::vector<Img> imgs;
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return "cannot open " + path;
-    std::string ve;
-    while (ve.empty()) {
-        int32_t hdr[5];
-        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-        if (got == 0) break;
-        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 || (int64_t) hdr[2] * hdr[3] != hdr[1] ||
-            hdr[4] != (int32_t) n_embd) {
-            ve = "bad embeddings file (expected strata-vision records of width " + std::to_string((long long) n_embd) + ")";
-            break;
-        }
-        const size_t off = r.rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
-        r.rows.resize(off + cnt);
-        if (std::fread(r.rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+std::vector<std::string> split_media_paths(const std::string& spec) {
+    std::vector<std::string> out;
+    if (spec.empty()) return out;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(spec, ec)) {
+        out.push_back(spec);
+        return out;
     }
-    std::fclose(f);
-    if (!ve.empty()) return ve;
+    const char sep = (spec.find('|') != std::string::npos) ? '|'
+                   : (spec.find(';') != std::string::npos) ? ';' : ',';
+    if (spec.find(sep) == std::string::npos) {
+        out.push_back(spec);
+        return out;
+    }
+    size_t p = 0;
+    while (p <= spec.size()) {
+        const size_t c = spec.find(sep, p);
+        std::string item = spec.substr(p, c == std::string::npos ? std::string::npos : c - p);
+        if (!item.empty()) out.push_back(std::move(item));
+        if (c == std::string::npos) break;
+        p = c + 1;
+    }
+    if (out.empty()) out.push_back(spec);
+    return out;
+}
+
+/// Reads either an SVE1 vision embeddings file (magic 0x31455653) or `|`-delimited raw image file(s) (encoded on
+/// demand via in-process CudaEncoder with 0 MiB VRAM at rest) and lays the pictures over the prompt's <|image_pad|>
+/// runs.  If `allow_expand_single_pad` is true and every <|image_pad|> run in `ids` has length 1, expands each single
+/// placeholder token in-place to match the image's token count.  Positions as mtmd's: text counts up by one; a
+/// picture's cells take (t, h, w) = (p, p + row, p + column) and the text after it continues at p + max(nx, ny).
+std::string build_images(const std::string& path, std::vector<int32_t>& ids, int64_t n_embd,
+                         const std::vector<uint64_t>& keys, ImgReq& r,
+                         Engine* eng = nullptr, bool allow_expand_single_pad = true) {
+    struct Img { int64_t n, nx, ny; size_t off; uint64_t raw_hash; bool has_raw_hash; };
+    std::vector<Img> imgs;
+    const std::vector<std::string> media_paths = split_media_paths(path);
+    if (media_paths.empty()) return "empty image path list";
+
+    uint32_t magic = 0;
+    {
+        std::FILE* f = std::fopen(media_paths[0].c_str(), "rb");
+        if (!f) return "cannot open " + media_paths[0];
+        (void) std::fread(&magic, sizeof(uint32_t), 1, f);
+        std::fclose(f);
+    }
+
+    if (magic == 0x31455653u) {
+        std::string ve;
+        for (const std::string& mp_path : media_paths) {
+            std::FILE* f = std::fopen(mp_path.c_str(), "rb");
+            if (!f) { ve = "cannot open " + mp_path; break; }
+            while (ve.empty()) {
+                int32_t hdr[5] = {};
+                const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+                if (got == 0) break;
+                if (got != 5 || (uint32_t) hdr[0] != 0x31455653u || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+                    (int64_t) hdr[2] * (int64_t) hdr[3] != (int64_t) hdr[1] || hdr[4] != (int32_t) n_embd) {
+                    ve = "bad embeddings file (expected SVE1 vision embeddings of width " +
+                         std::to_string((long long) n_embd) + ")";
+                    break;
+                }
+                const size_t off = r.rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
+                r.rows.resize(off + cnt);
+                if (std::fread(r.rows.data() + off, sizeof(float), cnt, f) != cnt) {
+                    ve = "short embeddings file";
+                    break;
+                }
+                imgs.push_back({hdr[1], hdr[2], hdr[3], off, 0, false});
+            }
+            std::fclose(f);
+            if (!ve.empty()) break;
+        }
+        if (!ve.empty()) return ve;
+    } else {
+#if defined(STRATA_Q36_HAVE_VISION)
+        if (eng == nullptr || !eng->vision_enc || !eng->vision_enc->staged()) {
+            return "raw image input requires --mmproj <path> (or sibling mmproj-F16.gguf / mmproj-BF16.gguf)";
+        }
+        strata::vision::CudaEncoder& enc = *eng->vision_enc;
+        const size_t K = media_paths.size();
+        strata::vision::Geometry vg;
+        vg.patch = enc.hp().patch;
+        vg.merge = enc.hp().merge;
+        const int64_t fside = (int64_t) vg.patch * (int64_t) vg.merge;
+        const int64_t cell_px = fside * fside;
+        vg.min_tokens = (enc.hp().min_pixels > 0 && cell_px > 0) ? (int) (enc.hp().min_pixels / cell_px) : 64;
+        vg.max_tokens = eng->vision_max_tokens > 0 ? eng->vision_max_tokens : 4096;
+
+        std::vector<strata::vision::Image> dec_imgs(K);
+        std::vector<strata::vision::Size> canvases(K);
+        std::vector<int64_t> grid_nx(K, 0), grid_ny(K, 0), grid_rows(K, 0);
+        std::vector<uint64_t> raw_hashes(K, 0);
+        int max_tok = 0;
+        for (size_t k = 0; k < K; ++k) {
+            std::FILE* f = std::fopen(media_paths[k].c_str(), "rb");
+            if (!f) return "cannot open " + media_paths[k];
+            if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return "cannot seek " + media_paths[k]; }
+            const long sz = std::ftell(f);
+            if (sz <= 0 || sz > (256l << 20)) { std::fclose(f); return "invalid or oversized image: " + media_paths[k]; }
+            std::rewind(f);
+            std::vector<uint8_t> raw((size_t) sz);
+            const size_t got = std::fread(raw.data(), 1, (size_t) sz, f);
+            std::fclose(f);
+            if (got != (size_t) sz) return "short read on " + media_paths[k];
+
+            std::vector<uint8_t> alpha;
+            std::string derr;
+            if (!strata::vision::decode_image(raw.data(), raw.size(), dec_imgs[k], derr,
+                                              strata::vision::kMaxImagePixels, &alpha)) {
+                return media_paths[k] + ": " + derr;
+            }
+            if (!alpha.empty()) dec_imgs[k] = strata::vision::composite_alpha_white(dec_imgs[k], alpha);
+            canvases[k] = strata::vision::fit_size(dec_imgs[k].w, dec_imgs[k].h, vg);
+            if (canvases[k].w <= 0 || canvases[k].h <= 0) return media_paths[k] + ": fit_size failed";
+            grid_nx[k] = (int64_t) canvases[k].w / fside;
+            grid_ny[k] = (int64_t) canvases[k].h / fside;
+            grid_rows[k] = grid_nx[k] * grid_ny[k];
+            raw_hashes[k] = fnv1a(raw.data(), raw.size());
+            max_tok = (std::max)(max_tok, (int) grid_rows[k]);
+        }
+
+        std::string verr;
+        if (!enc.create(verr, eng->blas, eng->st)) {
+            return "vision encoder create failed: " + verr;
+        }
+        size_t free_b = 0, tot_b = 0;
+        if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return "cudaMemGetInfo failed before vision encode";
+        }
+        const size_t floor_b = (size_t) (128ull << 20);
+        const size_t avail_b = (free_b > floor_b) ? (free_b - floor_b) : 0u;
+        strata::vision::EncoderPlan enc_plan =
+            enc.select_plan(max_tok, avail_b, (int) K, strata::vision::ExecMode::Auto, 0, 0);
+        if (enc_plan.vram_bytes == 0 || enc_plan.vram_bytes > avail_b) {
+            const size_t tight_floor = (size_t) (64ull << 20);
+            const size_t tight_avail = (free_b > tight_floor) ? (free_b - tight_floor) : 0u;
+            enc_plan = enc.select_plan(max_tok, tight_avail, (int) K,
+                                       strata::vision::ExecMode::Streaming2Slot, 0, 0);
+            if (enc_plan.vram_bytes == 0 || enc_plan.vram_bytes > tight_avail) {
+                return "insufficient free VRAM for transient vision encoder (" +
+                       std::to_string((unsigned long long) (free_b >> 20)) + " MiB free, need " +
+                       std::to_string((unsigned long long) (enc_plan.vram_bytes >> 20)) + " MiB)";
+            }
+        }
+        void* vis_arena = nullptr;
+        if (cudaMalloc(&vis_arena, enc_plan.vram_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return "cudaMalloc failed for transient vision encoder arena (" +
+                   std::to_string((unsigned long long) (enc_plan.vram_bytes >> 20)) + " MiB)";
+        }
+        strata::vision::EncoderRegion reg;
+        struct VisCleanup {
+            strata::vision::EncoderRegion* r;
+            void** arena;
+            ~VisCleanup() {
+                r->release(true);
+                if (*arena) {
+                    (void) cudaFree(*arena);
+                    *arena = nullptr;
+                }
+            }
+        } cleanup{&reg, &vis_arena};
+        if (!reg.open_borrowed(enc, vis_arena, enc_plan.vram_bytes, max_tok, (int) K, verr, enc_plan.mode)) {
+            return "vision encoder attach failed: " + verr;
+        }
+        for (size_t k = 0; k < K; ++k) {
+            std::vector<float> img_out;
+            int out_rows = 0;
+            if (!enc.encode_rgb(dec_imgs[k].rgb.data(), dec_imgs[k].w, dec_imgs[k].h, canvases[k], img_out, out_rows)) {
+                return media_paths[k] + ": vision encode failed: " + enc.last_error();
+            }
+            if ((int64_t) out_rows != grid_rows[k] || img_out.size() != (size_t) out_rows * (size_t) n_embd) {
+                return media_paths[k] + ": unexpected vision output shape";
+            }
+            const size_t off = r.rows.size();
+            r.rows.insert(r.rows.end(), img_out.begin(), img_out.end());
+            imgs.push_back({grid_rows[k], grid_nx[k], grid_ny[k], off, raw_hashes[k], true});
+        }
+#else
+        (void) eng;
+        return "raw image input requires CUDA build with strata_vision (--mmproj)";
+#endif
+    }
+
+    // Optional single-<|image_pad|> expansion (matching g4_forward / generate.cpp): when caller sends 1 pad token per image.
+    if (allow_expand_single_pad && !imgs.empty()) {
+        std::vector<std::pair<int64_t, int64_t>> runs;
+        for (int64_t ti = 0; ti < (int64_t) ids.size();) {
+            if (ids[(size_t) ti] != kImagePad) { ++ti; continue; }
+            int64_t tj = ti + 1;
+            while (tj < (int64_t) ids.size() && ids[(size_t) tj] == kImagePad) ++tj;
+            runs.emplace_back(ti, tj - ti);
+            ti = tj;
+        }
+        if (runs.size() == imgs.size()) {
+            bool all_single = true;
+            bool need_expand = false;
+            int64_t extra = 0;
+            for (size_t k = 0; k < imgs.size(); ++k) {
+                if (runs[k].second != 1) all_single = false;
+                if (imgs[k].n != runs[k].second) need_expand = true;
+                extra += imgs[k].n - 1;
+            }
+            if (all_single && need_expand) {
+                std::vector<int32_t> expanded;
+                expanded.reserve(ids.size() + (size_t) (std::max)((int64_t) 0, extra));
+                size_t rk = 0;
+                for (int64_t ti = 0; ti < (int64_t) ids.size(); ++ti) {
+                    if (rk < runs.size() && ti == runs[rk].first) {
+                        expanded.insert(expanded.end(), (size_t) imgs[rk].n, kImagePad);
+                        ++rk;
+                    } else {
+                        expanded.push_back(ids[(size_t) ti]);
+                    }
+                }
+                ids = std::move(expanded);
+            }
+        }
+    }
+
     const int64_t n = (int64_t) ids.size();
     r.cell_row.assign((size_t) n, -1);
     r.mrope.assign((size_t) n * 3, 0);
@@ -9557,13 +9763,14 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
     size_t k = 0;
     while (i < n) {
         if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
-        if (k >= imgs.size()) return "the prompt has more images than the embeddings file";
+        if (k >= imgs.size()) return "the prompt has more images than the image inputs";
         const Img& im = imgs[k++];
         uint64_t h;
-        {   // what the conversation cache compares: a picture is its grid and its key (or its embeddings)
+        {   // what the conversation cache compares: a picture is its grid and its key (or its embeddings/raw hash)
             const int64_t grid[3] = {im.n, im.nx, im.ny};
             h = fnv1a(grid, sizeof grid);
             if (keys.size() == imgs.size()) h = fnv1a(&keys[k - 1], sizeof(uint64_t), h);
+            else if (im.has_raw_hash) h = fnv1a(&im.raw_hash, sizeof(uint64_t), h);
             else h = fnv1a(r.rows.data() + im.off, (size_t) im.n * (size_t) n_embd * sizeof(float), h);
         }
         r.imgs.push_back({i, im.n, h});
@@ -9577,9 +9784,9 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
             r.cell_row[(size_t) (i + j)] = (int32_t) ((im.off / (size_t) n_embd) + (size_t) j);
         }
         i += im.n;
-        p += std::max(im.nx, im.ny);
+        p += (std::max)(im.nx, im.ny);
     }
-    if (k != imgs.size()) return "the embeddings file has more images than the prompt";
+    if (k != imgs.size()) return "there are more image inputs than <|image_pad|> spans in the prompt";
     if (n > 0 && ids[(size_t) (n - 1)] == kImagePad) return "the prompt cannot end in an image";
     r.delta = (int32_t) (p - n);
     return "";
@@ -9598,12 +9805,14 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
 namespace strata::qwen35::detail {
 
 struct QwenOpts {
-    std::string model, tokens, force, dump_full, emb_file;
+    std::string model, tokens, force, dump_full, emb_file, mmproj_path;
+    std::vector<std::string> image_files;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
+    int vision_max_tokens = 4096;
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
-    bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    bool serve_mode = false, graph = true, vision = false, no_mmproj = false, batch_mtp = false;
     /// U1: the model-agnostic `--kv <fmt>`, canonicalised by strata::runtime::kv_name_for.  Empty when the command line
     /// named none.  qwen_preflight() turns it into STRATA_Q36_KV, which is the one place this engine reads the cache
     /// format from (memory/kv.cu), so the alias and the variable cannot disagree.
@@ -9615,7 +9824,7 @@ int qwen_parse_args(int argc, char** argv, QwenOpts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
-            if (i + 1 >= argc) { std::fprintf(stderr, "strata-q36: %s needs a value\n", a.c_str()); std::exit(2); }
+            if (i + 1 >= argc) { std::fprintf(stderr, "slenderengine: %s needs a value\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
         // strata's names where they mean the same thing (the family switch passes strata's command line on)
@@ -9647,11 +9856,28 @@ int qwen_parse_args(int argc, char** argv, QwenOpts& o) {
             // a number of drafts; Flash-Next's "--mtp <draft layer dir>" means nothing for this family
             const std::string v = next();
             if (!v.empty() && std::isdigit((unsigned char) v[0])) o.mtp_d = std::atoi(v.c_str());
-            else std::fprintf(stderr, "strata-q36: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N "
+            else std::fprintf(stderr, "slenderengine: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N "
                                       "drafts)\n", v.c_str());
         }
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
-        else if (a == "--vision") o.vision = true;                                  // pictures (GENI): the encoder is strata-vision's
+        else if (a == "--mmproj") { o.mmproj_path = next(); o.vision = true; o.no_mmproj = false; }
+        else if (a == "--no-mmproj" || a == "--no-vision") { o.no_mmproj = true; o.vision = false; o.mmproj_path.clear(); }
+        else if (a == "--vision") {
+            o.vision = true;
+            o.no_mmproj = false;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const std::string cand = argv[i + 1];
+                std::error_code ec;
+                const bool looks_gguf = cand.size() >= 5 && cand.compare(cand.size() - 5, 5, ".gguf") == 0;
+                if (looks_gguf || std::filesystem::is_regular_file(cand, ec) ||
+                    std::filesystem::is_directory(cand, ec)) {
+                    o.mmproj_path = cand;
+                    ++i;
+                }
+            }
+        }
+        else if (a == "--image") { o.image_files.push_back(next()); o.vision = true; }
+        else if (a == "--vision-max-tokens") o.vision_max_tokens = std::atoi(next().c_str());
         else if (a == "--batch" || a == "--slots") o.batch = std::atoi(next().c_str());   // sessions decoding together
         else if (a == "--batch-mtp") o.batch_mtp = true;                                  // ... each verifying an MTP proposal
         else if (a == "--expert-vram") o.expert_vram = std::atof(next().c_str());   // GiB for the routed experts
@@ -9671,7 +9897,7 @@ int qwen_parse_args(int argc, char** argv, QwenOpts& o) {
             else if (v == "none" || v == "off") o.mtp_d = 0;
             else if (std::isdigit((unsigned char) v[0])) o.mtp_d = std::atoi(v.c_str());
             else if (v != "mtp" && v != "dspark" && v != "dflash2") {
-                std::fprintf(stderr, "strata-q36: ignoring --drafter %s (this family's drafter is the GGUF's own MTP "
+                std::fprintf(stderr, "slenderengine: ignoring --drafter %s (this family's drafter is the GGUF's own MTP "
                                      "block: --drafter auto or --drafter N)\n", v.c_str());
             }
         }
@@ -9686,7 +9912,7 @@ int qwen_parse_args(int argc, char** argv, QwenOpts& o) {
             std::string err;
             std::vector<std::string> args;
             if (!strata::runtime::load_config(path, args, err)) {
-                std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return 2;
             }
             std::vector<std::string> merged(args);
@@ -9704,7 +9930,7 @@ int qwen_parse_args(int argc, char** argv, QwenOpts& o) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
             const bool val = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
-            std::fprintf(stderr, "strata-q36: ignoring %s%s%s (not an option of this engine)\n", a.c_str(),
+            std::fprintf(stderr, "slenderengine: ignoring %s%s%s (not an option of this engine)\n", a.c_str(),
                          val ? " " : "", val ? argv[i + 1] : "");
             if (val) ++i;
         } else {
@@ -9715,7 +9941,7 @@ int qwen_parse_args(int argc, char** argv, QwenOpts& o) {
             return 2;
         }
     }
-    if (o.model.empty()) { std::fprintf(stderr, "strata-q36: --model is required\n"); return 2; }
+    if (o.model.empty()) { std::fprintf(stderr, "slenderengine: --model is required\n"); return 2; }
     return 0;
 }
 
@@ -9756,11 +9982,11 @@ int qwen_preflight(QwenOpts& o) {
         set_default("STRATA_Q8_PACKED", small_card ? "0" : "1");
         if (rdna2) set_default("STRATA_DENSE_MMQ", "1");
         if (small_card || rdna2)
-            std::fprintf(stderr, "strata-q36: %s%s: STRATA_Q8_PACKED=%s%s\n", small_card ? "a card under 12 GiB" : "",
+            std::fprintf(stderr, "slenderengine: %s%s: STRATA_Q8_PACKED=%s%s\n", small_card ? "a card under 12 GiB" : "",
                          rdna2 ? (small_card ? ", RDNA2" : "RDNA2") : "", std::getenv("STRATA_Q8_PACKED"),
                          rdna2 ? (std::string(", STRATA_DENSE_MMQ=") + std::getenv("STRATA_DENSE_MMQ")).c_str() : "");
     }
-    if (o.mtp_d < 0 || o.mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
+    if (o.mtp_d < 0 || o.mtp_d > 7) { std::fprintf(stderr, "slenderengine: --mtp takes 0 .. 7 drafts\n"); return 2; }
     // U1: the model-agnostic --kv lands where this engine (and src/memory/kv.cu) already reads the cache format, so a
     // `--kv q8_0` at the front of `strata` behaves exactly as `STRATA_Q36_KV=q8_0` does.  The set is the one
     // memory/kv.cu accepts - f16 / f32 / q8_0 / int8 - not the wider cross-family name table, because a format this
@@ -9770,7 +9996,7 @@ int qwen_preflight(QwenOpts& o) {
         std::string k = o.kv;
         if (k == "fp16") k = "f16";                       // kv_name_for's spelling -> this engine's
         if (k != "q8_0" && k != "f32" && k != "f16" && k != "int8") {
-            std::fprintf(stderr, "strata-q36: --kv takes q8_0, f32, f16 (fp16) or int8 (got %s)\n", o.kv.c_str());
+            std::fprintf(stderr, "slenderengine: --kv takes q8_0, f32, f16 (fp16) or int8 (got %s)\n", o.kv.c_str());
             return 2;
         }
         if (std::getenv("STRATA_Q36_KV") == nullptr) {
@@ -9780,11 +10006,11 @@ int qwen_preflight(QwenOpts& o) {
             setenv("STRATA_Q36_KV", k.c_str(), 1);
 #endif
         } else {
-            std::fprintf(stderr, "strata-q36: --kv %s ignored: STRATA_Q36_KV=%s is set\n", o.kv.c_str(),
+            std::fprintf(stderr, "slenderengine: --kv %s ignored: STRATA_Q36_KV=%s is set\n", o.kv.c_str(),
                          std::getenv("STRATA_Q36_KV"));
         }
     }
-    if (o.chunk < 0 || o.chunk > 4096 || o.ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
+    if (o.chunk < 0 || o.chunk > 4096 || o.ctx < 256) { std::fprintf(stderr, "slenderengine: bad --chunk / --max-context\n"); return 2; }
     return 0;
 }
 
@@ -9795,12 +10021,63 @@ enum OpenStatus { kOpenOk = 0, kOpenError = 1, kOpenNoForward = 3 };   // 3: loa
 int qwen_open(QwenOpts& o, Model& m, Engine& E) {
     std::string err;
     try {
-        if (!load(o.model, m, err, o.mtp_d > 0)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return kOpenError; }
+        if (!load(o.model, m, err, o.mtp_d > 0)) { std::fprintf(stderr, "slenderengine: %s\n", err.c_str()); return kOpenError; }
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "strata-q36: %s\n", e.what());
+        std::fprintf(stderr, "slenderengine: %s\n", e.what());
         return kOpenError;
     }
     E.use_graph = o.graph;
+#if defined(STRATA_Q36_HAVE_VISION)
+    if (!o.no_mmproj && m.arch != Model::Arch::Gemma4) {
+        std::string diag;
+        std::vector<std::string> search_dirs;
+        {
+            const std::filesystem::path mp_dir = std::filesystem::path(o.model).parent_path();
+            if (!mp_dir.empty()) search_dirs.push_back(mp_dir.string());
+        }
+        const std::string found = strata::vision::resolve_mmproj_path(
+            o.mmproj_path, search_dirs, strata::vision::ProjectorKind::Qwen3VL, (int) m.g.n_embd, &diag);
+        if (!found.empty()) {
+            strata::vision::Mmproj mp;
+            std::string verr;
+            if (!mp.open(found, verr, "qwen3vl_merger")) {
+                std::fprintf(stderr, "slenderengine vision: cannot open mmproj %s: %s\n", found.c_str(), verr.c_str());
+                return kOpenError;
+            }
+            if (mp.hp().proj != (int) m.g.n_embd) {
+                std::fprintf(stderr, "slenderengine vision: mmproj projection width (%d) differs from model n_embd (%lld)\n",
+                             mp.hp().proj, (long long) m.g.n_embd);
+                return kOpenError;
+            }
+            auto enc = std::make_unique<strata::vision::CudaEncoder>();
+            if (!enc->stage(mp, true, verr)) {
+                std::fprintf(stderr, "slenderengine vision: staging mmproj failed: %s\n", verr.c_str());
+                return kOpenError;
+            }
+            const int vp = mp.hp().patch;
+            const int vm = mp.hp().merge;
+            const int vproj = mp.hp().proj;
+            mp.release();
+            std::fprintf(stderr,
+                         "slenderengine vision: projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
+                         "merge=%dx%d, proj=%d)\n",
+                         found.c_str(), (double) enc->weights_bytes() / 1048576.0,
+                         enc->is_pinned() ? "pinned" : "pageable", vp, vm, vm, vproj);
+            E.vision_enc = std::move(enc);
+            E.vision_max_tokens = o.vision_max_tokens;
+            o.vision = true;
+        } else if (!o.mmproj_path.empty()) {
+            std::fprintf(stderr, "slenderengine vision: %s\n",
+                         diag.empty() ? ("cannot resolve mmproj: " + o.mmproj_path).c_str() : diag.c_str());
+            return kOpenError;
+        }
+    }
+#else
+    if (!o.mmproj_path.empty()) {
+        std::fprintf(stderr, "slenderengine vision: --mmproj requires CUDA build with strata_vision\n");
+        return kOpenError;
+    }
+#endif
     if (o.chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
@@ -9842,7 +10119,7 @@ int qwen_open(QwenOpts& o, Model& m, Engine& E) {
         }
         if (const char* cv = std::getenv("STRATA_Q36_CHUNK")) o.chunk = std::max(256, std::min(8192, std::atoi(cv)));   // force a chunk (512: the old default; up to 8192 by hand)
         if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
-            std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
+            std::fprintf(stderr, "slenderengine: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, o.chunk);
     }
     size_t fr_init0 = 0;
@@ -9854,26 +10131,26 @@ int qwen_open(QwenOpts& o, Model& m, Engine& E) {
     if (m.arch == Model::Arch::Gemma4) {
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "strata-q36: the engine's buffers took %.2f GiB of VRAM (chunk %d, context %d)\n",
+        std::fprintf(stderr, "slenderengine: the engine's buffers took %.2f GiB of VRAM (chunk %d, context %d)\n",
                      (double) (fr_init0 - fr) / (1 << 30), o.chunk, o.ctx);
     }
     if (!place_experts(m, E, o.expert_vram, o.cpu_threads, o.hybrid_rows, o.expert_slots, err)) {
-        std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+        std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
         return kOpenError;
     }
     if (m.arch == Model::Arch::Gemma4) {   // MM2b-2: load and placement only (the Gemma forward is MM2b-3)
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "strata-q36: Gemma 4 loaded: %.2f GiB of VRAM free (of %.2f)\n", (double) fr / (1 << 30),
+        std::fprintf(stderr, "slenderengine: Gemma 4 loaded: %.2f GiB of VRAM free (of %.2f)\n", (double) fr / (1 << 30),
                      (double) tot / (1 << 30));
 #if defined(_WIN32)
         PROCESS_MEMORY_COUNTERS pmc{};
         pmc.cb = sizeof(pmc);
         if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
-            std::fprintf(stderr, "strata-q36: process: working set %.2f GiB (peak %.2f), committed %.2f GiB\n",
+            std::fprintf(stderr, "slenderengine: process: working set %.2f GiB (peak %.2f), committed %.2f GiB\n",
                          pmc.WorkingSetSize / 1073741824.0, pmc.PeakWorkingSetSize / 1073741824.0, pmc.PagefileUsage / 1073741824.0);
 #endif
-        std::fprintf(stderr, "strata-q36: the Gemma 4 forward is not in this build yet (MM2b-3)\n");
+        std::fprintf(stderr, "slenderengine: the Gemma 4 forward is not in this build yet (MM2b-3)\n");
         return kOpenNoForward;
     }
     E.reset();
@@ -9881,7 +10158,7 @@ int qwen_open(QwenOpts& o, Model& m, Engine& E) {
     if (o.draft_vocab < 0 && std::getenv("STRATA_Q36_DRAFT_VOCAB") != nullptr) o.draft_vocab = std::atoi(std::getenv("STRATA_Q36_DRAFT_VOCAB"));
     E.draft_n = std::max(0, o.draft_vocab);
     E.bmtp = (o.batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
-    if (o.batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
+    if (o.batch_mtp && !E.bmtp) std::fprintf(stderr, "slenderengine: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (o.warm) E.warmup();
     return kOpenOk;
 }
@@ -9911,8 +10188,14 @@ public:
 
     std::string load(const std::string& path, const std::vector<int32_t>& ids,
                      const std::vector<uint64_t>& keys) override {
+        std::vector<int32_t> tmp = ids;
+        return load_expand(path, tmp, keys);
+    }
+
+    std::string load_expand(const std::string& path, std::vector<int32_t>& ids,
+                            const std::vector<uint64_t>& keys) override {
         ImgReq ir;
-        const std::string ve = build_images(path, ids, E_.m->g.n_embd, keys, ir);
+        const std::string ve = build_images(path, ids, E_.m->g.n_embd, keys, ir, &E_, true);
         if (!ve.empty()) return ve;
         E_.select(slot_);
         E_.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
@@ -10023,7 +10306,7 @@ public:
         E_.select(slot_);
         return E_.sess[(size_t) slot_].hlast;
     }
-    strata::runtime::PictureHooks* pictures() override { return &pics_; }
+    strata::runtime::PictureHooks* pictures() override { return E_.vision ? &pics_ : nullptr; }
 
     void reset() override {
         E_.select(slot_);
@@ -10202,12 +10485,12 @@ private:
 /// every request.
 int qwen_run_backend(strata::runtime::ModelBackend& be, int argc, char** argv) {
     // The gate's evidence that the request is served through the contract (a log line, no arithmetic).
-    std::fprintf(stderr, "strata-q36: %s (%s) opened through the runtime backend contract: %d slot(s), vocab %lld\n",
+    std::fprintf(stderr, "slenderengine: %s (%s) opened through the runtime backend contract: %d slot(s), vocab %lld\n",
                  be.info().title, be.info().arch, be.slots(), (long long) be.vocab());
     // The plain modes are the runtime's now (MR-4): --tokens / --bench-* over Session, for any backend.
     if (const int rc = strata::runtime::run_plain(be, argc, argv); rc != strata::runtime::kNoPlainMode) return rc;
     if (!strata::runtime::has_flag(argc, argv, "--serve")) {
-        std::fprintf(stderr, "strata-q36: --tokens, --serve or --bench-pp is required\n");
+        std::fprintf(stderr, "slenderengine: --tokens, --serve or --bench-pp is required\n");
         return 2;
     }
     // MR-3c: the same loop the engine hand-rolled, over the contract, for any backend.
@@ -10241,7 +10524,7 @@ std::unique_ptr<strata::runtime::ModelBackend> qwen36_open(const strata::runtime
     // path opens its own engine; the factory sends exactly those requests to it.  Checked before qwen_preflight so a
     // fallback does not print the card defaults twice.
     const bool plain = !be->o.serve_mode;
-    if (plain && (be->o.mtp_d > 0 || be->o.vision || !be->o.emb_file.empty() || be->o.batch > 1 || be->o.batch_mtp ||
+    if (plain && (be->o.mtp_d > 0 || be->o.vision || !be->o.emb_file.empty() || !be->o.image_files.empty() || be->o.batch > 1 || be->o.batch_mtp ||
                   std::getenv("STRATA_Q36_CKPT") != nullptr)) {
         err = kNeedsLegacyPath;
         return nullptr;
@@ -10277,7 +10560,7 @@ int strata::qwen35::run(int argc, char** argv) {
             std::unique_ptr<strata::runtime::ModelBackend> be = e->open({argc, argv}, err);
             if (be) return qd::qwen_run_backend(*be, argc, argv);
             if (err != strata::models::kNeedsLegacyPath) {
-                std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+                std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
                 return err == "bad arguments" ? 2 : 1;
             }
         }
@@ -10311,7 +10594,7 @@ int strata::qwen35::run(int argc, char** argv) {
             E.ehist_print();
             if (!E.m->hybrid) return;
             const long long n = E.hy_cpu + E.hy_gpu;
-            std::fprintf(stderr, "strata-q36: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
+            std::fprintf(stderr, "slenderengine: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
                          "CPU pool in %.0f ms, %lld slot replacements\n", E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0,
                          E.hy_cpu, E.hy_cpu_ms, E.hy_swaps);
 #if defined(_WIN32)
@@ -10319,27 +10602,27 @@ int strata::qwen35::run(int argc, char** argv) {
                 PROCESS_MEMORY_COUNTERS pmc{};
                 pmc.cb = sizeof(pmc);
                 if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
-                    std::fprintf(stderr, "strata-q36: process: %lu page faults, working set %.2f GiB (peak %.2f), pagefile %.2f GiB\n",
+                    std::fprintf(stderr, "slenderengine: process: %lu page faults, working set %.2f GiB (peak %.2f), pagefile %.2f GiB\n",
                                  (unsigned long) pmc.PageFaultCount, pmc.WorkingSetSize / 1073741824.0,
                                  pmc.PeakWorkingSetSize / 1073741824.0, pmc.PagefileUsage / 1073741824.0);
             }
 #endif
             if (E.tier_on)
-                std::fprintf(stderr, "strata-q36: STRATA_Q36_TIER_GIB: %lld fills, %lld by DMA from VRAM, %lld slots given back to VRAM residents, %lld "
+                std::fprintf(stderr, "slenderengine: STRATA_Q36_TIER_GIB: %lld fills, %lld by DMA from VRAM, %lld slots given back to VRAM residents, %lld "
                              "replacements (since load)\n", E.tier_fills, E.tier_dma, E.tier_released, E.tier_replaced);
             if (E.trim_on)
-                std::fprintf(stderr, "strata-q36: STRATA_Q36_TRIM: %lld host copies trimmed, %lld evicted experts read ahead, %lld "
+                std::fprintf(stderr, "slenderengine: STRATA_Q36_TRIM: %lld host copies trimmed, %lld evicted experts read ahead, %lld "
                              "prompt trims (since load)\n", E.trim_n, E.trim_pf, E.trim_prompts);
 #if defined(STRATA_Q36_CPU_POOL)
             if (E.pool && std::getenv("STRATA_POOL_PHASE_TIMING")) {   // SD2: the pool's phases (work vs synchronisation)
                 const auto& P = *E.pool;
-                std::fprintf(stderr, "strata-q36: pool phases: gate/up %.0f ms, h quant %.0f ms, down %.0f ms; %lld phases: wall %.0f ms "
+                std::fprintf(stderr, "slenderengine: pool phases: gate/up %.0f ms, h quant %.0f ms, down %.0f ms; %lld phases: wall %.0f ms "
                              "(tail %.0f), park waits %.0f ms, threads busy %.0f%% of %d\n", P.ms_multi_gu, P.ms_multi_q, P.ms_multi_down,
                              (long long) P.pt_phases, P.pt_wall_ms, P.pt_tail_ms, P.pt_park_ms,
                              100.0 * P.pt_busy_ms / std::max(1e-9, P.pt_wall_ms * P.pt_threads()), P.pt_threads());
             }
 #endif
-            std::fprintf(stderr, "strata-q36: %lld small forwards (decode, verify, MTP) in %.0f ms host time (%.1f ms each), "
+            std::fprintf(stderr, "slenderengine: %lld small forwards (decode, verify, MTP) in %.0f ms host time (%.1f ms each), "
                          "of it %.0f ms waiting for the GPU's routing; %lld decode rebalances in %.0f ms (%.0f ms waiting for async copies)\n", E.fwd_small_n,
                          E.fwd_small_ms, E.fwd_small_n ? E.fwd_small_ms / E.fwd_small_n : 0.0, E.hy_wait_ms, E.rebal_n, E.rebal_ms,
                          E.ra_wait_ms);
@@ -10351,7 +10634,7 @@ int strata::qwen35::run(int argc, char** argv) {
         // factory refuses - a capability that has no hook yet.  Those are the cases the engine's own path served
         // before, and they still need its engine, so this is the one place that keeps the direct route: it is reached
         // only for `--serve` beside such a flag, and the loop is still the shared one.
-        std::fprintf(stderr, "strata-q36: --serve with a capability that has no contract hook yet is not available "
+        std::fprintf(stderr, "slenderengine: --serve with a capability that has no contract hook yet is not available "
                              "(%s); serve without it\n", "MR-3c");
         return 2;
     }
@@ -10381,19 +10664,27 @@ int strata::qwen35::run(int argc, char** argv) {
         }
         return 0;
     }
-    const std::vector<int32_t> prompt = parse_ids(tokens.c_str()), forced = parse_ids(force.c_str());
-    if (prompt.empty()) { std::fprintf(stderr, "strata-q36: --tokens, --serve or --bench-pp is required\n"); return 2; }
+    std::vector<int32_t> prompt = parse_ids(tokens.c_str());
+    const std::vector<int32_t> forced = parse_ids(force.c_str());
+    if (prompt.empty()) { std::fprintf(stderr, "slenderengine: --tokens, --serve or --bench-pp is required\n"); return 2; }
     if (!forced.empty()) n_gen = (int) forced.size() + 1;
     FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
     std::vector<float> lg;
     std::vector<int32_t> gen;
-    if (!emb_file.empty()) {
-        if (!vision) { std::fprintf(stderr, "strata-q36: --emb needs --vision\n"); return 2; }
+    std::string media_spec = emb_file;
+    if (media_spec.empty() && !o.image_files.empty()) {
+        for (size_t k = 0; k < o.image_files.size(); ++k) {
+            if (k > 0) media_spec.push_back('|');
+            media_spec += o.image_files[k];
+        }
+    }
+    if (!media_spec.empty()) {
+        if (!vision) { std::fprintf(stderr, "slenderengine: --emb / --image needs --vision or --mmproj\n"); return 2; }
         ImgReq ir;
-        const std::string ve = build_images(emb_file, prompt, m.g.n_embd, {}, ir);
-        if (!ve.empty()) { std::fprintf(stderr, "strata-q36: %s\n", ve.c_str()); return 2; }
+        const std::string ve = build_images(media_spec, prompt, m.g.n_embd, {}, ir, &E, true);
+        if (!ve.empty()) { std::fprintf(stderr, "slenderengine: %s\n", ve.c_str()); return 2; }
         E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) prompt.size(), ir.delta);
-        std::fprintf(stderr, "strata-q36: %zu picture(s), %zu rows, text after them at cell + %d\n", ir.imgs.size(),
+        std::fprintf(stderr, "slenderengine: %zu picture(s), %zu rows, text after them at cell + %d\n", ir.imgs.size(),
                      ir.rows.size() / (size_t) m.g.n_embd, (int) ir.delta);
     }
     const auto t0 = Clock::now();
@@ -10404,7 +10695,7 @@ int strata::qwen35::run(int argc, char** argv) {
         E.ck_req_done = false;
         E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
         E.ck_dump();
-        std::fprintf(stderr, "strata-q36: prompt read in one part, checkpoint at %lld %s\n", (long long) cut,
+        std::fprintf(stderr, "slenderengine: prompt read in one part, checkpoint at %lld %s\n", (long long) cut,
                      E.ck_req_done ? "taken" : "not taken");
         E.ck_req = -1;
     } else if (const int64_t cut2 = Engine::ck_on() && emb_file.empty() ? E.ck_cut(prompt.data(), (int64_t) prompt.size(), 0) : -1;
@@ -10414,7 +10705,7 @@ int strata::qwen35::run(int argc, char** argv) {
         E.ck_save(prompt.data(), cut);
         E.ck_dump();
         E.process(prompt.data() + cut, (int64_t) prompt.size() - cut, [](int64_t) {});
-        std::fprintf(stderr, "strata-q36: prompt read in two parts at the checkpoint (%lld + %lld)\n", (long long) cut,
+        std::fprintf(stderr, "slenderengine: prompt read in two parts at the checkpoint (%lld + %lld)\n", (long long) cut,
                      (long long) prompt.size() - cut);
     } else {
         E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
@@ -10440,7 +10731,7 @@ int strata::qwen35::run(int argc, char** argv) {
         std::printf("gen:");
         for (int t : gen) std::printf(" %d", t);
         std::printf("\n");
-        std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), MTP %d drafts: "
+        std::fprintf(stderr, "slenderengine: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), MTP %d drafts: "
                      "%lld of %lld accepted (%.0f%%)\n", prompt.size(), pp_ms, gen.size(), ms_since(t1),
                      gen.size() / (ms_since(t1) / 1000.0), E.mtp_d, accepted, offered,
                      offered ? 100.0 * accepted / offered : 0.0);
@@ -10461,7 +10752,7 @@ int strata::qwen35::run(int argc, char** argv) {
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);
     std::printf("\n");
-    std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
+    std::fprintf(stderr, "slenderengine: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
                  prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), gen.size(), ms_since(t1),
                  gen.size() / (ms_since(t1) / 1000.0));
     return 0;

@@ -88,7 +88,7 @@ namespace {
 // STRATA_EXPERT_NIBBLE: a write into a sealed cache (see ExpertCache::seal).  Says which call and stops: the slots hold
 // 4-bit codes the GGUF bytes would overwrite, or a GGUF expert where a 4-bit one is expected - a wrong reply, not an error.
 [[noreturn]] void sealed_write(const char* call, int32_t slot) {
-    std::fprintf(stderr, "strata: STRATA_EXPERT_NIBBLE: ExpertCache::%s(slot %d) after the cache was sealed - a GGUF "
+    std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: ExpertCache::%s(slot %d) after the cache was sealed - a GGUF "
                          "blob would be written into the 4-bit expert slots: stopping\n", call, (int) slot);
     std::fflush(stderr);
     std::abort();
@@ -130,7 +130,7 @@ size_t device_free_bytes() {
                 char* end = nullptr;
                 const long v = std::strtol(h, &end, 10);
                 if (end != h && *end == '\0' && v >= 0 && v <= 1024) return v;
-                std::fprintf(stderr, "strata: STRATA_UMA_HEADROOM_GIB=%s is not a whole number of GiB (0-1024): using 6\n", h);
+                std::fprintf(stderr, "slenderengine: STRATA_UMA_HEADROOM_GIB=%s is not a whole number of GiB (0-1024): using 6\n", h);
                 return 6L;
             }();
             const unsigned long long head = (unsigned long long) gib << 30;
@@ -154,12 +154,12 @@ size_t device_free_bytes() {
         static std::atomic<bool> said{false};
         if (!said.exchange(true)) {
             if (got)
-                std::fprintf(stderr, "strata generate: STRATA_VRAM_FREE=device: free VRAM is read for the whole card "
+                std::fprintf(stderr, "slenderengine: STRATA_VRAM_FREE=device: free VRAM is read for the whole card "
                                      "(NVML: %lld MiB now; CUDA's figure for this process alone: %lld MiB; "
                                      "STRATA_VRAM_FREE=process opts out)\n",
                              (long long) (nvml_b >> 20), (long long) (free_b >> 20));
             else
-                std::fprintf(stderr, "strata generate: STRATA_VRAM_FREE=device: NVML did not answer (nvml.dll); free "
+                std::fprintf(stderr, "slenderengine: STRATA_VRAM_FREE=device: NVML did not answer (nvml.dll); free "
                                      "VRAM stays CUDA's figure for this process\n");
         }
         if (got) free_b = (std::min)(free_b, nvml_b);
@@ -180,7 +180,7 @@ size_t device_free_bytes() {
                 const size_t dxgi_headroom = budget > usage ? (size_t) (budget - usage) : 0;
                 static std::atomic<bool> said_dxgi{false};
                 if (!said_dxgi.exchange(true)) {
-                    std::fprintf(stderr, "strata generate: Windows WDDM local VRAM budget: %lld MiB budget, %lld MiB used "
+                    std::fprintf(stderr, "slenderengine: Windows WDDM local VRAM budget: %lld MiB budget, %lld MiB used "
                                          "(%lld MiB headroom; STRATA_WDDM_BUDGET=0 opts out)\n",
                                  (long long) (budget >> 20), (long long) (usage >> 20),
                                  (long long) (dxgi_headroom >> 20));

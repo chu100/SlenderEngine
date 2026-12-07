@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 
+#include "strata/platform/test_temp.hpp"
+
 namespace fs = std::filesystem;
 using strata::kernels::cpu::ExpertLayout;
 
@@ -42,8 +44,7 @@ void check(bool ok, const std::string& what) {
 struct TempDir {
     fs::path path;
     TempDir() {
-        path = fs::temp_directory_path() /
-               ("strata-expert-layout-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        path = strata::test_util::unique_temp_path("strata-expert-layout-test");
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -338,6 +339,7 @@ void arena() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    try {
     // `expert_layout_test --real PACK_DIR NATIVE_SHARD`: a real pack's native_experts.txt against its model's files
     // (headers only - check_experts_gguf reads no expert byte)
     if (argc == 4 && std::string(argv[1]) == "--real") {
@@ -363,4 +365,8 @@ int main(int argc, char** argv) {
     arena();
     std::printf(g_fail ? "expert_layout_test: %d FAILED\n" : "expert_layout_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "expert_layout_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

@@ -65,7 +65,7 @@ bool hc_q8_env() {
                                strata::kernels::gfx_arch_is_gfx1151(p1151.gcnArchName);
             (void) cudaGetLastError();
             if (g1151) {
-                std::fprintf(stderr, "strata: Strix Halo (gfx1151): 8-bit hyper-connection weights are on (decode about 9%% faster, "
+                std::fprintf(stderr, "slenderengine: Strix Halo (gfx1151): 8-bit hyper-connection weights are on (decode about 9%% faster, "
                                      "answers can differ in near-tie tokens); STRATA_HC_Q8=0 keeps the bf16 read\n");
                 return true;
             }
@@ -77,7 +77,7 @@ bool hc_q8_env() {
         const bool g12 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
                          strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
         (void) cudaGetLastError();
-        if (g12) std::fprintf(stderr, "strata: gfx12 (RDNA4): the hyper-connection projections are read as Q8_0 (quantized at load, "
+        if (g12) std::fprintf(stderr, "slenderengine: gfx12 (RDNA4): the hyper-connection projections are read as Q8_0 (quantized at load, "
                                       "decode faster, answers differ slightly); STRATA_HC_Q8=0 keeps the bf16 read\n");
         return g12;
     }();

@@ -17,6 +17,8 @@
 #include <vector>
 
 namespace fs = std::filesystem;
+#include "strata/platform/test_temp.hpp"
+
 using strata::core::ModelGeometry;
 
 namespace {
@@ -29,8 +31,7 @@ void check(bool ok, const std::string& what) {
 struct TempDir {
     fs::path path;
     TempDir() {
-        path = fs::temp_directory_path() /
-               ("strata-gguf-geometry-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        path = strata::test_util::unique_temp_path("strata-gguf-geometry-test");
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -155,6 +156,7 @@ int real_model(const std::string& shard) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    try {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
     std::printf("gguf_geometry_test\n");
     TempDir d;
@@ -280,4 +282,8 @@ int main(int argc, char** argv) {
     }
     std::printf(g_fail ? "gguf_geometry_test: %d FAILED\n" : "gguf_geometry_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "gguf_geometry_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

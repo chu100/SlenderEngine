@@ -576,8 +576,13 @@ def start_failure_hint(log: str | None, offset: int) -> str:
         return ""
     if DRAFT_HEAD_FAIL not in text:
         return ""
-    said = [x.strip()[len("strata mtp: "):] for x in text.splitlines()
-            if x.strip().startswith("strata mtp: ") and ("draft head over" in x or "hint:" in x)]
+    said = []
+    for x in text.splitlines():
+        xs = x.strip()
+        for pfx in ("slenderengine mtp: ", "strata mtp: "):
+            if xs.startswith(pfx) and ("draft head over" in xs or "hint:" in xs):
+                said.append(xs[len(pfx):])
+                break
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
 
 
@@ -998,9 +1003,10 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
 
 def parse_engine_stage_line(line: str) -> list[dict] | None:
     """Accept only the engine's final, contiguous stage plan (inclusive layer ends)."""
-    prefix = "strata serve: layer split: layers "
+    prefixes = ("slenderengine serve: layer split: layers ", "strata serve: layer split: layers ")
     suffix = ", one hand-off per window"
-    if not line.startswith(prefix) or not line.rstrip("\r\n").endswith(suffix):
+    prefix = next((p for p in prefixes if line.startswith(p)), None)
+    if prefix is None or not line.rstrip("\r\n").endswith(suffix):
         return None
     body = line.rstrip("\r\n")[len(prefix):-len(suffix)]
     parts = body.split(", ")
@@ -1167,8 +1173,8 @@ class StrataEngine:
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
-        # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
-        self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
+        # the all-cards split engine (slenderengine-split-N / strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
+        self.split_engine = os.path.basename(str(exe)).startswith(("slenderengine-split", "strata-split"))
         self.session_save_reclaim = '--session-save-reclaim' in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
@@ -1499,7 +1505,7 @@ class StrataEngine:
         if rc is not None and rc >= 0 and self.last_err:  # its own last words on stdout: they say why
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
                     "github.com/rafid-dev/SlenderEngine/issues with the log.")
-        last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("strata", "ERR"))), "")
+        last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("slenderengine", "strata", "ERR"))), "")
         if rc is not None and rc >= 0 and last:          # it ended by itself: its own last words say why (#215)
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
                     "report it at github.com/rafid-dev/SlenderEngine/issues with the log.")
@@ -9986,8 +9992,15 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
             raise
         msg = str(e).strip()
         why = msg.splitlines()[0][:200] if msg else type(e).__name__
-        # the engine's own reason ("sfnx: failed: ..." in its log tail, which the exception carries) is what a person needs to read
-        own = next((ln.split("sfnx: failed: ", 1)[1].strip() for ln in reversed(msg.splitlines()) if "sfnx: failed: " in ln), "")
+        # the engine's own reason ("slenderengine: failed: ..." or "sfnx: failed: ..." in its log tail, which the exception carries) is what a person needs to read
+        own = ""
+        for ln in reversed(msg.splitlines()):
+            for marker in ("slenderengine: failed: ", "sfnx: failed: "):
+                if marker in ln:
+                    own = ln.split(marker, 1)[1].strip()
+                    break
+            if own:
+                break
         if own:
             why = own[:300]
         log = cfg.get("log")
@@ -10454,7 +10467,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             event_sink = None
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", choices=["mock", "strata"], default="mock")
+    ap.add_argument("--engine", choices=["mock", "strata", "slenderengine"], default="mock")
     ap.add_argument("--engine-exe", type=Path, help="override the Strata executable for this launch")
     ap.add_argument("--config", help="strata engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
@@ -10545,6 +10558,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "{\"prefill_gpu\": 0, \"decode_gpu\": 1}; docs/SPLIT_SERVE.md)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
+    if a.engine == "slenderengine":
+        a.engine = "strata"
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
         print("[server] WARNING: " + _rt, flush=True)
     global OPENS_BROWSER

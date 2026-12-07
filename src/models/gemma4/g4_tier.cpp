@@ -29,7 +29,7 @@ inline size_t align_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
 
 void ck(cudaError_t e, const char* what, int line) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "g4: tier: %s failed: %s (%s:%d)\n", what, cudaGetErrorString(e), __FILE__, line);
+        std::fprintf(stderr, "slenderengine: tier: %s failed: %s (%s:%d)\n", what, cudaGetErrorString(e), __FILE__, line);
         std::exit(1);
     }
 }
@@ -106,7 +106,7 @@ size_t g4_effective_vram_free(size_t* out_tot, bool* out_dxgi_clamped) {
                 if (!said_dxgi) {
                     said_dxgi = true;
                     std::fprintf(stderr,
-                                 "g4: Windows WDDM local VRAM budget: %lld MiB budget, %lld MiB used (%lld MiB headroom; "
+                                 "slenderengine: Windows WDDM local VRAM budget: %lld MiB budget, %lld MiB used (%lld MiB headroom; "
                                  "STRATA_WDDM_BUDGET=0 opts out)\n",
                                  (long long) (budget >> 20), (long long) (usage >> 20),
                                  (long long) (dxgi_headroom >> 20));
@@ -185,7 +185,7 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
     } else {
         const std::string found = g4_find_default_profile();
         if (!found.empty()) {
-            std::fprintf(stderr, "g4: tier: auto-loaded default routing profile: %s\n", found.c_str());
+            std::fprintf(stderr, "slenderengine: tier: auto-loaded default routing profile: %s\n", found.c_str());
             if (!profile_.load(found, n_layers, n_expert, err)) return false;
         } else {
             if (!profile_.assign(G4Profile::by_layer(n_layers, n_expert), n_layers, n_expert, n_layers * n_expert, err))
@@ -198,13 +198,13 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
     plan_ = g4_plan_tier(n_layers, n_expert, blob_, profile_.rank, vram_free, reserve_bytes, staging_bytes, host_cap_gib,
                          want_h, 0, recency_frac);
     if (plan_.h <= 0) {
-        err = "g4: the tier has no room for a single expert\n  " + plan_.why;
+        err = "slenderengine: the tier has no room for a single expert\n  " + plan_.why;
         return false;
     }
     if (plan_.host_cap_relaxed) {
         const double unpinned_gib = (std::max)(0.0, plan_.host_avail_gib - plan_.cold_gib);
         std::fprintf(stderr,
-                     "g4: warning: relaxed auto --host-cap from %.2f GiB to %.2f GiB so cold expert set (%.2f GiB) "
+                     "slenderengine: warning: relaxed auto --host-cap from %.2f GiB to %.2f GiB so cold expert set (%.2f GiB) "
                      "fits (~%.2f GiB of %.2f GiB available RAM stays unpinned; pass --host-cap to override)\n",
                      plan_.host_cap_base_gib, plan_.host_cap_gib, plan_.cold_gib, unpinned_gib, plan_.host_avail_gib);
     }
@@ -216,7 +216,7 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
     for (int l = 0; l < n_layers; ++l) arena_bytes += (size_t) lay_h[(size_t) l] * blob_[(size_t) l];
     arena_bytes = align_up(arena_bytes, 4096);
     if (arena_bytes == 0) {
-        err = "g4: the tier arena would be empty";
+        err = "slenderengine: the tier arena would be empty";
         return false;
     }
     TCK(cudaMalloc((void**) &arena_, arena_bytes));
@@ -289,7 +289,7 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
             }
         }
         if (r != want_res) {
-            err = "g4: the tier's slot table does not match its resident count";
+            err = "slenderengine: the tier's slot table does not match its resident count";
             return false;
         }
         layer_cold_count_[(size_t) l] = c;

@@ -718,7 +718,7 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         }
         static bool said = false;
         if (!said) {
-            std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
+            std::fprintf(stderr, "slenderengine: KV streaming: the host copy is pinned with cudaHostRegister\n");
             said = true;
         }
         return (uint8_t*) m;
@@ -772,14 +772,14 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
             if (!p.range.mapped(c)) fresh.push_back(c);
         if (fresh.empty()) continue;
         if (!p.range.map_range(c0, c1, take)) {
-            std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
+            std::fprintf(stderr, "slenderengine: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
                          fresh.size());
             return false;
         }
         // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is
         for (const int64_t c : fresh)
             if (cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
-                std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
+                std::fprintf(stderr, "slenderengine: the elastic K/V could not clear a chunk: %s\n",
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
@@ -938,7 +938,7 @@ bool qsa_kv_host_ensure(int64_t need_cells) {
             const int64_t rounded = ((req_pages + chunk_pages - 1) / chunk_pages) * chunk_pages;
             const int64_t target = (std::min)(lk->total_pages, rounded);
             if (!lazy_host_kv_grow_one(*lk, target)) {
-                std::fprintf(stderr, "strata: lazy host KV failed to commit/pin up to %lld tokens (%.2f GiB pinned so far)\n",
+                std::fprintf(stderr, "slenderengine: lazy host KV failed to commit/pin up to %lld tokens (%.2f GiB pinned so far)\n",
                              (long long) (target * lk->page_size), (double) g_kv_host_bytes / 1073741824.0);
                 return false;
             }
@@ -965,7 +965,7 @@ bool qsa_kv_host_ensure_state(const QsaState& st, int64_t need_cells) {
     const int64_t rounded = ((req_pages + chunk_pages - 1) / chunk_pages) * chunk_pages;
     const int64_t target = (std::min)(lk.total_pages, rounded);
     if (!lazy_host_kv_grow_one(lk, target)) {
-        std::fprintf(stderr, "strata: lazy host KV failed to commit/pin up to %lld tokens (%.2f GiB pinned so far)\n",
+        std::fprintf(stderr, "slenderengine: lazy host KV failed to commit/pin up to %lld tokens (%.2f GiB pinned so far)\n",
                      (long long) (target * lk.page_size), (double) g_kv_host_bytes / 1073741824.0);
         return false;
     }
@@ -1135,7 +1135,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         pool->n_slots = p.slots;
         pool->page_size = s.page_size;
         if (!pool->range.reserve(at) || !pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; })) {
-            std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
+            std::fprintf(stderr, "slenderengine: the elastic K/V could not reserve or map its pools\n");
             return 0;
         }
         uint8_t* b = pool->range.base();
@@ -1309,7 +1309,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             if ((h = kv_host_alloc(bytes)) == nullptr ||
                 cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
                 // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
-                if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
+                if (p.mode == 1) std::fprintf(stderr, "slenderengine: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
                                      "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
                                      "or run without --kv-resident\n", (double) bytes / 1073741824.0,
                                      (double) g_kv_host_bytes / 1073741824.0);

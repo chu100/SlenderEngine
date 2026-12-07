@@ -116,7 +116,7 @@ void check_bar1(int dev, const std::string& bdf, const std::string& dir, const c
 // refuses a card with no sysfs directory: BAR1's would only say it cannot open the file
 void check_cards() {
     const bool skip_bar1 = env_flag("FNX_SKIP_BAR1_CHECK");
-    if (skip_bar1) std::fprintf(stderr, "fnx: FNX_SKIP_BAR1_CHECK=1: the cards' BAR1 is not checked against their memory\n");
+    if (skip_bar1) std::fprintf(stderr, "slenderengine: FNX_SKIP_BAR1_CHECK=1: the cards' BAR1 is not checked against their memory\n");
     for (int dev = 0; dev < NCARD; ++dev) {
         cudaDeviceProp prop;
         ck(cudaGetDeviceProperties(&prop, dev), "cudaGetDeviceProperties");
@@ -157,7 +157,7 @@ void check_cards() {
             }
             return std::string();
         });
-        for (const std::string& line : d.lines) std::fprintf(stderr, "fnx: %s\n", line.c_str());
+        for (const std::string& line : d.lines) std::fprintf(stderr, "slenderengine: %s\n", line.c_str());
         if (!d.ok) throw std::runtime_error("the kernel self-test failed on " + std::string(prop.gcnArchName).substr(0, std::string(prop.gcnArchName).find(':')) + ", the split engine does not run on this card");
     }
 #endif
@@ -241,7 +241,7 @@ void lock_in_ram(const Tensor& t) {
 #if FNX_HIP || FNX_QWEN4
     for (int en : err)
         if (en) {
-            std::fprintf(stderr, "fnx: mlock of %s (%zu MiB) failed: %s; the table stays unlocked in the page cache (raise RLIMIT_MEMLOCK to lock it)\n",
+            std::fprintf(stderr, "slenderengine: mlock of %s (%zu MiB) failed: %s; the table stays unlocked in the page cache (raise RLIMIT_MEMLOCK to lock it)\n",
                          t.name.c_str(), (size_t) (t.nbytes >> 20), std::strerror(en));
             break;
         }
@@ -249,7 +249,7 @@ void lock_in_ram(const Tensor& t) {
 #endif
     for (int en : err)
         if (en)
-            throw std::runtime_error("fnx: mlock of " + t.name + " (" + std::to_string(t.nbytes >> 20) + " MiB) failed: " + std::strerror(en) +
+            throw std::runtime_error("slenderengine: mlock of " + t.name + " (" + std::to_string(t.nbytes >> 20) + " MiB) failed: " + std::strerror(en) +
                                      "; run with RLIMIT_MEMLOCK raised (systemd-run -p LimitMEMLOCK=infinity)");
 }
 
@@ -974,14 +974,14 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         std::vector<bool> seen(c.nk, false);
         for (int h : vheads) {
             const int kl = h % NKH - c.k0;
-            if (kl < 0 || kl >= c.nk) throw std::runtime_error("fnx: a value head whose key head is not on its card");
+            if (kl < 0 || kl >= c.nk) throw std::runtime_error("slenderengine: a value head whose key head is not on its card");
             vmap.push_back(kl | (seen[kl] ? 0 : 1 << 8));
             seen[kl] = true;
             for (int i = 0; i < HS; ++i) vch.push_back(2 * NKH * HS + h * HS + i);
             for (int b = 0; b < HS / 32; ++b) vblocks.push_back(h * HS / 32 + b);
         }
         for (int kl = 0; kl < c.nk; ++kl)
-            if (!seen[kl]) throw std::runtime_error("fnx: a key head with no value head on its card");
+            if (!seen[kl]) throw std::runtime_error("slenderengine: a key head with no value head on its card");
         c.vmap = up.put<int>(vmap.data(), vmap.size() * 4);
     }
     std::vector<int> conv_rows = qch;
@@ -1021,7 +1021,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             } else {
                 const Tensor& di = L(l, (std::string(hp[h]) + "down_inject.weight").c_str());
                 if (di.ne[0] != D || di.ne[1] != LR + HC)
-                    throw std::runtime_error("fnx: " + di.name + " is [" + std::to_string(di.ne[0]) + ", " +
+                    throw std::runtime_error("slenderengine: " + di.name + " is [" + std::to_string(di.ne[0]) + ", " +
                                              std::to_string(di.ne[1]) + "], expected [" + std::to_string(D) + ", " +
                                              std::to_string(LR + HC) + "]");
                 w.hc_down[h] = up.q8split_rows(di, 0, LR);
@@ -1032,7 +1032,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         const Tensor& gi = L(l, "ffn_gate_inp.weight");
         const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
         if (gi.ne[1] != NEXP || gs.ne[1] != 1)
-            throw std::runtime_error("fnx: " + gi.name + " holds " + std::to_string(gi.ne[1]) + " rows and " + gs.name + " " +
+            throw std::runtime_error("slenderengine: " + gi.name + " holds " + std::to_string(gi.ne[1]) + " rows and " + gs.name + " " +
                                      std::to_string(gs.ne[1]) + ", not the " + std::to_string(NEXP) +
                                      " gate rows and 1 shared row k_router_route reads");
         const bool router_bf16 = env_int("FNX_ROUTER_BF16", FNX_QWEN4 ? 1 : 0) != 0;
@@ -1045,7 +1045,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 const Tensor& t_qkvg = L(l, "attn_qkv_gate.weight");
                 const int qkv_total = 2 * NKH * HS + NVH * HS;
                 if (t_qkvg.ne[0] != N || t_qkvg.ne[1] != qkv_total + NVH * HS)
-                    throw std::runtime_error("fnx: " + t_qkvg.name + " is [" + std::to_string(t_qkvg.ne[0]) + ", " +
+                    throw std::runtime_error("slenderengine: " + t_qkvg.name + " is [" + std::to_string(t_qkvg.ne[0]) + ", " +
                                              std::to_string(t_qkvg.ne[1]) + "], expected [" + std::to_string(N) + ", " +
                                              std::to_string(qkv_total + NVH * HS) + "]");
                 std::vector<int> qkvz_rows = conv_rows;
@@ -1059,7 +1059,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 // gdn_core.cuh expects ab = [alpha (nv rows); beta (nv rows)], so load alpha FIRST then beta SECOND.
                 const Tensor& t_ba = L(l, "ssm_beta_alpha.weight");
                 if (t_ba.ne[0] != N || t_ba.ne[1] != 2 * NVH)
-                    throw std::runtime_error("fnx: " + t_ba.name + " is [" + std::to_string(t_ba.ne[0]) + ", " +
+                    throw std::runtime_error("slenderengine: " + t_ba.name + " is [" + std::to_string(t_ba.ne[0]) + ", " +
                                              std::to_string(t_ba.ne[1]) + "], expected [" + std::to_string(N) + ", " +
                                              std::to_string(2 * NVH) + "]");
                 std::vector<int> ab_rows;
@@ -1105,7 +1105,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             const Tensor& iq = L(l, "indexer.q_proj.weight");
             const Tensor& ik = L(l, "indexer.k_proj.weight");
             if (iq.ne[1] != QSA_HEADS * QSA_KEY || iq.ne[0] != N || ik.ne[1] != QSA_KEY || ik.ne[0] != N)
-                throw std::runtime_error("fnx: " + iq.name + " is " + std::to_string(iq.ne[0]) + " by " + std::to_string(iq.ne[1]) +
+                throw std::runtime_error("slenderengine: " + iq.name + " is " + std::to_string(iq.ne[0]) + " by " + std::to_string(iq.ne[1]) +
                                          " and " + ik.name + " is " + std::to_string(ik.ne[0]) + " by " + std::to_string(ik.ne[1]) +
                                          ", not the " + std::to_string(N) + " by " + std::to_string(QSA_HEADS * QSA_KEY) + " and " +
                                          std::to_string(N) + " by " + std::to_string(QSA_KEY) + " k_idx_proj reads");
@@ -1122,16 +1122,16 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
         w.sh_gu = up.dense(up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
         w.sh_down = up.dense(up.cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
-        if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("fnx: the shared expert is not Q8_0");
+        if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("slenderengine: the shared expert is not Q8_0");
         if (l == PLE_LAYER) {
             const Tensor& pk = L(l, "ple_key.weight");
             const Tensor& pv = L(l, "ple_value.weight");
             // dense() reads N-wide xq rows and writes D-float rows into b->ple_key, N-float into b->ple_val
             if (pk.ne[0] != N || pk.ne[1] != D)
-                throw std::runtime_error("fnx: " + pk.name + " is " + std::to_string(pk.ne[0]) + " by " + std::to_string(pk.ne[1]) +
+                throw std::runtime_error("slenderengine: " + pk.name + " is " + std::to_string(pk.ne[0]) + " by " + std::to_string(pk.ne[1]) +
                                          ", not the " + std::to_string(N) + " by " + std::to_string(D) + " its dense into the ple_key rows reads");
             if (pv.ne[0] != N || pv.ne[1] != N)
-                throw std::runtime_error("fnx: " + pv.name + " is " + std::to_string(pv.ne[0]) + " by " + std::to_string(pv.ne[1]) +
+                throw std::runtime_error("slenderengine: " + pv.name + " is " + std::to_string(pv.ne[0]) + " by " + std::to_string(pv.ne[1]) +
                                          ", not the " + std::to_string(N) + " by " + std::to_string(N) + " its dense into the ple_val rows reads");
             c.ple_key = up.dense(up.rows(pk, range(0, (int) pk.ne[1])));
             c.ple_value = up.dense(up.rows(pv, range(0, (int) pv.ne[1])));
@@ -1140,7 +1140,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             c.ple_norm_conv = up.f32(L(l, "ple_norm_conv.weight"), D);
             const Tensor& pc = L(l, "ple_conv1d.weight");   // k_ple_conv reads w[ch * 4 + k]: 4 a row, D of them
             if (pc.ne[0] != 4 || pc.ne[1] != D)
-                throw std::runtime_error("fnx: " + pc.name + " is " + std::to_string(pc.ne[0]) + " by " + std::to_string(pc.ne[1]) +
+                throw std::runtime_error("slenderengine: " + pc.name + " is " + std::to_string(pc.ne[0]) + " by " + std::to_string(pc.ne[1]) +
                                          ", not the 4 by " + std::to_string(D) + " k_ple_conv reads");
             c.ple_conv = up.f32(pc, 4 * D);
         }
@@ -1205,7 +1205,7 @@ struct MtpFiles {
         if (ex == "q2_0") experts(dir + "/experts.bin");
         else if (ex == "q4_0") experts_blocks(dir + "/experts-q4_0.bin", T_Q4_0, 18);
         else throw std::runtime_error("mtp: FNX_MTP_EXPERTS=" + ex + ": q2_0 or q4_0");
-        std::fprintf(stderr, "fnx: draft layer experts %s\n", ex.c_str());
+        std::fprintf(stderr, "slenderengine: draft layer experts %s\n", ex.c_str());
         views();
     }
     ~MtpFiles() { if (base) munmap(base, size); }
@@ -1651,7 +1651,7 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         const std::string prefix = detect_mtp_block_prefix(*mg);
         if (prefix.empty())
             throw std::runtime_error("mtp: no blk.<id>.nextn.eh_proj.weight found in " + (dir == "nextn" ? std::string("main GGUF") : dir));
-        std::fprintf(stderr, "fnx: loading GGUF MTP draft block %s from %s (%zu draft vocab tokens)\n",
+        std::fprintf(stderr, "slenderengine: loading GGUF MTP draft block %s from %s (%zu draft vocab tokens)\n",
                      prefix.c_str(), dir == "nextn" ? "main GGUF" : dir.c_str(), vocab.size());
         for (int c = 0; c < NCARD; ++c)
             th.emplace_back([&, c] {
@@ -1740,7 +1740,7 @@ Fp8BlockMeta detect_fp8_block_meta(const Gguf& g) {
             }
             if (const Tensor* sc = g.find(name + "_scale_inv"); sc != nullptr) {
                 if (sc->type != T_F32) {
-                    throw std::runtime_error("fnx: Block-FP8 scale tensor " + sc->name + " is ggml type " +
+                    throw std::runtime_error("slenderengine: Block-FP8 scale tensor " + sc->name + " is ggml type " +
                                              std::to_string(sc->type) + ", expected F32");
                 }
                 const int64_t exp_k = (t.ne[0] + meta.block_k - 1) / meta.block_k;
@@ -1748,7 +1748,7 @@ Fp8BlockMeta detect_fp8_block_meta(const Gguf& g) {
                 const bool scalar_ok = (sc->ne[0] == 1 && sc->ne[1] == 1);
                 const bool block_ok = (sc->ne[0] == exp_k && sc->ne[1] == exp_n && sc->ne[2] == t.ne[2]);
                 if (!scalar_ok && !block_ok) {
-                    throw std::runtime_error("fnx: Block-FP8 scale tensor " + sc->name + " shape [" +
+                    throw std::runtime_error("slenderengine: Block-FP8 scale tensor " + sc->name + " shape [" +
                                              std::to_string(sc->ne[0]) + ", " + std::to_string(sc->ne[1]) +
                                              "] does not match F8_E4M3 weight " + name + " [" +
                                              std::to_string(t.ne[0]) + ", " + std::to_string(t.ne[1]) +
@@ -1770,7 +1770,7 @@ static void check_supported(const Gguf& g) {
     const Fp8BlockMeta fp8 = detect_fp8_block_meta(g);
     if (fp8.detected) {
         std::fprintf(stderr,
-                     "fnx: detected Block-FP8 F8_E4M3 metadata (%zu weight tensors, %zu weight_scale_inv tensors, "
+                     "slenderengine: detected Block-FP8 F8_E4M3 metadata (%zu weight tensors, %zu weight_scale_inv tensors, "
                      "block [%d, %d], embed_fp8=%d)\n",
                      fp8.weight_tensors, fp8.scale_inv_tensors, fp8.block_n, fp8.block_k,
                      fp8.embed_tokens_fp8 ? 1 : 0);
@@ -1800,7 +1800,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         // a build for another count than the cards it is given is a config or build mistake (a 2-card binary on
         // prod's three would serve, slower): CUDA_VISIBLE_DEVICES (the config's "gpu") must name exactly NCARD
         if (ndev != NCARD)
-            throw std::runtime_error("fnx: built for " + std::to_string(NCARD) + " cards (FNX_NCARD), " + std::to_string(ndev) +
+            throw std::runtime_error("slenderengine: built for " + std::to_string(NCARD) + " cards (FNX_NCARD), " + std::to_string(ndev) +
                                      " visible: set CUDA_VISIBLE_DEVICES (a config's \"gpu\") to " + std::to_string(NCARD) +
                                      " of them, or build for " + std::to_string(ndev) + " (make FNX_NCARD=" + std::to_string(ndev) + ")");
         check_cards();
@@ -1827,7 +1827,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         g.i(p + "attention.indexer.head_count") != QSA_HEADS || g.i(p + "attention.indexer.key_length") != QSA_KEY ||
         g.i(p + "attention.indexer.top_k") != QSA_TOP_K || g.i(p + "expert_used_count") != TOPK ||
         g.i(p + "rope.dimension_count") != NROT)
-        throw std::runtime_error("fnx: this GGUF's geometry is not Qwen4-35B-A3B's");
+        throw std::runtime_error("slenderengine: this GGUF's geometry is not Qwen4-35B-A3B's");
 #else
     if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
         g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
@@ -1836,13 +1836,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         g.i(p + "attention.indexer.head_count") != QSA_HEADS || g.i(p + "attention.indexer.key_length") != QSA_KEY ||
         g.i(p + "attention.indexer.top_k") != QSA_TOP_K || g.i(p + "expert_used_count") != TOPK ||
         g.i(p + "rope.dimension_count") != NROT)
-        throw std::runtime_error("fnx: this GGUF's geometry is not Flash-Next's");
+        throw std::runtime_error("slenderengine: this GGUF's geometry is not Flash-Next's");
 #endif
     // the shared expert is split by the routed experts' ff ranges (CardW ff0, ff1)
     for (int l = 0; l < NL; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
         if (g.t(b + "ffn_gate_shexp.weight").ne[1] != FF || g.t(b + "ffn_up_shexp.weight").ne[1] != FF || g.t(b + "ffn_down_shexp.weight").ne[0] != FF)
-            throw std::runtime_error("fnx: layer " + std::to_string(l) + "'s shared expert is not " + std::to_string(FF) + " wide");
+            throw std::runtime_error("slenderengine: layer " + std::to_string(l) + "'s shared expert is not " + std::to_string(FF) + " wide");
     }
 #endif
     eps = (float) g.f(p + "attention.layer_norm_rms_epsilon");
@@ -1850,7 +1850,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     // the trained length bounds the context (Engine refuses past it, or past it x FNX_ROPE_SCALE), so a model must name it
     {
         const int64_t n = g.i(p + "context_length");
-        if (n <= 0 || n > INT32_MAX) throw std::runtime_error("fnx: " + p + "context_length " + std::to_string(n) + " is not a context length");
+        if (n <= 0 || n > INT32_MAX) throw std::runtime_error("slenderengine: " + p + "context_length " + std::to_string(n) + " is not a context length");
         ctx_train = (int) n;
     }
     // the model's own rotary scaling, which Engine runs by default (choose_rope); what sFNX cannot follow throws here
@@ -1875,17 +1875,17 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (!ple_gguf.empty()) {
         ple_g = std::make_unique<Gguf>(ple_gguf, Gguf::OpenMode::SingleFile);
         ple_table = &ple_g->t("per_layer_token_embd.weight");
-        std::fprintf(stderr, "fnx: using external PLE table from %s\n", ple_gguf.c_str());
+        std::fprintf(stderr, "slenderengine: using external PLE table from %s\n", ple_gguf.c_str());
     } else {
         ple_table = &g.t("per_layer_token_embd.weight");
     }
-    if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
+    if (tok_embd->type != T_Q8_0) throw std::runtime_error("slenderengine: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
     {
         const uint32_t pt = ple_table->type;
         const bool ple_ok = pt == T_IQ4_NL || pt == T_Q8_0 || pt == T_Q5_0 || pt == T_Q5_1 ||
                             pt == T_Q4_0 || pt == T_Q4_1 || pt == T_BF16 || pt == T_F16 || pt == T_F32;
         if (!ple_ok)
-            throw std::runtime_error("fnx: per_layer_token_embd.weight has unsupported ggml type " + std::to_string(pt) +
+            throw std::runtime_error("slenderengine: per_layer_token_embd.weight has unsupported ggml type " + std::to_string(pt) +
                                      " (supported: IQ4_NL, Q8_0, Q5_0, Q5_1, Q4_0, Q4_1, BF16, F16, F32)");
     }
     vocab = (int) tok_embd->ne[1];
@@ -1893,7 +1893,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     {
         const auto t0 = std::chrono::steady_clock::now();
         for (const Tensor* t : {tok_embd, ple_table}) lock_in_ram(*t);
-        std::fprintf(stderr, "fnx: %s and %s (%.1f GB) locked in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
+        std::fprintf(stderr, "slenderengine: %s and %s (%.1f GB) locked in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
                      (tok_embd->nbytes + ple_table->nbytes) / 1e9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
@@ -1902,25 +1902,25 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     // the gather reads ple_mult[0..PLE_ORDERS) and a head h at mixed % ple_vocab[h] + ple_off[h]: the arrays must be that
     // long and every head's range must stay inside the table, or the gather reads rows (or zero-modulo) the metadata invented
     if (ple_mult.size() != PLE_ORDERS || ple_off.size() != PLE_HEADS || ple_vocab.size() != PLE_HEADS)
-        throw std::runtime_error("fnx: the PLE metadata holds " + std::to_string(ple_mult.size()) + " multipliers and " +
+        throw std::runtime_error("slenderengine: the PLE metadata holds " + std::to_string(ple_mult.size()) + " multipliers and " +
                                  std::to_string(ple_off.size()) + " offsets and " + std::to_string(ple_vocab.size()) +
                                  " vocab sizes, want " + std::to_string(PLE_ORDERS) + " and " + std::to_string(PLE_HEADS) + " and " +
                                  std::to_string(PLE_HEADS));
     {
         // a zero multiplier drops its n-gram from the hash silently: the gather still runs, on fewer orders than the model trained with
         for (int j = 0; j < PLE_ORDERS; ++j)
-            if (!ple_mult[j]) throw std::runtime_error("fnx: PLE multiplier " + std::to_string(j) + " is 0, which drops that n-gram from the hash");
+            if (!ple_mult[j]) throw std::runtime_error("slenderengine: PLE multiplier " + std::to_string(j) + " is 0, which drops that n-gram from the hash");
         static_assert(PLE_HEADS * PLE_DIM == N, "the gather tiles PLE_HEADS rows of PLE_DIM into one embedding row");
         if (ple_table->ne[0] != PLE_DIM)
-            throw std::runtime_error("fnx: " + ple_table->name + " is " + std::to_string(ple_table->ne[0]) + " a row, not the " +
+            throw std::runtime_error("slenderengine: " + ple_table->name + " is " + std::to_string(ple_table->ne[0]) + " a row, not the " +
                                      std::to_string(PLE_DIM) + " the gather tiles into the embedding");
         const uint64_t rows = (uint64_t) ple_table->ne[1];   // the gather reads rows of per_layer_token_embd, not the layer's key table
         for (int h = 0; h < PLE_HEADS; ++h) {
             // head h gathers rows [off, off+vocab): bound each side on its own so a negative offset (which wraps huge)
             // trips the check instead of slipping past a summed top
-            if (!ple_vocab[h]) throw std::runtime_error("fnx: PLE head " + std::to_string(h) + " has an empty vocabulary");
+            if (!ple_vocab[h]) throw std::runtime_error("slenderengine: PLE head " + std::to_string(h) + " has an empty vocabulary");
             if (ple_off[h] >= rows || ple_vocab[h] > rows - ple_off[h])
-                throw std::runtime_error("fnx: PLE head " + std::to_string(h) + " gathers from row " + std::to_string((int64_t) ple_off[h]) +
+                throw std::runtime_error("slenderengine: PLE head " + std::to_string(h) + " gathers from row " + std::to_string((int64_t) ple_off[h]) +
                                          " for " + std::to_string(ple_vocab[h]) + ", past " + ple_table->name + "'s " + std::to_string(rows));
         }
     }
@@ -1944,26 +1944,26 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (int c = 0; c < NCARD; ++c) {
         const std::string slice = "card " + std::to_string(c) + "'s FF slice [" + std::to_string(ffparts[c][0]) + ", " +
                                   std::to_string(ffparts[c][1]) + ")";
-        if (ffparts[c][0] % 32 || ffparts[c][1] % 32) throw std::runtime_error("fnx: " + slice + " is not whole 32-value blocks");
+        if (ffparts[c][0] % 32 || ffparts[c][1] % 32) throw std::runtime_error("slenderengine: " + slice + " is not whole 32-value blocks");
         if (ffparts[c][1] - ffparts[c][0] > FF_CARD_MAX)
-            throw std::runtime_error("fnx: " + slice + " is wider than FF_CARD_MAX (" + std::to_string(FF_CARD_MAX) + ")");
-        if (ffparts[c][0] != (c ? ffparts[c - 1][1] : 0)) throw std::runtime_error("fnx: " + slice + " does not start where the last ended");
+            throw std::runtime_error("slenderengine: " + slice + " is wider than FF_CARD_MAX (" + std::to_string(FF_CARD_MAX) + ")");
+        if (ffparts[c][0] != (c ? ffparts[c - 1][1] : 0)) throw std::runtime_error("slenderengine: " + slice + " does not start where the last ended");
     }
-    if (ffparts[NCARD - 1][1] != FF) throw std::runtime_error("fnx: the cards' FF slices do not cover the FF width");
+    if (ffparts[NCARD - 1][1] != FF) throw std::runtime_error("slenderengine: the cards' FF slices do not cover the FF width");
     {   // every value head on exactly one card, beside its key head (value head v belongs to key head v % NKH)
         std::vector<int> seen(NVH, 0);
         for (int c = 0; c < NCARD; ++c)
             for (const int v : vparts[(size_t) c]) {
-                if (v < 0 || v >= NVH) throw std::runtime_error("fnx: card " + std::to_string(c) + " lists value head " + std::to_string(v));
+                if (v < 0 || v >= NVH) throw std::runtime_error("slenderengine: card " + std::to_string(c) + " lists value head " + std::to_string(v));
                 ++seen[(size_t) v];
                 const int k = v % NKH;
                 if (k < kparts[c][0] || k >= kparts[c][0] + kparts[c][1])
-                    throw std::runtime_error("fnx: card " + std::to_string(c) + " has value head " + std::to_string(v) + " without its key head " +
+                    throw std::runtime_error("slenderengine: card " + std::to_string(c) + " has value head " + std::to_string(v) + " without its key head " +
                                              std::to_string(k));
             }
         for (int v = 0; v < NVH; ++v)
             if (seen[(size_t) v] != 1)
-                throw std::runtime_error("fnx: value head " + std::to_string(v) + " is on " + std::to_string(seen[(size_t) v]) + " cards");
+                throw std::runtime_error("slenderengine: value head " + std::to_string(v) + " is on " + std::to_string(seen[(size_t) v]) + " cards");
     }
     const int vstep = (vocab + NCARD - 1) / NCARD;
     for (int c = 0; c < NCARD; ++c) {
@@ -1999,13 +1999,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (how != Load::PLAIN) throw std::runtime_error("27b: plain loads only (the lab's holder does not hold the 27B)");
 #endif
     if (how == Load::ATTACH) {   // a lab worker: the holder's weights are mapped already; take its tables, place the experts
-        if (!image) throw std::runtime_error("fnx: attaching needs the holder's image");
-        if (!store) throw std::runtime_error("fnx: attaching needs the store the holder's memory is mapped in");
+        if (!image) throw std::runtime_error("slenderengine: attaching needs the holder's image");
+        if (!store) throw std::runtime_error("slenderengine: attaching needs the store the holder's memory is mapped in");
         restore(*image, *store);
         place_experts();
         return;
     }
-    if (how == Load::HOLD && !store) throw std::runtime_error("fnx: holding needs a store");
+    if (how == Load::HOLD && !store) throw std::runtime_error("slenderengine: holding needs a store");
 #if !FNX_27B
     if (how == Load::PLAIN) choose_residency();   // the holder leaves that to its workers: every expert to a host copy
 #endif
@@ -2030,7 +2030,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     const double disk = st.disk_bytes() / 1e9, cache = st.cache_bytes() / 1e9;
     char rate[64] = "";
     if (cache < 0.05 * (disk + cache)) std::snprintf(rate, sizeof rate, " at %.2f GB/s", disk / st.read_seconds());
-    std::fprintf(stderr, "fnx: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
+    std::fprintf(stderr, "slenderengine: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
@@ -2043,7 +2043,7 @@ void Model::choose_residency() {
     const char* ram_s = env_raw("FNX_EXPERT_RAM_GIB");
     const char* arena_s = env_raw("FNX_ARENA");
     if (arena_s && std::strcmp(arena_s, "0") && std::strcmp(arena_s, "1"))
-        throw std::runtime_error(std::string("fnx: FNX_ARENA: 0 or 1, not '") + arena_s + "'");
+        throw std::runtime_error(std::string("slenderengine: FNX_ARENA: 0 or 1, not '") + arena_s + "'");
 #if FNX_QWEN4
     // Qwen4-35B-A3B fits all experts in VRAM on TP2/TP4: default to all-resident (no Flash-Next 48x512 route profile needed)
     // unless FNX_ARENA=1 or FNX_EXPERT_RAM_GIB=<GiB> is explicitly requested.
@@ -2058,9 +2058,9 @@ void Model::choose_residency() {
         char* end = nullptr;
         ram_gib = std::strtod(ram_s, &end);
         if (end == ram_s || *end || ram_gib < 0)
-            throw std::runtime_error(std::string("fnx: FNX_EXPERT_RAM_GIB: GiB (0 or more) or off, not '") + ram_s + "'");
+            throw std::runtime_error(std::string("slenderengine: FNX_EXPERT_RAM_GIB: GiB (0 or more) or off, not '") + ram_s + "'");
     }
-    if (arena && !cache) throw std::runtime_error("fnx: FNX_EXPERT_RAM_GIB=off needs FNX_ARENA=0 (the arena lends the cache's slots)");
+    if (arena && !cache) throw std::runtime_error("slenderengine: FNX_EXPERT_RAM_GIB=off needs FNX_ARENA=0 (the arena lends the cache's slots)");
     if (cache) {
         const double want = ram_gib * (double) (1ull << 30);
         const char* prof_s = env_raw("FNX_EXPERT_PROFILE");
@@ -2070,7 +2070,7 @@ void Model::choose_residency() {
         {
             std::FILE* f = std::fopen(prof, "rb");
             if (!f || std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) != cnt.size() || std::fgetc(f) != EOF)
-                throw std::runtime_error(std::string("fnx: FNX_EXPERT_PROFILE ") + prof + ": not " + std::to_string(cnt.size()) + " tallies");
+                throw std::runtime_error(std::string("slenderengine: FNX_EXPERT_PROFILE ") + prof + ": not " + std::to_string(cnt.size()) + " tallies");
             std::fclose(f);
         }
         // decode and prompt picks weighted equally (each kind's share of its total), per byte; the coldest go to RAM
@@ -2101,7 +2101,7 @@ void Model::choose_residency() {
             moved += bytes[(size_t) (i / NEXP)];
             ++n;
         }
-        std::fprintf(stderr, "fnx: %d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", n, NL * NEXP, moved / (1ull << 30), prof,
+        std::fprintf(stderr, "slenderengine: %d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", n, NL * NEXP, moved / (1ull << 30), prof,
                      ram_extra ? (" (" + std::to_string(ram_extra) + " of them because VRAM was short)").c_str() : "");
     }
 }
@@ -2127,7 +2127,7 @@ void each_card(std::vector<CardW>& cards, F f) {
 void Model::place_experts() {
     choose_residency();
     each_card(cards, [&](CardW& c) {
-        if (c.ec_host_gu.size() != (size_t) NL * NEXP) throw std::runtime_error("fnx: placing experts needs their host copies");
+        if (c.ec_host_gu.size() != (size_t) NL * NEXP) throw std::runtime_error("slenderengine: placing experts needs their host copies");
         const size_t before = c.bytes;
         Up up{c, nullptr, &c.expert_mem};
         if (resident.empty()) {   // every expert in VRAM: each layer's host copy is one block
@@ -2170,7 +2170,7 @@ struct Img {
     size_t at = 0;
     template <typename T> void put(const T& v) { s.append((const char*) &v, sizeof v); }
     template <typename T> void get(T& v) {
-        if (at + sizeof v > s.size()) throw std::runtime_error("fnx: the holder's image is short");
+        if (at + sizeof v > s.size()) throw std::runtime_error("slenderengine: the holder's image is short");
         std::memcpy((void*) &v, s.data() + at, sizeof v);
         at += sizeof v;
     }
@@ -2181,7 +2181,7 @@ struct Img {
     template <typename T> void get_vec(std::vector<T>& v) {
         uint64_t n = 0;
         get(n);
-        if (at + n * sizeof(T) > s.size()) throw std::runtime_error("fnx: the holder's image is short");
+        if (at + n * sizeof(T) > s.size()) throw std::runtime_error("slenderengine: the holder's image is short");
         v.resize(n);
         std::memcpy((void*) v.data(), s.data() + at, n * sizeof(T));
         at += n * sizeof(T);
@@ -2235,16 +2235,16 @@ void Model::restore(const std::string& image, const Store& store) {
     Img m{image};
     uint32_t magic = 0;
     m.get(magic);
-    if (magic != 0x31474d49) throw std::runtime_error("fnx: not a holder's image");
+    if (magic != 0x31474d49) throw std::runtime_error("slenderengine: not a holder's image");
     for (CardW& c : cards) {
         card_fields(c, [&](auto& v) { m.get(v); });
         m.get_vec(c.L);
         m.get_vec(c.ec_host_gu);
         m.get_vec(c.ec_host_dn);
-        if (c.L.size() != (size_t) NL) throw std::runtime_error("fnx: the holder's image has another layer count");
+        if (c.L.size() != (size_t) NL) throw std::runtime_error("slenderengine: the holder's image has another layer count");
         card_ptrs(c, [&](auto& p) { store.move_ptr(p); });
     }
-    if (m.at != image.size()) throw std::runtime_error("fnx: the holder's image is longer than its cards");
+    if (m.at != image.size()) throw std::runtime_error("slenderengine: the holder's image is longer than its cards");
 }
 
 }  // namespace fnx

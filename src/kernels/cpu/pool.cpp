@@ -57,10 +57,10 @@ uint64_t umwait_cycles() {
         int r[4] = {0, 0, 0, 0};
         __cpuidex(r, 7, 0);
         if (((r[2] >> 5) & 1) == 0) {
-            std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: this CPU has no WAITPKG, the workers spin\n");
+            std::fprintf(stderr, "slenderengine: STRATA_POOL_UMWAIT: this CPU has no WAITPKG, the workers spin\n");
             return (uint64_t) 0;
         }
-        std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: parked workers wait with UMWAIT (%lld cycles)\n", std::atoll(e));
+        std::fprintf(stderr, "slenderengine: STRATA_POOL_UMWAIT: parked workers wait with UMWAIT (%lld cycles)\n", std::atoll(e));
         return (uint64_t) std::atoll(e);
 #else
         return (uint64_t) 0;
@@ -1370,7 +1370,7 @@ int ExpertPool::numa_plan_phase(int per, int nb, int64_t row_bytes) {
 
 uint32_t ExpertPool::begin_batch(int n) {
     if (n < 0 || n > 0xffff) {
-        std::fprintf(stderr, "strata: expert pool batch of %d jobs is out of range\n", n);
+        std::fprintf(stderr, "slenderengine: expert pool batch of %d jobs is out of range\n", n);
         std::abort();
     }
     // Every job of the previous batch has completed (`wait_done`), and a claim of it can no longer succeed, so
@@ -1405,7 +1405,7 @@ void ExpertPool::wait_parked(const char* what) {
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u) t0 = now;
         else if (now - t0 > kStall) {
-            std::fprintf(stderr, "strata: the CPU expert pool stalled %s (%u of %d workers parked)%s - stopping the engine "
+            std::fprintf(stderr, "slenderengine: the CPU expert pool stalled %s (%u of %d workers parked)%s - stopping the engine "
                                  "so the server can start it again (issue #29)\n",
                          what, parked_count(), n_, numa_counters().c_str());
             strata::core::release_gpu_waits(stderr);   // #267: the GPU may be spinning on this layer's flag
@@ -1432,7 +1432,7 @@ void ExpertPool::wait_done(int n) {
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u || d != seen) { t0 = now; seen = d; }     // progress restarts the clock
         else if (now - t0 > kStall) {
-            std::fprintf(stderr, "strata: the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked%s - "
+            std::fprintf(stderr, "slenderengine: the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked%s - "
                                  "stopping the engine so the server can start it again (issue #29)\n",
                          d, n, parked_count(), n_, numa_counters().c_str());
             strata::core::release_gpu_waits(stderr);   // #267
@@ -1650,7 +1650,7 @@ void ExpertPool::wait_h_ready(int e, uint32_t epoch) {
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u) t0 = now;
         else if (now - t0 > kStall) {
-            std::fprintf(stderr, "strata: the CPU expert pool stalled waiting for expert %d's gate/up rows (STRATA_POOL_FUSED) - "
+            std::fprintf(stderr, "slenderengine: the CPU expert pool stalled waiting for expert %d's gate/up rows (STRATA_POOL_FUSED) - "
                                  "stopping the engine so the server can start it again\n", e);
             strata::core::release_gpu_waits(stderr);
             std::fflush(stderr);

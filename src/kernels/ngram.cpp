@@ -606,14 +606,14 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
     out_map = nullptr;
     out_map_bytes = 0;
     if (need > std::numeric_limits<uint64_t>::max() - kPleShmHeaderBytes) {
-        std::fprintf(stderr, "strata: warning: PLE /dev/shm (%s) size overflows header; falling back to mmap\n",
+        std::fprintf(stderr, "slenderengine: warning: PLE /dev/shm (%s) size overflows header; falling back to mmap\n",
                      shm_path.c_str());
         return false;
     }
     const uint64_t file_bytes = kPleShmHeaderBytes + need;
     const int fd = ::open(shm_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) {
-        std::fprintf(stderr, "strata: warning: cannot open PLE /dev/shm file %s (%s); falling back to mmap\n",
+        std::fprintf(stderr, "slenderengine: warning: cannot open PLE /dev/shm file %s (%s); falling back to mmap\n",
                      shm_path.c_str(), std::strerror(errno));
         return false;
     }
@@ -621,7 +621,7 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
         if (errno == EINTR) continue;
         const int e = errno;
         ::close(fd);
-        std::fprintf(stderr, "strata: warning: flock failed on PLE /dev/shm file %s (%s); falling back to mmap\n",
+        std::fprintf(stderr, "slenderengine: warning: flock failed on PLE /dev/shm file %s (%s); falling back to mmap\n",
                      shm_path.c_str(), std::strerror(e));
         return false;
     }
@@ -631,7 +631,7 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
         const int e = errno;
         (void) ::flock(fd, LOCK_UN);
         ::close(fd);
-        std::fprintf(stderr, "strata: warning: fstat failed on PLE /dev/shm file %s (%s); falling back to mmap\n",
+        std::fprintf(stderr, "slenderengine: warning: fstat failed on PLE /dev/shm file %s (%s); falling back to mmap\n",
                      shm_path.c_str(), std::strerror(e));
         return false;
     }
@@ -665,7 +665,7 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
             const uint64_t extra_need = file_bytes > have_blocks ? file_bytes - have_blocks : 0ull;
             if (extra_need > avail) {
                 std::fprintf(stderr,
-                             "strata: warning: PLE /dev/shm (%s) needs %.2f GiB but only %.2f GiB is free; "
+                             "slenderengine: warning: PLE /dev/shm (%s) needs %.2f GiB but only %.2f GiB is free; "
                              "falling back to mmap\n",
                              shm_path.c_str(), (double) extra_need / (1ull << 30), (double) avail / (1ull << 30));
                 if (created_empty) (void) ::unlink(shm_path.c_str());
@@ -676,7 +676,7 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
         }
         if (::ftruncate(fd, (off_t) file_bytes) != 0) {
             const int e = errno;
-            std::fprintf(stderr, "strata: warning: ftruncate failed on PLE /dev/shm %s (%.2f GiB, %s); falling back to mmap\n",
+            std::fprintf(stderr, "slenderengine: warning: ftruncate failed on PLE /dev/shm %s (%.2f GiB, %s); falling back to mmap\n",
                          shm_path.c_str(), (double) file_bytes / (1ull << 30), std::strerror(e));
             if (created_empty) (void) ::unlink(shm_path.c_str());
             (void) ::flock(fd, LOCK_UN);
@@ -687,7 +687,7 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
         const int fe = ::posix_fallocate(fd, 0, (off_t) file_bytes);
         if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
             std::fprintf(stderr,
-                         "strata: warning: PLE /dev/shm %s lacks space for %.2f GiB (%s); falling back to mmap\n",
+                         "slenderengine: warning: PLE /dev/shm %s lacks space for %.2f GiB (%s); falling back to mmap\n",
                          shm_path.c_str(), (double) file_bytes / (1ull << 30), std::strerror(fe));
             if (created_empty) {
                 (void) ::ftruncate(fd, 0);
@@ -701,7 +701,7 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
         void* rw_map = ::mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (rw_map == MAP_FAILED) {
             const int e = errno;
-            std::fprintf(stderr, "strata: warning: mmap(RW) failed on PLE /dev/shm %s (%s); falling back to mmap\n",
+            std::fprintf(stderr, "slenderengine: warning: mmap(RW) failed on PLE /dev/shm %s (%s); falling back to mmap\n",
                          shm_path.c_str(), std::strerror(e));
             if (created_empty) (void) ::unlink(shm_path.c_str());
             (void) ::flock(fd, LOCK_UN);
@@ -754,10 +754,10 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
         hdr.state = kPleShmStateReady;
         std::memcpy(rw_map, &hdr, sizeof hdr);
         ::munmap(rw_map, (size_t) file_bytes);
-        std::fprintf(stderr, "strata: PLE table populated into shared /dev/shm %s (%.2f GiB, %s)\n",
+        std::fprintf(stderr, "slenderengine: PLE table populated into shared /dev/shm %s (%.2f GiB, %s)\n",
                      shm_path.c_str(), (double) need / (1ull << 30), fmt_name);
     } else {
-        std::fprintf(stderr, "strata: PLE table attached to shared /dev/shm %s (%.2f GiB, %s, zero RAM duplication)\n",
+        std::fprintf(stderr, "slenderengine: PLE table attached to shared /dev/shm %s (%.2f GiB, %s, zero RAM duplication)\n",
                      shm_path.c_str(), (double) need / (1ull << 30), fmt_name);
     }
 
@@ -766,7 +766,7 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
     const int map_err = errno;
     ::close(fd);
     if (ro_map == MAP_FAILED) {
-        std::fprintf(stderr, "strata: warning: mmap(RO) failed on PLE /dev/shm %s (%s); falling back to mmap\n",
+        std::fprintf(stderr, "slenderengine: warning: mmap(RO) failed on PLE /dev/shm %s (%s); falling back to mmap\n",
                      shm_path.c_str(), std::strerror(map_err));
         return false;
     }
@@ -1014,7 +1014,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     PleIo effective_mode = want_shm ? PleIo::Shm : io.mode;
     if (effective_mode == PleIo::Shm) {
 #if defined(_WIN32)
-        std::fprintf(stderr, "strata: warning: PLE /dev/shm sharing is only supported on Linux/POSIX; falling back to mmap\n");
+        std::fprintf(stderr, "slenderengine: warning: PLE /dev/shm sharing is only supported on Linux/POSIX; falling back to mmap\n");
         effective_mode = PleIo::Mmap;
 #else
         uint32_t scale_bits = 0;
@@ -1069,7 +1069,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         MEMORYSTATUSEX ms;
         ms.dwLength = sizeof(ms);
         if (GlobalMemoryStatusEx(&ms) && need > ms.ullTotalPhys / 2)
-            std::fprintf(stderr, "strata: warning: --ple-io ram locks %.1f GiB, more than half of this PC's %.1f GiB of RAM\n",
+            std::fprintf(stderr, "slenderengine: warning: --ple-io ram locks %.1f GiB, more than half of this PC's %.1f GiB of RAM\n",
                          (double) need / (1ull << 30), (double) ms.ullTotalPhys / (1ull << 30));
         const strata::platform::LockResult lr =
             strata::platform::lock_resident((void*) impl_->data, need);
@@ -1078,7 +1078,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         } else {
             // a partial lock is not a lock: the unlocked rest would fault on the token path, so give it back
             if (lr.locked_bytes > 0) strata::platform::unlock_resident((void*) impl_->data, lr.locked_bytes);
-            std::fprintf(stderr, "strata: PLE table lock failed (%s): touching its pages instead\n",
+            std::fprintf(stderr, "slenderengine: PLE table lock failed (%s): touching its pages instead\n",
                          lr.note.c_str());
             volatile uint8_t sink = 0;
             for (uint64_t off = 0; off < need; off += 4096) sink = sink + impl_->data[off];
@@ -1118,7 +1118,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             struct rlimit up = rl;
             up.rlim_cur = want;
             if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
-                std::fprintf(stderr, "strata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
+                std::fprintf(stderr, "slenderengine: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
                              (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
         }
         if (mlock((const void*) a0, a1 - a0) == 0) {
@@ -1127,12 +1127,12 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             const int why = errno;
             struct rlimit now {};
             if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY && (uint64_t) now.rlim_cur < a1 - a0)
-                std::fprintf(stderr, "strata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
+                std::fprintf(stderr, "slenderengine: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
                                      "(RLIMIT_MEMLOCK). It still works, with the table's pages faulted in but reclaimable; the lock was measured "
                                      "up to 6%% faster in decode (#4671). In a systemd service set LimitMEMLOCK=infinity, elsewhere run `ulimit -l unlimited`\n",
                              (double) (a1 - a0) / (1ull << 30), (double) now.rlim_cur / (1ull << 30));
             else
-                std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
+                std::fprintf(stderr, "slenderengine: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
                                      "but may be reclaimed\n", std::strerror(why));
         }
 #endif

@@ -67,7 +67,7 @@ using gpu::W;
 
 void ck(cudaError_t e, const char* what, int line) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "g4: %s failed: %s (%s:%d)\n", what, cudaGetErrorString(e), __FILE__, line);
+        std::fprintf(stderr, "slenderengine: %s failed: %s (%s:%d)\n", what, cudaGetErrorString(e), __FILE__, line);
         std::exit(1);
     }
 }
@@ -110,7 +110,7 @@ void g4_enable_mmq_kq_default() {
     static bool noted = false;
     if (!noted) {
         noted = true;
-        std::fprintf(stderr, "g4: auto-enabled STRATA_MMQ_KQ=1 on CUDA sm_%d%d for K-quant MoE prefill "
+        std::fprintf(stderr, "slenderengine: auto-enabled STRATA_MMQ_KQ=1 on CUDA sm_%d%d for K-quant MoE prefill "
                              "(STRATA_MMQ_KQ=0 opts out)\n", maj, min);
     }
 #endif
@@ -217,7 +217,7 @@ struct G4Model {
     const W& Wt(const std::string& n) const {
         auto it = t.find(n);
         if (it == t.end()) {
-            std::fprintf(stderr, "g4: missing tensor %s\n", n.c_str());
+            std::fprintf(stderr, "slenderengine: missing tensor %s\n", n.c_str());
             std::exit(1);
         }
         return it->second;
@@ -229,7 +229,7 @@ struct G4Model {
     const float* F(const std::string& n) const {
         auto it = f32.find(n);
         if (it == f32.end()) {
-            std::fprintf(stderr, "g4: missing vector %s\n", n.c_str());
+            std::fprintf(stderr, "slenderengine: missing vector %s\n", n.c_str());
             std::exit(1);
         }
         return it->second;
@@ -249,9 +249,9 @@ struct G4Model {
 bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G4State** out_state) {
     const auto t0 = std::chrono::steady_clock::now();
     g4_enable_mmq_kq_default();
-    std::fprintf(stderr, "g4: opening %s\n", path.c_str());
+    std::fprintf(stderr, "slenderengine: opening %s\n", path.c_str());
     file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
-    std::fprintf(stderr, "g4: metadata parsed\n");
+    std::fprintf(stderr, "slenderengine: metadata parsed\n");
     const strata::GgufModel& gm = *file;
     const strata::GgufFile& meta = gm.meta();
     const strata::MetaValue* arch = meta.get("general.architecture");
@@ -320,7 +320,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         return false;
     }
 
-    std::fprintf(stderr, "g4: geometry ok (N %d, layers %d, experts %d)\n", N, n_layers, n_expert);
+    std::fprintf(stderr, "slenderengine: geometry ok (N %d, layers %d, experts %d)\n", N, n_layers, n_expert);
     // pass 1: everything but the routed experts, on the GPU
     uint64_t bytes = 0;
     auto is_exp = [](const strata::TensorInfo& ti) { return ti.shape.size() == 3; };
@@ -358,7 +358,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
                     gpu::bp422_pack_from_host(src, d, w.n_in, w.n_out, bp_head)) {
                     w.type = gpu::T_Q8_0_BP422;
                     std::fprintf(stderr,
-                                 "g4: packed %s in-place into 6+2 FP32 bit-planes (0 MiB extra weight VRAM, "
+                                 "slenderengine: packed %s in-place into 6+2 FP32 bit-planes (0 MiB extra weight VRAM, "
                                  "%.2f MiB rho2; STRATA_G4_BP_HEAD=0 opts out)\n",
                                  ti.name.c_str(), (double) w.n_out * 2.0 / 1048576.0);
                 } else {
@@ -410,7 +410,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
     embd = Wt("token_embd.weight");
     head = Wopt("output.weight") ? *Wopt("output.weight") : embd;   // tied
 
-    std::fprintf(stderr, "g4: dense set on the GPU, %.2f GiB\n", (double) bytes / (1 << 30));
+    std::fprintf(stderr, "slenderengine: dense set on the GPU, %.2f GiB\n", (double) bytes / (1 << 30));
     // The state first: the KV cache is sized by the context and is the largest single allocation after the dense set, so
     // placing experts before it would spend the reserve the placement rule is supposed to keep.  (The state's type is
     // complete only below, so this is a function call.)
@@ -425,7 +425,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         if (!drafter->load(o.mtp_path, N, n_vocab, err)) {
             return false;
         }
-        std::fprintf(stderr, "g4: mtp drafter loaded from %s (%.1f MiB VRAM, draft_n=%d, pmin=%.2f)\n",
+        std::fprintf(stderr, "slenderengine: mtp drafter loaded from %s (%.1f MiB VRAM, draft_n=%d, pmin=%.2f)\n",
                      o.mtp_path.c_str(), (double) drafter->vram_bytes() / (1 << 20),
                      std::clamp(o.draft_n, 1, 7), o.draft_pmin);
         mtp = std::move(drafter);
@@ -483,10 +483,10 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         host_cap_gib = g4_compute_auto_host_cap_gib(host_total_gib, host_avail_gib);
         host_cap_ceiling_gib = g4_compute_auto_host_cap_ceiling_gib(host_total_gib, host_avail_gib);
         if (host_avail_gib > 0.0) {
-            std::fprintf(stderr, "g4: auto --host-cap %.2f GiB (ceiling %.2f GiB; %.2f GiB RAM available)\n",
+            std::fprintf(stderr, "slenderengine: auto --host-cap %.2f GiB (ceiling %.2f GiB; %.2f GiB RAM available)\n",
                          host_cap_gib, host_cap_ceiling_gib, host_avail_gib);
         } else {
-            std::fprintf(stderr, "g4: auto --host-cap %.2f GiB\n", host_cap_gib);
+            std::fprintf(stderr, "slenderengine: auto --host-cap %.2f GiB\n", host_cap_gib);
         }
     }
     // The plan's `h`, from VRAM free right now (dense set + state + cache + MTP are already allocated) and the pinned cap.
@@ -517,7 +517,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
         if (resolved_profile.empty()) {
             resolved_profile = g4_find_default_profile();
             if (!resolved_profile.empty()) {
-                std::fprintf(stderr, "g4: auto-loaded default routing profile: %s\n", resolved_profile.c_str());
+                std::fprintf(stderr, "slenderengine: auto-loaded default routing profile: %s\n", resolved_profile.c_str());
             } else {
                 resolved_profile = "none";
             }
@@ -531,7 +531,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
             auto t = std::make_unique<G4Tier>();
             if (!t->open(n_layers, n_expert, n_ff_exp, gu_type, d_type, exp_bytes, vram_budget, eff_reserve,
                          staging, o.host_cap_gib, want_h, resolved_profile, err, o.slru)) {
-                err = "g4: the expert tier did not open: " + err;
+                err = "slenderengine: the expert tier did not open: " + err;
                 return false;
             }
             if (t->shortfall_mib() == 0) {
@@ -544,11 +544,11 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
             const int before = t->h();
             const int next = before - drop;
             std::fprintf(stderr,
-                         "g4: tier: %zu MiB short of the %zu MiB reserve at h %d; re-opening with -%zu MiB budget "
+                         "slenderengine: tier: %zu MiB short of the %zu MiB reserve at h %d; re-opening with -%zu MiB budget "
                          "(~%d fewer experts)\n",
                          t->shortfall_mib(), eff_reserve >> 20, before, t->shrink_mib(), drop);
             if (shrink_b >= vram_budget || vram_budget - shrink_b <= eff_reserve || (want_h > 0 && next <= 0)) {
-                err = "g4: the tier could not fit the reserve floor even at h = 1";
+                err = "slenderengine: the tier could not fit the reserve floor even at h = 1";
                 return false;
             }
             vram_budget -= shrink_b;
@@ -556,10 +556,10 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
             tier.reset();   // frees the arena and the pinned set before the next attempt
         }
         if (!tier) {
-            err = "g4: the tier did not converge on a placement that keeps the reserve";
+            err = "slenderengine: the tier did not converge on a placement that keeps the reserve";
             return false;
         }
-        std::fprintf(stderr, "g4: %s\n", tier->line().c_str());
+        std::fprintf(stderr, "slenderengine: %s\n", tier->line().c_str());
     }
     for (int l = 0; l < n_layers; ++l) {
         std::vector<std::pair<const strata::TensorInfo*, size_t>> ex;
@@ -644,7 +644,7 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
                     host_cap_relaxed_nontier = true;
                     const double unpinned_gib = (std::max)(0.0, host_avail_gib - next_host_gib);
                     std::fprintf(stderr,
-                                 "g4: warning: relaxed auto --host-cap from %.2f GiB up to %.2f GiB ceiling "
+                                 "slenderengine: warning: relaxed auto --host-cap from %.2f GiB up to %.2f GiB ceiling "
                                  "(~%.2f GiB of %.2f GiB available RAM stays unpinned; pass --host-cap to override)\n",
                                  host_cap_gib, host_cap_ceiling_gib, unpinned_gib, host_avail_gib);
                 }
@@ -694,11 +694,11 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
             const int max_t = !o.mtp_path.empty() ? gpu::kMaxVerify : 1;
             if (ce->init(*tier, n_layers, n_expert, top_k, N, n_ff_exp, max_t, gu_type, d_type, gu_pad_v2, exp_bytes,
                          ce_err)) {
-                std::fprintf(stderr, "g4: cpu cold experts enabled via GPU doorbell (%s; STRATA_G4_CPU_MOE=0 opts out)\n",
+                std::fprintf(stderr, "slenderengine: cpu cold experts enabled via GPU doorbell (%s; STRATA_G4_CPU_MOE=0 opts out)\n",
                              ce->placement_line().c_str());
                 cpu_experts = std::move(ce);
             } else {
-                std::fprintf(stderr, "g4: cpu cold experts unavailable (%s); using PCIe DMA staging fallback\n",
+                std::fprintf(stderr, "slenderengine: cpu cold experts unavailable (%s); using PCIe DMA staging fallback\n",
                              ce_err.c_str());
             }
         }
@@ -710,38 +710,38 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
 #if defined(STRATA_G4_HAVE_VISION)
         strata::vision::Mmproj mp;
         if (!mp.open(o.mmproj_path, err, "gemma4v")) {
-            err = "g4: mmproj open failed (" + o.mmproj_path + "): " + err;
+            err = "slenderengine: mmproj open failed (" + o.mmproj_path + "): " + err;
             return false;
         }
         if (mp.hp().proj != N) {
-            err = "g4: mmproj projection width (" + std::to_string(mp.hp().proj) +
+            err = "slenderengine: mmproj projection width (" + std::to_string(mp.hp().proj) +
                   ") differs from Gemma 4 embedding width (" + std::to_string(N) + ")";
             return false;
         }
         auto enc = std::make_unique<strata::vision::CudaEncoder>();
         if (!enc->stage(mp, true, err)) {
-            err = "g4: mmproj stage failed: " + err;
+            err = "slenderengine: mmproj stage failed: " + err;
             return false;
         }
         const int vp = mp.hp().patch;
         const int vm = mp.hp().merge;
         mp.release();
         std::fprintf(stderr,
-                     "g4: vision projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
+                     "slenderengine: vision projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
                      "pool=%dx%d, budget=%d)\n",
                      o.mmproj_path.c_str(), (double) enc->weights_bytes() / (1024.0 * 1024.0),
                      enc->is_pinned() ? "pinned" : "pageable", vp, vm, vm, vision_budget);
         vision_enc = std::move(enc);
         vision_enabled = true;
 #else
-        err = "g4: --mmproj requires CUDA build with strata_vision";
+        err = "slenderengine: --mmproj requires CUDA build with strata_vision";
         return false;
 #endif
     }
     gpu_gib = (double) bytes / (1 << 30);
     *out_state = state_guard.release();
     std::fprintf(stderr,
-                 "g4: %s: Gemma 4 26B-A4B, %d layers (%d sliding, window %d; %d global), %d experts top %d, width %d, "
+                 "slenderengine: %s: Gemma 4 26B-A4B, %d layers (%d sliding, window %d; %d global), %d experts top %d, width %d, "
                  "%.2f GiB on the GPU (experts of %d layers), %.2f GiB of experts in pinned host memory, %.1f s\n",
                  path.c_str(), n_layers, n_swa, window, n_layers - n_swa, n_expert, top_k, N, gpu_gib, gpu_exp_layers,
                  host_gib, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -1117,13 +1117,13 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     if (batch_prefill && dense_fp32 && attn == 3) {
         std::string warm_err;
         if (!prefill_ws.warm_handles(stream, copy_stream, warm_err)) {
-            std::fprintf(stderr, "g4: prefill cuBLAS warm_handles skipped: %s\n", warm_err.c_str());
+            std::fprintf(stderr, "slenderengine: prefill cuBLAS warm_handles skipped: %s\n", warm_err.c_str());
         }
     }
     size_t fr = 0, tot = 0;
     G4CK(cudaMemGetInfo(&fr, &tot));
     std::fprintf(stderr,
-                 "g4: state: context %d, KV %s %.2f GiB; the 5 global layers are k_eq_v (one cell a position: "
+                 "slenderengine: state: context %d, KV %s %.2f GiB; the 5 global layers are k_eq_v (one cell a position: "
                  "%.1f KiB each at this context), %.2f GiB of VRAM free after the state\n",
                  ctx, kv_name(o.kv), (double) kv_bytes / (1 << 30),
                  (double) (max_kv * max_hd * kv_elem_bytes(o.kv)) / 1024.0, (double) fr / (1 << 30));
@@ -1724,7 +1724,7 @@ void G4State::prefill(const int32_t* toks, int n) {
                 }
             }
             if (pos + (int) expanded_toks.size() > ctx) {
-                std::fprintf(stderr, "g4: expanded multimodal prompt (%d tokens at pos %d) exceeds context (%d)\n",
+                std::fprintf(stderr, "slenderengine: expanded multimodal prompt (%d tokens at pos %d) exceeds context (%d)\n",
                              (int) expanded_toks.size(), pos, ctx);
                 clear_images();
                 return;
@@ -1833,11 +1833,11 @@ void G4State::prefill(const int32_t* toks, int n) {
                                    borrowed_slru, borrowed_slru_bytes);
     if (!ok) {
         if (has_active_images) {
-            std::fprintf(stderr, "g4: vision prefill failed (%s)\n", err.c_str());
+            std::fprintf(stderr, "slenderengine: vision prefill failed (%s)\n", err.c_str());
             clear_images();
             return;
         }
-        std::fprintf(stderr, "g4: batched prefill fallback to single-token (%s)\n", err.c_str());
+        std::fprintf(stderr, "slenderengine: batched prefill fallback to single-token (%s)\n", err.c_str());
         for (int i = 0; i < n; ++i) forward((int) toks[i]);
         return;
     }
@@ -2667,7 +2667,7 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
         last_on_stream = false;
     }
     if (!mm.vision_enc->create(err, prefill_ws.cublas_handle(), stream)) {
-        err = "g4: vision encoder create failed: " + err;
+        err = "slenderengine: vision encoder create failed: " + err;
         return false;
     }
 
@@ -2787,12 +2787,12 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
     vis_last_peak_mib = peak_mib;
     vis_last_mode = mode_str;
     std::fprintf(stderr,
-                 "g4: vision encoded %zu image(s) (%d cells) in %.1f ms [%s, transient %.1f MiB -> 0 MiB, d_img_embd "
+                 "slenderengine: vision encoded %zu image(s) (%d cells) in %.1f ms [%s, transient %.1f MiB -> 0 MiB, d_img_embd "
                  "%.2f MiB, 0 experts evicted]\n",
                  K, total_rows, enc_ms, mode_str, peak_mib, (double) embd_bytes / (1024.0 * 1024.0));
     return true;
 #else
-    err = "g4: raw image encoding requires CUDA build with strata_vision";
+    err = "slenderengine: raw image encoding requires CUDA build with strata_vision";
     return false;
 #endif
 }
@@ -2895,7 +2895,7 @@ bool g4_plan_image_file(const G4Engine* e, const std::string& path, int& out_cel
                         std::string& err) {
 #if defined(STRATA_G4_HAVE_VISION)
     if (!e || !e->model.vision_enc || !e->model.vision_enc->staged()) {
-        err = "g4: vision projector not staged (pass --mmproj <path> or --vision)";
+        err = "slenderengine: vision projector not staged (pass --mmproj <path> or --vision)";
         return false;
     }
     std::vector<uint8_t> raw;
@@ -2917,7 +2917,7 @@ bool g4_plan_image_file(const G4Engine* e, const std::string& path, int& out_cel
     return true;
 #else
     (void) e; (void) path; (void) out_cells; (void) out_w; (void) out_h;
-    err = "g4: vision encoder requires CUDA build with strata_vision";
+    err = "slenderengine: vision encoder requires CUDA build with strata_vision";
     return false;
 #endif
 }
@@ -2925,7 +2925,7 @@ bool g4_plan_image_file(const G4Engine* e, const std::string& path, int& out_cel
 bool g4_load_images(G4Engine* e, const std::vector<std::string>& paths, const std::vector<int32_t>& ids,
                     const std::vector<uint64_t>& keys, std::vector<G4ImageRef>& out_refs, std::string& err) {
     if (!e || !e->state) {
-        err = "g4: invalid engine handle";
+        err = "slenderengine: invalid engine handle";
         return false;
     }
     return e->state->load_images(paths, ids, keys, out_refs, err);
@@ -2950,7 +2950,7 @@ void g4_set_picks_file(G4Engine* e, const char* path) {
     if (!path || !*path) return;
     std::FILE* f = std::fopen(path, "wb");
     if (!f) {
-        std::fprintf(stderr, "g4: cannot write the picks to %s\n", path);
+        std::fprintf(stderr, "slenderengine: cannot write the picks to %s\n", path);
         return;
     }
     e->state->picks = f;

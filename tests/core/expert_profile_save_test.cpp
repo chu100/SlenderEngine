@@ -2,6 +2,7 @@
 // the profile the engine started from) and write_expert_profile's file, byte for byte tools/make_profile.py's format,
 // read back by read_expert_profile.  CPU only: no device is touched.
 #include "strata/core/expert_cache.hpp"
+#include "strata/platform/test_temp.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -21,6 +22,7 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
+    try {
     using Pair = std::pair<int32_t, int32_t>;
     const int64_t L = 3, E = 4;   // 12 pairs, index = layer * 4 + expert
     std::vector<uint8_t> resident(12, 0);
@@ -42,7 +44,7 @@ int main() {
     check(r0.size() == 12 && r0[0] == Pair(0, 2) && r0[1] == Pair(1, 1) && r0[2] == Pair(2, 0) &&
           r0[3] == Pair(1, 3) && r0[4] == Pair(0, 1) && r0[5] == Pair(0, 0), "without heat: resident, then prior");
 
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "strata_profile_save_test";
+    const std::filesystem::path dir = strata::test_util::unique_temp_path("strata_profile_save_test");
     std::filesystem::create_directories(dir);
     const std::string path = (dir / "learned.bin").string();
     std::string err;
@@ -74,7 +76,12 @@ int main() {
     check(!strata::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
     check(strata::core::read_expert_profile(path, L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
-    std::filesystem::remove_all(dir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
     if (fails == 0) std::puts("expert_profile_save_test: OK");
     return fails == 0 ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "expert_profile_save_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

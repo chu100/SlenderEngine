@@ -32,7 +32,7 @@ constexpr int kStageSlabs = 16;
 bool G4Profile::load(const std::string& path, int want_layers, int want_expert, std::string& err) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
-        err = "g4: cannot open the expert profile " + path;
+        err = "slenderengine: cannot open the expert profile " + path;
         return false;
     }
     std::vector<uint8_t> raw;
@@ -44,7 +44,7 @@ bool G4Profile::load(const std::string& path, int want_layers, int want_expert, 
     if (raw.size() >= 4 && std::memcmp(raw.data(), kMagic, 4) == 0) at = 4;
     uint32_t hdr[5] = {0, 0, 0, 0, 0};
     if (raw.size() < at + sizeof hdr) {
-        err = "g4: " + path + " is too short to hold a profile header";
+        err = "slenderengine: " + path + " is too short to hold a profile header";
         return false;
     }
     std::memcpy(hdr, raw.data() + at, sizeof hdr);
@@ -52,20 +52,20 @@ bool G4Profile::load(const std::string& path, int want_layers, int want_expert, 
     const uint32_t version = hdr[0], nl = hdr[1], ne = hdr[2], want = hdr[3], n_ranked = hdr[4];
     if ((int) nl != want_layers || (int) ne != want_expert) {
         char b[256];
-        std::snprintf(b, sizeof b, "g4: %s is a %ux%u profile but this model is %dx%d", path.c_str(), nl, ne, want_layers,
+        std::snprintf(b, sizeof b, "slenderengine: %s is a %ux%u profile but this model is %dx%d", path.c_str(), nl, ne, want_layers,
                       want_expert);
         err = b;
         return false;
     }
     if (version != kVersion) {
         char b[192];
-        std::snprintf(b, sizeof b, "g4: %s is profile version %u, this build reads %u", path.c_str(), version, kVersion);
+        std::snprintf(b, sizeof b, "slenderengine: %s is profile version %u, this build reads %u", path.c_str(), version, kVersion);
         err = b;
         return false;
     }
     if (n_ranked != (uint32_t) (want_layers * want_expert) || raw.size() < at + (size_t) n_ranked * 4) {
         char b[192];
-        std::snprintf(b, sizeof b, "g4: %s ranks %u experts, not the whole %dx%d table", path.c_str(), n_ranked,
+        std::snprintf(b, sizeof b, "slenderengine: %s ranks %u experts, not the whole %dx%d table", path.c_str(), n_ranked,
                       want_layers, want_expert);
         err = b;
         return false;
@@ -77,7 +77,7 @@ bool G4Profile::load(const std::string& path, int want_layers, int want_expert, 
         const int l = (int) p[0], e = (int) p[1];
         if (l >= want_layers || e >= want_expert) {
             char b[192];
-            std::snprintf(b, sizeof b, "g4: %s pair %u is (layer %d, expert %d), out of range", path.c_str(), i, l, e);
+            std::snprintf(b, sizeof b, "slenderengine: %s pair %u is (layer %d, expert %d), out of range", path.c_str(), i, l, e);
             err = b;
             return false;
         }
@@ -104,12 +104,12 @@ void G4Profile::finalize(std::string& err) {
     for (size_t i = 0; i < ranked.size(); ++i) {
         const int64_t idx = ranked[i].index;
         if (idx < 0 || idx >= (int64_t) rank.size()) {
-            err = "g4: the profile's pair list does not fit the model";
+            err = "slenderengine: the profile's pair list does not fit the model";
             return;
         }
         if (rank[(size_t) idx] >= 0) {   // a duplicate would make two slots for one expert: refuse rather than drop one
             char b[192];
-            std::snprintf(b, sizeof b, "g4: the profile ranks (layer %d, expert %d) twice", ranked[i].layer,
+            std::snprintf(b, sizeof b, "slenderengine: the profile ranks (layer %d, expert %d) twice", ranked[i].layer,
                           ranked[i].expert);
             err = b;
             return;

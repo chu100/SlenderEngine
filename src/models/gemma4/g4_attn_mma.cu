@@ -29,7 +29,7 @@ namespace strata::models::gemma4::gpu {
     do {                                                                                                               \
         cudaError_t e_ = (x);                                                                                          \
         if (e_ != cudaSuccess) {                                                                                       \
-            std::fprintf(stderr, "g4: %s failed: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__);       \
+            std::fprintf(stderr, "slenderengine: %s failed: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__);       \
             std::exit(1);                                                                                              \
         }                                                                                                              \
     } while (0)
@@ -155,7 +155,7 @@ void attn_split_mma(const G4KvLayer& kv, const float* q, float* out, int pos, in
     // cache copy, so a k_eq_v layer stays on the scalar lanes until G1b gives this kernel its own float key path.  Said
     // out loud rather than silently reading the wrong cache.
     if (kd) {
-        std::fprintf(stderr, "g4: the tensor-core lane does not take a k_eq_v layer yet (use --attn exact|split)\n");
+        std::fprintf(stderr, "slenderengine: the tensor-core lane does not take a k_eq_v layer yet (use --attn exact|split)\n");
         std::exit(1);
     }
     if (n <= 0) return;

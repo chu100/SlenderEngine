@@ -43,6 +43,8 @@
 
 namespace fs = std::filesystem;
 
+#include "strata/platform/test_temp.hpp"
+
 namespace {
 
 void require(bool ok, const std::string& message) {
@@ -52,9 +54,8 @@ void require(bool ok, const std::string& message) {
 struct TempDirectory {
     fs::path path;
 
-    explicit TempDirectory(const fs::path& base = fs::temp_directory_path()) {
-        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path = base / ("strata-file-source-test-" + std::to_string(stamp));
+    explicit TempDirectory(const fs::path& base = strata::test_util::temp_root()) {
+        path = base / ("strata-file-source-test-" + strata::test_util::unique_tag());
         fs::create_directories(path);
     }
 

@@ -3950,7 +3950,8 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
     }
 }
 
-bool RouterLookahead::configure_top4(FileExpertSource& source, const std::string& path, std::string& err) {    std::ifstream in(path, std::ios::binary);
+bool RouterLookahead::configure_top4(FileExpertSource& source, const std::string& path, std::string& err) {
+    std::ifstream in(path, std::ios::binary);
     char magic[4] = {0, 0, 0, 0};
     int32_t h[5] = {0, 0, 0, 0, 0};
     if (!in.read(magic, 4) || std::memcmp(magic, "CBG1", 4) != 0 || !in.read(reinterpret_cast<char*>(h), sizeof h)) {
@@ -3975,7 +3976,8 @@ bool RouterLookahead::configure_top4(FileExpertSource& source, const std::string
     std::lock_guard<std::mutex> lk(mu_);
     guess_ = std::move(g);
     guess_bias_ = std::move(b);
-    top4_source_ = &source;    return true;
+    top4_source_ = &source;
+    return true;
 }
 
 void RouterLookahead::run() {
@@ -4008,12 +4010,14 @@ void RouterLookahead::run() {
         const int depth = src_ != nullptr && !src_->read_ahead_open() ? 1 : depth_;   // 149: the gate closed
         const int first = top4 != nullptr ? 1 : 0;
         const int last = top4 != nullptr ? 2 : depth;
-        for (int dj = first; dj < last && layer0 + dj < (int64_t) routers_.size(); ++dj) {        layer = layer0 + dj;
+        for (int dj = first; dj < last && layer0 + dj < (int64_t) routers_.size(); ++dj) {
+        layer = layer0 + dj;
         want.clear();
         wconf.clear();
         atr_rank.clear();
         const bool scored = src_->wants_scores();
-        const uint16_t* weights = top4 != nullptr ? guess_[(size_t) layer].data() : routers_[(size_t) layer].data();        // The router dot is AVX2 (kq_avx2.cpp); a CPU without AVX2 (the experimental older-CPU builds) takes the AVX1
+        const uint16_t* weights = top4 != nullptr ? guess_[(size_t) layer].data() : routers_[(size_t) layer].data();
+        // The router dot is AVX2 (kq_avx2.cpp); a CPU without AVX2 (the experimental older-CPU builds) takes the AVX1
         // one (kq_avx1.cpp) or, without AVX, the same sums in plain C++.  From the Strata_Dirigo fork (rwkeyes): an
         // AVX-only Xeon E5-2687W died here (vpmovzxwd) on its first request.  An estimate only (which experts to
         // prefetch); the order of the additions differs between the three, the output does not depend on it.
@@ -4025,11 +4029,13 @@ void RouterLookahead::run() {
             strata::kernels::cpu::bf16_rows_dot_multi(weights, (int) n_expert_, (int) n_embd_,
                                                       x_.data(), (int) nt, logits.data());
         } else if (strata::kernels::cpu::cpu_avx1_ok()) {
-            strata::kernels::cpu::bf16_rows_dot_multi_avx1(weights, (int) n_expert_,                                                           (int) n_embd_, x_.data(), (int) nt, logits.data());
+            strata::kernels::cpu::bf16_rows_dot_multi_avx1(weights, (int) n_expert_,
+                                                           (int) n_embd_, x_.data(), (int) nt, logits.data());
         } else {
             // a mul and an add, not std::fma: without an FMA instruction that is a libm call per element (74x
             // slower on a Xeon E5-2665, measured by the fork)
-            const uint16_t* rw = weights;            for (int64_t r = 0; r < n_expert_; ++r) {
+            const uint16_t* rw = weights;
+            for (int64_t r = 0; r < n_expert_; ++r) {
                 const uint16_t* wr = rw + (size_t) r * (size_t) n_embd_;
                 for (int64_t t = 0; t < nt; ++t) {
                     const float* xr = x_.data() + (size_t) t * (size_t) n_embd_;
@@ -4048,7 +4054,8 @@ void RouterLookahead::run() {
         if (top4 != nullptr) {
             const float* bias = guess_bias_[(size_t) layer].data();
             for (int64_t t = 0; t < nt; ++t)
-                for (int64_t e = 0; e < n_expert_; ++e) logits[(size_t) (t * n_expert_ + e)] += bias[e];        }
+                for (int64_t e = 0; e < n_expert_; ++e) logits[(size_t) (t * n_expert_ + e)] += bias[e];
+        }
         const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
         const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
         std::vector<uint64_t> sm;
@@ -5710,7 +5717,7 @@ void FileExpertSource::balance_resident(uint64_t low, uint64_t high, uint64_t st
         if (!available_memory_bytes(avail)) break;
     }
     if (tier_end_ != start_end) {
-        std::fprintf(stderr, "strata serve: RAM tier: released %.2f GiB, now %.2f GiB (%.2f GiB available, wanted %.2f)\n",
+        std::fprintf(stderr, "slenderengine serve: RAM tier: released %.2f GiB, now %.2f GiB (%.2f GiB available, wanted %.2f)\n",
                      (double) (start_end - tier_end_) / 1073741824.0, (double) tier_end_ / 1073741824.0,
                      (double) avail / 1073741824.0, (double) low / 1073741824.0);
         return;
@@ -5733,7 +5740,7 @@ void FileExpertSource::balance_resident(uint64_t low, uint64_t high, uint64_t st
     }
     tier_released_.erase(tier_released_.begin(), tier_released_.begin() + (std::ptrdiff_t) done);
     if (done > 0)
-        std::fprintf(stderr, "strata serve: RAM tier: brought back %.2f GiB, now %.2f GiB (%.2f GiB available)\n",
+        std::fprintf(stderr, "slenderengine serve: RAM tier: brought back %.2f GiB, now %.2f GiB (%.2f GiB available)\n",
                      (double) back / 1073741824.0, (double) tier_end_ / 1073741824.0, (double) avail / 1073741824.0);
 #else
     (void) low; (void) high; (void) step;
@@ -6334,7 +6341,7 @@ TailAlt* tail_alt() {
         if (all_ranks) rank = 0;
         else if (rank < 1 || rank > 9) return nullptr;
         auto fail = [](const std::string& why) -> TailAlt* {
-            std::fprintf(stderr, "strata: STRATA_TAIL_ALT is off: %s\n", why.c_str());
+            std::fprintf(stderr, "slenderengine: STRATA_TAIL_ALT is off: %s\n", why.c_str());
             return nullptr;
         };
 #if !defined(_WIN32)
@@ -6401,7 +6408,7 @@ TailAlt* tail_alt() {
             a->req[j].ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
             if (a->req[j].buf == nullptr || a->req[j].ev == nullptr) return fail("buffers");
         }
-        std::fprintf(stderr, "strata serve: STRATA_TAIL_ALT=%d is ON (changes the output): a missed file read routed at rank %d or "
+        std::fprintf(stderr, "slenderengine serve: STRATA_TAIL_ALT=%d is ON (changes the output): a missed file read routed at rank %d or "
                              "lower by every token of a window is computed from %s (%zu file%s, blobs up to %llu B)\n",
                      rank, rank, pack.c_str(), a->files.size(), a->files.size() == 1 ? "" : "s", (unsigned long long) a->max_blob);
         return a;
@@ -6628,7 +6635,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         static const int tail_file_rank = [] {
             const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP_FILE");
             const int r = v != nullptr ? std::atoi(v) : 0;
-            if (r > 0 && r < 10) std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP_FILE=%d is on: a file read routed at rank %d or lower by every token of a window is skipped\n", r, r);
+            if (r > 0 && r < 10) std::fprintf(stderr, "slenderengine serve: STRATA_ROUTE_TAIL_SKIP_FILE=%d is on: a file read routed at rank %d or lower by every token of a window is skipped\n", r, r);
             return r > 0 && r < 10 ? r : 0;
         }();
         const int tail_low = tail_file_rank > 0 && tail_file_rank < tail_rank ? tail_file_rank : tail_rank;
@@ -6664,7 +6671,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         const int b = dash == std::string::npos ? a : std::atoi(part.c_str() + dash + 1);
                         for (int l = std::max(0, a); l <= std::min(255, b); ++l) m[(size_t) l] = 1;
                     }
-                    std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP_FILE_LAYERS=%s: the file skip's rank applies only in these layers\n", v);
+                    std::fprintf(stderr, "slenderengine serve: STRATA_ROUTE_TAIL_SKIP_FILE_LAYERS=%s: the file skip's rank applies only in these layers\n", v);
                     return m;
                 }();
                 if (minr[q] < tail_rank && !file_layers.empty() && (d.layers >= (int64_t) file_layers.size() || !file_layers[(size_t) d.layers])) continue;
@@ -6702,7 +6709,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     const int b = dash == std::string::npos ? a : std::atoi(part.c_str() + dash + 1);
                     for (int l = std::max(0, a); l <= std::min(255, b); ++l) m[(size_t) l] = 1;
                 }
-                std::fprintf(stderr, "strata serve: STRATA_TAIL_ALT_FORCE_LAYERS=%s: every expert of these layers from the alternate pack\n", v);
+                std::fprintf(stderr, "slenderengine serve: STRATA_TAIL_ALT_FORCE_LAYERS=%s: every expert of these layers from the alternate pack\n", v);
                 return m;
             }();
             const bool forced = !force_layers.empty() && d.layers < (int64_t) force_layers.size() && force_layers[(size_t) d.layers];
@@ -6716,7 +6723,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     const char* v = std::getenv("STRATA_TAIL_ALT_TOP");
                     if (v == nullptr || *v == 0) return -1;
                     const int r = std::atoi(v);
-                    std::fprintf(stderr, "strata serve: STRATA_TAIL_ALT_TOP=%d: experts routed at rank <= %d by any token of a window from the alternate pack\n", r, r);
+                    std::fprintf(stderr, "slenderengine serve: STRATA_TAIL_ALT_TOP=%d: experts routed at rank <= %d by any token of a window from the alternate pack\n", r, r);
                     return r;
                 }();
                 // STRATA_TAIL_ALT_TOP_NONRES=1: only experts not resident in VRAM (those already on the CPU path)
@@ -6737,7 +6744,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (n_alt > 0) {
                 const long long u = ta->used.fetch_add(n_alt, std::memory_order_relaxed) + n_alt;
                 if (u / 200000 != (u - n_alt) / 200000)
-                    std::fprintf(stderr, "strata: STRATA_TAIL_ALT: %lld experts from the alternate pack so far\n", u);
+                    std::fprintf(stderr, "slenderengine: STRATA_TAIL_ALT: %lld experts from the alternate pack so far\n", u);
             }
         }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share.
@@ -6982,7 +6989,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
-            std::fprintf(stderr, "strata: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
+            std::fprintf(stderr, "slenderengine: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts could not be launched";
             d.fail_layer = d.layers;
@@ -7353,7 +7360,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.peer != nullptr) {                 // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {
-            std::fprintf(stderr, "strata: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
+            std::fprintf(stderr, "slenderengine: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts failed";
             d.fail_layer = d.layers;
@@ -8023,14 +8030,14 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                     [](uint64_t& a) { detail::HostMemory h; if (!detail::host_available_memory(h)) return false; a = h.available; return true; },
                     [](double s) { std::this_thread::sleep_for(std::chrono::duration<double>(s)); },
                     [&](double w, uint64_t a) {
-                        std::fprintf(stderr, "strata generate: the expert arena needs %.2f GiB of RAM%s and %.2f GiB is "
+                        std::fprintf(stderr, "slenderengine: the expert arena needs %.2f GiB of RAM%s and %.2f GiB is "
                                              "available; waiting up to %.0f s for it (another engine still exiting?) - "
                                              "%.0f s so far (STRATA_ARENA_RAM_WAIT_S changes this)\n",
                                      (double) need / gib, keep_note, (double) a / gib, wait_s, w);
                     },
                     waited, avail);
                 if (came)
-                    std::fprintf(stderr, "strata generate: %.2f GiB of RAM is available now (after %.1f s): loading the "
+                    std::fprintf(stderr, "slenderengine: %.2f GiB of RAM is available now (after %.1f s): loading the "
                                          "expert arena\n", (double) avail / gib, waited);
                 hm.available = avail;
             }
@@ -8041,7 +8048,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                 if (freed > 0) {
                     detail::HostMemory h2;
                     if (detail::host_available_memory(h2)) {
-                        std::fprintf(stderr, "strata generate: the expert arena needs %.2f GiB of RAM and %.2f GiB was available: "
+                        std::fprintf(stderr, "slenderengine: the expert arena needs %.2f GiB of RAM and %.2f GiB was available: "
                                              "gave back %.2f GiB of locked RAM, %.2f GiB is available now\n",
                                      (double) need / gib, (double) hm.available / gib, (double) freed / gib, (double) h2.available / gib);
                         hm.available = h2.available;
@@ -8202,7 +8209,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             const bool alive = arena_pid_alive(cur);
             if (!alive) {
                 if (arena_state->compare_exchange_strong(cur, me, std::memory_order_acq_rel)) {
-                    std::fprintf(stderr, "strata generate: shared expert arena: engine %llu died while reading it; reading it again\n",
+                    std::fprintf(stderr, "slenderengine: shared expert arena: engine %llu died while reading it; reading it again\n",
                                  (unsigned long long) cur);
                     arena_leader = true;
                     break;
@@ -8212,7 +8219,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             if (std::chrono::steady_clock::now() - t_begin > std::chrono::minutes(45)) break;   // (loads it on its own)
             if (!said) {
                 said = true;
-                std::fprintf(stderr, "strata generate: shared expert arena: engine %llu is reading the experts; waiting for it "
+                std::fprintf(stderr, "slenderengine: shared expert arena: engine %llu is reading the experts; waiting for it "
                                      "instead of reading them again\n", (unsigned long long) cur);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -8233,7 +8240,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         st.ok = true;
         st.bytes = want;
         st.seconds = 0.0;
-        std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
+        std::fprintf(stderr, "slenderengine: shared expert arena: already filled by another engine; the read is skipped\n");
     } else if (from_gguf) {
         st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr);
     } else {
@@ -8242,7 +8249,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             st = load_experts_ranges(path, a->data(), loff, lbytes, threads, /*chunk=*/8u << 20, rp, padded_ ? &pad_ : nullptr);
     }
     if (reg.joinable()) reg.join();
-    std::fprintf(stderr, "strata generate: expert arena read %s (%s)\n", unbuffered ? "unbuffered" : "through the file cache",
+    std::fprintf(stderr, "slenderengine: expert arena read %s (%s)\n", unbuffered ? "unbuffered" : "through the file cache",
                  why.c_str());
     if (!st.ok) {
         if (arena_leader) arena_state->store(0, std::memory_order_release);   // (somebody else may try)
@@ -8258,7 +8265,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     }
     if (arena_leader) arena_state->store(kArenaFilled, std::memory_order_release);   // the others may use (and skip reading) it
     if (std::getenv("STRATA_VERIFY_ARENA") != nullptr) {   // tests: the loaded arena's checksum, any loader
-        std::fprintf(stderr, "strata generate: expert arena checksum %016llx (%.2f GiB)\n",
+        std::fprintf(stderr, "slenderengine: expert arena checksum %016llx (%.2f GiB)\n",
                      (unsigned long long) fnv1a64(a->data(), want), (double) want / (1ull << 30));
     }
     // the first start: write experts.bin for the mapped starts after this one - only when the drive has room for it
@@ -8268,7 +8275,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         std::filesystem::path(path).parent_path(), space_ec).available : 0;
     const bool room = !space_ec && free_disk >= want + (uint64_t) blob + (2ull << 30);
     if (arena_mmap && from_gguf && !room)
-        std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: NOT writing %s - %.1f GiB free on that drive, it needs "
+        std::fprintf(stderr, "slenderengine: STRATA_ARENA_MMAP: NOT writing %s - %.1f GiB free on that drive, it needs "
                              "%.1f GiB plus 2 GiB to spare; this start keeps the arena in RAM\n", path.c_str(),
                      (double) free_disk / 1073741824.0, (double) (want + (uint64_t) blob) / 1073741824.0);
     if (arena_mmap && from_gguf && room) {
@@ -8282,7 +8289,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         if (f) ok = std::fclose(f) == 0 && ok;
         if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
         if (!ok) std::remove(tmp.c_str());
-        std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: %s %s (the next start maps it)\n",
+        std::fprintf(stderr, "slenderengine: STRATA_ARENA_MMAP: %s %s (the next start maps it)\n",
                      ok ? "wrote" : "could NOT write", path.c_str());
     }
     arena_ = a;
@@ -8778,7 +8785,7 @@ void ForesightSwap::fill_loop() {
         if (cudaMemcpyAsync((void*) sl.dptr, sl.src, sl.bytes, cudaMemcpyHostToDevice, s) != cudaSuccess ||
             cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
             cudaGetLastError();
-            if (!failed.exchange(true)) std::fprintf(stderr, "strata serve: foresight swap: a copy failed - swap space off\n");
+            if (!failed.exchange(true)) std::fprintf(stderr, "slenderengine serve: foresight swap: a copy failed - swap space off\n");
             continue;   // never marked issued: the slot is never used
         }
         sl.issued.store(true, std::memory_order_release);
@@ -8924,7 +8931,7 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     const int slots = v ? std::atoi(v) : 0;
     if (slots <= 0) return nullptr;
     if (const char* dp = std::getenv("STRATA_VERIFY_DEVICE_PLAN"); dp && std::atoi(dp) != 0) {
-        std::fprintf(stderr, "strata serve: foresight swap: off beside STRATA_VERIFY_DEVICE_PLAN (the device would plan "
+        std::fprintf(stderr, "slenderengine serve: foresight swap: off beside STRATA_VERIFY_DEVICE_PLAN (the device would plan "
                              "resident layers without the host)\n");
         return nullptr;
     }
@@ -8936,11 +8943,11 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     f->verify = env_int("STRATA_FS_VERIFY", 0, 0) != 0;
     std::string err;
     if (!f->init(std::min(slots, 64), layers, experts, card_of_layer, devices, err)) {
-        std::fprintf(stderr, "strata serve: foresight swap: %s - swap space off\n", err.c_str());
+        std::fprintf(stderr, "slenderengine serve: foresight swap: %s - swap space off\n", err.c_str());
         delete f;
         return nullptr;
     }
-    std::fprintf(stderr, "strata serve: foresight swap: %d slots per layer on %zu card(s), up to %d copies per card and "
+    std::fprintf(stderr, "slenderengine serve: foresight swap: %d slots per layer on %zu card(s), up to %d copies per card and "
                          "window, admit after %d miss(es), reuse after %d windows\n",
                  f->slots, devices.size(), f->budget, f->admit, f->depth);
     return f;

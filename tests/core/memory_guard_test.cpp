@@ -1,6 +1,7 @@
 // available_host_bytes(): MemAvailable, the cgroup limits above this process, and the operator's cap, on fixture
 // directories standing in for /proc/meminfo, /proc/self/cgroup and /sys/fs/cgroup.  CPU only, no GPU.
 #include "strata/core/conversation_memory.hpp"
+#include "strata/platform/test_temp.hpp"
 
 #ifdef _WIN32
 #include <process.h>
@@ -33,9 +34,9 @@ constexpr uint64_t GiB = 1ull << 30;
 struct Fixture {
     fs::path dir;
     Fixture() {
-        static int n = 0;
-        dir = fs::temp_directory_path() / ("strata_memory_guard_" + std::to_string((long) ::getpid()) + "_" + std::to_string(n++));
-        fs::remove_all(dir);
+        dir = strata::test_util::unique_temp_path("strata_memory_guard");
+        std::error_code ec;
+        fs::remove_all(dir, ec);
         fs::create_directories(dir / "cgroup");
     }
     ~Fixture() { std::error_code ec; fs::remove_all(dir, ec); }
@@ -57,6 +58,7 @@ struct Fixture {
 }  // namespace
 
 int main() {
+    try {
     // no cgroup limit anywhere ("max" at every level, and the root without memory files): plain MemAvailable
     {
         Fixture f;
@@ -351,4 +353,8 @@ int main() {
     }
     std::printf("memory_guard_test: %d checks passed\n", checks);
     return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "memory_guard_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

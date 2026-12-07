@@ -22,7 +22,7 @@ const KvCfg& kv_cfg() {
             else if (k == "q8_0" || k == "q8") r = {KV_Q8, 32};
             else if (k == "int8" || k == "i8") r = {KV_Q8, 256};
             else {
-                std::fprintf(stderr, "strata-q36: STRATA_Q36_KV=%s: use f16, f32, q8_0 or int8\n", v);
+                std::fprintf(stderr, "slenderengine: STRATA_Q36_KV=%s: use f16, f32, q8_0 or int8\n", v);
                 std::exit(1);
             }
         }

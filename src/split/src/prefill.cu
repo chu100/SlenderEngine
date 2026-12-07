@@ -874,7 +874,7 @@ void pf_lt_calibrate(Engine::Pf& p, cudaStream_t s) {
         cublasLtMatmulDescDestroy(sh->desc), cublasLtMatrixLayoutDestroy(sh->a), cublasLtMatrixLayoutDestroy(sh->b), cublasLtMatrixLayoutDestroy(sh->c);
     }
     cudaFree(dw), cudaFree(dx), cudaFree(dy);
-    std::fprintf(stderr, "fnx: prompt path card %d: hyper-connection down GEMM %s\n", p.dev,
+    std::fprintf(stderr, "slenderengine: prompt path card %d: hyper-connection down GEMM %s\n", p.dev,
                  p.down_lt ? "through cublasLt with an algorithm that gives the same rows at 2048 and 4096 rows (and cublasGemmEx's at 4096)"
                            : "has no row-count-independent algorithm: the split's results differ in the last bits from the unsplit path's");
 }
@@ -1433,9 +1433,9 @@ void Engine::prefill_alloc() {
         }
         for (int c = 0; c < NCARD; ++c) pf_[c]->hcs = all;
         if (asked && !all)
-            std::fprintf(stderr, "fnx: prompt path: the hyper-connection read stays on both cards (no cublasLt algorithm that gives the same rows at 2048 and 4096 rows on this card)\n");
+            std::fprintf(stderr, "slenderengine: prompt path: the hyper-connection read stays on both cards (no cublasLt algorithm that gives the same rows at 2048 and 4096 rows on this card)\n");
         else if (all)
-            std::fprintf(stderr, "fnx: prompt path: the hyper-connection read is split between the cards (%s)\n", pf_[0]->hcs_mode == 1 ? "same results as the unsplit read" : "results differ in the last bits");
+            std::fprintf(stderr, "slenderengine: prompt path: the hyper-connection read is split between the cards (%s)\n", pf_[0]->hcs_mode == 1 ? "same results as the unsplit read" : "results differ in the last bits");
     }
     for (int c = 0; c < NCARD; ++c)
         for (int k = 0; k < NCARD; ++k) {
@@ -1590,7 +1590,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
     if (pf_[0]->seq >= PF_SEQ_RESET) {
-        std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
+        std::fprintf(stderr, "slenderengine: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
     }
     // a prompt shorter than FNX_PF_STAGE_ROWS reads the experts in RAM in place, a chunk at a time

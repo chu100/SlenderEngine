@@ -162,14 +162,14 @@ Cli parse(int argc, char** argv) {
             const char* legacy = std::getenv("STRATA_G4_LEGACY_DP4A_DENSE");
             if (legacy != nullptr && legacy[0] != '\0' && std::strcmp(legacy, "0") != 0) {
                 std::fprintf(stderr,
-                             "g4: warning: --fast with STRATA_G4_LEGACY_DP4A_DENSE=1 enables legacy dp4a dense path "
+                             "slenderengine: warning: --fast with STRATA_G4_LEGACY_DP4A_DENSE=1 enables legacy dp4a dense path "
                              "(disables CUDA Graphs, TC prefill, bp_head, and MTP).\n");
                 c.fast = true;
                 c.fast_experts_only = false;
                 c.fast_dense_fp32 = false;
             } else {
                 std::fprintf(stderr,
-                             "g4: warning: --fast is deprecated and ignored (full speed — CUDA Graphs, TC prefill, "
+                             "slenderengine: warning: --fast is deprecated and ignored (full speed — CUDA Graphs, TC prefill, "
                              "bit-plane head, and MTP — is already ON by default; legacy --fast disabled those paths "
                              "and degraded quality). Set STRATA_G4_LEGACY_DP4A_DENSE=1 only for legacy debugging.\n");
             }
@@ -225,12 +225,12 @@ Cli parse(int argc, char** argv) {
         const std::string resolved = resolve_g4_mmproj(c.mmproj_path, c.model, &diag);
         if (!resolved.empty()) {
             if (!had_explicit || resolved != c.mmproj_path) {
-                std::fprintf(stderr, "g4: auto-discovered mmproj: %s\n", resolved.c_str());
+                std::fprintf(stderr, "slenderengine: auto-discovered mmproj: %s\n", resolved.c_str());
             }
             c.mmproj_path = resolved;
             c.vision = true;
         } else if (!diag.empty() && (had_explicit || c.vision || !c.cli_images.empty())) {
-            std::fprintf(stderr, "g4: mmproj discovery note: %s\n", diag.c_str());
+            std::fprintf(stderr, "slenderengine: mmproj discovery note: %s\n", diag.c_str());
         }
     }
     c.kv = strata::runtime::kv_name_for(c.kv);
@@ -337,7 +337,7 @@ public:
                 std::vector<strata::models::gemma4::G4ImageRef> refs;
                 std::string verr;
                 if (!strata::models::gemma4::g4_load_images(e_, cli_media_paths_, id_vec, {}, refs, verr)) {
-                    std::fprintf(stderr, "g4: image load failed: %s\n", verr.c_str());
+                    std::fprintf(stderr, "slenderengine: image load failed: %s\n", verr.c_str());
                     return false;
                 }
                 cli_media_loaded_ = true;

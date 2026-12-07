@@ -2,6 +2,7 @@
 // reads, and the file - before the geometry check, since the fields after the version are only known to be a
 // version 1 layout.  A version 1 file still loads.  CPU only: no device is touched.
 #include "strata/core/expert_cache.hpp"
+#include "strata/platform/test_temp.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -31,10 +32,11 @@ bool has(const std::string& s, const std::string& what) { return s.find(what) !=
 }  // namespace
 
 int main() {
+    try {
     using Pair = std::pair<int32_t, int32_t>;
     const int64_t L = 2, E = 3;
     const std::vector<Pair> ranked = {{1, 2}, {0, 0}, {1, 0}};
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "strata_profile_version_test";
+    const std::filesystem::path dir = strata::test_util::unique_temp_path("strata_profile_version_test");
     std::filesystem::create_directories(dir);
     const std::string path = (dir / "profile.bin").string();
     std::string err;
@@ -67,7 +69,12 @@ int main() {
     check(set_version(path, 1), "version field rewritten to 1");
     check(strata::core::read_expert_profile(path, L, E, back, slots, err) && back == ranked, "version 1 loads again");
 
-    std::filesystem::remove_all(dir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
     if (fails == 0) std::puts("expert_profile_version_test: OK");
     return fails == 0 ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "expert_profile_version_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

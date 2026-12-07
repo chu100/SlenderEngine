@@ -21,6 +21,8 @@
 #include <unistd.h>
 #endif
 
+#include "strata/platform/test_temp.hpp"
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -33,17 +35,7 @@ void check(bool ok, const std::string& what) {
 struct TempDir {
     fs::path path;
     TempDir() {
-        static int seq = 0;
-#ifdef _WIN32
-        const long pid = (long) _getpid();
-#else
-        const long pid = (long) getpid();
-#endif
-        std::error_code ec;
-        fs::path base = fs::temp_directory_path(ec);
-        if (ec) base = fs::current_path(ec);
-        path = base / ("strata-gguf-split-test-" + std::to_string(pid) + "-" + std::to_string(++seq) + "-" +
-                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        path = strata::test_util::unique_temp_path("strata-gguf-split-test");
         fs::create_directories(path);
     }
     ~TempDir() {

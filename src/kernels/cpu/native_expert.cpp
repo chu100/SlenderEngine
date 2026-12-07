@@ -100,7 +100,7 @@ bool iq4nl_reference_ok() {
             iq4nl_reference_rows(w.data(), rb, n, hp, 1, op, 0, rows);
             for (int r = 0; r < rows; ++r) tr->vec_dot(n, &want[(size_t) r], 0, w.data() + (size_t) r * rb, 0, act.data(), 0, 1);
             if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
-                std::fprintf(stderr, "strata: the window-invariant IQ4_NL rows differ from this ggml-cpu's dot (n=%d): its dot runs per token instead\n", n);
+                std::fprintf(stderr, "slenderengine: the window-invariant IQ4_NL rows differ from this ggml-cpu's dot (n=%d): its dot runs per token instead\n", n);
                 return false;
             }
         }
@@ -141,7 +141,7 @@ bool iq512_reference_ok(int type) {
             want[(size_t) r] = (g / (1.f + std::exp(-g))) * u;
         }
         ok = std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
-        if (!ok) std::fprintf(stderr, "strata: the window-invariant 512-bit rows of type %d differ from this ggml-cpu's dot: its dot runs per token instead\n", type);
+        if (!ok) std::fprintf(stderr, "slenderengine: the window-invariant 512-bit rows of type %d differ from this ggml-cpu's dot: its dot runs per token instead\n", type);
     }
     memo[type] = ok;
     return ok;
@@ -175,7 +175,7 @@ bool x512_one_ok(int type) {
         iq512x_rows(type, w.data(), rb, n, ap, 1, op, 0, rows);
         for (int r = 0; r < rows; ++r) tr->vec_dot(n, &want[(size_t) r], 0, w.data() + (size_t) r * rb, 0, act.data(), 0, 1);
         ok = std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
-        if (!ok) std::fprintf(stderr, "strata: the 512-bit exact one-token rows of type %d differ from this ggml-cpu's dot: not used\n", type);
+        if (!ok) std::fprintf(stderr, "slenderengine: the 512-bit exact one-token rows of type %d differ from this ggml-cpu's dot: not used\n", type);
     }
     memo[type] = ok;
     return ok;

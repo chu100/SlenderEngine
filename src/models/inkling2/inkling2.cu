@@ -144,7 +144,7 @@ bool load_inkling2(Model& m, std::string& err) {
         ++checked;
         size_t sh = 0;
         if (gm.find(name, &sh) != nullptr) { ++found; return; }
-        if (missing < 8) std::fprintf(stderr, "strata-q36: inkling2: missing %s\n", name.c_str());
+        if (missing < 8) std::fprintf(stderr, "slenderengine: inkling2: missing %s\n", name.c_str());
         ++missing;
     };
     want("token_embd.weight");
@@ -185,13 +185,13 @@ bool load_inkling2(Model& m, std::string& err) {
         return false;
     }
     std::fprintf(stderr,
-                 "strata-q36: inkling2 load check: %d physical blocks, loop core [%d, %d) x%d = %d applications, "
+                 "slenderengine: inkling2 load check: %d physical blocks, loop core [%d, %d) x%d = %d applications, "
                  "%lld experts top %lld, n_embd %lld, %lld heads / %lld kv x %d, window %d, %zu tensors checked\n",
                  n_phys, m.loop_start, m.loop_end, m.loop_passes,
                  n_phys + (m.loop_passes - 1) * (m.loop_end - m.loop_start), (long long) g.n_expert,
                  (long long) m.top_k, (long long) g.n_embd, (long long) g.n_head, (long long) g.n_head_kv, g.head_dim,
                  m.window, checked);
-    std::fprintf(stderr, "strata-q36: the Inkling 2 forward is not in this build yet (INK-2)\n");
+    std::fprintf(stderr, "slenderengine: the Inkling 2 forward is not in this build yet (INK-2)\n");
     // INK-6: with STRATA_INK2_IDS set, run the native host forward instead of stopping here.
     ink2::run_from_env(gm);
     std::exit(0);
@@ -2306,7 +2306,7 @@ private:
             std::string nerr;
             gm_ = strata::inkling2native::open(native_path_, dense_bf16_, nerr);
             if (!gm_) {
-                std::fprintf(stderr, "strata-q36: inkling2: CPU fallback open failed: %s\n", nerr.c_str());
+                std::fprintf(stderr, "slenderengine: inkling2: CPU fallback open failed: %s\n", nerr.c_str());
                 return false;
             }
         }
@@ -2341,7 +2341,7 @@ private:
             err = "no model source";
         }
         if (!gpu_) {
-            std::fprintf(stderr, "strata-q36: inkling2: the GPU path is unavailable (%s); using the host forward\n",
+            std::fprintf(stderr, "slenderengine: inkling2: the GPU path is unavailable (%s); using the host forward\n",
                          err.c_str());
             std::fflush(stderr);
             cpu_ = true;
@@ -2360,18 +2360,18 @@ private:
         std::string note;
         gpu_->residency(note);
         std::fprintf(stderr,
-                     "strata-q36: inkling2 on the GPU: dense %.2f GiB + resident experts %.2f GiB + staging %.2f GiB + "
+                     "slenderengine: inkling2 on the GPU: dense %.2f GiB + resident experts %.2f GiB + staging %.2f GiB + "
                      "48 slots' state %.3f GiB = %.2f GiB of VRAM; %.2f GiB of experts pinned in host RAM\n",
                      dense / 1073741824.0, experts / 1073741824.0, staging / 1073741824.0, state / 1073741824.0,
                      (dense + experts + staging + state) / 1073741824.0,
                      (double) gpu_->pinned_experts() / 1073741824.0);
-        std::fprintf(stderr, "strata-q36: %s\n", note.c_str());
+        std::fprintf(stderr, "slenderengine: %s\n", note.c_str());
         if (sparse_.sparse_kv) {
             size_t host_pinned = 0, store_vram = 0;
             gpu_->sparse_vram(host_pinned, store_vram);
             std::string snote;
             gpu_->sparse_note(snote);
-            if (!snote.empty()) std::fprintf(stderr, "strata-q36: %s\n", snote.c_str());
+            if (!snote.empty()) std::fprintf(stderr, "slenderengine: %s\n", snote.c_str());
             (void) host_pinned;
             (void) store_vram;
         }

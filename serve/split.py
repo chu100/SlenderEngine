@@ -146,6 +146,10 @@ def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
     extra = spec[f"{role}_args"]
     if extra:
         c["args"] = list(c["args"]) + extra
+    if cfg.get("no_mmproj") and "--no-mmproj" not in c["args"]:
+        c["args"] = list(c["args"]) + ["--no-mmproj"]
+    elif cfg.get("mmproj") and "--mmproj" not in c["args"]:
+        c["args"] = list(c["args"]) + ["--mmproj", str(cfg["mmproj"])]
     return c
 
 

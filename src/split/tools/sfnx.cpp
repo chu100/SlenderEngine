@@ -48,6 +48,12 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
+#if defined(FNX_VISION)
+#include "strata/vision/encoder_cuda.hpp"
+#include "strata/vision/encoder_region.hpp"
+#include "strata/vision/mmproj.hpp"
+#include "strata/vision/preprocess.hpp"
+#endif
 
 namespace {
 
@@ -65,11 +71,12 @@ void say(const std::string& line) {
 }
 
 struct Args {
-    std::string gguf, ple_gguf, mtp_dir, draft_vocab;
+    std::string gguf, ple_gguf, mtp_dir, draft_vocab, mmproj_path;
     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
-    int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
+    int max_ctx = 262144, K = 6, lookup = 15, batch = 1, vision_max_tokens = 4096;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
-    bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
+    bool vision = false;     // GENI / BGENI: prompts with images (in-process --mmproj or SVE1 vision embeddings)
+    bool no_mmproj = false;  // --no-mmproj / --no-vision: disable mmproj auto-discovery
 };
 
 int parse_ctx_suffix(const std::string& s, const std::string& flag) {
@@ -163,7 +170,23 @@ Args parse_args(int argc, char** argv) {
                 throw std::runtime_error("--rope-scale " + s + " and FNX_ROPE_SCALE=" + e + " disagree");
             ::setenv("FNX_ROPE_SCALE", s.c_str(), 1);
         }
-        else if (k == "--vision") a.vision = true;
+        else if (k == "--mmproj") { a.mmproj_path = val(); a.vision = true; a.no_mmproj = false; }
+        else if (k == "--no-mmproj" || k == "--no-vision") { a.no_mmproj = true; a.vision = false; a.mmproj_path.clear(); }
+        else if (k == "--vision-max-tokens") a.vision_max_tokens = std::stoi(val());
+        else if (k == "--vision") {
+            a.vision = true;
+            a.no_mmproj = false;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const std::string cand = argv[i + 1];
+                std::error_code ec;
+                const bool looks_gguf = cand.size() >= 5 && cand.compare(cand.size() - 5, 5, ".gguf") == 0;
+                if (looks_gguf || std::filesystem::is_regular_file(cand, ec) ||
+                    std::filesystem::is_directory(cand, ec)) {
+                    a.mmproj_path = cand;
+                    ++i;
+                }
+            }
+        }
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
@@ -231,42 +254,234 @@ uint64_t fnv1a(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
     return h;
 }
 
-// the images of a GENI prompt: the file's records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt
-// order, each on its run of n image-pad tokens. Each picture's cells get ids of their own from its key (the server's
-// hash of the picture, else its rows') and grid, so the conversation cache matches a picture by what it is
-void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_t>& keys, int pad) {
+struct VisionCtx {
+#if defined(FNX_VISION)
+    strata::vision::CudaEncoder* enc = nullptr;
+#endif
+    int dev = 0;
+    int max_tokens = 4096;
+};
+
+std::vector<std::string> split_media_paths(const std::string& spec) {
+    std::vector<std::string> out;
+    if (spec.empty()) return out;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(spec, ec)) {
+        out.push_back(spec);
+        return out;
+    }
+    const char sep = (spec.find('|') != std::string::npos) ? '|'
+                   : (spec.find(';') != std::string::npos) ? ';' : ',';
+    if (spec.find(sep) == std::string::npos) {
+        out.push_back(spec);
+        return out;
+    }
+    size_t p = 0;
+    while (p <= spec.size()) {
+        const size_t c = spec.find(sep, p);
+        std::string item = spec.substr(p, c == std::string::npos ? std::string::npos : c - p);
+        if (!item.empty()) out.push_back(std::move(item));
+        if (c == std::string::npos) break;
+        p = c + 1;
+    }
+    if (out.empty()) out.push_back(spec);
+    return out;
+}
+
+// the images of a GENI prompt: either SVE1 vision embeddings (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats)
+// or `|`-delimited raw image file(s) encoded on demand on card 0 via CudaEncoder (0 MiB VRAM at rest). If every
+// image-pad run in r.ids has length 1, expands each placeholder to im.n before hashing.
+void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_t>& keys, int pad,
+                   const VisionCtx* vctx = nullptr) {
     struct Rec {
         int n, nx, ny;
         size_t off;
     };
     std::vector<Rec> recs;
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) throw std::runtime_error("GENI: cannot open " + path);
-    for (;;) {
-        int32_t h[5];
-        const size_t got = std::fread(h, 4, 5, f);
-        if (got == 0) break;
-        if (got != 5 || h[0] != 0x31455653 || h[1] < 1 || h[2] < 1 || h[3] < 1 || (int64_t) h[2] * h[3] != h[1] || h[4] != fnx::N) {
-            std::fclose(f);
-            throw std::runtime_error("GENI: bad embeddings file (expected sfnx-vision records of width " + std::to_string(fnx::N) + ")");
-        }
-        const size_t off = r.img_rows.size(), cnt = (size_t) h[1] * fnx::N;
-        r.img_rows.resize(off + cnt);
-        if (std::fread(r.img_rows.data() + off, 4, cnt, f) != cnt) {
-            std::fclose(f);
-            throw std::runtime_error("GENI: short embeddings file");
-        }
-        recs.push_back({h[1], h[2], h[3], off});
+    const std::vector<std::string> media_paths = split_media_paths(path);
+    if (media_paths.empty()) throw std::runtime_error("GENI: empty image path list");
+
+    uint32_t magic = 0;
+    {
+        std::FILE* f = std::fopen(media_paths[0].c_str(), "rb");
+        if (!f) throw std::runtime_error("GENI: cannot open " + media_paths[0]);
+        (void) std::fread(&magic, sizeof(uint32_t), 1, f);
+        std::fclose(f);
     }
-    std::fclose(f);
-    if (!keys.empty() && keys.size() != recs.size()) throw std::runtime_error("GENI: img_keys and the file's images differ in number");
+
+    if (magic == 0x31455653u) {
+        for (const std::string& mp_path : media_paths) {
+            std::FILE* f = std::fopen(mp_path.c_str(), "rb");
+            if (!f) throw std::runtime_error("GENI: cannot open " + mp_path);
+            for (;;) {
+                int32_t h[5] = {};
+                const size_t got = std::fread(h, 4, 5, f);
+                if (got == 0) break;
+                if (got != 5 || (uint32_t) h[0] != 0x31455653u || h[1] < 1 || h[2] < 1 || h[3] < 1 ||
+                    (int64_t) h[2] * h[3] != h[1] || h[4] != fnx::N) {
+                    std::fclose(f);
+                    throw std::runtime_error("GENI: bad embeddings file (expected SVE1 vision embeddings of width " +
+                                             std::to_string(fnx::N) + ")");
+                }
+                const size_t off = r.img_rows.size(), cnt = (size_t) h[1] * fnx::N;
+                r.img_rows.resize(off + cnt);
+                if (std::fread(r.img_rows.data() + off, 4, cnt, f) != cnt) {
+                    std::fclose(f);
+                    throw std::runtime_error("GENI: short embeddings file");
+                }
+                recs.push_back({h[1], h[2], h[3], off});
+            }
+            std::fclose(f);
+        }
+    } else {
+#if defined(FNX_VISION)
+        if (vctx == nullptr || vctx->enc == nullptr || !vctx->enc->staged())
+            throw std::runtime_error("GENI: raw image input requires --mmproj <path> (or sibling mmproj-F16.gguf / mmproj-BF16.gguf)");
+        strata::vision::CudaEncoder& enc = *vctx->enc;
+        const size_t K = media_paths.size();
+        strata::vision::Geometry vg;
+        vg.patch = enc.hp().patch;
+        vg.merge = enc.hp().merge;
+        const int64_t fside = (int64_t) vg.patch * (int64_t) vg.merge;
+        const int64_t cell_px = fside * fside;
+        vg.min_tokens = (enc.hp().min_pixels > 0 && cell_px > 0) ? (int) (enc.hp().min_pixels / cell_px) : 64;
+        vg.max_tokens = vctx->max_tokens > 0 ? vctx->max_tokens : 4096;
+
+        std::vector<strata::vision::Image> dec_imgs(K);
+        std::vector<strata::vision::Size> canvases(K);
+        std::vector<int> grid_nx(K, 0), grid_ny(K, 0), grid_rows(K, 0);
+        int max_tok = 0;
+        for (size_t k = 0; k < K; ++k) {
+            std::FILE* f = std::fopen(media_paths[k].c_str(), "rb");
+            if (!f) throw std::runtime_error("GENI: cannot open " + media_paths[k]);
+            if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); throw std::runtime_error("GENI: cannot seek " + media_paths[k]); }
+            const long sz = std::ftell(f);
+            if (sz <= 0 || sz > (256l << 20)) { std::fclose(f); throw std::runtime_error("GENI: invalid or oversized image: " + media_paths[k]); }
+            std::rewind(f);
+            std::vector<uint8_t> raw((size_t) sz);
+            const size_t got = std::fread(raw.data(), 1, (size_t) sz, f);
+            std::fclose(f);
+            if (got != (size_t) sz) throw std::runtime_error("GENI: short read on " + media_paths[k]);
+
+            std::vector<uint8_t> alpha;
+            std::string derr;
+            if (!strata::vision::decode_image(raw.data(), raw.size(), dec_imgs[k], derr,
+                                              strata::vision::kMaxImagePixels, &alpha))
+                throw std::runtime_error("GENI: " + media_paths[k] + ": " + derr);
+            if (!alpha.empty()) dec_imgs[k] = strata::vision::composite_alpha_white(dec_imgs[k], alpha);
+            canvases[k] = strata::vision::fit_size(dec_imgs[k].w, dec_imgs[k].h, vg);
+            if (canvases[k].w <= 0 || canvases[k].h <= 0)
+                throw std::runtime_error("GENI: " + media_paths[k] + ": fit_size failed");
+            grid_nx[k] = (int) ((int64_t) canvases[k].w / fside);
+            grid_ny[k] = (int) ((int64_t) canvases[k].h / fside);
+            grid_rows[k] = grid_nx[k] * grid_ny[k];
+            max_tok = (std::max)(max_tok, grid_rows[k]);
+        }
+
+        if (cudaSetDevice(vctx->dev) != cudaSuccess)
+            throw std::runtime_error("GENI: cudaSetDevice failed for vision encoder");
+        std::string verr;
+        if (!enc.create(verr))
+            throw std::runtime_error("GENI: vision encoder create failed: " + verr);
+        size_t free_b = 0, tot_b = 0;
+        if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            throw std::runtime_error("GENI: cudaMemGetInfo failed before vision encode");
+        }
+        const size_t floor_b = (size_t) (128ull << 20);
+        const size_t avail_b = (free_b > floor_b) ? (free_b - floor_b) : 0u;
+        strata::vision::EncoderPlan enc_plan =
+            enc.select_plan(max_tok, avail_b, (int) K, strata::vision::ExecMode::Auto, 0, 0);
+        if (enc_plan.vram_bytes == 0 || enc_plan.vram_bytes > avail_b) {
+            const size_t tight_floor = (size_t) (64ull << 20);
+            const size_t tight_avail = (free_b > tight_floor) ? (free_b - tight_floor) : 0u;
+            enc_plan = enc.select_plan(max_tok, tight_avail, (int) K,
+                                       strata::vision::ExecMode::Streaming2Slot, 0, 0);
+            if (enc_plan.vram_bytes == 0 || enc_plan.vram_bytes > tight_avail)
+                throw std::runtime_error("GENI: insufficient free VRAM on card 0 for transient vision encoder (" +
+                                         std::to_string((unsigned long long) (free_b >> 20)) + " MiB free, need " +
+                                         std::to_string((unsigned long long) (enc_plan.vram_bytes >> 20)) + " MiB)");
+        }
+        void* vis_arena = nullptr;
+        if (cudaMalloc(&vis_arena, enc_plan.vram_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            throw std::runtime_error("GENI: cudaMalloc failed for transient vision encoder arena (" +
+                                     std::to_string((unsigned long long) (enc_plan.vram_bytes >> 20)) + " MiB)");
+        }
+        strata::vision::EncoderRegion reg;
+        struct VisCleanup {
+            strata::vision::EncoderRegion* r;
+            void** arena;
+            ~VisCleanup() {
+                r->release(true);
+                if (*arena) {
+                    (void) cudaFree(*arena);
+                    *arena = nullptr;
+                }
+            }
+        } cleanup{&reg, &vis_arena};
+        if (!reg.open_borrowed(enc, vis_arena, enc_plan.vram_bytes, max_tok, (int) K, verr, enc_plan.mode))
+            throw std::runtime_error("GENI: vision encoder attach failed: " + verr);
+        for (size_t k = 0; k < K; ++k) {
+            std::vector<float> img_out;
+            int out_rows = 0;
+            if (!enc.encode_rgb(dec_imgs[k].rgb.data(), dec_imgs[k].w, dec_imgs[k].h, canvases[k], img_out, out_rows))
+                throw std::runtime_error("GENI: " + media_paths[k] + ": vision encode failed: " + enc.last_error());
+            if (out_rows != grid_rows[k] || img_out.size() != (size_t) out_rows * (size_t) fnx::N)
+                throw std::runtime_error("GENI: " + media_paths[k] + ": unexpected vision output shape");
+            const size_t off = r.img_rows.size();
+            r.img_rows.insert(r.img_rows.end(), img_out.begin(), img_out.end());
+            recs.push_back({grid_rows[k], grid_nx[k], grid_ny[k], off});
+        }
+#else
+        (void) vctx;
+        throw std::runtime_error("GENI: raw image input requires CUDA build with strata_vision (--mmproj)");
+#endif
+    }
+
+    if (!keys.empty() && keys.size() != recs.size()) throw std::runtime_error("GENI: img_keys and the image inputs differ in number");
+    // Expand single <|image_pad|> placeholder tokens to im.n before hashing.
+    if (!recs.empty()) {
+        std::vector<std::pair<size_t, size_t>> runs;
+        for (size_t i = 0; i < r.ids.size();) {
+            if (r.ids[i] != pad) { ++i; continue; }
+            size_t j = i + 1;
+            while (j < r.ids.size() && r.ids[j] == pad) ++j;
+            runs.emplace_back(i, j - i);
+            i = j;
+        }
+        if (runs.size() == recs.size()) {
+            bool all_single = true, need_expand = false;
+            size_t extra = 0;
+            for (size_t k = 0; k < recs.size(); ++k) {
+                if (runs[k].second != 1) all_single = false;
+                if ((size_t) recs[k].n != runs[k].second) need_expand = true;
+                extra += (size_t) (recs[k].n > 0 ? recs[k].n - 1 : 0);
+            }
+            if (all_single && need_expand) {
+                std::vector<int> expanded;
+                expanded.reserve(r.ids.size() + extra);
+                size_t rk = 0;
+                for (size_t i = 0; i < r.ids.size(); ++i) {
+                    if (rk < runs.size() && i == runs[rk].first) {
+                        expanded.insert(expanded.end(), (size_t) recs[rk].n, pad);
+                        ++rk;
+                    } else {
+                        expanded.push_back(r.ids[i]);
+                    }
+                }
+                r.ids = std::move(expanded);
+            }
+        }
+    }
+
     size_t k = 0;
     for (size_t i = 0; i < r.ids.size();) {
         if (r.ids[i] != pad) {
             ++i;
             continue;
         }
-        if (k >= recs.size()) throw std::runtime_error("GENI: the prompt has more images than the embeddings file");
+        if (k >= recs.size()) throw std::runtime_error("GENI: the prompt has more images than the image inputs");
         const Rec& im = recs[k];
         const int64_t grid[3] = {im.n, im.nx, im.ny};
         uint64_t key = fnv1a(grid, sizeof grid);
@@ -280,7 +495,7 @@ void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_
         i += im.n;
         ++k;
     }
-    if (k != recs.size()) throw std::runtime_error("GENI: the embeddings file has more images than the prompt");
+    if (k != recs.size()) throw std::runtime_error("GENI: there are more image inputs than <|image_pad|> spans in the prompt");
     if (r.ids.back() >= fnx::Engine::IMAGE_TOK) throw std::runtime_error("GENI: the prompt cannot end in an image");
     for (size_t j = 0; j < recs.size(); ++j) r.hints.images[j].rows = r.img_rows.data() + recs[j].off;
 }
@@ -315,7 +530,7 @@ std::vector<std::string> split_commas(const std::string& s) {
     return out;
 }
 
-GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool images) {
+GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool images, const VisionCtx* vctx = nullptr) {
     std::istringstream is(line);
     std::string cmd, word;
     GenReq r;
@@ -366,14 +581,14 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
         }
         else if (k == "pin") {   // a client's strata_prefix: sFNX's cache has no pinned checkpoints
             static bool said = false;
-            if (!said) std::fprintf(stderr, "sfnx: pin= (a client's strata_prefix) is not supported: such requests go on without it\n");
+            if (!said) std::fprintf(stderr, "slenderengine: pin= (a client's strata_prefix) is not supported: such requests go on without it\n");
             said = true;
         }
         // Strata's per-request engine tuning (strata_tune) and its control vector: nothing in sFNX to set
         else if (k == "pcie_frac" || k == "spec_min_p" || k == "pipe" || k == "aux_cpus" || k == "cvec") {
             static std::set<std::string> said;
             if (said.insert(k).second)
-                std::fprintf(stderr, "sfnx: %s= (Strata's per-request engine tuning or control vector) has nothing to set in sfnx: "
+                std::fprintf(stderr, "slenderengine: %s= (Strata's per-request engine tuning or control vector) has nothing to set in sfnx: "
                                      "such requests go on without it\n", k.c_str());
         }
         else throw std::runtime_error(cmd + ": unknown key " + k);
@@ -391,7 +606,7 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
         if (v < 0 || v >= vocab) throw std::runtime_error(cmd + ": token id " + t + " outside the vocabulary");
         r.ids.push_back((int) v);
     }
-    if (images) attach_images(r, emb_path, img_keys, pad);
+    if (images) attach_images(r, emb_path, img_keys, pad, vctx);
     // SFNX_TEST_PROMPT=FILE.bin with SFNX_TEST_PROMPT_CONFIRM=1 (measurements only; check_test_prompt at start): a text
     // request's ids replaced by the file's, so a request through the front end reads exactly the tokens fnx_run reads
     if (const char* tp = std::getenv("SFNX_TEST_PROMPT"); tp && !images) {
@@ -415,7 +630,7 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
                 throw std::runtime_error(std::string("SFNX_TEST_PROMPT: ") + tp + " holds a value that is not a token id");
             r.ids.push_back((int) x);
         }
-        std::fprintf(stderr, "sfnx: SFNX_TEST_PROMPT: the request reads %s (%zu tokens) instead\n", tp, r.ids.size());
+        std::fprintf(stderr, "slenderengine: SFNX_TEST_PROMPT: the request reads %s (%zu tokens) instead\n", tp, r.ids.size());
     }
     return r;
 }
@@ -479,6 +694,7 @@ struct Server {
     long clock = 0;
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
+    VisionCtx vctx;
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
     // the latest request, which here decodes in a slot)
@@ -499,7 +715,7 @@ struct Server {
             }
             if (k < 0) return false;
             const int was = e.lane();
-            std::fprintf(stderr, "sfnx: K/V pool short (%d pages free, %d wanted): slot %d's conversation parked\n", e.free_pages(), need, k);
+            std::fprintf(stderr, "slenderengine: K/V pool short (%d pages free, %d wanted): slot %d's conversation parked\n", e.free_pages(), need, k);
             slots[(size_t) k].sess->park();
             e.use_lane(was);
         }
@@ -520,7 +736,7 @@ struct Server {
         for (int i = 0; i < (int) slots.size(); ++i) {
             Slot& s = slots[(size_t) i];
             if (!s.free() || i == reading || s.lane < 0 || e.lane_pages(s.lane) == 0 || now - s.idle_since < IDLE_PARK) continue;
-            std::fprintf(stderr, "sfnx: slot %d idle %.0f s while experts are lent: its conversation parked\n", i,
+            std::fprintf(stderr, "slenderengine: slot %d idle %.0f s while experts are lent: its conversation parked\n", i,
                          std::chrono::duration<double>(now - s.idle_since).count());
             s.sess->park();
         }
@@ -528,7 +744,8 @@ struct Server {
         e.arena_reclaim();
     }
 
-    Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
+    Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input, VisionCtx vision_ctx = {})
+        : a(args), m(model), e(eng), in(input), vctx(vision_ctx) {
         cache = std::make_shared<fnx::ConvCache>();
         cache->budget = (size_t) a.cache_mib << 20;
         slots.resize((size_t) a.batch);
@@ -572,7 +789,7 @@ struct Server {
         sl.decoding = false;
         sl.sat_out = 0;
         sl.paused = true;
-        std::fprintf(stderr, "sfnx: K/V pool full: slot %d paused, its %zu tokens held in host memory in %.0f ms (%d pages free)\n", k,
+        std::fprintf(stderr, "slenderengine: K/V pool full: slot %d paused, its %zu tokens held in host memory in %.0f ms (%d pages free)\n", k,
                      sl.held->tokens.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p).count(),
                      e.free_pages());
     }
@@ -602,7 +819,7 @@ struct Server {
             sl.decoding = true;
             const size_t n = sl.held->tokens.size();
             sl.held.reset();
-            std::fprintf(stderr, "sfnx: slot %d resumed: its %zu tokens reloaded in %.0f ms\n", k, n,
+            std::fprintf(stderr, "slenderengine: slot %d resumed: its %zu tokens reloaded in %.0f ms\n", k, n,
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r).count());
         }
     }
@@ -631,7 +848,7 @@ struct Server {
                 if (write_u32s(tpath, traced ? "ab" : "wb", t)) {
                     traced += t.size();
                 } else {
-                    std::fprintf(stderr, "sfnx: FNX_ROUTE_TRACE_FILE: cannot write %s (%s): route tracing stopped after %zu picks\n", tpath,
+                    std::fprintf(stderr, "slenderengine: FNX_ROUTE_TRACE_FILE: cannot write %s (%s): route tracing stopped after %zu picks\n", tpath,
                                  std::strerror(errno), traced);
                     trace_failed = true;
                 }
@@ -642,7 +859,7 @@ struct Server {
         const char* path = fnx::env_raw("FNX_ROUTE_FILE");
         const std::string tmp = std::string(path) + ".tmp";
         if (!write_u32s(tmp.c_str(), "wb", v) || std::rename(tmp.c_str(), path) != 0) {
-            std::fprintf(stderr, "sfnx: FNX_ROUTE_FILE: cannot write %s (%s): route counting stopped\n", path, std::strerror(errno));
+            std::fprintf(stderr, "slenderengine: FNX_ROUTE_FILE: cannot write %s (%s): route counting stopped\n", path, std::strerror(errno));
             count_failed = true;
         }
     }
@@ -660,7 +877,7 @@ struct Server {
         sl.idle_since = std::chrono::steady_clock::now();
         int busy = 0;
         for (const Slot& o : slots) busy += o.decoding;
-        std::fprintf(stderr, "sfnx: slot %d done: %d tokens in %.0f ms (%s), %d slots decoding%s\n", i, sl.produced, ms, fnx::finish_name(f), busy,
+        std::fprintf(stderr, "slenderengine: slot %d done: %d tokens in %.0f ms (%s), %d slots decoding%s\n", i, sl.produced, ms, fnx::finish_name(f), busy,
                      dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "");
         save_routes();
     }
@@ -721,7 +938,7 @@ struct Server {
             if (!fit.empty()) {
                 for (int i : rows)
                     if (std::find(fit.begin(), fit.end(), i) == fit.end() && slots[(size_t) i].sat_out++ == 0)
-                        std::fprintf(stderr, "sfnx: K/V pool short (%d pages free): slot %d waits for a page while %zu slot(s) decode\n",
+                        std::fprintf(stderr, "slenderengine: K/V pool short (%d pages free): slot %d waits for a page while %zu slot(s) decode\n",
                                      e.free_pages(), i, fit.size());
                 rows = fit;
                 break;
@@ -736,7 +953,7 @@ struct Server {
         }
         for (int i : rows)
             if (slots[(size_t) i].sat_out > 0) {
-                std::fprintf(stderr, "sfnx: slot %d decodes again after waiting %d window(s) for a page\n", i, slots[(size_t) i].sat_out);
+                std::fprintf(stderr, "slenderengine: slot %d decodes again after waiting %d window(s) for a page\n", i, slots[(size_t) i].sat_out);
                 slots[(size_t) i].sat_out = 0;
             }
         if (dec) {
@@ -768,7 +985,7 @@ struct Server {
                 acc_ver += dec->last_verify_ms;
                 acc_dr += dec->last_draft_ms;
                 if (++nwin == 100) {
-                    std::fprintf(stderr, "fnx: window cycle (100 windows, means in ms): between windows %.1f, window() %.1f = verify_rows %.1f + draft_next %.1f + the rest %.1f\n", acc_out / nwin,
+                    std::fprintf(stderr, "slenderengine: window cycle (100 windows, means in ms): between windows %.1f, window() %.1f = verify_rows %.1f + draft_next %.1f + the rest %.1f\n", acc_out / nwin,
                                  acc_win / nwin, acc_ver / nwin, acc_dr / nwin, (acc_win - acc_ver - acc_dr) / nwin);
                     acc_out = acc_win = acc_ver = acc_dr = acc_say = 0;
                     nwin = 0;
@@ -874,7 +1091,7 @@ struct Server {
     void read_refused(int slot, const fnx::Refused& ex, const char* cmd) {
         Slot& sl = slots[(size_t) slot];
         sl.idle_since = std::chrono::steady_clock::now();
-        std::fprintf(stderr, "sfnx: slot %d: the prompt read failed (%s); its lane holds %d tokens, %d pages free\n", slot, ex.what(),
+        std::fprintf(stderr, "slenderengine: slot %d: the prompt read failed (%s); its lane holds %d tokens, %d pages free\n", slot, ex.what(),
                      e.lane_pos(sl.lane), e.free_pages());
         say(std::string("ERR prompt read (") + cmd + " slot " + std::to_string(slot) + "): " + ex.what());
     }
@@ -887,7 +1104,7 @@ struct Server {
         if (to < 0) return -1;
         if (to < (int) slots.size() && slots[(size_t) to].free()) return to;
         if (!yield_said)
-            std::fprintf(stderr, "sfnx: BYIELD %d during a solo read: no free slot %d to leave the part read in; the read goes on\n", to, to);
+            std::fprintf(stderr, "slenderengine: BYIELD %d during a solo read: no free slot %d to leave the part read in; the read goes on\n", to, to);
         yield_said = true;
         return -1;
     }
@@ -929,7 +1146,7 @@ struct Server {
                     slot = to;
                 }
                 slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
-                std::fprintf(stderr, "sfnx: solo read gave way after %d of %zu tokens; slot %d holds them\n", it.read, r.ids.size(), slot);
+                std::fprintf(stderr, "slenderengine: solo read gave way after %d of %zu tokens; slot %d holds them\n", it.read, r.ids.size(), slot);
                 say("YIELDED " + std::to_string(slot) + " " + std::to_string(it.read));
             }
             done_line(st, fnx::Finish::cancel);
@@ -948,14 +1165,14 @@ struct Server {
         e.on_pool_short = [this, slot](int, int pages) { make_room(e.free_pages() + pages, slot); };
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
         done_line(st, f);
-        std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
+        std::fprintf(stderr, "slenderengine: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
                              "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round)\n",
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
                      st.decode_ms / std::max(1, st.rounds));
         if (fnx::env_flag("FNX_TIMING") && st.rounds > 0) {
             const double rr = (double) st.rounds;
-            std::fprintf(stderr, "sfnx: timing/round: verify %.2f ms (gpu %.2f, launch %.2f), draft %.2f ms (gpu %.2f, %.2f calls), "
+            std::fprintf(stderr, "slenderengine: timing/round: verify %.2f ms (gpu %.2f, launch %.2f), draft %.2f ms (gpu %.2f, %.2f calls), "
                                  "commit %.2f ms, other %.2f ms\n",
                          st.verify_ms / rr, st.verify_gpu_ms / rr, st.launch_ms / rr,
                          st.draft_ms / rr, st.draft_gpu_ms / rr, (double) st.draft_calls / rr,
@@ -1066,7 +1283,7 @@ struct Server {
         sl.t0 = t1;
         int busy = 0;
         for (const Slot& o : slots) busy += o.decoding;
-        std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
+        std::fprintf(stderr, "slenderengine: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
                      st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
     }
 
@@ -1099,7 +1316,7 @@ struct Server {
             }
             GenReq r;
             try {
-                r = parse_gen(line, m.vocab, (int) m.ple_image, batch, images);
+                r = parse_gen(line, m.vocab, (int) m.ple_image, batch, images, &vctx);
                 if ((long) r.ids.size() + r.max_new + 8 > a.max_ctx) throw std::runtime_error(cmd + ": prompt + max_new exceed the context");
                 r.seq = seq;
             } catch (const std::exception& ex) {
@@ -1133,7 +1350,7 @@ void check_test_prompt() {
     if (!ok || std::string(ok) != "1")
         throw std::runtime_error(std::string("SFNX_TEST_PROMPT=") + tp + " replaces every text request's tokens (measurements only): set "
                                  "SFNX_TEST_PROMPT_CONFIRM=1 beside it, or unset it");
-    std::fprintf(stderr, "sfnx: SFNX_TEST_PROMPT: every text request reads %s instead of its own tokens\n", tp);
+    std::fprintf(stderr, "slenderengine: SFNX_TEST_PROMPT: every text request reads %s instead of its own tokens\n", tp);
 }
 
 float half_bits_to_float(uint16_t h) {
@@ -1198,7 +1415,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, head_ptr, rb, (int) out->type, embed, err, head_n_rows))
         throw std::runtime_error(err);
     br.set_max_drafts((std::min)(a.K, fnx::df2::kDrafts));
-    std::fprintf(stderr, "sfnx: DFlash2 on card 0: N=%d, %lld draft tokens%s, max_drafts=%d, %d drafter(s), %.0f MiB of VRAM\n",
+    std::fprintf(stderr, "slenderengine: DFlash2 on card 0: N=%d, %lld draft tokens%s, max_drafts=%d, %d drafter(s), %.0f MiB of VRAM\n",
                  br.n_embd(), (long long) br.n_draft_vocab(), br.head_screened() ? " (2-bit proxy screen)" : "",
                  (std::max)(1, (std::min)(a.K, fnx::df2::kDrafts)), br.lanes(), (double) br.vram_bytes() / 1048576.0);
 }
@@ -1208,7 +1425,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
 // process up, while the front end waits for the ERR line or EOF
 [[noreturn]] void fail(const std::exception& ex) {
     say(std::string("ERR ") + ex.what());
-    std::fprintf(stderr, "sfnx: failed: %s\n", ex.what());
+    std::fprintf(stderr, "slenderengine: failed: %s\n", ex.what());
     std::fflush(stdout);
     std::fflush(stderr);
     std::_Exit(1);
@@ -1223,7 +1440,7 @@ int main(int argc, char** argv) {
         check_route_env();
         check_test_prompt();
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "sfnx: %s\n", e.what());
+        std::fprintf(stderr, "slenderengine: %s\n", e.what());
         return 2;
     }
     const auto t_load = std::chrono::steady_clock::now();
@@ -1232,8 +1449,55 @@ int main(int argc, char** argv) {
     std::optional<fnx::Mtp> mtp;
     std::optional<fnx::df2::Bridge> df2;
     std::optional<fnx::Engine> e;
+#if defined(FNX_VISION)
+    std::unique_ptr<strata::vision::CudaEncoder> vision_enc;
+#endif
+    bool vision_inproc = false;
     try {
         m.emplace(a.gguf.c_str(), fnx::Load::PLAIN, nullptr, nullptr, a.ple_gguf);
+#if defined(FNX_VISION)
+        if (!a.no_mmproj) {
+            std::string diag;
+            std::vector<std::string> search_dirs;
+            {
+                const std::filesystem::path gdir = std::filesystem::path(a.gguf).parent_path();
+                if (!gdir.empty()) search_dirs.push_back(gdir.string());
+            }
+            const std::string found = strata::vision::resolve_mmproj_path(
+                a.mmproj_path, search_dirs, strata::vision::ProjectorKind::Qwen3VL, fnx::N, &diag);
+            if (!found.empty()) {
+                strata::vision::Mmproj mp;
+                std::string verr;
+                if (!mp.open(found, verr, "qwen3vl_merger"))
+                    throw std::runtime_error("cannot open mmproj " + found + ": " + verr);
+                if (mp.hp().proj != fnx::N)
+                    throw std::runtime_error("mmproj projection width (" + std::to_string(mp.hp().proj) +
+                                             ") differs from model n_embd (" + std::to_string(fnx::N) + ")");
+                if (cudaSetDevice(m->cards[0].dev) != cudaSuccess)
+                    throw std::runtime_error("cudaSetDevice failed staging mmproj on card 0");
+                auto enc = std::make_unique<strata::vision::CudaEncoder>();
+                if (!enc->stage(mp, true, verr))
+                    throw std::runtime_error("staging mmproj failed: " + verr);
+                const int vp = mp.hp().patch;
+                const int vm = mp.hp().merge;
+                const int vproj = mp.hp().proj;
+                mp.release();
+                std::fprintf(stderr,
+                             "slenderengine vision: projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, "
+                             "card %d, patch=%d, merge=%dx%d, proj=%d)\n",
+                             found.c_str(), (double) enc->weights_bytes() / 1048576.0,
+                             enc->is_pinned() ? "pinned" : "pageable", m->cards[0].dev, vp, vm, vm, vproj);
+                vision_enc = std::move(enc);
+                a.vision = true;
+                vision_inproc = true;
+            } else if (!a.mmproj_path.empty()) {
+                throw std::runtime_error(diag.empty() ? ("cannot resolve mmproj: " + a.mmproj_path) : diag);
+            }
+        }
+#else
+        if (!a.mmproj_path.empty())
+            throw std::runtime_error("--mmproj requires CUDA build with strata_vision");
+#endif
         if (a.draft == "dflash2") {
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
@@ -1248,11 +1512,17 @@ int main(int argc, char** argv) {
     }
     Input in;
     try {
-        Server srv(a, *m, *e, in);
+        VisionCtx vctx;
+#if defined(FNX_VISION)
+        vctx.enc = vision_enc.get();
+#endif
+        vctx.dev = m->cards[0].dev;
+        vctx.max_tokens = a.vision_max_tokens;
+        Server srv(a, *m, *e, in, vctx);
         std::string vfree;   // each card's, "a / b / c"
         for (const long v : e->free_vram_mib()) vfree += (vfree.empty() ? "" : " / ") + std::to_string(v);
         std::fprintf(stderr,
-                     "sfnx: loaded in %.1f s, context %d, MTP K=%d, lookup %d, %d slot(s); %d cards, sums between them %s; K/V pool "
+                     "slenderengine: loaded in %.1f s, context %d, MTP K=%d, lookup %d, %d slot(s); %d cards, sums between them %s; K/V pool "
                      "(%s) %d positions free; VRAM free %s MiB\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), a.max_ctx, a.K, a.lookup, a.batch,
                      fnx::NCARD, fnx::ring_f32() ? "fp32" : "fp16",
@@ -1262,10 +1532,11 @@ int main(int argc, char** argv) {
                      fnx::kv_q8() ? "int8" : "f16", e->free_pages() * fnx::KVP_POS, vfree.c_str());
 #endif
         if (fnx::NCARD > 3)
-            std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
+            std::fprintf(stderr, "slenderengine: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
-            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
+            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") +
+            (vision_inproc ? " vision=inproc" : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });
         reader.detach();

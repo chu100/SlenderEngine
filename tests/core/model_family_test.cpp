@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "strata/platform/test_temp.hpp"
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -31,8 +33,7 @@ void check(bool ok, const std::string& what) {
 struct TempDir {
     fs::path path;
     TempDir() {
-        path = fs::temp_directory_path() /
-               ("strata-model-family-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        path = strata::test_util::unique_temp_path("strata-model-family-test");
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -188,6 +189,7 @@ int real_model(const std::string& any) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    try {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
     std::printf("model_family_test\n");
     TempDir d;
@@ -289,4 +291,8 @@ int main(int argc, char** argv) {
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "model_family_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

@@ -98,7 +98,7 @@ bool ple_batch_enabled() {
     const bool on = strata::ple_batch_resolve(env, kRt, kHip, major, minor);
     static std::atomic<bool> said{false};
     if (!on && env == nullptr && !said.exchange(true))
-        std::fprintf(stderr, "strata prefill: the batched PLE post-ops are off by default here: this engine was built with CUDA 12.8, whose build faults in the prompt path on a "
+        std::fprintf(stderr, "slenderengine prefill: the batched PLE post-ops are off by default here: this engine was built with CUDA 12.8, whose build faults in the prompt path on a "
                              "compute capability 12.0 card (issues #220, #224). Use an engine built with CUDA 13.0 or newer; STRATA_PLE_BATCH=1 turns it on anyway.\n");
     return on;
 }
@@ -1830,7 +1830,7 @@ bool pf_wmma() {
     return false;
 #else
     static const bool on = [] {
-        const char* e = std::getenv("STRATA_PF_WMMA");
+        const char* e = slender::env_get("PF_WMMA");
         if (e == nullptr || e[0] != '1') return false;
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return false;
@@ -1923,7 +1923,7 @@ const MmqPlan& mmq_plan() {
             ++nd;
         }
         if (nd > 0)
-            std::fprintf(stderr, "strata: prompt MMQ reads experts in place via pointer table (STRATA_MMQ_PTR_TABLE=1): %lld of %lld "
+            std::fprintf(stderr, "slenderengine: prompt MMQ reads experts in place via pointer table (STRATA_MMQ_PTR_TABLE=1): %lld of %lld "
                                  "layers (STRATA_MMQ_PTR_TABLE=0 disables)\n", (long long) nd, (long long) layers);
     }
     // the verdict depends only on the layer's formats and the visible GPUs: taken once here, not per chunk
@@ -1939,7 +1939,7 @@ const MmqPlan& mmq_plan() {
             ns += p.group_sort[(size_t) l];
         }
         if (ns > 0 || group_sort_env != nullptr)
-            std::fprintf(stderr, "strata: prompt MMQ sorts the full expert groups (STRATA_MMQ_GROUP_SORT=1): %lld of %lld "
+            std::fprintf(stderr, "slenderengine: prompt MMQ sorts the full expert groups (STRATA_MMQ_GROUP_SORT=1): %lld of %lld "
                                  "layers\n", (long long) ns, (long long) layers);
     }
     plan = std::move(p);
@@ -1984,7 +1984,7 @@ bool pf_group_scratch() {
         static bool said = false;
         if (!said) {
             said = true;
-            std::fprintf(stderr, "strata prefill: STRATA_PF_GROUP_SCRATCH=1 is ignored: %s%s", why, "\n");
+            std::fprintf(stderr, "slenderengine prefill: STRATA_PF_GROUP_SCRATCH=1 is ignored: %s%s", why, "\n");
         }
     }
     return why == nullptr;
@@ -2104,7 +2104,7 @@ void warm_gemm_libraries(int device) {
         }
         const bool wanted = warm_gemm_wanted(archs, std::getenv("STRATA_PREFILL_WARM"));
         if (!wanted)
-            std::fprintf(stderr, "strata prefill: no hipBLAS warm-up: the cards are of more than one architecture "
+            std::fprintf(stderr, "slenderengine prefill: no hipBLAS warm-up: the cards are of more than one architecture "
                                  "(it slows prompts there, #3204); the first prompt loads the libraries (STRATA_PREFILL_WARM=1 asks for it)\n");
         return wanted;
     }();
@@ -2144,7 +2144,7 @@ void warm_gemm_libraries(int device) {
     if (st) cudaStreamDestroy(st);
     if (prev != device) cudaSetDevice(prev);
     if (ok)
-        std::fprintf(stderr, "strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU %d in %.0f ms (STRATA_PREFILL_WARM=0 skips)\n",
+        std::fprintf(stderr, "slenderengine prefill: warmed the BF16 and FP16 GEMM libraries on GPU %d in %.0f ms (STRATA_PREFILL_WARM=0 skips)\n",
                      device, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 #else
     (void) device;
@@ -2628,7 +2628,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
     if (m.group_cap > 0 || hcr) {   // activation evidence: once per layout (a chunk size), what the switches took
-        std::fprintf(stderr, "strata prefill: chunk %zu tokens:%s%s\n", T,
+        std::fprintf(stderr, "slenderengine prefill: chunk %zu tokens:%s%s\n", T,
                      m.group_cap > 0 ? (" STRATA_PF_GROUP_SCRATCH on (GU/H/Hq hold " + std::to_string(m.group_cap) + " rows, not " +
                                         std::to_string((long long) (T * K)) + ");").c_str() : "",
                      hcr ? " STRATA_PF_HC_REGION on (the hyper-connection read's scratch is in the shared region);" : "");
@@ -3071,7 +3071,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
             if (lay.native && f.tail_off) { err = "prefill peer: not for NVFP4 experts yet"; return false; }
     }
     if (strata::kernels::cpu::hadamard_spec().any()) {   // APR: the peer's MMQ share does not rotate; declined
-        std::fprintf(stderr, "strata: prefill peer: not used for a Hadamard-folded (APR) pack\n");
+        std::fprintf(stderr, "slenderengine: prefill peer: not used for a Hadamard-folded (APR) pack\n");
         m.pp.reset();
         return true;
     }
@@ -3223,7 +3223,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     cudaMemGetInfo(&fb, &tb);
     cudaSetDevice(prev);
     if (!ok) { err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib or lower --peer-prefill-rows)"; return false; }
-    std::fprintf(stderr, "strata prefill: peer GPU %d computes its experts' rows of each prompt chunk (up to %lld rows per "
+    std::fprintf(stderr, "slenderengine prefill: peer GPU %d computes its experts' rows of each prompt chunk (up to %lld rows per "
                          "layer%s%s); %zu MiB left free on it\n", pp->dev, (long long) pp->cap_rows,
                  pp->p2p ? "" : (pp->sums ? (pp->f16 ? ", no P2P: through mapped host memory in FP16, one weighted sum per token back"
                                                      : ", no P2P: through mapped host memory, one weighted sum per token back")
@@ -3234,7 +3234,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     // APR: this path rotates on the peer too (peer_had_signs), but no P2P pair has run it end to end with a
     // Hadamard-folded pack yet (the validated two-GPU runs had no P2P, so their prompts stayed on the first GPU)
     if (strata::kernels::cpu::hadamard_spec().any())
-        std::fprintf(stderr, "strata prefill: warning: prompt processing on a P2P peer GPU is not validated end to end "
+        std::fprintf(stderr, "slenderengine prefill: warning: prompt processing on a P2P peer GPU is not validated end to end "
                              "with Hadamard-folded experts yet\n");
     m.pp = std::move(pp);
     return true;
@@ -3373,7 +3373,7 @@ void Prefill::force_chunk(int64_t chunk, bool single, bool planned) {
 }
 void Prefill::log_plan(int64_t n, int64_t chunk, int stages) {
     const double pipe = pipe_value();
-    std::fprintf(stderr, "strata prefill: %lld tokens in %lld-token chunks over %d stages (--prefill-pipe %s)\n",
+    std::fprintf(stderr, "slenderengine prefill: %lld tokens in %lld-token chunks over %d stages (--prefill-pipe %s)\n",
                  (long long) n, (long long) chunk, stages,
                  pipe < 0.0 ? "auto"
                             : pipe > 1.0 ? (std::to_string((long long) ratio_tokens(pipe)) + ": b/a").c_str()
@@ -3946,7 +3946,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // STRATA_KVA_ANY_MODEL=1 (research): allowed on a shape KVA was not measured on, with a warning once
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true))
-            std::fprintf(stderr, "strata prefill: WARNING: STRATA_KVA_ANY_MODEL=1: KVA was only measured on Qwen3.8-Flash-Next "
+            std::fprintf(stderr, "slenderengine prefill: WARNING: STRATA_KVA_ANY_MODEL=1: KVA was only measured on Qwen3.8-Flash-Next "
                                  "(48 layers, 512 experts); this model has %lld layers and %lld experts\n",
                          (long long) g.n_layers, (long long) g.n_expert);
     }
@@ -4142,7 +4142,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             static bool set = false;
             if (!set) { t0 = Clock::now(); set = true; }
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            std::fprintf(stderr, "strata trace: prompt chunk %lld of %lld stage [%lld,%lld) %.1f ms\n", (long long) c0,
+            std::fprintf(stderr, "slenderengine trace: prompt chunk %lld of %lld stage [%lld,%lld) %.1f ms\n", (long long) c0,
                          (long long) n, (long long) stage_lb_, (long long) stage_le_, ms);
             std::fflush(stderr);
         }
@@ -4611,13 +4611,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             rs_gate.reset(g.n_layers, (int32_t) m.g->n_expert);
             if (static bool said = false; !said) {
                 said = true;
-                std::fprintf(stderr, "strata: STRATA_PREFILL_ROUTED_STREAM=1: a streamed prompt chunk drops the experts no token "
+                std::fprintf(stderr, "slenderengine: STRATA_PREFILL_ROUTED_STREAM=1: a streamed prompt chunk drops the experts no token "
                                      "routes to before they are copied (at most %d copies queued ahead of the link)\n", rs_depth);
             }
         } else if (rs_env && stream_all) {
             if (static bool said_off = false; !said_off) {
                 said_off = true;
-                std::fprintf(stderr, "strata: STRATA_PREFILL_ROUTED_STREAM=1 is not used: %s\n",
+                std::fprintf(stderr, "slenderengine: STRATA_PREFILL_ROUTED_STREAM=1 is not used: %s\n",
                              routed_stream::held_off(issuer_on, m.pp != nullptr, copy_event_every, copy_wait_dedupe));
             }
         }
@@ -4645,7 +4645,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             static bool said = false;
             if (!said) {
                 said = true;
-                std::fprintf(stderr, "strata: prompt copies: a copied event every %d streamed experts "
+                std::fprintf(stderr, "slenderengine: prompt copies: a copied event every %d streamed experts "
                                      "(STRATA_PREFILL_COPY_EVENT_EVERY), %s (STRATA_PREFILL_COPY_WAIT_DEDUPE)\n",
                              copy_event_every, copy_wait_dedupe ? "one wait per release event" : "a wait per slot");
             }
@@ -5018,7 +5018,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const double dd = (double) got[i] - ref[i];
                             e2 += dd * dd; r2 += (double) ref[i] * ref[i]; emax = (std::max)(emax, std::fabs(dd));
                         }
-                        std::fprintf(stderr, "strata: STRATA_HC_UPMIX_CHECK layer %lld half %d T %lld: mixed rel RMS %.3e, "
+                        std::fprintf(stderr, "slenderengine: STRATA_HC_UPMIX_CHECK layer %lld half %d T %lld: mixed rel RMS %.3e, "
                                      "max |diff| %.3e (%s)\n", (long long) l, half, (long long) T,
                                      std::sqrt(e2 / (std::max)(r2, 1e-30)), emax, upmixed ? "upmix" : "upmix refused");
                     } else {
@@ -5355,7 +5355,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::sort(u.begin(), u.end());
                             sum_u += (double) (std::unique(u.begin(), u.end()) - u.begin());
                         }
-                        std::fprintf(stderr, "strata prefill: selection overlap at %lld: 16-query tiles read %.1f%% of the "
+                        std::fprintf(stderr, "slenderengine prefill: selection overlap at %lld: 16-query tiles read %.1f%% of the "
                                              "cells one query at a time does\n", (long long) p0, sum_w > 0 ? 100.0 * sum_u / sum_w : 0.0);
                     }
                     // STRATA_IDX_FP16_CHECK: would FP16 pooled indexer keys select the same cells? (the KV-streaming
@@ -5401,7 +5401,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (p0 + t + 1 > m.cap) { ++sel_queries; shared += (double) c; cells += (double) w; }
                         }
                         if (qsa_index + 1 == g.n_qsa_layers())
-                            std::fprintf(stderr, "strata prefill: FP16 indexer keys: %lld of %lld selections identical; "
+                            std::fprintf(stderr, "slenderengine prefill: FP16 indexer keys: %lld of %lld selections identical; "
                                                  "where the selection is sparse, %.4f%% of cells shared (%lld queries)\n",
                                          same, queries, cells > 0 ? 100.0 * shared / cells : 100.0, sel_queries);
                     }
@@ -5448,7 +5448,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         static bool told = false;   // once: which of the two fusions this run took
                         if (!told) {
                             told = true;
-                            std::fprintf(stderr, "strata prefill: QSA layers: norm + rope in one pass %s, attention gate in the attention epilogue %s\n",
+                            std::fprintf(stderr, "slenderengine prefill: QSA layers: norm + rope in one pass %s, attention gate in the attention epilogue %s\n",
                                          pf_qsa_fused ? "fused-1x" : (qsa_fuse_nr() ? "on" : "off"), gated ? "on" : "off");
                         }
                     }
@@ -5654,7 +5654,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (fused_l) {
                         if (static bool said = false; !said) {
                             said = true;
-                            std::fprintf(stderr, "strata: prompt experts on the %s\n",
+                            std::fprintf(stderr, "slenderengine: prompt experts on the %s\n",
                                          nvfp4_tc_l ? "NVFP4 Tensor Core grouped kernel (STRATA_PF_NVFP4_TC=1)"
                                                     : "fused int8 kernels (STRATA_PF_FUSED=1, #136)");
                         }
@@ -5764,7 +5764,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
-                                         lay.native && !lay.mixed_experts && !m.pp && !lay.fmt.empty();
+                                         lay.native && !lay.mixed_experts && !m.pp && !lay.fmt.empty() && !moe_lora_l;
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
@@ -6286,7 +6286,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (ws_layer) {
                                     if (static bool said_ws = false; !said_ws) {
                                         said_ws = true;
-                                        std::fprintf(stderr, "strata prefill: a resident layer's experts weight-stationary, one "
+                                        std::fprintf(stderr, "slenderengine prefill: a resident layer's experts weight-stationary, one "
                                                              "launch per product (STRATA_MMQ_WS=1)\n");
                                     }
                                     // the offsets after the bounds in the mapped table, the chunks after them (16-byte
@@ -7419,7 +7419,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMemcpyAsync(xb.data(), xc, xb.size() * 2, cudaMemcpyDeviceToHost, m.cs);
                         cudaStreamSynchronize(m.cs);
                         cudaFree(Rc); cudaFree(rc); cudaFree(xc);
-                        std::fprintf(stderr, "strata: STRATA_CVEC_FUSE_CHECK layer %lld T %lld: R %s, rs %s, xn16 %s\n",
+                        std::fprintf(stderr, "slenderengine: STRATA_CVEC_FUSE_CHECK layer %lld T %lld: R %s, rs %s, xn16 %s\n",
                                      (long long) l, (long long) T,
                                      std::memcmp(a.data(), b.data(), a.size() * 4) ? "DIFFERS" : "identical",
                                      std::memcmp(ra.data(), rb.data(), ra.size() * 4) ? "DIFFERS" : "identical",
@@ -7452,7 +7452,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             stats_.experts_streamed += iss_streamed;
             stats_.experts_dma += iss_dma;
             if (rs_on && std::getenv("STRATA_TRACE")) {
-                std::fprintf(stderr, "strata trace: routed stream: chunk from token %lld (%lld tokens): %lld of %zu ring entries "
+                std::fprintf(stderr, "slenderengine trace: routed stream: chunk from token %lld (%lld tokens): %lld of %zu ring entries "
                                      "copied, %zu dropped (no token routes to them), depth %d\n", (long long) p0, (long long) T,
                              (long long) iss_streamed, seq.size(), rs_dropped, rs_depth);
                 std::fflush(stderr);
@@ -7529,20 +7529,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     m.p2p_dst_dev = dst_dev;
                                     m.p2p_hand_rows = alloc_rows;
                                     m.p2p_consumed_live[0] = m.p2p_consumed_live[1] = false;
-                                    std::fprintf(stderr, "strata prefill: GPU %d -> GPU %d direct P2P hand-off enabled "
+                                    std::fprintf(stderr, "slenderengine prefill: GPU %d -> GPU %d direct P2P hand-off enabled "
                                                          "(2 x %lld rows = %zu MiB on GPU %d)\n",
                                                  src_dev, dst_dev, (long long) alloc_rows, (2 * slot_bytes) >> 20, dst_dev);
                                 } else {
-                                    std::fprintf(stderr, "strata prefill: GPU %d -> GPU %d P2P hand-off allocation failed; "
+                                    std::fprintf(stderr, "slenderengine prefill: GPU %d -> GPU %d P2P hand-off allocation failed; "
                                                          "falling back to pinned host\n", src_dev, dst_dev);
                                 }
                             } else {
-                                std::fprintf(stderr, "strata prefill: GPU %d -> GPU %d P2P hand-off skipped "
+                                std::fprintf(stderr, "slenderengine prefill: GPU %d -> GPU %d P2P hand-off skipped "
                                                      "(%zu MiB free on GPU %d); using pinned host\n",
                                              src_dev, dst_dev, fb >> 20, dst_dev);
                             }
                         } else if (mem_ok) {
-                            std::fprintf(stderr, "strata prefill: GPU %d -> GPU %d P2P hand-off skipped "
+                            std::fprintf(stderr, "slenderengine prefill: GPU %d -> GPU %d P2P hand-off skipped "
                                                  "(only %zu MiB free on GPU %d); using pinned host\n",
                                          src_dev, dst_dev, fb >> 20, dst_dev);
                         }
@@ -7809,7 +7809,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          : kva.mode == KvaConfig::Mode::Linear ? "linear" : "identity";
         const char* only = kva.only == KvaConfig::Only::Gdn ? ", gdn layers only"
                          : kva.only == KvaConfig::Only::Qsa ? ", qsa layers only" : "";
-        std::fprintf(stderr, "strata prefill: KVA %s: split %lld, suffix %lld, approximated %lld of %lld positions "
+        std::fprintf(stderr, "slenderengine prefill: KVA %s: split %lld, suffix %lld, approximated %lld of %lld positions "
                              "in %lld of %lld chunks, mode %s%s%s\n",
                      kva_run ? "on" : "off (capture)", (long long) kva_split, (long long) kva_suffix,
                      (long long) kva_positions, (long long) n, (long long) kva_chunks,
@@ -7821,7 +7821,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // The answer quality of those turns is that of this read.  STRATA_KVA=0 reads exactly.
             static std::atomic<bool> said{false};
             if (!said.exchange(true))
-                std::fprintf(stderr, "strata prefill: KVA: the late layers (%lld and up) hold approximated cells for "
+                std::fprintf(stderr, "slenderengine prefill: KVA: the late layers (%lld and up) hold approximated cells for "
                                      "the first %lld positions of this prompt; a follow-up turn that continues from "
                                      "this state reads its new tokens exactly on top of them (nothing is approximated "
                                      "twice); STRATA_KVA=0 reads every prompt exactly\n",
@@ -7832,11 +7832,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // or an operator cannot tell it apart from a run where the feature was never asked for.  (KVA only runs
         // when STRATA_KVA=1 asked for it, so every reason is worth a line.)
         if (kva_why_not == kKvaShapeReason)
-            std::fprintf(stderr, "strata prefill: KVA configured but NOT applied: this model's shape (%lld layers, %lld experts) "
+            std::fprintf(stderr, "slenderengine prefill: KVA configured but NOT applied: this model's shape (%lld layers, %lld experts) "
                                  "is not one KVA was measured on (STRATA_KVA_ANY_MODEL=1 allows it)\n",
                          (long long) g.n_layers, (long long) g.n_expert);
         else
-            std::fprintf(stderr, "strata prefill: KVA configured but NOT applied: %s (prompt %lld positions, "
+            std::fprintf(stderr, "slenderengine prefill: KVA configured but NOT applied: %s (prompt %lld positions, "
                                  "min_prompt %lld, suffix %lld, split %lld)\n",
                          kva_why_not != nullptr ? kva_why_not : "not applicable", (long long) n, (long long) kva.min_prompt,
                          (long long) kva_suffix, (long long) kva_split);
@@ -7853,7 +7853,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::snprintf(h, sizeof(h), "%04llx ", (unsigned long long) (x & 0xffff));
             line += h;
         }
-        std::fprintf(stderr, "strata prefill: GDN_HASH %s\n", line.c_str());
+        std::fprintf(stderr, "slenderengine prefill: GDN_HASH %s\n", line.c_str());
     }
     return true;
 }
@@ -8085,7 +8085,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         for (int i = 0; i < DQ; ++i) dq_ok = dq_ok && m.dq_gu[i] && m.dq_d[i];
         if (!m.Xs || !m.Hh || !dq_ok) { why = "the FP16 expert path's buffers are missing"; return 0; }
     }
-    if (any_wmma && (!m.Xs || !m.Hh)) { why = "the WMMA expert path's buffers are missing"; return 0; }
+    if ((any_wmma || (need_mixed_h && pf_wmma())) && (!m.Xs || !m.Hh)) { why = "the WMMA expert path's buffers are missing"; return 0; }
     if (!m.GU || !m.Dm || (!all_lm_fused && n_mmq > 0 && !m.ids_identity)) { why = "the MoE buffers are missing"; return 0; }
     if (all_lm_fused && !m.H) { why = "the fused MoE buffers are missing"; return 0; }
     if (lm_by_default_) {
@@ -8362,7 +8362,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         if (ok) break;
         const int64_t smaller = (s_use / 2) / tsub_use * tsub_use;
         if (smaller < min_pin) { why = "no pinned RAM for the routing tables or the residual rows"; return 0; }
-        std::fprintf(stderr, "strata prefill: layer-major: no pinned RAM for a %lld-token super-chunk, trying %lld\n",
+        std::fprintf(stderr, "slenderengine prefill: layer-major: no pinned RAM for a %lld-token super-chunk, trying %lld\n",
                      (long long) s_use, (long long) smaller);
         s_use = smaller;
         if (r_dev) {
@@ -8390,7 +8390,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             lb.group_cap_saved = m.group_cap;
             bool sub_ok = true;
             carve_region_ptrs(m, (size_t) tsub_use, m.region, best_vram.sub_reg, m.fused_bufs, m.layout_tail, s_qsa, nullptr, sub_ok);
-            if (!sub_ok) {
+            if (!sub_ok || ((any_wmma || (need_mixed_h && pf_wmma())) && (!m.Xs || !m.Hh))) {
                 if (d) cudaFree(d);
                 lb.dev = nullptr;
                 bool rok = true;
@@ -9110,7 +9110,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             bool held = false;
             ~PoolLayer() { if (held) g_cpu_pool_busy.store(false, std::memory_order_release); }
         } pool_layer;
-        if (lm_cpu_rows > 0 && lb.mixed != nullptr && cpu_pool_ != nullptr && m.src != nullptr && cpu_fmt != nullptr && !lay.mixed_experts &&
+#if defined(STRATA_HAVE_LORA)
+        const core::LoraLayer* const ll_moe = lora_ ? lora_->layer((int) l) : nullptr;
+        const bool moe_lora_l = (ll_moe != nullptr && ll_moe->has_moe());
+#else
+        const bool moe_lora_l = false;
+#endif
+        if (lm_cpu_rows > 0 && !moe_lora_l && lb.mixed != nullptr && cpu_pool_ != nullptr && m.src != nullptr && cpu_fmt != nullptr && !lay.mixed_experts &&
             !strata::kernels::cpu::q2_native_kernels(cpu_fmt->gu_type)) {
             bool expect = false;
             pool_layer.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
@@ -9222,12 +9228,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
         const bool fp16_l = !mmq_plan().layer[(size_t) l];
-#if defined(STRATA_HAVE_LORA)
-        const core::LoraLayer* const ll_moe = lora_ ? lora_->layer((int) l) : nullptr;
-        const bool moe_lora_l = (ll_moe != nullptr && ll_moe->has_moe());
-#else
-        const bool moe_lora_l = false;
-#endif
         const bool lm_fused = !moe_lora_l && lm_layer_fused(l, Sn);
         const bool wmma_only = l < (int64_t) mmq_plan().wmma_only.size() && mmq_plan().wmma_only[(size_t) l];
         const bool wmma_l = !fp16_l && !lm_fused && pf_wmma() && lay.native &&
@@ -10915,7 +10915,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     else
         std::snprintf(lm_grp_desc, sizeof lm_grp_desc, "%lld fused, %lld FP16",
                       (long long) lm_groups_fused, (long long) lm_groups_f16);
-    std::fprintf(stderr, "strata prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (sub %lld, R in %s, %lld MiB VRAM free before), "
+    std::fprintf(stderr, "slenderengine prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (sub %lld, R in %s, %lld MiB VRAM free before), "
                          "%lld expert blobs streamed (%.1f MB), %lld resident, %lld expert groups (%s); %.0f ms (host: "
                          "enqueueing the attention halves %.0f, the experts %.0f: waiting for the attention halves "
                          "%.0f, the routing tables %.0f)\n",
@@ -10924,7 +10924,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                  (long long) lm_streamed, (double) lm_bytes / 1e6, (long long) lm_resident, (long long) lm_groups,
                  lm_grp_desc, ms_since(t_start), ms_attn, ms_experts, ms_wait_a, ms_host_tables);
     if (lm_cpu_experts > 0)
-        std::fprintf(stderr, "strata prefill: layer-major CPU share: %lld experts (%lld rows) on the CPU, %.0f ms waited for it\n",
+        std::fprintf(stderr, "slenderengine prefill: layer-major CPU share: %lld experts (%lld rows) on the CPU, %.0f ms waited for it\n",
                      (long long) lm_cpu_experts, (long long) lm_cpu_rows_n, ms_cpu_wait);
     if (pt.on) {
         pt.fold();
@@ -11063,7 +11063,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 static bool noted = false;
                 if (!noted) {
                     noted = true;
-                    std::fprintf(stderr, "strata prefill: layer-major prefill auto-enabled (each layer's experts read once per "
+                    std::fprintf(stderr, "slenderengine prefill: layer-major prefill auto-enabled (each layer's experts read once per "
                                          "super-chunk of up to %lld tokens with R in VRAM; STRATA_PREFILL_LAYER_MAJOR=0 or STRATA_DEFAULTS=026 "
                                          "turns it off)\n", (long long) impl_->lm.S);
                 }
@@ -11082,7 +11082,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         static std::string said;   // once per reason (a short prompt is the common one; not worth a line when nobody asked for the walk)
         if (why != said && !(by_default && (why == "a short prompt" || why == "all experts are resident"))) {
             said = why;
-            std::fprintf(stderr, "strata prefill: layer-major off for this prompt: %s\n", why.c_str());
+            std::fprintf(stderr, "slenderengine prefill: layer-major off for this prompt: %s\n", why.c_str());
         }
     }
     const bool body_ok = run_impl(tokens, n, pos0, err);
@@ -11102,7 +11102,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     if (mmq::direct_mode() == 1) {
         static const bool log = [] { const char* v = std::getenv("STRATA_MMQ_DIRECT_LOG"); return v && std::atoi(v) != 0; }();
         for (const Prefill* p = this; log && p != nullptr; p = p->next_)
-            std::fprintf(stderr, "strata prefill: layers %lld..%lld: %lld of %lld resident experts read in place, %lld "
+            std::fprintf(stderr, "slenderengine prefill: layers %lld..%lld: %lld of %lld resident experts read in place, %lld "
                                  "streamed (STRATA_MMQ_DIRECT, totals)\n", (long long) p->stage_lb_,
                          (long long) p->stage_le_, (long long) p->stats_.experts_direct,
                          (long long) p->stats_.experts_resident, (long long) p->stats_.experts_streamed);

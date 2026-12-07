@@ -39,8 +39,11 @@ static fs::path make_nodes(const fs::path& root, const std::vector<std::string>&
     return root;
 }
 
+#include "strata/platform/test_temp.hpp"
+
 int main() {
-    const fs::path tmp = fs::temp_directory_path() / ("strata_numa_pool_test_" + std::to_string((long long) std::time(nullptr)));
+    try {
+    const fs::path tmp = strata::test_util::unique_temp_path("strata_numa_pool_test");
 
     // ---- the node count of a sysfs node folder
     expect(cpu::numa_cpu_node_count_at((tmp / "missing").string()) == 0, "no folder: 0 nodes");
@@ -136,11 +139,16 @@ int main() {
         expect(!d.on, "every core on node 0: off");
     }
 
-    fs::remove_all(tmp);
+    std::error_code rm_ec;
+    fs::remove_all(tmp, rm_ec);
     if (g_fail) {
         std::fprintf(stderr, "numa_pool_test: %d failure(s)\n", g_fail);
         return 1;
     }
     std::printf("numa_pool_test: OK\n");
     return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "numa_pool_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

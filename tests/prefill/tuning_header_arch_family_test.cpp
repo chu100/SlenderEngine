@@ -14,6 +14,8 @@
 #include <fstream>
 #include <string>
 
+#include "strata/platform/test_temp.hpp"
+
 namespace fs = std::filesystem;
 
 using strata::prefill::hipblaslt::TuningTable;
@@ -26,9 +28,7 @@ namespace {
 struct TempDir {
     fs::path path;
     TempDir() {
-        path = fs::temp_directory_path() /
-               ("strata-tuning-header-" +
-                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        path = strata::test_util::unique_temp_path("strata-tuning-header");
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -73,6 +73,7 @@ struct Expect {
 }  // namespace
 
 int main() {
+    try {
     TempDir dir;
     const Expect cases[] = {
         {"gfx1201", 100500, "gfx1201", 100500, true, "exact match"},
@@ -104,4 +105,8 @@ int main() {
     const int total = int(sizeof(cases) / sizeof(cases[0]));
     std::printf("tuning_header_arch_family_test: %d cases, %d failures\n", total, failures);
     return failures == 0 ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "tuning_header_arch_family_test: unhandled exception: %s\n", e.what());
+        return 1;
+    }
 }

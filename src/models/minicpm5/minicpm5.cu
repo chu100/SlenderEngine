@@ -770,7 +770,7 @@ bool load_model(std::shared_ptr<const strata::GgufModel> gm, const std::string& 
     }
 
     std::fprintf(stderr,
-                 "strata-q36: minicpm5_moe loaded: %d layers (%d dense + %d MoE), n_embd=%d, "
+                 "slenderengine: minicpm5_moe loaded: %d layers (%d dense + %d MoE), n_embd=%d, "
                  "heads=%d/%d x %d, experts=%d top-%d (shared=%d, ff_exp=%d, scale=%.4g, norm=%d), "
                  "vocab=%d, rope_theta=%.0f, %zu tensors (%s)\n",
                  hp.n_layer, hp.n_layer_dense_lead, hp.n_layer - hp.n_layer_dense_lead, hp.n_embd,
@@ -1014,7 +1014,7 @@ public:
         if (!host_only_) {
             open_gpu();
         } else {
-            std::fprintf(stderr, "strata-q36: minicpm5_moe: using CPU FP32 reference oracle (STRATA_MCPM5_HOST=1)\n");
+            std::fprintf(stderr, "slenderengine: minicpm5_moe: using CPU FP32 reference oracle (STRATA_MCPM5_HOST=1)\n");
             host_st_.init(model_.hp, (int) ctx_);
         }
     }
@@ -1161,7 +1161,7 @@ private:
         gpu_ = strata::mcpm5gpu::GpuModel::open(model_, gpu_opt_, err);
         if (!gpu_) {
             std::fprintf(stderr,
-                         "strata-q36: minicpm5_moe: GPU path unavailable (%s); falling back to host FP32 oracle\n",
+                         "slenderengine: minicpm5_moe: GPU path unavailable (%s); falling back to host FP32 oracle\n",
                          err.c_str());
             host_only_ = true;
             host_st_.init(model_.hp, (int) ctx_);

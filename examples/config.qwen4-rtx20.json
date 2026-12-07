@@ -1,6 +1,6 @@
 {
   "//": "SlenderEngine Qwen4-35B-A3B RTX 20-series Turing (sm_75) preset: RTX 2060/2070/2080 8 GB or RTX 2080 Ti 11 GB with 32 GB RAM.",
-  "//build": "cmake --preset cuda-sm75 && cmake --build --preset cuda-sm75 --target strata  (Windows: win-msvc-cuda-sm75)",
+  "//build": "cmake --preset cuda-sm75 && cmake --build --preset cuda-sm75 --target slenderengine  (Windows: win-msvc-cuda-sm75)",
   "//pack": "python3 tools/iq_pack.py --gguf models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --out pack/qwen4-ud-q4km --compat-bf16",
   "//usage": "slenderengine --config examples/config.qwen4-rtx20.json --bench-pp 512 --bench-tg 128",
   "//notes": "Uses Turing sm_75 Tensor-Core FP16 GEMM/GDN/QSA fast paths (auto-enabled on RTX 20; non-TC GTX 16xx automatically falls back safely to SIMT). On 11 GB RTX 2080 Ti you can raise kv-resident to 32768.",

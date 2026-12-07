@@ -147,6 +147,7 @@ inline constexpr EnvSpec kPublicEnvVars[] = {
     {"SLENDER_LAZY_HOST_KV",          "1",      "memory",  false, "Allocate streamed host KV in lazy 16K-token pinned chunks instead of upfront max_context (0 disables)"},
     {"SLENDER_GDN_STATE",             "auto",   "memory",  true,  "GDN recurrent state storage dtype: f32, bf16, or auto (bf16 on sm_80+ <=13 GB or batch>=2)"},
     {"SLENDER_GDN_TC_NP",             "1",      "prefill", false, "Tensor-core GDN non-padded prefill kernel on sm_80+ CUDA (0 opts out)"},
+    {"SLENDER_PF_WMMA",               "0",      "prefill", true,  "Use FP16 tensor-core WMMA grouped expert tiles during prefill (opt-in for Volta sm_70)"},
     {"SLENDER_AUTO_RESIDENT_EXPERTS", "1",      "memory",  false, "Auto-enable --resident-experts (RAM complement mode) when full expert arena crowds host RAM or WDDM pin limit (0 opts out)"},
     {"SLENDER_OWNED_PRICE",           "exact",  "memory",  false, "Price owned prefill buffers by exact bytes_needed_owned (+64 MiB margin) instead of legacy heuristic (0/legacy reverts)"},
     {"SLENDER_PIN_BY_NEED",           "auto",   "memory",  false, "Prioritize pinning non-GPU-resident experts first in RAM arena (auto on WDDM when arena > RAM/2 with profile; 0 opts out)"},

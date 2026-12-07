@@ -55,7 +55,7 @@ struct Input {
             int slot = -1;
             if (std::sscanf(line.c_str(), "BSTOP %d", &slot) == 1) {
                 if (slot >= 0 && slot < MAX_SLOTS) bstop_upto[slot] = slot_seq[slot];
-                else std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d): nothing stopped\n", line.c_str(), slot, MAX_SLOTS - 1);
+                else std::fprintf(stderr, "slenderengine: '%s': no slot %d (0..%d): nothing stopped\n", line.c_str(), slot, MAX_SLOTS - 1);
                 continue;
             }
             if (std::sscanf(line.c_str(), "BYIELD %d", &slot) == 1) {
@@ -64,7 +64,7 @@ struct Input {
                     solo_yield_slot = slot;   // before the number: whoever sees the number sees this slot or a later one
                     solo_yield_upto = solo_seq;
                 } else {
-                    std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d): nothing yields\n", line.c_str(), slot, MAX_SLOTS - 1);
+                    std::fprintf(stderr, "slenderengine: '%s': no slot %d (0..%d): nothing yields\n", line.c_str(), slot, MAX_SLOTS - 1);
                 }
                 continue;
             }
