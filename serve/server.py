@@ -84,8 +84,7 @@ from strata_control import tls  # noqa: E402
 tls.install()       # #3722: image URLs and tool servers over HTTPS are checked against the operating system's certificates
 from strata_control import hipblaslt_tuning  # noqa: E402
 from strata_control import vision_reader  # noqa: E402
-from serve.ds_pictures import PICTURE_FORMATS, DsPictures  # noqa: E402
-from serve.inproc_pictures import InProcPictures  # noqa: E402
+from serve.inproc_pictures import PICTURE_FORMATS, InProcPictures  # noqa: E402
 from strata_control import draft_layer  # noqa: E402
 from strata_control import drafting  # noqa: E402
 from strata_control import vram_fit  # noqa: E402
@@ -5315,7 +5314,7 @@ class Service:
         and its VRAM goes back, so the free-VRAM check does not count this server's own encoder as "another program" and refuse every load after
         it, and the load that follows starts it again together with the engine (#4352). True when an encoder was stopped."""
         vision = self.vision
-        if (vision is None or getattr(vision, "is_inproc", False) or isinstance(vision, DsPictures)
+        if (vision is None or getattr(vision, "is_inproc", False)
                 or not hasattr(vision, "alive") or not hasattr(vision, "unload") or self.loaded()):
             return False
         try:
@@ -6214,14 +6213,7 @@ class Service:
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
-            if isinstance(self.vision, DsPictures):
-                # DeepSeek-V4.1: the engine has its own vision tower.  The pictures go to it as raw RGB in the file of a GENI line
-                # (serve/ds_pictures.py); each template placeholder becomes the run of image tokens its picture takes.
-                ids, ds_file = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
-                self.embeddings.path = ds_file
-                self.embeddings.keys = None
-                images, ds_pics = [], True
-            elif isinstance(self.vision, InProcPictures):
+            if isinstance(self.vision, InProcPictures):
                 # In-process CUDA vision encoder (Qwen4 / Gemma 4): write normalized per-request temp image file(s),
                 # keep 1 placeholder token per image (expanded by the engine), and track cleanup callback.
                 ids, media_spec, img_keys, extra_vis_tokens, vis_cleanup = self.vision.build(
@@ -8176,9 +8168,9 @@ def make_handler(svc: Service):
                 self.wfile.write(body)
                 return
             if path.startswith("/fonts/"):
-                # the web app's font (Outfit, OFL: serve/web/fonts); the page falls back to the system font
+                # the web app's font (Outfit, OFL: serve/web2/fonts); the page falls back to the system font
                 name = path[len("/fonts/"):]
-                f = ROOT / "serve" / "web" / "fonts" / name
+                f = ROOT / "serve" / "web2" / "fonts" / name
                 if "/" in name or "\\" in name or not name.endswith(".woff2") or not f.is_file():
                     self._json(404, {"error": {"message": "not found"}})
                     return
@@ -8191,9 +8183,9 @@ def make_handler(svc: Service):
                 self.wfile.write(body)
                 return
             sub = web_subtree_file(path)
-            if path.startswith(("/web/locales/", "/web/vendor/")):
-                # the page's translations (serve/web/locales/<lang>.json) and the vendored KaTeX (serve/web/vendor):
-                # only whitelisted names and types, never a path out of those folders
+            if path.startswith("/web2/vendor/"):
+                # vendored KaTeX (serve/web2/vendor):
+                # only whitelisted names and types, never a path out of that folder
                 if sub is None:
                     self._json(404, {"error": {"message": "not found"}})
                     return
@@ -8205,14 +8197,13 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if path.startswith(("/web/", "/web2/")):
-                # the web app's own files (serve/web, and the SlenderEngine app's serve/web2): styles, scripts, icons -
-                # same origin, no CDN, flat folders only
-                folder = "web2" if path.startswith("/web2/") else "web"
-                name = path[len(folder) + 2:]
+            if path.startswith("/web2/"):
+                # the SlenderEngine web app's own files (serve/web2): styles, scripts, icons -
+                # same origin, no CDN, flat folder only
+                name = path[len("/web2/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                          ".svg": "image/svg+xml"}
-                f = ROOT / "serve" / folder / name
+                f = ROOT / "serve" / "web2" / name
                 ext = os.path.splitext(name)[1]
                 if "/" in name or "\\" in name or ext not in types or not f.is_file():
                     self._json(404, {"error": {"message": "not found"}})
@@ -8476,11 +8467,9 @@ def make_handler(svc: Service):
                         from serve.builtin_tools import FileStore
                         self._json(200, FileStore.summary(doc))
                 return
-            if path in ("", "/classic") or (path == "/api-monitor" and svc.api_monitor):
-                # "" is the SlenderEngine app (serve/web2); /classic keeps the Strata app (serve/web) until it is retired.
-                # The classic page's relative links (web/app.js, health, ...) resolve to the root from /classic as well.
-                page = (ROOT / "serve" / "web2" / "index.html" if path == "" else
-                        ROOT / "serve" / "web" / ("monitor.html" if path == "/api-monitor" else "index.html"))
+            if path == "" or (path == "/api-monitor" and svc.api_monitor):
+                # "" is the SlenderEngine app (serve/web2/index.html); /api-monitor serves serve/web2/monitor.html.
+                page = ROOT / "serve" / "web2" / ("index.html" if path == "" else "monitor.html")
                 body = page.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -8490,10 +8479,6 @@ def make_handler(svc: Service):
                     self.send_header("Referrer-Policy", "no-referrer")   # a link the model wrote gets no address of this PC
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.send_header("Cache-Control", "no-cache")
-                elif path != "/api-monitor":
-                    # the chat's svg/html preview is a sandboxed frame; this keeps it from navigating away to a web page
-                    # (a link or <meta refresh> inside a model's html), which no sandbox flag does (serve/web/preview.js)
-                    self.send_header("Content-Security-Policy", PAGE_CSP)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -10869,13 +10854,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     svc.launch_attestation = launch_attestation
     svc._vision_cfg = cfg if a.engine == "strata" else None
-    if (cfg.get("arch") or "") == "deepseek41" and vision is None and a.engine == "strata":
-        # DeepSeek-V4.1 reads pictures with the engine's own tower (--vision on, the default): no separate reader process.
-        # `--vision off` in the config's args, or a pack without a tower, leaves svc.vision None: pictures are refused with the 400 as before.
-        _dsp = DsPictures.from_config(cfg, tmp_dir=Path(cfg["log"]).parent / "ds-pictures" if cfg.get("log") else None)
-        if _dsp is not None:
-            svc.vision = _dsp
-            print("[server] pictures: on (DeepSeek-V4.1 reads them with the engine's own vision tower; --vision off turns them off)", flush=True)
     svc.offline = a.offline
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None

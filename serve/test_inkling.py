@@ -171,8 +171,10 @@ class StopTokens(unittest.TestCase):
 
     def test_deepseek_is_unchanged(self):
         # DeepSeek's tokenizer splits <|im_end|> and <|endoftext|> into pieces, and names its end token "eos" (1)
-        from serve.test_dsv41 import EOS, mini_tokenizer
-        tok = mini_tokenizer()
+        from serve.test_stop_holdback import EOS, SPECIALS
+        b2u = ST.bytes_to_unicode()
+        tok = ST.Tokenizer([s for s, _ in SPECIALS] + [b2u[b] for b in range(256)], [],
+                           [t for _, t in SPECIALS] + [1] * 256, "deepseek3", {"bos": 0, "eos": EOS})
         self.assertEqual(end_token_ids(tok), {EOS})
         svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         svc.set_family("deepseek41")

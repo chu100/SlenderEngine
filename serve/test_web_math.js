@@ -9,7 +9,7 @@
 const assert = require("node:assert/strict");
 const path = require("node:path");
 
-const web = path.join(__dirname, "web");
+const web = path.join(__dirname, "web2");
 const math = require(path.join(web, "math.js"));
 const {split} = math;
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));

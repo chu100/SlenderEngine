@@ -35,16 +35,16 @@ slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --dr
 - [Laptop RTX 4060 Notes](fork/LAPTOP-RTX4060.md) — 8 GB mobile GPU tuning
 - [Prompt Room Lending](fork/PROMPT-ROOM.md) — DFlash2 & expert-cache temporary prompt room sharing
 - [Performance History](fork/PERFORMANCE.md) & [Fork Architecture](../FORK.md)
-- [AMD Radeon / HIP Backend](AMD_HIP.md) · [Strix Halo](STRIX_HALO.md) · [DeepSeek-V4.1-Flash](DEEPSEEK41.md) · [Intel Arc (Experimental SYCL)](INTEL_ARC.md) · [Apple Silicon (Metal)](MAC.md)
+- [AMD Radeon / HIP Backend](AMD_HIP.md)
 
 ---
 
-## Legacy Upstream Strata Reference Docs
+## Upstream Reference Docs
 
-Other files in `docs/` (such as `INSTALL.md`, `TERMINAL_LAUNCH.md`, `TERMINAL.md`, `SOURCE_INSTALL.md`, `MODELS.md`, `COMMUNITY_BENCHMARKS.md`, `release-notes-*.md`) are inherited from upstream `Niko1221/Strata` (v0.1.x–0.2.x desktop installer / release feed). They are kept strictly as historical / low-level engineering reference — **never** treat their desktop installer commands (`strata launch`, `START-HERE.bat`), legacy `strata-vision` subprocess notes, or 0.1.x Flash-Next numbers as current SlenderEngine guidance:
+Other files in `docs/` (such as `INSTALL.md`, `SOURCE_INSTALL.md`, `MODELS.md`, `COMMUNITY_BENCHMARKS.md`) are inherited from upstream `Niko1221/Strata` and kept as low-level engineering reference — **never** treat legacy `strata-vision` subprocess notes or 0.1.x Flash-Next numbers as current SlenderEngine guidance:
 
 - **Current measured benchmarks:** Always use [BENCHMARKS.md](BENCHMARKS.md).
 - **Building from source & hardware recipes:** Use `CMakePresets.json` and [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md) (for Tesla V100 `sm_70`, use `cmake --preset cuda-sm70-volta` with **CUDA 12.8** — `-DSTRATA_EXPERIMENTAL_SM60=ON` is no longer needed; see [NVIDIA_V100.md](NVIDIA_V100.md)).
 - **Vision:** Use in-process `libstrata_vision` ([VISION.md](VISION.md)), not the retired `strata-vision` subprocess.
 - **Environment variables:** Use `SLENDER_*` (`slenderengine --help-env`); legacy `STRATA_*` names remain accepted as aliases.
-- **Low-level internals:** See [DETAILS.md](DETAILS.md), [BATCHING.md](BATCHING.md), [MULTI_GPU.md](MULTI_GPU.md), [OLDER_GPUS.md](OLDER_GPUS.md), [SPLIT_SERVE.md](SPLIT_SERVE.md), and [DOCKER.md](DOCKER.md).
+- **Low-level internals:** See [DETAILS.md](DETAILS.md), [BATCHING.md](BATCHING.md), [MULTI_GPU.md](MULTI_GPU.md), [OLDER_GPUS.md](OLDER_GPUS.md), and [SPLIT_SERVE.md](SPLIT_SERVE.md).

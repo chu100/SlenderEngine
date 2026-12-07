@@ -137,7 +137,7 @@ def main():
         search = Searx(f"http://127.0.0.1:{searx.server_address[1]}")
     svc.builtins = Builtins(FileStore(tempfile.mkdtemp(prefix="web2-mock-files-")), search)
     httpd = serve(svc, port=a.port)
-    print(f"web app on http://127.0.0.1:{httpd.server_address[1]}/  (classic: /classic)", flush=True)
+    print(f"web app on http://127.0.0.1:{httpd.server_address[1]}/", flush=True)
     try:                                   # serve() already answers on its own thread
         threading.Event().wait()
     except KeyboardInterrupt:

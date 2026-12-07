@@ -252,4 +252,4 @@ For deeper multi-GPU options (`--layer-split`, `--peer-device`, `--batch-groups`
 
 ## AMD Radeon (ROCm / HIP)
 
-For AMD RDNA2 (`gfx1030/1031/1032` incl. RX 6600), RDNA3 (`gfx1100/1101/1102`), RDNA4 (`gfx1200/1201`), Strix Halo (`gfx1151`), and Instinct MI50 (`gfx906`), build with `-DSTRATA_ENABLE_HIP=ON` (or `-DSTRATA_HIP_GFX906=ON` for MI50) and follow [AMD_HIP.md](AMD_HIP.md) and [STRIX_HALO.md](STRIX_HALO.md).
+For AMD RDNA2 (`gfx1030/1031/1032` incl. RX 6600), RDNA3 (`gfx1100/1101/1102`), RDNA4 (`gfx1200/1201`), Strix Halo (`gfx1151`), and Instinct MI50 (`gfx906`), build with `-DSTRATA_ENABLE_HIP=ON` (or `-DSTRATA_HIP_GFX906=ON` for MI50) and follow [AMD_HIP.md](AMD_HIP.md).

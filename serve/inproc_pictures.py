@@ -26,7 +26,17 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-from serve.ds_pictures import PICTURE_FORMATS, args_after
+#: The picture formats Pillow is allowed to open (JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF; phone MPO opens via JPEG).
+#: Keeps rarely used decoders (such as JPEG 2000 / OpenJPEG) unreachable from a picture request.
+PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "AVIF")
+
+
+def args_after(args, flag):
+    """The value that follows `flag` in an engine argument list (None when absent)."""
+    for i, a in enumerate(args or []):
+        if a == flag and i + 1 < len(args):
+            return str(args[i + 1])
+    return None
 
 QWEN_VISION_START = "<|vision_start|>"
 QWEN_IMAGE_PAD = "<|image_pad|>"

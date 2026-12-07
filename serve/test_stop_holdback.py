@@ -25,8 +25,35 @@ sys.path.insert(0, str(ROOT / "tools"))
 import strata_tokenizer as ST  # noqa: E402
 from serve import frontend, server  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import ByteTokenizer, Detokenizer, Service, StopMatcher, end_token_ids, serve  # noqa: E402
-from serve.test_dsv41 import EOS, SPECIALS, TEMPLATE, DsEngine  # noqa: E402
+from serve.server import ByteTokenizer, Detokenizer, MockEngine, Service, StopMatcher, end_token_ids, serve  # noqa: E402
+
+TEMPLATE = ROOT / "serve" / "fixtures" / "deepseek41" / "chat_template.jinja"
+SPECIALS = [("<｜begin▁of▁sentence｜>", 3), ("<｜end▁of▁sentence｜>", 3), ("<｜User｜>", 3), ("<｜Assistant｜>", 3),
+            ("<｜System｜>", 3), ("<｜latest_reminder｜>", 3), ("<think>", 4), ("</think>", 4), ("｜DSML｜", 4),
+            ("<｜deepseek_image｜>", 3)]
+EOS = 1
+
+
+class DsEngine(MockEngine):
+    """Replays scripted completions as ids, then EOS."""
+
+    def __init__(self, tok, script, max_context=8192):
+        super().__init__(tok, script, max_context=max_context)
+        self.scripts = [tok.encode(x, parse_special=True) + [EOS] for x in ([script] if isinstance(script, str) else script)]
+        self.script = self.scripts[0]
+        self.last_sampling = None
+        self.last = {}
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.last_sampling = dict(sampling or {})
+        got = 0
+        try:
+            for t in super().generate(ids, max_new, sampling, cancel, embeddings):
+                got += 1
+                yield t
+        finally:
+            self.last = {"generated": got, "prompt_tokens": len(ids), "prompt_ms": 50.0, "decode_ms": got * 10.0,
+                         "finish": "stop"}
 
 QWEN_STOPS = ["<|im_end|>", "<|im_start|>", "<|endoftext|>", "\nUser:"]
 DEEPSEEK_STOPS = ["<｜end▁of▁sentence｜>", "<｜User｜>", "</s>", "\n\nHuman:"]

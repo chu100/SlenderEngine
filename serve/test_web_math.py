@@ -1,4 +1,4 @@
-"""Chat math on the served page (serve/web/math.js, math-adapter.js, vendor/katex): opt-in, offline, no scripts from the model."""
+"""Chat math on the served page (serve/web2/math.js, math-adapter.js, vendor/katex): offline, no scripts from the model."""
 from __future__ import annotations
 
 import hashlib
@@ -14,7 +14,7 @@ from pathlib import Path
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 
-WEB = Path(__file__).parent / "web"
+WEB = Path(__file__).parent / "web2"
 KATEX = WEB / "vendor" / "katex"
 
 
@@ -49,15 +49,12 @@ class Vendored(unittest.TestCase):
             self.assertNotRegex(f.read_text(encoding="utf-8"), r"https?://(?!www\.w3\.org)", f.name)
         self.assertNotIn("@import", css)
 
-    def test_the_page_loads_nothing_until_math_is_on(self):
+    def test_the_page_loads_katex_through_the_safe_adapter(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
-        js = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('src="web/math.js"', html)
-        self.assertIn('src="web/math-adapter.js"', html)
-        self.assertNotIn("katex", html.lower().replace("math-adapter", ""), "KaTeX is not named in the page: the adapter loads it")
-        self.assertIn("math: false", js, "off by default")
+        self.assertIn('src="web2/math.js"', html)
+        self.assertIn('src="web2/math-adapter.js"', html)
+        self.assertNotIn("katex.min", html.lower(), "KaTeX assets are loaded lazily by the adapter, not directly in index.html")
         self.assertIn('id="s-math"', html)
-        self.assertIn('aria-checked="false"', re.search(r'<button[^>]*id="s-math"[^>]*>', html).group(0))
         adapter = re.sub(r"^\s*//.*$", "", (WEB / "math-adapter.js").read_text(encoding="utf-8"), flags=re.M)   # the code, not its comments
         self.assertIn("trust: false", adapter)
         self.assertNotIn("innerHTML", adapter)
@@ -85,10 +82,10 @@ class Served(unittest.TestCase):
             return e.code, e.headers.get("Content-Type", ""), e.read()
 
     def test_scripts_style_and_fonts_are_served(self):
-        for path, want in (("/web/math.js", "javascript"), ("/web/math-adapter.js", "javascript"),
-                           ("/web/vendor/katex/dist/katex.min.js", "javascript"),
-                           ("/web/vendor/katex/dist/katex.min.css", "text/css"),
-                           ("/web/vendor/katex/dist/fonts/KaTeX_Main-Regular.woff2", "font/woff2")):
+        for path, want in (("/web2/math.js", "javascript"), ("/web2/math-adapter.js", "javascript"),
+                           ("/web2/vendor/katex/dist/katex.min.js", "javascript"),
+                           ("/web2/vendor/katex/dist/katex.min.css", "text/css"),
+                           ("/web2/vendor/katex/dist/fonts/KaTeX_Main-Regular.woff2", "font/woff2")):
             with self.subTest(path=path):
                 code, ctype, body = self.get(path)
                 self.assertEqual(code, 200)
@@ -96,9 +93,9 @@ class Served(unittest.TestCase):
                 self.assertTrue(body)
 
     def test_nothing_else_below_vendor(self):
-        for path in ("/web/vendor/katex/PROVENANCE.json", "/web/vendor/katex/LICENSE", "/web/vendor/katex/dist/fonts/x.ttf",
-                     "/web/vendor/katex/../../app.js", "/web/vendor/", "/web/vendor/katex/dist/fonts",
-                     "/web/vendor/katex/dist/missing.js"):
+        for path in ("/web2/vendor/katex/PROVENANCE.json", "/web2/vendor/katex/LICENSE", "/web2/vendor/katex/dist/fonts/x.ttf",
+                     "/web2/vendor/katex/../../app.js", "/web2/vendor/", "/web2/vendor/katex/dist/fonts",
+                     "/web2/vendor/katex/dist/missing.js"):
             with self.subTest(path=path):
                 self.assertEqual(self.get(path)[0], 404)
 

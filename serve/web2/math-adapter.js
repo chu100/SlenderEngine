@@ -1,5 +1,5 @@
-// serve/web/math-adapter.js - the KaTeX renderer for math.js (PR #2974 by CC-David-CC). KaTeX 0.19.0 is vendored in
-// serve/web/vendor/katex (MIT, see PROVENANCE.json there): no network, no CDN. Nothing is loaded until "Render math" is
+// serve/web2/math-adapter.js - the KaTeX renderer for math.js (PR #2974 by CC-David-CC). KaTeX 0.19.0 is vendored in
+// serve/web2/vendor/katex (MIT, see PROVENANCE.json there): no network, no CDN. Nothing is loaded until "Render math" is
 // switched on and an answer holds a formula.
 //
 // What a formula may do: nothing but draw. `trust: false` turns off \href, \url, \includegraphics and \htmlClass-style
@@ -14,10 +14,10 @@
     async initialize() {
       if (root.katex && document.querySelector("link[data-katex-ready]")) return;
       const css = document.createElement("link"); css.rel = "stylesheet";
-      css.href = "web/vendor/katex/dist/katex.min.css";
+      css.href = "web2/vendor/katex/dist/katex.min.css";
       const loaded = new Promise((resolve, reject) => { css.onload = resolve; css.onerror = reject; });
       document.head.append(css);
-      await Promise.all([loaded, root.katex ? Promise.resolve() : root.StrataMath.script("web/vendor/katex/dist/katex.min.js")]);
+      await Promise.all([loaded, root.katex ? Promise.resolve() : root.StrataMath.script("web2/vendor/katex/dist/katex.min.js")]);
       css.dataset.katexReady = "1";
     },
     async render(source, {display, signal}) {
