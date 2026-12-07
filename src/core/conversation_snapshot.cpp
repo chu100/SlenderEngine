@@ -19,6 +19,9 @@
 #include <vector>
 
 namespace strata::core {
+// (layer.cpp) Commit/pin lazy 16K-token host KV chunks for a single QsaState up to `need_cells`.
+bool qsa_kv_host_ensure_state(const QsaState& st, int64_t need_cells);
+
 namespace {
 struct Layout {
     int format;
@@ -289,6 +292,61 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     return false;
 }
 
+bool is_lazy_host_part(const QsaState& st, size_t part) {
+    return st.kv_mode == 1 && st.kv_host_lazy >= 0 && part < 4;
+}
+
+bool ensure_lazy_host_committed(const QsaState& st, int64_t cells, std::string& error) {
+    if (st.kv_mode != 1 || st.kv_host_lazy < 0 || cells <= 0) return true;
+    if (!qsa_kv_host_ensure_state(st, cells)) {
+        error = "conversation snapshot: failed to commit lazy host KV chunks";
+        return false;
+    }
+    return true;
+}
+
+// Host-to-host copy for lazy 16K-chunked host KV (`st.kv_host_lazy >= 0`).
+// Lazy host KV commits and registers (`cudaHostRegister`) 16K-token slices independently within a
+// contiguous UVA virtual reservation, so a single `cudaMemcpyAsync` spanning slice boundaries returns
+// `cudaErrorInvalidValue`. Because committed slices are contiguous in host VA space (1:1 UVA verified
+// on commit), direct CPU `std::memcpy` over `[0 .. cells)` is safe and avoids CUDA driver overhead.
+bool transfer_host(void* dst, const void* src, size_t n, std::string& error) {
+    if (!n) return true;
+    if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
+    constexpr size_t kStep = (size_t) 4 << 20;
+    const auto* s = static_cast<const uint8_t*>(src);
+    auto* d = static_cast<uint8_t*>(dst);
+    for (size_t off = 0; off < n; off += kStep) {
+        const size_t chunk = (std::min)(kStep, n - off);
+        std::memcpy(d + off, s + off, chunk);
+        progress_beat();
+    }
+    return true;
+}
+
+// Cross-mode bounce helper when one side of `conversation_kv_copy` is lazy host KV and the other side
+// is non-lazy (e.g. VRAM or a single host allocation): never passes a multi-slice lazy pointer to CUDA.
+bool transfer_lazy_cross(void* dst, const void* src, size_t n, bool dst_is_lazy, std::string& error) {
+    if (!n) return true;
+    if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
+    constexpr size_t kBounce = (size_t) 4 << 20;
+    std::vector<uint8_t> bounce((std::min)(n, kBounce));
+    const auto* s = static_cast<const uint8_t*>(src);
+    auto* d = static_cast<uint8_t*>(dst);
+    for (size_t off = 0; off < n; off += bounce.size()) {
+        const size_t chunk = (std::min)(bounce.size(), n - off);
+        if (dst_is_lazy) {
+            if (!transfer(bounce.data(), s + off, chunk, error)) return false;
+            std::memcpy(d + off, bounce.data(), chunk);
+        } else {
+            std::memcpy(bounce.data(), s + off, chunk);
+            if (!transfer(d + off, bounce.data(), chunk, error)) return false;
+        }
+        progress_beat();
+    }
+    return true;
+}
+
 // Queue 6 Item 6.14: Block-by-block transfer helper for `kv_mode == 3` (SharedKvPool paged INT8 blocks).
 // Maps contiguous logical offsets `[offset, offset + n)` for part `part` (0:k_q, 1:v_q, 2:k_scale, 3:v_scale)
 // to physical 64-token blocks in the unified GPU slab via `SlotPageTable`.
@@ -385,6 +443,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         error = "conversation snapshot: invalid unchanged prefix";
         return false;
     }
+    if (!ensure_lazy_host_committed(st, l.cells, error)) return false;
     const int64_t whole_cells = (unchanged_tokens / l.page_size) * l.page_size;
     image.format = l.format;
     image.cells = l.cells;
@@ -409,6 +468,25 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                     return transfer_shared_pool_part(st, i, src[i], at, p, n, false, error);
                 })) return false;
+            if (reused_bytes) *reused_bytes += keep;
+            continue;
+        }
+        if (is_lazy_host_part(st, i)) {
+            const bool trace = park_trace_on();
+            auto tick = [trace] { return trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
+            const auto t1 = tick();
+            dst[i]->resize(sizes[i]);
+            const auto t2 = tick();
+            const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                return transfer_host(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
+            });
+            if (trace) {
+                auto ms = [](std::chrono::steady_clock::time_point x, std::chrono::steady_clock::time_point y) {
+                    return std::chrono::duration<double, std::milli>(y - x).count(); };
+                KvSaveTrace& t = kv_save_trace();
+                t.resize += ms(t1, t2); t.copy += ms(t2, tick());
+            }
+            if (!copied) return false;
             if (reused_bytes) *reused_bytes += keep;
             continue;
         }
@@ -526,6 +604,8 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         error = "conversation snapshot: direct K/V copy between different layouts";
         return false;
     }
+    if (!ensure_lazy_host_committed(from, lf.cells, error) ||
+        !ensure_lazy_host_committed(to, lt.cells, error)) return false;
     // The same bytes conversation_kv_save + conversation_kv_restore move, without the host image: each part
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
@@ -566,11 +646,15 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             bounce.resize(sizes[i]);
             if (from.kv_mode == 3) {
                 if (!transfer_shared_pool_part(from, i, src[i], 0, bounce.data(), sizes[i], false, error)) return false;
+            } else if (is_lazy_host_part(from, i)) {
+                if (!transfer_host(bounce.data(), src[i], sizes[i], error)) return false;
             } else {
                 if (!transfer(bounce.data(), src[i], sizes[i], error)) return false;
             }
             if (to.kv_mode == 3) {
                 if (!transfer_shared_pool_part(to, i, dst[i], 0, bounce.data(), sizes[i], true, error)) return false;
+            } else if (is_lazy_host_part(to, i)) {
+                if (!transfer_host(dst[i], bounce.data(), sizes[i], error)) return false;
             } else {
                 if (!transfer(dst[i], bounce.data(), sizes[i], error)) return false;
             }
@@ -583,6 +667,16 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+        const bool from_lazy = is_lazy_host_part(from, i);
+        const bool to_lazy = is_lazy_host_part(to, i);
+        if (from_lazy && to_lazy) {
+            if (!transfer_host(dst[i], src[i], sizes[i], error)) return false;
+            continue;
+        }
+        if (from_lazy || to_lazy) {
+            if (!transfer_lazy_cross(dst[i], src[i], sizes[i], to_lazy, error)) return false;
+            continue;
+        }
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
@@ -595,10 +689,12 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
-    // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);
+    // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join).
+    // For lazy chunked host KV, parts 0..3 target host RAM directly and must not be written via a single CUDA memcpy.
+    const VramKvSlot* slot = (st.kv_mode == 1 && st.kv_host_lazy >= 0) ? nullptr : vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!ensure_lazy_host_committed(st, image.cells, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     if (st.kv_mode == 3) {
@@ -627,6 +723,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                if (is_lazy_host_part(st, i))
+                    return transfer_host(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     return refresh_residency(st, g, upto, error);
@@ -634,7 +732,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool index, std::string& error) {
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
+    const VramKvSlot* slot = (st.kv_mode == 1 && st.kv_host_lazy >= 0) ? nullptr : vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
     if (slot == nullptr) conversation_park_join();
     if (upto < 0 || upto > captured) {
         error = "conversation snapshot: prefix beyond the captured K/V";
@@ -647,6 +745,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
+    if (!ensure_lazy_host_committed(st, l.cells, error)) return false;
     const auto dst = pools(st);
     if (st.kv_mode == 3) {
         conversation_park_join();
@@ -674,6 +773,8 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                if (is_lazy_host_part(st, i))
+                    return transfer_host(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     return refresh_residency(st, g, upto, error);
@@ -691,6 +792,7 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
                             int64_t upto, bool index, std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (!ensure_lazy_host_committed(st, l.cells, error)) return false;
     SessionKvSource s;
     s.format = l.format; s.cells = l.cells; s.heads = g.n_head_kv; s.head_dim = g.head_dim;
     s.page_size = l.page_size; s.pooled_rows = l.pooled_rows; s.idx_dim = g.idx_key_dim;
@@ -704,6 +806,9 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
         if (st_ref.kv_mode == 3 && part < 4) {
             return transfer_shared_pool_part(st_ref, part, src[part], offset, dst, n, false, *why);
         }
+        if (is_lazy_host_part(st_ref, part)) {
+            return transfer_host(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
+        }
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
     };
     s.error = [why] { return *why; };
@@ -715,12 +820,18 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
     conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!ensure_lazy_host_committed(st, image.cells, error)) return false;
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
-    auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {
+    auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash, bool host_mem) {
         for (size_t offset = 0; offset < bytes;) {
-            const size_t n = std::min(buffer.size(), bytes - offset);
-            if (!transfer(buffer.data(), static_cast<const uint8_t*>(device) + offset, n, error)) return false;
+            const size_t n = (std::min)(buffer.size(), bytes - offset);
+            const auto* src_ptr = static_cast<const uint8_t*>(device) + offset;
+            if (host_mem) {
+                if (!transfer_host(buffer.data(), src_ptr, n, error)) return false;
+            } else {
+                if (!transfer(buffer.data(), src_ptr, n, error)) return false;
+            }
             if (std::memcmp(buffer.data(), expected + offset, n) != 0) {
                 error = "conversation snapshot: restored K/V bytes differ";
                 return false;
@@ -736,7 +847,7 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
         if (st.kv_mode == 3 && i < 4) {
             if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                     for (size_t off = 0; off < n;) {
-                        const size_t chunk = std::min(buffer.size(), n - off);
+                        const size_t chunk = (std::min)(buffer.size(), n - off);
                         if (!transfer_shared_pool_part(st, i, authoritative[i], at + off, buffer.data(), chunk, false, error))
                             return false;
                         if (std::memcmp(buffer.data(), p + off, chunk) != 0) {
@@ -751,13 +862,13 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
             continue;
         }
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
+                return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true, is_lazy_host_part(st, i));
             })) return false;
     }
     if (st.kv_mode == 2 && image.cells > 0) {
         const auto resident = pools(st, true);
         const int64_t end = image.cells / image.page_size;
-        const int64_t begin = std::max<int64_t>(0, end - st.n_slots);
+        const int64_t begin = (std::max)(int64_t(0), end - st.n_slots);
         for (size_t i = 0; i < 4; ++i) {
             if (saved[i]->empty()) continue;
             const size_t page_bytes = saved[i]->size() / size_t(end);
@@ -765,7 +876,7 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
                 if (!saved[i]->visit(size_t(page) * page_bytes, page_bytes,
                         [&](const uint8_t* p, size_t n, size_t at) {
                             const size_t offset = size_t(page % st.n_slots) * page_bytes + at - size_t(page) * page_bytes;
-                            return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, false);
+                            return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, false, false);
                         })) return false;
         }
     }

@@ -36,6 +36,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -56,6 +57,7 @@
 #include <sys/mman.h>
 #endif
 #include <memory>
+#include <mutex>
 #include <vector>
 namespace strata::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
@@ -614,8 +616,9 @@ struct LazyHostKv {
     };
     std::vector<Arr> arrs;
 };
+std::mutex g_lazy_host_mu;
 std::vector<std::unique_ptr<LazyHostKv>> g_lazy_host_kv;
-int64_t g_lazy_host_min_cells = std::numeric_limits<int64_t>::max();
+std::atomic<int64_t> g_lazy_host_min_cells{(std::numeric_limits<int64_t>::max)()};
 
 bool lazy_host_kv_enabled() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
@@ -908,6 +911,7 @@ uint64_t qsa_kv_host_bytes() {
 }
 
 uint64_t qsa_kv_host_reserved_bytes() {
+    std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
     uint64_t total = qsa_kv_host_bytes();
     constexpr uint64_t kPageAlign = 4096ull;
     for (const auto& lk : g_lazy_host_kv) {
@@ -922,9 +926,11 @@ uint64_t qsa_kv_host_reserved_bytes() {
 }
 
 bool qsa_kv_host_ensure(int64_t need_cells) {
-    if (g_lazy_host_kv.empty() || need_cells <= g_lazy_host_min_cells) return true;
+    if (need_cells <= g_lazy_host_min_cells.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
+    if (g_lazy_host_kv.empty() || need_cells <= g_lazy_host_min_cells.load(std::memory_order_relaxed)) return true;
     constexpr int64_t kChunkCells = 16384;
-    int64_t new_min = std::numeric_limits<int64_t>::max();
+    int64_t new_min = (std::numeric_limits<int64_t>::max)();
     for (auto& lk : g_lazy_host_kv) {
         const int64_t chunk_pages = (std::max)(int64_t{1}, kChunkCells / lk->page_size);
         const int64_t req_pages = (need_cells + lk->page_size - 1) / lk->page_size;
@@ -940,7 +946,36 @@ bool qsa_kv_host_ensure(int64_t need_cells) {
         const int64_t cov = lk->committed_pages * lk->page_size;
         if (cov < new_min) new_min = cov;
     }
-    g_lazy_host_min_cells = new_min;
+    g_lazy_host_min_cells.store(new_min, std::memory_order_release);
+    return true;
+}
+
+bool qsa_kv_host_ensure_state(const QsaState& st, int64_t need_cells) {
+    if (st.kv_mode != 1 || st.kv_host_lazy < 0 || need_cells <= 0) return true;
+    if (need_cells <= g_lazy_host_min_cells.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
+    const size_t idx = (size_t) st.kv_host_lazy;
+    if (idx >= g_lazy_host_kv.size() || g_lazy_host_kv[idx] == nullptr) return false;
+    LazyHostKv& lk = *g_lazy_host_kv[idx];
+    const int64_t req_pages = (need_cells + lk.page_size - 1) / lk.page_size;
+    if (req_pages > lk.total_pages) return false;
+    if (req_pages <= lk.committed_pages) return true;
+    constexpr int64_t kChunkCells = 16384;
+    const int64_t chunk_pages = (std::max)(int64_t{1}, kChunkCells / lk.page_size);
+    const int64_t rounded = ((req_pages + chunk_pages - 1) / chunk_pages) * chunk_pages;
+    const int64_t target = (std::min)(lk.total_pages, rounded);
+    if (!lazy_host_kv_grow_one(lk, target)) {
+        std::fprintf(stderr, "strata: lazy host KV failed to commit/pin up to %lld tokens (%.2f GiB pinned so far)\n",
+                     (long long) (target * lk.page_size), (double) g_kv_host_bytes / 1073741824.0);
+        return false;
+    }
+    int64_t new_min = (std::numeric_limits<int64_t>::max)();
+    for (const auto& e : g_lazy_host_kv) {
+        if (e == nullptr) continue;
+        const int64_t cov = e->committed_pages * e->page_size;
+        if (cov < new_min) new_min = cov;
+    }
+    g_lazy_host_min_cells.store(new_min, std::memory_order_release);
     return true;
 }
 
@@ -1244,10 +1279,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         st.host.k_pool = (uint16_t*) (b + lk->arrs[0].off);
                         st.host.v_pool = (uint16_t*) (b + lk->arrs[1].off);
                     }
-                    const int64_t cov = lk->committed_pages * lk->page_size;
-                    if (cov < g_lazy_host_min_cells) g_lazy_host_min_cells = cov;
-                    st.kv_host_lazy = (int32_t) g_lazy_host_kv.size();
-                    g_lazy_host_kv.push_back(std::move(lk));
+                    {
+                        std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
+                        const int64_t cov = lk->committed_pages * lk->page_size;
+                        const int64_t cur_min = g_lazy_host_min_cells.load(std::memory_order_relaxed);
+                        if (cov < cur_min) g_lazy_host_min_cells.store(cov, std::memory_order_release);
+                        st.kv_host_lazy = (int32_t) g_lazy_host_kv.size();
+                        g_lazy_host_kv.push_back(std::move(lk));
+                    }
                     lazy_done = true;
                     static bool lazy_said = false;
                     if (!lazy_said) {
