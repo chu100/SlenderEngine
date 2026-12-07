@@ -133,6 +133,13 @@ public:
     /// waits first) finds them done.  The taps must stay as they are until then.  --draft auto keeps the idle drafter current this way, overlapped with the other's draft.
     bool context_async(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     bool context_wait(std::string& err);
+    /// Default-ON DFlash2 context-ingest overlap with target verify tail + LM head (SLENDER_DF2_OVERLAP=0 / STRATA_DF2_OVERLAP=0 opts out; off on HIP/Metal).
+    static bool overlap_on();
+    /// Overlapped context ingest: waits on `after` (external event recorded inside the verify window graph once all taps in `taps_dev` are written)
+    /// on the drafter's cooperative early stream and launches the pre-captured context graph `ctx_exec_[n]` for all `n` (1..kRows) window tap rows
+    /// at positions `pos0 .. pos0 + n - 1` into the ring (rejected tail rows land past anchor pos s and never collide with [s - window + 1, s - 1]
+    /// because kRing = 2064 > 2048 + kRows). Returns true if launched; returns false with empty `err` if unavailable (caller falls back to normal draft()).
+    bool commit_after(cudaEvent_t after, const float* taps_dev, int n, int64_t pos0, std::string& err);
     /// Batched multi-slot context update for c >= 2 batch slots: queues context updates across all active slots in parallel on their own streams
     /// (chunked in kRows slices when any slot has n[i] > kRows) and synchronizes them together.
     static bool update_slots(Dflash2Drafter* const* slots, const float* const* taps_dev, const int64_t* n, const int64_t* pos0, int count, std::string& err);
@@ -226,9 +233,12 @@ private:
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd);
-    bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
+    bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true, const int32_t* meta_dev = nullptr);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
+    bool capture_context(int n, const float* taps, std::string& err);
+    bool wait_ctx_only(std::string& err);
+    bool early_wait_discard(std::string& err);
     bool load_df2p(const std::string& path, std::string& err);
     bool load_safetensors(const std::string& path, std::string& err);
     bool load_gguf(const std::string& path, std::string& err);
@@ -317,6 +327,9 @@ private:
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
+    int32_t* d_meta_ctx_ = nullptr; ///< separate metadata buffer for commit_after() so h_meta_ never races draft_launch()
+    int32_t* h_meta_ctx_ = nullptr;
+    int32_t* m_meta_ctx_ = nullptr;
     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
     float* hp_out_ = nullptr;
     void *kring_[8] = {}, *vring_[8] = {};
@@ -331,8 +344,10 @@ private:
     uint8_t* xqc_ = nullptr;        ///< the same for the context update, which runs beside the block
     float* xdc_ = nullptr;
     cudaStream_t cs2_ = nullptr;    ///< the context update's branch of the round graph
-    cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[8] = {};
+    cudaStream_t early_cs_ = nullptr;   ///< cooperative default-priority stream for commit_after() overlap
+    cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[8] = {}, ev_early_done_ = nullptr;
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
+    bool hs_fork_ = false;          ///< recording selector hidden_projection beside head (active for both exec_[0] and exec_[1..kRows])
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
@@ -340,6 +355,12 @@ private:
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
+    cudaGraphExec_t ctx_exec_[kRows + 1] = {};   ///< context-only captured graphs (1..kRows) launched by commit_after()
+    bool early_pending_ = false;                 ///< commit_after() launched ctx_exec_[early_n_] in flight
+    const float* early_taps_ = nullptr;
+    int early_n_ = 0;
+    int64_t early_pos0_ = 0;
+    int32_t early_epoch_ = 0;
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
@@ -373,7 +394,7 @@ private:
     bool rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err);
     void stash_push(Lineage&& l);
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them
-    bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err);
+    bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err, const int32_t* epoch_dev = nullptr);
     int64_t ring_hi_ = 0;           ///< one past the highest position written in this epoch
     bool ctx_pending_ = false;      ///< context_async() queued rows nobody has waited for yet
     int32_t epoch_ = 0;             ///< stamped into the ring tags: a new epoch makes every older slot invalid

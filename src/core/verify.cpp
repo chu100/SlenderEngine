@@ -1198,6 +1198,7 @@ Verifier::~Verifier() {
 #endif
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (tap_ev_) cudaEventDestroy(tap_ev_);
+    if (df_taps_ev_) cudaEventDestroy(df_taps_ev_);
     if (tap_cs_) cudaStreamDestroy(tap_cs_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
@@ -1687,6 +1688,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             std::fprintf(stderr, "strata: STRATA_TAP_FILE %s: %zu taps of %lld floats per row\n", tap_path, nt, (long long) N);
         }
         tap_on_ = true;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+        if (lb_ == 0 && le_ == g.n_layers && !tap_layers_.empty() && df_taps_ev_ == nullptr) {
+            if (cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                df_taps_ev_ = nullptr;
+            }
+        }
+#endif
     }
     if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (layer, group)
         if (!mapped((size_t) g.n_layers * 2 * 4 * 8, (void**) &h_bal_, (void**) &m_bal_)) {
@@ -2133,6 +2142,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // a batch window is one group; a window past kVerifyMaxT tokens is always two (--lookup-max-t: each group holds
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ ? 2 : 1;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    // External graph event fired once all DFlash2 tap rows in tap_dev_ are finalized, enabling
+    // Dflash2Drafter::commit_after() to overlap context ingest with remaining tail layers + LM head.
+    const bool want_taps_ev = (df_taps_event() != nullptr && !batch_rec_ && cs == cs_ && tap_on_ && !tap_layers_.empty());
+    int64_t max_tap_l = -1;
+    if (want_taps_ev) {
+        for (int tl : tap_layers_) {
+            if ((int64_t) tl > max_tap_l) max_tap_l = (int64_t) tl;
+        }
+    }
+    static const bool taps_ev_at_head = [] {
+        const char* e = slender::env_get("DF2_OVERLAP_POINT");
+        return e != nullptr && (e[0] == 'h' || e[0] == 'H');
+    }();
+    bool taps_ev_recorded = false;
+    auto record_taps_ev = [&]() {
+        if (want_taps_ev && !taps_ev_recorded) {
+            cudaEventRecordWithFlags(df_taps_ev_, cs, cudaEventRecordExternal);
+            taps_ev_recorded = true;
+        }
+    };
+#endif
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
     // gdn_step_norm_multi_kernel<..., false, true> supports simultaneous state commit (n_keep) and xq write (STRATA_QFUSE=1).
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && one_token_self_commit();   // see Verifier::commit_enqueue
@@ -2491,6 +2522,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const int64_t nt = (int64_t) tap_layers_.size();
             strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                           nt * N, N, 1, n, cs);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+            if (!taps_ev_at_head && l == max_tap_l && grp == G - 1) record_taps_ev();
+#endif
         }
 #endif
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
@@ -3309,13 +3343,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     int32_t* pslots = phys_slots_ + (size_t) tb * cap_;
                     qsa_translate_slots(sel_ + (size_t) tb * cap_, pools.page_table, step_ + tb * kStepCount, n, cap_, s,
                                         pslots, cs);
-                    qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
-                                          s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs,
-                                          pslots);
+                    if (!(mtp_share &&
+                          qsa_decode_attn_batch_shared(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                       step_ + tb * kStepCount, cap_, s,
+                                                       attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                       (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs,
+                                                       pslots)))
+                        qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
+                                              s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs,
+                                              pslots);
                 } else
 #endif
-                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
-                                      s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                if (!(mtp_share &&
+                      qsa_decode_attn_batch_shared(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                   step_ + tb * kStepCount, cap_, s,
+                                                   attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                   (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs,
+                                                   nullptr)))
+                    qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
+                                          s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
                 }
                 }
                 stamp(l, 13, grp);
@@ -3975,6 +4021,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 hc_mean_streams(tap_scratch_, tap_dev_ + ((size_t) t * nt + (size_t) tap_slot_[(size_t) l]) * N, N, (int) HC, cs);
             }
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+            if (!taps_ev_at_head && l == max_tap_l && grp == G - 1) record_taps_ev();
+#endif
         }
         if (l == g.n_layers - 1) {
             if (!fuse_head_gr) {
@@ -4011,6 +4060,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---- the head, T columns, and the argmax of each.  Run up to min(kVerifyMaxT, kFusedGrWideT) columns in one
     // chunk (16 on CUDA/HIP) so c = 9..16 batch windows read the LM head weights ONCE instead of twice; windows past
     // kVerifyMaxT (--lookup-max-t on narrow builds) still chunk cleanly.
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    record_taps_ev();
+#endif
     stamp(g.n_layers, 0, 0);
     {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
@@ -4283,9 +4335,12 @@ void Verifier::refresh_ar() {
 bool Verifier::want_samp_graph(int T, bool measure) const {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool pen_active = hist_d_ != nullptr &&
+                            (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
+                             sampling_.penalty_present != 0.0f);
     return !ar_off_ && !batch_rec_ && g_ != nullptr && le_ >= g_->n_layers &&
            head_ != nullptr && head_->loaded() && head_->bitplane_ready() && verify_bp_head_on() &&
-           head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || measure) &&
+           head_sampling_ && (sampled || pen_active || sampling_.logit_bias != nullptr || measure) &&
            T >= 1 && T <= strata::kernels::kQ80BpMaxCols && tap_file_ == nullptr &&
            strata::kernels::q80_bp_supported((int) g_->n_embd, T);
 #else
@@ -4844,6 +4899,9 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
+    // Always consume the one-shot taps hook on entry so it never leaks across calls on early error returns.
+    std::function<void()> taps_hook = std::move(taps_hook_);
+    taps_hook_ = nullptr;
     if (!qsa_kv_host_ensure(pos0 + (int64_t) T)) {
         err = "verify: lazy host KV growth failed";
         return false;
@@ -4863,12 +4921,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         err = "verify: proposal requires sampled head"; return false;
     }
 #if defined(STRATA_GPU_METAL)
+    (void) taps_hook;
     if (measure) { err = "verify: proposal unsupported on Metal"; return false; }
     (void) pool;
     (void) user;
     {   // a sampled, penalised or biased request: the head rows are sampled on the GPU (metal/kernels/sample.metal), Philox(seed, pos0 + t) as the CUDA head
         const bool sampled_m = !sampling_.greedy && sampling_.temperature > 0.0f;
-        if (head_sampling_ && (sampled_m || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+        const bool pen_active_m = hist_d_ != nullptr &&
+                                  (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
+                                   sampling_.penalty_present != 0.0f);
+        if (head_sampling_ && (sampled_m || pen_active_m || sampling_.logit_bias != nullptr)) {
             strata::kernels::SamplerParams sp_m = sampling_;
             sp_m.counter = (uint64_t) pos0;
             strata::metal_engine::window_set_sampling(metal_, &sp_m, hist_d_, hist_len_);
@@ -4954,6 +5016,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool probe_this = probe_idx >= 0 && probe_idx < 12;
     Clock::time_point probe_t0 = Clock::now();
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool pen_active = hist_d_ != nullptr &&
+                            (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
+                             sampling_.penalty_present != 0.0f);
     bool early_sampled = false;
     (use_samp ? graph_last_used_samp_ : (ar_off_ ? graph_last_used_nr_ : graph_last_used_))[sel_long_][T] = ++graph_use_tick_;
     if (!pre) {
@@ -5027,7 +5092,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
         const bool early_sample_ok =
             can_queue_head && le_ >= g.n_layers && head_sampling_ && !measure &&
-            (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr) &&
+            (sampled || pen_active || sampling_.logit_bias != nullptr) &&
             !(sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT) &&
             (!sampled || sampler_warmed_);
         if (early_sample_ok) {
@@ -5048,6 +5113,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #else
         (void) cudaStreamQuery(cs_);
 #endif
+        if (taps_hook && can_queue_head) {
+            taps_hook();
+            taps_hook = nullptr;
+        }
         VDBG("launched\n");
     }
     // The overlapped split: the next stage's window is staged and launched on a helper thread while this thread
@@ -5315,7 +5384,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
     if (!early_sampled) head_logits_materialized_ = use_samp || !bp_head_used_[T];
-    if (!early_sampled && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || measure)) {
+    if (!early_sampled && head_sampling_ && (sampled || pen_active || sampling_.logit_bias != nullptr || measure)) {
         if (!head_logits_materialized_ && !materialize_head_logits(T, false, err)) return false;
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
@@ -6406,14 +6475,21 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
         int cap = win_cap_env;
         if (cap < 0) {
             cudaDeviceProp prop{};
-            const bool small_vram = cudaGetDeviceProperties(&prop, device_) == cudaSuccess &&
-                                    prop.totalGlobalMem > 0 && prop.totalGlobalMem <= (13ull << 30);
-            if (small_vram) {
-                // W6-D: Keep T=1..5 resident simultaneously when headroom is comfortable (>= 320 MiB);
-                // otherwise cap at 4 with LRU eviction so rare T=6..8 captures never thrash hot T=4.
+            const bool have_prop = cudaGetDeviceProperties(&prop, device_) == cudaSuccess &&
+                                   prop.totalGlobalMem > 0;
+            if (have_prop && prop.totalGlobalMem <= (13ull << 30)) {
                 constexpr size_t kComfortableGraphHeadroom = 320ull << 20;
-                cap = strata::core::device_free_bytes() >= kComfortableGraphHeadroom ? 5 : 4;
+                const bool comfortable = strata::core::device_free_bytes() >= kComfortableGraphHeadroom;
+                if (prop.totalGlobalMem <= (uint64_t) (4.5 * 1073741824.0)) {
+                    // Low-VRAM (~4 GiB) cards: keep T=1..5 resident when headroom >= 320 MiB, else cap at 4.
+                    cap = comfortable ? 5 : 4;
+                } else {
+                    // 8-12 GiB cards: allow up to 8 graphs when headroom >= 320 MiB (WDDM 256 MiB DXGI headroom
+                    // guard below still evicts LRU graphs if VRAM gets tight), avoiding graph recapture thrashing.
+                    cap = comfortable ? 8 : 4;
+                }
             } else {
+                if (!have_prop) (void) cudaGetLastError();
                 cap = 0;
             }
         }
@@ -7592,7 +7668,10 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const int T = fl_T_;
     head_logits_materialized_ = !bp_head_used_[T];
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
+    const bool pen_active = hist_d_ != nullptr &&
+                            (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
+                             sampling_.penalty_present != 0.0f);
+    if (head_sampling_ && (sampled || pen_active || sampling_.logit_bias != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
         if (!head_logits_materialized_ && !materialize_head_logits(T, false, err)) return false;
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;

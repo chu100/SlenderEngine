@@ -4578,11 +4578,13 @@ int main(int argc, char** argv) {
         else if (hc == "sibling") strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Sibling);
 #if defined(_WIN32)
         else if (hc.empty()) {
-            // On Windows desktop hybrid CPUs (>= 6 P-cores), place the spinning doorbell host thread on the last P-core
-            // instead of CPU 0 so WDDM GPU MSI-X interrupts & DPCs on CPU 0 do not preempt it.
+            // On Windows desktop hybrid CPUs (>= 6 P-cores) and non-hybrid CPUs (>= 4 physical cores), place the
+            // spinning doorbell host thread on the last P-core/core instead of CPU 0 so WDDM GPU MSI-X interrupts
+            // & DPCs on CPU 0 do not preempt it.
             const strata::kernels::cpu::CpuTopology htopo =
                 strata::kernels::cpu::detect_cpu_topology(false, strata::kernels::cpu::PoolAffinity::All);
-            if (htopo.is_hybrid && strata::kernels::cpu::hybrid_prefer_p_cores(htopo.p_cores, htopo.e_cores))
+            if ((htopo.is_hybrid && strata::kernels::cpu::hybrid_prefer_p_cores(htopo.p_cores, htopo.e_cores)) ||
+                (!htopo.is_hybrid && htopo.p_cores >= 4))
                 strata::kernels::cpu::set_host_core(strata::kernels::cpu::HostCore::Last);
         }
 #endif
@@ -21337,7 +21339,9 @@ int main(int argc, char** argv) {
                 stages[k]->ver.set_pcie_frac_hint(st_pf);
                 if (pipe) stages[k]->ver_b.set_pcie_frac_hint(st_pf);
             }
-            const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
+            const bool has_pen = req_sp.penalty_last_n > 0 &&
+                (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f || req_sp.penalty_present != 0.0f);
+            const int hist_n = has_pen ? (std::min)(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;
             // #4590: the repeat / frequency / presence penalties count the tokens this reply has written, not the prompt's last
             // tokens (the prompt's own numbers and quoted answers were penalised, and a conversation whose last turn asks for
             // something new could get its previous answer back).  Earlier assistant turns inside the prompt are not counted
@@ -22766,11 +22770,27 @@ int main(int argc, char** argv) {
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 drive.d.defer_usage = (o.spec >= 2 && !drive.d.usage.empty());
                 if (drive.d.defer_usage) drive.d.clear_deferred_usage();
+#if defined(STRATA_HAVE_DFLASH2)
+                std::string df2_early_err;
+                if (use_df2 && req_df2 && draft_on && !df2_chain && ver.df_taps_event() != nullptr &&
+                    T >= 1 && T <= strata::core::Dflash2Drafter::kRows && strata::core::Dflash2Drafter::overlap_on()) {
+                    ver.set_taps_hook([&df2, &ver, T, p, &df2_early_err]() {
+                        (void) df2.commit_after(ver.df_taps_event(), ver.tap_dev(), T, p, df2_early_err);
+                    });
+                }
+#endif
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
                 }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (!df2_early_err.empty()) {
+                    exit_if_gpu_fatal(df2_early_err);
+                    std::printf("ERR %s\n", df2_early_err.c_str());
+                    return 1;
+                }
+#endif
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
                 // Diagnostics (as in generate): STRATA_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
@@ -25069,6 +25089,16 @@ int main(int argc, char** argv) {
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
             drive.d.defer_usage = (o.spec >= 2 && !drive.d.usage.empty());
             if (drive.d.defer_usage) drive.d.clear_deferred_usage();
+#if defined(STRATA_HAVE_DFLASH2)
+            static const bool df2_wait_commit_first = std::getenv("STRATA_DF2_WAITCOMMIT") != nullptr;
+            std::string df2_early_err;
+            if (use_df2 && spec_uses_df2 && draft_on && !df2_wait_commit_first && ver.df_taps_event() != nullptr &&
+                T >= 1 && T <= strata::core::Dflash2Drafter::kRows && strata::core::Dflash2Drafter::overlap_on()) {
+                ver.set_taps_hook([&df2, &ver, T, p, &df2_early_err]() {
+                    (void) df2.commit_after(ver.df_taps_event(), ver.tap_dev(), T, p, df2_early_err);
+                });
+            }
+#endif
             if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
@@ -25088,6 +25118,12 @@ int main(int argc, char** argv) {
                              drive.d.fail ? drive.d.fail : "(no message)");
                 return 1;
             }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (!df2_early_err.empty()) {
+                std::fprintf(stderr, "strata generate: %s\n", df2_early_err.c_str());
+                return 1;
+            }
+#endif
             if (hashes != nullptr) {   // FNV-1a over the window's final residual rows (a test path: a plain copy)
                 const size_t n_floats = (size_t) T * (size_t) (g.hc * g.n_embd);
                 hash_rows.resize(n_floats);

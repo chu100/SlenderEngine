@@ -379,6 +379,17 @@ public:
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
     bool tap_block_input() const { return tap_block_; }
+    /// DFlash2 overlap: external CUDA event recorded inside single-stage non-batch window graphs once all
+    /// tap rows in `tap_dev()` are finalized (after the last tapped layer, or right before the LM head when
+    /// SLENDER_DF2_OVERLAP_POINT=head). Null when tapping is off, multi-stage, or unsupported (HIP/Metal).
+    cudaEvent_t df_taps_event() const {
+        return (lb_ == 0 && g_ != nullptr && le_ == g_->n_layers && next_ == nullptr &&
+                tap_on_ && !tap_layers_.empty()) ? df_taps_ev_ : nullptr;
+    }
+    /// One-shot callback invoked inside `run()` immediately after the solo window graph is launched on `cs_`
+    /// (always cleared on every `run()` exit). Used to launch `Dflash2Drafter::commit_after()` waiting on
+    /// `df_taps_event()`.
+    void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// Batch windows tap too (default off: the graphs of --batch windows carry no tap kernels): the slot drafters of DFlash2 read rows of tap_dev().  Before init.
     void set_batch_taps(bool on) { tap_batch_ = on; }
     /// Layer split (DFlash2): every stage of this chain keeps the requested layers inside its own range (set_taps on each stage before init).
@@ -728,6 +739,8 @@ private:
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
     cudaStream_t tap_cs_ = nullptr;               ///< gather_taps: this stage's copies of its taps (lazily created on device_)
     cudaEvent_t tap_ev_ = nullptr;
+    cudaEvent_t df_taps_ev_ = nullptr;            ///< external graph event fired once all tap_dev_ rows are final
+    std::function<void()> taps_hook_;             ///< one-shot hook fired in run() right after solo graph launch
     float* h_tap_ = nullptr;     float* m_tap_ = nullptr;       ///< the mapped copy of tap_dev_
     std::FILE* tap_file_ = nullptr;
     void tap_write(int T, const int32_t* tokens, int64_t pos0);

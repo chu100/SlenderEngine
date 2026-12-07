@@ -62,6 +62,29 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                            const int32_t* phys_slots);
 
+/// Shared-KV multi-query QSA decode attention for contiguous speculative decode chains (`n_q = 2..6`) whose
+/// selections were built by `qsa_share_selection_tail` (`mtp_share` active).  Reads every shared K/V cell from HBM
+/// once per chunk across all `n_q` queries, using exact per-cell query bitmasks for the dropped interior boundary
+/// (`[sink, sink + drop)`) and newly appended causal tail tokens (`pos0 + 1 .. pos0 + n_q - 1`), and merges via the
+/// existing merge pass.  Writes each query's partials into `scratch + qi * scratch_stride_floats`.
+/// Returns `false` (nothing launched) when unsupported (HIP/Metal, `kv_mode` not int8/fp16, `n_q` outside `2..6`,
+/// `SLENDER_QSA_SHARED_KV=0` / `STRATA_QSA_SHARED_KV=0`, `STRATA_ATTN_LANECELL=1`, `STRATA_QSA_FP16_PV=1`, or
+/// insufficient `scratch_stride_floats`); the caller then falls back to `qsa_decode_attn_batch`.
+/// Capturable: reads positions and selection widths on-device from `steps`, and falls back per-query on-device if
+/// `steps` is not a contiguous `pos_q == pos0 + q` chain.
+#if defined(STRATA_GPU_METAL)
+inline bool qsa_decode_attn_batch_shared(const float*, const QsaAttnPools&, const int32_t*, const int32_t*,
+                                         int64_t, const QsaShapes&, float*, uint64_t, float*,
+                                         int64_t, void*, const int32_t* = nullptr) {
+    return false;
+}
+#else
+bool qsa_decode_attn_batch_shared(const float* q, const QsaAttnPools& pools, const int32_t* ids,
+                                  const int32_t* steps, int64_t cap, const QsaShapes& s,
+                                  float* scratch, uint64_t scratch_stride_floats, float* out,
+                                  int64_t n_q, void* stream, const int32_t* phys_slots = nullptr);
+#endif
+
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
 constexpr int kQsaAttnMaxSlots = 16;
 
