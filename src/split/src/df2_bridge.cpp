@@ -16,9 +16,12 @@ using strata::core::Dflash2Drafter;
 
 struct Bridge::Impl {
     int device = -1;
+    int N = 0;
+    bool block_input = false;
     std::vector<std::unique_ptr<Dflash2Drafter>> d;
     std::vector<float*> stage;              // per lane: the block's embeddings [kRows][N] on the card (row 0 the anchor, the rest the mask token)
-    std::vector<std::vector<float>> anchor; // per lane, host: the anchor's embedding row
+    float* anchor_pinned = nullptr;         // pinned host [lanes][N] for true async H2D anchor upload (fallback: anchor vectors)
+    std::vector<std::vector<float>> anchor; // per lane, host fallback: the anchor's embedding row
     std::vector<float> mask;                // the mask token's embedding row
     std::function<void(int, float*)> embed;
     uint8_t* head = nullptr;
@@ -38,6 +41,7 @@ Bridge::~Bridge() {
     if (p_->device >= 0) cudaSetDevice(p_->device);
     for (auto& dr : p_->d) dr.reset();   // (their streams and buffers first)
     for (float* s : p_->stage) if (s) cudaFree(s);
+    if (p_->anchor_pinned) cudaFreeHost(p_->anchor_pinned);
     if (p_->head) cudaFree(p_->head);
 }
 
@@ -63,6 +67,21 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     if (cudaMemcpy(I.head, head_rows, bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: the draft head's upload"; return false; }
     I.extra += bytes;
     const int N = parent.n_embd();
+    I.N = N;
+    {
+        const char* tap_env = std::getenv("SLENDER_DF2_TAP");
+        if (!tap_env || !tap_env[0]) tap_env = std::getenv("FNX_DF2_TAP");
+        if (!tap_env || !tap_env[0] || std::strcmp(tap_env, "auto") == 0) {
+            I.block_input = parent.is_causal();
+        } else if (std::strcmp(tap_env, "block-input") == 0 || std::strcmp(tap_env, "block_input") == 0 || std::strcmp(tap_env, "block") == 0) {
+            I.block_input = true;
+        } else if (std::strcmp(tap_env, "output") == 0) {
+            I.block_input = false;
+        } else {
+            err = std::string("dflash2: FNX_DF2_TAP must be auto, output, or block-input, got '") + tap_env + "'";
+            return false;
+        }
+    }
     I.mask.assign((size_t) N, 0.f);
     I.embed(parent.mask_token(), I.mask.data());
     Impl* ip = &I;
@@ -71,6 +90,12 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         const int L = lane < 0 ? 0 : lane;
         cudaMemcpyAsync(out, ip->stage[(size_t) L], (size_t) n * (size_t) (ip->mask.size()) * 4, cudaMemcpyDeviceToDevice, cs);
     };
+    if (cudaHostAlloc((void**) &I.anchor_pinned, (size_t) lanes * (size_t) N * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
+        std::memset(I.anchor_pinned, 0, (size_t) lanes * (size_t) N * sizeof(float));
+    } else {
+        cudaGetLastError();
+        I.anchor_pinned = nullptr;
+    }
     for (int i = 0; i < lanes; ++i) {
         float* s = nullptr;
         if (cudaMalloc((void**) &s, (size_t) kRows * (size_t) N * 4) != cudaSuccess) { err = "dflash2: the embedding staging does not fit"; return false; }
@@ -79,7 +104,7 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         for (int r = 0; r < kRows; ++r) std::memcpy(rows.data() + (size_t) r * N, I.mask.data(), (size_t) N * 4);
         cudaMemcpy(s, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice);
         I.stage.push_back(s);
-        I.anchor.emplace_back((size_t) N, 0.f);
+        if (!I.anchor_pinned) I.anchor.emplace_back((size_t) N, 0.f);
     }
     if (!parent.bind_raw(fn, I.head, head_type, n_rows, vocab, err)) return false;
     for (int i = 1; i < lanes; ++i)
@@ -95,6 +120,8 @@ int Bridge::n_embd() const { return p_->d.empty() ? 0 : p_->d[0]->n_embd(); }
 int Bridge::n_taps() const { return (int) p_->taps.size(); }
 int64_t Bridge::n_draft_vocab() const { return p_->d.empty() ? 0 : p_->d[0]->n_draft_vocab(); }
 bool Bridge::head_screened() const { return !p_->d.empty() && p_->d[0]->head_screened(); }
+bool Bridge::is_causal() const { return !p_->d.empty() && p_->d[0]->is_causal(); }
+bool Bridge::block_input_tap() const { return p_->block_input; }
 const std::vector<int>& Bridge::tap_layers() const { return p_->taps; }
 
 uint64_t Bridge::vram_bytes() const {
@@ -107,6 +134,10 @@ void Bridge::tap(const float* R, const float* bo, const float* inj, int rows, in
     strata::kernels::df2_tap_gr(R, (int64_t) 4 * n_embd, bo, n_embd, inj, 4, out + (size_t) slot * n_embd, out_stride, rows, n_embd, 4, stream);
 }
 
+void Bridge::tap_rows(const float* mixed, int rows, int slot, float* out, int64_t out_stride, int n_embd, void* stream) {
+    strata::kernels::df2_tap_rows(mixed, out + (size_t) slot * n_embd, out_stride, n_embd, 1, rows, stream);
+}
+
 float* Bridge::landing(int lane) const { return p_->d[(size_t) lane]->landing(); }
 void* Bridge::stream(int lane) const { return p_->d[(size_t) lane]->stream(); }
 
@@ -117,10 +148,10 @@ bool Bridge::context(int lane, const float* taps_dev, int64_t n, int64_t pos0, s
 bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err) {
     Impl& I = *p_;
     cudaSetDevice(I.device);
-    std::vector<float>& a = I.anchor[(size_t) lane];
-    I.embed(anchor, a.data());
+    float* a = I.anchor_pinned ? (I.anchor_pinned + (size_t) lane * (size_t) I.N) : I.anchor[(size_t) lane].data();
+    I.embed(anchor, a);
     // row 0 of the lane's block staging (the rest stays the mask row); ordered before the graph on the drafter's own stream
-    if (cudaMemcpyAsync(I.stage[(size_t) lane], a.data(), a.size() * 4, cudaMemcpyHostToDevice, I.d[(size_t) lane]->stream()) != cudaSuccess) {
+    if (cudaMemcpyAsync(I.stage[(size_t) lane], a, (size_t) I.N * sizeof(float), cudaMemcpyHostToDevice, I.d[(size_t) lane]->stream()) != cudaSuccess) {
         err = "dflash2: the anchor's embedding upload";
         return false;
     }

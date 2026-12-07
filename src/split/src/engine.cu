@@ -6,6 +6,7 @@
 #include "env.hpp"
 #include "peer_probe.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <unistd.h>
 
@@ -30,6 +31,267 @@
 #endif
 
 namespace fnx {
+
+namespace {
+
+inline int eng_kvp_rows(int c) { return qsa_kv_hshard() ? KVP_POS : kvp_rows(c); }
+inline size_t eng_kvp_rows_halves(int c, bool q8) {
+    if (!qsa_kv_hshard()) return kvp_rows_halves(c, q8);
+    const size_t rows = (size_t) KVP_POS;
+    return q8 ? rows * HD / 2 + rows * HD / KV8_GROUP : rows * HD;
+}
+inline size_t eng_kvp_slot(int c, bool q8) { return 2 * eng_kvp_rows_halves(c, q8) + (size_t) KVP_BLOCKS * 128; }
+inline size_t eng_kvp_page(int c, bool q8) { return KVP_SLOTS * eng_kvp_slot(c, q8); }
+inline size_t eng_kvp_slot(int c) { return eng_kvp_slot(c, kv_q8()); }
+inline size_t eng_kvp_page(int c) { return eng_kvp_page(c, kv_q8()); }
+
+#if !FNX_27B && FNX_NCARD == 2
+constexpr int ATT_SPLITS_1KV = 16;
+constexpr int ATT_CH_1KV = 32;
+constexpr int ATT_OWN_1KV = NQH / NCARD;
+static_assert(ATT_OWN_1KV <= 16 && HD == 256 && KV8_GROUP == 32, "1-KV-head TP2 decode attention geometry");
+
+struct AttPart1Kv {
+    float m, z;
+};
+
+__device__ __forceinline__ size_t kvp_row_1h(const KvPages& g, int r) {
+    return (size_t) g.pt[r / g.rows] * g.page + (size_t) (r % g.rows) * HD;
+}
+__device__ __forceinline__ size_t kvq_row_1h(const KvPages& g, int r) {
+    return (size_t) g.pt[r / g.rows] * g.page * 2 + (size_t) (r % g.rows) * HD;
+}
+__device__ __forceinline__ size_t kvq_scale_1h(const KvPages& g, int r) {
+    return (size_t) g.pt[r / g.rows] * g.page + (size_t) g.rows * HD / 2 + (size_t) (r % g.rows) * (HD / KV8_GROUP);
+}
+__device__ __forceinline__ float e1kv_sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float e1kv_wsum(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float e1kv_wmax(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ float e1kv_block_sum(float v, float* sh) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = e1kv_wsum(v);
+    __syncthreads();
+    if (lane == 0) sh[warp] = v;
+    __syncthreads();
+    float r = 0.f;
+    if (warp == 0) {
+        r = lane < nw ? sh[lane] : 0.f;
+        r = e1kv_wsum(r);
+        if (lane == 0) sh[0] = r;
+    }
+    __syncthreads();
+    return sh[0];
+}
+__device__ void e1kv_norm_rope(float* x, const float* w, int pos, float eps, const Rope& base, float* sh) {
+    const int i = threadIdx.x;
+    const float v = x[i];
+    const float ms = e1kv_block_sum(v * v, sh) / (float) HD;
+    const float y = v * rsqrtf(ms + eps) * w[i];
+    __syncthreads();
+    x[i] = y;
+    __syncthreads();
+    if (i < NROT / 2) {
+        const float theta = (float) rope_pos(base, pos, i) * rope_unit_freq(base, i, NROT);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        sn *= base.mscale; cs *= base.mscale;
+        const float x0 = x[i], x1 = x[i + NROT / 2];
+        x[i] = x0 * cs - x1 * sn;
+        x[i + NROT / 2] = x0 * sn + x1 * cs;
+    }
+}
+
+__global__ void __launch_bounds__(HD) k_attn_prep_append_1kv(float* qg, float* k, const float* v, const float* qn, const float* kn,
+                                                             __half* kc, __half* vc, KvPages g, const int* pos0p, float eps, Rope base) {
+    const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x, p = *pos0p + t;
+    __shared__ float sh[32];
+    if (h < ATT_OWN_1KV) {
+        e1kv_norm_rope(qg + ((size_t) t * ATT_OWN_1KV + h) * 2 * HD, qn, p, eps, base, sh);
+        return;
+    }
+    const bool is_k = (h == ATT_OWN_1KV);
+    float x;
+    if (is_k) {
+        float* kr = k + (size_t) t * HD;
+        e1kv_norm_rope(kr, kn, p, eps, base, sh);
+        __syncthreads();
+        x = kr[i];
+    } else {
+        x = v[(size_t) t * HD + i];
+    }
+    __half* cache = is_k ? kc : vc;
+    if (g.q8) {
+        const float d = e1kv_wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        reinterpret_cast<int8_t*>(cache)[kvq_row_1h(g, p) + i] = (int8_t) roundf(x * id);
+        if ((i & 31) == 0) cache[kvq_scale_1h(g, p) + i / KV8_GROUP] = __float2half_rn(d);
+        return;
+    }
+    cache[kvp_row_1h(g, p) + i] = __float2half_rn(x);
+}
+
+__global__ void __launch_bounds__(HD) k_attn_part_1kv(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
+                                                      AttPart1Kv* mz_out, const int* pos0p, const int* __restrict__ cells,
+                                                      const int* __restrict__ n_cells, int maxsel, LaneRows lr) {
+    const int s = blockIdx.x, t = blockIdx.y, i = threadIdx.x, lane = i & 31, warp = i >> 5;
+    g = row_pages(g, lr, t);
+    const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * maxsel : nullptr;
+    const int ctx = list ? n_cells[t] : (row_pos(lr, pos0p, t) + 1);
+    const int len = ((ctx + ATT_SPLITS_1KV - 1) / ATT_SPLITS_1KV + ATT_CH_1KV - 1) / ATT_CH_1KV * ATT_CH_1KV;
+    const int p0 = s * len, p1 = min(ctx, p0 + len);
+    __shared__ float q[ATT_OWN_1KV][HD];
+    __shared__ float kk[ATT_CH_1KV][HD + 1];
+    __shared__ float e[ATT_OWN_1KV][ATT_CH_1KV];
+    __shared__ float scale[ATT_OWN_1KV];
+    for (int k = i; k < ATT_OWN_1KV * HD; k += HD)
+        q[k / HD][k % HD] = qg[((size_t) t * ATT_OWN_1KV + k / HD) * 2 * HD + k % HD];
+    constexpr int HPW = (ATT_OWN_1KV + HD / 32 - 1) / (HD / 32);
+    float m[HPW], z[HPW];
+#pragma unroll
+    for (int k = 0; k < HPW; ++k) {
+        m[k] = -INFINITY;
+        z[k] = 0.f;
+    }
+    float acc[ATT_OWN_1KV] = {};
+    __syncthreads();
+#pragma unroll 1
+    for (int c0 = p0; c0 < p1; c0 += ATT_CH_1KV) {
+        const int np = min(ATT_CH_1KV, p1 - c0);
+        float vr[ATT_CH_1KV];
+#pragma unroll
+        for (int pp = 0; pp < ATT_CH_1KV; ++pp) {
+            const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
+            if (g.q8) {
+                const size_t r = kvq_row_1h(g, pos) + i, sc = kvq_scale_1h(g, pos) + i / KV8_GROUP;
+                kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
+                vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
+                continue;
+            }
+            const size_t r = kvp_row_1h(g, pos) + i;
+            kk[pp][i] = pp < np ? __half2float(kc[r]) : 0.f;
+            vr[pp] = pp < np ? __half2float(vc[r]) : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < HPW; ++k) {
+            const int hh = warp + k * (HD / 32);
+            if (hh >= ATT_OWN_1KV) break;
+            float sacc = 0.f;
+#pragma unroll 8
+            for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
+            const float sv = lane < np ? sacc * rsqrtf((float) HD) : -INFINITY;
+            const float mn = fmaxf(m[k], e1kv_wmax(sv));
+            const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
+            const float sc = m[k] == -INFINITY ? 0.f : __expf(m[k] - mn);
+            z[k] = z[k] * sc + e1kv_wsum(w);
+            m[k] = mn;
+            e[hh][lane] = w;
+            if (lane == 0) scale[hh] = sc;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int hh = 0; hh < ATT_OWN_1KV; ++hh) acc[hh] *= scale[hh];
+#pragma unroll
+        for (int pp = 0; pp < ATT_CH_1KV; ++pp)
+#pragma unroll
+            for (int hh = 0; hh < ATT_OWN_1KV; ++hh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
+    }
+#pragma unroll
+    for (int hh = 0; hh < ATT_OWN_1KV; ++hh) {
+        const size_t slot = ((size_t) t * ATT_OWN_1KV + hh) * ATT_SPLITS_1KV + s;
+        acc_out[slot * HD + i] = acc[hh];
+    }
+#pragma unroll
+    for (int k = 0; k < HPW; ++k) {
+        const int hh = warp + k * (HD / 32);
+        if (hh < ATT_OWN_1KV && lane == 0) mz_out[((size_t) t * ATT_OWN_1KV + hh) * ATT_SPLITS_1KV + s] = AttPart1Kv{m[k], z[k]};
+    }
+}
+
+__global__ void __launch_bounds__(HD) k_attn_local_gate_1kv(const float* acc_in, const AttPart1Kv* mz_in, const float* qg, float* out) {
+    const int hl = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const size_t base = ((size_t) t * ATT_OWN_1KV + hl) * ATT_SPLITS_1KV;
+    float mx = -INFINITY;
+#pragma unroll
+    for (int s = 0; s < ATT_SPLITS_1KV; ++s) mx = fmaxf(mx, mz_in[base + s].m);
+    float z = 0.f, acc = 0.f;
+#pragma unroll
+    for (int s = 0; s < ATT_SPLITS_1KV; ++s) {
+        const AttPart1Kv p = mz_in[base + s];
+        if (p.m == -INFINITY) continue;
+        const float w = __expf(p.m - mx);
+        z = fmaf(w, p.z, z);
+        acc = fmaf(w, acc_in[(base + s) * HD + i], acc);
+    }
+    out[((size_t) t * ATT_OWN_1KV + hl) * HD + i] = (acc / z) * e1kv_sigm(qg[((size_t) t * ATT_OWN_1KV + hl) * 2 * HD + HD + i]);
+}
+#endif
+
+void attn_prep_append_1kv(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
+                          const KvPages& g, int T, const int* pos0, float eps, Rope base, void* st) {
+#if !FNX_27B && FNX_NCARD == 2
+    k_attn_prep_append_1kv<<<dim3(ATT_OWN_1KV + 2, T), HD, 0, (cudaStream_t) st>>>(
+        qg, k, v, q_norm, k_norm, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, pos0, eps, base);
+    ck(cudaGetLastError(), "attn_prep_append_1kv");
+#else
+    (void) qg; (void) k; (void) v; (void) q_norm; (void) k_norm; (void) kc; (void) vc; (void) g; (void) T; (void) pos0; (void) eps; (void) base; (void) st;
+    throw std::runtime_error("attn_prep_append_1kv: only valid on NCARD == 2");
+#endif
+}
+
+void attn_part_lanes_1kv(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, const LaneRows& lr, int T,
+                         float* scratch, void* st, const int* cells, const int* n_cells) {
+#if !FNX_27B && FNX_NCARD == 2
+    const int att_rows = attn_rows();
+    if (T > att_rows) throw std::runtime_error("attn_part_lanes_1kv: more rows than scratch holds");
+    if (!lr.pos || !lr.pt) throw std::runtime_error("attn_part_lanes_1kv: no lane rows");
+    AttPart1Kv* mz = reinterpret_cast<AttPart1Kv*>(scratch + (size_t) att_rows * NQH * ATT_SPLITS_1KV * HD);
+    k_attn_part_1kv<<<dim3(ATT_SPLITS_1KV, T), HD, 0, (cudaStream_t) st>>>(
+        qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, nullptr, cells, n_cells, qsa_maxsel(), lr);
+    ck(cudaGetLastError(), "attn_part_lanes_1kv");
+#else
+    (void) qg; (void) kc16; (void) vc16; (void) g; (void) lr; (void) T; (void) scratch; (void) st; (void) cells; (void) n_cells;
+    throw std::runtime_error("attn_part_lanes_1kv: only valid on NCARD == 2");
+#endif
+}
+
+void attn_finish_1kv(const float* qg, float* out, int T, float* scratch, void* st) {
+#if !FNX_27B && FNX_NCARD == 2
+    const int att_rows = attn_rows();
+    AttPart1Kv* mz = reinterpret_cast<AttPart1Kv*>(scratch + (size_t) att_rows * NQH * ATT_SPLITS_1KV * HD);
+    k_attn_local_gate_1kv<<<dim3(ATT_OWN_1KV, T), HD, 0, (cudaStream_t) st>>>(scratch, mz, qg, out);
+    ck(cudaGetLastError(), "attn_finish_1kv");
+#else
+    (void) qg; (void) out; (void) T; (void) scratch; (void) st;
+    throw std::runtime_error("attn_finish_1kv: only valid on NCARD == 2");
+#endif
+}
+
+}  // namespace
+
+void attn_1kv(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, float* out,
+              const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells) {
+#if !FNX_27B && FNX_NCARD == 2
+    const int att_rows = attn_rows();
+    if (T > att_rows) throw std::runtime_error("attn_1kv: more rows than scratch holds");
+    AttPart1Kv* mz = reinterpret_cast<AttPart1Kv*>(scratch + (size_t) att_rows * NQH * ATT_SPLITS_1KV * HD);
+    cudaStream_t s = (cudaStream_t) st;
+    k_attn_part_1kv<<<dim3(ATT_SPLITS_1KV, T), HD, 0, s>>>(
+        qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, pos0, cells, n_cells, qsa_maxsel(), LaneRows{});
+    k_attn_local_gate_1kv<<<dim3(ATT_OWN_1KV, T), HD, 0, s>>>(scratch, mz, qg, out);
+    ck(cudaGetLastError(), "attn_1kv");
+#else
+    (void) qg; (void) kc16; (void) vc16; (void) g; (void) out; (void) pos0; (void) T; (void) scratch; (void) st; (void) cells; (void) n_cells;
+    throw std::runtime_error("attn_1kv: only valid on NCARD == 2");
+#endif
+}
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
@@ -73,7 +335,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     const bool kv_exact = env_int("FNX_KV_EXACT", FNX_QWEN4 ? 1 : 0) != 0;
     if (kv_q8() && !kv_exact) {
         double ratio = 1e9;
-        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_page(cc, false) / kvp_page(cc, true));
+        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) eng_kvp_page(cc, false) / eng_kvp_page(cc, true));
         ctx_pages = (int) (ctx_pages * ratio);
     }
     int n_pages = ctx_pages + extra_pages;
@@ -98,7 +360,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 size_t fr = 0, tot = 0;
                 ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
                 free_min = std::min(free_min, fr);
-                kv_max = std::max(kv_max, (size_t) n_pages * kvp_page(c) * sizeof(uint16_t));
+                kv_max = std::max(kv_max, (size_t) n_pages * eng_kvp_page(c) * sizeof(uint16_t));
             }
             const size_t margin = kv_max + (PF_MARGIN_MIB << 20);
             struct Cfg { int rows, pass; size_t mib; };
@@ -255,9 +517,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qkvz = dalloc<float>((size_t) MAXT * (w.conv_ch() + w.nv() * HS));
         b->ab = dalloc<float>((size_t) MAXT * 2 * w.nv());
         b->gdn_scratch = dalloc<float>(gdn_scratch_floats(w.nv()));
-        b->qg = dalloc<float>((size_t) MAXT * (qsa_hshard() ? m.cards[c].nq : NQH) * 2 * HD);
-        b->k = dalloc<float>((size_t) MAXT * NKVH * HD);
-        b->v = dalloc<float>((size_t) MAXT * NKVH * HD);
+        b->qg = dalloc<float>((size_t) MAXT * (qsa_hshard_eff() ? m.cards[c].nq : NQH) * 2 * HD);
+        b->k = dalloc<float>((size_t) MAXT * (qsa_kv_hshard() ? m.cards[c].nkv : NKVH) * HD);
+        b->v = dalloc<float>((size_t) MAXT * (qsa_kv_hshard() ? m.cards[c].nkv : NKVH) * HD);
         b->att = dalloc<float>((size_t) MAXT * w.nq * HD);
         b->att_part = dalloc<float>(attn_scratch_floats(w.nq));
         b->logits = dalloc<float>((size_t) MAXT * (NEXP + 1));
@@ -462,7 +724,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 size_t fr = 0, tot = 0;
                 ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
                 const size_t sb = ec.slot_bytes[ec.arena_pool],
-                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * kvp_page(c) * sizeof(uint16_t) +
+                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * eng_kvp_page(c) * sizeof(uint16_t) +
                                     2 * pf_stage_bytes(c);
                 if (fr < need) {   // 256 MiB more than short, so the next engine's few MiB of drift place nothing again
                     more = std::max(more, (int) ((need - fr + (256u << 20) + sb - 1) / sb));
@@ -485,7 +747,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
             size_t fr = 0, tot = 0;
             ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = kvp_page(c) * sizeof(uint16_t);
+            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = eng_kvp_page(c) * sizeof(uint16_t);
             const int fit = fr > slots + reserve ? (int) ((fr - slots - reserve) / page) : 0;
             if (fit <= extra_pages)
                 throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has " + std::to_string(fr >> 20) + " MiB free: the arena's " +
@@ -505,7 +767,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int c = 0; c < NCARD; ++c) {
             const ExpertCache& ec = m.cards[c].ec;
             const int p = ec.arena_pool, keep = 2 * MAXT * TOPK;
-            const size_t page = kvp_page(c) * sizeof(uint16_t);
+            const size_t page = eng_kvp_page(c) * sizeof(uint16_t);
             const size_t room = (size_t) (ec.n[p] - keep) * ec.slot_bytes[p] + (arena_slot_off(c) - (size_t) n_pages * page);
             arena_cap_ = std::min(arena_cap_, n_pages + (int) (room / page));
         }
@@ -531,18 +793,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             std::fprintf(stderr, "fnx: arena: card %d: %zu MiB free after its arena\n", c, fr >> 20);
         } else {
             b->n_pages = n_pages;
-            b->pool = dalloc<uint16_t>((size_t) b->n_pages * kvp_page(c));
+            b->pool = dalloc<uint16_t>((size_t) b->n_pages * eng_kvp_page(c));
         }
         b->pt = dalloc<int>((size_t) b->n_pages);
         b->pg.pt = b->pt;
-        b->pg.page = kvp_page(c);
-        b->pg.rows = kvp_rows(c);
+        b->pg.page = eng_kvp_page(c);
+        b->pg.rows = eng_kvp_rows(c);
         b->pg.q8 = kv_q8();
-        b->pg.hshard = qsa_hshard() ? 1 : 0;
-        const size_t kv_halves = kvp_rows_halves(c, kv_q8());
+        b->pg.hshard = qsa_hshard_eff() ? 1 : 0;
+        const size_t kv_halves = eng_kvp_rows_halves(c, kv_q8());
         for (int l = 0, slot = 0; l < NL; ++l)
             if (is_attn(l)) {
-                b->kc[l] = b->pool + (size_t) slot * kvp_slot(c);
+                b->kc[l] = b->pool + (size_t) slot * eng_kvp_slot(c);
                 b->vc[l] = b->kc[l] + kv_halves;
                 b->qsa_pooled[l] = b->kc[l] + 2 * kv_halves;
                 ++slot;
@@ -575,7 +837,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         std::fprintf(stderr, "fnx: arena: the K/V pool's own %d pages (%d positions), up to %d (%d positions) by lending the slots of %s\n",
                      arena_base_, arena_base_ * KVP_POS, arena_cap_, arena_cap_ * KVP_POS, per.c_str());
     }
-    if (qsa_hshard()) {
+    if (qsa_kv_hshard()) {
+        std::fprintf(stderr, "fnx: QSA KV+Q head sharding active (TP%d: %d KV head + %d Q heads/card, 0 attention P2P merges)\n",
+                     NCARD, m.cards[0].nkv, m.cards[0].nq);
+    } else if (qsa_hshard()) {
         std::fprintf(stderr, "fnx: QSA Q-head sharding active (FNX_QSA_HSHARD=1: %d Q heads/card, replicated KV, 0 attention P2P merges)\n",
                      m.cards[0].nq);
     }
@@ -611,7 +876,7 @@ void Engine::tags_room(unsigned n) {
 constexpr int ARENA_STEP = 64;
 
 size_t Engine::arena_slot_off(int c) const {
-    return ((size_t) arena_base_ * kvp_page(c) * sizeof(uint16_t) + 255) & ~(size_t) 255;
+    return ((size_t) arena_base_ * eng_kvp_page(c) * sizeof(uint16_t) + 255) & ~(size_t) 255;
 }
 
 // the arena pool as loaded: the slot tables back to the model's first assignment (an earlier engine in this process
@@ -665,7 +930,7 @@ void Engine::arena_fill(int c, cudaStream_t st) {
 
 int Engine::arena_slots_for(int c, int w) const {
     const ExpertCache& ec = m_.cards[c].ec;
-    const long need = (long) w * (long) (kvp_page(c) * sizeof(uint16_t)) - (long) arena_slot_off(c);
+    const long need = (long) w * (long) (eng_kvp_page(c) * sizeof(uint16_t)) - (long) arena_slot_off(c);
     if (need <= 0) return 0;
     const long sb = (long) ec.slot_bytes[ec.arena_pool];
     return (int) ((need + sb - 1) / sb);
@@ -741,7 +1006,7 @@ void Engine::arena_set(int w) {
         // as int8 rows and scales could be inf or NaN (the own pages only ever held finite K/V or zeros)
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
-            const size_t page = kvp_page(c) * sizeof(uint16_t);
+            const size_t page = eng_kvp_page(c) * sizeof(uint16_t);
             ck(cudaMemset((char*) cb_[c]->pool + (size_t) arena_w_ * page, 0, (size_t) (w - arena_w_) * page), "arena: zero");
         }
         arena_last_lend_ = std::chrono::steady_clock::now();
@@ -872,7 +1137,7 @@ int Engine::lane_block_pages() const {
         size_t bytes = (size_t) 9 * D * 4 + ring_bytes + 256 * 64;   // the PLE history, the draft layer's ring, alignment
         for (int l = 0; l < NL; ++l)
             bytes += is_attn(l) ? ring_bytes : (size_t) w.nv() * HS * HS * 4 + (size_t) 2 * 3 * w.conv_ch() * 4;
-        const size_t page = kvp_page(c) * sizeof(uint16_t);
+        const size_t page = eng_kvp_page(c) * sizeof(uint16_t);
         n = std::max(n, (int) ((bytes + page - 1) / page));
     }
     return n;
@@ -881,7 +1146,7 @@ int Engine::lane_block_pages() const {
 int Engine::add_lane() {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("add_lane: a window is not committed");
     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
-    auto page_bytes = [](int c) { return kvp_page(c) * sizeof(uint16_t); };
+    auto page_bytes = [](int c) { return eng_kvp_page(c) * sizeof(uint16_t); };
     const int n = lane_block_pages();
     // a run of n free pages, highest first
     std::vector<int> fr(free_pages_);
@@ -910,7 +1175,7 @@ int Engine::add_lane() {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
         ck(cudaSetDevice(b.dev), "set");
-        char* at = (char*) (b.pool + (size_t) start * kvp_page(c));
+        char* at = (char*) (b.pool + (size_t) start * eng_kvp_page(c));
         ck(cudaMemset(at, 0, (size_t) n * page_bytes(c)), "lane block");
         auto take = [&](size_t bytes) {
             char* p = at;
@@ -1061,9 +1326,15 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wk, b.xq, b.k, b, T);
         dense(L.wv, b.xq, b.v, b, T);
     }
-    attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
-    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st,
-         use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr);
+    if (qsa_kv_hshard()) {
+        attn_prep_append_1kv(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, T, ctl, m_.eps, rope_of(b.mrope), b.st);
+        attn_1kv(b.qg, kc, vc, b.pg, b.att, ctl, T, b.att_part, b.st,
+                 use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr);
+    } else {
+        attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
+        attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st,
+             use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr);
+    }
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
     dense(L.wo, b.xq, b.bo_a, b, T);
 }
@@ -1153,6 +1424,9 @@ void Engine::enqueue(int T, bool dumps) {
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_DF2
+            if (c == 0 && df2_ && df2_->block_input_tap()) df2_tap_window(l, T);
+#endif
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows on Flash-Next, < 8192 on Qwen4)
@@ -1191,7 +1465,9 @@ void Engine::enqueue(int T, bool dumps) {
         dd("mixer_out", l, cb_[0]->bo_a, N);
         // ---- FFN half
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
-        df2_tap_window(l, T);
+#if FNX_DF2
+        if (df2_ && !df2_->block_input_tap()) df2_tap_window(l, T);
+#endif
         ++call;
         dd("ffn_mixed", l, cb_[0]->mixed, N);
         dd("ffn_out", l, cb_[0]->bo_f, N);
@@ -1268,6 +1544,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 }
                 const int mp = max_ctx_ / 4;
                 const int nq_run = b.pg.hshard ? w.nq : NQH;
+                const int nkv_run = qsa_kv_hshard() ? w.nkv : NKVH;
                 for (int r = 0; r < T; ++r) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[r]];
                     KvPages pg = b.pg;   // the card's page size and rows, the lane's table
@@ -1275,16 +1552,26 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                     if (use_qsa)
                         qsa_index(b.qsa_y + (size_t) r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + (size_t) r * 512,
                                   LD.ctl, 1, eps, rope_of(LD.mrope), b.st);
-                    attn_prep_append(b.qg + (size_t) r * nq_run * 2 * HD, b.k + (size_t) r * NKVH * HD, b.v + (size_t) r * NKVH * HD,
-                                     L.q_norm, L.k_norm, b.kc[l], b.vc[l], pg, b.att_ring.card, 1, LD.ctl, eps, rope_of(LD.mrope), b.st);
+                    if (qsa_kv_hshard())
+                        attn_prep_append_1kv(b.qg + (size_t) r * nq_run * 2 * HD, b.k + (size_t) r * nkv_run * HD, b.v + (size_t) r * nkv_run * HD,
+                                             L.q_norm, L.k_norm, b.kc[l], b.vc[l], pg, 1, LD.ctl, eps, rope_of(LD.mrope), b.st);
+                    else
+                        attn_prep_append(b.qg + (size_t) r * nq_run * 2 * HD, b.k + (size_t) r * NKVH * HD, b.v + (size_t) r * NKVH * HD,
+                                         L.q_norm, L.k_norm, b.kc[l], b.vc[l], pg, b.att_ring.card, 1, LD.ctl, eps, rope_of(LD.mrope), b.st);
                 }
                 // every row's selection and attention partials at once, each on its lane's position and pages
                 const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
                 if (use_qsa)
                     qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
-                attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st,
-                                use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr, b.att_ring.card);
-                attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
+                if (qsa_kv_hshard()) {
+                    attn_part_lanes_1kv(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st,
+                                        use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr);
+                    attn_finish_1kv(b.qg, b.att, T, b.att_part, b.st);
+                } else {
+                    attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st,
+                                    use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr, b.att_ring.card);
+                    attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
+                }
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.xq, b.bo_a, b, T);
             }
@@ -1335,6 +1622,9 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_DF2
+            if (c == 0 && df2_ && df2_->block_input_tap()) df2_tap_window(l, T);
+#endif
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= (FNX_QWEN4 ? 1 : 4096) && L.qkvz.n_out < 8192) {
@@ -1372,6 +1662,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 }
                 const int mp = max_ctx_ / 4;
                 const int nq_run = b.pg.hshard ? w.nq : NQH;
+                const int nkv_run = qsa_kv_hshard() ? w.nkv : NKVH;
                 for (int i = 0; i < nl; ++i) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
                     KvPages pg = b.pg;   // the card's page size and rows, the lane's table
@@ -1381,15 +1672,25 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     if (use_qsa)
                         qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + r * 512, LD.ctl, k, eps,
                                   rope_of(LD.mrope), b.st);
-                    attn_prep_append(b.qg + r * nq_run * 2 * HD, b.k + r * NKVH * HD, b.v + r * NKVH * HD, L.q_norm, L.k_norm,
-                                     b.kc[l], b.vc[l], pg, b.att_ring.card, k, LD.ctl, eps, rope_of(LD.mrope), b.st);
+                    if (qsa_kv_hshard())
+                        attn_prep_append_1kv(b.qg + r * nq_run * 2 * HD, b.k + r * nkv_run * HD, b.v + r * nkv_run * HD, L.q_norm, L.k_norm,
+                                             b.kc[l], b.vc[l], pg, k, LD.ctl, eps, rope_of(LD.mrope), b.st);
+                    else
+                        attn_prep_append(b.qg + r * nq_run * 2 * HD, b.k + r * NKVH * HD, b.v + r * NKVH * HD, L.q_norm, L.k_norm,
+                                         b.kc[l], b.vc[l], pg, b.att_ring.card, k, LD.ctl, eps, rope_of(LD.mrope), b.st);
                 }
                 const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
                 if (use_qsa)
                     qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
-                attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st,
-                                use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr, b.att_ring.card);
-                attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
+                if (qsa_kv_hshard()) {
+                    attn_part_lanes_1kv(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st,
+                                        use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr);
+                    attn_finish_1kv(b.qg, b.att, T, b.att_part, b.st);
+                } else {
+                    attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st,
+                                    use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr, b.att_ring.card);
+                    attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
+                }
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.xq, b.bo_a, b, T);
             }
@@ -1397,7 +1698,9 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         });
         ++call;
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
-        df2_tap_window(l, T);
+#if FNX_DF2
+        if (df2_ && !df2_->block_input_tap()) df2_tap_window(l, T);
+#endif
         ++call;
     }
     each([&](int, CardBuf& b, const CardW& w) {
@@ -1412,12 +1715,16 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 namespace fnx {
 
 #if FNX_DF2
-// DFlash2 (df2_bridge.hpp): the drafter's card taps the window's rows after the FFN half of the tapped layers, inside the window's graph
+// DFlash2 (df2_bridge.hpp): the drafter's card taps the window's rows inside the window's graph:
+// `block-input` taps layer l's post-HC attention input `mixed` (Qwen4); `output` taps layer l's post-FFN stream mean (Flash-Next).
 void Engine::df2_tap_window(int l, int T) {
     if (!df2_ || df2_slot_[(size_t) l] < 0) return;
     CardBuf& b = *cb_[0];
     ck(cudaSetDevice(b.dev), "set");
-    df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * N, N, b.st);
+    if (df2_->block_input_tap())
+        df2::Bridge::tap_rows(b.mixed, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * N, N, b.st);
+    else
+        df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * N, N, b.st);
 }
 
 void Engine::df2_attach(df2::Bridge& br) {
@@ -1426,12 +1733,19 @@ void Engine::df2_attach(df2::Bridge& br) {
     if (br.device() != cb_[0]->dev) throw std::runtime_error("df2_attach: the drafter is not on the first card");
     if (br.lanes() < (int) lanes_.size()) throw std::runtime_error("df2_attach: fewer drafters than lanes");
     if (br.tap_layers().size() != (size_t) df2::kTaps) throw std::runtime_error("df2_attach: the pack taps " + std::to_string(br.tap_layers().size()) + " layers, the engine expects " + std::to_string(df2::kTaps));
+    const bool block_in = br.block_input_tap();
     df2_slot_.assign((size_t) NL, -1);
     for (size_t i = 0; i < br.tap_layers().size(); ++i) {
-        const int l = br.tap_layers()[i];
-        if (l < 0 || l >= NL - 1) throw std::runtime_error("df2_attach: tapped layer " + std::to_string(l) + " is outside the model");
-        df2_slot_[(size_t) l] = (int) i;
+        const int req = br.tap_layers()[i];
+        if (req < 0 || req >= NL - 1) throw std::runtime_error("df2_attach: tapped layer " + std::to_string(req) + " is outside the model");
+        const int tap_l = block_in ? (req + 1) : req;
+        df2_slot_[(size_t) tap_l] = (int) i;
     }
+    std::fprintf(stderr, "fnx: dflash2 tap style: %s (target layers", block_in ? "block-input" : "output");
+    for (int req : br.tap_layers()) std::fprintf(stderr, " %d", req);
+    std::fprintf(stderr, " -> tapped");
+    for (int req : br.tap_layers()) std::fprintf(stderr, " %d", block_in ? (req + 1) : req);
+    std::fprintf(stderr, ")\n");
     ck(cudaSetDevice(cb_[0]->dev), "set");
     df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * N);
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
@@ -1457,11 +1771,11 @@ void Engine::mtp_attach(const Mtp& mtp) {
         b.mtp_hn = dalloc<float>((size_t) MAXT * D);
         b.mtp_h2 = dalloc<float>((size_t) MAXT * D);
         b.mtp_R = dalloc<float>((size_t) MAXT * D);
-        b.mtp_kc = b.pool + (size_t) (KVP_SLOTS - 1) * kvp_slot(c);   // the draft layer: the pool's last slot
-        b.mtp_vc = b.mtp_kc + kvp_rows_halves(c, kv_q8());
+        b.mtp_kc = b.pool + (size_t) (KVP_SLOTS - 1) * eng_kvp_slot(c);   // the draft layer: the pool's last slot
+        b.mtp_vc = b.mtp_kc + eng_kvp_rows_halves(c, kv_q8());
         b.lanes[0].mtp_ring = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);   // lanes after 0 carry theirs in their blocks
         b.mtp_qsa_ring = b.lanes[(size_t) cur_].mtp_ring;
-        b.mtp_qsa_pooled = b.mtp_kc + 2 * kvp_rows_halves(c, kv_q8());
+        b.mtp_qsa_pooled = b.mtp_kc + 2 * eng_kvp_rows_halves(c, kv_q8());
         b.mtp_logits = dalloc<float>((size_t) MAXT * std::max(1, mc.dv1 - mc.dv0));
         b.mtp_bv = dalloc<float>(MAXT);
         b.mtp_bi = dalloc<int>(MAXT);
@@ -1593,6 +1907,7 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
             dense(L.wv, b.xq, b.v, b, T);
         }
         const int nq_run = b.pg.hshard ? w.nq : NQH;
+        const int nkv_run = qsa_kv_hshard() ? w.nkv : NKVH;
         for (int i = 0; i < nl; ++i) {
             const LaneDev& LD = b.lanes[(size_t) reqs[(size_t) i].lane];
             KvPages pg = b.pg;
@@ -1601,14 +1916,24 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
             const int k = reqs[(size_t) i].T;
             const int* lc = b.mtp_lctl + 2 * i;
             if (use_qsa) qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.mtp_ring, b.mtp_qsa_pooled, pg, b.qsa_q + r * 512, lc, k, eps, rope_of(LD.mrope), b.st);
-            attn_prep_append(b.qg + r * nq_run * 2 * HD, b.k + r * NKVH * HD, b.v + r * NKVH * HD, L.q_norm, L.k_norm,
-                             b.mtp_kc, b.mtp_vc, pg, b.att_ring.card, k, lc, eps, rope_of(LD.mrope), b.st);
+            if (qsa_kv_hshard())
+                attn_prep_append_1kv(b.qg + r * nq_run * 2 * HD, b.k + r * nkv_run * HD, b.v + r * nkv_run * HD, L.q_norm, L.k_norm,
+                                     b.mtp_kc, b.mtp_vc, pg, k, lc, eps, rope_of(LD.mrope), b.st);
+            else
+                attn_prep_append(b.qg + r * nq_run * 2 * HD, b.k + r * NKVH * HD, b.v + r * NKVH * HD, L.q_norm, L.k_norm,
+                                 b.mtp_kc, b.mtp_vc, pg, b.att_ring.card, k, lc, eps, rope_of(LD.mrope), b.st);
         }
         const LaneRows lr{b.mtp_lane_rows, b.mtp_lane_rows + MAXT};
         if (use_qsa) qsa_select_lanes(b.qsa_q, b.mtp_qsa_pooled, b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
-        attn_part_lanes(b.qg, b.mtp_kc, b.mtp_vc, b.pg, lr, T, b.att_part, b.st,
-                        use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr, b.att_ring.card);
-        attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.mtp_ctl + 1), 128, T, b.att_part, b.st);
+        if (qsa_kv_hshard()) {
+            attn_part_lanes_1kv(b.qg, b.mtp_kc, b.mtp_vc, b.pg, lr, T, b.att_part, b.st,
+                                use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr);
+            attn_finish_1kv(b.qg, b.att, T, b.att_part, b.st);
+        } else {
+            attn_part_lanes(b.qg, b.mtp_kc, b.mtp_vc, b.pg, lr, T, b.att_part, b.st,
+                            use_qsa ? b.qsa_cells : nullptr, use_qsa ? b.qsa_ncells : nullptr, b.att_ring.card);
+            attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.mtp_ctl + 1), 128, T, b.att_part, b.st);
+        }
         quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
         dense(L.wo, b.xq, b.bo_a, b, T);
         ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.mtp_ctl + 1), 0, b.st);

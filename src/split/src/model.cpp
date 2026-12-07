@@ -34,6 +34,18 @@
 
 namespace fnx {
 
+bool qsa_kv_hshard() {
+    static const bool on = [] {
+        if constexpr (FNX_27B || NCARD != 2 || NKVH != NCARD || (NQH % NCARD) != 0) return false;
+        const long long v = env_int("FNX_QSA_HSHARD", 1);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_QSA_HSHARD: 0 or 1, got " + std::to_string(v));
+        return v != 0;
+    }();
+    return on;
+}
+
+bool qsa_hshard_eff() { return qsa_kv_hshard() || qsa_hshard(); }
+
 namespace {
 
 void ck(cudaError_t e, const char* what) {
@@ -1056,17 +1068,25 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
             w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
         } else {
-            const std::vector<int>& qr = qsa_hshard() ? qrows : qrows_all;
+            const std::vector<int>& qr = qsa_hshard_eff() ? qrows : qrows_all;
+            const std::vector<int>& kvr = qsa_kv_hshard() ? kvrows : kvrows_all;
             if (const Tensor* tq = L_opt(l, "attn_q.weight")) {
                 w.wq = up.dense(up.rows(*tq, qr));
-                w.wk = up.dense(up.rows(L(l, "attn_k.weight"), kvrows_all));
-                w.wv = up.dense(up.rows(L(l, "attn_v.weight"), kvrows_all));
+                w.wk = up.dense(up.rows(L(l, "attn_k.weight"), kvr));
+                w.wv = up.dense(up.rows(L(l, "attn_v.weight"), kvr));
             } else {
                 const Tensor& tqkv = L(l, "attn_qkv.weight");
                 const int rq = NQH * 2 * HD, rk = NKVH * HD;
+                std::vector<int> k_rows, v_rows;
+                k_rows.reserve(kvr.size());
+                v_rows.reserve(kvr.size());
+                for (int r : kvr) {
+                    k_rows.push_back(rq + r);
+                    v_rows.push_back(rq + rk + r);
+                }
                 w.wq = up.dense(up.rows(tqkv, qr));
-                w.wk = up.dense(up.rows(tqkv, range(rq, rq + rk)));
-                w.wv = up.dense(up.rows(tqkv, range(rq + rk, rq + 2 * rk)));
+                w.wk = up.dense(up.rows(tqkv, k_rows));
+                w.wv = up.dense(up.rows(tqkv, v_rows));
             }
             w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks));
             w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
@@ -1340,9 +1360,9 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
             w.router = up.put<float>(h.data(), h.size() * 4);
         }
     }
-    w.wq = up.dense(up.rows(f["self_attn.q_proj.weight"], qsa_hshard() ? qrows : qrows_all));
-    w.wk = up.dense(up.rows(f["self_attn.k_proj.weight"], kvrows_all));
-    w.wv = up.dense(up.rows(f["self_attn.v_proj.weight"], kvrows_all));
+    w.wq = up.dense(up.rows(f["self_attn.q_proj.weight"], qsa_hshard_eff() ? qrows : qrows_all));
+    w.wk = up.dense(up.rows(f["self_attn.k_proj.weight"], qsa_kv_hshard() ? kvrows : kvrows_all));
+    w.wv = up.dense(up.rows(f["self_attn.v_proj.weight"], qsa_kv_hshard() ? kvrows : kvrows_all));
     w.wo = up.dense(up.cols(f["self_attn.o_proj.weight"], woblocks));
     w.q_norm = up.f32(f["self_attn.q_norm.weight"], HD);
     w.k_norm = up.f32(f["self_attn.k_norm.weight"], HD);
@@ -1425,11 +1445,13 @@ void load_mtp_gguf_card(const Model& m, const Gguf& mg, const std::string& prefi
     auto T = [&](const std::string& sfx) -> const Tensor& { return mg.t(prefix + sfx); };
     auto T_opt = [&](const std::string& sfx) -> const Tensor* { return mg.find(prefix + sfx); };
 
-    std::vector<int> qrows, woblocks, qrows_all, kvrows_all;
+    std::vector<int> qrows, kvrows, woblocks, qrows_all, kvrows_all;
     for (int h = c.q0; h < c.q0 + c.nq; ++h) {
         for (int i = 0; i < 2 * HD; ++i) qrows.push_back(h * 2 * HD + i);
         for (int b = 0; b < HD / 32; ++b) woblocks.push_back(h * HD / 32 + b);
     }
+    for (int h = c.kv0; h < c.kv0 + c.nkv; ++h)
+        for (int i = 0; i < HD; ++i) kvrows.push_back(h * HD + i);
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
 
@@ -1464,17 +1486,25 @@ void load_mtp_gguf_card(const Model& m, const Gguf& mg, const std::string& prefi
             w.router = up.put<float>(rbuf.data(), rbuf.size() * 4);
         }
     }
-    const std::vector<int>& qr = qsa_hshard() ? qrows : qrows_all;
+    const std::vector<int>& qr = qsa_hshard_eff() ? qrows : qrows_all;
+    const std::vector<int>& kvr = qsa_kv_hshard() ? kvrows : kvrows_all;
     if (const Tensor* tq = T_opt("attn_q.weight")) {
         w.wq = up.dense(up.rows(*tq, qr));
-        w.wk = up.dense(up.rows(T("attn_k.weight"), kvrows_all));
-        w.wv = up.dense(up.rows(T("attn_v.weight"), kvrows_all));
+        w.wk = up.dense(up.rows(T("attn_k.weight"), kvr));
+        w.wv = up.dense(up.rows(T("attn_v.weight"), kvr));
     } else {
         const Tensor& tqkv = T("attn_qkv.weight");
         const int rq = NQH * 2 * HD, rk = NKVH * HD;
+        std::vector<int> k_rows, v_rows;
+        k_rows.reserve(kvr.size());
+        v_rows.reserve(kvr.size());
+        for (int r : kvr) {
+            k_rows.push_back(rq + r);
+            v_rows.push_back(rq + rk + r);
+        }
         w.wq = up.dense(up.rows(tqkv, qr));
-        w.wk = up.dense(up.rows(tqkv, range(rq, rq + rk)));
-        w.wv = up.dense(up.rows(tqkv, range(rq + rk, rq + 2 * rk)));
+        w.wk = up.dense(up.rows(tqkv, k_rows));
+        w.wv = up.dense(up.rows(tqkv, v_rows));
     }
     w.wo = up.dense(up.cols(T("attn_output.weight"), woblocks));
     w.q_norm = up.f32(T("attn_q_norm.weight"), HD);

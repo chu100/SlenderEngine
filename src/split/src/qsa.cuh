@@ -123,36 +123,247 @@ __global__ void __launch_bounds__(QSA_DIM) k_idx_prep_pool(const float* __restri
     }
 }
 
-// scores[t][j] for the visible blocks j of rows with more than QSA_TOP of them: a thread per block
-__global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
-                                                   float* __restrict__ scores, int max_pools, const int* pos0p, LaneRows lr) {
-    const int t = blockIdx.y, p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL;
-    if (nv <= QSA_TOP) return;
-    g = row_pages(g, lr, t);
-    __shared__ float qs[QSA_HEADS * QSA_DIM];
-    for (int k = threadIdx.x; k < QSA_HEADS * QSA_DIM; k += blockDim.x) qs[k] = q[(size_t) t * QSA_HEADS * QSA_DIM + k];
-    __syncthreads();
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= nv) return;
-    const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, j));
-    float d[QSA_HEADS] = {};
+// 1-scan SMEM indexer scoring: groups up to QSA_SC_MAXG contiguous rows sharing a page table (all T rows in single-seq
+// decode/verify, or each lane's contiguous rows in batched verify_rows/draft_batch), stages their queries once in SMEM,
+// and partitions blockIdx.x's 256 pooled keys across the group's gridDim.y CTAs so every pooled key is read from HBM
+// once with coalesced 128-bit uint4 loads while preserving the exact sequential FP32 FMA order (0-ULP bit-exact).
+constexpr int QSA_SC_MAXG = 8;
+constexpr int QSA_SC_QLD  = QSA_DIM + 2;   // 130 floats: 8-byte aligned, bank-conflict-free LDS.64 across 8 (slot,h) lanes
+constexpr int QSA_SC_KT   = 32;            // pooled keys per SMEM tile for G >= 2 (8 threads/key)
+constexpr int QSA_SC_KT1  = 64;            // pooled keys per SMEM tile for G == 1 (4 threads/key)
+constexpr int QSA_SC_K4   = QSA_DIM / 8;   // 16 uint4s per 128-half pooled key
+static_assert(QSA_DIM == 128 && QSA_HEADS == 4 && QSA_SC_QLD % 2 == 0,
+              "k_idx_score assumes QSA_DIM == 128, QSA_HEADS == 4, and even SMEM query stride");
+
+struct QsaScoreMulti {
+    float qs[QSA_SC_MAXG * QSA_HEADS][QSA_SC_QLD];   // 8 * 4 * 130 * 4 B = 16,640 B (multiple of 16 B)
+    unsigned ks[QSA_SC_KT][QSA_SC_K4 * 4];           // 32 * 16 * 16 B    =  8,192 B (XOR-swizzled uint4s)
+};
+struct QsaScoreSingle {
+    float qs[QSA_HEADS][QSA_SC_QLD];                 // 1 * 4 * 130 * 4 B =  2,080 B (multiple of 16 B)
+    unsigned ks[QSA_SC_KT1][QSA_SC_K4 * 4];          // 64 * 16 * 16 B    = 16,384 B (XOR-swizzled uint4s)
+};
+union QsaScoreSmem {
+    QsaScoreMulti multi;                             // 24,832 B
+    QsaScoreSingle single;                           // 18,464 B
+};
+static_assert(sizeof(QsaScoreSmem) + QSA_SC_MAXG * sizeof(int) <= 48 * 1024,
+              "k_idx_score static SMEM must fit within 48 KB");
+static_assert((sizeof(float) * QSA_SC_MAXG * QSA_HEADS * QSA_SC_QLD) % 16 == 0 &&
+              (sizeof(float) * QSA_HEADS * QSA_SC_QLD) % 16 == 0,
+              "k_idx_score SMEM key tiles must be 16-byte aligned");
+
+template <int NR>
+__device__ __forceinline__ void qsa_dot_nr(const uint4* __restrict__ ks_row, int kid,
+                                           const float qs[][QSA_SC_QLD], int slot, int h, int G, float d[4]) {
+    const int qr0 = slot * QSA_HEADS + h;
+    // For odd G (3, 5, 7) and slot == 1, the last iteration r = slot + 2 * (NR - 1) == G is out of range;
+    // clamp its SMEM read to row h (valid, aligned; its accumulator is ignored during writeback).
+    const int qr_last = (slot + 2 * (NR - 1) < G) ? (qr0 + 2 * (NR - 1) * QSA_HEADS) : h;
+    const int swz = kid & 7;
 #pragma unroll 4
-    for (int c = 0; c < QSA_DIM / 8; ++c) {
-        const uint4 u = kr[c];
+    for (int c = 0; c < QSA_SC_K4; ++c) {
+        const uint4 u = ks_row[c ^ swz];
         const __half2* h2 = reinterpret_cast<const __half2*>(&u);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const float2 kv = __half22float2(h2[k]);
             const int dim = c * 8 + 2 * k;
 #pragma unroll
-            for (int h = 0; h < QSA_HEADS; ++h) d[h] = fmaf(qs[h * QSA_DIM + dim], kv.x, fmaf(qs[h * QSA_DIM + dim + 1], kv.y, d[h]));
+            for (int i = 0; i < NR; ++i) {
+                const int qr = (i < NR - 1) ? (qr0 + 2 * i * QSA_HEADS) : qr_last;
+                const float2 qv = *reinterpret_cast<const float2*>(&qs[qr][dim]);
+                d[i] = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, d[i]));
+            }
         }
     }
+}
+
+// scores[t][j] for the visible blocks j of rows with more than QSA_TOP of them
+__global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
+                                                   float* __restrict__ scores, int max_pools, const int* pos0p, LaneRows lr) {
+    const int T = (int) gridDim.y;
+    const int t_blk = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+
+    // Partition [0, T) into contiguous same-page-table runs, then chunks of at most QSA_SC_MAXG rows.
+    int g0 = 0, g1 = T;
+    if (lr.pt) {
+        const int* my_pt = lr.pt[t_blk];
+        g0 = t_blk;
+        while (g0 > 0 && lr.pt[g0 - 1] == my_pt) --g0;
+        g1 = t_blk + 1;
+        while (g1 < T && lr.pt[g1] == my_pt) ++g1;
+    }
+    const int chunk = (t_blk - g0) / QSA_SC_MAXG;
+    const int c0 = g0 + chunk * QSA_SC_MAXG;
+    const int c1 = min(g1, c0 + QSA_SC_MAXG);
+    const int G = c1 - c0;          // 1 .. QSA_SC_MAXG
+    const int rank = t_blk - c0;    // 0 .. G - 1
+
+    int nv_max = 0;
+    if (!lr.pos) {
+        const int nv_last = (*pos0p + c0 + G) / QSA_POOL;
+        nv_max = nv_last > QSA_TOP ? nv_last : 0;
+    } else {
+        for (int r = 0; r < G; ++r) {
+            const int nv = (*lr.pos[c0 + r] + 1) / QSA_POOL;
+            if (nv > QSA_TOP && nv > nv_max) nv_max = nv;
+        }
+    }
+    const int base_j = (int) blockIdx.x * 256;
+    if (nv_max == 0 || base_j >= nv_max) return;
+
+    g = row_pages(g, lr, c0);
+
+    __shared__ __align__(16) QsaScoreSmem smem;
+    __shared__ int nv_s[QSA_SC_MAXG];
+
     const float w = rsqrtf((float) QSA_DIM);
-    float s = 0.f;
+    const int kc = tid & 15;        // 0 .. 15 (uint4 index within a 128-half pooled key)
+    const int k0 = tid >> 4;        // 0 .. 15 (key offset within a 16-key half-tile)
+
+    if (G == 1) {
+        // Single-row path: stage 1 query (4 heads) and stream 4 tiles of 64 pooled keys with coalesced uint4 loads
+        const float4* q4 = reinterpret_cast<const float4*>(q + (size_t) c0 * QSA_HEADS * QSA_DIM);
+        if (tid < QSA_HEADS * (QSA_DIM / 4)) {
+            const int qr = tid / (QSA_DIM / 4);
+            const int q4c = tid % (QSA_DIM / 4);
+            const float4 v = q4[tid];
+            float* dst = &smem.single.qs[qr][q4c * 4];
+            dst[0] = v.x;
+            dst[1] = v.y;
+            dst[2] = v.z;
+            dst[3] = v.w;
+        }
+        __syncthreads();
+
+        const int kid = tid >> 2;   // 0 .. 63
+        const int h = tid & 3;      // 0 .. 3
+        const int swz = kid & 7;
+        for (int tile = 0; tile < 256 / QSA_SC_KT1; ++tile) {
+            const int j_tile = base_j + tile * QSA_SC_KT1;
+            if (j_tile >= nv_max) break;
 #pragma unroll
-    for (int h = 0; h < QSA_HEADS; ++h) s += fmaxf(d[h], 0.f) * w;
-    scores[(size_t) t * max_pools + j] = s;
+            for (int kp = 0; kp < QSA_SC_KT1 / 16; ++kp) {
+                const int kl = k0 + kp * 16;
+                const int jk = j_tile + kl;
+                if (jk < nv_max) {
+                    const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, jk));
+                    reinterpret_cast<uint4*>(smem.single.ks[kl])[kc ^ (kl & 7)] = kr[kc];
+                }
+            }
+            __syncthreads();
+
+            const int j = j_tile + kid;
+            float d = 0.f;
+            if (j < nv_max) {
+                const uint4* ks_row = reinterpret_cast<const uint4*>(smem.single.ks[kid]);
+                const float* qp = smem.single.qs[h];
+#pragma unroll 4
+                for (int c = 0; c < QSA_SC_K4; ++c) {
+                    const uint4 u = ks_row[c ^ swz];
+                    const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float2 kv = __half22float2(h2[k]);
+                        const int dim = c * 8 + 2 * k;
+                        const float2 qv = *reinterpret_cast<const float2*>(qp + dim);
+                        d = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, d));
+                    }
+                }
+            }
+            const float d1 = __shfl_xor_sync(0xffffffffu, d, 1);
+            const float d2 = __shfl_xor_sync(0xffffffffu, d, 2);
+            const float d3 = __shfl_xor_sync(0xffffffffu, d, 3);
+            if (h == 0 && j < nv_max) {
+                float s = 0.f;
+                s += fmaxf(d,  0.f) * w;
+                s += fmaxf(d1, 0.f) * w;
+                s += fmaxf(d2, 0.f) * w;
+                s += fmaxf(d3, 0.f) * w;
+                scores[(size_t) c0 * max_pools + j] = s;
+            }
+            if (tile + 1 < 256 / QSA_SC_KT1) __syncthreads();
+        }
+        return;
+    }
+
+    // Multi-row path (2 <= G <= 8): partition the 8 tiles of 32 pooled keys across the G CTAs in this group
+    const int tile_lo = (rank * (256 / QSA_SC_KT)) / G;
+    const int tile_hi = ((rank + 1) * (256 / QSA_SC_KT)) / G;
+    if (base_j + tile_lo * QSA_SC_KT >= nv_max) return;
+
+    if (tid < G) {
+        const int nv = (row_pos(lr, pos0p, c0 + tid) + 1) / QSA_POOL;
+        nv_s[tid] = nv > QSA_TOP ? nv : 0;
+    }
+    const int n_q4 = G * QSA_HEADS * (QSA_DIM / 4);
+    const float4* q4 = reinterpret_cast<const float4*>(q + (size_t) c0 * QSA_HEADS * QSA_DIM);
+    for (int idx = tid; idx < n_q4; idx += 256) {
+        const int qr = idx / (QSA_DIM / 4);
+        const int q4c = idx % (QSA_DIM / 4);
+        const float4 v = q4[idx];
+        float* dst = &smem.multi.qs[qr][q4c * 4];
+        dst[0] = v.x;
+        dst[1] = v.y;
+        dst[2] = v.z;
+        dst[3] = v.w;
+    }
+    __syncthreads();
+
+    const int kid = tid >> 3;          // 0 .. 31 (key within the 32-key SMEM tile)
+    const int sub = tid & 7;           // 0 .. 7  (8 threads per key: 2 row-slots x 4 heads)
+    const int h = sub & 3;             // 0 .. 3  (head)
+    const int slot = sub >> 2;         // 0 .. 1  (even / odd rows)
+    const int n_iter = (G + 1) >> 1;   // 1 .. 4  (CTA-uniform)
+
+    for (int tile = tile_lo; tile < tile_hi; ++tile) {
+        const int j_tile = base_j + tile * QSA_SC_KT;
+        if (j_tile >= nv_max) break;
+#pragma unroll
+        for (int kp = 0; kp < QSA_SC_KT / 16; ++kp) {
+            const int kl = k0 + kp * 16;
+            const int jk = j_tile + kl;
+            if (jk < nv_max) {
+                const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, jk));
+                reinterpret_cast<uint4*>(smem.multi.ks[kl])[kc ^ (kl & 7)] = kr[kc];
+            }
+        }
+        __syncthreads();
+
+        const int j = j_tile + kid;
+        float d[4] = {0.f, 0.f, 0.f, 0.f};
+        if (j < nv_max) {
+            const uint4* ks_row = reinterpret_cast<const uint4*>(smem.multi.ks[kid]);
+            switch (n_iter) {
+                case 1: qsa_dot_nr<1>(ks_row, kid, smem.multi.qs, slot, h, G, d); break;
+                case 2: qsa_dot_nr<2>(ks_row, kid, smem.multi.qs, slot, h, G, d); break;
+                case 3: qsa_dot_nr<3>(ks_row, kid, smem.multi.qs, slot, h, G, d); break;
+                default: qsa_dot_nr<4>(ks_row, kid, smem.multi.qs, slot, h, G, d); break;
+            }
+        }
+
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (i < n_iter) {
+                const float di = d[i];
+                const float d1 = __shfl_xor_sync(0xffffffffu, di, 1);
+                const float d2 = __shfl_xor_sync(0xffffffffu, di, 2);
+                const float d3 = __shfl_xor_sync(0xffffffffu, di, 3);
+                const int r = slot + 2 * i;
+                if (h == 0 && r < G && j < nv_s[r]) {
+                    float s = 0.f;
+                    s += fmaxf(di, 0.f) * w;
+                    s += fmaxf(d1, 0.f) * w;
+                    s += fmaxf(d2, 0.f) * w;
+                    s += fmaxf(d3, 0.f) * w;
+                    scores[(size_t) (c0 + r) * max_pools + j] = s;
+                }
+            }
+        }
+        if (tile + 1 < tile_hi) __syncthreads();
+    }
 }
 
 // the same for a prompt's rows on the tensor cores: a block takes 16 rows (their 4 heads: 64 rows of q, in f16 high and

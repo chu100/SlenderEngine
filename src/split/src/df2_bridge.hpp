@@ -2,7 +2,8 @@
 // (src/split/CMakeLists.txt, library strata_split_df2) and this header is all the fnx world sees of it: raw pointers, plain C++, no strata header.
 //
 // One drafter per lane, all on ONE card (the pack and the draft head live there once; a lane owns a K/V ring of about 100 MiB). The taps it
-// reads (the mean of the 4 hyper-connection streams after layers 5, 15, 25, 35, 45) are made by tap() inside the engine's window graphs.
+// reads are made inside the engine's window graphs: either post-FFN stream-mean outputs (Flash-Next, `output` style via tap()) or the next
+// layer's post-HC attention input `mixed` (causal Qwen4-35B-A3B, `block-input` style via tap_rows()).
 #pragma once
 
 #include <cstdint>
@@ -39,12 +40,16 @@ public:
     int n_taps() const;
     int64_t n_draft_vocab() const;
     bool head_screened() const;
+    bool is_causal() const;
+    bool block_input_tap() const;                 // true: tap next layer's post-HC mixed input (Qwen4); false: tap layer output (Flash-Next)
     const std::vector<int>& tap_layers() const;   // {5, 15, 25, 35, 45} (Flash-Next) or {1, 10, 19, 28, 37} (Qwen4)
     uint64_t vram_bytes() const;                  // everything it holds on its card
 
-    // window taps: R (stride D = 4 * n_embd), bo (stride n_embd) and inj (stride 4) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)
+    // window taps (`output` style): R (stride D = 4 * n_embd), bo (stride n_embd) and inj (stride 4) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)
     // for tap slot `slot`. Enqueued on `stream`, so it can be captured into a graph
     static void tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, int n_embd, void* stream);
+    // window taps (`block-input` style): post-HC attention input `mixed` ([rows][n_embd]) -> out rows (stride out_stride) for tap slot `slot`. Enqueued on `stream`
+    static void tap_rows(const float* mixed, int rows, int slot, float* out, int64_t out_stride, int n_embd, void* stream);
 
     float* landing(int lane) const;   // [kRows][kTaps][n_embd] on the drafter's card: the rows a draft() reads (its graphs are captured on it)
     void* stream(int lane) const;

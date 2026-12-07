@@ -23,6 +23,7 @@
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mma.h>   // HIP: src/hip/mma.h (gfx12 WMMA)
 
 #include <algorithm>
 #include <chrono>
@@ -40,6 +41,9 @@
 #include <vector>
 
 namespace fnx {
+
+extern void attn_1kv(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, float* out,
+                     const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells);
 
 namespace {
 
@@ -81,6 +85,231 @@ __device__ float pf_block_sum(float v, float* sh) {
     for (int w = 0; w < nw; ++w) r += sh[w];
     __syncthreads();
     return r;
+}
+
+#if !FNX_27B && FNX_NCARD == 2
+constexpr int APC_1KV = 32;
+constexpr int AP_NPT_1KV = APC_1KV / 16;
+constexpr int AP_THREADS_1KV = 256;
+constexpr int AP_LD_1KV = HD + 8;
+constexpr int AP_LDF_1KV = HD + 4;
+constexpr int AP_PLD_1KV = APC_1KV + 8;
+constexpr int ATT_OWN_PF1KV = NQH / NCARD;
+constexpr size_t AP_SMEM_1KV =
+    sizeof(__half) * (16 * AP_LD_1KV + APC_1KV * AP_LD_1KV + 16 * AP_PLD_1KV) + sizeof(float) * (16 * AP_LDF_1KV + 3 * 16);
+static_assert(ATT_OWN_PF1KV <= 16 && HD == 256 && KV8_GROUP == 32, "1-KV-head TP2 prompt attention geometry");
+static_assert(AP_THREADS_1KV / 32 * 2 * 16 == HD, "eight warps of two 16-column O tiles");
+static_assert(AP_THREADS_1KV / 32 * APC_1KV <= AP_LDF_1KV && APC_1KV % 16 == 0, "the S partials of a tile side by side in st");
+
+__device__ __forceinline__ size_t pf_kvp_row_1h(const KvPages& g, int r) {
+    return (size_t) g.pt[r / g.rows] * g.page + (size_t) (r % g.rows) * HD;
+}
+__device__ __forceinline__ size_t pf_kvq_row_1h(const KvPages& g, int r) {
+    return (size_t) g.pt[r / g.rows] * g.page * 2 + (size_t) (r % g.rows) * HD;
+}
+__device__ __forceinline__ size_t pf_kvq_scale_1h(const KvPages& g, int r) {
+    return (size_t) g.pt[r / g.rows] * g.page + (size_t) g.rows * HD / 2 + (size_t) (r % g.rows) * (HD / KV8_GROUP);
+}
+
+__global__ void __launch_bounds__(HD) k_kv_append_1kv(const float* k, const float* v, __half* kc, __half* vc, KvPages g, const int* pos0p) {
+    const int t = blockIdx.y, r = *pos0p + t, e = threadIdx.x;
+    if (g.q8) {
+        int8_t *kq = reinterpret_cast<int8_t*>(kc), *vq = reinterpret_cast<int8_t*>(vc);
+        const size_t at = pf_kvq_row_1h(g, r), sc = pf_kvq_scale_1h(g, r);
+        const float x[2] = {k[(size_t) t * HD + e], v[(size_t) t * HD + e]};
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const float d = pf_wmax(fabsf(x[w])) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+            (w ? vq : kq)[at + e] = (int8_t) roundf(x[w] * id);
+            if ((e & 31) == 0) (w ? vc : kc)[sc + e / KV8_GROUP] = __float2half_rn(d);
+        }
+        return;
+    }
+    const size_t at = pf_kvp_row_1h(g, r);
+    kc[at + e] = __float2half_rn(k[(size_t) t * HD + e]);
+    vc[at + e] = __float2half_rn(v[(size_t) t * HD + e]);
+}
+
+__global__ void __launch_bounds__(AP_THREADS_1KV) k_pf_attn_1kv(const float* __restrict__ qg, const __half* __restrict__ kc,
+                                                                const __half* __restrict__ vc, KvPages g, const int* __restrict__ pos0p,
+                                                                const int* __restrict__ cells, const int* __restrict__ n_cells,
+                                                                int r0, int maxsel, float* __restrict__ out) {
+    using namespace nvcuda;
+    extern __shared__ __align__(16) unsigned char ap_smem[];
+    __half* qh = reinterpret_cast<__half*>(ap_smem);
+    __half* kv = qh + 16 * AP_LD_1KV;
+    __half* ph = kv + APC_1KV * AP_LD_1KV;
+    float* st = reinterpret_cast<float*>(ph + 16 * AP_PLD_1KV);
+    float* sm = st + 16 * AP_LDF_1KV;
+    float* sz = sm + 16;
+    float* ssc = sz + 16;
+    const int t = r0 + blockIdx.x, tid = threadIdx.x, warp = tid >> 5;
+    const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * maxsel : nullptr;
+    const int ctx = list ? n_cells[t] : (*pos0p + t + 1);
+    for (int e = tid; e < 16 * HD; e += AP_THREADS_1KV) {
+        const int r = e / HD, d = e % HD;
+        const float x = r < ATT_OWN_PF1KV ? qg[((size_t) t * ATT_OWN_PF1KV + r) * 2 * HD + d] : 0.f;
+        qh[r * AP_LD_1KV + d] = __float2half_rn(x);
+    }
+    if (tid < 16) {
+        sm[tid] = -INFINITY;
+        sz[tid] = 0.f;
+    }
+    const int orow = tid / 16, ocol = tid % 16;
+    float o[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) o[j] = 0.f;
+    const float scale = rsqrtf((float) HD);
+    constexpr int AP_GL = APC_1KV * HD / 8 / AP_THREADS_1KV;
+    static_assert(APC_1KV * HD / 8 % AP_THREADS_1KV == 0, "a tile's loads spread evenly");
+    auto gather = [&](const __half* base, int c, int nr, uint4 (&r)[AP_GL]) {
+#pragma unroll
+        for (int i = 0; i < AP_GL; ++i) {
+            const int e = tid + i * AP_THREADS_1KV, pp = e / (HD / 8), d8 = e % (HD / 8);
+            r[i] = make_uint4(0, 0, 0, 0);
+            if (pp < nr) {
+                const int pos = list ? list[c + pp] : c + pp;
+                if (g.q8) {
+                    const size_t at = pf_kvq_row_1h(g, pos) + (size_t) d8 * 8;
+                    const uint2 q = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(base) + at);
+                    const float d = __half2float(base[pf_kvq_scale_1h(g, pos) + (d8 * 8) / KV8_GROUP]);
+                    const int8_t* qb = reinterpret_cast<const int8_t*>(&q);
+                    __align__(16) __half h[8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) h[k] = __float2half_rn(qb[k] * d);
+                    r[i] = *reinterpret_cast<const uint4*>(h);
+                } else {
+                    r[i] = *reinterpret_cast<const uint4*>(base + pf_kvp_row_1h(g, pos) + (size_t) d8 * 8);
+                }
+            }
+        }
+    };
+    auto place = [&](const uint4 (&r)[AP_GL]) {
+#pragma unroll
+        for (int i = 0; i < AP_GL; ++i) {
+            const int e = tid + i * AP_THREADS_1KV, pp = e / (HD / 8), d8 = e % (HD / 8);
+            *reinterpret_cast<uint4*>(kv + pp * AP_LD_1KV + d8 * 8) = r[i];
+        }
+    };
+    uint4 kr[AP_GL], vr[AP_GL];
+    if (ctx > 0) gather(kc, 0, min(APC_1KV, ctx), kr);
+    for (int c0 = 0; c0 < ctx; c0 += APC_1KV) {
+        const int np = min(APC_1KV, ctx - c0);
+        __syncthreads();
+        place(kr);
+        gather(vc, c0, np, vr);
+        __syncthreads();
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs[AP_NPT_1KV];
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) wmma::load_matrix_sync(fa[ks], qh + warp * 32 + ks * 16, AP_LD_1KV);
+#pragma unroll
+            for (int pt = 0; pt < AP_NPT_1KV; ++pt) {
+                wmma::fill_fragment(fs[pt], 0.f);
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    wmma::load_matrix_sync(fb, kv + pt * 16 * AP_LD_1KV + warp * 32 + ks * 16, AP_LD_1KV);
+                    wmma::mma_sync(fs[pt], fa[ks], fb, fs[pt]);
+                }
+                wmma::store_matrix_sync(st + warp * APC_1KV + pt * 16, fs[pt], AP_LDF_1KV, wmma::mem_row_major);
+            }
+        }
+        __syncthreads();
+        {
+            const int r = tid / 16, c = tid % 16;
+            float sv[AP_NPT_1KV], mx = -INFINITY;
+#pragma unroll
+            for (int u = 0; u < AP_NPT_1KV; ++u) {
+                float sacc = 0.f;
+#pragma unroll
+                for (int w = 0; w < AP_THREADS_1KV / 32; ++w) sacc += st[r * AP_LDF_1KV + w * APC_1KV + u * 16 + c];
+                sv[u] = c + 16 * u < np ? sacc * scale : -INFINITY;
+                mx = fmaxf(mx, sv[u]);
+            }
+#pragma unroll
+            for (int off = 8; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off, 16));
+            const float mo = sm[r], mn = fmaxf(mo, mx);
+            float ps = 0.f;
+#pragma unroll
+            for (int u = 0; u < AP_NPT_1KV; ++u) {
+                const float p = sv[u] == -INFINITY ? 0.f : __expf(sv[u] - mn);
+                ps += p;
+                ph[r * AP_PLD_1KV + u * 16 + c] = __float2half_rn(p);
+            }
+#pragma unroll
+            for (int off = 8; off; off >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, off, 16);
+            __syncwarp();
+            if (c == 0) {
+                const float sc = mo == -INFINITY ? 0.f : __expf(mo - mn);
+                ssc[r] = sc;
+                sz[r] = sz[r] * sc + ps;
+                sm[r] = mn;
+            }
+        }
+        __syncthreads();
+        place(vr);
+        __syncthreads();
+        if (c0 + APC_1KV < ctx) gather(kc, c0 + APC_1KV, min(APC_1KV, ctx - c0 - APC_1KV), kr);
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fp[AP_NPT_1KV];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fv;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo;
+#pragma unroll
+            for (int ks = 0; ks < AP_NPT_1KV; ++ks) wmma::load_matrix_sync(fp[ks], ph + ks * 16, AP_PLD_1KV);
+#pragma unroll
+            for (int ct = 0; ct < 2; ++ct) {
+                const int d0 = warp * 32 + ct * 16;
+                wmma::fill_fragment(fo, 0.f);
+#pragma unroll
+                for (int ks = 0; ks < AP_NPT_1KV; ++ks) {
+                    wmma::load_matrix_sync(fv, kv + ks * 16 * AP_LD_1KV + d0, AP_LD_1KV);
+                    wmma::mma_sync(fo, fp[ks], fv, fo);
+                }
+                wmma::store_matrix_sync(st + d0, fo, AP_LDF_1KV, wmma::mem_row_major);
+            }
+        }
+        __syncthreads();
+        const float sc = ssc[orow];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) o[j] = fmaf(o[j], sc, st[orow * AP_LDF_1KV + ocol + 16 * j]);
+    }
+    __syncthreads();
+    if (orow < ATT_OWN_PF1KV) {
+        const float inv_z = 1.0f / sz[orow];
+        const float* gate = qg + ((size_t) t * ATT_OWN_PF1KV + orow) * 2 * HD + HD;
+        float* dst = out + ((size_t) t * ATT_OWN_PF1KV + orow) * HD;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int d = ocol + 16 * j;
+            dst[d] = (o[j] * inv_z) * pf_sigm(gate[d]);
+        }
+    }
+}
+#endif
+
+void kv_append_1kv(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int T, const int* pos0, cudaStream_t s) {
+#if !FNX_27B && FNX_NCARD == 2
+    k_kv_append_1kv<<<dim3(1, T), HD, 0, s>>>(k, v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, pos0);
+    ckc(cudaGetLastError(), "kv_append_1kv");
+#else
+    (void) k; (void) v; (void) kc; (void) vc; (void) g; (void) T; (void) pos0; (void) s;
+    throw std::runtime_error("kv_append_1kv: only valid on NCARD == 2");
+#endif
+}
+
+void attn_prompt_local_1kv(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
+                           const int* n_cells, int r0, int T, float* out, cudaStream_t s) {
+#if !FNX_27B && FNX_NCARD == 2
+    if (T == 0) return;
+    k_pf_attn_1kv<<<dim3(T, 1), AP_THREADS_1KV, AP_SMEM_1KV, s>>>(
+        qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells, r0, qsa_maxsel(), out);
+    ckc(cudaGetLastError(), "attn_prompt_local_1kv");
+#else
+    (void) qg; (void) kc; (void) vc; (void) g; (void) pos0; (void) cells; (void) n_cells; (void) r0; (void) T; (void) out; (void) s;
+    throw std::runtime_error("attn_prompt_local_1kv: only valid on NCARD == 2");
+#endif
 }
 
 // ---------------------------------------------------------------- conversions
@@ -895,12 +1124,13 @@ void Engine::prefill_alloc() {
             p->shh = a.take<__half>((size_t) pf_c_ * ffs);
             p->h16 = a.take<uint16_t>((size_t) pf_c_ * TOPK * ffs);
         };
-        const bool hshard = qsa_hshard();
+        const bool hshard = qsa_hshard_eff();
         const int nq_run = hshard ? w.nq : NQH;
+        const int nkv_run = qsa_kv_hshard() ? w.nkv : NKVH;
         auto attn_set = [&](Arena& a) {
             p->qg = a.take<float>((size_t) pf_c_ * nq_run * 2 * HD);
-            p->k = a.take<float>((size_t) pf_c_ * NKVH * HD);
-            p->v = a.take<float>((size_t) pf_c_ * NKVH * HD);
+            p->k = a.take<float>((size_t) pf_c_ * nkv_run * HD);
+            p->v = a.take<float>((size_t) pf_c_ * nkv_run * HD);
             p->att = a.take<float>((size_t) pf_c_ * w.nq * HD);
             p->yidx = a.take<float>((size_t) pf_c_ * qsa_rows());
             p->qidx = a.take<float>((size_t) pf_c_ * 512);
@@ -1316,10 +1546,12 @@ void Engine::prefill_draft(int C, int set) {
             }
             qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
         }
-        pf_dense(p, L.wk.s, NKVH * HD, N, p.mixed, C, p.k, NKVH * HD, s);
-        pf_dense(p, L.wv.s, NKVH * HD, N, p.mixed, C, p.v, NKVH * HD, s);
-        attn_prep(nullptr, p.k, L.q_norm, L.k_norm, 0, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
-        kv_append(p.k, p.v, b.mtp_kc, b.mtp_vc, b.pg, b.att_ring.card, C, p.ctl, s);
+        const int nkv_run = qsa_kv_hshard() ? m_.cards[c].nkv : NKVH;
+        pf_dense(p, L.wk.s, nkv_run * HD, N, p.mixed, C, p.k, nkv_run * HD, s);
+        pf_dense(p, L.wv.s, nkv_run * HD, N, p.mixed, C, p.v, nkv_run * HD, s);
+        attn_prep(nullptr, p.k, L.q_norm, L.k_norm, 0, nkv_run, p.ctl, C, eps, rope_of(b.mrope), s);
+        if (qsa_kv_hshard()) kv_append_1kv(p.k, p.v, b.mtp_kc, b.mtp_vc, b.pg, C, p.ctl, s);
+        else kv_append(p.k, p.v, b.mtp_kc, b.mtp_vc, b.pg, b.att_ring.card, C, p.ctl, s);
         ckc(cudaGetLastError(), "draft layer (prompt)");
     }
 }
@@ -1400,14 +1632,19 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
 }
 
 #if FNX_DF2
-// DFlash2: rows [row, row + n) of a chunk (absolute position pos_first for the first) on card b: R's streams with the pending FFN write folded in, their mean, into
-// the lane's host ring slots (position % kRing; a run that wraps is two launches)
+// DFlash2: rows [row, row + n) of a chunk (absolute position pos_first for the first) on card b into the lane's host ring slots
+// (position % kRing; a run that wraps is two launches). When bo == nullptr (`block-input` style), R points to post-HC `mixed` [C][N];
+// otherwise (`output` style), R holds the 4 HC streams with the pending FFN write (bo, inj) folded in.
 void Engine::df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj) {
     Df2Lane& L = df2_lane_[(size_t) cur_];
     constexpr int64_t rowf = (int64_t) df2::kTaps * N;
+    const bool block_in = (bo == nullptr);
     for (int done = 0; done < n;) {
         const int pos = pos_first + done, at = pos % df2::kRing, k = std::min(n - done, df2::kRing - at);
-        df2::Bridge::tap(R + (size_t) (row + done) * D, bo + (size_t) (row + done) * N, inj + (size_t) (row + done) * HC, k, slot, L.ring + (size_t) at * rowf, rowf, N, b.st);
+        if (block_in)
+            df2::Bridge::tap_rows(R + (size_t) (row + done) * N, k, slot, L.ring + (size_t) at * rowf, rowf, N, b.st);
+        else
+            df2::Bridge::tap(R + (size_t) (row + done) * D, bo + (size_t) (row + done) * N, inj + (size_t) (row + done) * HC, k, slot, L.ring + (size_t) at * rowf, rowf, N, b.st);
         done += k;
     }
 }
@@ -1519,8 +1756,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     wg(rs_qkvz, N, p.qkvz, rs_qkvz);
                     wg(N, w.nv() * HS, p.bo_a, N);
                     const int nq_run = b.pg.hshard ? w.nq : NQH;
+                    const int nkv_run = qsa_kv_hshard() ? w.nkv : NKVH;
                     wg(nq_run * 2 * HD, N, p.qg, nq_run * 2 * HD);
-                    wg(NKVH * HD, N, p.k, NKVH * HD);
+                    wg(nkv_run * HD, N, p.k, nkv_run * HD);
                     wg(N, w.nq * HD, p.bo_a, N);
                     wg(2 * ffs, N, p.shg, 2 * ffs);
                     wg(N, ffs, p.bo_f, N);
@@ -1693,7 +1931,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 #if FNX_DF2
         // DFlash2: layer l - 1's completed output (its FFN half's sum folded into R as the next read would) is the tap of the rows of the last kRing positions of
         // this read. Before this layer's reads fold the sum into R; in the split read (HCSPLIT) a card holds the sums of its own rows only and taps those
-        if (df2_ && l > 0 && df2_slot_[(size_t) (l - 1)] >= 0) {
+        if (df2_ && !df2_->block_input_tap() && l > 0 && df2_slot_[(size_t) (l - 1)] >= 0) {
             const int slot = df2_slot_[(size_t) (l - 1)];
             for (int j2 = 0; j2 < nk; ++j2) {
                 use(j2);
@@ -1745,6 +1983,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (!sa)
                     pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed,
                                p.inj_a, C, s);
+#if FNX_DF2
+                if (c == 0 && df2_ && df2_->block_input_tap() && df2_slot_[(size_t) l] >= 0) {
+                    const int lo = std::max(0, df2_seg_end_ - df2::kRing - pos0[(size_t) j]);
+                    if (lo < C) df2_prompt_tap(df2_slot_[(size_t) l], pos0[(size_t) j] + lo, lo, C - lo, b, p.mixed, nullptr, nullptr);
+                }
+#endif
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
@@ -1756,11 +2000,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
                     const int nq_run = b.pg.hshard ? w.nq : NQH;
+                    const int nkv_run = qsa_kv_hshard() ? w.nkv : NKVH;
                     pf_dense(p, L.wq.s, nq_run * 2 * HD, N, p.mixed, C, p.qg, nq_run * 2 * HD, s);
-                    pf_dense_xh(p, L.wk.s, NKVH * HD, N, C, p.k, NKVH * HD, s);
-                    pf_dense_xh(p, L.wv.s, NKVH * HD, N, C, p.v, NKVH * HD, s);
-                    attn_prep(p.qg, p.k, L.q_norm, L.k_norm, nq_run, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
-                    kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
+                    pf_dense_xh(p, L.wk.s, nkv_run * HD, N, C, p.k, nkv_run * HD, s);
+                    pf_dense_xh(p, L.wv.s, nkv_run * HD, N, C, p.v, nkv_run * HD, s);
+                    attn_prep(p.qg, p.k, L.q_norm, L.k_norm, nq_run, nkv_run, p.ctl, C, eps, rope_of(b.mrope), s);
+                    if (qsa_kv_hshard()) kv_append_1kv(p.k, p.v, b.kc[l], b.vc[l], b.pg, C, p.ctl, s);
+                    else kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
                     // the indexer: bf16 projections as f32 (llama.cpp's choice past 8 rows on a V100)
                     k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
                     k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
@@ -1775,16 +2021,21 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
                                    p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
                         if (!p.attn_dec) continue;
-                        attn(p.qg + (size_t) r0 * nq_run * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
-                             (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
-                             p.ncells + r0);
+                        if (qsa_kv_hshard())
+                            attn_1kv(p.qg + (size_t) r0 * nq_run * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD,
+                                     gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(), p.ncells + r0);
+                        else
+                            attn(p.qg + (size_t) r0 * nq_run * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
+                                 (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
+                                 p.ncells + r0);
                     }
                     if (!p.attn_dec && p.overlap && !b.pg.hshard) {
                         pf_attn_start(p, b, b.kc[l], b.vc[l], c, C, j & 1, s);   // merged by finish_att
                         p.att_pend = j, p.att_pend_rows = C;
                     } else {
                         if (!p.attn_dec) {
-                            if (b.pg.hshard) attn_prompt_local(p.qg, b.kc[l], b.vc[l], b.pg, p.ctl, p.cells, p.ncells, c, C, 0, C, p.att, s);
+                            if (qsa_kv_hshard()) attn_prompt_local_1kv(p.qg, b.kc[l], b.vc[l], b.pg, p.ctl, p.cells, p.ncells, 0, C, p.att, s);
+                            else if (b.pg.hshard) attn_prompt_local(p.qg, b.kc[l], b.vc[l], b.pg, p.ctl, p.cells, p.ncells, c, C, 0, C, p.att, s);
                             else pf_attention(p, b, b.kc[l], b.vc[l], c, C, s);
                         }
                         pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s);
