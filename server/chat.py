@@ -286,7 +286,14 @@ def _load_hf_tokenizer_json(tj_path: Path, *, cfg_dir: Path | None = None, arch:
         model_kind, pre = "gemma4", "gemma4"
     else:
         model_kind = "gpt2"
-        pre = "deepseek-v3" if low_arch.startswith("deepseek") else "qwen35"
+        if low_arch.startswith("deepseek"):
+            pre = "deepseek-v3"
+        elif low_arch.startswith("minicpm5"):
+            pre = "minicpm5"
+        elif low_arch.startswith("inkling") or "<|message_model|>" in token_to_id:
+            pre = "inkling2"
+        else:
+            pre = "qwen35"
     ignore_merges = model_obj.get("ignore_merges") if isinstance(model_obj.get("ignore_merges"), bool) else None
     special_ids, add_bos = _build_hf_special_ids(token_to_id, cfg_dir)
     return Tokenizer(
@@ -318,7 +325,16 @@ def _load_hf_vocab_dir(d: Path, *, arch: str = "") -> Tokenizer | None:
     low_arch = (arch or "").lower()
     is_gemma4 = low_arch.startswith("gemma4") or "<turn|>" in token_to_id
     model_kind = "gemma4" if is_gemma4 else "gpt2"
-    pre = "gemma4" if is_gemma4 else ("deepseek-v3" if low_arch.startswith("deepseek") else "qwen35")
+    if is_gemma4:
+        pre = "gemma4"
+    elif low_arch.startswith("deepseek"):
+        pre = "deepseek-v3"
+    elif low_arch.startswith("minicpm5"):
+        pre = "minicpm5"
+    elif low_arch.startswith("inkling") or "<|message_model|>" in token_to_id:
+        pre = "inkling2"
+    else:
+        pre = "qwen35"
     special_ids, add_bos = _build_hf_special_ids(token_to_id, d)
     return Tokenizer(
         tokens, merges, token_types=types, pre=pre, special_ids=special_ids,

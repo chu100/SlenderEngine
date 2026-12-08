@@ -78,6 +78,14 @@ DEEPSEEK3_PATTERNS = (
 )
 
 
+# MiniCPM5: the two Split regexes of the model's own tokenizer.json, applied in order like DeepSeek's: digits are cut into
+# runs of 1..3 first.  (Read with the QWEN35 pattern every digit stood alone, and "17" reached the model as "1", "7".)
+MINICPM5_PATTERNS = (
+    r"\p{N}{1,3}",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+)
+
+
 # Gemma 4 (llama.cpp LLAMA_VOCAB_PRE_TYPE_GEMMA4): SPM-style BPE on raw UTF-8 with space -> U+2581 ('▁')
 # and <0xXX> byte fallback; only splits on newline runs so BPE merges run across whole lines.
 GEMMA4_PATTERN = r"[^\n]+|[\n]+"
@@ -148,8 +156,8 @@ class Tokenizer:
         if self.model == "gemma4" or str(pre) == "gemma4":
             self._re = regex.compile(GEMMA4_PATTERN)
             self._split = self._re.findall
-        elif str(pre).startswith("deepseek"):
-            seq = [regex.compile(x) for x in DEEPSEEK3_PATTERNS]
+        elif str(pre).startswith(("deepseek", "minicpm5")):
+            seq = [regex.compile(x) for x in (MINICPM5_PATTERNS if str(pre).startswith("minicpm5") else DEEPSEEK3_PATTERNS)]
             self._split = lambda text: _sequence_findall(seq, text)
         else:
             self._re = regex.compile(INKLING2_PATTERN if str(pre).startswith("inkling") else QWEN35_PATTERN)
@@ -614,6 +622,9 @@ def extract(gguf_path, out_dir) -> dict:
         }
         if str(tk.pre).startswith("inkling"):
             cfg.update(pre_pattern=INKLING2_PATTERN, pre_pattern_source="Inkling 2's tokenizer.json (pre_tokenizer Split)")
+        if str(tk.pre).startswith("minicpm5"):
+            cfg.update(pre_pattern=list(MINICPM5_PATTERNS),
+                       pre_pattern_source="MiniCPM5's tokenizer.json (pre_tokenizer Sequence of two Splits)")
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     if tk.model == "gemma4":
         # Gemma 4 merges contain literal newlines (e.g. '\n\n \n'): store losslessly in merges.json, and keep
