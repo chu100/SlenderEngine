@@ -1,7 +1,9 @@
 ﻿# Which Model? (Legacy Upstream Strata Catalog Reference)
 
 > [!IMPORTANT]
-> **SlenderEngine supports 5 model families (+ Qwen3.8-Flash-Next)** — including **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, **Qwen3.6-35B-A3B**, **Inkling-2-Mini**, and **MiniCPM5-15B-A2.5B** — with zero-config setup (`python3 tools/slender_setup.py`), async Web UI / API serving (`python -m server -m <model.gguf> --port 8080`), and in-process `libstrata_vision` (0 MiB VRAM at rest).
+> **SlenderEngine supports 5 model families (+ Qwen3.8-Flash-Next)** — including **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, **Qwen3.6-35B-A3B**, **Inkling-2-Mini**, and **MiniCPM5-15B-A2.5B** — with zero-config setup (`python3 tools/slender_setup.py`), async Web UI / API serving (`python -m server -m <model.gguf> --port 8080`), unified single-binary multi-GPU TP (`--tp 2/4/auto`, Linux & Windows), native **`--kv nvfp4`** (`-45%` KV VRAM vs `int8`), and in-process `libstrata_vision` (0 MiB VRAM at rest).
+> - **Standard mixed `gate != up` GGUFs:** Standard `llama.cpp` mixed-quant GGUFs (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `IQ3_M`, including `nokeepai/Qwen4-35B-A3B-Unbound-GGUF`) now work out of the box on both single-GPU (`python3 tools/iq_pack.py --gguf <file> --out <dir> --compat-bf16`, preserving 100% zero-copy GGUF expert streaming) and multi-GPU TP (`--tp 2/4/auto`).
+> - **Compact GPU PLE `Q5_0` + Direct I/O & Gemma 4 Speed Pack:** GPU-side compact PLE dequantization covers `IQ4_NL`, `Q8_0`, and `Q5_0` across both Direct I/O (`--ple-io direct`) and `mmap`; Gemma 4 26B-A4B enables `--mtp-q4` (`SLENDER_G4_MTP_Q4` auto-ON on `<= 16 GiB`, `-47.1%` MTP VRAM), `NQ=4` shared-KV global attention, and `ADAPT_FETCH=2` 3-way decode overlap.
 > - **Current model catalog & CLI flags:** See **[MODELS_QUICKREF.md](MODELS_QUICKREF.md)** and **[README.md](../README.md#supported-models)**.
 > - **Web UI & OpenAI / Anthropic / Codex serving:** See **[SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)**.
 > - **Current verified benchmarks:** See **[BENCHMARKS.md](BENCHMARKS.md)**.

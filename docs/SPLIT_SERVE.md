@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > **Retired in SlenderEngine:** The legacy upstream `--split-serve` prefill/decode hand-over router (from the retired `serve/` server) was removed when SlenderEngine moved to `python -m server`.
 >
-> **For mismatched multi-GPU setups** (e.g. `RTX 5060 Ti 16 GB + RTX 3060 12 GB`, `RTX 3060 Ti 8 GB + RTX 4060 8 GB`, or `V100 + 2× P100`), use SlenderEngine's native **`--tp auto`** / **`--tp-weights`** Weighted Asymmetric TP and **Smart Asymmetric Layer-Split** instead — see **[MULTI_GPU.md](MULTI_GPU.md#mismatched-gpus---tp-auto--multi-gpu-lora)** and **[SPLIT_ENGINE.md](SPLIT_ENGINE.md)**.
+> **For mismatched multi-GPU setups on Linux or Windows** (e.g. `RTX 5060 Ti 16 GB + RTX 3060 12 GB`, `RTX 3060 Ti 8 GB + RTX 4060 8 GB`, or `V100 + 2× P100`), use SlenderEngine's native **`--tp auto`** / **`--tp 2`** / **`--tp 4`** / **`--tp-weights`** Weighted Asymmetric TP (embedded directly into the single unified `slenderengine` / `slenderengine.exe` binary on both Linux and Windows MSVC + WDDM) and **Smart Asymmetric Layer-Split** instead — see **[MULTI_GPU.md](MULTI_GPU.md#mismatched-gpus---tp-auto---kv-nvfp4--multi-gpu-lora)** and **[SPLIT_ENGINE.md](SPLIT_ENGINE.md)**.
 
 The historical upstream Strata design notes below are preserved only as engineering context.
 

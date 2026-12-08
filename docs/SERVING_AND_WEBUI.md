@@ -22,7 +22,9 @@ slenderengine --serve --model <model.gguf> --draft <dflash2.pack> --max-context 
 - **Zero-config GGUF & native `safetensors` directory loading:** Pass `-m <model.gguf>` **or** a HuggingFace `safetensors` checkpoint directory (such as `Inkling-2-Mini`) directly to `python -m server`. For GGUFs, the server reads the tokenizer and Jinja chat template straight from the file and auto-discovers sibling `pack*` directories and `*mmproj*.gguf` vision projectors. For `safetensors` directories, the server peeks `config.json` (`arch`, `context_length`, `block_count`), loads `tokenizer.json` / `vocab.json` directly (never invoking the GGUF reader on a directory), and activates the built-in **Inkling-2-Mini** streaming & non-streaming control-tag parser (`<|message_model|>`, `<|content_thinking|>`, `<|content_text|>`, `<|content_tool_call|>`, `<|end_message|>`).
 - **In-process Vision everywhere on CUDA (`libstrata_vision`, 0 MiB VRAM at rest):** Works out of the box over `MediaManager` (`server/media.py`) + `GENI`/`BGENI` with no separate `strata-vision` executable or 2 GiB VRAM reserve. Pass `--mmproj <path>` to pick a specific projector or `--no-mmproj` to suppress sibling auto-discovery. See [VISION.md](VISION.md).
 - **Stacked LoRAs (`--lora`, single-GPU & Multi-GPU TP2/TP4):** Pass `--lora <file.gguf>[:scale]` (repeatable) to stack dense and 3D MoE GGUF LoRAs with `0.00 ms` overhead when unused — including zero-extra-communication TP-sharded LoRA across `--tp 2` and `--tp 4` (exact TP1=TP2=TP4 parity, works with DFlash2).
-- **Multi-GPU Tensor Parallel & Mismatched GPUs (`--tp` / `--tp-weights`):** Pass `--tp 2`, `--tp 3`, or `--tp 4` to launch the split engine (`slenderengine-split-qwen4-{2,4}` / `slenderengine-split-{2,3,4}`, legacy `strata-split-*` aliases) automatically with sFNX wire-key filtering, or pass `--tp auto` (with optional `--tp-weights auto` or `56,44`) on CLI or in a preset / `/v1/engine/load` payload to let `slenderengine --tp auto` route mismatched GPUs between Weighted Asymmetric TP and Smart Asymmetric Layer-Split.
+- **Multi-GPU Tensor Parallel & Mismatched GPUs (`--tp` / `--tp-weights`, Linux & Windows):** Multi-GPU TP2/TP4 is embedded directly into the single unified `slenderengine` / `slenderengine.exe` binary (`server/presets.py` invokes `slenderengine --serve --tp N` in-process, falling back to legacy standalone `slenderengine-split-*` only if the unified binary is absent). Pass `--tp 2`, `--tp 4`, or `--tp auto` (with optional `--tp-weights auto` or `56,44`) on CLI or in a preset / `/v1/engine/load` payload to run Weighted Asymmetric TP or Smart Asymmetric Layer-Split on both Linux and Windows MSVC + WDDM.
+- **Native `--kv nvfp4` (alias `fp4`):** Select `nvfp4` via `--kv nvfp4` or in the Web UI KV selector (`-45%` KV VRAM vs `int8`, better KL than `int8` on Qwen4-35B-A3B, zero Hadamard rotation, works across single-GPU CUDA/HIP, multi-GPU TP2/TP4, and RAM/SSD `--park` snapshots).
+- **Startup & logging behavior:** `SLENDER_BG_COMPLEMENT=0` is the default so resident expert staging completes synchronously before `READY` (opt-in `SLENDER_BG_COMPLEMENT=1` for background complement staging). The server forwards post-`READY` engine stderr lines while warming and on resident complement / `WARNING` lines so background activity and memory warnings remain visible.
 - **Environment variables:** Run `slenderengine --help-env` to inspect canonical `SLENDER_*` variables (`STRATA_*` aliases remain accepted). Set `SLENDER_COALESCE_PREFILL` (default `4`; `0`/`1` disables) to control BCO/BCOK single-pass multi-prompt coalesced prefill when `--batch > 1`.
 
 ---
@@ -30,11 +32,11 @@ slenderengine --serve --model <model.gguf> --draft <dflash2.pack> --max-context 
 ## Quick Launch Examples
 
 ```bash
-# 1. Direct single-GPU launch (Web UI + OpenAI / Anthropic / Codex APIs on http://127.0.0.1:8080)
+# 1. Direct single-GPU launch (Web UI + OpenAI / Anthropic / Codex APIs on http://127.0.0.1:8080; --kv nvfp4 saves 45% KV VRAM)
 python -m server \
   -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
   --draft pack/qwen4-dflash2-q4_0.pack \
-  --max-context 262144 --kv int8 --port 8080
+  --max-context 262144 --kv nvfp4 --port 8080
 
 # 2. Launch with Model Switcher directory discovery (load/switch models from the Web UI at any time)
 python -m server --model-dir models/ --port 8080
@@ -93,7 +95,7 @@ All engine pass-through flags below are accepted both on the `python -m server` 
 | `--preset ID` | *(none)* | Initial preset ID to activate from `--presets-file` on startup. |
 | `--presets-file PATH` | `~/.config/slenderengine/presets.json` | JSON store for saved presets (`PresetStore`). |
 | `--model-dir DIR` | *(none, repeatable)* | Directories scanned by `/v1/models/discover` and the Web UI Model Switcher. |
-| `--bin-dir DIR` | auto (`build/`, `bin/`, `PATH`) | Directory containing `slenderengine` / `slenderengine-split-*` binaries. |
+| `--bin-dir DIR` | auto (`build/`, `bin/`, `PATH`) | Directory containing `slenderengine` / `slenderengine.exe` (and optional legacy `slenderengine-split-*` binaries). |
 | `--web-dir DIR` | `web/` | Directory of static Web UI assets mounted at `/`. |
 | `--api-key KEY` | *(off)* | Require `Authorization: Bearer <KEY>` or `x-api-key: <KEY>` on all `/v1/*` routes. |
 | `--allow-remote-images` | off | Allow fetching `http(s)://` image URLs (with SSRF protection; `data:` base64 and local uploads always work). |
@@ -103,7 +105,7 @@ All engine pass-through flags below are accepted both on the `python -m server` 
 | `--ple PATH` | *(none)* | Separate PLE / engram GGUF (`--ple-gguf`). |
 | `--ple-io MODE` | engine auto | PLE / engram I/O mode (`direct`, `mmap`, `ram`). |
 | `--max-context N` | engine auto | Maximum context length passed as `--max-context`. |
-| `--kv FMT` | engine auto | KV cache format (`int8`, `q8_0`, `fp16`, `q4_0`, `k8v4`, etc.). |
+| `--kv FMT` | engine auto | KV cache format (`nvfp4`/`fp4`, `int8`, `q8_0`, `fp16`, `q4_0`, `k8v4`, etc.). `nvfp4` cuts KV VRAM `-45%` vs `int8` across single-GPU, TP2/TP4, `--park` snapshots, and Web UI. |
 | `--kv-resident N` | engine auto | GPU-resident KV token window (`--kv-resident`). |
 | `--inkling-kv FMT` | engine auto | Inkling-2-Mini KV format (`q8_0`, `q4_0`, `f32`). |
 | `--mtp PATH\|N` | *(none)* | MTP draft layer path (Qwen4 shard 1 / Gemma 4 assistant GGUF) or depth (`--mtp`). |
@@ -118,13 +120,13 @@ All engine pass-through flags below are accepted both on the `python -m server` 
 | `--batch N` | `1` | Simultaneous continuous-batching slots (`--batch`; coalesces up to `SLENDER_COALESCE_PREFILL`, default `4`, prompts via BCO/BCOK). |
 | `--batch-mtp` | off | Enable per-slot MTP speculative decoding in `--batch` mode. |
 | `--gpu LIST` | engine auto | GPU indices (`0`, `0,1`, `0,1,2,3`). |
-| `--tp [1\|2\|3\|4\|auto]` | `1` | Tensor-parallel card count (`2`, `3`, or `4` launches `slenderengine-split-*`; `auto` invokes `slenderengine --tp auto` for automatic Weighted Asymmetric TP vs Smart Asymmetric Layer-Split routing). |
+| `--tp [1\|2\|3\|4\|auto]` | `1` | Tensor-parallel card count (`2` or `4` dispatches in-process inside unified `slenderengine` / `slenderengine.exe` on Linux & Windows; `auto` runs `slenderengine --tp auto` for automatic Weighted Asymmetric TP vs Smart Asymmetric Layer-Split routing; `3` uses Flash-Next TP3). |
 | `--tp-weights SPEC` | `auto` | Per-card TP sharding weights for mismatched GPUs (`auto` or `w0,w1,...`, e.g. `56,44`; overrides `SLENDER_TP_WEIGHTS`). |
 | `--resident-experts` | off | Pin non-GPU experts in **host RAM** (avoids SSD spill; respects `--ram-keep-gib`). |
 | `--ram-keep-gib N` | engine auto | Minimum host RAM headroom (GiB) kept free by `--resident-experts` (`--ram-keep-gib`). |
 | `--expert-cache SIZE` | engine auto | GPU VRAM expert cache sizing (`auto` or slot count passed as `--expert-cache`). |
 | `--expert-profile PATH` | engine auto | Expert routing profile (`STRP` `.bin`, e.g. `data/expert-profile-qwen4-40x256.bin`). |
-| `--park MODE` | `ram` | Conversation parking mode: `ram` (in-engine RAM cache), `ssd` (wear-protected disk `.ses` snapshots via `SAVE`/`RESTORE` on chat switch, clean unload/shutdown, and every `--park-save-stride` new tokens; passes `--conversation-cache-mib 0` so RAM stays free for `--resident-experts`), `both` (RAM + SSD persistence across restarts), or `off` (`--conversation-cache-mib 0 --prompt-cache 0`). |
+| `--park MODE` | `ram` | Conversation parking mode: `ram` (in-engine RAM cache), `ssd` (wear-protected disk `.ses` snapshots via `SAVE`/`RESTORE` on chat switch, clean unload/shutdown, and every `--park-save-stride` new tokens; works with `--kv nvfp4` and passes `--conversation-cache-mib 0` so RAM stays free for `--resident-experts`), `both` (RAM + SSD persistence across restarts), or `off` (`--conversation-cache-mib 0`, preserving `--prompt-cache`). |
 | `--park-dir DIR` | `~/.cache/slenderengine/park` | Directory storing SSD `.ses` snapshots and atomic `index.json`. |
 | `--park-max-gb N` | `20.0` | Disk budget in GiB for SSD snapshots (LRU eviction when exceeded). |
 | `--park-min-tokens N` | `2048` | Minimum conversation length (tokens) required before parking to SSD. |
@@ -132,7 +134,7 @@ All engine pass-through flags below are accepted both on the `python -m server` 
 | `--conversation-cache-mib N` | engine auto | In-engine RAM conversation cache budget in MiB (`0` disables RAM parking; forwarded to single-GPU and split engines). |
 | `--conversation-cache-slots N` | engine auto (`4`) | Max in-engine RAM parked conversation slots (single-GPU). |
 | `--prompt-cache N` | engine auto (`6`) | In-engine prompt checkpoint count (`0` disables prompt caching; single-GPU). |
-| `--extra-arg ARG` | *(none, repeatable)* | Pass arbitrary additional engine flags straight through to `slenderengine` / `slenderengine-split-*` (e.g. `--extra-arg "--mtp-q4" --extra-arg "head"`). |
+| `--extra-arg ARG` | *(none, repeatable)* | Pass arbitrary additional engine flags straight through to `slenderengine` (e.g. `--extra-arg "--mtp-q4" --extra-arg "head"`). |
 
 ---
 

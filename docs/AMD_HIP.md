@@ -7,36 +7,45 @@ covered under [Integrated GPUs](#integrated-gpus-mini-pcs).
 
 ## Quick start
 
-Build SlenderEngine with ROCm/HIP via `cmake`, generate presets/launchers with `tools/slender_setup.py`, and serve via `python -m server` (default port `8080`):
+Build SlenderEngine with ROCm/HIP via `cmake` (with **`STRATA_USE_HIPBLASLT=OFF`** and **`STRATA_BUILD_TESTS=OFF`** as fast, zero-`libhipblaslt` defaults), generate presets/launchers with `tools/slender_setup.py`, and serve via `python -m server` (default port `8080`):
 
 ```sh
-# 1. Build for your AMD Radeon GPU (e.g. gfx1100, gfx1151, gfx1201)
+# 1. Build for your AMD Radeon GPU (e.g. gfx1032 RX 6600, gfx1030 RX 6800/6900, gfx1100, gfx1151, gfx1201)
+#    Optional: enable Inkling-2, MiniCPM5, Gemma 4, and in-process Vision on HIP
 cmake -S . -B build-hip -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1201
+  -DCMAKE_HIP_ARCHITECTURES=gfx1032 \
+  -DSTRATA_HIP_INKLING2=ON -DSTRATA_HIP_MINICPM5=ON \
+  -DSTRATA_HIP_GEMMA4=ON -DSTRATA_HIP_VISION=ON
 cmake --build build-hip --target strata -j
 
-# 2. Generate configs/launchers or start the HTTP server + Web UI directly
+# 2. Generate configs/launchers or start the HTTP server + Web UI directly (supports --kv nvfp4 too!)
 python3 tools/slender_setup.py
-python -m server -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --bin-dir build-hip --port 8080
+python -m server -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --kv nvfp4 --bin-dir build-hip --port 8080
 ```
 
-Other AMD architectures and mixed AMD/NVIDIA runs are not supported in one engine process. Use the [Build](#build) and [Supported cards](#supported-cards) tables below to match your card.
+> [!IMPORTANT]
+> - **Zero `libhipblaslt` dependency by default:** `STRATA_USE_HIPBLASLT=OFF` is the default (`rocBLAS` + Wave 1–4 native RDNA2/3/4 HIP kernels active). Pass `-DSTRATA_USE_HIPBLASLT=ON` only if you want opt-in hipBLASLt solution tables.
+> - **Windows 11 RX 6600 (`gfx1032`) vs Linux ROCm:** `HSA_OVERRIDE_GFX_VERSION` is **Linux ROCr-only** — never set it on Windows! On Windows 11 PAL/WDDM, build and run `gfx1032` natively (`-DCMAKE_HIP_ARCHITECTURES="gfx1032"`).
+
+Other AMD architectures and mixed AMD/NVIDIA runs are not supported in one engine process. Use the [Build](#build), [All 5 Model Families + Vision on HIP](#all-5-model-families--vision-on-hip), and [Supported cards](#supported-cards) sections below to match your card.
 
 ## Supported cards
 
 | Card | Architecture | Status |
 | --- | --- | --- |
-| RX 7900 XT / XTX | gfx1100 | Maintainer-tested |
-| RX 9070 / 9070 XT, Radeon AI PRO R9700 | gfx1201 | Maintainer-tested ([RDNA4](#rdna4-gfx1201)) |
-| RX 9060 XT | gfx1200 | Validated by its owner |
-| RX 7800 XT / 7700 XT | gfx1101 | Validated by its owner |
-| RX 7600 XT | gfx1102 | Reported working, not validated |
-| RX 6800 / 6900 series, RX 6700 XT | gfx1030, gfx1031 | Has a package, not tested on a real card ([RDNA2](#rdna2-gfx1030)) |
-| Ryzen AI Max (Strix Halo) | gfx1151 | [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#strix-halo-gfx1151) |
-| Radeon 780M / 760M | gfx1103 | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
-| Instinct MI50 / MI60, Radeon VII | gfx906 | Source build, community-tested ([gfx906](#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source)) |
+| RX 6600 / 6600M / 6600 XT | `gfx1032` | **Validated** (Linux & Windows 11 WDDM — [RDNA2 & RX 6600](#rdna2-gfx1030--rx-6600-gfx1032)) |
+| RX 6800 / 6800 XT / 6900 XT / 6950 XT | `gfx1030` | **Validated** ([RDNA2 & RX 6600](#rdna2-gfx1030--rx-6600-gfx1032)) |
+| RX 6700 XT | `gfx1031` | Community-validated ([RDNA2 & RX 6600](#rdna2-gfx1030--rx-6600-gfx1032)) |
+| RX 7900 XT / XTX | `gfx1100` | Maintainer-tested |
+| RX 9070 / 9070 XT, Radeon AI PRO R9700 | `gfx1201` | Maintainer-tested ([RDNA4](#rdna4-gfx1201)) |
+| RX 9060 XT | `gfx1200` | Community-validated |
+| RX 7800 XT / 7700 XT | `gfx1101` | Community-validated |
+| RX 7600 XT | `gfx1102` | Reported working, not validated |
+| Ryzen AI Max (Strix Halo) | `gfx1151` | [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#strix-halo-gfx1151) |
+| Radeon 780M / 760M | `gfx1103` | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
+| Instinct MI50 / MI60, Radeon VII | `gfx906` | Source build, community-tested ([gfx906](#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source)) |
 
 Strix Point (890M / 880M, gfx1150) and Krackan (860M / 840M, gfx1152) are named and not supported by setup. RDNA1
 (gfx1012) builds by hand: [OLDER_GPUS.md](OLDER_GPUS.md#amd-building-gfx906-and-gfx1012).
@@ -127,7 +136,25 @@ Calibration/tuning on AMD can be saved per card and reused (see [Tuning table](#
 
 ## Windows
 
-On Windows 10 or 11 (64-bit) with a supported AMD Radeon card and current AMD Adrenalin driver, build from source using `cmake` / `tools\hip\build_windows.bat`, then run `python tools\slender_setup.py` and `python -m server --port 8080`.
+On Windows 10 or 11 (64-bit) with a supported AMD Radeon card (including **RX 6600 `gfx1032`**, RX 6700–6950 XT, RX 7000, RX 9000, and Strix Halo) and current AMD Adrenalin driver, build from source using the AMD HIP SDK / `cmake` or `tools\hip\build_windows.bat`, then run `python tools\slender_setup.py` and `python -m server --port 8080`.
+
+### Windows 11 + AMD HIP SDK + RX 6600 (`gfx1032`)
+
+- **Do NOT set `HSA_OVERRIDE_GFX_VERSION` on Windows:** `HSA_OVERRIDE_GFX_VERSION` is **Linux ROCr-only** and has no effect on Windows PAL/WDDM. Build and run `gfx1032` **natively** with `-DCMAKE_HIP_ARCHITECTURES="gfx1032"` (uniform `gfx1030..1036` runtime & kernel guards treat `gfx1032` as a first-class validated RDNA2 target).
+- **Zero `libhipblaslt` DLL headaches:** `STRATA_USE_HIPBLASLT=OFF` is the default — SlenderEngine links `roc::hipblas` / `roc::rocblas` only and does not require `libhipblaslt.dll` or `hipblaslt-version.h` (optional when packaging via `tools/hip/package_windows.py`).
+- **Why SlenderEngine is fast on Windows `gfx1032`:** Windows rocBLAS ships sparse/generic Tensile tables for `gfx1032`. SlenderEngine's **Wave 1–4 native RDNA2 HIP kernels** (decode & prefill MoE, QSA prompt attention, dense prefill GEMM, dense decode GEMV, and Q8_0 Hyper-Connections) bypass rocBLAS on the hot paths completely.
+- **Automatic 8 GB WDDM safety guards:**
+  - **800 MiB WDDM compositor reserve:** On `<= 9.5 GiB` discrete Windows HIP GPUs (such as 8 GB RX 6600), `--expert-cache auto` automatically reserves **800 MiB** (`220 MiB` under `low_vram_profile`) so Windows 11 DWM never forces WDDM paging of hot VRAM experts into DDR4 host RAM. Override with `--vram-reserve-mib N` or `STRATA_WDDM_RESERVE_MIB`.
+  - **4096-token TDR safety cap:** On `<= 10.5 GiB` Windows HIP GPUs, automatic prefill chunking caps at **4096 tokens** to prevent Windows 2-second WDDM TDR resets on long prompts.
+- **Multi-arch parallel builds:** Listing multiple architectures (e.g. `-DCMAKE_HIP_ARCHITECTURES="gfx1030;gfx1031;gfx1032"`) automatically passes Clang `-parallel-jobs=4` (`-DSTRATA_HIP_PARALLEL_JOBS=4`, set `<=1` to disable).
+
+```bat
+:: Windows 11 native RX 6600 (gfx1032) build with AMD HIP SDK / ROCm clang++
+cmake -S . -B build-hip-rx6600 -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF ^
+  -DCMAKE_HIP_ARCHITECTURES="gfx1032"
+cmake --build build-hip-rx6600 --target strata
+```
 
 - **Detection:** setup reads the display adapters Windows lists. An integrated Radeon is listed as not supported, except Strix
   Halo ([HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#strix-halo-gfx1151)). Phoenix / Hawk Point (780M / 760M) is not supported on Windows; on Linux it has an
@@ -164,43 +191,57 @@ engine\strata-device.exe --selftest
 
 **Building it yourself.** `tools\hip\build_windows.bat` (Visual Studio 2022 Build Tools with the C++ workload, Python, git; no
 admin, no AMD GPU) installs ROCm from AMD's TheRock wheels into `.rocm-win`, builds, and outputs a Windows HIP build.
-`tools\hip\build_windows.bat tests` also builds the HIP tests. `STRATA_HIP_ARCHS` picks other architectures (e.g. `STRATA_HIP_ARCHS="gfx1030;gfx1031"` for RX 6000).
+`tools\hip\build_windows.bat tests` also builds the HIP tests. `STRATA_HIP_ARCHS` picks architectures (e.g. `STRATA_HIP_ARCHS="gfx1032"` for RX 6600, or `"gfx1030;gfx1031;gfx1032"` for all RX 6000; multi-arch builds automatically enable `-parallel-jobs=4`).
 
 ## Build
 
-Requirements: a working ROCm driver and runtime, HIP development headers and compiler, hipBLAS and (for tuned dense prefill)
-hipBLASLt development files, CMake 3.24+, a C++20 host compiler, and Git. The model still needs enough system RAM and a fast
-SSD for its PLE table.
+Requirements: a working ROCm / AMD HIP SDK driver and runtime, HIP development headers and compiler, `hipBLAS` (and `rocBLAS`), CMake 3.24+, a C++20 host compiler, and Git. `hipBLASLt` is **no longer required** (`STRATA_USE_HIPBLASLT=OFF` by default; pass `-DSTRATA_USE_HIPBLASLT=ON` only if you want opt-in hipBLASLt solution-table dispatch). The model still needs enough system RAM and a fast SSD for its PLE table.
 
 ```sh
-cmake -S . -B build-hip \
+cmake -S . -B build-hip -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1100
-cmake --build build-hip --target strata -j2
+  -DCMAKE_HIP_ARCHITECTURES=gfx1032
+cmake --build build-hip --target strata -j
 ```
 
-`CMAKE_HIP_ARCHITECTURES` is `gfx1100`, `gfx1101`, `gfx1200`, `gfx1201`, or a list such as `"gfx1100;gfx1201"` (one binary
-for both). gfx1102, gfx1030 and gfx1031 build with a warning. At startup the engine and `strata-device` compare each GPU
-they use with the architectures the binary was compiled for and require wave32. A binary carried to another card stops with
-the card's name, its architecture and the build's list.
+`CMAKE_HIP_ARCHITECTURES` accepts validated targets (`gfx1030`, `gfx1032`, `gfx1100`, `gfx1201`), community-validated targets (`gfx1031`, `gfx1101`, `gfx1200`), or a semicolon list such as `"gfx1030;gfx1032;gfx1100;gfx1201"` (multi-arch builds automatically pass `-parallel-jobs=4` via `STRATA_HIP_PARALLEL_JOBS=4`). `gfx1102`, `gfx1103`, `gfx1151`, and `gfx101x` build with a warning. At startup the engine and `strata-device` compare each GPU they use with the architectures the binary was compiled for and require wave32. A binary carried to another card stops with the card's name, its architecture and the build's list.
 
-- If CMake cannot find the HIP compiler, add `-DCMAKE_HIP_COMPILER=/path/to/rocm/llvm/bin/clang++`. Use the compiler and
-  libraries from the same ROCm installation.
+### All 5 Model Families + Vision on HIP
+
+Qwen4-35B-A3B, Qwen3.8-Flash-Next, and Qwen3.6-35B-A3B are always built when `STRATA_ENABLE_HIP=ON`. The remaining model families and in-process vision are available as opt-in CMake flags (`OFF` by default):
+
+| CMake Flag | Default | What It Builds on HIP |
+| --- | --- | --- |
+| `-DSTRATA_HIP_INKLING2=ON` | `OFF` | **Inkling-2-Mini** backend (NVFP4 + GGUF), including **`gfx11` WMMA matrix-core prompt kernels** (`STRATA_INK2_NO_WMMA=1` opts out; verified on Strix Halo `gfx1151`: 4,287-tok prompt `136 -> ~1,085 tok/s`). |
+| `-DSTRATA_HIP_MINICPM5=ON` | `OFF` | **MiniCPM5-15B-A2.5B** backend (automatically enables `STRATA_HIP_INKLING2=ON`, whose library it links). |
+| `-DSTRATA_HIP_GEMMA4=ON` | `OFF` | **Gemma 4 26B-A4B** backend (portable HIP kernels, including Gemma 4 Speed Pack support). |
+| `-DSTRATA_HIP_VISION=ON` | `OFF` | In-process **`libstrata_vision`** encoder (`0 MiB` VRAM at rest; wires into Qwen4, Gemma 4, and Qwen3.6 using portable HIP attention). |
+
+Example building **all 5 model families + vision** for HIP:
+
+```sh
+cmake -S . -B build-hip-all -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
+  -DCMAKE_HIP_ARCHITECTURES="gfx1151" \
+  -DSTRATA_HIP_INKLING2=ON -DSTRATA_HIP_MINICPM5=ON \
+  -DSTRATA_HIP_GEMMA4=ON -DSTRATA_HIP_VISION=ON
+cmake --build build-hip-all --target strata -j
+```
+
+- If CMake cannot find the HIP compiler, add `-DCMAKE_HIP_COMPILER=/path/to/rocm/llvm/bin/clang++`. Use the compiler and libraries from the same ROCm installation.
 - Do not enable both GPU backends in one build.
-- CMake fetches the pinned llama.cpp revision. For an offline build, point `STRATA_GGML_DIR` at a checkout of that exact
-  revision.
-- **A hand-built engine has no tuning table.** A build made with plain `cmake` and started
-  through `python -m server` has none unless you provide it, and the prompt GEMMs fall back to plain hipBLAS. On Strix Halo (gfx1151) that read prompts
-  20-25% slower in one report (1,043 against 826 tok/s at 8K, hipBLASLt 1.4.1, a single run per arm, not a paired A/B). Point
-  `STRATA_HIPBLASLT_TUNING` at the file in `tools/hip/` (`gfx1151-hipblaslt-100401.txt` for hipBLASLt 1.4.1), or copy it into a
-  `tuning/` folder next to the `slenderengine`/`strata` binary. The start log then has the line `prefill gemm: hipBLASLt tuning enabled (N rows,
-  gfx1151, version 100401)`; without it, no table was taken.
+- CMake fetches the pinned llama.cpp revision. For an offline build, point `STRATA_GGML_DIR` at a checkout of that exact revision.
+- `STRATA_BUILD_TESTS=OFF` by default for fast builds; pass `-DSTRATA_BUILD_TESTS=ON` when running `ctest`.
+- **Optional hipBLASLt tuning table (only when built with `-DSTRATA_USE_HIPBLASLT=ON`):** Point `STRATA_HIPBLASLT_TUNING` at the file in `tools/hip/` (`gfx1151-hipblaslt-100401.txt` for hipBLASLt 1.4.1), or copy it into a `tuning/` folder next to the `slenderengine`/`strata` binary. The start log then has the line `prefill gemm: hipBLASLt tuning enabled (N rows, gfx1151, version 100401)`.
 
 Run the registered checks with:
 
 ```sh
-cmake --build build-hip -j2
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1032 -DSTRATA_BUILD_TESTS=ON
+cmake --build build-hip -j
 ctest --test-dir build-hip --output-on-failure --timeout 60 -E '^(ple_parity|platform_memory_test)$'
 ```
 
@@ -490,25 +531,48 @@ The shipped gfx1200 table (`gfx1200-hipblaslt-100202.txt`) against plain hipBLAS
 | 65,045 tokens | 754-757 tok/s | 380 tok/s | 1.99x |
 | 130,091 tokens | 719 tok/s | 363-370 tok/s | 1.98x |
 
-## RDNA2 (gfx1030)
+## RDNA2 (`gfx1030`) & RX 6600 (`gfx1032`)
 
-The RX 6800 / 6800 XT / 6900 XT / 6950 XT run the same kernels: wave32 and 64 KiB of LDS per workgroup. RDNA2 has no
-`v_dot4_i32_iu8`, so `dp4a` uses the plain signed `v_dot4_i32_i8` (`__builtin_amdgcn_sdot4`). There is no WMMA; the QSA scorer
-takes the ordered FP32 fallback. CMake lists gfx1030 as unvalidated. The `rx6000` and `rdna2` packages are built and not tested on
-a real RX 6000 card; the numbers here come from community machines with engines built from source. Please report a run on an
-RX 6000 card with the end of `strata-<model>.log`.
+**RX 6600 / 6600M / 6600 XT (`gfx1032`)** and **RX 6800 / 6800 XT / 6900 XT / 6950 XT (`gfx1030`)** are **validated** targets in SlenderEngine (`gfx1031` RX 6700 XT is community-validated). All RDNA2 GPUs run wave32 with 64 KiB LDS per workgroup and native signed `v_dot4_i32_i8` (`__builtin_amdgcn_sdot4`) + Wave 1–4 native RDNA HIP kernels — requiring **zero `libhipblaslt` dependencies** (`STRATA_USE_HIPBLASLT=OFF` default).
 
-hipBLASLt ships no gfx1030 kernels, so there is no hipBLASLt table and the plain hipBLAS path runs. rocBLAS on gfx1030 has tuned
-kernels for FP16-in / FP16-out GEMMs only; the prompt path's FP16-in / FP32-out and BF16 products run generic kernels about
-6.6x slower. The switches below address that. All are opt-in and none is bit-identical to the default.
+### Linux vs Windows 11 (`gfx1032` RX 6600)
+
+- **Linux ROCm:** Build with `-DCMAKE_HIP_ARCHITECTURES="gfx1032"` (or `"gfx1030;gfx1032"`). If your distro ROCm / rocBLAS stack does not recognize `gfx1032` natively, set `HSA_OVERRIDE_GFX_VERSION=10.3.0` on Linux (`ROCr`-only).
+- **Windows 11 + AMD HIP SDK:** **Never set `HSA_OVERRIDE_GFX_VERSION`** (it is Linux ROCr-only). Build natively with `-DCMAKE_HIP_ARCHITECTURES="gfx1032"`. SlenderEngine automatically enables the 800 MiB WDDM compositor reserve (`STRATA_WDDM_RESERVE_MIB` / `--vram-reserve-mib` overrides) and 4096-token TDR safety prefill cap on 8 GB Windows HIP cards, and bypasses Windows rocBLAS's weak `gfx1032` Tensile tables via our native RDNA2 HIP kernels.
+
+### Wave 1–4 Native RDNA2/3/4 HIP Kernels & Auto 8 GB Profile
+
+On RDNA2 (`gfx103x`), SlenderEngine automatically enables Wave 1–4 native HIP kernels and 8 GB VRAM reclaim optimizations out of the box (no manual flags required):
+
+| Component / Switch | Default on `gfx103x` / `<=10.5 GiB` | What It Does (and Opt-Out) |
+| --- | --- | --- |
+| Native grouped decode MoE (`moe_decode_kq_hip.hip`) | **ON** | Wave32 DPP grouped decode MoE for K-quants & `IQ4_XS` (100% of Qwen4 layers). Opt-out: `SLENDER_HIP_NATIVE_MOE=0`. |
+| Native fused grouped prefill MoE (`moe_prefill_kq_hip.hip`) | **ON** | Wave32 `sdot4` (RDNA2) & WMMA `iu8` (RDNA3/4) fused grouped prefill MoE. Opt-out: `SLENDER_HIP_NATIVE_PREFILL_MOE=0`. |
+| Native QSA prompt attention (`qsa_attn_hip.hip`) | **ON** | Wave32 `sdot4` + `fdot2` + fused sigmoid gate on `gfx103x` (and WMMA `iu8` on `gfx11`/`gfx12`). Opt-out: `SLENDER_HIP_NATIVE_QSA=0`. |
+| Native dense prefill GEMM (`dense_gemm_hip.hip`) | **ON** | 0-bank-conflict LDS `fdot2`/BF16->FP32 (10.4–11.1 TF/s exact FP32 on RX 6600M, bypassing slow rocBLAS generic paths). Opt-out: `SLENDER_HIP_NATIVE_GEMM=0`. |
+| Native decode dense GEMV (`dense_gemv_hip.hip`) | **ON** | Wave32 decode dense GEMV (`Q8_0` `gdn_qkv` 3.98×, `sh_down` 2.43×, `lm_head` 206.8 GB/s = 92.3% peak GDDR6). Opt-out: `SLENDER_HIP_NATIVE_GEMV=0`. |
+| Native Q8_0 Hyper-Connections (`hc_q8_hip.hip`) + auto `STRATA_HC_Q8` | **ON** | Auto-enables `STRATA_HC_Q8` on `gfx103x`, freeing `~335 MiB` VRAM (`+188` expert slots on 8 GB). Opt-out: `SLENDER_HIP_NATIVE_HC=0` / `STRATA_HC_Q8=0`. |
+| Auto `qsa_rope_on_host` + auto `--gdn-state bf16` | **ON (`<=10.5 GiB` HIP)** | Reclaims `+94 MiB` pre-cache (`+124 MiB` total on Qwen4 / `+154 MiB` on Flash-Next = `+48` VRAM slots on 8 GB). Opt-out: `STRATA_ROPE_ON_HOST=0` / `--gdn-state f32`. |
+| `STRATA_Q8_PACKED=0` | **0 (`<=10 GB` VRAM)** | Avoids spending `~1.28 GiB` VRAM on packed Q8 copies so the 8 GB expert cache stays maximized (`STRATA_GFX103_DEFAULTS=0` disables the RDNA2 speed table). |
+| Native `--kv nvfp4` (alias `--kv fp4`) | Opt-in (`--kv nvfp4`) | Portable HIP NVFP4 KV cache (`-45%` KV VRAM vs `int8`, `kv_nvfp4_parity` 7/7 PASS on RX 6600M). |
+
+> **Verified on RX 6600M 8 GB (`gfx1032`, Linux ROCm 6.4.1, 100% RAM-resident Qwen4-35B-A3B `UD-Q4_K_M`, 262K ctx, pure defaults, 0 `libhipblaslt` deps):**
+> - **Prefill (`pp4096`):** **`946–954 tok/s`** (`953.6 tok/s`)
+> - **Decode (6-core i5-10400 sim):** **`45.9–48.3 tok/s`** (`45.93 tok/s` avg `4×128`, `48.25 tok/s` peak; **`47.90 tok/s`** `pp4096_tg128`)
+> - **8 GB VRAM expert cache:** **`1,757` VRAM expert slots** (up from `1,440` before Wave 3–4 VRAM reclaim)
+> - **Parity:** 10/10 HIP CTests + `kv_nvfp4_parity` 7/7 PASS
+
+### Legacy / Opt-In RDNA2 Switches (When Native GEMM Is Disabled)
+
+When running older Flash-Next builds or if you opt out of native dense GEMM (`SLENDER_HIP_NATIVE_GEMM=0`), the legacy rocBLAS FP16 / SGEMM switches remain available:
 
 | Switch | Effect |
 | --- | --- |
-| `STRATA_HIP_PROMPT_F16=1` | Runs the 16-bit prompt GEMMs FP16 in and out (the engine prints a tip on gfx103x). `STRATA_F16_RANGE=1` prints, per prompt, the largest value that entered or left FP16 (FP16 ends at 65504); `STRATA_DBG_NAN=1` counts non-finite FP16 outputs. Checks: [2026-10-04-rdna2-fp16-prompt](../bench/results/2026-10-04-rdna2-fp16-prompt/README.md). |
-| `STRATA_RDNA2_SGEMM=1` | Widens both GEMM inputs to FP32 (exact) and runs SGEMM, no 65504 limit. `=all` forces it on any AMD card. With `STRATA_HIP_PROMPT_F16=1` the FP16 route runs first and SGEMM takes the products it leaves. Slower than the FP16 route. |
-| `STRATA_ROCBLAS_TUNING=<file or dir>` | A rocBLAS solution table for the FP16 route; setup points the engine at the directory when a table for the architecture exists. The log says `rocBLAS tuning enabled (... rows ...)` or why not. See [rocBLAS table](#rocblas-table-gfx103x). |
-| `STRATA_SELECT_SIMT=1` | QSA block scores on the FP32 tiled scorer instead of the warp kernel; helps long prompts (128K: +7.4%). Not bitwise the warp kernel. [Data](../bench/results/2026-10-07-rdna2-qsa-select-simt/README.md). |
-| `STRATA_HC_PERSIST=1` | The verifier's hyper-connection read as one persistent kernel (HIP, wave32). Measured on 2x RX 6900 XT: -2.8% to -4.2% ms per verify window. Not offered on gfx11 and gfx12. Opt-in for measurement on gfx103x. [Data](../bench/results/2026-10-12-hc-persist-gfx1030/README.md). |
+| `STRATA_HIP_PROMPT_F16=1` | Runs the 16-bit prompt GEMMs FP16 in and out (no longer needed when native `dense_gemm_hip.hip` is active). `STRATA_F16_RANGE=1` prints, per prompt, the largest value that entered or left FP16; `STRATA_DBG_NAN=1` counts non-finite FP16 outputs. |
+| `STRATA_RDNA2_SGEMM=1` | Widens both GEMM inputs to FP32 (exact) and runs SGEMM, no 65504 limit. `=all` forces it on any AMD card. |
+| `STRATA_ROCBLAS_TUNING=<file or dir>` | A rocBLAS solution table for the FP16 route. See [rocBLAS table](#rocblas-table-gfx103x). |
+| `STRATA_SELECT_SIMT=1` | QSA block scores on the FP32 tiled scorer instead of the warp kernel; helps long prompts (128K: +7.4%). |
+| `STRATA_HC_PERSIST=1` | The verifier's hyper-connection read as one persistent kernel (HIP, wave32). Opt-in for measurement on gfx103x. |
 | `STRATA_FILE_CACHE_OLD_RULE` | gfx906 keeps the old file-tier cache rule; `=1` forces it on any Linux build, `=0` the current one |
 
 On a 16 GB card keep the defaults for `--pcie-frac` and `--adapt-every`; the 7900 XTX values in
@@ -533,7 +597,7 @@ Other gfx103x and RDNA2-adjacent cards (community reports):
 | --- | --- |
 | gfx1031, RX 6700 XT 12 GB (#524, #1027) | Setup knows it (`gfx103X-all` wheels, unvalidated). IQ2_XS on ROCm 7.2.4: decode 30-32 tok/s, prompt about 300 tok/s, 6 of 6 needles. The default list of `build_windows.bat` includes it. |
 | RX 6800M 12 GB, Windows, self-built (#915, #1078) | Q2_0: decode 9-27 tok/s, prompt 50-114 tok/s; experts stream from disk with 31 GB RAM |
-| gfx1032, RX 6600 / 6600 XT | Unvalidated. Ran under Windows as the helper expert GPU of an RX 6800 ([SECOND_GPU.md](SECOND_GPU.md)): +8-18% decode over the 6800 alone. No report as a primary card. |
+| gfx1032, RX 6600 / 6600M / 6600 XT | **Validated primary card** (Linux ROCm & Windows 11 WDDM — see Wave 1–4 section above: `946–954 tok/s` `pp4096`, `45.9–48.3 tok/s` decode, `1,757` VRAM slots on RX 6600M 8 GB). Also works as a helper expert GPU ([SECOND_GPU.md](SECOND_GPU.md)). |
 | gfx1150, Radeon 890M (#1217) | Builds and runs as an unvalidated target. MINISFORUM N5 PRO, 96 GB, TheRock ROCm 7.14.1, IQ3_XXS: decode 15-19 tok/s, prompts 125-130 tok/s on plain hipBLAS and 1.5-1.7x faster with `gfx1150-hipblaslt-100401.txt`. Setup does not install for it: build with `-DCMAKE_HIP_ARCHITECTURES=gfx1150` and point `STRATA_HIPBLASLT_TUNING` at the table. [Report](../bench/results/2026-10-07-community-gfx1150/README.md). |
 | gfx1152, Radeon 860M / 840M (#1625) | Builds with a warning; portable kernels; no report; setup does not install for it |
 

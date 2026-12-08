@@ -2,11 +2,11 @@
 
 **Run large open-weight MoE and hybrid-attention models fast on real consumer and workstation GPUs — from 4 GB laptops to 16 GB desktops, RTX 20 / V100 cards, and 2×–4× multi-GPU rigs.**
 
-SlenderEngine ships one unified `slenderengine` engine binary that auto-detects **5 model families** (plus Qwen3.8-Flash-Next) directly from GGUF or `safetensors` checkpoints, pairs lossless speculative decoding (**MTP**, **DFlash2**, **DSpark**) with overlapped GPU/RAM/NVMe expert streaming, and keeps full numerical accuracy on by default.
+SlenderEngine ships **one unified `slenderengine` / `slenderengine.exe` binary** that auto-detects **5 model families** (plus Qwen3.8-Flash-Next) directly from GGUF or `safetensors` checkpoints, includes **in-process multi-GPU tensor parallelism (`--tp 2/4/auto`)** on both **Linux and Windows MSVC + WDDM**, pairs lossless speculative decoding (**MTP**, **DFlash2**, **DSpark**) with overlapped GPU/RAM/NVMe expert streaming and native **`--kv nvfp4`** (`-45%` KV VRAM vs `int8`), and keeps full numerical accuracy on by default.
 
 **Supported GPUs:**
-- **NVIDIA CUDA:** RTX 50 (`sm_120a`, CUDA 13.0+) · RTX 40 (`sm_89`) · RTX 30 (`sm_86`) · RTX 20 & GTX 16xx (`sm_75`, incl. **4 GB GTX 1650**) · Tesla V100 (`sm_70`, **CUDA 12.8 required**) + mixed `V100 + P100` (`sm_60;70`) · 2×–4× matched & **mismatched** multi-GPU (`--tp auto`)
-- **AMD Radeon (ROCm/HIP):** RDNA4 (`gfx1200/1201`), RDNA3 (`gfx1100/1101/1102`), RDNA2 (`gfx1030/1031/1032` RX 6600–6900), Strix Halo (`gfx1151`), MI50 (`gfx906`) — see [docs/AMD_HIP.md](docs/AMD_HIP.md)
+- **NVIDIA CUDA (Linux & Windows):** RTX 50 (`sm_120a`, CUDA 13.0+, native FP4 MMA) · RTX 40 (`sm_89`, TensorBridge) · RTX 30 (`sm_86`) · RTX 20 & GTX 16xx (`sm_75`, incl. **4 GB GTX 1650**) · Tesla V100 (`sm_70`, **CUDA 12.8 required**) + mixed `V100 + P100` (`sm_60;70`) · 2×–4× matched & **mismatched** multi-GPU (`--tp auto` built into the single binary)
+- **AMD Radeon (ROCm/HIP — Linux & Windows 11):** RDNA4 (`gfx1200/1201`), RDNA3 (`gfx1100/1101/1102`), RDNA2 (`gfx1030/1031/1032` incl. **RX 6600** native Wave 1–4 HIP kernels, zero `libhipblaslt` deps by default), Strix Halo (`gfx1151`), MI50 (`gfx906`), plus opt-in HIP builds for all 5 model families & vision — see [docs/AMD_HIP.md](docs/AMD_HIP.md)
 
 [Supported Models](#supported-models) · [Which Setup Fits My PC?](#which-setup-fits-my-pc) · [Quick Start](#quick-start) · [Web UI & API](#web-ui--openai--anthropic--codex-api) · [DFlash2 & Speculative Decoding](#dflash2--speculative-decoding) · [Benchmarks](#speed--benchmarks) · [CLI & Configs](#configuration--cli) · [Docs Index](docs/README.md)
 
@@ -18,8 +18,8 @@ One `slenderengine` binary detects the model architecture automatically from you
 
 | Model Family | Formats & Quants | Vision / Drafter | Max Tested Context | Top Measured Speed |
 |---|---|---|---|---|
-| **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (`qwen4exp`) | `Q8_0`, `UD-Q4_K_M`, `IQ1_S`–`IQ4_XS`, `NVFP4`, **40/60 Mixed v6** | In-process 0-MiB Vision (`--mmproj`) · **MTP** & **DFlash2** | **1M** (256K in 16 GB VRAM · lazy 262K on 4 GB/16 GB) | **135.7–147.1 tok/s** (1× Q4) · **61.6–67.1 tok/s** (4 GB/16 GB IQ2_S/Mixed) · **245.6 tok/s** (2× TP2) · **320.4 tok/s** (4× TP4) |
-| **Gemma 4 26B-A4B** (`gemma4`) | `UD-Q4_K_M`, `Q4_K`–`Q8_0` GGUF | In-process 0-MiB Vision (`--mmproj`) · **Q8_0 MTP** (`--mtp`) | **64K–256K** (CUDA Graphs) | **96.7 tok/s** plain · **127.5 tok/s** w/ MTP · **3,260 tok/s** prefill (RTX 5060 Ti 16 GB) |
+| **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (`qwen4exp`) | `Q8_0`, `UD-Q4_K_M`, standard mixed `gate != up` GGUFs (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `IQ3_M`), `IQ1_S`–`IQ4_XS`, `NVFP4`, **40/60 Mixed v6** | In-process 0-MiB Vision (`--mmproj`) · **MTP** & **DFlash2** · native **`--kv nvfp4`** (`-45%` KV VRAM) | **1M** (`2.23 GiB/card` TP4 `--kv nvfp4` · 256K `1.41 GiB` single-GPU · lazy 262K on 4 GB/16 GB) | **135.7–147.1 tok/s** (1× Q4) · **61.6–67.1 tok/s** (4 GB/16 GB IQ2_S/Mixed) · **245.6 tok/s** (2× TP2) · **320.4–391.7 tok/s** (4× TP4) |
+| **Gemma 4 26B-A4B** (`gemma4`) | `UD-Q4_K_M`, `Q4_K`–`Q8_0` GGUF | In-process 0-MiB Vision (`--mmproj`) · **MTP** (`--mtp`, auto `--mtp-q4` on `<=16 GiB`) · Speed Pack (`NQ=4` shared-KV, `ADAPT_FETCH=2`) | **64K–256K** (CUDA Graphs) | **96.7 tok/s** plain · **127.5 tok/s** w/ MTP · **3,260 tok/s** prefill (RTX 5060 Ti 16 GB) |
 | **[Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)** (`qwen35moe`) | `UD-Q4_K_M`, K-quants, I-quants GGUF | Pre-encoded SVE1 (`--emb`) · built-in **MTP** (`--mtp 2`) | **262K** (RAM-paged KV on 12 GB) | **134 tok/s** · **~4,500 tok/s** 50K read (RTX 4070 Ti 12 GB) |
 | **Inkling-2-Mini** (`inkling2`) | Native **NVFP4** `safetensors` + **24 GGML GGUF quants** | **DSpark** (`--drafter auto --spec 8`) | **262K** (`--sparse-kv --sparse-topk 16384`) | **156.9 tok/s** · **5,514 tok/s** 4K read (RTX 5060 Ti 16 GB) |
 | **MiniCPM5-15B-A2.5B** (`minicpm5_moe`) | **All 25 GGML quants** (`Q2_0`..`Q8_0`, `IQ1`..`IQ4`, `MXFP4`, `NVFP4`) | **DSpark** (`--drafter auto --spec 8`) | **32K** (512K extended) | **145.7 tok/s** (Pure `Q8_0`, 16 GB) · 4 GB GTX 1650 non-TC supported (`Q4_K_M` / `IQ4_XS`) |
@@ -38,7 +38,8 @@ See [docs/MODELS_QUICKREF.md](docs/MODELS_QUICKREF.md) for the full per-family f
 | **12–16 GB VRAM** (RTX 4070 Ti, RTX 5060 Ti 16 GB, RTX 3060 12 GB, RTX 4080/5080) | All 5 models (`UD-Q4_K_M`–`Q8_0` / `NVFP4`, 64K–256K ctx, 1M Qwen4) | [`config.qwen4-12gb-16gb.json`](examples/config.qwen4-12gb-16gb.json) · [`config.qwen4.json`](examples/config.qwen4.json) · [12–16 GB Guide](docs/HARDWARE_GUIDES.md#1216-gb-vram-rtx-4070-ti--rtx-5060-ti--rtx-3060-12-gb) |
 | **RTX 20-series / GTX 16xx (`sm_75`)** | First-class Turing Tensor Cores on RTX 20; non-TC SIMT safety on GTX 16xx | `cmake --preset cuda-sm75` · [`config.qwen4-rtx20.json`](examples/config.qwen4-rtx20.json) · [RTX 20 / GTX 16 Guide](docs/HARDWARE_GUIDES.md#rtx-20-series--gtx-16xx-sm_75-turing) |
 | **Tesla V100 16/32 GB (`sm_70` Volta)** | First-class Volta WMMA & `m8n8k4` fast paths (all 19 opts default-ON) — **requires CUDA 12.8** | `cmake --preset cuda-sm70-volta` · [`config.qwen4-v100.json`](examples/config.qwen4-v100.json) · [V100 Guide](docs/HARDWARE_GUIDES.md#tesla-v100-sm_70-volta--cuda-128-required) |
-| **2×–4× Multi-GPU (Matched & Mismatched)** | **Qwen4-35B-A3B** (`UD-Q4_K_M` / `Q8_0`): unified `--tp auto` / `--tp [N]` + `--tp-weights auto\|w0,w1,...` (weighted asymmetric TP & smart layer-split, multi-arch fatbins `-DSTRATA_SPLIT_ARCHS="86;89;120"`, TP2/TP4 LoRA) | [`config.qwen4-2gpu.json`](examples/config.qwen4-2gpu.json) · [`config.qwen4-4gpu.json`](examples/config.qwen4-4gpu.json) · [Multi-GPU Guide](docs/HARDWARE_GUIDES.md#multi-gpu-2x--4x) · [MULTI_GPU.md](docs/MULTI_GPU.md) |
+| **2×–4× Multi-GPU (Matched & Mismatched — Linux & Windows)** | **Qwen4-35B-A3B** (`UD-Q4_K_M` / `Q8_0` / mixed `gate != up` GGUFs): **unified single binary** `--tp auto` / `--tp 2` / `--tp 4` + `--tp-weights auto\|w0,w1,...` + `--kv nvfp4` (multi-arch fatbins `-DSTRATA_SPLIT_ARCHS="86;120"` for e.g. RTX 5060 Ti 16 GB + RTX 3060 12 GB, TP2/TP4 LoRA, automatic Windows WDDM `FNX_CUDA_MEMOP`) | [`config.qwen4-2gpu.json`](examples/config.qwen4-2gpu.json) · [`config.qwen4-4gpu.json`](examples/config.qwen4-4gpu.json) · [Multi-GPU Guide](docs/HARDWARE_GUIDES.md#multi-gpu-2x--4x) · [MULTI_GPU.md](docs/MULTI_GPU.md) |
+| **AMD RX 6600 (`gfx1032`) & RDNA2–4 (Linux & Windows 11)** | **Qwen4-35B-A3B** (`UD-Q4_K_M` w/ Wave 1–4 native RDNA HIP kernels, zero `libhipblaslt` DLLs, `--kv nvfp4`, auto `STRATA_HC_Q8` + `bf16` GDN) + opt-in HIP builds for Inkling-2, MiniCPM5, Gemma 4 & Vision | [RX 6600 Guide](docs/HARDWARE_GUIDES.md#amd-rx-6600-gfx1032--windows-11--linux) · [AMD_HIP.md](docs/AMD_HIP.md) |
 
 ---
 
@@ -60,7 +61,9 @@ python3 tools/slender_setup.py
 # ./run-qwen4-cli.sh --bench-pp 512 --bench-tg 128 # Direct CLI benchmark
 ```
 
-> **Windows:** Open **"x64 Native Tools Command Prompt for VS 2022"** first, then run `cmake --preset win-msvc-cuda-native && cmake --build --preset win-msvc-cuda-native --target strata` (or `win-msvc-cuda-sm75` / `win-msvc-cuda-sm89`), then `python tools\slender_setup.py`.
+> **Windows (MSVC + CUDA, single-GPU & multi-GPU TP):** Open **"x64 Native Tools Command Prompt for VS 2022"** first, then run `cmake --preset win-msvc-cuda-native && cmake --build --preset win-msvc-cuda-native --target strata` (or `win-msvc-cuda-sm75` / `win-msvc-cuda-sm89`), then `python tools\slender_setup.py`. Multi-GPU TP (`--tp 2`, `--tp 4`, `--tp auto`) is **built directly into `slenderengine.exe`** by default on CUDA (`STRATA_BUILD_SPLIT=ON`, `STRATA_BUILD_SPLIT_EMBEDDED=ON`) with zero separate `-split-*` binaries needed. For mismatched GPUs (e.g., **RTX 5060 Ti 16 GB + RTX 3060 12 GB**), configure with `-DCMAKE_CUDA_ARCHITECTURES="86;120a" -DSTRATA_SPLIT_ARCHS="86;120"`.
+>
+> **Fast-build defaults:** `STRATA_BUILD_TESTS=OFF` (pass `-DSTRATA_BUILD_TESTS=ON` for `ctest`) and `STRATA_FAST_BUILD=ON` (auto-wires `sccache`/`ccache`, `nvcc --threads=0`, and `mold`/`lld` on Linux) keep builds fast out of the box. See [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md) for all CUDA and AMD HIP build commands.
 
 <details>
 <summary><strong>All CMake build presets (CUDA 12.8 Volta, Turing, Ampere, Ada, Blackwell, Windows)</strong></summary>
@@ -267,20 +270,22 @@ Measured on **Windows 11 (RTX 4070 Ti 12 GB, 32 GB DDR5)**, `IQ3_S`, `--kv int8`
 Run directly with zero config file — SlenderEngine auto-sizes KV streaming, expert caching, prefill chunks, and sibling `*mmproj*.gguf` vision discovery, and prints a 1-line `slenderengine: auto: ...` summary at startup:
 
 ```bash
-# Zero-config serve worker (shorthand -m, --draft <pack>, -c 262k)
-slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft pack/qwen4-dflash2-q4_0.pack -c 262k
+# Zero-config serve worker (shorthand -m, --draft <pack>, -c 262k; add --kv nvfp4 for -45% KV VRAM)
+slenderengine --serve -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft pack/qwen4-dflash2-q4_0.pack -c 262k --kv nvfp4
 
 # Stack dense + 3D MoE GGUF LoRA adapters (repeatable; works on single-GPU and TP2/TP4 with 0.00 ms overhead when unused)
 slenderengine -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --lora adapter.gguf:0.8 --bench-pp 512 --bench-tg 128
 
-# Mismatched or matched multi-GPU: unified --tp auto routes Weighted Asymmetric TP (--tp-weights auto) vs Smart Layer-Split
-slenderengine --gpu 0,1 --tp auto -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft pack/qwen4-dflash2-q4_0.pack -c 131k
+# Mismatched or matched multi-GPU (Linux & Windows): unified single binary --tp auto / --tp 2 / --tp 4
+slenderengine --gpu 0,1 --tp auto --kv nvfp4 -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --draft pack/qwen4-dflash2-q4_0.pack -c 262k
 
 # Print all canonical SLENDER_* environment variables (STRATA_* accepted as alias)
 slenderengine --help-env
 ```
 
-- **In-process Vision (`libstrata_vision`, 0 MiB VRAM at rest):** Works everywhere on CUDA — auto-discovers sibling `*mmproj*.gguf` (or pass `--mmproj <path>`, opt out with `--no-mmproj`) and runs in-process over `GENI`/`BGENI` under `python -m server` with no separate `strata-vision` executable or 2 GiB VRAM reserve. See [docs/VISION.md](docs/VISION.md).
+- **Native `--kv nvfp4` (alias `--kv fp4`):** Works across single-GPU CUDA/HIP, multi-GPU TP2/TP4, RAM/SSD `--park` snapshots, and the Web UI. Cuts KV VRAM **`-45%` vs `int8`** (`1.41 GiB` for 256K single-GPU = **`+645` hot VRAM expert slots**; `0.95 GiB/card` TP2 256K; **`2.23 GiB/card` TP4 1M** = `-5.50 GiB` total) with **better KL than `int8`** on Qwen4-35B-A3B (`9.42e-3` vs `1.16e-2`), zero Hadamard rotation, and fused sigmoid gate ON. Multi-arch Phase 2 fast prefill delivers **`+8.2%` faster 64K prefill than `int8`** on Blackwell `sm_120a` (native FP4 MMA), Ada `sm_89` TensorBridge (`f16.e4m3.e4m3.f16`), Ampere `sm_80/86` IMMA, and full HIP / RX 6600 support.
+- **Standard mixed `gate != up` GGUFs:** Standard `llama.cpp` `Q4_K_M`, `Q5_K_M`, `Q6_K`, and `IQ3_M` GGUFs (including `nokeepai/Qwen4-35B-A3B-Unbound-GGUF`) work out of the box on both single-GPU (`tools/iq_pack.py --compat-bf16`, 100% zero-copy GGUF streaming) and multi-GPU TP.
+- **In-process Vision (`libstrata_vision`, 0 MiB VRAM at rest):** Works everywhere on CUDA (and opt-in on HIP via `-DSTRATA_HIP_VISION=ON`) — auto-discovers sibling `*mmproj*.gguf` (or pass `--mmproj <path>`, opt out with `--no-mmproj`) and runs in-process over `GENI`/`BGENI` under `python -m server` with no separate `strata-vision` executable or 2 GiB VRAM reserve. See [docs/VISION.md](docs/VISION.md).
 
 Save engine flags in a flat JSON file (keys are CLI flags without `--`; keys starting with `//` or `_` are comments). **Any CLI flag passed after `--config` overrides the JSON file across all 5 model families.**
 

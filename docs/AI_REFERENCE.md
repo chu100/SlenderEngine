@@ -5,9 +5,11 @@
 > Do **not** rely on the upstream Strata 0.2.5 product matrix below for SlenderEngine's current model families, CLI flags, vision architecture, or benchmarks!
 >
 > **Authoritative SlenderEngine references for AI agents:**
-> - **All 5 model families (+ Qwen3.8-Flash-Next), zero-config CLI, `--lora`, `--help-env` (`SLENDER_*`):** [MODELS_QUICKREF.md](MODELS_QUICKREF.md) & [README.md](../README.md)
+> - **All 5 model families (+ Qwen3.8-Flash-Next), zero-config CLI, `--kv nvfp4`, mixed `gate != up` GGUFs, Gemma 4 Speed Pack, `--lora`, `--help-env` (`SLENDER_*`):** [MODELS_QUICKREF.md](MODELS_QUICKREF.md) & [README.md](../README.md)
+> - **Unified single-binary multi-GPU TP (`--tp 2/4/auto`, Linux & Windows MSVC + WDDM, `FNX_CUDA_MEMOP=auto`, `-DSTRATA_SPLIT_ARCHS`):** [SPLIT_ENGINE.md](SPLIT_ENGINE.md) & [MULTI_GPU.md](MULTI_GPU.md)
+> - **AMD Radeon HIP (Windows 11 & Linux RX 6600 `gfx1032`, Wave 1–4 native kernels, `STRATA_USE_HIPBLASLT=OFF`, opt-in `-DSTRATA_HIP_{INKLING2,MINICPM5,GEMMA4,VISION}=ON`):** [AMD_HIP.md](AMD_HIP.md)
 > - **In-process Vision (`libstrata_vision`, 0 MiB VRAM at rest, `--mmproj` / `--no-mmproj`, `MediaManager` (`server/media.py`) + `GENI`):** [VISION.md](VISION.md)
-> - **Hardware tiers (4 GB GTX 1650 → 4× GPU, RTX 20, V100 CUDA 12.8):** [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md) & [NVIDIA_V100.md](NVIDIA_V100.md)
+> - **Hardware tiers (4 GB GTX 1650 → 4× GPU, RTX 20, V100 CUDA 12.8, RX 6600, Strix Halo):** [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md) & [NVIDIA_V100.md](NVIDIA_V100.md)
 > - **Serving (`python -m server` port `8080` vs `slenderengine --serve`):** [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)
 > - **Current verified benchmarks & verification checklist:** [BENCHMARKS.md](BENCHMARKS.md)
 

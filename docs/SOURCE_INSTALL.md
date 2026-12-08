@@ -1,9 +1,86 @@
-# Build from Source (SlenderEngine CMake Presets & Legacy Source Scripts)
+# Build from Source (SlenderEngine CMake Presets & Build Guide)
 
 > [!IMPORTANT]
 > **Recommended SlenderEngine source build:** Use `CMakePresets.json` (`cmake --preset cuda-native && cmake --build --preset cuda-native --target strata`, or `cuda-sm70-volta` with CUDA 12.8 for Tesla V100, `cuda-sm75`, `cuda-sm86`, `cuda-sm89`, `cuda-sm120`, `win-msvc-cuda-*`) and run `python3 tools/slender_setup.py` — see **[README.md](../README.md#quick-start)** and **[HARDWARE_GUIDES.md](HARDWARE_GUIDES.md)**.
 >
-> The legacy upstream `START-HERE.bat` / `./setup.sh` scripts below are inherited from upstream `Niko1221/Strata`.
+> **Unified single binary + Build-Speed Pack defaults:**
+> - **Multi-GPU TP embedded by default on CUDA (Linux & Windows MSVC + WDDM):** `STRATA_BUILD_SPLIT=ON` and `STRATA_BUILD_SPLIT_EMBEDDED=ON` compile Qwen4 TP2/TP4 and Flash-Next TP2 straight into the single `slenderengine` / `slenderengine.exe` binary — zero separate `-split-*` executables needed! Pass `-DSTRATA_BUILD_SPLIT_STANDALONE=ON` only if you want legacy standalone `slenderengine-split-*` executables.
+> - **Fast builds out of the box:** `STRATA_BUILD_TESTS=OFF` (default — pass `-DSTRATA_BUILD_TESTS=ON` for `ctest`), `STRATA_FAST_BUILD=ON` (auto-enables `sccache`/`ccache`, `nvcc --threads=0` on multi-arch builds, and `mold`/`lld` on Linux), NCARD-shared split kernel libraries, and partitioned `iq_kernels.cu` / `qsa_prompt_attn.cu`.
+>
+> The legacy upstream `START-HERE.bat` / `./setup.sh` scripts further down are inherited from upstream `Niko1221/Strata`.
+
+## SlenderEngine Direct CMake Builds (Linux & Windows)
+
+### NVIDIA CUDA — Linux
+
+```bash
+# Single local GPU (auto-detects architecture; includes embedded TP2/TP4 in slenderengine)
+cmake --preset cuda-native
+cmake --build --preset cuda-native --target strata
+
+# Mismatched multi-GPU rig (e.g. RTX 5060 Ti 16 GB + RTX 3060 12 GB)
+cmake -S . -B build/multi-arch -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="86;120a" \
+  -DSTRATA_SPLIT_ARCHS="86;120"
+cmake --build build/multi-arch --target strata -j
+
+# Optional: include unit/parity CTests (-DSTRATA_BUILD_TESTS=ON) or standalone -split-* exes (-DSTRATA_BUILD_SPLIT_STANDALONE=ON)
+cmake --preset cuda-native -DSTRATA_BUILD_TESTS=ON
+cmake --build --preset cuda-native -j
+ctest --test-dir build/cuda-native --output-on-failure
+```
+
+### NVIDIA CUDA — Windows (MSVC + Ninja + WDDM)
+
+Open **"x64 Native Tools Command Prompt for VS 2022"** (C++20 workload + Ninja + CUDA Toolkit):
+
+```bat
+:: Local GPU unified build (includes embedded TP2/TP4 in slenderengine.exe + automatic WDDM FNX_CUDA_MEMOP probe)
+cmake --preset win-msvc-cuda-native
+cmake --build --preset win-msvc-cuda-native --target strata
+
+:: Mismatched multi-GPU rig on Windows (e.g. RTX 5060 Ti 16 GB + RTX 3060 12 GB)
+cmake -S . -B build\win-multi-tp -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DSTRATA_ENABLE_CUDA=ON ^
+  -DCMAKE_CUDA_ARCHITECTURES="86;120a" ^
+  -DSTRATA_SPLIT_ARCHS="86;120"
+cmake --build build\win-multi-tp --target strata
+```
+
+- Output binary: `build\<preset>\slenderengine.exe` (with `strata.exe` alias).
+- Windows WDDM multi-GPU TP uses automatic `FNX_CUDA_MEMOP=auto` live driver probing (falling back transparently to bit-exact kernel `write_u32`/`wait_u32` sync on WDDM drivers without native stream-memops; see [SPLIT_ENGINE.md](SPLIT_ENGINE.md#windows-msvc--wddm-multi-gpu-support)).
+
+### AMD Radeon ROCm / HIP — Linux & Windows 11 (incl. RX 6600 `gfx1032`)
+
+- **`STRATA_USE_HIPBLASLT=OFF` is the default** (zero `libhipblaslt` DLL/SO dependencies — rocBLAS + Wave 1–4 native RDNA2/3/4 HIP kernels run out of the box; pass `-DSTRATA_USE_HIPBLASLT=ON` only if you specifically want hipBLASLt solution tables).
+- **Multi-arch parallel compile:** `-DSTRATA_HIP_PARALLEL_JOBS=4` (default `4`, passes Clang `-parallel-jobs=4` when multiple architectures are listed).
+- **All 5 model families + Vision on HIP (opt-in):** Add `-DSTRATA_HIP_INKLING2=ON`, `-DSTRATA_HIP_MINICPM5=ON` (auto-enables Inkling 2), `-DSTRATA_HIP_GEMMA4=ON`, and/or `-DSTRATA_HIP_VISION=ON`.
+- **Important RX 6600 (`gfx1032`) OS difference:** `HSA_OVERRIDE_GFX_VERSION=10.3.0` is **Linux ROCr-only**. On **Windows 11 PAL/WDDM**, build and run `gfx1032` natively (`-DCMAKE_HIP_ARCHITECTURES="gfx1032"`) without setting `HSA_OVERRIDE_GFX_VERSION`.
+
+```bash
+# Linux ROCm — RX 6600 (gfx1032), RX 6800/6900 (gfx1030), RX 7900 (gfx1100), RX 9070 (gfx1201), or Strix Halo (gfx1151)
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
+  -DCMAKE_HIP_ARCHITECTURES="gfx1032" \
+  -DSTRATA_HIP_INKLING2=ON -DSTRATA_HIP_MINICPM5=ON \
+  -DSTRATA_HIP_GEMMA4=ON -DSTRATA_HIP_VISION=ON
+cmake --build build-hip --target strata -j
+```
+
+```bat
+:: Windows 11 + AMD HIP SDK (use ROCm/HIP clang++ as host + HIP compiler; see docs/AMD_HIP.md#windows)
+cmake -S . -B build-hip-win -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF ^
+  -DCMAKE_HIP_ARCHITECTURES="gfx1032"
+cmake --build build-hip-win --target strata
+```
+
+See [AMD_HIP.md](AMD_HIP.md) for full Windows 11 RX 6600 (`gfx1032`), Linux ROCm, and Strix Halo build & runtime details.
+
+---
+
+## Legacy Upstream Source Scripts (`START-HERE.bat` / `./setup.sh`)
 
 The repository includes `START-HERE.bat`, `SETUP.bat`, `UPDATE.bat`, `setup.sh` and `update.sh`.
 Run them from a cloned or extracted **source folder**. They may install dependencies, prepare model files and

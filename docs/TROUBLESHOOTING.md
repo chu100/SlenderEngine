@@ -18,6 +18,20 @@ curl -fsS http://127.0.0.1:8080/v1/status
 **I cannot find legacy `START-HERE.bat`, `SETUP.bat`, `setup.sh`, `setup.py`, or `strata launch`.**
 Those belonged to legacy upstream `Niko1221/Strata`. In **SlenderEngine**, build from source with CMake presets (`cmake --preset cuda-native && cmake --build --preset cuda-native --target strata`), generate configs/launchers with `python3 tools/slender_setup.py`, and launch the Web UI + HTTP API with `python -m server -m <model.gguf> --port 8080` (see [README.md](../README.md#quick-start) and [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)).
 
+**Where are the `slenderengine-split-*` binaries?**
+You no longer need separate `-split-*` executables on CUDA (Linux or Windows MSVC + WDDM): multi-GPU TP2/TP4 is embedded directly into the single unified `slenderengine` / `slenderengine.exe` binary by default (`STRATA_BUILD_SPLIT=ON`, `STRATA_BUILD_SPLIT_EMBEDDED=ON`). Pass `--tp 2`, `--tp 4`, or `--tp auto` straight to `slenderengine` or `python -m server`. Only pass `-DSTRATA_BUILD_SPLIT_STANDALONE=ON` if you specifically want legacy standalone `slenderengine-split-*` binaries.
+
+**Windows multi-GPU TP (`--tp 2` / `--tp 4`) under WDDM: stream memop error or hang.**
+By default `FNX_CUDA_MEMOP=auto` probes WDDM driver support at startup and switches automatically to the bit-exact kernel `write_u32`/`wait_u32` synchronization fallback (with WDDM `cudaStreamQuery` flushes). If you are debugging a driver issue, set `FNX_CUDA_MEMOP=kernel` explicitly to force the kernel fallback or `FNX_CUDA_MEMOP=native` to test native driver memops.
+
+**Standard `llama.cpp` mixed `gate != up` GGUFs (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `IQ3_M`, e.g. `nokeepai/Qwen4-35B-A3B-Unbound-GGUF`).**
+These are fully supported out of the box on both single-GPU and multi-GPU TP. For single-GPU packs, run `python3 tools/iq_pack.py --gguf <shard1.gguf> --out <pack_dir> --compat-bf16` (preserves 100% zero-copy GGUF expert streaming).
+
+**Windows 32 GB RAM with `--max-context 524288`, explicit `--vram-reserve-mib`, or `SLENDER_BG_COMPLEMENT`.**
+- On `<= 40 GiB` RAM hosts at `--max-context 524288`, upfront uncommitted lazy-KV deduction is automatically capped (`min(2 GiB, 12% RAM)`), reclaiming `+3.14 GiB` of resident-expert / pin headroom. When partial `--resident-experts` leaves cold experts on disk, `STRATA_RAM_ADAPT=4` and `STRATA_DIRECT_AHEAD=2` turn on automatically (explicit env values override).
+- An explicit `--vram-reserve-mib N` is honored directly without stacking a hidden `256 MiB` late-alloc margin on top. On Windows, if the DXGI local VRAM budget clamps CUDA/NVML free VRAM by `> 512 MiB`, SlenderEngine logs a one-shot diagnostic explaining the clamp.
+- `SLENDER_BG_COMPLEMENT=0` is the default so resident experts finish staging before `READY`. If you opt into `SLENDER_BG_COMPLEMENT=1`, `python -m server` forwards post-`READY` warming, resident-complement, and `WARNING` lines to stderr so progress remains visible.
+
 **`slenderengine` is not found.**
 Check your preset build folder (`build/cuda-native/slenderengine`, or `build\win-msvc-cuda-native\slenderengine.exe` on Windows) and pass `--bin-dir <dir>` to `python -m server` (or add the build directory to `PATH`).
 
@@ -222,6 +236,12 @@ with 13.0. If you compile it yourself, use CUDA 13.0, 13.1 or 13.2.2 (13.2.2, nv
 setup warns when it finds 13.2.0 or 13.2.1 for such a card, and takes an older 13.x when one is installed.
 
 ## AMD cards
+
+**Windows 11 + AMD RX 6600 (`gfx1032`): `HSA_OVERRIDE_GFX_VERSION`, missing `libhipblaslt.dll`, or WDDM paging / TDR.**
+- **Do NOT set `HSA_OVERRIDE_GFX_VERSION` on Windows:** `HSA_OVERRIDE_GFX_VERSION=10.3.0` is **Linux ROCr-only** and does nothing on Windows PAL/WDDM. Build and run `gfx1032` natively with `-DCMAKE_HIP_ARCHITECTURES="gfx1032"`.
+- **No `libhipblaslt.dll` required:** `STRATA_USE_HIPBLASLT=OFF` is now the default (`0` `libhipblaslt` dependencies; rocBLAS + Wave 1–4 native RDNA HIP kernels run automatically and bypass Windows rocBLAS's weak `gfx1032` Tensile tables).
+- **Automatic 8 GB WDDM protections:** On `<= 9.5 GiB` discrete Windows HIP cards, `--expert-cache auto` keeps an **800 MiB** WDDM compositor reserve (`--vram-reserve-mib N` or `STRATA_WDDM_RESERVE_MIB` overrides) and caps automatic prefill chunks at **4096 tokens** (`<= 10.5 GiB`) to avoid 2-second WDDM TDR resets.
+- **Native HIP kernel diagnostic opt-outs (Linux & Windows):** To isolate a kernel issue on RDNA2/3/4, you can selectively disable any Wave 1–4 native HIP kernel with `SLENDER_HIP_NATIVE_MOE=0`, `SLENDER_HIP_NATIVE_PREFILL_MOE=0`, `SLENDER_HIP_NATIVE_QSA=0`, `SLENDER_HIP_NATIVE_GEMM=0`, `SLENDER_HIP_NATIVE_GEMV=0`, or `SLENDER_HIP_NATIVE_HC=0` (and `STRATA_GFX103_DEFAULTS=0` for the RDNA2 defaults table). See [AMD_HIP.md](AMD_HIP.md#rdna2-gfx1030--rx-6600-gfx1032).
 
 **"No AMD GPU found (the amdgpu driver's KFD topology is empty)" on Linux.**
 The kernel's amdgpu driver is not loaded for the card. Integrated Radeon GPUs are listed as not supported; setup
