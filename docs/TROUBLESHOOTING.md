@@ -1,60 +1,28 @@
 # Troubleshooting
 
 > [!NOTE]
-> **SlenderEngine quick troubleshooting:** See [README.md](../README.md#troubleshooting) for the most common SlenderEngine build, CUDA preset, `serve/server.py` (port `8095`), DFlash2, Qwen4, and Qwen3.6 `--kv-ram` fixes. Run `slenderengine --help-env` for canonical `SLENDER_*` environment variables (`STRATA_*` names remain accepted as backwards-compatible aliases), and inspect the always-visible 1-line `slenderengine: auto: ...` startup summary (or add `--verbose` / `SLENDER_VERBOSE=1`) for diagnostics.
+> **SlenderEngine quick troubleshooting:** See [README.md](../README.md#troubleshooting) for the most common SlenderEngine build (`cmake --preset`), `tools/slender_setup.py`, `python -m server` (port `8080`), DFlash2, Qwen4, and Qwen3.6 `--kv-ram` fixes. Run `slenderengine --help-env` for canonical `SLENDER_*` environment variables (`STRATA_*` names remain accepted as backwards-compatible aliases), and inspect the always-visible 1-line `slenderengine: auto: ...` startup summary (or add `--verbose` / `SLENDER_VERBOSE=1`) for diagnostics.
 
 The entries below cover lower-level engine, memory, driver, and legacy upstream Strata issues. Detailed engine errors are also in [DETAILS.md](DETAILS.md#troubleshooting).
 
 **Quick check.** Run these and keep the output for a bug report:
 
 ```sh
-strata --version
-strata doctor --live
-strata launch --status
+slenderengine --families
+slenderengine --help-env
+curl -fsS http://127.0.0.1:8080/v1/status
 ```
 
-## The desktop app and the Terminal
+## Build, Setup & Server Startup
 
-**I cannot find `START-HERE.bat` or `SETUP.bat`.**
-Open the installed Strata app, or run `strata launch`. Those wrappers are in the source repository and are not the
-startup path for the app. For a fresh desktop install, download the one installer for your system
-(`Strata-0.2.9-windows-x64-setup.exe`, `Strata-0.2.9-linux-x86_64.AppImage` or `Strata-0.2.9-macos-arm64.dmg`), not a
-`strata-engine-…` archive.
+**I cannot find legacy `START-HERE.bat`, `SETUP.bat`, `setup.sh`, `setup.py`, or `strata launch`.**
+Those belonged to legacy upstream `Niko1221/Strata`. In **SlenderEngine**, build from source with CMake presets (`cmake --preset cuda-native && cmake --build --preset cuda-native --target strata`), generate configs/launchers with `python3 tools/slender_setup.py`, and launch the Web UI + HTTP API with `python -m server -m <model.gguf> --port 8080` (see [README.md](../README.md#quick-start) and [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)).
 
-**`strata` is not found.**
-On Windows, open a new PowerShell window after installing. On Linux or Mac, use the full path the installer printed,
-normally `~/.local/bin/strata`, and add `~/.local/bin` to PATH if needed. Check `strata --version`.
+**`slenderengine` is not found.**
+Check your preset build folder (`build/cuda-native/slenderengine`, or `build\win-msvc-cuda-native\slenderengine.exe` on Windows) and pass `--bin-dir <dir>` to `python -m server` (or add the build directory to `PATH`).
 
-**A warning says Strata "couldn't find an engine for this computer".**
-The engine is the part that talks to your graphics card. Strata only warns and still downloads the model, and the model
-files stay on your computer, but the model may not run until the right engine is installed. The usual reasons are that
-no engine is installed yet and the update source has none for your card, that the engine found is for another make of
-card, or that the graphics driver is too old. In the app, open Settings, then Engine. In the Terminal, the message names
-the next step: run `strata update` and start again. Run `strata doctor --live` and `strata update --check` to see the
-selected GPU and driver, and check the [backend guide](INSTALL.md#what-you-need). Supported paths include Apple Silicon and
-Intel Arc on Linux, so do not assume every machine without an NVIDIA or AMD discrete card is unsupported. If the computer
-has no graphics card Strata can use (only an Intel UHD or Iris chip, a virtual machine, or Windows on ARM), Strata says so
-and there is nothing to install. Verify `strata launch --status` and `/health` before calling the installation successful.
-
-**"This model needs a newer engine." (the app), or a button called Update engine.**
-Some models need an engine newer than the one installed: Gyro needs 0.1.45.1 or newer, NVFP4 needs 0.1.44, and NVFP4
-(NVIDIA, trained for FP4) needs 0.1.45. Minimum versions vary by model and backend, so check the model guide and the
-installed engine, not only the app version. In the app, open Settings, then Engine, and press Update engine. It asks
-first, keeps your model files and settings, and wants running models unloaded. In the Terminal: `strata update --check`
-says what would change, `strata update` installs it (it switches to the new engine only after a test start). If the engine
-you installed is the newest and the message stays, the update source has no newer engine for your card yet; report the
-missing combination.
-
-**An update says it succeeded but `strata --version` is still old.**
-The Terminal switches to the updated Control on the next command, so run `strata --version` again. If it is still old,
-run the one-line installer once more; it keeps models and settings. The app, Control and engine have separate version
-numbers; see [updating](INSTALL.md#updating) and the [release notes](https://github.com/Niko1221/Strata/releases).
-
-**A new engine misbehaves after an update.**
-Stop the model, then use the app's rollback control or `strata components rollback`. An update keeps the engine it
-replaced (one generation, about 210 MiB). Source-checkout engines use a separate rollback workflow, in `engine\.previous`:
-`python setup.py --rollback-engine` puts the old one back and keeps the newer one there, so run it again to go forward
-(#670). It is described in [source setup](SOURCE_INSTALL.md).
+**Rolling back a local source build.**
+Because SlenderEngine builds from source with `cmake --preset`, you can switch back to any prior commit with `git checkout <commit>` and rebuild `cmake --build --preset <preset> --target strata`. (The legacy upstream `strata components rollback` / `setup.py --rollback-engine` flows are retired.)
 
 **On a Mac: "Strata is damaged and can't be opened", "cannot be opened", or "unidentified developer".**
 Check first that the download is for Apple Silicon and that macOS is 15 or newer ([Mac installation](MAC.md#the-desktop-app-and-strata-launch-on-a-mac)).
@@ -72,8 +40,7 @@ Then open it again. If macOS says only "the developer cannot be verified", you c
 System Settings > Privacy & Security and press "Open Anyway" next to the message about Strata. Only remove the mark from a
 file you downloaded from the official release; a warning alone does not show that a file is safe or intact. Installs made
 with `curl ... | sh` carry no mark and need none of this. To see which kind you have: `spctl -a -vv /Applications/Strata.app`
-answers "accepted" and "Notarized Developer ID" for a notarised build. How the builds are signed is in
-[Mac packaging](../packaging/mac/README.md).
+answers "accepted" and "Notarized Developer ID" for a notarised build.
 
 **The Linux AppImage does not open.**
 Make the downloaded file executable. It may need FUSE 2 (`libfuse2` on Ubuntu 22.04, `libfuse2t64` on newer Ubuntu;
@@ -94,9 +61,7 @@ don't close the window.** The next starts are much faster. Still frozen after 10
 programs (browsers use a lot of RAM) and try again. If it keeps happening, pick a smaller size (Q2_0 or IQ2_XS).
 
 **A download stopped.**
-Retry it in the app, or rerun the same `strata launch` command. Completed model-download steps are reused. Check
-free space and the error message. For an interrupted Terminal installer, rerun the install command. Only a source
-checkout uses `START-HERE.bat` / `./setup.sh` to resume source setup; it continues where it stopped.
+Rerun your HuggingFace download (`huggingface-cli` / `hf download`) or `python3 tools/slender_setup.py`; already-downloaded files are reused. Check free disk space and the error message.
 
 **Setup says the engine does not match GitHub's checksum.**
 Setup checks the downloaded ready-made engine against the SHA-256 GitHub publishes. On a mismatch the file is corrupt or
@@ -114,37 +79,25 @@ Report it with the CPU model.
 Large models need time to check files, prepare packs and fill memory. A first launch can take many minutes; there is
 no fixed startup time. The engine reads 34-55 GB into RAM, and the second start is faster while the files are in the OS
 cache. Watch progress and the engine log. If memory pressure is high, close memory-heavy programs and try a
-smaller model or context. DeepSeek V4.1-Flash needs 46 GB of RAM at least ([model page](MODELS.md#deepseek-v41-flash));
-`strata launch --plan --family deepseek41 --model ist-das-2.00bpw` shows what your computer is missing.
+smaller model or context. DeepSeek V4.1-Flash needs 46 GB of RAM at least ([model page](MODELS.md#deepseek-v41-flash)).
 Started from Task Scheduler, a start can be 24x slower: see [Running it at startup](DETAILS.md#running-it-at-startup-task-scheduler).
 On Linux the engine asks the kernel to read the model files ahead (a cold start went from ~920 s to 70 s on one PC);
 `STRATA_READ_AHEAD=0` turns that off. With transparent huge pages on `always`, the arena does not ask for `MADV_HUGEPAGE`
 on top (a fragmented machine spent minutes compacting memory, #771); `STRATA_NO_ARENA_THP=1` skips that request on any setting.
 
 **The NVIDIA driver is too old.**
-Use the driver required by the engine package. CUDA 13 needs driver 580 or newer; older cards use the
-[CUDA 12 route](OLDER_GPUS.md). Update it (NVIDIA App or [nvidia.com/drivers](https://www.nvidia.com/drivers)), restart the
-PC if needed, then open the app or rerun `strata launch`.
+Use the driver required by your CUDA toolkit. CUDA 13 needs driver 580 or newer; Volta (`sm_70`) and older cards use the
+[CUDA 12.8 route](NVIDIA_V100.md) ([OLDER_GPUS.md](OLDER_GPUS.md)). Update the driver (NVIDIA App or [nvidia.com/drivers](https://www.nvidia.com/drivers)), restart the
+PC if needed, then rerun `python -m server`.
 
 **Port 8080 is already in use, or I changed a running model's settings.**
-Strata may already be running: check `strata launch --status`. To replace your existing launch, rerun the intended command
-with `--restart`; it stops current answers. To run beside it, choose another port, for example `--port 8081`, if memory
-permits (source checkout: `START-HERE.bat --port 8081`). Only an address that is really taken says "already in use". Any
-other reason (Windows keeps the port reserved, or the config's `"host"` is not an address of this PC) is printed as what
-the OS said, with what to change (#769). Do not stop an unrelated program just because it holds the port. `--yes` alone
-does not restart a running model.
+Another `python -m server` instance or program may already be listening on port `8080`. Stop the existing process, switch models live from the Web UI Model Switcher (`POST /v1/engine/load`), or launch beside it on another port with `python -m server --port 8081`. Only an address that is really taken says "already in use". Any
+other reason (Windows keeps the port reserved, or `--host` is not an address of this PC) is printed as what
+the OS said (#769). Do not stop an unrelated program just because it holds the port.
 
 **The engine stops on a small GPU or low-memory computer. Can I turn the draft layer off?**
 Yes. The draft layer (MTP) is what makes answers faster, and it takes about 1 GB of graphics memory (plus some RAM and a
-memory copy that grows with the context). Without it the expert cache gets that memory back and answers are slower. Turn
-it off for one model: in the app, the model's Drafting setting in Expert settings; in the Terminal:
-
-```sh
-strata launch --family qwen --model q2_0 --context 32k --mtp off
-```
-
-(older Terminals: `--set mtp=off --set spec-min-p=off`); by hand, add `"mtp": false` to the model's `strata-<model>.json`.
-The choice is kept per model and applied on every start. Use `--restart` if replacing an active run. Also try a smaller
+memory copy that grows with the context). Without it the expert cache gets that memory back (or switch to compact **DFlash2 Q4_0**, which uses only `~380 MiB` VRAM — see [DFLASH2_AND_SPECULATIVE.md](DFLASH2_AND_SPECULATIVE.md)). To disable drafting completely, omit `--mtp` / `--draft` (or pass `--draft-fallback none` / `--spec 0`). Also try a smaller
 pack or context. Keep some VRAM free for the display; setting the reserve to zero is not a general speed fix.
 
 **I changed `strata-<model>.json` by hand and the change came back.**
@@ -156,9 +109,7 @@ touches the file. To undo one, delete it from both `args` and `user_args`. A val
 ("GPU memory for other apps") is put in `user_args` for you. Prefer the app's Expert settings or the Terminal `--set` for
 supported overrides.
 
-Two things the app still chooses itself: the context size, KV type, picture reading and draft layer. Set them in the Models
-screen or with the matching `strata launch` flags, or `"mtp": false` (draft layer). The app keeps the earlier file as
-`strata-<model>.json.bak`. Inspect the effective config rather than assuming a saved preference was applied.
+Two things to check in your preset JSON (`~/.config/slenderengine/presets.json` or `--presets-file`): context size, KV type, vision (`--mmproj` / `--no-mmproj`), and draft layer (`--draft` / `--mtp`). Inspect `GET /v1/status` to confirm the effective engine launch config.
 
 **The app keeps more graphics memory free than I want (decode is slower than in 0.1.45).**
 Without a value of yours the app keeps graphics memory free for the desktop: 1536 MiB on a card of 16 GB or less that drives
@@ -171,7 +122,7 @@ memory for other apps" in Expert settings, or `--vram-reserve-mib 0` in `args`. 
 memory stays; a card that also draws the desktop can freeze or slow to a few tokens a second with a very small reserve.
 
 **Pictures are refused or not detected.**
-SlenderEngine uses **in-process vision (`libstrata_vision`, 0 MiB VRAM at rest)** for Qwen4-35B-A3B and Gemma 4 26B-A4B — there is no separate `strata-vision` executable to build or 2 GiB VRAM reserve to budget. Place any `*mmproj*.gguf` (`mmproj-F16.gguf` preferred over `mmproj-BF16.gguf`) next to your model GGUF for automatic sibling discovery, or pass `--mmproj <path>` explicitly to `slenderengine` or `serve/server.py`. Pass `--no-mmproj` (alias: `--no-vision`) to disable vision auto-discovery. See [VISION.md](VISION.md).
+SlenderEngine uses **in-process vision (`libstrata_vision`, 0 MiB VRAM at rest)** for Qwen4-35B-A3B and Gemma 4 26B-A4B — there is no separate `strata-vision` executable to build or 2 GiB VRAM reserve to budget. Place any `*mmproj*.gguf` (`mmproj-F16.gguf` preferred over `mmproj-BF16.gguf`) next to your model GGUF for automatic sibling discovery, or pass `--mmproj <path>` explicitly to `slenderengine` or `python -m server`. Pass `--no-mmproj` (alias: `--no-vision`) to disable vision auto-discovery. Inspect the `vision` object on `GET /v1/status` for diagnostics. See [VISION.md](VISION.md).
 
 **"Windows blocked the engine ... Smart App Control".**
 On a clean Windows 11 install, Smart App Control refuses unsigned executables. Build from source locally with MSVC (`win-msvc-cuda-*` presets in [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md)) or verify your release binary before adjusting Windows Security settings. Do not disable system-wide protection as a routine fix.
@@ -194,12 +145,10 @@ carries Python; a missing system Python is not a reason to install a compiler fo
 
 **Linux: the engine does not compile (`unsupported GNU version`, or `exception specification is incompatible` for
 `cospi`/`sinpi`/`rsqrt`).** This is for a source build. Two known mismatches between the CUDA toolkit and a new Linux (#601):
-- gcc newer than 14 (Ubuntu 26.04's default 15): CUDA 12.x and 13.0 refuse it. Install g++-14 and run
-  `CXX=g++-14 ./setup.sh` (CC, CXX and CUDAHOSTCXX name the build's compilers; setup passes them to CMake itself,
-  so an already-configured build folder picks them up too, #1645).
+- gcc newer than 14 (Ubuntu 26.04's default 15): CUDA 12.x and 13.0 refuse it. Install `g++-14` and pass
+  `CXX=g++-14 CUDAHOSTCXX=g++-14 cmake --preset cuda-native`.
 - glibc 2.43 with CUDA 12.9: the toolkit's math headers clash with glibc's, already in CMake's first test compile.
-  Use CUDA 12.8 or 13.x instead. Setup takes the newest toolkit it finds; `STRATA_NVCC=/usr/local/cuda-12.8/bin/nvcc
-  ./setup.sh` makes it use that one (only that one).
+  Use CUDA 12.8 or 13.x instead: pass `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc` (or put `/usr/local/cuda-12.8/bin` first on `PATH`).
 
 ## While it answers
 
@@ -220,10 +169,7 @@ start Strata outside the session's limits, for example `systemd-run --user --col
 Strata prints a warning at start when it sees this limit.
 
 **The prompt exceeds the context.**
-The conversation is longer than the context you chose. Start a new chat, shorten the input, or use the app's Summarize and
-continue action. A larger context needs more memory. In the Terminal, restart your chosen model with an explicit
-`--context`, such as `64k`; keep its family, model and other choices. In a source checkout, run `SETUP.bat` and pick more
-context. Do not look for `SETUP.bat` in an app install.
+The conversation is longer than the context you chose. Start a new chat, shorten the input, or relaunch with a larger `--max-context` (e.g. `python -m server -m <model.gguf> --max-context 65536`, or update the preset in the Web UI Split Settings panel and reload). A larger context needs more memory.
 
 **It is slower than the tables.**
 The monitor plugged into the graphics card and other GPU programs take VRAM from the expert cache; RAM running below its
@@ -282,9 +228,7 @@ The kernel's amdgpu driver is not loaded for the card. Integrated Radeon GPUs ar
 lists every card it found and whether Strata can use it.
 
 **The engine stops at start with the card's name, its architecture and the build's list.**
-The engine was compiled for another card (for example after moving the Strata folder to another PC). Update the engine
-(`strata update`), or in a source checkout run `./setup.sh --setup --backend hip`: it compiles the engine for this card's
-architecture.
+The engine was compiled for another card architecture. Rebuild for your GPU with `cmake -S . -B build-hip -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=<gfx>` (see [AMD_HIP.md](AMD_HIP.md#build)).
 
 **On Windows the engine exits with `0xC0000005` in `amdhip64_7.dll` before it prints anything (#654).**
 Two things in your environment can cause it, and the server repairs both before it starts the engine (it says so in
@@ -342,7 +286,7 @@ overwrite local branches or edits just to make `git pull` succeed.
 - **App:** Settings → Engine → Diagnostics → View logs → Save logs. It writes one text file,
   `strata-diagnostics-<date>.txt`, into your Downloads folder and shows where. It holds the engine's messages, the failed
   steps and the end of each model's server log.
-- **Terminal:** include `strata --version`, `strata doctor --live`, `strata launch --status`, and the relevant log excerpt.
+- **Server / CLI:** include `slenderengine --families`, the 1-line `slenderengine: auto: ...` startup summary (plus `--verbose` / `SLENDER_VERBOSE=1` if diagnosing a kernel issue), `GET /v1/status` JSON, and the relevant terminal log excerpt.
 - **Windows app crash:** if the app closes right after you start it, it shows a message with the reason and writes
   `desktop-crash-<date>.log` in `%LOCALAPPDATA%\Strata\logs`; Save logs includes it, and so can you, by hand.
 - **Linux app crash:** if the window crashes or will not open, run the AppImage with `--save-logs` in a terminal; it writes

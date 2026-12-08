@@ -43,7 +43,7 @@ slenderengine --help-env
 
 ## In-Process Vision (0 MiB VRAM at Rest — Qwen4 & Gemma 4)
 
-Both **Qwen4-35B-A3B** and **Gemma 4 26B-A4B** include a built-in, 2-slot layer-streaming CUDA vision encoder (`libstrata_vision`) staged in pinned host RAM (see [VISION.md](VISION.md) for full details and `--serve` / `InProcPictures` + `GENI` usage):
+Both **Qwen4-35B-A3B** and **Gemma 4 26B-A4B** include a built-in, 2-slot layer-streaming CUDA vision encoder (`libstrata_vision`) staged in pinned host RAM (see [VISION.md](VISION.md) for full details and `python -m server` / `MediaManager` (`server/media.py`) + `GENI` usage):
 
 - **Zero VRAM overhead at rest:** Vision weights stay in pinned host RAM and stream layer-by-layer only while an image is being encoded (no separate `strata-vision` subprocess or 2 GiB VRAM reserve).
 - **Sibling auto-discovery:** Place any `*mmproj*.gguf` (`mmproj-F16.gguf` preferred over `mmproj-BF16.gguf`) in the same folder as your model GGUF, or pass `--mmproj path/to/mmproj-F16.gguf` explicitly. Pass `--no-mmproj` (alias: `--no-vision`) to disable auto-discovery.

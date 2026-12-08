@@ -20,12 +20,12 @@ This page is the low-level technical reference for the Qwen engine internals, HT
 ## Quick start
 
 1. Build and configure SlenderEngine: [README.md](../README.md#quick-start) or [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md).
-2. Launch the Web UI & OpenAI/Anthropic HTTP server (default port `8095`; see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)):
+2. Launch the Web UI & OpenAI / Anthropic / Codex HTTP server (default port `8080`; see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)):
 
    ```sh
-   python3 -m serve.server --engine strata --config server-qwen4.json --port 8095
-   curl http://127.0.0.1:8095/health
-   curl http://127.0.0.1:8095/v1/chat/completions -H "Content-Type: application/json" \
+   python -m server -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --port 8080
+   curl http://127.0.0.1:8080/health
+   curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
      -d '{"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "Write a haiku about GPUs."}], "max_tokens": 512}'
    ```
 
@@ -325,11 +325,7 @@ curl -X POST -H "Content-Type: application/json" localhost:8080/unload
 Monitor shows the state. Unloading ends the engine process and the image encoder, so their VRAM and RAM return at once. The
 model files stay in the OS file cache, so loading again takes seconds while that RAM is not needed elsewhere.
 
-**Lazy start.** `serve/server.py --engine strata --config strata-<model>.json --lazy` (or `"lazy_load": true`) starts the HTTP
-API without the engine or the vision encoder. The first generation request or `POST /load` loads them, including
-`before_load` and `min_free_vram_mib`. `POST /v1/load` and `/v1/unload` are JSON control aliases (they need the API key,
-`application/json` and no foreign browser Origin, and return **409** while a request is active or queued). `/api/health`
-aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`.
+**On-demand / unloaded start.** Starting `python -m server --model-dir models/ --port 8080` without `-m`/`--preset` brings up the HTTP API and Web UI immediately without loading a model; load, switch, or unload engines on demand via the Web UI Model Switcher or `POST /v1/engine/load` and `POST /v1/engine/unload`, and inspect `GET /v1/status` (`state`, `loaded`, `vision`, `context`).
 
 **Giving part of the VRAM back while it keeps serving** (opt-in, one NVIDIA GPU, [VRAM_ELASTIC.md](VRAM_ELASTIC.md)). With
 `"vram_elastic": true` (engine flag `--vram-elastic`) the expert cache is allocated in 512 MiB segments
@@ -808,14 +804,9 @@ Tests: `serve/test_web_*.py` and `serve/test_web_*.js` (Node), and a browser run
 `WEBTEST_MODULES=<folder with puppeteer-core> node tools/webtest/browser_test.mjs`. `tools/webtest/shots.mjs` takes the page's
 screenshots.
 
-### API request monitor
+### Live telemetry & request monitoring
 
-Off by default, because it keeps prompts and answers in memory. Turn it on with `"api_monitor": true` or
-`serve/server.py --api-monitor`; otherwise the two endpoints answer 404. `/api-monitor` shows the model state, load and unload
-controls, active and queued requests, request bodies, output, separate reasoning and response bodies, with load, queue,
-first-token and decode timings. `GET /api/requests` returns summaries and `GET /api/requests?id=<id>` one request. The
-monitor keeps the newest 100 requests in memory until restart, 262,144 characters per field, with visible truncation flags.
-Headers are not recorded. Treat the history as sensitive when Strata is reachable from a network, and set an API key.
+In `python -m server`, `GET /v1/live` returns active and recent requests, live `tok/s`, totals, and GPU/RAM hardware telemetry, while `GET /metrics` exposes Prometheus metrics (replacing the legacy upstream `--api-monitor` endpoint). Treat request history as sensitive when the server is reachable over a network, and enable `--api-key`.
 
 ---
 
@@ -934,7 +925,7 @@ SlenderEngine uses **in-process vision (`libstrata_vision`)** for Qwen4-35B-A3B 
 
 - **0 MiB VRAM at rest:** The `mmproj` GGUF is staged in pinned host RAM and streamed layer-by-layer on CUDA only while an image is actively being encoded.
 - **Automatic sibling discovery:** Place any `*mmproj*.gguf` (`mmproj-F16.gguf` preferred over `mmproj-BF16.gguf`) beside your model GGUF, or pass `--mmproj <path>` explicitly. Pass `--no-mmproj` (alias: `--no-vision`) to disable vision auto-discovery.
-- **Out-of-the-box `--serve`:** `serve/server.py` uses `InProcPictures` + `GENI`/`BGENI` with 64-bit `img_keys=` content hashing so multi-turn image chats reuse the KV / prefix cache.
+- **Out-of-the-box `--serve`:** `python -m server` uses `MediaManager` (`server/media.py`) + `GENI`/`BGENI` with 64-bit `img_keys=` content hashing so multi-turn image chats reuse the KV / prefix cache.
 
 See **[VISION.md](VISION.md)** for full flags, API examples, and direct `--image` CLI usage.
 

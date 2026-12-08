@@ -7,7 +7,7 @@
 > For **SlenderEngine** setup, build, and serving:
 > - Build from source with CMake presets: `cmake --preset cuda-native && cmake --build --preset cuda-native --target strata` (see [README.md](../README.md#quick-start) and [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md)).
 > - Zero-config worker: `slenderengine --serve -m <model.gguf> --draft <dflash2.pack> -c 262k` (add `--lora <file.gguf>[:scale]` for LoRAs; `--mmproj` / auto sibling `*mmproj*.gguf` for 0-MiB-at-rest in-process vision — see [VISION.md](VISION.md); `--help-env` for `SLENDER_*` env vars).
-> - Web UI & OpenAI/Anthropic HTTP API (port `8095`): `python3 -m serve.server --engine strata --config server-<model>.json --port 8095` (see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)).
+> - Web UI & OpenAI / Anthropic / Codex HTTP API (port `8080`): `python -m server -m <model.gguf> --port 8080` (or `--presets-file server-<model>.json --preset <id> --port 8080`, see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)).
 > - Current verified benchmarks: [BENCHMARKS.md](BENCHMARKS.md).
 
 The legacy upstream Strata 0.2.5 Terminal/app instructions below are retained only for historical reference.

@@ -1,8 +1,6 @@
 # POST /v1/vram: what it does and what it answers (opt-in, one NVIDIA GPU, #533, #1034)
 
-This page is written from `serve/server.py` and the engine's `VRAM` command (`src/program/generate.cpp`,
-`src/core/expert_cache.cpp`), and the cases the unit tests in `serve/test_vram.py` pin. A line marked **(code)** is
-read from the code and has no test of its own; treat it as a statement of intent, not a promise from a measurement.
+This page documents the engine's `VRAM` command (`src/program/generate.cpp`, `src/core/expert_cache.cpp`) and elastic expert-cache resizing (`--vram-elastic`). In `python -m server`, live VRAM state is queried via `GET /v1/engine/vram`; the upstream `POST /v1/vram` notes below are retained as low-level engine reference.
 The measurements are in [DETAILS.md](DETAILS.md) (RTX 5070, Q2_0).
 
 ## What it is

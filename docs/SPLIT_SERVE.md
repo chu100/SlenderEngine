@@ -1,8 +1,11 @@
-# Split serving: read the prompt on one card, make the answer on another
+# Split serving (Legacy Prefill/Decode Hand-Over Note)
 
-> **Status: opt-in, first version, same make of cards on one PC. Not recommended on two alike cards: measured slower than the layer
-> split on every workload we tried ([Measured](#measured)).** Nothing changes unless you turn it on. It needs two cards that can
-> each run the whole model, and it can only pay when one card is clearly better at reading prompts and another at making answers.
+> [!IMPORTANT]
+> **Retired in SlenderEngine:** The legacy upstream `--split-serve` prefill/decode hand-over router (from the retired `serve/` server) was removed when SlenderEngine moved to `python -m server`.
+>
+> **For mismatched multi-GPU setups** (e.g. `RTX 5060 Ti 16 GB + RTX 3060 12 GB`, `RTX 3060 Ti 8 GB + RTX 4060 8 GB`, or `V100 + 2× P100`), use SlenderEngine's native **`--tp auto`** / **`--tp-weights`** Weighted Asymmetric TP and **Smart Asymmetric Layer-Split** instead — see **[MULTI_GPU.md](MULTI_GPU.md#mismatched-gpus---tp-auto--multi-gpu-lora)** and **[SPLIT_ENGINE.md](SPLIT_ENGINE.md)**.
+
+The historical upstream Strata design notes below are preserved only as engineering context.
 
 The idea, the hand-made setup and the first measurements are by @MarcoTool in issue #4000: a router in front of two
 engines, an RTX 3070 reading the prompt and two MI50 cards making the answer, with the session handed over through
@@ -36,7 +39,7 @@ In the run config (`strata-<model>.json`), next to the other keys:
 }
 ```
 
-or `python serve/server.py --split-serve 0,1` (prefill card first). The cards are numbered as `nvidia-smi` numbers them. The option
+or (in the retired legacy server) `--split-serve 0,1` (prefill card first). The cards are numbered as `nvidia-smi` numbers them. The option
 replaces `gpu`; the config must not also name `replicas`, `--layer-split`, `--batch`/`--slots` or `--prompt-cache 0` (the
 server stops at start and says which).
 

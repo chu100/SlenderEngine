@@ -137,7 +137,7 @@ implies `--mmap-experts`).
 ```
 
 ```sh
-.venv/bin/python -m serve.server --engine strata --config strata-ud-q4_k_xl.json --port 8080
+python -m server -m /path/to/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00002.gguf --pack packs/ud-q4_k_xl --max-context 8192 --port 8080
 ```
 
 `engine/strata.exe` is setup's engine on Windows; a self-built one is `build/strata`. The expert profile is the base

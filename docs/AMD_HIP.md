@@ -7,23 +7,22 @@ covered under [Integrated GPUs](#integrated-gpus-mini-pcs).
 
 ## Quick start
 
-Use the matching [desktop app or Terminal](INSTALL.md). The engine package carries the HIP runtime, so only the AMD
-graphics driver must be installed (Windows: [AMD Software: Adrenalin Edition](https://www.amd.com/en/support/download/drivers.html);
-Linux: the kernel's amdgpu driver, no ROCm install). Terminal:
+Build SlenderEngine with ROCm/HIP via `cmake`, generate presets/launchers with `tools/slender_setup.py`, and serve via `python -m server` (default port `8080`):
 
 ```sh
-strata launch --plan       # shows what would happen, changes nothing
-strata launch              # sets up and serves
+# 1. Build for your AMD Radeon GPU (e.g. gfx1100, gfx1151, gfx1201)
+cmake -S . -B build-hip -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1201
+cmake --build build-hip --target strata -j
+
+# 2. Generate configs/launchers or start the HTTP server + Web UI directly
+python3 tools/slender_setup.py
+python -m server -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --bin-dir build-hip --port 8080
 ```
 
-Source checkout on Linux ([SOURCE_INSTALL.md](SOURCE_INSTALL.md#amd-cards)):
-
-```sh
-./setup.sh --backend hip
-```
-
-Setup picks `--backend hip` by itself on a PC with no NVIDIA card Strata can use. Other AMD architectures and mixed AMD/NVIDIA
-runs are not supported. Use the [package table](#ready-made-packages) to match your card.
+Other AMD architectures and mixed AMD/NVIDIA runs are not supported in one engine process. Use the [Build](#build) and [Supported cards](#supported-cards) tables below to match your card.
 
 ## Supported cards
 
@@ -95,11 +94,9 @@ until you ask:
 The start log says which table was taken or why none was (`hipBLASLt tuning table: ...`). Please send that line and a
 prompt-speed run with `on` and `off` from an RX 7000 or Strix Halo card.
 
-## Install with setup (source checkout, Linux)
+## Setup from Source (Linux)
 
-```sh
-./setup.sh --backend hip
-```
+Build with `cmake -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=<gfx>` (see [Build](#build) below), then run `python3 tools/slender_setup.py` to generate configs and `run-<model>-web.sh` launchers (or launch `python -m server` directly):
 
 | Step | What setup does |
 | --- | --- |
@@ -126,16 +123,11 @@ tested path there.
 Every chosen card must be one of the supported architectures. Cards of two families (for example gfx1100 and gfx1201) need
 a system ROCm 7, because AMD's wheels hold one family. A split pays only when no single card holds the model's experts.
 
-Setup does not offer tuning (calibration) on AMD. A tuning run by hand (`./setup.sh --calibrate`) is saved for that AMD card and
-reused. The Monitor shows the card's load, VRAM, temperature and power from Linux sysfs.
+Calibration/tuning on AMD can be saved per card and reused (see [Tuning table](#tuning-table)). System monitoring reads the card's load, VRAM, temperature and power from Linux sysfs.
 
 ## Windows
 
-Install the [app](INSTALL.md) (`Strata-0.2.9-windows-x64-setup.exe` from the
-[release page](https://github.com/Niko1221/Strata/releases/latest); it downloads the engine for the card), or
-install the [Terminal](INSTALL.md#the-terminal) and run `strata launch`. You need Windows 10 or 11 (64-bit), a supported card
-and a current AMD driver. No ROCm or HIP SDK, no compiler, no admin rights. `START-HERE.bat --backend hip` is a
-source-checkout option for developers, not a way to start the released app.
+On Windows 10 or 11 (64-bit) with a supported AMD Radeon card and current AMD Adrenalin driver, build from source using `cmake` / `tools\hip\build_windows.bat`, then run `python tools\slender_setup.py` and `python -m server --port 8080`.
 
 - **Detection:** setup reads the display adapters Windows lists. An integrated Radeon is listed as not supported, except Strix
   Halo ([HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#strix-halo-gfx1151)). Phoenix / Hawk Point (780M / 760M) is not supported on Windows; on Linux it has an
@@ -146,7 +138,7 @@ source-checkout option for developers, not a way to start the released app.
 - **Before the model download,** setup runs `engine\strata-device.exe --list-devices`. If the HIP runtime does not see the
   card, setup stops and points to the driver. With an integrated Radeon, a discrete card is HIP device 1, not 0; `--gpu N` and
   the config's `"gpu"` are HIP numbers.
-- **Several cards:** use the app's card selector or `strata launch --gpu 0,1`. [MULTI_GPU.md](MULTI_GPU.md) lists the
+- **Several cards:** pass `--gpu 0,1` to `slenderengine` or `python -m server`. [MULTI_GPU.md](MULTI_GPU.md) lists the
   combinations measured. A tested Linux pair does not validate the same pair on Windows.
 - **VRAM budget:** `hipMemGetInfo` on Windows does not subtract what the desktop and other programs hold. The engine lowers
   the free figure by what Windows' video memory budget for the process withholds (logged once). `STRATA_WDDM_BUDGET=0` turns
@@ -171,10 +163,8 @@ engine\strata-device.exe --selftest
 ```
 
 **Building it yourself.** `tools\hip\build_windows.bat` (Visual Studio 2022 Build Tools with the C++ workload, Python, git; no
-admin, no AMD GPU) installs ROCm from AMD's TheRock wheels into `.rocm-win`, builds, and packages
-`dist\strata-windows-x64-hip.zip`. `START-HERE.bat --backend hip --prebuilt dist\` installs that one.
-`tools\hip\build_windows.bat tests` also builds the HIP tests. `STRATA_HIP_ARCHS` picks other architectures; for the RX 6000
-package use `STRATA_HIP_ARCHS="gfx1030;gfx1031"` and `package_engine.py --variant rdna2`.
+admin, no AMD GPU) installs ROCm from AMD's TheRock wheels into `.rocm-win`, builds, and outputs a Windows HIP build.
+`tools\hip\build_windows.bat tests` also builds the HIP tests. `STRATA_HIP_ARCHS` picks other architectures (e.g. `STRATA_HIP_ARCHS="gfx1030;gfx1031"` for RX 6000).
 
 ## Build
 
@@ -200,13 +190,11 @@ the card's name, its architecture and the build's list.
 - Do not enable both GPU backends in one build.
 - CMake fetches the pinned llama.cpp revision. For an offline build, point `STRATA_GGML_DIR` at a checkout of that exact
   revision.
-- Linux engine packages: `VARIANT=rx6000 packaging/build_hip_linux.sh`.
-- **A hand-built engine has no tuning table.** The packaged engines carry `tuning/<arch>-hipblaslt-<version>.txt` beside the binary
-  ([Ready-made packages](#ready-made-packages) lists which); a build made with plain `cmake` and started
-  through `serve/server.py` has none, and the prompt GEMMs fall back to plain hipBLAS. On Strix Halo (gfx1151) that read prompts
+- **A hand-built engine has no tuning table.** A build made with plain `cmake` and started
+  through `python -m server` has none unless you provide it, and the prompt GEMMs fall back to plain hipBLAS. On Strix Halo (gfx1151) that read prompts
   20-25% slower in one report (1,043 against 826 tok/s at 8K, hipBLASLt 1.4.1, a single run per arm, not a paired A/B). Point
   `STRATA_HIPBLASLT_TUNING` at the file in `tools/hip/` (`gfx1151-hipblaslt-100401.txt` for hipBLASLt 1.4.1), or copy it into a
-  `tuning/` folder next to the `strata` binary. The start log then has the line `prefill gemm: hipBLASLt tuning enabled (N rows,
+  `tuning/` folder next to the `slenderengine`/`strata` binary. The start log then has the line `prefill gemm: hipBLASLt tuning enabled (N rows,
   gfx1151, version 100401)`; without it, no table was taken.
 
 Run the registered checks with:
@@ -238,12 +226,14 @@ build-hip/strata --serve \
   --adapt-every 0 --pcie-frac 0 --vram-reserve-mib 1024
 ```
 
-`--serve` is the engine's internal token protocol. For a browser or OpenAI API, put these args in the `args` array of the
-[server JSON example](ORCA.md#local-server), set `exe` to `build-hip/strata`, and use the matching pack's `tokenizer`
-directory:
+`--serve` is the engine's internal token protocol. For a browser Web UI or OpenAI / Anthropic / Codex API, launch **`python -m server`** pointing `--bin-dir` at `build-hip` (or use a PresetStore JSON generated by `tools/slender_setup.py`; see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)):
 
 ```sh
-.venv/bin/python -m serve.server --engine strata --config strata-hip.json --port 8080
+python -m server \
+  -m /path/to/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --pack packs/iq3xxs \
+  --ple /path/to/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf \
+  --bin-dir build-hip --max-context 4096 --kv int8 --port 8080
 ```
 
 - Select the AMD device with `ROCR_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES` if needed.
@@ -253,7 +243,7 @@ directory:
 - Large pinned host allocations can fail on ROCm even when RAM is free. `--mmap-experts` avoids allocating the full pinned
   arena; it depends on OS file-cache residency and does not make SSD access equal to RAM.
 - **The card also drives a Linux desktop:** keep more VRAM free than the default, for example
-  `./setup.sh --vram-reserve-mib 3072`. With the cache filling the card, the desktop's next VRAM need makes amdgpu move
+  `--vram-reserve-mib 3072` (via `--extra-arg "--vram-reserve-mib 3072"` in `python -m server`). With the cache filling the card, the desktop's next VRAM need makes amdgpu move
   memory to system RAM, and the OOM killer can end the compositor or apps.
 
 **Long prompts on a big card: the lend-coverage line.** With `--resident-experts` the prompt path borrows cache slots, and
@@ -267,7 +257,7 @@ machine then swaps or stalls, raise it. Re-check after a ROCm update.
 
 | Switch | Default | Effect |
 | --- | --- | --- |
-| `STRATA_SH_STREAM=1` | Off on HIP, except the gfx1151 table | Shared-expert fork on its own stream. Output is identical; speed goes both ways by PC. `./setup.sh --calibrate` measures it and writes it to the config's `"env"` only when it wins by more than 3%. |
+| `STRATA_SH_STREAM=1` | Off on HIP, except the gfx1151 table | Shared-expert fork on its own stream. Output is identical; speed goes both ways by PC; test with an A/B run before enabling permanently. |
 | `STRATA_MTP_SIDE_STREAM` | Off on HIP, on for gfx103x | `=0` turns it off on gfx103x, `=1` creates it on another HIP card |
 | `STRATA_DENSE_MMQ=1` | Off | Dense GGUF prompt projections through int8 MMQ kernels instead of dequantize + hipBLAS. Greedy text can diverge after a few dozen tokens (q8_1 rounding). |
 | `STRATA_HIP_ADAPT_KERNEL_COPY=1` | Off | Adaptive-tier swaps copied by a kernel instead of the SDMA engine; a workaround for a gfx1030 hang with MMQ prompts and adaptive swaps (untested by the reporter) |
@@ -325,7 +315,7 @@ shorter chunks, an output row stride not divisible by eight, and `STRATA_GDN_REC
 and numerical checks were run on gfx1151 only.
 
 > **Measured on:** Ryzen AI Max+ 395 (gfx1151), ROCm 7.14.1, UD-IQ4_XS, engine version not recorded, whole-prompt `prompt_ms`, 11 alternating
-> pairs per row, geometric mean of off / on. "Section 5" is the nine variables of STRIX_HALO.md section 5; "defaults" is the
+> pairs per row, geometric mean of off / on. "Section 5" is the Strix Halo fast-switch set ([HARDWARE_GUIDES.md#strix-halo-gfx1151](HARDWARE_GUIDES.md#strix-halo-gfx1151)); "defaults" is the
 > engine without them.
 
 | Tokens | Arm | Off -> on | Off / on |
@@ -423,7 +413,7 @@ signed dot4 instruction and a 100 MHz wall clock. Switch defaults for gfx12 are 
   expert rows are fetched over PCIe and how many are computed by the CPU pool. The x16 share (0.55) was measured on
   a machine where the link was the cheap side; on an R9700 with idle CPU cores it is the pool: IQ3_S, 3 rotated
   pairs, PLE direct, **8K decode 86.1 -> 94.6 tok/s at 0.15 (+9.9%), 32K 67.2 -> 84.4 (+25.6%)**, 64K 69.1 -> 72.3
-  (+4.7%), prompt speed unchanged. Under `serve/server.py` a short chat decodes 84.4 -> 93.2 (+10.4%). The CPU lane
+  (+4.7%), prompt speed unchanged. Under `python -m server` a short chat decodes 84.4 -> 93.2 (+10.4%). The CPU lane
   rounds a missing expert's FP32 rows differently from the GPU lane, so this changes bits: the first-token KL of 0.0
   against 0.55 is **0.0013 mean** (median 0.0011, max 0.0047, same top-1 in 12 of 12 prompts), below the engine's own
   implementation-noise scale. gfx12 native packs therefore **start** at 0.15 (`STRATA_PCIE_FRAC_DEFAULT=old` restores
@@ -553,7 +543,7 @@ On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP nu
 
 gfx906 is wave64 and has no WMMA and no packed byte arithmetic, so the wave32 backend refuses it. A separate opt-in build
 compiles the CUDA sources as HIP through a small compat layer (`include/strata/platform/hip_compat/`), with a CUDA warp mapped
-to a logical half of the 64-lane wavefront. Setup does not build it: build by hand and run `serve/server.py` with a config as
+to a logical half of the 64-lane wavefront. Build by hand with `cmake` (below) and run `python -m server --bin-dir build-906` as
 on any other card.
 
 The gfx906 build is community-tested: the maintainers have no gfx906 card, and the engine here is checked to compile for
@@ -623,8 +613,7 @@ CASES=$(awk 'NR>2 {printf " --case %s,%s,%s,%s,%s", $1, $5, $2, $3, $4}' tools/h
 
 The file's second line names the architecture and version (`STRATA_HIPBLASLT_TUNING_V1 gfx1201 100401`). Save it as
 `tools/hip/<arch>-hipblaslt-<version>.txt` for setup, or point `STRATA_HIPBLASLT_TUNING` at it. Compare the prompt speed with and
-without it before keeping it. For an engine package, `packaging/stage_tuning.py` (Linux) and `tools/hip/package_windows.py`
-copy the tables that match the bundled hipBLASLt into the package's `tuning/` folder. `STRATA_HIPBLASLT_VERBOSE=1` reports
+without it before keeping it. Place matching tables in a `tuning/` folder next to your built binary (or point `STRATA_HIPBLASLT_TUNING` at the file directly). `STRATA_HIPBLASLT_VERBOSE=1` reports
 fallbacks; look for `fallbacks=0`. The test `hip_prefill_hipblaslt_gemm` is a smoke test (it checks 2 rows), and it does not
 prove that every solution id is valid.
 

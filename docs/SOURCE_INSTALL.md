@@ -112,7 +112,7 @@ its options and model preparation differ from Windows/Linux. Read [MAC.md](MAC.m
 
 Use `START-HERE.bat` on Windows or `./setup.sh` on Linux. Source setup detects supported Radeon cards;
 `--backend hip` selects HIP explicitly on a mixed-vendor PC. Build dependencies, architecture support and
-measurements are in [AMD_HIP.md](AMD_HIP.md). Ryzen AI Max uses the [Strix Halo guide](STRIX_HALO.md).
+measurements are in [AMD_HIP.md](AMD_HIP.md). Ryzen AI Max uses the [Strix Halo guide](HARDWARE_GUIDES.md#strix-halo-gfx1151).
 
 Do not assume every AMD card, quantization or feature has been validated. Follow the exact backend guide.
 Intel Arc is a separate Linux SYCL path with its own [model preparation instructions](INTEL_ARC.md).

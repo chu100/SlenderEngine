@@ -1,96 +1,90 @@
-# The all-cards split engine (starts by itself on the cards it has been run on; `--split-engine off` turns it off)
+# Tensor-Parallel Split Engine (`slenderengine-split-*` / `src/split/`)
 
-`strata-split` gives every card a share of **every** layer instead of some of the layers, and the cards exchange the layer sums through
-page-locked host memory. It is built from [sFNX](https://github.com/johnfink8/sfnx) by John Fink (MIT; the licence and credit travel with the
-code in `third_party/sfnx`). Strata starts it by itself when the rule below says yes, and starts the normal layer split, with no message, when it does not.
+The tensor-parallel split engine (`slenderengine-split-qwen4-{2,4}` for Qwen4-35B-A3B and `slenderengine-split-{2,3,4}` for Qwen3.8-Flash-Next; legacy `strata-split-*` aliases are still installed beside them) gives every card a slice of **every** layer instead of partitioning layers across cards, and exchanges layer reductions through page-locked host memory (with zero CUDA peer API calls required on GeForce cards). It builds on [sFNX](https://github.com/johnfink8/sfnx) by John Fink (MIT; license and credit travel with the code in `third_party/sfnx`).
 
-## What it is for
+## Unified `--tp [N|auto]` Entrypoint & Mismatched GPUs
 
-Qwen3.8-Flash-Next on two or more big identical cards on Linux, when the whole model fits in the cards' memory. With the normal layer split one
-card works while the other waits; here all cards read the weights at the same time, so answers are written faster.
+You do not need to invoke the split binary by hand — pass `--tp` directly to `slenderengine` (or `python -m server`):
 
-Measured on two RTX A6000 (48 GB), UD-Q4_K_XL, 128K context, against the normal layer split (3 interleaved pairs, medians of 3 runs;
-`phaseA-tests/sfnx/RESULTS.md`):
+```bash
+# Auto-route matched or mismatched GPUs between Weighted Asymmetric TP and Smart Layer-Split
+slenderengine --gpu 0,1 --tp auto \
+  -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --draft pack/qwen4-dflash2-q4_0.pack -c 131k
 
-| | normal layer split | all-cards split |
-| --- | --- | --- |
-| code edit, tokens per second | 195 | 377 to 394 |
-| new code | 139 to 144 | 189 to 232 |
-| prose | 93 | 139 to 146 |
-| agent loop (sampled, up to 123K-token prompts) | 112 to 119 | 165 |
-| 8K / 32K / 114K prompt, first token | 4.6 / 14.8 / 37.2 s | 2.50 / 9.4 / 34.0 s |
-| one, 2, 4, 6 requests at once (combined tokens per second) | 69, 104, 144, 168 | 108, 169, 212, 224 |
-| a 28K prompt joins running requests: its first token / the longest stall of the others | 8.0 s / 8.0 s | 8.45 s / 2.29 s |
-| the 61-task quality suite (temperature 0) | 57 of 61 | 57 of 61 (the same four fail) |
+# Explicit TP2 or TP4 with weighted asymmetric sharding (e.g. 5060 Ti 16 GB + 3060 12 GB -> auto 56:44)
+slenderengine --gpu 0,1 --tp 2 --tp-weights auto \
+  -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --draft pack/qwen4-dflash2-q4_0.pack -c 131k
 
-## When it starts by itself, and how to turn it off
+# Explicit manual weights + stacked Multi-GPU LoRA Phase 2b (zero extra cross-card communication)
+slenderengine --gpu 0,1 --tp 2 --tp-weights 56,44 \
+  -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --lora adapters/domain.gguf:1.0 --draft pack/qwen4-dflash2-q4_0.pack -c 131k
 
-Auto starts it on:
+# Via python -m server (Web UI + OpenAI / Anthropic / Codex API on port 8080)
+python -m server -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --gpu 0,1 --tp 2 --lora adapters/domain.gguf:1.0 --batch 4 --max-context 131072 --port 8080
+```
 
-- **NVIDIA:** 2 cards of compute capability 8.6 (RTX A6000) or 12.0 (RTX PRO 6000 Blackwell), the same model of card and memory size. On these cards the split
-  with its MTP drafter decodes faster than the layer split with DFlash2, so Auto picks it.
-- **AMD:** 4 Radeon AI PRO R9700 cards (gfx1201) with a UD-Q4_K_XL-type file (routed experts Q4_K, Q5_K, Q5_1 or Q8_0).
+### How `--tp auto` & `--tp-weights` Work
 
-Every other case keeps the layer split without a message. On AMD that includes 2 and 3 R9700 cards, other AMD architectures, and the IQ3_S set
-(its i-quant tiles are a first, untuned version and the layer split is faster today).
+- **Router (`include/strata/program/multi_gpu_router.hpp`):** Probes each visible GPU's compute capability (`min_cc_for_tp = 75`), memory bandwidth (`max_bw_ratio = 2.2`), and free VRAM (with safety margin), checks for a sibling `slenderengine-split-*` binary and supported quant/card count (`{2, 4}` for Qwen4, `{2, 3, 4}` for Flash-Next), and selects **Weighted Asymmetric TP** when all checks pass or **Smart Asymmetric Layer-Split** otherwise (e.g. `RTX 3060 Ti 8 GB + RTX 4060 8 GB` falls back cleanly to bandwidth-weighted layer-split with the fastest/largest card on `last_st`).
+- **Weighted Asymmetric TP (`--tp-weights auto | w0,w1,...`, env `SLENDER_TP_WEIGHTS`):** Uses water-filling bandwidth & VRAM simplex projection (`src/split/src/card_split.hpp`) with a **`1.05` symmetry deadband** (cards within 5% stay evenly split) and 32-aligned `ff` / `gdn` / `vocab` partitioners — e.g. `5060 Ti 16 GB + 3060 12 GB` automatically partitions `56:44` with 128/128 bit-exact parity vs uniform TP4.
+- **Multi-arch fatbins (`-DSTRATA_SPLIT_ARCHS`):** Compile a single split binary for mixed GPU generations with `-DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_ARCHS="86;89;120"` (or include `75` for Turing). Per-card runtime SM dispatch (`CardCap`) ensures every card runs its native kernels with 0 register spills.
 
-Both sides need all of this: Linux; the Qwen3.8-Flash-Next shapes (48 layers, 512 experts) in a file the engine reads (checked from the tensor
-types, not the name); **all routed experts fit in the cards' memory** (the memory that is free when the launch is made, minus the engine's 700 MiB reserve: cards that other programs hold get the layer split with DFlash2 and no draft-layer fetch); enough free RAM for what stays in RAM (the 27.5 GiB embedding table, about
-3 GiB of buffers, the 4 GiB conversation cache and 8 GiB spare, about 43 GiB; measured 31 GB at start and 35 GB after long prompts); a context of
-131072 or less. The split uses the MTP drafter, so Strata fetches the MTP draft layer (about 5.2 GB) when it is not on the disk; if that layer is
-missing, the launch is a quiet layer split.
+## Multi-GPU LoRA Phase 2b (Zero Extra Communication)
 
-**Turn it off:** `strata launch --split-engine off`, or `"split_engine": "off"` in the run config, or `STRATA_SPLIT_ENGINE=0` in the environment.
-**Ask for it:** `--split-engine on` (or `"on"` in the config) uses the same rule, but says why in one line when it cannot run. It also runs the
-cases Auto leaves out (2 or 3 R9700 cards, the IQ3_S set on AMD, other AMD cards, 3 or 4 NVIDIA cards); the line says which part has not been run.
+Both `slenderengine-split-qwen4-{2,4}` and `slenderengine-split-{2,3,4}` support stacked GGUF LoRA adapters via `--lora FILE[:SCALE]` and `--lora-scaled FILE SCALE` (repeatable, forwarded automatically by `slenderengine --tp` and `python -m server`):
 
-If the engine refuses or fails to start, the server says so in one line and starts the normal layer split (`serve/server.py`,
-`start_engine_or_fallback`). A crash after it was running restarts the same engine (the fallback is for starting only).
+- **Zero extra cross-card communication:** Dense projections (`q/k/v/o`, `ssm_*`, `idx_*`, `router`, `hc_*`, `shexp`), **3D MoE `ffn_down_exps`**, and host `token_embd` are sharded across TP cards following each card's exact (symmetric or asymmetric) partition, folding directly into the existing all-reduce with **0% overhead when no adapter is loaded**.
+- **CUDA-graph-safe & exact parity:** Uses 0-spill `k_lora_moe_jobs_add` decode/prefill kernels, folds an FNV-1a `lora_digest` into session/checkpoint cache keys so adapter changes never collide in cache, achieves exact **TP1 = TP2 = TP4** greedy parity, and works seamlessly with **DFlash2** (`--spec 6`).
 
-## In the desktop app
+## Multi-GPU Wave 3C & NUMA Environment Switches
 
-The app follows the same rule as the Terminal (Linux only, so the Windows and macOS apps never see it). On a computer where the rule says yes, Auto in the Models screen is the all-cards
-split engine with the MTP draft layer: the plan (`strata drafting plan`, no `--no-split`) says `split` and, when the draft layer is not on the disk, `mtp_needed` (about 5.2 GB); the Load
-fetches that layer once through the same installer step the MTP choice uses (it names the model's own files folder, so the model is not downloaded again), and the start asks Control
-(`strata split-engine apply`) to turn the run config the app built into the split engine's, with the app's request slots (default 4) as the lanes (1 to 8). A choice the person made keeps
-its meaning: DFlash2 or Off stay on the layer split, and the app asks the rule with the choice in hand, so Auto on the screen over a saved DFlash2 is Auto. If the draft layer cannot be
-downloaded, the Load says so in one line and goes on with the layer split and the plan DFlash2's again (`--no-split` is still there for that call and for a person to use). If the split engine will not come
-up, the server starts the layer split itself (as above) and the load says so in one line. The second try after a failed start is the layer split with one request at a time.
+Canonical `SLENDER_*` environment variables for `src/split/` (legacy `STRATA_*` / `FNX_*` aliases remain accepted):
 
-## No card writes into another card's memory (NVIDIA, and AMD when the check fails)
+| Environment Variable | Values / Default | What It Does |
+|---|---|---|
+| `SLENDER_TP_WEIGHTS` | `auto` (default) or `w0,w1,...` | Per-card TP sharding weights for mismatched GPUs (overridden by `--tp-weights`). |
+| `SLENDER_HEAD_SCREEN` | `1` (default), `0` | 2-bit proxy `Q8S` LM-head screener for `T <= 8` in Qwen4 split (`0` opts out). |
+| `SLENDER_DF2_SHARD_HEAD` | `1` (default), `0` | Shares one per-card sharded 2-bit `Q8S` screen + weights across GPUs for full-vocab CUDA-graph-captured DFlash2 drafting, freeing **~600 MiB on Card 0** (`+596 MiB` TP2 / `+634 MiB` TP4) and reducing draft/verify latency (`0` opts out). |
+| `SLENDER_TP4_HIER_AR` | `auto` (default), `0`, `1`, `2` | 4-card PIX-first hierarchical all-reduce (auto-detects 2×2 PIX/PXB topology, 0 extra VRAM): `0` = flat, `1` = 2-phase PIX-first pairwise (-50% PXB traffic), `2` = 3-phase PIX-RS / PXB-exch / PIX-AG (-75% PXB traffic). `auto` selects flat where flat wins decode; `1` and `2` are opt-in. |
+| `SLENDER_HIER_NUMA` | `1` (default), `0` | 3-card NUMA-aware socket-local hierarchical all-reduce (`k_ring_hier3`, 0 spills, zero peer APIs) when 2 cards share a socket and 1 sits across UPI (`0` opts out). |
 
-sFNX as published needs the cards to write into each other (CUDA peer access): GeForce drivers refuse that, and its start checks need the
-IOMMU in identity mode, which most Linux PCs do not have by default. Here the buffers the cards exchange sums through live in page-locked
-host memory that both cards read and write with ordinary loads and stores. No peer API is called anywhere on NVIDIA: `tests/split/test_split_engine.py`
-fails if one appears in `src/split`, and `packaging/build_split_cuda.sh` fails if the built engine can call one. The IOMMU and BAR1 start
-checks are removed because the path they protect no longer exists.
+---
 
-## AMD (Radeon AI PRO R9700, gfx1201)
+## What It Is For & Verified Benchmarks
 
-The same sources build for HIP (`-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201`, `packaging/build_split_hip.sh`): gfx12 WMMA tiles, wave32, the HIP runtime through the tree's
-hip_compat shim. `AUTO_SPLIT_AMD_ARCHS`, `AUTO_SPLIT_AMD_CARD_COUNTS` and `AUTO_SPLIT_AMD_EXPERT_TYPES` in `strata_control/split_engine.py` name what Auto starts; removing an entry keeps
-the layer split there while `--split-engine on` still runs the split. It looks for `strata-split-<N>-gfx1201` beside the engine.
+With pipeline layer-split one card works while the others wait; with tensor parallelism every card reads its weight slice simultaneously, multiplying memory bandwidth during decode and prefill. For current verified SlenderEngine **Qwen4-35B-A3B** TP2 and TP4 measurements (including Wave 3C and 50K/150K context), see **[BENCHMARKS.md](BENCHMARKS.md)**.
 
-**Other AMD cards the package has code for (gfx1100, gfx1101, gfx1102, gfx1103 and gfx1200) are opt-in:** only `--split-engine on` starts it there, and before the model loads the engine runs a
-kernel self-test on every card (`src/split/src/hip/selftest_policy.hpp`: the expert tile and the attention tile's WMMA shapes). It prints one line saying the card has not been run and asking for a report;
-if the self-test fails, the line says so and Strata starts the normal layer split. `FNX_SELFTEST=1` runs the self-test on gfx1201 too.
+## No Card Writes Into Another Card's Memory (NVIDIA, and AMD Fallback)
 
-The cards exchange sums differently from NVIDIA here. By default (`FNX_PEER` unset) the engine probes every directed pair of cards at start (kernel stores into the peer, a full read-back
-compare, a flag round trip) and, if all pass, pushes the decode sums and the attention merge with kernel stores into the receiver's memory (never `hipMemcpyPeerAsync`); on any
-failure, or with `FNX_PEER=0`, it uses the host-memory exchange for the whole run and prints one plain line. Peer access is enabled in exactly one file (`src/split/src/hip/peer.h`), pinned by
-`tests/split/test_split_engine.py`. `FNX_PF_RCCL=1` (off by default, needs the peer push) sums the prompt chunks through RCCL, which is loaded with `dlopen` and never linked: without
-`librccl.so.1`, or if its self-test fails, the engine says so in one line and keeps the host exchange (`tools/rccl_policy_test.cpp`). Numbers and open items: `phaseA-tests/sfnx/RESULTS-HIP.md`.
+sFNX as originally published required CUDA peer-to-peer writes, which GeForce drivers refuse and which depend on IOMMU identity mode. SlenderEngine exchanges reductions through page-locked host memory that all cards read and write with ordinary loads and stores — **no CUDA peer-memory API is called anywhere on NVIDIA**, pinned by `tests/split/test_split_engine.py`.
 
-## DFlash2 instead of the MTP draft layer (engine flag; the launcher starts it only when you choose both)
+## AMD HIP Split Builds (`gfx1201` & Opt-In `gfx11xx`/`gfx1200`)
 
-`strata-split-N --draft dflash2 --draft-model PACK --draft-vocab FILE` (or `FNX_DRAFT=dflash2`) drafts with the DFlash2 block drafter instead of the MTP draft layer: one drafter a lane on the first card (about 0.7 GB for the pack and the draft head, about 75 MiB a lane), the taps of layers 5, 15, 25, 35 and 45 made inside the window graphs, nothing exchanged between the cards. Answers are those of the MTP split and of the split with no drafter (greedy hashes equal, 1 and 8 users). It is measured faster on greedy code and JSON (+5 to +14%) and slower on sampled text and agent turns, and at 4 users, so Auto keeps the MTP draft layer and nothing starts it by itself. The launcher and the app start it only for a person who chose DFlash2 by name (`--drafting dflash2`) and the split engine on (`--split-engine on`): the run config then carries `--draft dflash2 --draft-model PACK` instead of `--mtp`, the MTP layer is not loaded or needed, and `--parallel N` sets the lanes as before. With the split engine on Auto, DFlash2 chosen by name keeps the normal layer split with DFlash2. Numbers: `phaseA-tests/round0212/RESULTS-SPLITDF2.md`. Testers' switches: `FNX_DF2_CONF` (0.35), `FNX_DF2_DEFER`, `FNX_DF2_REFRESH`, `FNX_DF2_CALL_MS`, `FNX_DF2_TRACE`, `FNX_SPECULATE=0` (one row a window, no drafts).
+The same `src/split/` sources build for HIP (`-DSTRATA_ENABLE_HIP=ON -DSTRATA_BUILD_SPLIT=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201`): gfx12 WMMA tiles, wave32, and the HIP runtime through `include/strata/platform/hip_compat/`.
 
-## Not proven
+- **Self-test on unvalidated AMD targets (`gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1200`):** Runs `src/split/src/hip/selftest_policy.hpp` (expert + attention WMMA shapes) before loading weights (`FNX_SELFTEST=1` runs it on `gfx1201` too).
+- **Peer push vs host exchange:** By default (`FNX_PEER` unset), probes each directed card pair at startup and uses kernel stores into peer memory if all pass, falling back to host-memory exchange (`FNX_PEER=0`) on any failure. `FNX_PF_RCCL=1` (opt-in) sums prompt chunks via `dlopen`'d `librccl.so.1`.
 
-No GeForce pair has been tested (there is none in the lab). Three and four NVIDIA cards, Windows and macOS, a 64 GB RAM PC
-with two big cards, and contexts over 128K have not been run. The copy-engine ring now used for prompts differs in its last bits from sFNX's GPU-thread ring (`FNX_PF_RING_SM=1`, kept): 39 of 61 suite answers are identical between the two. Answers differ from the normal layer split's in the same way (29 of 61 identical), because the arithmetic differs.
+## DFlash2 in the Split Engine
+
+Pass `--draft dflash2 --draft-pack <file.pack>` (or shorthand `--draft <file.pack>`, plus optional `--draft-vocab <file>`) with `--tp 2` or `--tp 4`. With Wave 3C (`SLENDER_HEAD_SCREEN=1` + `SLENDER_DF2_SHARD_HEAD=1`, both ON by default), DFlash2 shares the per-card sharded 2-bit `Q8S` screen and runs its sharded head inside the captured CUDA graph — freeing ~600 MiB on Card 0 while matching non-speculative greedy tokens bit-for-bit (including with Multi-GPU LoRA). Optional tuning switches: `FNX_DF2_CONF`, `FNX_DF2_DEFER`, `FNX_DF2_REFRESH`, `FNX_DF2_CALL_MS`, `FNX_DF2_TRACE`, `FNX_SPECULATE=0`.
 
 ## Build
 
-`-DSTRATA_BUILD_SPLIT=ON -DSTRATA_GGML_DIR=<llama.cpp checkout> [-DSTRATA_SPLIT_CARDS="2;3"] [-DSTRATA_SPLIT_ARCH=86]` builds
-`strata-split-N` per card count; `packaging/build_split_cuda.sh` does that with the release engine's toolchain rules and checks the result (`packaging/build_split_hip.sh` for AMD).
+```bash
+# Multi-arch CUDA split fatbin (e.g. Ampere + Ada + Blackwell) for TP2 & TP4
+cmake -S . -B build/split -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DSTRATA_BUILD_SPLIT=ON \
+  -DSTRATA_SPLIT_CARDS="2;4" \
+  -DSTRATA_SPLIT_ARCHS="86;89;120"
+cmake --build build/split --target strata slenderengine-split-qwen4-2 slenderengine-split-qwen4-4 -j
+```
+
+- Single-architecture builds can pass `-DSTRATA_SPLIT_ARCH=89` (or omit both to inherit `CMAKE_CUDA_ARCHITECTURES`).
+- Target names: `slenderengine-split-qwen4-{2,4}` (Qwen4) and `slenderengine-split-{2,3,4}` (Flash-Next), with backwards-compatible `strata-split-*` aliases created beside them.
+- For offline builds without fetching llama.cpp, add `-DSTRATA_GGML_DIR=<path to pinned llama.cpp checkout>`.

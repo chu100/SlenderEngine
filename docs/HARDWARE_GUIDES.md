@@ -2,7 +2,7 @@
 
 Complete copy-paste build, pack, and run recipes for every supported NVIDIA hardware tier (plus AMD ROCm/HIP pointers).
 
-All example configs referenced below are validated against `src/runtime/cli.cpp` and live in [`examples/`](../examples/). For all current verified measurements across tiers, see [BENCHMARKS.md](BENCHMARKS.md); for Web UI & OpenAI API serving on port `8095`, see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md).
+All example configs referenced below are validated against `src/runtime/cli.cpp` and live in [`examples/`](../examples/). For all current verified measurements across tiers, see [BENCHMARKS.md](BENCHMARKS.md); for Web UI & OpenAI / Anthropic / Codex API serving on port `8080` (`python -m server`), see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md).
 
 > [!TIP]
 > **Zero-Config Quick Invocation:** You don't need a config file to get started — run:
@@ -165,6 +165,8 @@ slenderengine --model models/MiniCPM5-15B-A2.5B-Q8_0.gguf \
   --ctx 32768 --vram-budget auto --drafter auto --spec 8 --bench-pp 512 --bench-tg 128
 ```
 
+> **Optional PCIe x16 / Gen5 decode lookahead (Wave 2D):** On PCIe x16 or Gen5 hosts where routed experts spill to RAM, you can test the 0-ULP opt-in `L -> L+1` expert lookahead pre-copy via `SLENDER_EXPERT_LOOKAHEAD=2` (default `0` so speculative copies do not contend on PCIe x8 / DDR4). See [PAGED_EXPERTS.md](PAGED_EXPERTS.md) for `SLENDER_EXPERT_LOOKAHEAD_CAP`, `_MIN_VOTES`, and `_STATS`.
+
 ---
 
 ## RTX 20-Series & GTX 16xx (`sm_75` Turing)
@@ -226,19 +228,37 @@ On **V100 32 GB**, you can run `Q8_0` directly and add `--batch 4 --batch-mtp` f
 
 ---
 
-## Multi-GPU (2× / 4×)
+## Multi-GPU (2×–4×, Matched & Mismatched GPUs)
 
 Pass `--gpu 0,1` (2× GPUs) or `--gpu 0,1,2,3` (4× GPUs) — SlenderEngine sets `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER=PCI_BUS_ID` internally before CUDA init, auto-detects P2P vs non-P2P (falling back seamlessly to pinned-host staging on consumer boards without P2P), and rebalances Stage 3 (`lm_head` + MTP) automatically on 4-GPU splits (`10/10/11/9`).
 
+### Unified `--tp [N|auto]` & Mismatched Multi-GPU Rigs
+
+SlenderEngine supports **heterogeneous consumer multi-GPU pairs** (e.g. `RTX 5060 Ti 16 GB + RTX 3060 12 GB` or `RTX 3060 Ti 8 GB + RTX 4060 8 GB`) in both Tensor Parallel and Layer-Split modes:
+
+- **Multi-arch split fatbin:** Build `slenderengine-split-qwen4-{2,4}` / `slenderengine-split-{2,3,4}` for mixed compute capabilities with `-DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_ARCHS="86;89;120"`.
+- **Automatic mode routing (`--tp auto`):** Probes each GPU's bandwidth, free VRAM, and compute capability (`min_cc = 75`, `max_bw_ratio = 2.2`). When the model fits across the cards with acceptable BW balance, `--tp auto` launches **Weighted Asymmetric TP** (`--tp-weights auto`, water-filling BW/VRAM weights with a `1.05` symmetry deadband — e.g. `56:44` on `5060 Ti 16 GB + 3060 12 GB`); otherwise it falls back cleanly to **Smart Asymmetric Layer-Split** (`proportional_layers_bw`, placing the fastest/largest GPU on `last_st` for LM head + drafter — e.g. `3060 Ti 8 GB + 4060 8 GB`).
+- **Explicit weights:** Override auto weighting via `--tp-weights 56,44` (or `SLENDER_TP_WEIGHTS=56,44`).
+
 ```bash
-# 2x GPUs (128K --kv int8, 4 concurrent batch slots with pipelined MTP)
+# Unified --tp auto (auto-picks Weighted Asymmetric TP vs Smart Asymmetric Layer-Split)
+slenderengine --gpu 0,1 --tp auto \
+  -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --draft pack/qwen4-dflash2-q4_0.pack -c 131k
+
+# Explicit weighted asymmetric TP2 (e.g. RTX 5060 Ti 16 GB + RTX 3060 12 GB) + Multi-GPU LoRA
+slenderengine --gpu 0,1 --tp 2 --tp-weights auto \
+  -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --lora adapters/style.gguf:1.0 --draft pack/qwen4-dflash2-q4_0.pack -c 131k
+
+# 2x GPUs layer-split preset (128K --kv int8, 4 concurrent batch slots with pipelined MTP)
 slenderengine --config examples/config.qwen4-2gpu.json --gpu 0,1 \
   --pack pack/qwen4-q8 \
   --native models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
   --mtp models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
   --bench-pp 4080 --bench-tg 128
 
-# 4x GPUs (256K 100% VRAM residency, 12 concurrent batch slots with pipelined MTP)
+# 4x GPUs layer-split preset (256K 100% VRAM residency, 12 concurrent batch slots with pipelined MTP)
 slenderengine --config examples/config.qwen4-4gpu.json --gpu 0,1,2,3 \
   --pack pack/qwen4-q8 \
   --native models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
@@ -246,7 +266,7 @@ slenderengine --config examples/config.qwen4-4gpu.json --gpu 0,1,2,3 \
   --bench-pp 4080 --bench-tg 128
 ```
 
-For deeper multi-GPU options (`--layer-split`, `--peer-device`, `--batch-groups`, `--pipeline-windows`, `--trim-stage-weights`), see [MULTI_GPU.md](MULTI_GPU.md) and [SPLIT_ENGINE.md](SPLIT_ENGINE.md).
+For deeper multi-GPU options (`--layer-split`, `--tp-weights`, Multi-GPU LoRA, Wave 3C `SLENDER_HEAD_SCREEN` / `SLENDER_DF2_SHARD_HEAD` / `SLENDER_TP4_HIER_AR`, NUMA stage ordering on `V100 + 2× P100`, `--peer-device`, `--batch-groups`, `--pipeline-windows`, `--trim-stage-weights`), see [MULTI_GPU.md](MULTI_GPU.md), [SPLIT_ENGINE.md](SPLIT_ENGINE.md), and [NVIDIA_V100.md](NVIDIA_V100.md).
 
 ---
 

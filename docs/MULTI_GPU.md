@@ -3,11 +3,11 @@
 This page documents multi-GPU **pipeline layer-split** execution (`--layer-split`, `--gpu 0,1[,2,3]`) across 2 or more NVIDIA or AMD GPUs.
 
 > [!NOTE]
-> - **Quick copy-paste 2× / 4× recipes & Tensor Parallel (TP2/TP4):** SlenderEngine supports **both** Pipeline Parallelism (`--layer-split`, documented below) and Tensor Parallelism (`src/split/`, see [SPLIT_ENGINE.md](SPLIT_ENGINE.md) and [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#multi-gpu-2x--4x)).
+> - **Unified `--tp [N|auto]` & Mismatched Multi-GPU:** Pass `--tp auto` (or `--tp 2` / `--tp 4`) with `--gpu 0,1[,2,3]` to let SlenderEngine automatically choose between **Weighted Asymmetric Tensor Parallelism** (`slenderengine-split-qwen4-{2,4}` / `slenderengine-split-{2,3,4}`, `--tp-weights auto|w0,w1,...`) and **Smart Asymmetric Layer-Split** (`--layer-split`, documented below) — see [SPLIT_ENGINE.md](SPLIT_ENGINE.md) and [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#multi-gpu-2x--4x).
 > - **Current multi-GPU benchmarks:** Legacy Strata 0.1.x Flash-Next tables have been removed from this page. See [BENCHMARKS.md](BENCHMARKS.md) for verified 2× TP2, 4× TP4, and 4× PP4 Qwen4 measurements.
 > - **Environment variables:** Canonical prefix is `SLENDER_*` (run `slenderengine --help-env`); legacy `STRATA_*` names remain accepted transparently as aliases.
 
-> **On this page:** [Using it](#using-it) · [Main, Helper, Off](#main-helper-off) · [How the split works](#how-the-split-works) ·
+> **On this page:** [Using it](#using-it) · [Mismatched GPUs, `--tp auto` & Multi-GPU LoRA](#mismatched-gpus---tp-auto--multi-gpu-lora) · [Cross-NUMA & Mixed V100 + P100](#cross-numa--mixed-v100--p100) · [Main, Helper, Off](#main-helper-off) · [How the split works](#how-the-split-works) ·
 > [Tuning options](#tuning-options) · [Pipeline windows](#pipeline-windows) · [Two models on two cards](#two-models-on-two-cards) ·
 > [DeepSeek](#deepseek-v41-flash) · [Small cards](#small-cards-what-a-split-gives-up-when-it-is-short-of-memory) · [Limits](#limits)
 
@@ -16,6 +16,11 @@ This page documents multi-GPU **pipeline layer-split** execution (`--layer-split
 Pass `--gpu 0,1` (or `--gpu 0,1,2,3`) directly to `slenderengine` (or use `examples/config.qwen4-2gpu.json` / `examples/config.qwen4-4gpu.json`). SlenderEngine sets `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER=PCI_BUS_ID` internally before CUDA init and auto-detects P2P vs non-P2P pinned-host staging:
 
 ```bash
+# Unified --tp auto (auto-routes Weighted Asymmetric TP vs Smart Asymmetric Layer-Split)
+slenderengine --gpu 0,1 --tp auto \
+  -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --draft pack/qwen4-dflash2-q4_0.pack -c 131k
+
 # 2x GPUs with auto layer split
 slenderengine --config examples/config.qwen4-2gpu.json --gpu 0,1 \
   --pack pack/qwen4-q8 -m models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
@@ -25,7 +30,27 @@ slenderengine --config examples/config.qwen4-2gpu.json --gpu 0,1 \
 slenderengine --gpu 0,1 --layer-split 20 -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -c 131k
 ```
 
-In `serve/server.py`, pass `--gpu 0,1` (or set `"gpu": [0, 1]` and `"layer_split": "auto"` in `server-*.json`). See [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#multi-gpu-2x--4x) for full 2×/4× presets.
+In `python -m server`, pass `--gpu 0,1` and `--tp auto` (or `--tp 2` / `--tp 3` / `--tp 4` + `--tp-weights auto|w0,w1,...`), or set `"gpu": "0,1"`, `"tp": "auto"`, and `"tp_weights": "auto"` in your preset JSON — see [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md) and [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#multi-gpu-2x--4x).
+
+## Mismatched GPUs, `--tp auto` & Multi-GPU LoRA
+
+SlenderEngine natively supports **mismatched multi-GPU rigs** across different VRAM sizes, bandwidths, and CUDA compute capabilities (e.g. `RTX 5060 Ti 16 GB + RTX 3060 12 GB` or `RTX 3060 Ti 8 GB + RTX 4060 8 GB`):
+
+- **Multi-arch split fatbins:** Build `slenderengine-split-qwen4-{2,4}` / `slenderengine-split-{2,3,4}` (legacy `strata-split-*` aliases) with `-DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_ARCHS="86;89;120"` so one split binary executes per-card native SM kernels across Ampere, Ada, and Blackwell (plus Turing `sm_75`).
+- **Unified `--tp [N|auto]` router:** Probed from each GPU's memory bandwidth, free VRAM, and compute capability (`min_cc_for_tp = 75`, `max_bw_ratio = 2.2`, per-card VRAM safety margin):
+  - **Weighted Asymmetric TP (`--tp-weights auto | w0,w1,...`, env `SLENDER_TP_WEIGHTS`):** Selected when the model fits across the cards' VRAM within the BW ratio bound. Water-filling assigns bandwidth- & VRAM-weighted 32-aligned partitions (with a **`1.05` symmetry deadband** so nearly matched cards stay evenly split) — e.g. **`56:44`** automatically on `RTX 5060 Ti 16 GB + RTX 3060 12 GB`.
+  - **Smart Asymmetric Layer-Split:** Selected automatically when TP doesn't fit VRAM or cards fail the TP BW/CC cutoff (e.g. `RTX 3060 Ti 8 GB + RTX 4060 8 GB`). Places the fastest/largest GPU on `last_st` (LM head + drafter) and weights layer placement by bandwidth + free VRAM (`proportional_layers_bw`).
+- **Multi-GPU LoRA Phase 2b (zero extra cross-card comm):** Pass `--lora FILE[:SCALE]` or `--lora-scaled FILE SCALE` (repeatable) on both layer-split and TP2/TP4 (`slenderengine --tp 2 --lora adapter.gguf:1.0 ...`). Dense projections + 3D MoE `ffn_down_exps` + host `token_embd` are TP-sharded per card with **0% overhead when unused**, exact **TP1 = TP2 = TP4** parity, and full **DFlash2** compatibility (see [SPLIT_ENGINE.md](SPLIT_ENGINE.md)).
+- **Wave 3C split optimizations (default-ON where helpful):** `SLENDER_HEAD_SCREEN=1` + `SLENDER_DF2_SHARD_HEAD=1` share one per-card sharded 2-bit `Q8S` screen across target LM head and CUDA-graph-captured DFlash2 (freeing ~600 MiB on Card 0); `SLENDER_TP4_HIER_AR=auto|0|1|2` offers opt-in 2-phase (`1`, -50% PXB) and 3-phase (`2`, -75% PXB) PIX-first 4-card all-reduce (`auto` selects flat when flat wins decode).
+
+## Cross-NUMA & Mixed V100 + P100
+
+On dual-socket workstations and mixed Volta + Pascal rigs (such as `V100 16 GB + 2× P100 16 GB`, 48 GB HBM2 total):
+
+- **Mixed `sm_60;70` CUDA 12.8 fatbin:** Build with `-DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES="60;70"` using CUDA 12.8. Per-device `SLENDER_PF_WMMA` (`auto`) and `SLENDER_SM70_TABLE=1` stay active on the V100 while `sm_60` P100 stages use safe Pascal paths.
+- **NUMA-contiguous stage ordering (`SLENDER_NUMA_STAGE_ORDER=1`, default ON; `0` disables):** Discovers each GPU's NUMA node via Linux sysfs (zero `libnuma` dependency) and orders layer-split stages contiguously by socket so cross-socket UPI hops are capped at **1**. Automatically pins `df2_first` when `cc(stage 0) > cc(last_st)` and applies a `1.25×` `sm_60` layer weight.
+- **NUMA-local pinned staging:** Inter-stage pinned host staging buffers are allocated on the local/receiver GPU's NUMA node via `SYS_mbind` + `cudaHostRegister`.
+- **3-card socket-local hierarchical all-reduce (`SLENDER_HIER_NUMA=1`, default ON; `0` disables):** In 3-card `src/split/` runs where 2 cards share one socket and 1 sits across UPI, reduces locally inside the same-socket pair before crossing UPI (0 register spills, zero peer APIs). See [NVIDIA_V100.md](NVIDIA_V100.md#mixed-volta--pascal-v100--2-p100--cross-numa).
 
 ## Main, Helper, Off
 
@@ -39,45 +64,17 @@ Every card has one of three roles.
 
 The Main card is the last card in the engine's order. The first card runs the first layers and, by default, the picture reader.
 
-**Recommended roles** (the same rule in the app, `strata launch` and setup; `strata_control/gpu_roles.py`):
+**Recommended card ordering** (automatic in `slenderengine --gpu ...` under `--layer-split auto` and `--tp auto`):
 
-- The faster card is Main. Speed is multiprocessors x max clock. Cards within 5% count as the same card, and the one with more memory wins, then the lower number. Of two identical cards the highest number is Main. A card with clearly more memory beats a faster one that is at least half as fast.
-- Every other card starts as Helper, except a card with 8 GB or less when a bigger card is present (Off; with only 8 GB cards the second one is a Helper), built-in graphics beside a card with memory of its own (Off), and a card the engine cannot run (Off).
-- A role is one click (app), one key (`strata launch`: M, H, O; R restores the recommendation) or one line (above).
+- The faster/larger card is placed as Main (`last_st`, running the output head and drafter). Cards within 5% keep your given order (`--gpu 0,1`), and a manual `--layer-split` always keeps your order.
+- Under `SLENDER_NUMA_STAGE_ORDER=1` (default ON), dual-socket stages are additionally grouped contiguously by NUMA node to cap cross-socket UPI hops at 1.
 
-Only a few things are warned about, one short line each: built-in graphics as Main, a card the engine cannot run, and too
-little memory for the chosen setup. All cards Off is allowed. The CUDA, HIP and SYCL engines cannot start without a card and
-say so; the Mac engine says "Performance is degraded on CPU only." and goes on.
+**Which cards count:** integrated chips beside a discrete GPU are skipped unless explicitly named; each extra card in a layer split needs room for its own dense-weight copy (unless `--trim-stage-weights` is active), KV cache, and prompt buffers.
 
-**In the run config** (what the app writes). Merge these fields into the existing config:
+**Limits & backend notes:**
 
-```json
-{
-  "gpu_roles": {"1": "main", "0": "helper", "2": "off"},
-  "gpu": [0, 1],
-  "gpu_order": "as_given"
-}
-```
-
-`gpu` is the same choice for older engines and the Monitor: the Helpers (slowest first), then the Main card, Off cards left out.
-The server reads `gpu_roles`. If `gpu` was edited by hand and no longer matches, `gpu` wins and the log says so. A file with only
-`"gpu": [1, 0]` shows as Main = the last card, Helper = the first, the rest Off. The recommendation is not saved, so a card you
-add later is recommended again; a card you add after choosing roles starts Off.
-
-**Which cards count** (`strata_control/gpu_fit.py` holds the memory arithmetic): not an integrated chip beside a real card; at
-least 4 GB of graphics memory to be listed; 8 GB or less starts Off beside a bigger card. Each extra card of a split costs an
-estimated 2 GB of its own buffers.
-
-**Not supported** (setup says so and names the cards that can be used):
-
-- A card older than the RTX 20 series (compute capability below 7.5). Pascal and Volta cards are admitted when you name them
-  with `--gpus` (or `--gpu`, `--cuda 12`) and then run the experimental CUDA 12 engine ([OLDER_GPUS.md](OLDER_GPUS.md)).
-- A card with less than 8 GB of VRAM together with others, because each card holds a copy of the dense weights and its own
-  prompt buffers. If you name it with `--gpus`, setup states the risk and asks (`--yes` goes ahead).
-- Intel GPUs in a split, and a mix of NVIDIA and AMD cards. An engine drives one make of card. The app, `strata launch` and setup
-  offer only the cards the engine can drive, and say so when the other make has the bigger card. AMD cards share a model among
-  themselves: `./setup.sh --backend hip --gpus 1,0` ([AMD_HIP.md](AMD_HIP.md)).
-  A prompt read on one card and an answer made on another, with the session handed over in RAM, is a different opt-in: [SPLIT_SERVE.md](SPLIT_SERVE.md).
+- Cards older than Turing (`sm_75`): Volta (`sm_70`) is first-class with CUDA 12.8 ([NVIDIA_V100.md](NVIDIA_V100.md)), and mixed `V100 + P100` (`sm_60;70`) builds with `-DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES="60;70"`.
+- Mixing NVIDIA and AMD cards in one engine process is not supported; an engine drives one backend at a time. AMD cards share a model among themselves via a HIP build (`-DSTRATA_ENABLE_HIP=ON`, [AMD_HIP.md](AMD_HIP.md)).
 
 ## How the split works
 
@@ -219,8 +216,7 @@ greedy answers as before (5 of 5 hashes); a card that holds only part of them ha
 A later stage also keeps 256 MiB free for what it allocates after its cache (cuBLAS, the MMQ pool, as the single card has done since 0.2.7): two 16 GB cards used to start and then
 run out of memory in the first long prompt. `STRATA_SPILL_OFF=1` turns every step off; `STRATA_DEFAULTS=026` keeps the 0.2.6 reserve.
 
-When a start still ends because a card ran out of memory, `strata launch` and the server repeat it once without a drafter (never with the MTP in place of DFlash2, which takes more
-memory), and the last line shown is the engine's own reason.
+When a start still ends because a card ran out of memory, retry without a drafter (or pass `--draft-fallback none` / remove `--mtp`), and inspect the engine's last diagnostic line.
 
 ## Limits
 

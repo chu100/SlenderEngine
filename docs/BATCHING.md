@@ -9,6 +9,12 @@ conversations at the same time instead of waiting for each other.
 
 It is opt-in and changes nothing when the options are absent (#465; the engine part is PR #559).
 
+### Coalesced Multi-Prompt Prefill (`SLENDER_COALESCE_PREFILL`, default `4`)
+
+When serving with `--batch > 1` through `python -m server`, concurrent text prompts arriving together are coalesced into a **single `BCO`/`BCOK` prefill pass** (reading shared dense weights and experts once across all queued prompts — including alongside **DFlash2** prompt taps and Volta `PF_WMMA`):
+
+- **`SLENDER_COALESCE_PREFILL`** (default **`4`**): Maximum number of concurrent text prompts coalesced into one `BCO`/`BCOK` prefill pass when `batch_slots > 1`. Set `SLENDER_COALESCE_PREFILL=0` or `1` to disable coalescing and prefill one prompt at a time.
+
 **Qwen3.6-35B-A3B** has the same option on its own engine path (`"parallel": N`, `--batch N`, `--batch-mtp`, up to 8 slots, the same
 engine protocol and the same server): its numbers, what a slot costs and where setup recommends it are in [QWEN36.md](QWEN36.md).
 
@@ -565,7 +571,7 @@ Exactness, `tools/batch_test.py` (greedy tokens of every slot against the same p
 ### Four Radeon AI PRO R9700 cards: the serving profile
 
 The four cards hold the whole of Qwen3.8-Flash-Next IQ3_S, so what limits them is how many requests decode together and how the
-four stages are fed. Measured through `serve/server.py` with the launcher's own configuration (400-token answers, short
+four stages are fed. Measured through the HTTP server (`python -m server`, previously `strata` server) with its configuration (400-token answers, short
 prompts, total tokens per second of the second round; 7.9K-token prompts for the long row):
 
 | | 1 request | 8 at once | 32 at once | 4 long prompts, out / in tok/s | follow-up TTFT |
@@ -573,8 +579,8 @@ prompts, total tokens per second of the second round; 7.9K-token prompts for the
 | before: `parallel` 4, split auto | 66.6 | 156.6 | 155.4 | 24.3 / 1892 | 0.78 s |
 | profile (below) | 67.9 | 261.2 | 369.6 | 35.0 / 2706 | 0.77 s |
 
-The profile, filled in by `setup.py` and by the launcher only for four cards of that kind (R9700, at least 28 GB each, no
-`--peer-device`) running Qwen3.8 IQ3_S:
+The profile, generated for four cards of that kind (R9700, at least 28 GB each, no
+`--peer-device`; see `tools/slender_setup.py`) running Qwen3.8 IQ3_S:
 
 - `parallel` 32 and `--batch-groups 4`: 32 slots, one group of 8 per card;
 - layer split `13,26,39`: the output head sits on the last card and costs about four layers, so it takes 9 and the others 13;

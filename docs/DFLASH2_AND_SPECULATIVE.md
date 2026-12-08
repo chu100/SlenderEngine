@@ -108,6 +108,14 @@ slenderengine \
 
 Run `slenderengine --help-env` to inspect canonical `SLENDER_DF2_*` tuning variables (e.g. `SLENDER_DF2_OVERLAP`, `SLENDER_DF2_CONF`, `SLENDER_DF2_SCREEN_VOCAB`; legacy `STRATA_DF2_*` aliases remain accepted).
 
+### Multi-GPU DFlash2 (Wave 3C Shared Sharded Screen & LoRA)
+
+In multi-GPU tensor-parallel runs (`--tp 2`, `--tp 4`, or `--tp auto` with `slenderengine-split-qwen4-{2,4}`):
+
+- **`SLENDER_HEAD_SCREEN=1` & `SLENDER_DF2_SHARD_HEAD=1` (both ON by default; `0` opts out):** Share a single per-card sharded 2-bit `Q8S` vocab screener across both the target LM head (`T <= 8`) and the CUDA-graph-captured full-vocab DFlash2 head. This frees **~600 MiB on Card 0** (`+596 MiB` TP2 / `+634 MiB` TP4) and cuts draft/verify round latency by ~8–11% with 0-ULP bit-exact parity.
+- **Multi-GPU LoRA compatibility:** DFlash2 (`--spec 6`) works seamlessly with TP-sharded Multi-GPU LoRA (`--lora FILE[:SCALE]`), matching non-speculative LoRA greedy output bit-for-bit.
+- **4-card PIX-first all-reduce (`SLENDER_TP4_HIER_AR`):** Optional `0` (flat), `1` (2-phase -50% PXB), `2` (3-phase -75% PXB), or `auto` (default, selects flat when flat wins decode). See [SPLIT_ENGINE.md](SPLIT_ENGINE.md).
+
 ### Gemma 4, Qwen3.6, Inkling-2 & MiniCPM-5 Speculative Flags
 
 - **Gemma 4 26B-A4B:** `--mtp <mtp-gemma-4-26B-A4B-it-Q8_0.gguf> --draft-n 4 --draft-pmin 0.25`

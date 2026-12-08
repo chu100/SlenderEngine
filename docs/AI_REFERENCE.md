@@ -6,9 +6,9 @@
 >
 > **Authoritative SlenderEngine references for AI agents:**
 > - **All 5 model families (+ Qwen3.8-Flash-Next), zero-config CLI, `--lora`, `--help-env` (`SLENDER_*`):** [MODELS_QUICKREF.md](MODELS_QUICKREF.md) & [README.md](../README.md)
-> - **In-process Vision (`libstrata_vision`, 0 MiB VRAM at rest, `--mmproj` / `--no-mmproj`, `InProcPictures` + `GENI`):** [VISION.md](VISION.md)
+> - **In-process Vision (`libstrata_vision`, 0 MiB VRAM at rest, `--mmproj` / `--no-mmproj`, `MediaManager` (`server/media.py`) + `GENI`):** [VISION.md](VISION.md)
 > - **Hardware tiers (4 GB GTX 1650 → 4× GPU, RTX 20, V100 CUDA 12.8):** [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md) & [NVIDIA_V100.md](NVIDIA_V100.md)
-> - **Serving (`serve/server.py` port `8095` vs `slenderengine --serve`):** [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)
+> - **Serving (`python -m server` port `8080` vs `slenderengine --serve`):** [SERVING_AND_WEBUI.md](SERVING_AND_WEBUI.md)
 > - **Current verified benchmarks & verification checklist:** [BENCHMARKS.md](BENCHMARKS.md)
 
 The legacy upstream Strata 0.2.5 reference below is kept only as historical context.
@@ -90,7 +90,7 @@ does not imply that every model or feature works on it.
 | AMD Radeon / HIP | [AMD_HIP.md](AMD_HIP.md); RX 6000 validation differs from newer cards |
 | Intel Arc / SYCL | [INTEL_ARC.md](INTEL_ARC.md); released Linux SYCL engine (Ubuntu 24.04 or newer), with model preparation and per-card limits. [INTEL.md](INTEL.md) records source-port details |
 | Apple Silicon / Metal | [MAC.md](MAC.md); no DeepSeek yet |
-| AMD Ryzen AI Max / Strix Halo | [STRIX_HALO.md](STRIX_HALO.md) |
+| AMD Ryzen AI Max / Strix Halo | [HARDWARE_GUIDES.md#strix-halo-gfx1151](HARDWARE_GUIDES.md#strix-halo-gfx1151) |
 | Multiple GPUs and older hardware | [MULTI_GPU.md](MULTI_GPU.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
 
 Use the model's actual memory and disk requirements. RAM, VRAM, unified memory, download size and temporary
