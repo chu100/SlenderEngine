@@ -1,6 +1,6 @@
 // tests/hip/moe_decode_kq_parity.cpp - Standalone GPU parity & micro-benchmark for native HIP
 // wave32 grouped decode MoE kernels (SLENDER_HIP_NATIVE_MOE=1 vs SLENDER_HIP_NATIVE_MOE=0)
-// across Q4_K (12), Q5_K (13), Q6_K (14), and Q8_0 (8) at T = 1, 4, 5, 8.
+// across Q4_K (12), Q5_K (13), Q6_K (14), Q8_0 (8), and IQ4_XS (23) at T = 1, 4, 5, 8.
 #include "strata/kernels/hip_moe_decode.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -78,6 +78,13 @@ void fill_quant_matrix(int ggml_type, uint8_t* dst, int64_t n_rows, int64_t n_co
                 const uint16_t d = make_small_f16(rng);
                 std::memcpy(row + b * 210 + 208, &d, 2);
             }
+        } else if (ggml_type == 23) {
+            // block_iq4_xs: 136 bytes = [fp16 d (2B), uint16 scales_h (2B), scales_l[4], qs[128]]
+            const int64_t nb = n_cols / 256;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint16_t d = make_small_f16(rng);
+                std::memcpy(row + b * 136 + 0, &d, 2);
+            }
         }
     }
 }
@@ -88,6 +95,7 @@ const char* type_name(int t) {
         case 12: return "Q4_K";
         case 13: return "Q5_K";
         case 14: return "Q6_K";
+        case 23: return "IQ4_XS";
         default: return "?";
     }
 }
@@ -272,6 +280,7 @@ int main() {
 
     struct Pair { int gu; int down; };
     const Pair pairs[] = {
+        {23, 13},  // IQ4_XS + Q5_K (Qwen4 layers 0..7)
         {12, 13},  // Q4_K + Q5_K (Qwen4 layers 8..31)
         {13, 14},  // Q5_K + Q6_K (Qwen4 layers 32..39)
         {14, 12},  // Q6_K + Q4_K
@@ -285,7 +294,7 @@ int main() {
             CaseResult r{};
             const int rc = run_case(p.gu, p.down, 2048, 512, T, 8, r);
             if (rc != 0 || !r.ok) ++fails;
-            std::printf("  gu=%-4s down=%-4s 2048x512 G=8 T=%d : rel=%.3e max_abs=%.3e ulp_diffs=%d | ref=%.3fms hip=%.3fms (%.2fx) [%s]\n",
+            std::printf("  gu=%-6s down=%-4s 2048x512 G=8 T=%d : rel=%.3e max_abs=%.3e ulp_diffs=%d | ref=%.3fms hip=%.3fms (%.2fx) [%s]\n",
                         type_name(p.gu), type_name(p.down), T, r.rel_err, r.max_abs, r.ulp_diffs,
                         r.ms_ref, r.ms_hip, (r.ms_hip > 0.0f ? r.ms_ref / r.ms_hip : 0.0f),
                         (rc == 0 && r.ok) ? "PASS" : "FAIL");
@@ -296,6 +305,6 @@ int main() {
         std::fprintf(stderr, "hip_moe_decode_kq_parity: %d FAILED\n", fails);
         return 1;
     }
-    std::puts("hip_moe_decode_kq_parity: ALL 16 CASES PASSED");
+    std::puts("hip_moe_decode_kq_parity: ALL 20 CASES PASSED");
     return 0;
 }

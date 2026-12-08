@@ -1,5 +1,5 @@
 // src/kernels/hip/moe_decode_kq_hip.hip - Native AMD RDNA wave32 grouped decode MoE kernels
-// for Q4_K (12), Q5_K (13), Q6_K (14), and Q8_0 (8).
+// for Q4_K (12), Q5_K (13), Q6_K (14), Q8_0 (8), and IQ4_XS (23).
 //
 // Design targets RDNA 2 (gfx103x) and RDNA 3/3.5/4 (gfx11xx/gfx120x):
 //  - Wave32 execution with 256 threads/block (8 warps) and __launch_bounds__(256, 2) for high CU occupancy.
@@ -151,6 +151,27 @@ __device__ __forceinline__ void hip_k_scale_min(const uint8_t* scales8, int bq8_
 // (b | 0x80) - 0x20 never borrows or carries across lanes; XOR 0x80 restores signed int8 in [-32, 31].
 __device__ __forceinline__ int sub32_q6k(uint32_t x) {
     return static_cast<int>(((x | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+}
+
+// 6-instruction native AMD v_perm_b32 lookup of 8 nibbles through kvalues_iq4nl:
+// {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}.
+// Returns int2(low-nibble 4x int8, high-nibble 4x int8) using immediate register constants (0 LDS/const traffic).
+__device__ __forceinline__ int2 hip_iq4nl_table16(uint32_t q4) {
+    constexpr uint32_t t0 = 0xBFAD9881u;  // {-127, -104, -83, -65}
+    constexpr uint32_t t1 = 0xF6EADDCFu;  // { -49,  -35, -22, -10}
+    constexpr uint32_t t2 = 0x26190D01u;  // {   1,   13,  25,  38}
+    constexpr uint32_t t3 = 0x71594535u;  // {  53,   69,  89, 113}
+    const uint32_t q_even = q4;
+    const uint32_t q_odd = q4 >> 4;
+    const uint32_t pe = q_even & 0x07070707u;
+    const uint32_t po = q_odd & 0x07070707u;
+    const uint32_t el = __builtin_amdgcn_perm(t1, t0, pe);
+    const uint32_t ol = __builtin_amdgcn_perm(t1, t0, po);
+    const uint32_t eh = __builtin_amdgcn_perm(t3, t2, pe);
+    const uint32_t oh = __builtin_amdgcn_perm(t3, t2, po);
+    return make_int2(
+        static_cast<int>(__builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1))),
+        static_cast<int>(__builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1))));
 }
 
 template <int TY>
@@ -350,6 +371,51 @@ struct KqTraits<8> {
         const int* q8 = reinterpret_cast<const int*>(bq8_1->qs);
         const int sumi = hip_dp4a(r.q[1], q8[iqs + 1], hip_dp4a(r.q[0], q8[iqs + 0], 0));
         return r.d * __low2float(bq8_1->ds) * static_cast<float>(sumi);
+    }
+};
+
+// IQ4_XS (type 23): QK_K = 256, 8 sub-blocks of 32 per super-block, step = 4 (iqs = 4 * sub-block).
+template <>
+struct KqTraits<23> {
+    static constexpr int qk = 256;
+    static constexpr int ipb = 8;
+    static constexpr int step = 4;
+
+    struct W {
+        int2 v[4];
+        int ls_m32;
+        float dw;
+    };
+
+    __device__ __forceinline__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_iq4_xs* b = static_cast<const block_iq4_xs*>(vbq) + kbx;
+        const bool aligned4 = (reinterpret_cast<uintptr_t>(b->qs) & 3u) == 0u;
+        W r;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q4 = aligned4
+                                    ? reinterpret_cast<const uint32_t*>(b->qs)[iqs + j]
+                                    : static_cast<uint32_t>(ld_i32_b2(b->qs, iqs + j));
+            r.v[j] = hip_iq4nl_table16(q4);
+        }
+        const int ls = ((b->scales_l[iqs >> 3] >> (iqs & 4)) & 0x0F) |
+                       (((b->scales_h >> (iqs >> 1)) & 0x03) << 4);
+        r.ls_m32 = ls - 32;
+        r.dw = __half2float(b->d);
+        return r;
+    }
+
+    __device__ __forceinline__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const block_q8_1* bq8 = bq8_1 + (iqs >> 2);
+        const int* q8 = reinterpret_cast<const int*>(bq8->qs);
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sumi = hip_dp4a(r.v[j].x, q8[j + 0], sumi);
+            sumi = hip_dp4a(r.v[j].y, q8[j + 4], sumi);
+        }
+        const float d = r.dw * __low2float(bq8->ds);
+        return d * static_cast<float>(sumi * r.ls_m32);
     }
 };
 
@@ -568,14 +634,14 @@ hip_moe_down_kq_kernel(const unsigned long long* __restrict__ grp_ptr, const int
 }
 
 bool kq_type_supported(int ty) noexcept {
-    return ty == 8 || ty == 12 || ty == 13 || ty == 14;
+    return ty == 8 || ty == 12 || ty == 13 || ty == 14 || ty == 23;
 }
 
 bool kq_width_ok(int ty, int64_t width) noexcept {
     if (width <= 0 || width > 4096) return false;
     const int qk = (ty == 8) ? 32 : 256;
     if ((width % qk) != 0) return false;
-    const int ipb = (ty == 8) ? 4 : (ty == 14) ? 32 : 16;
+    const int ipb = (ty == 8) ? 4 : (ty == 14) ? 32 : (ty == 23) ? 8 : 16;
     const int64_t n_items = (width / qk) * ipb;
     return n_items >= 32 && (n_items % 32) == 0;
 }
@@ -633,6 +699,10 @@ bool hip_moe_gu_swiglu_kq(const NativeExpertLayout& L, const unsigned long long*
             hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<14>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
             return true;
+        case 23:
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<23>), grid, dim3(kThreads), sh_bytes, s,
+                               grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
+            return true;
         default:
             return false;
     }
@@ -668,6 +738,10 @@ bool hip_moe_down_kq(const NativeExpertLayout& L, const unsigned long long* grp_
             return true;
         case 14:
             hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<14>), grid, dim3(kThreads), sh_bytes, s,
+                               grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
+            return true;
+        case 23:
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<23>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
             return true;
         default:

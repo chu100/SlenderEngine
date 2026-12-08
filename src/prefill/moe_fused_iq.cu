@@ -30,6 +30,9 @@
 #if defined(__HIPCC__)
 #include "moe_f16_common.cuh"
 #include "moe_f16_kq.hpp"
+#if !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_moe_prefill.hpp"
+#endif
 #endif
 
 #include <cuda_fp16.h>
@@ -3537,6 +3540,9 @@ bool wide_fast_path(const NativeGeom& g, const DevInfo& d) {
 bool gu_covered_on(int t, int n_embd, int n_ff, const DevInfo& d) {
     if (!geom_ok(n_embd, n_ff)) return false;
 #if defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
+    if (strata::kernels::hip_moe_prefill_kq_gu_supported(t, n_embd, n_ff)) return true;
+#endif
     if (t == T_Q8_0) return q8_f16_2048(n_embd, n_ff, d);
     return d.ok && gu_covered(t);
 #else
@@ -3554,6 +3560,9 @@ bool gu_covered_on(int t, int n_embd, int n_ff, const DevInfo& d) {
 bool d_covered_geom(int t, int n_embd, int n_ff, const DevInfo& d) {
     if (!geom_ok(n_embd, n_ff)) return false;
 #if defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
+    if (strata::kernels::hip_moe_prefill_kq_d_supported(t, n_embd, n_ff)) return true;
+#endif
     return d.ok && d_covered_on(t, d);
 #else
     if (n_embd == 2048 && n_ff == 512) {
@@ -3938,6 +3947,9 @@ bool native_supported(int gu_type, int d_type, int n_embd, int n_ff) {
     if (gu_type == T_Q2_0 && d_type != T_Q2_0) return false;   // the opt-in takes the Q2_0 / Q2_0 pair only for (2560, 640)
     return requested();
 #else
+#if !defined(STRATA_HIP_GFX906)
+    if (strata::kernels::hip_moe_prefill_kq_supported(gu_type, d_type, n_embd, n_ff)) return true;
+#endif
     if (gu_type == T_Q8_0) return d_type == T_Q8_0 && requested();   // (gu_covered_on: STRATA_PF_F16=1, 2048 x 512)
     if (env < 0 && gu_type != T_IQ3_S && gu_type != T_IQ3_XXS && !(gu_type == T_Q2_0 && strata::core::kGfx12PromptDefaultsOn) &&
         !(gfx12_iq2s_default() && (gu_type == T_IQ2_S || gu_type == T_IQ4_XS))) return false;
@@ -3965,6 +3977,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
 #if defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
+    if (strata::kernels::hip_moe_prefill_kq(b, g, n_expert, n, scratch, xa, src, ha, dm, s)) {
+        ck(cudaGetLastError(), "experts_native (hip_prefill_kq)");
+        return;
+    }
+#endif
     {
         const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
         // W (X1): LDS alias of the H tile + waves_per_eu(8) (192 VGPRs) + 4 blocks per WGP, only for the types whose

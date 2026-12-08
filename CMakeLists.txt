@@ -2839,6 +2839,7 @@ if(STRATA_NATIVE_EXPERTS)
       src/prefill/moe_fused.cu
       src/prefill/moe_fused_iq.cu
       src/prefill/moe_f16_kq.cu
+      src/kernels/hip/moe_prefill_kq_hip.hip
       src/prefill/ggml_cuda_host.cu
       "${_strata_quantize_cu}")
     if(STRATA_MMQ_KQUANTS)
@@ -2910,6 +2911,15 @@ if(STRATA_NATIVE_EXPERTS)
     add_test(NAME hip_prefill_mmq_parity COMMAND hip_prefill_mmq_parity)
     set_tests_properties(hip_prefill_mmq_parity PROPERTIES TIMEOUT 120)
     list(APPEND _strata_hip_tests hip_prefill_mmq_parity)
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/moe_prefill_kq_parity.cpp")
+      add_executable(hip_moe_prefill_kq_parity tests/hip/moe_prefill_kq_parity.cpp)
+      target_include_directories(hip_moe_prefill_kq_parity PRIVATE "${_strata_gg}/include")
+      target_link_libraries(hip_moe_prefill_kq_parity PRIVATE strata_mmq ggml-base strata_hip_runtime)
+      add_test(NAME hip_moe_prefill_kq_parity COMMAND hip_moe_prefill_kq_parity)
+      set_tests_properties(hip_moe_prefill_kq_parity PROPERTIES TIMEOUT 300)
+      list(APPEND _strata_hip_tests hip_moe_prefill_kq_parity)
+    endif()
   endif()
   if(STRATA_ENABLE_HIP)
     # Optional real-model diagnostic: pass the GGUF shard containing the native PLE key.
