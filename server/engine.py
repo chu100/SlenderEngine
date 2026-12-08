@@ -22,6 +22,7 @@ except ImportError:  # pragma: no cover
 
 from .chat import ChatFormatter
 from .console import ConsoleLog
+from .park import ConversationParker, ParkEntry, build_model_key, compute_prefix_hashes
 from .presets import build_engine_argv, peek_model_meta
 
 
@@ -156,9 +157,11 @@ class AsyncEngineSupervisor:
 
     _TERM_STAGES: tuple[tuple[str, float], ...] = (("eof", 3.0), ("term", 2.0), ("kill", 2.0))
 
-    def __init__(self, *, bin_dir: str | None = None, startup_timeout: float = 300.0, console: ConsoleLog | None = None):
+    def __init__(self, *, bin_dir: str | None = None, startup_timeout: float = 300.0,
+                 console: ConsoleLog | None = None, parker: ConversationParker | None = None):
         self.bin_dir, self.startup_timeout = bin_dir, startup_timeout
         self.console = console or ConsoleLog()
+        self.parker: ConversationParker | None = parker
         self.state: EngineState = "unloaded"
         self.error: str | None = None
         self.vision_error: str | None = None
@@ -182,6 +185,14 @@ class AsyncEngineSupervisor:
 
         self._ready_fut: asyncio.Future[int] | None = None
         self._vram_fut: asyncio.Future[dict[str, Any]] | None = None
+        self._session_fut: asyncio.Future[dict[str, Any]] | None = None
+        self._session_last_beat: float = 0.0
+        self._session_allowance: float = 60.0
+        self.live_tokens: list[int] = []
+        self._live_prompt_len: int = 0
+        self._live_park_id: str | None = None
+        self._live_saved_len: int = 0
+        self._park_unsupported_logged: bool = False
         self._control_req: _InFlight | None = None
         self._slot_reqs: dict[int, _InFlight] = {}
         self._requests: dict[str, _InFlight] = {}
@@ -233,9 +244,21 @@ class AsyncEngineSupervisor:
             t0 = time.monotonic()
             self.state, self.error, self.vision_error, self.load_progress = "loading", None, None, 0.0
             self.engine_info, self.vram_info, self.launch_config, self.active_preset = {}, {}, dict(cfg), preset_id
+            self.live_tokens, self._live_prompt_len = [], 0
+            self._live_park_id, self._live_saved_len, self._park_unsupported_logged = None, 0, False
+            if self.parker is not None:
+                self.parker.configure(
+                    mode=cfg.get("park"),
+                    park_dir=cfg.get("park_dir"),
+                    max_gb=cfg.get("park_max_gb"),
+                    min_tokens=cfg.get("park_min_tokens"),
+                )
             self.stderr_lines.clear()
 
-            argv, backend = (list(argv_override), backend_override or "slenderengine") if argv_override is not None else build_engine_argv(cfg, self.bin_dir)
+            build_cfg = dict(cfg)
+            if "park" not in build_cfg and self.parker is not None and self.parker.mode != "ram":
+                build_cfg["park"] = self.parker.mode
+            argv, backend = (list(argv_override), backend_override or "slenderengine") if argv_override is not None else build_engine_argv(build_cfg, self.bin_dir)
             self.backend = backend
             mpath = cfg.get("model")
             meta = await asyncio.to_thread(peek_model_meta, mpath) if (mpath and os.path.exists(str(mpath))) else {}
@@ -338,6 +361,8 @@ class AsyncEngineSupervisor:
         self.state, self.max_context, self.batch_slots, self.load_progress = "unloaded", 0, 1, 0.0
         self.vision_error = None
         self.engine_info, self._control_req = {}, None
+        self.live_tokens, self._live_prompt_len = [], 0
+        self._live_park_id, self._live_saved_len, self._park_unsupported_logged = None, 0, False
         self._slot_reqs.clear()
         self._requests.clear()
         self._bco_waiters.clear()
@@ -426,6 +451,8 @@ class AsyncEngineSupervisor:
                 self._ready_fut.set_exception(RuntimeError(msg))
             if self._vram_fut and not self._vram_fut.done():
                 self._vram_fut.set_result(dict(self.vram_info))
+            if self._session_fut and not self._session_fut.done():
+                self._session_fut.set_exception(RuntimeError(msg))
             for req in list(self._requests.values()):
                 if not req.finished:
                     req.finished = True
@@ -525,11 +552,48 @@ class AsyncEngineSupervisor:
             self.vram_info = info
             if self._vram_fut and not self._vram_fut.done():
                 self._vram_fut.set_result(info)
+        elif cmd in ("SAVED", "RESTORED"):
+            if self._session_fut and not self._session_fut.done():
+                self._session_fut.set_result({
+                    "ok": True,
+                    "op": "save" if cmd == "SAVED" else "restore",
+                    "tokens": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0,
+                    "bytes": int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0,
+                    "ms": float(parts[3]) if len(parts) > 3 else 0.0,
+                })
+        elif cmd == "SESSION":
+            self._session_last_beat = time.monotonic()
+        elif cmd == "SWAIT":
+            self._session_last_beat = time.monotonic()
+            if len(parts) >= 3:
+                try:
+                    self._session_allowance = max(self._session_allowance, float(parts[2]) + 15.0)
+                except ValueError:
+                    pass
+        elif cmd == "SERR":
+            if self._session_fut and not self._session_fut.done():
+                kind = parts[1] if len(parts) > 1 else "invalid"
+                published = len(parts) > 2 and parts[2] == "1"
+                reason = " ".join(parts[3:]) if len(parts) > 3 else line[5:].strip()
+                self._session_fut.set_result({"ok": False, "kind": kind, "published": published, "error": reason})
+        elif cmd == "FATAL":
+            msg = line[6:].strip() or line
+            if self._session_fut and not self._session_fut.done():
+                self._session_fut.set_exception(RuntimeError(msg))
+            elif self._ready_fut and not self._ready_fut.done():
+                self._ready_fut.set_exception(RuntimeError(msg))
+            elif req := self._control_req:
+                self._control_req, req.finished = None, True
+                req.done_event.set()
+                req.admit_event.set()
+                req.queue.put_nowait(EngineEvent("error", error=msg))
         elif cmd in ("YIELDED", "BSTAT", "PSTAT"):
             self.engine_info[cmd.lower()] = line
         elif cmd == "ERR":
             msg = line[4:].strip()
-            if self._ready_fut and not self._ready_fut.done():
+            if self._session_fut and not self._session_fut.done():
+                self._session_fut.set_result({"ok": False, "kind": "err", "error": msg})
+            elif self._ready_fut and not self._ready_fut.done():
                 self._ready_fut.set_exception(RuntimeError(msg))
             elif req := self._control_req:
                 self._control_req, req.finished = None, True
@@ -576,6 +640,150 @@ class AsyncEngineSupervisor:
             return await asyncio.wait_for(self._vram_fut, timeout=1.0)
         except Exception:
             return dict(self.vram_info)
+
+    def _session_supported(self) -> bool:
+        if not self.loaded:
+            return False
+        if self.backend != "slenderengine" or self.batch_slots > 1:
+            if not self._park_unsupported_logged:
+                self._park_unsupported_logged = True
+                why = f"backend={self.backend}" if self.backend != "slenderengine" else f"batch_slots={self.batch_slots}"
+                self.console.print_engine_event("park", f"SSD session SAVE/RESTORE skipped ({why}; requires single-GPU solo mode)")
+            return False
+        return True
+
+    def _model_key(self) -> str:
+        return build_model_key(self.launch_config, self.max_context)
+
+    async def _session_cmd_locked(self, op: str, path: str, timeout: float = 60.0) -> dict[str, Any]:
+        if not self._session_supported():
+            return {"ok": False, "skipped": True, "error": "session commands unsupported"}
+        if self._control_req is not None:
+            return {"ok": False, "skipped": True, "error": "request in flight"}
+        clean = str(path).strip()
+        if not clean or "\n" in clean or "\r" in clean:
+            return {"ok": False, "kind": "invalid", "error": "invalid session path"}
+        self._session_fut = asyncio.get_running_loop().create_future()
+        self._session_last_beat = time.monotonic()
+        self._session_allowance = max(float(timeout), 30.0)
+        try:
+            await self._send_line(f"{op} {clean}")
+            while not self._session_fut.done():
+                remaining = self._session_allowance - (time.monotonic() - self._session_last_beat)
+                if remaining <= 0:
+                    raise asyncio.TimeoutError(f"{op} timed out after {self._session_allowance:.0f}s")
+                try:
+                    return await asyncio.wait_for(asyncio.shield(self._session_fut), timeout=min(1.0, remaining))
+                except asyncio.TimeoutError:
+                    continue
+            return self._session_fut.result()
+        finally:
+            self._session_fut = None
+
+    async def save_session(self, path: str) -> dict[str, Any]:
+        async with self._admit_lock:
+            return await self._session_cmd_locked("SAVE", path)
+
+    async def restore_session(self, path: str) -> dict[str, Any]:
+        async with self._admit_lock:
+            return await self._session_cmd_locked("RESTORE", path)
+
+    async def _save_live_to_park_locked(self, *, force_new: bool = False) -> bool:
+        parker = self.parker
+        if parker is None or not parker.ssd_enabled or len(self.live_tokens) < parker.min_tokens:
+            return False
+        eid = None if force_new else self._live_park_id
+        eid, path = parker.allocate_path(eid)
+        try:
+            res = await self._session_cmd_locked("SAVE", path)
+        except Exception as exc:
+            self.console.print_engine_event("park", f"save error: {exc}")
+            return False
+        if not res.get("ok"):
+            if not res.get("skipped"):
+                self.console.print_engine_event("park", f"save skipped: {res.get('error', 'unknown')}")
+            return False
+        now = time.time()
+        n_tok = int(res.get("tokens") or len(self.live_tokens))
+        sz = int(res.get("bytes") or (os.path.getsize(path) if os.path.isfile(path) else 0))
+        extra = (self._live_prompt_len,) if 0 < self._live_prompt_len < len(self.live_tokens) else ()
+        entry = ParkEntry(
+            id=eid, path=path, size_bytes=sz, mtime=now, last_used=now,
+            model_key=self._model_key(), n_tokens=n_tok,
+            prefix_hashes=compute_prefix_hashes(self.live_tokens, extra_points=extra),
+        )
+        parker.record_saved(entry)
+        self._live_park_id, self._live_saved_len = eid, len(self.live_tokens)
+        self.console.print_engine_event(
+            "park", f"saved {n_tok:,}t to SSD ({sz / (1024 * 1024):.1f} MiB, {float(res.get('ms') or 0.0):.0f} ms)"
+        )
+        return True
+
+    async def _maybe_park_before_gen_locked(self, prompt_ids: list[int]) -> str | None:
+        parker = self.parker
+        if parker is None or not parker.ssd_enabled or not self._session_supported():
+            return None
+        live_match = _common_prefix_len(self.live_tokens, prompt_ids)
+        best = parker.find_best_match(prompt_ids, self._model_key(), current_live_prefix_len=live_match)
+        if best is not None:
+            if len(self.live_tokens) >= parker.min_tokens:
+                if self._live_park_id != best.id and (self._live_park_id is None or len(self.live_tokens) > self._live_saved_len):
+                    await self._save_live_to_park_locked()
+                elif self._live_park_id == best.id and len(self.live_tokens) > self._live_saved_len:
+                    await self._save_live_to_park_locked(force_new=True)
+            try:
+                res = await self._session_cmd_locked("RESTORE", best.path)
+            except Exception as exc:
+                self.console.print_engine_event("park", f"restore error: {exc}")
+                return None
+            if res.get("ok"):
+                parker.mark_restored(best.id)
+                self._live_park_id = best.id
+                self._live_saved_len = int(res.get("tokens") or best.n_tokens)
+                self.live_tokens, self._live_prompt_len = [], 0
+                self.console.print_engine_event(
+                    "park",
+                    f"restored {int(res.get('tokens') or best.n_tokens):,}t from SSD ({float(res.get('ms') or 0.0):.0f} ms)",
+                )
+                return best.id
+            if not res.get("skipped"):
+                self.console.print_engine_event("park", f"restore skipped: {res.get('error', 'unknown')}")
+            return None
+        # No SSD match, but if an unrelated conversation is about to evict unsaved live VRAM state, save it first.
+        if (
+            len(self.live_tokens) >= parker.min_tokens
+            and live_match < int(0.5 * len(self.live_tokens))
+            and (self._live_park_id is None or len(self.live_tokens) > self._live_saved_len)
+        ):
+            await self._save_live_to_park_locked()
+        return None
+
+    async def _maybe_park_after_done_locked(
+        self, prompt_ids: list[int], gen_ids: list[int], finish_reason: str, restored_id: str | None,
+    ) -> None:
+        if finish_reason == "cancel":
+            self.live_tokens, self._live_prompt_len, self._live_park_id, self._live_saved_len = [], 0, None, 0
+            return
+        prev = self.live_tokens
+        if restored_id is not None:
+            is_new_conv = False
+        elif prev and self._live_park_id is not None:
+            ov = _common_prefix_len(prev, prompt_ids)
+            is_new_conv = ov < max(1, int(0.5 * min(len(prev), len(prompt_ids))))
+        else:
+            is_new_conv = True
+        if is_new_conv:
+            self._live_park_id, self._live_saved_len = None, 0
+        self.live_tokens = list(prompt_ids) + list(gen_ids)
+        self._live_prompt_len = len(prompt_ids)
+        parker = self.parker
+        if parker is None or not parker.ssd_enabled or not self._session_supported():
+            return
+        save_stride = min(256, parker.min_tokens)
+        if len(self.live_tokens) >= parker.min_tokens and (
+            self._live_park_id is None or is_new_conv or (len(self.live_tokens) - self._live_saved_len) >= save_stride
+        ):
+            await self._save_live_to_park_locked(force_new=is_new_conv)
 
     def _coalesce_prefill_limit(self) -> int:
         if self.batch_slots <= 1 or self.backend != "slenderengine":
@@ -663,6 +871,9 @@ class AsyncEngineSupervisor:
                     assert w.slot is not None
                     self._bco_pending[w.slot] = list(w.prompt_ids)
                     await self._send_line(f"BCO {w.slot} {','.join(map(str, w.prompt_ids))}")
+            restored_id: str | None = None
+            if not use_batch:
+                restored_id = await self._maybe_park_before_gen_locked(prompt_ids)
             self._control_req = req
             await self._send_line(wire)
 
@@ -696,12 +907,16 @@ class AsyncEngineSupervisor:
                     yield ev
                 elif ev.kind == "done":
                     final_stats, final_reason = ev.stats, ev.finish_reason
+                    if not use_batch:
+                        await self._maybe_park_after_done_locked(prompt_ids, gen_ids, final_reason, restored_id)
                     yield ev
                     return
                 elif ev.kind == "pp":
                     yield ev
 
             await self._drain(req)
+            if not use_batch:
+                await self._maybe_park_after_done_locked(prompt_ids, gen_ids, final_reason, restored_id)
             yield EngineEvent("done", finish_reason=final_reason, stats={
                 "produced": len(gen_ids), "prompt_tokens": len(prompt_ids),
                 "cached_tokens": req.reused_tokens, "prompt_ms": req.prompt_ms, "decode_ms": req.decode_ms, **final_stats,

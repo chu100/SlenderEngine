@@ -485,14 +485,38 @@ async def test_omitted_max_tokens_defaults_to_remaining_context(tmp_path: Path):
     gen_lines = [ln.split() for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.startswith("GEN ")]
     assert len(gen_lines) == 6
     sent_max = [int(parts[1]) for parts in gen_lines]
-    assert sent_max[0] == 16384 - chat_pt
-    assert sent_max[1] == 16384 - resp_pt
-    assert sent_max[2] == 16384 - msg_pt
-    assert sent_max[3] == 16384 - cmp_pt
-    assert sent_max[4] == 16384 - chat_pt
+    # Default speculative context reserve is 8 cells (generate.cpp:20239 & sfnx.cpp:1356).
+    assert sent_max[0] == 16384 - chat_pt - 8
+    assert sent_max[1] == 16384 - resp_pt - 8
+    assert sent_max[2] == 16384 - msg_pt - 8
+    assert sent_max[3] == 16384 - cmp_pt - 8
+    assert sent_max[4] == 16384 - chat_pt - 8
     assert sent_max[5] == 42
     # Never the old 1024 / 256 caps!
     assert all(m not in (256, 1024) for m in sent_max[:5])
+
+    # Explicit INFO context_reserve=0 is respected too
+    log_zero = tmp_path / "max_tok_res0.log"
+    eng0 = AsyncEngineSupervisor()
+    await eng0.load(
+        {},
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve",
+            "--ctx=16384", "--context-reserve=0", f"--reply-tokens={reply}", f"--eos-id={eos_id}",
+            f"--log-file={log_zero}",
+        ],
+        formatter_override=fmt,
+    )
+    app0 = create_app(ServerConfig(presets_file=str(tmp_path / "p_max0.json"), web_dir=None, engine_override=eng0))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app0), base_url="http://test") as client:
+        r0 = await client.post("/v1/chat/completions", json={
+            "stream": False, "messages": [{"role": "user", "content": "hello"}],
+        })
+        assert r0.status_code == 200
+        pt0 = r0.json()["usage"]["prompt_tokens"]
+    await eng0.unload()
+    gl0 = [ln.split() for ln in log_zero.read_text(encoding="utf-8").splitlines() if ln.startswith("GEN ")]
+    assert len(gl0) == 1 and int(gl0[0][1]) == 16384 - pt0
 
 
 @pytest.mark.asyncio

@@ -19,6 +19,7 @@ from . import api_admin, api_anthropic, api_openai
 from .console import ConsoleLog, resolve_log_level
 from .engine import AsyncEngineSupervisor
 from .media import MediaManager
+from .park import ConversationParker, VALID_PARK_MODES
 from .presets import ENGINE_KEYS, PresetStore
 
 _DEFAULT_WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -38,6 +39,10 @@ class ServerConfig:
     bin_dir: str | None = None
     web_dir: str | None = str(_DEFAULT_WEB_DIR)
     log_level: str | None = None
+    park: str = "ram"
+    park_dir: str | None = None
+    park_max_gb: float = 20.0
+    park_min_tokens: int = 2048
     # Test/embedding overrides:
     engine_override: AsyncEngineSupervisor | None = None
     console_override: ConsoleLog | None = None
@@ -93,14 +98,23 @@ def create_app(config: ServerConfig | None = None) -> Starlette:
         engine = cfg.engine_override
         if cfg.console_override is not None:
             engine.console = console
+        parker = engine.parker
+        if parker is None:
+            parker = ConversationParker(
+                mode=cfg.park, park_dir=cfg.park_dir, max_gb=cfg.park_max_gb, min_tokens=cfg.park_min_tokens, console=console,
+            )
+            engine.parker = parker
     else:
-        engine = AsyncEngineSupervisor(bin_dir=cfg.bin_dir, console=console)
+        parker = ConversationParker(
+            mode=cfg.park, park_dir=cfg.park_dir, max_gb=cfg.park_max_gb, min_tokens=cfg.park_min_tokens, console=console,
+        )
+        engine = AsyncEngineSupervisor(bin_dir=cfg.bin_dir, console=console, parker=parker)
     presets = PresetStore(cfg.presets_file)
     media = MediaManager(work_dir=cfg.media_work_dir, allow_remote_images=cfg.allow_remote_images)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette):
-        console.print_startup_banner(cfg.host, cfg.port, cfg, len(presets.list()), cfg.web_dir)
+        console.print_startup_banner(cfg.host, cfg.port, cfg, len(presets.list()), cfg.web_dir, park_stats=parker.stats())
         if cfg.initial_preset:
             p = presets.get(cfg.initial_preset)
             if p is not None:
@@ -145,6 +159,9 @@ def create_app(config: ServerConfig | None = None) -> Starlette:
         Route("/v1/engine/unload", api_admin.engine_unload, methods=["POST"]),
         Route("/v1/engine/restart", api_admin.engine_restart, methods=["POST"]),
         Route("/v1/engine/vram", api_admin.engine_vram, methods=["GET"]),
+        Route("/v1/park", api_admin.park_list, methods=["GET"]),
+        Route("/v1/park", api_admin.park_clear, methods=["DELETE"]),
+        Route("/v1/park/{id}", api_admin.park_delete, methods=["DELETE"]),
         Route("/v1/presets", api_admin.presets_list, methods=["GET"]),
         Route("/v1/presets", api_admin.presets_create, methods=["POST"]),
         Route("/v1/presets/{id}", api_admin.presets_update, methods=["PUT"]),
@@ -165,6 +182,7 @@ def create_app(config: ServerConfig | None = None) -> Starlette:
     app.state.config = cfg
     app.state.console = console
     app.state.engine = engine
+    app.state.parker = parker
     app.state.presets = presets
     app.state.media = media
     app.state.hw_cache = {}
@@ -225,6 +243,13 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p.add_argument("--ram-keep-gib", type=float, default=None)
     p.add_argument("--expert-cache", default=None)
     p.add_argument("--expert-profile", default=None)
+    p.add_argument("--park", choices=VALID_PARK_MODES, default="ram", help="Conversation parking mode (default: ram)")
+    p.add_argument("--park-dir", default=None, help="Directory for SSD conversation snapshots")
+    p.add_argument("--park-max-gb", type=float, default=20.0, help="Max disk budget in GiB for SSD snapshots (default: 20.0)")
+    p.add_argument("--park-min-tokens", type=int, default=2048, help="Min conversation tokens to park on SSD (default: 2048)")
+    p.add_argument("--conversation-cache-mib", type=int, default=None, help="In-engine RAM conversation cache budget in MiB (0 = off)")
+    p.add_argument("--conversation-cache-slots", type=int, default=None, help="Max in-engine RAM parked conversation slots")
+    p.add_argument("--prompt-cache", type=int, default=None, help="In-engine prompt checkpoint count (0 = off)")
     p.add_argument("--extra-arg", action="append", default=None, dest="extra_args")
     args = p.parse_args(argv)
 
@@ -247,6 +272,10 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
         bin_dir=args.bin_dir,
         web_dir=args.web_dir,
         log_level=log_level,
+        park=args.park,
+        park_dir=args.park_dir,
+        park_max_gb=args.park_max_gb,
+        park_min_tokens=args.park_min_tokens,
     )
 
 

@@ -120,6 +120,7 @@ class ConsoleLog:
 
     def print_startup_banner(
         self, host: str, port: int, config: Any, presets_count: int, web_dir: str | None,
+        park_stats: dict[str, Any] | None = None,
     ) -> None:
         if self.level == "quiet":
             return
@@ -140,6 +141,18 @@ class ConsoleLog:
         else:
             startup = f"No model loaded {self._dash} open Web UI to pick a model or preset"
 
+        pstats = park_stats or {}
+        pmode = str(pstats.get("mode") or getattr(config, "park", "ram") or "ram")
+        if pmode in ("ssd", "both"):
+            pdir = str(pstats.get("dir") or getattr(config, "park_dir", None) or "")
+            pmax = float(pstats.get("max_gb") if pstats.get("max_gb") is not None else getattr(config, "park_max_gb", 20.0))
+            pcnt = int(pstats.get("count") or 0)
+            park_line = f"{pmode} ({pdir}, max {pmax:g} GiB, {pcnt} cached)"
+        elif pmode == "off":
+            park_line = self._s("off", _DIM)
+        else:
+            park_line = "ram (in-engine RAM cache)"
+
         rule = self._s(self._rule * 64, _DIM)
         rows = [
             ("Server", self._s(base_url, _BOLD, _CYAN)),
@@ -148,6 +161,7 @@ class ConsoleLog:
             ("Auth", self._s("Bearer / x-api-key required", _YELLOW) if api_key else self._s("open", _GREEN)),
             ("Models", ", ".join(str(d) for d in dirs) if dirs else self._s("(none)", _DIM)),
             ("Presets", f"{pf} ({presets_count} {p_noun})"),
+            ("Park", park_line),
             ("Startup", startup),
         ]
         lines = [
@@ -204,6 +218,8 @@ class ConsoleLog:
             details.append(f"batch={cfg['batch']}{'+mtp' if cfg.get('batch_mtp') else ''}")
         if cfg.get("resident_experts"):
             details.append("resident_experts")
+        if cfg.get("park") and str(cfg["park"]).strip().lower() != "ram":
+            details.append(f"park={cfg['park']}")
 
         self._write(f"{self._s('[engine]', _BOLD, _BLUE)} loading {self._s(model_name, _BOLD)}{qual_s} via {binary}")
         if details:

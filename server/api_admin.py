@@ -98,6 +98,7 @@ async def status(request: Request) -> JSONResponse:
             vram.setdefault("total_mib", pick.get("vram_total_mib"))
             if "free_mib" not in vram and pick.get("vram_total_mib") is not None and pick.get("vram_used_mib") is not None:
                 vram["free_mib"] = max(0, int(pick["vram_total_mib"]) - int(pick["vram_used_mib"]))
+    parker = getattr(request.app.state, "parker", None) or getattr(eng, "parker", None)
     return JSONResponse({
         "state": eng.state, "loaded": eng.loaded,
         "model": active_model_id(eng) if eng.loaded else None,
@@ -110,6 +111,7 @@ async def status(request: Request) -> JSONResponse:
         "default_reasoning_effort": fmt.default_reasoning_effort if fmt else "medium",
         "launch_config": eng.launch_config, "active_preset": eng.active_preset,
         "load_progress": round(eng.load_progress, 3), "error": eng.error, "vram": vram,
+        "park": parker.stats() if parker is not None else None,
         "capabilities": {"vision": vis_enabled, "presets": True, "model_switch": True},
     })
 
@@ -214,6 +216,27 @@ async def engine_vram(request: Request) -> JSONResponse:
     info = await request.app.state.engine.query_vram()
     hw = await _hardware_telemetry(request.app.state.hw_cache)
     return JSONResponse({"engine": info, "gpus": hw.get("gpus", [])})
+
+
+async def park_list(request: Request) -> JSONResponse:
+    parker = request.app.state.parker
+    return JSONResponse({**parker.stats(), "entries": parker.list_entries()})
+
+
+async def park_clear(request: Request) -> JSONResponse:
+    parker = request.app.state.parker
+    removed = parker.clear()
+    _log_event(request, "park", f"cleared {removed} SSD snapshot(s)")
+    return JSONResponse({"cleared": removed, **parker.stats()})
+
+
+async def park_delete(request: Request) -> JSONResponse:
+    parker = request.app.state.parker
+    eid = request.path_params["id"]
+    if not parker.delete(eid):
+        return JSONResponse({"error": {"message": f"Parked snapshot not found: {eid}"}}, status_code=404)
+    _log_event(request, "park", f"deleted SSD snapshot {eid}")
+    return JSONResponse({"deleted": eid, **parker.stats()})
 
 
 async def presets_list(request: Request) -> JSONResponse:

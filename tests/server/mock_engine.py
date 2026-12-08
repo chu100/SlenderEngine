@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import threading
@@ -25,6 +26,8 @@ def main() -> int:
     ap.add_argument("--eos-id", type=int, default=2)
     ap.add_argument("--delay-ms", type=float, default=0.0)
     ap.add_argument("--log-file", default="")
+    ap.add_argument("--context-reserve", type=int, default=None)
+    ap.add_argument("--session-pad-bytes", type=int, default=0)
     # Ignore standard engine pass-through flags if launched via build_engine_argv
     args, _unknown = ap.parse_known_args()
 
@@ -49,6 +52,8 @@ def main() -> int:
         info_parts.append(f"batch_slots={args.batch} slot_cache=1")
     if args.vision:
         info_parts.append("vision=inproc")
+    if args.context_reserve is not None:
+        info_parts.append(f"context_reserve={args.context_reserve}")
     if len(info_parts) > 1:
         say(" ".join(info_parts))
     say(f"READY {args.ctx} stop")
@@ -84,6 +89,7 @@ def main() -> int:
     slot_cache: dict[int, list[int]] = {}
     co_pending: list[tuple[int, list[int]]] = []
     last_prompt: list[int] = []
+    last_live: list[int] = []
 
     def parse_req(line: str):
         parts = line.split()
@@ -171,6 +177,48 @@ def main() -> int:
         if line.startswith("VRAM"):
             say("VRAM used_mib=1024 free_mib=7168 total_mib=8192")
             continue
+        if line.startswith("SAVE ") or line.startswith("RESTORE "):
+            is_save = line.startswith("SAVE ")
+            spath = line[5:] if is_save else line[8:]
+            if args.batch > 1 or args.mode == "sfnx":
+                say("SERR invalid 0 session files unsupported in batch or split mode")
+                continue
+            if not spath:
+                say("SERR invalid 0 missing path")
+                continue
+            if is_save:
+                if not last_live:
+                    say("SERR invalid 0 no complete session to save")
+                    continue
+                say("SWAIT capture 10")
+                payload = json.dumps({"tokens": last_live}).encode("utf-8")
+                if args.session_pad_bytes > len(payload):
+                    payload += b" " * (args.session_pad_bytes - len(payload))
+                try:
+                    with open(spath, "wb") as fh:
+                        fh.write(payload)
+                except OSError as exc:
+                    say(f"SERR io 0 {exc}")
+                    continue
+                say(f"SESSION {len(payload)} {len(payload)}")
+                say(f"SAVED {len(last_live)} {len(payload)} 2.5")
+            else:
+                if not os.path.isfile(spath):
+                    say("SERR io 0 session file not found")
+                    continue
+                try:
+                    raw_b = open(spath, "rb").read()
+                    doc = json.loads(raw_b.decode("utf-8"))
+                    toks = [int(x) for x in doc.get("tokens", [])]
+                except Exception as exc:
+                    say(f"SERR invalid 0 {exc}")
+                    continue
+                say("SWAIT transfer 10")
+                say(f"SESSION {len(raw_b)} {len(raw_b)}")
+                last_live = list(toks)
+                last_prompt = list(toks)
+                say(f"RESTORED {len(toks)} {len(raw_b)} 1.5")
+            continue
         if line.startswith("BCO "):
             bparts = line.split()
             if len(bparts) >= 3:
@@ -197,8 +245,8 @@ def main() -> int:
                     say(f"BCOK {c_slot} {len(c_ids) - 1}")
             co_pending.clear()
 
-        # Compute simulated prefix reuse (per-slot cache for BGEN/BGENI when present, else last_prompt)
-        prev_ids = slot_cache.get(slot, last_prompt) if cmd in ("BGEN", "BGENI") else last_prompt
+        # Compute simulated prefix reuse (per-slot cache for BGEN/BGENI when present, else last_live/last_prompt)
+        prev_ids = slot_cache.get(slot, last_prompt) if cmd in ("BGEN", "BGENI") else (last_live or last_prompt)
         reuse = 0
         while reuse < len(prev_ids) and reuse < len(ids) and prev_ids[reuse] == ids[reuse]:
             reuse += 1
@@ -227,6 +275,7 @@ def main() -> int:
 
         # Solo GEN / GENI
         produced = 0
+        gen_toks: list[int] = []
         finish = "length"
         seq = list(reply_toks) + [args.eos_id]
         for tok in seq:
@@ -240,12 +289,16 @@ def main() -> int:
                 break
             say(f"T {tok}")
             produced += 1
+            if tok != args.eos_id:
+                gen_toks.append(tok)
             if tok == args.eos_id:
                 finish = "stop"
                 break
             if stop_flag.is_set():
                 finish = "cancel"
                 break
+        if finish != "cancel":
+            last_live = list(ids) + gen_toks
         if args.mode == "sfnx":
             say(f"DONE {produced} {len(ids)} 5.0 10.0 {finish} 2 3 {reuse}")
         elif args.mode == "serve_cpp":

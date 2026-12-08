@@ -13,6 +13,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from .api_openai import (
     active_model_id,
     active_preset_defaults,
+    engine_context_reserve,
     inject_system_prompt,
     iter_parsed_stream,
     log_request_done,
@@ -71,7 +72,7 @@ async def messages_endpoint(request: Request) -> JSONResponse | StreamingRespons
 
     n_imgs = len(imgs)
     sampling = merge_sampling(body, preset_smp)
-    max_tok = resolve_max_tokens(body.get("max_tokens"), preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids))
+    max_tok = resolve_max_tokens(body.get("max_tokens"), preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids), reserve=engine_context_reserve(eng))
     stops = parse_stops(body.get("stop_sequences"))
     mid, msg_id = active_model_id(eng), f"msg_{uuid.uuid4().hex[:16]}"
 

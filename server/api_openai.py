@@ -45,10 +45,22 @@ def parse_stops(raw: Any) -> list[str]:
     return [str(s) for s in raw if isinstance(s, str) and s] if isinstance(raw, list) else []
 
 
-def resolve_max_tokens(requested: Any, preset_default: Any, max_context: int, prompt_len: int) -> int:
-    """Resolve generation token limit: default to remaining context window when omitted/<=0; clamp to remaining context."""
+def engine_context_reserve(engine) -> int:
+    """Return engine speculative/context cell reserve (default 8 for generate.cpp & sfnx.cpp)."""
+    try:
+        raw = (getattr(engine, "engine_info", None) or {}).get("context_reserve", 8)
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 8
+
+
+def resolve_max_tokens(
+    requested: Any, preset_default: Any, max_context: int, prompt_len: int, reserve: int = 8,
+) -> int:
+    """Resolve generation token limit: default to usable remaining context (minus reserve) when omitted/<=0; clamp to usable."""
     ctx = int(max_context or 0)
-    rem = max(1, (ctx or 32768) - int(prompt_len))
+    res = max(0, int(reserve))
+    usable = max(1, (ctx or 32768) - int(prompt_len) - res)
     val: int | None = None
     for cand in (requested, preset_default):
         if cand is not None and not isinstance(cand, bool):
@@ -60,8 +72,8 @@ def resolve_max_tokens(requested: Any, preset_default: Any, max_context: int, pr
                 val = n
                 break
     if val is None:
-        return rem
-    return max(1, min(val, max(1, ctx - int(prompt_len)))) if ctx > 0 else max(1, val)
+        return usable
+    return max(1, min(val, max(1, ctx - int(prompt_len) - res))) if ctx > 0 else max(1, val)
 
 
 def map_finish(reason: str, has_tools: bool = False) -> str:
@@ -215,7 +227,7 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     n_imgs = len(imgs)
     sampling = merge_sampling(body, preset_smp)
     req_max = body.get("max_completion_tokens") if body.get("max_completion_tokens") is not None else body.get("max_tokens")
-    max_tok = resolve_max_tokens(req_max, preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids))
+    max_tok = resolve_max_tokens(req_max, preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids), reserve=engine_context_reserve(eng))
     stops = parse_stops(body.get("stop"))
     cid, created, mid = f"chatcmpl-{uuid.uuid4().hex[:16]}", int(time.time()), active_model_id(eng)
     eos_ids = set(eng.formatter.eos_ids) | {int(x) for x in (body.get("stop_token_ids") or [])}
@@ -328,7 +340,7 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
 
     preset_smp, _ = active_preset_defaults(request)
     sampling = merge_sampling(body, preset_smp)
-    max_tok = resolve_max_tokens(body.get("max_tokens"), preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids))
+    max_tok = resolve_max_tokens(body.get("max_tokens"), preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids), reserve=engine_context_reserve(eng))
     hold, detok = StopHoldback(parse_stops(body.get("stop"))), Detokenizer(eng.formatter.tokenizer.token_bytes)
     cid, created, mid = f"cmpl-{uuid.uuid4().hex[:16]}", int(time.time()), active_model_id(eng)
 
@@ -440,7 +452,7 @@ async def codex_responses(request: Request) -> JSONResponse | StreamingResponse:
     n_imgs = len(imgs)
     sampling = merge_sampling(body, preset_smp)
     req_max = body.get("max_output_tokens") if body.get("max_output_tokens") is not None else body.get("max_tokens")
-    max_tok = resolve_max_tokens(req_max, preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids))
+    max_tok = resolve_max_tokens(req_max, preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids), reserve=engine_context_reserve(eng))
     rid, mid, created = f"resp_{uuid.uuid4().hex[:16]}", active_model_id(eng), int(time.time())
 
     def build_output(th: str, co: str, calls: list[ToolCall]) -> list[dict[str, Any]]:

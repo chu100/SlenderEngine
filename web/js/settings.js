@@ -32,6 +32,13 @@ const ENGINE_KEYS = [
   "gpu",
   "tp",
   "tp_weights",
+  "park",
+  "park_dir",
+  "park_max_gb",
+  "park_min_tokens",
+  "conversation_cache_mib",
+  "conversation_cache_slots",
+  "prompt_cache",
   "extra_args",
 ];
 
@@ -100,6 +107,13 @@ function normalizeEngineConfig(raw = {}) {
     gpu: normStr(raw.gpu),
     tp: normTp(raw.tp),
     tp_weights: normStr(raw.tp_weights),
+    park: ["ram", "ssd", "both", "off"].includes(normStr(raw.park).toLowerCase()) ? normStr(raw.park).toLowerCase() : "ram",
+    park_dir: normStr(raw.park_dir),
+    park_max_gb: normNum(raw.park_max_gb, 20),
+    park_min_tokens: normNum(raw.park_min_tokens, 2048),
+    conversation_cache_mib: normNum(raw.conversation_cache_mib, ""),
+    conversation_cache_slots: normNum(raw.conversation_cache_slots, ""),
+    prompt_cache: normNum(raw.prompt_cache, ""),
     extra_args: Array.isArray(raw.extra_args) ? raw.extra_args.join(" ") : normStr(raw.extra_args),
   };
 }
@@ -247,6 +261,13 @@ export function createSettingsDrawer({
     $("e-gpu").value = e.gpu;
     markChoice("e-tp", e.tp);
     $("e-tp-weights").value = e.tp_weights;
+    markChoice("e-park", e.park);
+    $("e-park-dir").value = e.park_dir;
+    $("e-park-max-gb").value = e.park_max_gb;
+    $("e-park-min-tokens").value = e.park_min_tokens;
+    $("e-conv-cache-mib").value = e.conversation_cache_mib;
+    $("e-conv-cache-slots").value = e.conversation_cache_slots;
+    $("e-prompt-cache").value = e.prompt_cache;
     $("e-extra").value = e.extra_args;
     updateDirtyBar();
   }
@@ -279,6 +300,13 @@ export function createSettingsDrawer({
       gpu: $("e-gpu").value,
       tp: engineDraft.tp,
       tp_weights: $("e-tp-weights").value,
+      park: engineDraft.park,
+      park_dir: $("e-park-dir").value,
+      park_max_gb: $("e-park-max-gb").value,
+      park_min_tokens: $("e-park-min-tokens").value,
+      conversation_cache_mib: $("e-conv-cache-mib").value,
+      conversation_cache_slots: $("e-conv-cache-slots").value,
+      prompt_cache: $("e-prompt-cache").value,
       extra_args: $("e-extra").value,
     });
     computeDirty();
@@ -336,6 +364,13 @@ export function createSettingsDrawer({
       gpu: engineDraft.gpu || null,
       tp: normTp(engineDraft.tp),
       tp_weights: engineDraft.tp_weights || null,
+      park: engineDraft.park || "ram",
+      park_dir: engineDraft.park_dir || null,
+      park_max_gb: engineDraft.park_max_gb === "" ? null : Number(engineDraft.park_max_gb),
+      park_min_tokens: engineDraft.park_min_tokens === "" ? null : Math.max(1, Math.trunc(Number(engineDraft.park_min_tokens))),
+      conversation_cache_mib: engineDraft.conversation_cache_mib === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.conversation_cache_mib))),
+      conversation_cache_slots: engineDraft.conversation_cache_slots === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.conversation_cache_slots))),
+      prompt_cache: engineDraft.prompt_cache === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.prompt_cache))),
       extra_args: engineDraft.extra_args ? engineDraft.extra_args.split(/\s+/).filter(Boolean) : [],
     };
     try {
@@ -509,6 +544,12 @@ export function createSettingsDrawer({
     "e-expert-profile",
     "e-gpu",
     "e-tp-weights",
+    "e-park-dir",
+    "e-park-max-gb",
+    "e-park-min-tokens",
+    "e-conv-cache-mib",
+    "e-conv-cache-slots",
+    "e-prompt-cache",
     "e-extra",
   ]) {
     $(id).oninput = () => {
@@ -559,6 +600,13 @@ export function createSettingsDrawer({
     if (!b) return;
     engineDraft.tp = normTp(b.dataset.v);
     markChoice("e-tp", b.dataset.v);
+    computeDirty();
+  });
+  $("e-park").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-v]");
+    if (!b) return;
+    engineDraft.park = b.dataset.v;
+    markChoice("e-park", b.dataset.v);
     computeDirty();
   });
   $("engine-apply-btn").onclick = applyEngineChanges;

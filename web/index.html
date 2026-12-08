@@ -528,6 +528,36 @@
           <label class="field"><span class="field__label">Extra CLI args</span><input type="text" id="e-extra" placeholder="e.g. --flash-attn"></label>
         </div>
       </div>
+
+      <div class="eng-group">
+        <h4>Conversation Parking &amp; Prompt Cache</h4>
+        <div class="field">
+          <span class="field__label">Parking mode (<code>--park</code>)</span>
+          <div class="seg seg--wrap" id="e-park" role="radiogroup" aria-label="Conversation parking mode">
+            <button type="button" role="radio" data-v="ram">RAM</button>
+            <button type="button" role="radio" data-v="ssd">SSD</button>
+            <button type="button" role="radio" data-v="both">Both</button>
+            <button type="button" role="radio" data-v="off">Off</button>
+          </div>
+          <span class="field__note">SSD persists KV snapshots across chat switches and server restarts while keeping RAM free.</span>
+        </div>
+        <label class="field">
+          <span class="field__label">SSD park directory (<code>--park-dir</code>)</span>
+          <input type="text" id="e-park-dir" placeholder="~/.cache/slenderengine/park">
+        </label>
+        <div class="field-pair">
+          <label class="field"><span class="field__label">SSD budget GiB (<code>--park-max-gb</code>)</span><input type="number" id="e-park-max-gb" min="0" step="1" placeholder="20"></label>
+          <label class="field"><span class="field__label">Min park tokens (<code>--park-min-tokens</code>)</span><input type="number" id="e-park-min-tokens" min="1" step="256" placeholder="2048"></label>
+        </div>
+        <div class="field-pair">
+          <label class="field"><span class="field__label">RAM cache MiB (<code>--conversation-cache-mib</code>)</span><input type="number" id="e-conv-cache-mib" min="0" step="512" placeholder="Engine auto"></label>
+          <label class="field"><span class="field__label">RAM cache slots (<code>--conversation-cache-slots</code>)</span><input type="number" id="e-conv-cache-slots" min="0" step="1" placeholder="Default (4)"></label>
+        </div>
+        <label class="field">
+          <span class="field__label">Prompt checkpoints (<code>--prompt-cache</code>)</span>
+          <input type="number" id="e-prompt-cache" min="0" step="1" placeholder="Default (6)">
+        </label>
+      </div>
     </section>
 
     <!-- Tab 3: Interface & Data -->

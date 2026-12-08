@@ -35,7 +35,10 @@ ENGINE_KEYS = (
     "model", "pack", "ple", "ple_io", "mmproj", "no_mmproj", "mtp", "draft", "draft_vocab",
     "draft_fallback", "spec", "spec_min_p", "lora", "max_context", "kv", "kv_resident",
     "inkling_kv", "batch", "batch_mtp", "resident_experts", "ram_keep_gib",
-    "expert_cache", "expert_profile", "gpu", "tp", "tp_weights", "extra_args",
+    "expert_cache", "expert_profile", "gpu", "tp", "tp_weights",
+    "park", "park_dir", "park_max_gb", "park_min_tokens",
+    "conversation_cache_mib", "conversation_cache_slots", "prompt_cache",
+    "extra_args",
 )
 _WANT_FIXED = frozenset({
     "general.architecture", "general.name", "general.file_type", "split.count", "split.no",
@@ -375,7 +378,25 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
         argv += ["--mmproj", str(cfg["mmproj"])]
     if cfg.get("batch") is not None and int(cfg["batch"]) > 1:
         argv += ["--batch", str(int(cfg["batch"]))]
+    park_mode = str(cfg.get("park") or "ram").strip().lower()
+    conv_mib_raw = cfg.get("conversation_cache_mib")
+    has_conv_mib = conv_mib_raw is not None and not isinstance(conv_mib_raw, bool) and str(conv_mib_raw).strip() != ""
+    if park_mode == "off":
+        argv += ["--conversation-cache-mib", "0"]
+    elif park_mode == "ssd":
+        argv += ["--conversation-cache-mib", str(int(conv_mib_raw)) if has_conv_mib else "0"]
+    elif has_conv_mib:
+        argv += ["--conversation-cache-mib", str(int(conv_mib_raw))]
     if not is_split:
+        conv_slots_raw = cfg.get("conversation_cache_slots")
+        if conv_slots_raw is not None and not isinstance(conv_slots_raw, bool) and str(conv_slots_raw).strip() != "":
+            argv += ["--conversation-cache-slots", str(int(conv_slots_raw))]
+        pc_raw = cfg.get("prompt_cache")
+        has_pc = pc_raw is not None and not isinstance(pc_raw, bool) and str(pc_raw).strip() != ""
+        if park_mode == "off":
+            argv += ["--prompt-cache", "0"]
+        elif has_pc:
+            argv += ["--prompt-cache", str(int(pc_raw))]
         pack_val = cfg.get("pack")
         if not pack_val and cfg.get("model"):
             mp = Path(str(cfg["model"]))
