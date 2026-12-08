@@ -1460,6 +1460,58 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     return true;
 }
 
+bool PleTable::gather_raw_batch(const uint32_t* rows, size_t n_tokens, uint8_t* out, std::string& err) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->pending) { err = "PleTable::gather_raw_batch while a token is in flight"; return false; }
+    const PleFormat fid = impl_->fmt->id;
+    if (fid != PleFormat::IQ4_NL && fid != PleFormat::Q8_0 && fid != PleFormat::Q5_0) return false;
+    const uint32_t want_rb = row_bytes_for(fid, impl_->head_dim);
+    if (want_rb == 0 || impl_->rb != want_rb) return false;
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    const size_t rb = (size_t) impl_->rb;
+    const int n_blk = impl_->head_dim / 32;
+    auto fill_oob = [&](uint8_t* o) {
+        if (fid == PleFormat::IQ4_NL) {
+            for (int b = 0; b < n_blk; ++b) {
+                uint8_t* blk = o + (size_t) b * 18;
+                std::memset(blk, 0, 2);
+                std::memset(blk + 2, 0x88, 16);
+            }
+        } else if (fid == PleFormat::Q5_0) {
+            for (int b = 0; b < n_blk; ++b) {
+                uint8_t* blk = o + (size_t) b * 22;
+                std::memset(blk, 0, 2);
+                std::memset(blk + 2, 0xFF, 4);   // hi1=1, low4=0 -> val=16-16=0 -> +0.0f
+                std::memset(blk + 6, 0, 16);
+            }
+        } else {
+            std::memset(o, 0, rb);
+        }
+    };
+    if (impl_->mode == PleIo::Direct) {
+        wait_prefetches();
+        if (n == 0) return true;
+        const auto ticket = impl_->reader.issue(rows, n, out);
+        if (!impl_->reader.collect(ticket, err)) return false;
+        if (fid != PleFormat::Q8_0) {
+            for (size_t i = 0; i < n; ++i) {
+                if (rows[i] >= impl_->n_rows) fill_oob(out + i * rb);
+            }
+        }
+        impl_->bytes_read += (uint64_t) n * rb;
+        return true;
+    }
+    if (impl_->data == nullptr) return false;
+    wait_prefetches();
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t* o = out + i * rb;
+        if (rows[i] >= impl_->n_rows) fill_oob(o);
+        else std::memcpy(o, impl_->data + (size_t) rows[i] * rb, rb);
+    }
+    impl_->bytes_read += (uint64_t) n * rb;
+    return true;
+}
+
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
 
 std::string PleTable::io_report() const {

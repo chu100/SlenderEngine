@@ -490,6 +490,41 @@ __global__ void ple_q8_0_dequant_kernel_rt(const uint8_t* __restrict__ raw, int6
     out[i] = d * (float) (int8_t) blk[2 + j];
 }
 
+// Q5_0 block: 2-byte FP16 scale `d` + 4-byte `qh` (32 high bits) + 16-byte `qs` (nibbles) = 22 bytes per 32 elements.
+// Bitwise identical to `strata::dequantize_q5_0`: out[j] = (float)(val - 16) * d.
+template <int HeadDim>
+__global__ void ple_q5_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
+    constexpr int RowBytes = (HeadDim / 32) * 22;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t r = i / HeadDim;
+    const int e = (int) (i - r * HeadDim), b = e >> 5, j = e & 31;
+    const uint8_t* blk = raw + r * RowBytes + b * 22;
+    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const uint32_t h = (uint32_t) blk[2] | ((uint32_t) blk[3] << 8) | ((uint32_t) blk[4] << 16) | ((uint32_t) blk[5] << 24);
+    const uint8_t q = blk[6 + (j & 15)];
+    const int low4 = (j < 16) ? (int) (q & 0x0F) : (int) (q >> 4);
+    const int hi1 = (int) ((h >> j) & 1u);
+    const int val = (low4 | (hi1 << 4)) - 16;
+    out[i] = (float) val * d;
+}
+
+__global__ void ple_q5_0_dequant_kernel_rt(const uint8_t* __restrict__ raw, int64_t n, int head_dim,
+                                           int row_bytes, float* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t r = i / head_dim;
+    const int e = (int) (i - r * head_dim), b = e >> 5, j = e & 31;
+    const uint8_t* blk = raw + r * row_bytes + b * 22;
+    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const uint32_t h = (uint32_t) blk[2] | ((uint32_t) blk[3] << 8) | ((uint32_t) blk[4] << 16) | ((uint32_t) blk[5] << 24);
+    const uint8_t q = blk[6 + (j & 15)];
+    const int low4 = (j < 16) ? (int) (q & 0x0F) : (int) (q >> 4);
+    const int hi1 = (int) ((h >> j) & 1u);
+    const int val = (low4 | (hi1 << 4)) - 16;
+    out[i] = (float) val * d;
+}
+
 __global__ void ple_bf16_dequant_kernel(const uint16_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -532,6 +567,21 @@ void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream
     else
         ple_q8_0_dequant_kernel_rt<<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, head_dim, (head_dim / 32) * 34, out);
     ck(cudaGetLastError(), "ple_q8_0_dequant launch");
+}
+
+void ple_q5_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim) {
+    if (head_dim <= 0 || (head_dim % 32) != 0)
+        throw std::invalid_argument("ple_q5_0_dequant: head_dim must be a positive multiple of 32");
+    const int64_t n = rows * (int64_t) head_dim;
+    if (n <= 0) return;
+    const unsigned grid = (unsigned) ((n + 255) / 256);
+    if (head_dim == 128)
+        ple_q5_0_dequant_kernel<128><<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    else if (head_dim == 160)
+        ple_q5_0_dequant_kernel<160><<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    else
+        ple_q5_0_dequant_kernel_rt<<<grid, 256, 0, (cudaStream_t) stream>>>(raw, n, head_dim, (head_dim / 32) * 22, out);
+    ck(cudaGetLastError(), "ple_q5_0_dequant launch");
 }
 
 void ple_bf16_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim) {

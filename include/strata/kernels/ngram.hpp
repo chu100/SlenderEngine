@@ -223,6 +223,9 @@ public:
     /// table: scale 0 and code 8 everywhere, which decode to the +0.0f gather_batch writes) for ple_iq4nl_dequant on the device.  False (nothing
     /// written) unless the table is in memory (--ple-io ram / mmap) and IQ4_NL.
     bool gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
+    /// STRATA_PLE_COMPACT (Direct or Mmap): gather raw quantized blocks (IQ4_NL, Q8_0, or Q5_0) directly into `out`
+    /// (`n_tokens * 16 * row_bytes()` bytes) for GPU-side dequant without CPU FP32 expansion.
+    bool gather_raw_batch(const uint32_t* rows, size_t n_tokens, uint8_t* out, std::string& err);
 
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
     void set_injected_delay_us(double us);

@@ -153,6 +153,9 @@ uint32_t ple_quant_row_bytes(PleQuantFormat fmt, int head_dim);
 /// GPU dequantizer for `rows` raw Q8_0 PLE rows (`(head_dim/32)*34` bytes each: 136 B @ 128, 170 B @ 160) -> F32.
 void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim = 160);
 
+/// GPU dequantizer for `rows` raw Q5_0 PLE rows (`(head_dim/32)*22` bytes each: 88 B @ 128, 110 B @ 160) -> F32.
+void ple_q5_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim = 128);
+
 /// GPU dequantizer for `rows` raw BF16 PLE rows (`head_dim*2` bytes each) -> F32.
 void ple_bf16_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim = 160);
 
