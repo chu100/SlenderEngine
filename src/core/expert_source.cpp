@@ -4820,14 +4820,16 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             if (clamped < target_budget) {
 #if defined(_WIN32)
                 std::fprintf(stderr, "FileExpertSource: WARNING: available %s (%.2f GiB) is below the %.2f GiB target "
-                                     "resident budget; run `powershell -ExecutionPolicy Bypass -File tools\\windows\\prep_ram.ps1` "
+                                     "resident budget (clamped to %.2f GiB); run `powershell -ExecutionPolicy Bypass -File tools\\windows\\prep_ram.ps1` "
                                      "before starting to trim idle app working sets without closing apps\n",
-                             limit, (double) available / 1073741824.0, (double) target_budget / 1073741824.0);
+                             limit, (double) available / 1073741824.0, (double) target_budget / 1073741824.0,
+                             (double) clamped / 1073741824.0);
 #else
                 std::fprintf(stderr, "FileExpertSource: WARNING: available %s (%.2f GiB) is below the %.2f GiB target "
-                                     "resident budget (free memory or lower --resident-budget-gib; ensure `ulimit -l unlimited` "
-                                     "for locked RAM)\n",
-                             limit, (double) available / 1073741824.0, (double) target_budget / 1073741824.0);
+                                     "resident budget (clamped to %.2f GiB; free memory or lower --resident-budget-gib; "
+                                     "ensure `ulimit -l unlimited` for locked RAM)\n",
+                             limit, (double) available / 1073741824.0, (double) target_budget / 1073741824.0,
+                             (double) clamped / 1073741824.0);
 #endif
             }
             budget_bytes = clamped;
@@ -5290,6 +5292,29 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             const uint64_t alloc_bytes = (bytes + kPage - 1) / kPage * kPage;
 #if defined(_WIN32)
             arena = _aligned_malloc((size_t) alloc_bytes, (size_t) kPage);
+            if (arena != nullptr && pin && !paced && alloc_bytes >= (64ull << 20)) {
+                // Pre-touch 4 KiB pages across 8 threads so Windows commits physical pages in parallel (~0.2 s)
+                // instead of serial single-threaded faults inside cudaHostRegister + VirtualLock.
+                const auto touch_t0 = std::chrono::steady_clock::now();
+                constexpr unsigned kTouchThr = 8;
+                const uint64_t total_pages = alloc_bytes / kPage;
+                const uint64_t per_thr = (total_pages + kTouchThr - 1) / kTouchThr;
+                std::vector<std::thread> tpool;
+                tpool.reserve(kTouchThr - 1);
+                auto touch_fn = [&](unsigned tid) {
+                    const uint64_t p0 = tid * per_thr;
+                    const uint64_t p1 = (std::min)(total_pages, p0 + per_thr);
+                    volatile uint8_t* p = (volatile uint8_t*) arena;
+                    for (uint64_t pg = p0; pg < p1; ++pg) p[pg * kPage] = 0;
+                };
+                for (unsigned t = 1; t < kTouchThr; ++t) tpool.emplace_back(touch_fn, t);
+                touch_fn(0);
+                for (auto& th : tpool) th.join();
+                if (std::getenv("STRATA_TRACE") != nullptr)
+                    std::fprintf(stderr, "strata trace: parallel pre-touch of %.2f GiB in %.2f s\n",
+                                 (double) alloc_bytes / 1073741824.0,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - touch_t0).count());
+            }
 #else
             {
                 void* aligned = nullptr;
@@ -5507,7 +5532,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             if (is_cancelled() || failed.load()) return;
             const int64_t layer = next_layer.fetch_add(1);
             if (layer >= n_layers_ || failed.load() || is_cancelled()) return;
-            std::vector<Fill> batch;   // #286, unbuffered: 32 blobs' reads in flight at once, merged where near
+            std::vector<Fill> batch;   // #286, unbuffered: up to 256 blobs' reads in flight at once, merged where near
             auto flush = [&]() {
                 if (batch.empty()) return true;
                 if (is_cancelled()) return false;
@@ -5540,7 +5565,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                 uint8_t* dst = (uint8_t*) host + (size_t) offset;
                 if (!direct_.empty()) {
                     batch.push_back({0, layer, expert, dst});
-                    if (batch.size() == 32 && !flush()) {
+                    if (batch.size() == 256 && !flush()) {
                         if (is_cancelled()) return;
                         fail("FileExpertSource: an expert could not be read while building the cache complement");
                         return;
