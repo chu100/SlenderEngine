@@ -255,13 +255,18 @@ class ConsoleLog:
         if max_ctx := int(status_dict.get("max_context") or 0):
             parts.append(f"ctx {max_ctx:,}")
         vram = status_dict.get("vram") if isinstance(status_dict.get("vram"), dict) else {}
-        used, total, free, arena = vram.get("used_mib"), vram.get("total_mib"), vram.get("free_mib"), vram.get("arena_mib")
+        used, total, free = vram.get("used_mib"), vram.get("total_mib"), vram.get("free_mib")
+        expert_cache, arena = vram.get("expert_cache_mib"), vram.get("arena_mib")
         if used is not None and total:
             parts.append(f"VRAM {float(used) / 1024.0:.1f}/{float(total) / 1024.0:.1f} GiB")
-        elif arena is not None and free is not None:
+        elif expert_cache is not None and float(expert_cache) > 0 and free is not None:
+            parts.append(f"VRAM cache {float(expert_cache) / 1024.0:.1f} GiB ({float(free) / 1024.0:.1f} GiB free)")
+        elif arena is not None and float(arena) > 0 and free is not None:
             parts.append(f"VRAM arena {float(arena) / 1024.0:.1f} GiB ({float(free) / 1024.0:.1f} GiB free)")
         elif free is not None:
             parts.append(f"VRAM {float(free) / 1024.0:.1f} GiB free")
+        if status_dict.get("warming"):
+            parts.append("warming RAM complement")
         vis = status_dict.get("vision") if isinstance(status_dict.get("vision"), dict) else {}
         if status_dict.get("vision_inproc") or vis.get("inproc"):
             parts.append("vision=inproc (0 MiB idle)")

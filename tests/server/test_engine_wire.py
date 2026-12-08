@@ -512,3 +512,42 @@ async def test_load_concurrent_error_cleanup_terminates_proc_with_zero_leaks(tmp
         with pytest.raises(ProcessLookupError):
             os.kill(int(pid_file_ready.read_text(encoding="utf-8").strip()), 0)
     assert set(asyncio.all_tasks()) == before_tasks
+
+
+@pytest.mark.asyncio
+async def test_info_warming_state_and_status_endpoint(tmp_path: Path):
+    import httpx
+    from server.app import ServerConfig, create_app
+
+    warm_sub = (
+        "import sys\n"
+        "print('INFO context=8192 expert_cache_mib=6144 vram_free_mib=1536 vram_used_mib=10752 vram_total_mib=12288 arena_mib=6144 warming=1', flush=True)\n"
+        "print('READY 8192 stop', flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    if line.strip() == 'QUIT':\n"
+        "        break\n"
+    )
+    eng = AsyncEngineSupervisor()
+    await eng.load({}, argv_override=[sys.executable, "-u", "-c", warm_sub])
+    assert eng.warming is True
+    assert eng.vram_info["used_mib"] == 10752
+    assert eng.vram_info["total_mib"] == 12288
+    assert eng.vram_info["free_mib"] == 1536
+    assert eng.vram_info["arena_mib"] == 6144
+
+    app = create_app(ServerConfig(presets_file=str(tmp_path / "p.json"), web_dir=None, engine_override=eng))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        st1 = (await client.get("/v1/status")).json()
+        assert st1["warming"] is True
+        assert st1["vram"]["arena_mib"] == 6144
+        assert st1["vram"]["used_mib"] == 10752
+        assert st1["vram"]["total_mib"] == 12288
+
+        # Simulate background complement completion INFO update
+        eng._dispatch("INFO warming=0 arena_mib=24576")
+        st2 = (await client.get("/v1/status")).json()
+        assert st2["warming"] is False
+        assert st2["vram"]["arena_mib"] == 24576
+
+    await eng.unload()
+    assert eng.warming is False

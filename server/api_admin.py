@@ -173,6 +173,7 @@ async def status(request: Request) -> JSONResponse:
     parker = getattr(request.app.state, "parker", None) or getattr(eng, "parker", None)
     return JSONResponse({
         "state": eng.state, "loaded": eng.loaded,
+        "warming": bool(eng.loaded and getattr(eng, "warming", False)),
         "model": active_model_id(eng) if eng.loaded else None,
         "arch": eng.model_meta.get("arch", "") if eng.loaded else "",
         "quant": eng.model_meta.get("quant", "") if eng.loaded else "",

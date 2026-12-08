@@ -2032,15 +2032,27 @@ bool pf_group_scratch(int device = -1) {
     if (!mp.any || fp16_bufs(mp, device)) why = "the prompt path runs the FP16 path or pf_wmma here, not MMQ";   // the FP16 path's or pf_wmma's buffers
     else for (char c : mp.layer) if (!c) { why = "a layer does not take MMQ"; break; }
     if (why == nullptr && ws::mode() != 0) why = "STRATA_MMQ_WS is on (needs chunk-sized GU/Hq)";
-    if (why == nullptr && !core::peer_portable() && fused_nat_geom(N, FF)) {
+    if (why == nullptr && !core::peer_portable()) {
         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
-        if (lay.native && !fused_ring()) {
+        if (lay.native) {
+            const bool nat_geom = fused_nat_geom(N, FF);
             for (const auto& f : lay.fmt) {
-                if (!f.had_gu && !f.had_d && fused::native_supported(f.gu_type, f.d_type, (int) N, (int) FF)) {
-                    why = "a layer takes the fused expert kernels while another does not";
+                if (f.had_gu || f.had_d) continue;
+                const int fn = f.n_embd > 0 ? (int) f.n_embd : (int) N;
+                const int fff = f.n_ff > 0 ? (int) f.n_ff : (int) FF;
+                if ((nat_geom || fused_nat_geom(fn, fff)) && fused::native_supported(f.gu_type, f.d_type, fn, fff)) {
+                    why = "a layer can take the fused expert kernels";
                     break;
                 }
+#if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                if (nvfp4_tc::available() && nvfp4_tc::supported(fn, fff, f.gu_type, f.d_type)) {
+                    why = "a layer can take the NVFP4 Tensor Core expert kernels";
+                    break;
+                }
+#endif
             }
+        } else if (N == 2560 && FF == 640 && fused::enabled()) {
+            why = "a layer can take the fused expert kernels";
         }
     }
     if (why != nullptr && env != nullptr) {
@@ -5683,19 +5695,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     const bool moe_lora_l = false;
 #endif
-                    const bool fused_nat = !moe_lora_l && (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
+                    const bool allow_fused = (m.group_cap == 0);
+                    const bool fused_nat = allow_fused && !moe_lora_l && (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
                                            fused_nat_geom(N, FF) && fused::native_supported(mmq_gt, mmq_dt, (int) N, (int) FF);
 #if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                    const bool nvfp4_tc_l = !moe_lora_l && stream_all && no_peer && lay.native && !had_gu && !had_d &&
+                    const bool nvfp4_tc_l = allow_fused && !moe_lora_l && stream_all && no_peer && lay.native && !had_gu && !had_d &&
                                             nvfp4_tc::available() && nvfp4_tc::supported((int) N, (int) FF, mmq_gt, mmq_dt) &&
                                             m.Xq != nullptr && m.GU != nullptr && m.H != nullptr &&
                                             m.xq_bytes >= nvfp4_tc::act_bytes((int) T, (int) N) &&
                                             m.gu_bytes >= nvfp4_tc::plan_bytes((int) m.g->n_expert) &&
-                                            m.h_bytes >= nvfp4_tc::batch_work_bytes((int) (T * K), (int) FF, std::min<int>((int) m.g->n_expert, nvfp4_tc::kMaxBatchExperts));
+                                            m.h_bytes >= nvfp4_tc::batch_work_bytes((int) (T * K), (int) FF, (std::min)((int) m.g->n_expert, nvfp4_tc::kMaxBatchExperts));
 #else
                     const bool nvfp4_tc_l = false;
 #endif
-                    const bool fused_l = !moe_lora_l && ((use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat || nvfp4_tc_l);
+                    const bool fused_l = allow_fused && !moe_lora_l && ((use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat || nvfp4_tc_l);
                     // Only the router needs to finish before readback. Queue the shared expert afterwards on the
                     // host-grouped path (both staged and stream_all) so it overlaps CPU grouping and streaming DMA
                     // (shared_expert only reads constant mixed_h/mixed_bf and writes dedicated sgate/sup/sh_h/shared/sg
@@ -9062,6 +9075,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     uint64_t lm_bytes = 0;
     const int64_t G = (m.group_cap > 0) ? (std::min)(tsub * K, m.group_cap) : tsub * K;   // the MoE buffers' rows (Xq, GU, H, Hq, Dm): a group's most
     auto lm_layer_fused = [&](int64_t l, int64_t Sn) -> bool {
+        if (m.group_cap > 0) return false;
 #if defined(STRATA_HAVE_LORA)
         if (lora_ && lora_->layer((int) l) && lora_->layer((int) l)->has_moe()) return false;
 #endif

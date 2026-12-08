@@ -18389,6 +18389,9 @@ int main(int argc, char** argv) {
         {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
+            const int64_t vram_free_mib = (int64_t) (free_b >> 20);
+            const int64_t vram_total_mib = (int64_t) (total_b >> 20);
+            const int64_t vram_used_mib = total_b >= free_b ? (int64_t) ((total_b - free_b) >> 20) : 0;
             // "Experts in VRAM" is every tier, not one card's.  This used to report `xcache` alone, so a layer split
             // showed CUDA0's cache as if it were the whole GPU's: a 4-GPU 256K run read 3327 experts when the four
             // cards held 13320, and the Monitor tab was wrong by 4x for every multi-GPU config.  The tiers are
@@ -18411,9 +18414,12 @@ int main(int argc, char** argv) {
                 vision_info = " vision=inproc image_token_id=248056";
             }
 #endif
+            const int64_t ram_arena_mib = (int64_t) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20);
+            const int64_t reported_arena_mib = (ram_arena_mib > 0) ? ram_arena_mib : mib_all;
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
-                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s lora=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                        "mtp_max=%d lookup=%d vram_free_mib=%lld vram_used_mib=%lld vram_total_mib=%lld "
+                        "cvec=%s lora=%s arena_mib=%lld warming=%d pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "tail_role_token=%lld vram_elastic=%d "
@@ -18424,8 +18430,9 @@ int main(int argc, char** argv) {
                         (long long) slots_all, (long long) mib_all,
                         (long long) slots_primary, (long long) mib_primary,
                         o.spec, o.mtp_max_t,
-                        o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(), lora_info.c_str(),
-                        (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),
+                        o.suffix_draft, (long long) vram_free_mib, (long long) vram_used_mib, (long long) vram_total_mib,
+                        cvec_summary.c_str(), lora_info.c_str(),
+                        (long long) reported_arena_mib, bg_comp_deferred ? 1 : 0,
                         pool.workers(), o.pcie_frac,
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                         (long long) o.conversation_cache_min_free_mib, (long long) o.conversation_cache_min_tokens,
@@ -18519,6 +18526,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "slenderengine: WARNING: background resident complement could not start (%s); "
                                      "continuing with mapped file tier\n", berr.c_str());
                 if (bg_comp_want_adapt_async) adapt_async_off("background resident complement could not start");
+                std::printf("INFO warming=0\n");
+                std::fflush(stdout);
             }
         }
         auto maybe_activate_bg_complement = [&]() {
@@ -18532,6 +18541,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "slenderengine: WARNING: background resident complement unavailable (%s); "
                                          "continuing with mapped file tier\n", berr.c_str());
                 if (bg_comp_want_adapt_async) adapt_async_off("background resident complement unavailable");
+                std::printf("INFO warming=0\n");
+                std::fflush(stdout);
                 return;
             }
             if (srcp == &src && !experts_mapping_dropped && src.unbuffered() && std::getenv("STRATA_KEEP_MAPPING") == nullptr) {
@@ -18602,6 +18613,13 @@ int main(int argc, char** argv) {
                 }
                 if (any_ptr) ver.set_host_expert_ptrs(dyn_ptrs.data(), total_ex, /*dynamic=*/true);
             }
+            const int64_t comp_arena_mib = (int64_t) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20);
+            if (comp_arena_mib > 0) {
+                std::printf("INFO warming=0 arena_mib=%lld\n", (long long) comp_arena_mib);
+            } else {
+                std::printf("INFO warming=0\n");
+            }
+            std::fflush(stdout);
         };
         std::string line;
         int64_t rounds = 0;

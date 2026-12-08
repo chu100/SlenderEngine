@@ -37,7 +37,7 @@ ENGINE_KEYS = (
     "inkling_kv", "batch", "batch_mtp", "resident_experts", "ram_keep_gib",
     "expert_cache", "expert_profile", "gpu", "tp", "tp_weights",
     "park", "park_dir", "park_max_gb", "park_min_tokens", "park_save_stride",
-    "conversation_cache_mib", "conversation_cache_slots", "prompt_cache",
+    "conversation_cache_mib", "conversation_cache_slots", "conversation_cache_min_free_mib", "prompt_cache",
     "extra_args",
 )
 _WANT_FIXED = frozenset({
@@ -391,6 +391,9 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
         conv_slots_raw = cfg.get("conversation_cache_slots")
         if conv_slots_raw is not None and not isinstance(conv_slots_raw, bool) and str(conv_slots_raw).strip() != "":
             argv += ["--conversation-cache-slots", str(int(conv_slots_raw))]
+        conv_min_free_raw = cfg.get("conversation_cache_min_free_mib")
+        if conv_min_free_raw is not None and not isinstance(conv_min_free_raw, bool) and str(conv_min_free_raw).strip() != "":
+            argv += ["--conversation-cache-min-free-mib", str(int(conv_min_free_raw))]
         pc_raw = cfg.get("prompt_cache")
         has_pc = pc_raw is not None and not isinstance(pc_raw, bool) and str(pc_raw).strip() != ""
         if park_mode == "off":

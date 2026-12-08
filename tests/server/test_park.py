@@ -38,10 +38,10 @@ def _build_test_tokenizer() -> Tokenizer:
 
 
 def test_park_modes_argv_and_cli_and_presets(tmp_path: Path):
-    # All 8 parking/cache keys are in ENGINE_KEYS
+    # All 9 parking/cache keys are in ENGINE_KEYS
     for k in (
         "park", "park_dir", "park_max_gb", "park_min_tokens", "park_save_stride",
-        "conversation_cache_mib", "conversation_cache_slots", "prompt_cache",
+        "conversation_cache_mib", "conversation_cache_slots", "conversation_cache_min_free_mib", "prompt_cache",
     ):
         assert k in ENGINE_KEYS
 
@@ -51,13 +51,15 @@ def test_park_modes_argv_and_cli_and_presets(tmp_path: Path):
     assert "--conversation-cache-mib" not in argv_ram
     assert "--prompt-cache" not in argv_ram
 
-    # ram with explicit overrides forwards all three
+    # ram with explicit overrides forwards all four
     argv_ram_exp, _ = build_engine_argv({
         "model": "/m/q.gguf", "park": "ram",
-        "conversation_cache_mib": 4096, "conversation_cache_slots": 6, "prompt_cache": 8,
+        "conversation_cache_mib": 4096, "conversation_cache_slots": 6,
+        "conversation_cache_min_free_mib": 8192, "prompt_cache": 8,
     })
     assert argv_ram_exp[argv_ram_exp.index("--conversation-cache-mib") + 1] == "4096"
     assert argv_ram_exp[argv_ram_exp.index("--conversation-cache-slots") + 1] == "6"
+    assert argv_ram_exp[argv_ram_exp.index("--conversation-cache-min-free-mib") + 1] == "8192"
     assert argv_ram_exp[argv_ram_exp.index("--prompt-cache") + 1] == "8"
 
     # 2. ssd: passes --conversation-cache-mib 0 unless explicitly overridden; keeps --prompt-cache default (>0)
@@ -78,14 +80,15 @@ def test_park_modes_argv_and_cli_and_presets(tmp_path: Path):
     assert argv_off[argv_off.index("--conversation-cache-mib") + 1] == "0"
     assert argv_off[argv_off.index("--prompt-cache") + 1] == "0"
 
-    # sfnx (split): forwards ONLY --conversation-cache-mib, never --conversation-cache-slots or --prompt-cache
+    # sfnx (split): forwards ONLY --conversation-cache-mib, never --conversation-cache-slots, --conversation-cache-min-free-mib, or --prompt-cache
     argv_split_off, be_sp = build_engine_argv({
         "model": "/m/q.gguf", "tp": 2, "park": "off",
-        "conversation_cache_slots": 4, "prompt_cache": 6,
+        "conversation_cache_slots": 4, "conversation_cache_min_free_mib": 8192, "prompt_cache": 6,
     })
     assert be_sp == "sfnx"
     assert argv_split_off[argv_split_off.index("--conversation-cache-mib") + 1] == "0"
     assert "--conversation-cache-slots" not in argv_split_off
+    assert "--conversation-cache-min-free-mib" not in argv_split_off
     assert "--prompt-cache" not in argv_split_off
 
     # CLI parse_args + PresetStore round-trip
@@ -99,6 +102,7 @@ def test_park_modes_argv_and_cli_and_presets(tmp_path: Path):
         "--park-save-stride", "8192",
         "--conversation-cache-mib", "2048",
         "--conversation-cache-slots", "5",
+        "--conversation-cache-min-free-mib", "6144",
         "--prompt-cache", "4",
     ])
     assert cfg.park == "both"
@@ -109,6 +113,7 @@ def test_park_modes_argv_and_cli_and_presets(tmp_path: Path):
     assert cfg.initial_engine["park_save_stride"] == 8192
     assert cfg.initial_engine["conversation_cache_mib"] == 2048
     assert cfg.initial_engine["conversation_cache_slots"] == 5
+    assert cfg.initial_engine["conversation_cache_min_free_mib"] == 6144
     assert cfg.initial_engine["prompt_cache"] == 4
 
     # --park-save-stride 0 (evict + shutdown only) is preserved explicitly as 0
@@ -120,7 +125,7 @@ def test_park_modes_argv_and_cli_and_presets(tmp_path: Path):
     saved = store.upsert({"id": "p1", "name": "SSD Park", "engine": cfg.initial_engine})
     for k in (
         "park", "park_dir", "park_max_gb", "park_min_tokens", "park_save_stride",
-        "conversation_cache_mib", "conversation_cache_slots", "prompt_cache",
+        "conversation_cache_mib", "conversation_cache_slots", "conversation_cache_min_free_mib", "prompt_cache",
     ):
         assert saved["engine"][k] == cfg.initial_engine[k]
 
@@ -545,7 +550,7 @@ def test_webui_engine_keys_and_dom_parity():
 
     for dom_id in (
         "e-park", "e-park-dir", "e-park-max-gb", "e-park-min-tokens", "e-park-save-stride",
-        "e-conv-cache-mib", "e-conv-cache-slots", "e-prompt-cache",
+        "e-conv-cache-mib", "e-conv-cache-slots", "e-conv-cache-min-free-mib", "e-prompt-cache",
     ):
         assert f'id="{dom_id}"' in index_html, f"missing DOM id {dom_id} in web/index.html"
         assert f'"{dom_id}"' in settings_js, f"missing DOM ref {dom_id} in web/js/settings.js"

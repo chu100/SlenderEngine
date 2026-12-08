@@ -253,6 +253,7 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p.add_argument("--park-save-stride", type=int, default=16384, help="Periodic SSD safety checkpoint stride in tokens (default: 16384; 0 = evict + shutdown only)")
     p.add_argument("--conversation-cache-mib", type=int, default=None, help="In-engine RAM conversation cache budget in MiB (0 = off)")
     p.add_argument("--conversation-cache-slots", type=int, default=None, help="Max in-engine RAM parked conversation slots")
+    p.add_argument("--conversation-cache-min-free-mib", type=int, default=None, help="Minimum free host RAM in MiB kept outside the RAM conversation cache")
     p.add_argument("--prompt-cache", type=int, default=None, help="In-engine prompt checkpoint count (0 = off)")
     p.add_argument("--extra-arg", action="append", default=None, dest="extra_args")
     args = p.parse_args(argv)

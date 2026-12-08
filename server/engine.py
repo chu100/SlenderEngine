@@ -193,6 +193,7 @@ class AsyncEngineSupervisor:
         self.max_context, self.batch_slots = 0, 1
         self.formatter: ChatFormatter | None = None
         self.vram_info: dict[str, Any] = {}
+        self.warming: bool = False
 
         self._proc: asyncio.subprocess.Process | None = None
         self._win_job: int | None = None
@@ -325,6 +326,7 @@ class AsyncEngineSupervisor:
             self._load_pct_seen = False
             self._tok_ts.clear()
             self.engine_info, self.vram_info, self.launch_config, self.active_preset = {}, {}, dict(cfg), preset_id
+            self.warming = False
             self.live_tokens, self._live_prompt_len = [], 0
             self._live_park_id, self._live_saved_len, self._park_unsupported_logged = None, 0, False
             if self.parker is not None:
@@ -443,6 +445,7 @@ class AsyncEngineSupervisor:
                     "arch": (self.model_meta or {}).get("arch", ""),
                     "max_context": self.max_context,
                     "vram": dict(self.vram_info),
+                    "warming": self.warming,
                     "vision_inproc": self.vision_inproc,
                     "images": self.has_images,
                     "batch_slots": self.batch_slots,
@@ -501,6 +504,7 @@ class AsyncEngineSupervisor:
         self._load_pct_seen = False
         self._tok_ts.clear()
         self.vision_error = None
+        self.warming = False
         self.engine_info, self._control_req = {}, None
         self.live_tokens, self._live_prompt_len = [], 0
         self._live_park_id, self._live_saved_len, self._park_unsupported_logged = None, 0, False
@@ -615,11 +619,19 @@ class AsyncEngineSupervisor:
                     val: Any = int(v) if v.lstrip("-").isdigit() else v
                     self.engine_info[k] = val
             for src, dst in (("vram_free_mib", "free_mib"), ("vram_used_mib", "used_mib"), ("vram_total_mib", "total_mib")):
-                if src in self.engine_info and dst not in self.vram_info:
+                if src in self.engine_info:
                     self.vram_info[dst] = self.engine_info[src]
             for k in ("expert_cache_mib", "arena_mib", "vram_elastic"):
                 if k in self.engine_info:
                     self.vram_info[k] = self.engine_info[k]
+            if "warming" in self.engine_info:
+                w = self.engine_info["warming"]
+                if isinstance(w, bool):
+                    self.warming = w
+                elif isinstance(w, (int, float)):
+                    self.warming = w != 0
+                else:
+                    self.warming = str(w).strip().lower() in ("1", "true", "yes", "on")
         elif cmd == "READY":
             ctx = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 4096
             if self._ready_fut and not self._ready_fut.done():

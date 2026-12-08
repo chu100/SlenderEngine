@@ -5,6 +5,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import httpx
 import pytest
 from PIL import Image
 
+import server.engine as engine_mod
 from server.app import ServerConfig, create_app
 from server.chat import ChatFormatter, pin_billing_stamp
 from server.engine import AsyncEngineSupervisor
@@ -97,7 +99,7 @@ def test_literal_control_tag_protection_and_billing_pin():
 
 
 @pytest.mark.asyncio
-async def test_e2e_openai_anthropic_responses_admin_and_auth(tmp_path: Path):
+async def test_e2e_openai_anthropic_responses_admin_and_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     tok = _build_test_tokenizer()
     fmt = ChatFormatter(tok)
     eos_id = tok.ids["<|im_end|>"]
@@ -243,16 +245,27 @@ async def test_e2e_openai_anthropic_responses_admin_and_auth(tmp_path: Path):
         assert (await client.put("/v1/presets/p1", headers=auth, json={"name": "Faster"})).json()["name"] == "Faster"
         assert (await client.delete("/v1/presets/p1", headers=auth)).status_code == 200
 
-        # 9. /v1/engine/load & /v1/presets/{id}/activate using a mock executable in bin_dir
+        # 9. /v1/engine/load & /v1/presets/{id}/activate using a cross-platform Python mock executable
+        suf = ".exe" if os.name == "nt" else ""
         fake_bin_dir = tmp_path / "bin"
         fake_bin_dir.mkdir()
-        fake_exe = fake_bin_dir / "slenderengine"
-        fake_exe.write_text(
-            f"#!/bin/sh\nexec {sys.executable} -u {MOCK_ENGINE} --reply-tokens={reply_csv} --eos-id={eos_id} \"$@\"\n",
-            encoding="utf-8",
-        )
+        fake_exe = fake_bin_dir / f"slenderengine{suf}"
+        fake_exe.write_bytes(b"")
         fake_exe.chmod(0o755)
         eng.bin_dir = str(fake_bin_dir)
+
+        real_build_argv = engine_mod.build_engine_argv
+
+        def _cross_platform_mock_argv(cfg: dict, bin_dir: str | Path | None = None):
+            argv, backend = real_build_argv(cfg, bin_dir)
+            assert Path(argv[0]) == fake_exe
+            return [
+                sys.executable, "-u", MOCK_ENGINE,
+                f"--reply-tokens={reply_csv}", f"--eos-id={eos_id}",
+                *argv[1:],
+            ], backend
+
+        monkeypatch.setattr(engine_mod, "build_engine_argv", _cross_platform_mock_argv)
 
         rl = await client.post("/v1/engine/load", headers=auth, json={"max_context": 4096})
         assert rl.status_code == 200 and rl.json()["loaded"] is True and rl.json()["max_context"] == 4096

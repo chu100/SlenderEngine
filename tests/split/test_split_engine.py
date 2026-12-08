@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import tempfile
 import unittest
@@ -105,17 +106,18 @@ class Qwen4Split(unittest.TestCase):
     """Qwen4-35B-A3B TP2/TP4 binary resolution via `server.presets.build_engine_argv` and CUDA PLX peer isolation."""
 
     def test_server_presets_resolves_tp2_tp4_split_binaries_and_flags(self):
+        suf = ".exe" if os.name == "nt" else ""
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            (d / "slenderengine").write_bytes(b"")
-            (d / "slenderengine-split-qwen4-2").write_bytes(b"")
-            (d / "strata-split-qwen4-4").write_bytes(b"")
+            (d / f"slenderengine{suf}").write_bytes(b"")
+            (d / f"slenderengine-split-qwen4-2{suf}").write_bytes(b"")
+            (d / f"strata-split-qwen4-4{suf}").write_bytes(b"")
             ple = d / "ple-qwen4.gguf"
             ple.write_bytes(b"GGUF")
 
             argv1, kind1 = build_engine_argv({"model": "/m/qwen4.gguf", "tp": 1, "draft_vocab": "en"}, bin_dir=d)
             self.assertEqual(kind1, "slenderengine")
-            self.assertEqual(argv1[0], str(d / "slenderengine"))
+            self.assertEqual(argv1[0], str(d / f"slenderengine{suf}"))
             self.assertIn("--mtp-draft-vocab", argv1)
 
             argv2, kind2 = build_engine_argv(
@@ -124,7 +126,7 @@ class Qwen4Split(unittest.TestCase):
                 bin_dir=d,
             )
             self.assertEqual(kind2, "sfnx")
-            self.assertEqual(argv2[0], str(d / "slenderengine-split-qwen4-2"))
+            self.assertEqual(argv2[0], str(d / f"slenderengine-split-qwen4-2{suf}"))
             self.assertIn("--serve", argv2)
             self.assertEqual(argv2[argv2.index("--ple-gguf") + 1], str(ple))
             self.assertEqual(argv2[argv2.index("--draft-vocab") + 1], "en")
@@ -136,7 +138,7 @@ class Qwen4Split(unittest.TestCase):
 
             argv4, kind4 = build_engine_argv({"model": "/m/qwen4.gguf", "tp": 4, "lora": "/m/c.lora.gguf"}, bin_dir=d)
             self.assertEqual(kind4, "sfnx")
-            self.assertEqual(argv4[0], str(d / "strata-split-qwen4-4"))
+            self.assertEqual(argv4[0], str(d / f"strata-split-qwen4-4{suf}"))
             self.assertEqual(argv4[argv4.index("--lora") + 1], "/m/c.lora.gguf")
 
     def test_cuda_peer_module_lives_outside_src_split_and_links_only_to_qwen4(self):

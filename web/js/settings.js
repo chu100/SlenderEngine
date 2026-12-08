@@ -39,6 +39,7 @@ const ENGINE_KEYS = [
   "park_save_stride",
   "conversation_cache_mib",
   "conversation_cache_slots",
+  "conversation_cache_min_free_mib",
   "prompt_cache",
   "extra_args",
 ];
@@ -115,6 +116,7 @@ function normalizeEngineConfig(raw = {}) {
     park_save_stride: normNum(raw.park_save_stride, 16384),
     conversation_cache_mib: normNum(raw.conversation_cache_mib, ""),
     conversation_cache_slots: normNum(raw.conversation_cache_slots, ""),
+    conversation_cache_min_free_mib: normNum(raw.conversation_cache_min_free_mib, ""),
     prompt_cache: normNum(raw.prompt_cache, ""),
     extra_args: Array.isArray(raw.extra_args) ? raw.extra_args.join(" ") : normStr(raw.extra_args),
   };
@@ -322,6 +324,7 @@ export function createSettingsDrawer({
     setValIfIdle("e-park-save-stride", e.park_save_stride);
     setValIfIdle("e-conv-cache-mib", e.conversation_cache_mib);
     setValIfIdle("e-conv-cache-slots", e.conversation_cache_slots);
+    setValIfIdle("e-conv-cache-min-free-mib", e.conversation_cache_min_free_mib);
     setValIfIdle("e-prompt-cache", e.prompt_cache);
     setValIfIdle("e-extra", e.extra_args);
     updateDirtyBar();
@@ -362,6 +365,7 @@ export function createSettingsDrawer({
       park_save_stride: $("e-park-save-stride").value,
       conversation_cache_mib: $("e-conv-cache-mib").value,
       conversation_cache_slots: $("e-conv-cache-slots").value,
+      conversation_cache_min_free_mib: $("e-conv-cache-min-free-mib").value,
       prompt_cache: $("e-prompt-cache").value,
       extra_args: $("e-extra").value,
     });
@@ -427,6 +431,7 @@ export function createSettingsDrawer({
       park_save_stride: engineDraft.park_save_stride === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.park_save_stride))),
       conversation_cache_mib: engineDraft.conversation_cache_mib === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.conversation_cache_mib))),
       conversation_cache_slots: engineDraft.conversation_cache_slots === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.conversation_cache_slots))),
+      conversation_cache_min_free_mib: engineDraft.conversation_cache_min_free_mib === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.conversation_cache_min_free_mib))),
       prompt_cache: engineDraft.prompt_cache === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.prompt_cache))),
       extra_args: engineDraft.extra_args || "",
     };
@@ -643,6 +648,7 @@ export function createSettingsDrawer({
     "e-park-save-stride",
     "e-conv-cache-mib",
     "e-conv-cache-slots",
+    "e-conv-cache-min-free-mib",
     "e-prompt-cache",
     "e-extra",
   ]) {

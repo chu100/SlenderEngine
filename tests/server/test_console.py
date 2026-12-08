@@ -282,6 +282,34 @@ def test_ready_line_and_events_and_quiet_mode():
         " | ctx 262,144 | VRAM 14.9/16.0 GiB | vision=inproc (0 MiB idle) | batch=4 | spec=dflash2"
     )
 
+    # Warming RAM complement banner: never shows "VRAM arena 0.0 GiB", shows warming state & VRAM cache
+    buf_w = io.StringIO()
+    con_w = ConsoleLog("normal", stream=buf_w, color=False)
+    con_w.print_engine_ready(
+        {
+            "model": "Qwen4-35B-A3B",
+            "max_context": 65536,
+            "vram": {"arena_mib": 0, "expert_cache_mib": 6144, "free_mib": 1536},
+            "warming": True,
+        },
+        5.0,
+    )
+    line_w = buf_w.getvalue().strip()
+    assert "VRAM arena 0.0 GiB" not in line_w
+    assert "VRAM cache 6.0 GiB (1.5 GiB free)" in line_w
+    assert "warming RAM complement" in line_w
+
+    # Zero arena_mib without expert_cache_mib falls back to free VRAM only (never 0.0 GiB arena)
+    buf_z = io.StringIO()
+    con_z = ConsoleLog("normal", stream=buf_z, color=False)
+    con_z.print_engine_ready(
+        {"model": "Qwen4", "max_context": 8192, "vram": {"arena_mib": 0, "free_mib": 2048}},
+        2.0,
+    )
+    line_z = buf_z.getvalue().strip()
+    assert "VRAM arena 0.0 GiB" not in line_z
+    assert "VRAM 2.0 GiB free" in line_z
+
     # Quiet mode: suppresses normal events/banner/ready/200 requests, keeps errors and 5xx
     buf_q = io.StringIO()
     con_q = ConsoleLog("quiet", stream=buf_q, color=False)

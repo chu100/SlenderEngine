@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 import struct
 import time
 from pathlib import Path
@@ -273,13 +274,14 @@ def test_parse_args_tp_auto_weights_draft_vocab_batch_mtp():
 
 
 def test_split_tp3_and_mmproj_forwarded_to_sfnx(tmp_path: Path):
+    suf = ".exe" if os.name == "nt" else ""
     # tp == 3 resolves slenderengine-split-3 first, then strata-split-3
     bin_a = tmp_path / "bin_a"
     bin_a.mkdir()
-    se3 = bin_a / "slenderengine-split-3"
-    se3.write_text("#!/bin/sh\n", encoding="utf-8")
+    se3 = bin_a / f"slenderengine-split-3{suf}"
+    se3.write_bytes(b"")
     se3.chmod(0o755)
-    (bin_a / "slenderengine-split-qwen4-3").write_text("#!/bin/sh\n", encoding="utf-8")
+    (bin_a / f"slenderengine-split-qwen4-3{suf}").write_bytes(b"")
 
     argv3, backend3 = build_engine_argv(
         {"model": "/m/q.gguf", "tp": 3, "mmproj": "/m/mmproj.gguf"},
@@ -291,8 +293,8 @@ def test_split_tp3_and_mmproj_forwarded_to_sfnx(tmp_path: Path):
 
     bin_b = tmp_path / "bin_b"
     bin_b.mkdir()
-    st3 = bin_b / "strata-split-3"
-    st3.write_text("#!/bin/sh\n", encoding="utf-8")
+    st3 = bin_b / f"strata-split-3{suf}"
+    st3.write_bytes(b"")
     st3.chmod(0o755)
     argv3_st, backend3_st = build_engine_argv(
         {"model": "/m/q.gguf", "tp": 3, "no_mmproj": True, "mmproj": "/m/mmproj.gguf"},
