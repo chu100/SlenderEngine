@@ -5,6 +5,9 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#if defined(STRATA_USE_HIP)
+#include "strata/kernels/hip_moe_decode.hpp"
+#endif
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -60,9 +63,9 @@ __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__)
     // AMD: llama.cpp's HIP lookup (vecdotq.cuh) - v_perm_b32 takes 3-bit byte indices, so the low and high halves
-    // of the table are looked up and the index MSB picks between them: 4 perms per 8 values.
+    // of the table are looked up and the index MSB picks between them: 6 perms per 8 values (all RDNA/GCN HIP targets).
     const uint32_t* v32 = reinterpret_cast<const uint32_t*>(table);
     const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
     const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
@@ -7658,8 +7661,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
 #endif
 #endif
+    bool hip_gu_done = false;
+#if defined(STRATA_USE_HIP)
+    if (hip_native_moe_enabled() && !has_lora && !v1 && g_exp_phase != 2 && g_exp_phase != 3) {
+        hip_gu_done = hip_moe_gu_swiglu_kq(L, grp_ptr, grp_start, n_groups, ent_tok, cap_groups, cap_entries,
+                                           gy, X, hq, s);
+        if (hip_gu_done) check("native_expert_grouped/hip_gu_swiglu");
+    }
+#endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = !has_lora && !nib_layout(L) && L.act == 0 && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+    const bool fused_gu = !hip_gu_done && !has_lora && !nib_layout(L) && L.act == 0 && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
@@ -7685,13 +7696,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
     // 147-verify STRATA_GU_SWIGLU=1: gate/up + SwiGLU + q8_1 in one launch where the CUDA layout's 16-lane kernel would run
-    bool gs_done = false;
+    bool gs_done = hip_gu_done;
 #if STRATA_EXP_LAYOUTS
     const bool gs_layout = !fused_gu && (em0 == 0 || (em0 >= 5 && kExpFallback == 0));
 #else
     const bool gs_layout = true;
 #endif
-    if (!has_lora && gs_layout && L.act == 0 && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on(L.n_embd) && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
+    if (!gs_done && !has_lora && gs_layout && L.act == 0 && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on(L.n_embd) && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
 #define STRATA_GS(T) case T: gs_done = launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq); break;
             STRATA_GU_FMTS(STRATA_GS)
@@ -7821,6 +7832,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         }
 #endif
     };
+#if defined(STRATA_USE_HIP)
+    if (hip_native_moe_enabled() && !v1) {
+        if (hip_moe_down_kq(L, grp_ptr, grp_start, n_groups, ent_dst, cap_groups, cap_entries, gy, hq, out, s)) {
+            check("native_expert_grouped/hip_down");
+            finish_down_lora();
+            return;
+        }
+    }
+#endif
 #if STRATA_DOWN_WS_BUILT
     if (down_ws_on(L)) {   // STRATA_DOWN_WS=1 (cc 6.0): the staged down rows, bitwise native_down_multi_kernel's
         launch_down_ws(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);

@@ -6,6 +6,7 @@
 #include <hip/hip_version.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace strata::hip_compat {
 
@@ -115,15 +116,123 @@ __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
 }
 #endif
 
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
+    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_HIP_DPP_WAVE32 1
+#else
+#define STRATA_HIP_DPP_WAVE32 0
+#endif
+
+// 1-cycle native AMD DPP / permlanex16 wave32 shuffles on RDNA2/3/3.5/4 (gfx103x/gfx11xx/gfx120x),
+// avoiding LDS-backed ds_bpermute (~20+ cycles) across all constant-mask warp reductions.
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask, int width = 32) {
     require_full_wave_mask(mask);
+#if STRATA_HIP_DPP_WAVE32
+    if constexpr (std::is_same_v<T, int> || std::is_same_v<T, unsigned int> || std::is_same_v<T, float>) {
+        if (__builtin_constant_p(lane_mask) && __builtin_constant_p(width) &&
+            width >= 2 && width <= 32 && (width & (width - 1)) == 0 &&
+            lane_mask > 0 && lane_mask < width) {
+            int bits = 0;
+            __builtin_memcpy(&bits, &value, sizeof(bits));
+            int out = 0;
+            bool handled = true;
+            if (lane_mask == 1) {
+                out = __builtin_amdgcn_mov_dpp(bits, 0x0b1, 0xf, 0xf, true);  // quad_perm:[1,0,3,2]
+            } else if (lane_mask == 2) {
+                out = __builtin_amdgcn_mov_dpp(bits, 0x04e, 0xf, 0xf, true);  // quad_perm:[2,3,0,1]
+            } else if (lane_mask == 4) {
+                out = __builtin_amdgcn_mov_dpp(bits, 0x164, 0xf, 0xf, true);  // row_xmask:4
+            } else if (lane_mask == 8) {
+                out = __builtin_amdgcn_mov_dpp(bits, 0x168, 0xf, 0xf, true);  // row_xmask:8
+            } else if (lane_mask == 16) {
+                out = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
+            } else {
+                handled = false;
+            }
+            if (handled) {
+                T res{};
+                __builtin_memcpy(&res, &out, sizeof(res));
+                return res;
+            }
+        }
+    }
+#endif
     return __shfl_xor(value, lane_mask, width);
 }
 
 template <typename T>
 __device__ __forceinline__ T shfl_down_sync(uint32_t mask, T value, unsigned delta, int width = 32) {
     require_full_wave_mask(mask);
+#if STRATA_HIP_DPP_WAVE32
+    if constexpr (std::is_same_v<T, int> || std::is_same_v<T, unsigned int> || std::is_same_v<T, float>) {
+        if (__builtin_constant_p(delta) && __builtin_constant_p(width) &&
+            delta > 0u && delta < static_cast<unsigned>(width)) {
+            int bits = 0;
+            __builtin_memcpy(&bits, &value, sizeof(bits));
+            int out = 0;
+            bool handled = false;
+            if (width == 4) {
+                if (delta == 1u) {
+                    out = __builtin_amdgcn_mov_dpp(bits, 0x0f9, 0xf, 0xf, true);  // quad_perm:[1,2,3,3]
+                    handled = true;
+                } else if (delta == 2u) {
+                    out = __builtin_amdgcn_mov_dpp(bits, 0x0ee, 0xf, 0xf, true);  // quad_perm:[2,3,2,3]
+                    handled = true;
+                }
+            } else if (width == 16) {
+                if (delta == 1u) {
+                    out = __builtin_amdgcn_update_dpp(bits, bits, 0x101, 0xf, 0xf, false);  // row_shl:1
+                    handled = true;
+                } else if (delta == 2u) {
+                    out = __builtin_amdgcn_update_dpp(bits, bits, 0x102, 0xf, 0xf, false);  // row_shl:2
+                    handled = true;
+                } else if (delta == 4u) {
+                    out = __builtin_amdgcn_update_dpp(bits, bits, 0x104, 0xf, 0xf, false);  // row_shl:4
+                    handled = true;
+                } else if (delta == 8u) {
+                    out = __builtin_amdgcn_update_dpp(bits, bits, 0x108, 0xf, 0xf, false);  // row_shl:8
+                    handled = true;
+                }
+            } else if (width == 32) {
+                const unsigned l = __lane_id();
+                if (delta == 16u) {
+                    const int hi = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
+                    out = (l < 16u) ? hi : bits;
+                    handled = true;
+                } else if (delta == 8u) {
+                    const int sh = __builtin_amdgcn_update_dpp(bits, bits, 0x108, 0xf, 0xf, false);
+                    const int cr = __builtin_amdgcn_permlanex16(bits, bits, 0x00000000u, 0x76543210u, false, false);
+                    out = (l >= 8u && l < 16u) ? cr : sh;
+                    handled = true;
+                } else if (delta == 4u) {
+                    const int sh = __builtin_amdgcn_update_dpp(bits, bits, 0x104, 0xf, 0xf, false);
+                    const int cr = __builtin_amdgcn_permlanex16(bits, bits, 0x00000000u, 0x32100000u, false, false);
+                    out = (l >= 12u && l < 16u) ? cr : sh;
+                    handled = true;
+                } else if (delta == 2u) {
+                    const int sh = __builtin_amdgcn_update_dpp(bits, bits, 0x102, 0xf, 0xf, false);
+                    const int cr = __builtin_amdgcn_permlanex16(bits, bits, 0x00000000u, 0x10000000u, false, false);
+                    out = (l >= 14u && l < 16u) ? cr : sh;
+                    handled = true;
+                } else if (delta == 1u) {
+                    const int sh = __builtin_amdgcn_update_dpp(bits, bits, 0x101, 0xf, 0xf, false);
+                    const int cr = __builtin_amdgcn_permlanex16(bits, bits, 0x00000000u, 0x00000000u, false, false);
+                    out = (l == 15u) ? cr : sh;
+                    handled = true;
+                }
+            }
+            if (handled) {
+                T res{};
+                __builtin_memcpy(&res, &out, sizeof(res));
+                return res;
+            }
+        }
+    }
+#endif
     return __shfl_down(value, delta, width);
 }
 

@@ -69,6 +69,69 @@ __global__ void intrinsic_probe(int* integer_results, float* float_shuffle, doub
 // on every sign and overflow combination (the compare's second operand keeps two lanes of the first).
 constexpr int kPermCases = 1024;
 constexpr int kPermResults = 4;
+
+// Exhaustive wave32 DPP shuffle parity: verifies every lane 0..31 across all power-of-2
+// lane_masks (1, 2, 4, 8, 16) for __shfl_xor_sync and __shfl_down_sync (width 32, 16, 4)
+// on int, unsigned, and float values, checking bit-exact identity against __shfl_xor / __shfl_down.
+constexpr int kDppCases = 26;
+__global__ void dpp_shuffle_probe(const uint32_t* in_u32, uint32_t* got_u32, uint32_t* ref_u32) {
+    const int lane = static_cast<int>(threadIdx.x);
+    constexpr unsigned mask = 0xffffffffu;
+    const uint32_t vu = in_u32[lane];
+    const int vi = static_cast<int>(vu);
+    float vf = 0.0f;
+    __builtin_memcpy(&vf, &vu, sizeof(vf));
+
+    auto store_f = [&](int slot, float g, float r) {
+        uint32_t gb = 0, rb = 0;
+        __builtin_memcpy(&gb, &g, sizeof(gb));
+        __builtin_memcpy(&rb, &r, sizeof(rb));
+        got_u32[slot * kLanes + lane] = gb;
+        ref_u32[slot * kLanes + lane] = rb;
+    };
+    auto store_i = [&](int slot, int g, int r) {
+        got_u32[slot * kLanes + lane] = static_cast<uint32_t>(g);
+        ref_u32[slot * kLanes + lane] = static_cast<uint32_t>(r);
+    };
+    auto store_u = [&](int slot, unsigned g, unsigned r) {
+        got_u32[slot * kLanes + lane] = g;
+        ref_u32[slot * kLanes + lane] = r;
+    };
+
+    // __shfl_xor_sync: width=32, masks 1, 2, 4, 8, 16 (int, unsigned, float)
+    store_i(0, __shfl_xor_sync(mask, vi, 1), __shfl_xor(vi, 1));
+    store_i(1, __shfl_xor_sync(mask, vi, 2), __shfl_xor(vi, 2));
+    store_i(2, __shfl_xor_sync(mask, vi, 4), __shfl_xor(vi, 4));
+    store_i(3, __shfl_xor_sync(mask, vi, 8), __shfl_xor(vi, 8));
+    store_i(4, __shfl_xor_sync(mask, vi, 16), __shfl_xor(vi, 16));
+
+    store_u(5, __shfl_xor_sync(mask, vu, 1), __shfl_xor(vu, 1));
+    store_u(6, __shfl_xor_sync(mask, vu, 2), __shfl_xor(vu, 2));
+    store_u(7, __shfl_xor_sync(mask, vu, 4), __shfl_xor(vu, 4));
+    store_u(8, __shfl_xor_sync(mask, vu, 8), __shfl_xor(vu, 8));
+    store_u(9, __shfl_xor_sync(mask, vu, 16), __shfl_xor(vu, 16));
+
+    store_f(10, __shfl_xor_sync(mask, vf, 1), __shfl_xor(vf, 1));
+    store_f(11, __shfl_xor_sync(mask, vf, 2), __shfl_xor(vf, 2));
+    store_f(12, __shfl_xor_sync(mask, vf, 4), __shfl_xor(vf, 4));
+    store_f(13, __shfl_xor_sync(mask, vf, 8), __shfl_xor(vf, 8));
+    store_f(14, __shfl_xor_sync(mask, vf, 16), __shfl_xor(vf, 16));
+
+    // __shfl_down_sync: width=32, deltas 1, 2, 4, 8, 16
+    store_f(15, __shfl_down_sync(mask, vf, 1), __shfl_down(vf, 1));
+    store_f(16, __shfl_down_sync(mask, vf, 2), __shfl_down(vf, 2));
+    store_f(17, __shfl_down_sync(mask, vf, 4), __shfl_down(vf, 4));
+    store_f(18, __shfl_down_sync(mask, vf, 8), __shfl_down(vf, 8));
+    store_f(19, __shfl_down_sync(mask, vf, 16), __shfl_down(vf, 16));
+
+    // __shfl_down_sync: width=16, deltas 1, 2, 4, 8; width=4, deltas 1, 2
+    store_i(20, __shfl_down_sync(mask, vi, 1, 16), __shfl_down(vi, 1, 16));
+    store_i(21, __shfl_down_sync(mask, vi, 2, 16), __shfl_down(vi, 2, 16));
+    store_i(22, __shfl_down_sync(mask, vi, 4, 16), __shfl_down(vi, 4, 16));
+    store_i(23, __shfl_down_sync(mask, vi, 8, 16), __shfl_down(vi, 8, 16));
+    store_i(24, __shfl_down_sync(mask, vi, 1, 4), __shfl_down(vi, 1, 4));
+    store_i(25, __shfl_down_sync(mask, vi, 2, 4), __shfl_down(vi, 2, 4));
+}
 __global__ void byte_perm_probe(const uint32_t* inputs, uint32_t* results) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= kPermCases) return;
@@ -221,6 +284,39 @@ int main() {
     }
     CHECK(hipFree(device_perm_results));
     CHECK(hipFree(device_perm_inputs));
+
+    // Exhaustive DPP wave32 shuffle parity across all 32 lanes and all power-of-2 masks
+    uint32_t dpp_in[kLanes]{};
+    for (int lane = 0; lane < kLanes; ++lane) {
+        const float f = static_cast<float>(lane * 3 - 41) * 0.125f;
+        __builtin_memcpy(&dpp_in[lane], &f, sizeof(f));
+    }
+    uint32_t* dev_dpp_in = nullptr;
+    uint32_t* dev_dpp_got = nullptr;
+    uint32_t* dev_dpp_ref = nullptr;
+    CHECK(hipMalloc(reinterpret_cast<void**>(&dev_dpp_in), sizeof(dpp_in)));
+    CHECK(hipMalloc(reinterpret_cast<void**>(&dev_dpp_got), kDppCases * kLanes * sizeof(uint32_t)));
+    CHECK(hipMalloc(reinterpret_cast<void**>(&dev_dpp_ref), kDppCases * kLanes * sizeof(uint32_t)));
+    CHECK(hipMemcpy(dev_dpp_in, dpp_in, sizeof(dpp_in), hipMemcpyHostToDevice));
+    hipLaunchKernelGGL(dpp_shuffle_probe, dim3(1), dim3(kLanes), 0, 0, dev_dpp_in, dev_dpp_got, dev_dpp_ref);
+    CHECK(hipDeviceSynchronize());
+    uint32_t dpp_got[kDppCases * kLanes]{};
+    uint32_t dpp_ref[kDppCases * kLanes]{};
+    CHECK(hipMemcpy(dpp_got, dev_dpp_got, sizeof(dpp_got), hipMemcpyDeviceToHost));
+    CHECK(hipMemcpy(dpp_ref, dev_dpp_ref, sizeof(dpp_ref), hipMemcpyDeviceToHost));
+    for (int c = 0; c < kDppCases; ++c) {
+        for (int lane = 0; lane < kLanes; ++lane) {
+            const uint32_t g = dpp_got[c * kLanes + lane];
+            const uint32_t r = dpp_ref[c * kLanes + lane];
+            if (g != r) {
+                std::fprintf(stderr, "DPP shuffle mismatch case=%d lane=%d got=0x%08x ref=0x%08x\n", c, lane, g, r);
+                ok = false;
+            }
+        }
+    }
+    CHECK(hipFree(dev_dpp_ref));
+    CHECK(hipFree(dev_dpp_got));
+    CHECK(hipFree(dev_dpp_in));
 
     CHECK(hipFree(device_ballot));
     CHECK(hipFree(device_dot_inputs));

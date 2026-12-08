@@ -164,6 +164,25 @@ int main() {
     put("STRATA_GFX12_DEFAULTS", "0");
     CHECK(arch_default_env("gfx1201").empty());
     unset("STRATA_GFX12_DEFAULTS");
+    // gfx103x (RDNA2): wave32 speed defaults without Q8_PACKED (8 GB VRAM guard) or HIP_PROMPT_F16
+    unset("STRATA_GFX103_DEFAULTS");
+    for (const char* a : {"gfx1030", "gfx1031", "gfx1032", "gfx1030:sramecc-:xnack-"}) {
+        const auto t = arch_default_env(a, false);
+        CHECK(t.size() == 16);
+        CHECK(arch_default_env(a, true).empty());
+        bool has_kq = false, has_gu = false, has_adapt = false;
+        for (const auto& kv : t) {
+            if (kv.first == "STRATA_KQ_SPLIT" && kv.second == "1") has_kq = true;
+            if (kv.first == "STRATA_GU_SWIGLU" && kv.second == "1") has_gu = true;
+            if (kv.first == "STRATA_ADAPT_FETCH" && kv.second == "2") has_adapt = true;
+            CHECK(kv.first != "STRATA_Q8_PACKED" && kv.first != "STRATA_HIP_PROMPT_F16");
+        }
+        CHECK(has_kq && has_gu && has_adapt);
+    }
+    CHECK(arch_default_env("gfx10300").empty());
+    put("STRATA_GFX103_DEFAULTS", "0");
+    CHECK(arch_default_env("gfx1030").empty());
+    unset("STRATA_GFX103_DEFAULTS");
     // a user's setting wins, whatever it is; the rest are set
     put("STRATA_TSUM", "0");
     unset("STRATA_QFUSE");

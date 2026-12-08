@@ -1981,12 +1981,16 @@ void df2_attention_variant(int v) { g_attn_variant = v; }
 // warp a row with unroll 1 (31) is 2x faster on the 256 and 640 row matrices (akp / mkp 12.1 -> 6.3 us, selector 11.1 -> 5.2); all bitwise the same results.
 static int df2_q4_auto(int rows) {
 #if defined(STRATA_USE_HIP)
-    static const bool gfx12 = [] {
+    static const int rdna = [] {
         int dev = 0;
         cudaDeviceProp p;
-        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) return 0;
+        if (strata::kernels::gfx_arch_is_gfx103(p.gcnArchName)) return 1;  // RX 6600 bench: 26 wins at >=640 rows, 31 at 256
+        if (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) return 2;
+        return 0;
     }();
-    if (gfx12) return rows <= 640 ? 31 : 26;
+    if (rdna == 1) return rows <= 256 ? 31 : 26;
+    if (rdna == 2) return rows <= 640 ? 31 : 26;
 #endif
     (void) rows;
     return 17;

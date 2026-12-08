@@ -128,6 +128,7 @@ target_compile_options(strata_hip_runtime INTERFACE
 # CMake does not infer HIP from Strata's existing CUDA-shaped .cu suffixes.
 file(GLOB_RECURSE _strata_hip_sources CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/bench/*.cu"
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cu")
 if(_strata_hip_sources)
