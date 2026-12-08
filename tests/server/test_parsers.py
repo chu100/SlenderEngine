@@ -135,3 +135,57 @@ def test_stop_holdback_never_leaks_partial_stop():
         e2.append(chunk)
     assert "".join(e2) == "Almost "
     assert hold2.flush() == "STOP_"
+
+
+def test_inkling2_thinking_content_oneshot_and_streaming():
+    sample = (
+        "<|message_model|><|content_thinking|>The user asks 17*4. ... Final only 68.<|end_message|>"
+        "<|message_model|><|content_text|>68<|end_message|>"
+    )
+    for style in ("inkling", "inkling2"):
+        # One-shot
+        p1 = OutputParser(think_style=style, tool_format=style, thinking=True)
+        ev1 = p1.feed(sample) + p1.finish()
+        reas1 = "".join(e.text for e in ev1 if e.kind == "thinking")
+        cont1 = "".join(e.text for e in ev1 if e.kind == "content")
+        assert reas1 == "The user asks 17*4. ... Final only 68."
+        assert cont1 == "68"
+        assert "<|" not in reas1 and "<|" not in cont1
+
+        # Character-by-character streaming
+        p2 = OutputParser(think_style=style, tool_format=style, thinking=True)
+        ev2 = _run_char_by_char(p2, sample)
+        reas2 = "".join(e.text for e in ev2 if e.kind == "thinking")
+        cont2 = "".join(e.text for e in ev2 if e.kind == "content")
+        assert reas2 == "The user asks 17*4. ... Final only 68."
+        assert cont2 == "68"
+        assert "<|" not in reas2 and "<|" not in cont2
+
+
+def test_inkling2_tool_calls_and_end_sampling_cutoff():
+    # Inkling native <|content_invoke_tool_json|> + trailing <|content_model_end_sampling|> + bogus next turn
+    sample1 = (
+        "<|message_model|><|content_thinking|>Checking weather.<|end_message|>\n"
+        "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\"}}<|end_message|>"
+        "<|content_model_end_sampling|><|message_user|><|content_text|>hallucinated<|end_message|>"
+    )
+    p1 = OutputParser(think_style="inkling2", tool_format="inkling2", thinking=True)
+    ev1 = _run_char_by_char(p1, sample1)
+    assert "".join(e.text for e in ev1 if e.kind == "thinking") == "Checking weather."
+    assert "".join(e.text for e in ev1 if e.kind == "content") == ""
+    calls1 = [e.tool_call for e in ev1 if e.kind == "tool_call" and e.tool_call]
+    assert len(calls1) == 1
+    assert calls1[0].name == "get_weather"
+    assert calls1[0].arguments == {"city": "Tokyo"}
+
+    # <|content_tool_call|> variant
+    sample2 = (
+        "<|message_model|><|content_tool_call|>{\"name\":\"calc\",\"arguments\":{\"expr\":\"17*4\"}}<|end_message|>"
+    )
+    p2 = OutputParser(think_style="inkling2", tool_format="inkling2", thinking=True)
+    ev2 = _run_char_by_char(p2, sample2)
+    calls2 = [e.tool_call for e in ev2 if e.kind == "tool_call" and e.tool_call]
+    assert len(calls2) == 1
+    assert calls2[0].name == "calc"
+    assert calls2[0].arguments == {"expr": "17*4"}
+    assert "".join(e.text for e in ev2 if e.kind == "content") == ""

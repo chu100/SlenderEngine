@@ -52,7 +52,32 @@ async def health(request: Request) -> JSONResponse:
 
 async def status(request: Request) -> JSONResponse:
     eng = request.app.state.engine
-    fmt, vis = eng.formatter, eng.vision_inproc
+    fmt = eng.formatter
+    if eng.state == "unloaded":
+        vis_inproc = False
+        vis_enabled = False
+        vis_err: str | None = None
+    else:
+        vis_inproc = bool(eng.vision_inproc)
+        vis_enabled = bool(vis_inproc or getattr(eng, "has_images", False))
+        vis_err = getattr(eng, "vision_error", None) or (eng.engine_info or {}).get("vision_error") or None
+        if vis_err is None and eng.state == "error" and eng.error and any(w in eng.error.lower() for w in ("vision", "mmproj")):
+            vis_err = eng.error
+    vision_block = {
+        "enabled": vis_enabled,
+        "available": bool(vis_enabled and not vis_err),
+        "inproc": vis_inproc,
+        "error": vis_err,
+    }
+    max_ctx = int(eng.max_context or 0)
+    raw_native = (
+        (eng.model_meta or {}).get("context_length")
+        or (eng.engine_info or {}).get("native_context")
+        or (eng.engine_info or {}).get("native_ctx")
+        or (eng.engine_info or {}).get("context_length")
+    )
+    native_ctx = int(raw_native) if (eng.loaded and isinstance(raw_native, (int, float)) and int(raw_native) > 0) else max_ctx
+    context_block = {"native": native_ctx, "max": max_ctx}
     vram: dict[str, Any] = dict(eng.vram_info)
     if "used_mib" not in vram or "total_mib" not in vram:
         hw = await _hardware_telemetry(request.app.state.hw_cache)
@@ -69,12 +94,14 @@ async def status(request: Request) -> JSONResponse:
         "model": active_model_id(eng) if eng.loaded else None,
         "arch": eng.model_meta.get("arch", "") if eng.loaded else "",
         "quant": eng.model_meta.get("quant", "") if eng.loaded else "",
-        "max_context": eng.max_context, "images": vis, "vision_inproc": vis, "batch_slots": eng.batch_slots,
+        "max_context": max_ctx, "context": context_block,
+        "images": vis_enabled, "vision_inproc": vis_inproc, "vision": vision_block,
+        "batch_slots": eng.batch_slots,
         "reasoning_efforts": fmt.reasoning_efforts if fmt else [],
         "default_reasoning_effort": fmt.default_reasoning_effort if fmt else "medium",
         "launch_config": eng.launch_config, "active_preset": eng.active_preset,
         "load_progress": round(eng.load_progress, 3), "error": eng.error, "vram": vram,
-        "capabilities": {"vision": vis, "presets": True, "model_switch": True},
+        "capabilities": {"vision": vis_enabled, "presets": True, "model_switch": True},
     })
 
 

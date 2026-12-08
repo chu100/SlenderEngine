@@ -154,11 +154,16 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     # Pass-through engine defaults
     p.add_argument("--pack", default=None)
     p.add_argument("--ple", default=None)
+    p.add_argument("--ple-io", default=None)
     p.add_argument("--max-context", type=int, default=None)
     p.add_argument("--kv", default=None)
     p.add_argument("--kv-resident", type=int, default=None)
+    p.add_argument("--inkling-kv", default=None)
+    p.add_argument("--mtp", default=None)
     p.add_argument("--spec", type=int, default=None)
+    p.add_argument("--spec-min-p", type=float, default=None)
     p.add_argument("--draft", default=None)
+    p.add_argument("--draft-fallback", default=None)
     p.add_argument("--lora", action="append", default=None)
     p.add_argument("--mmproj", default=None)
     p.add_argument("--no-mmproj", action="store_true")
@@ -166,12 +171,17 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p.add_argument("--gpu", default=None)
     p.add_argument("--tp", type=int, default=None)
     p.add_argument("--resident-experts", action="store_true")
+    p.add_argument("--ram-keep-gib", type=float, default=None)
     p.add_argument("--expert-cache", default=None)
+    p.add_argument("--expert-profile", default=None)
+    p.add_argument("--extra-arg", action="append", default=None, dest="extra_args")
     args = p.parse_args(argv)
 
     eng: dict[str, Any] = {}
-    for k in ("model", "pack", "ple", "max_context", "kv", "kv_resident", "spec", "draft", "lora",
-              "mmproj", "no_mmproj", "batch", "gpu", "tp", "resident_experts", "expert_cache"):
+    for k in ("model", "pack", "ple", "ple_io", "max_context", "kv", "kv_resident", "inkling_kv",
+              "mtp", "spec", "spec_min_p", "draft", "draft_fallback", "lora",
+              "mmproj", "no_mmproj", "batch", "gpu", "tp", "resident_experts", "ram_keep_gib",
+              "expert_cache", "expert_profile", "extra_args"):
         v = getattr(args, k)
         if v is not None and v is not False:
             eng[k] = v

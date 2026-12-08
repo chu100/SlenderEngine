@@ -141,6 +141,8 @@ async def test_e2e_openai_anthropic_responses_admin_and_auth(tmp_path: Path):
         st = r.json()
         assert st["state"] == "ready" and st["vision_inproc"] is True
         assert st["capabilities"] == {"vision": True, "presets": True, "model_switch": True}
+        assert st["vision"] == {"enabled": True, "available": True, "inproc": True, "error": None}
+        assert st["context"] == {"native": 8192, "max": 8192}
 
         # 2. OpenAI /v1/models
         r = await client.get("/v1/models", headers=auth)
@@ -264,6 +266,8 @@ async def test_e2e_openai_anthropic_responses_admin_and_auth(tmp_path: Path):
         # 10. Engine unload
         ru = await client.post("/v1/engine/unload", headers=auth)
         assert ru.status_code == 200 and ru.json()["loaded"] is False
+        assert ru.json()["vision"] == {"enabled": False, "available": False, "inproc": False, "error": None}
+        assert ru.json()["context"] == {"native": 0, "max": 0}
         assert (await client.post("/v1/chat/completions", headers=auth, json={"messages": [{"role": "user", "content": "x"}]})).status_code == 503
 
 
@@ -343,4 +347,73 @@ async def test_sse_client_disconnect_cancels_engine_cleanly(tmp_path: Path):
         })
         assert r2.status_code == 200
         assert r2.json()["choices"][0]["message"]["content"]
+    await eng.unload()
+
+
+def test_chat_formatter_from_safetensors_dir_and_empty_dir(tmp_path: Path):
+    # 1. Synthetic Inkling-2-Mini safetensors checkpoint directory with tokenizer.json + config.json
+    ckpt = tmp_path / "inkling2-mini-native"
+    ckpt.mkdir()
+    vocab = {BYTE_TO_UNICODE[b]: b for b in range(256)}
+    added = [
+        {"id": 256, "content": "<|message_model|>", "special": True},
+        {"id": 257, "content": "<|message_user|>", "special": True},
+        {"id": 258, "content": "<|content_thinking|>", "special": True},
+        {"id": 259, "content": "<|content_text|>", "special": True},
+        {"id": 260, "content": "<|end_message|>", "special": True},
+        {"id": 261, "content": "<|content_model_end_sampling|>", "special": True},
+    ]
+    (ckpt / "tokenizer.json").write_text(
+        json.dumps({"version": "1.0", "model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": added}),
+        encoding="utf-8",
+    )
+    (ckpt / "config.json").write_text(
+        json.dumps({"model_type": "inkling2", "max_position_embeddings": 65536, "eos_token_id": 261}),
+        encoding="utf-8",
+    )
+    (ckpt / "model.safetensors").write_bytes(b"")
+
+    fmt = ChatFormatter.from_model(ckpt)
+    assert fmt.family == "inkling2"
+    assert fmt.arch == "inkling2"
+    assert fmt.think_style == "inkling2"
+    assert fmt.tool_format == "inkling2"
+    assert 261 in fmt.eos_ids
+    ids, _, meta = fmt.format_prompt([{"role": "user", "content": "17*4"}])
+    assert ids and meta["think_style"] == "inkling2"
+    assert "<|message_user|><|content_text|>17*4<|end_message|><|message_model|>" in meta["prompt_text"]
+
+    # Also works when passed a .safetensors file inside the directory!
+    fmt_st = ChatFormatter.from_model(ckpt / "model.safetensors")
+    assert fmt_st.family == "inkling2"
+    assert 261 in fmt_st.eos_ids
+
+    # 2. Empty safetensors directory raises clean FileNotFoundError (NEVER PermissionError!)
+    empty_dir = tmp_path / "empty_ckpt"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="--pack"):
+        ChatFormatter.from_model(empty_dir)
+
+
+@pytest.mark.asyncio
+async def test_status_vision_and_context_native_from_model_meta(tmp_path: Path):
+    eng = AsyncEngineSupervisor()
+    await eng.load(
+        {},
+        argv_override=[sys.executable, "-u", MOCK_ENGINE, "--serve", "--ctx=4096"],
+    )
+    eng.model_meta = {"arch": "inkling2", "name": "Inkling-2-Mini", "context_length": 65536}
+    app = create_app(ServerConfig(presets_file=str(tmp_path / "p3.json"), web_dir=None, engine_override=eng))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        st = (await client.get("/v1/status")).json()
+        assert st["vision"] == {"enabled": False, "available": False, "inproc": False, "error": None}
+        assert st["context"] == {"native": 65536, "max": 4096}
+        assert st["max_context"] == 4096
+        assert st["images"] is False
+
+        # Vision error surfaces cleanly when present
+        eng.vision_error = "mmproj missing"
+        st_err = (await client.get("/v1/status")).json()
+        assert st_err["vision"]["error"] == "mmproj missing"
+        assert st_err["vision"]["available"] is False
     await eng.unload()

@@ -242,25 +242,112 @@ def parse_gemma4_tool_call(body: str) -> ToolCall | None:
         return None
 
 
+_INK_MESSAGE_MODEL = "<|message_model|>"
+_INK_MESSAGE_USER = "<|message_user|>"
+_INK_MESSAGE_SYSTEM = "<|message_system|>"
+_INK_MESSAGE_TOOL = "<|message_tool|>"
+_INK_CONTENT_THINKING = "<|content_thinking|>"
+_INK_CONTENT_TEXT = "<|content_text|>"
+_INK_CONTENT_INVOKE_TOOL_JSON = "<|content_invoke_tool_json|>"
+_INK_CONTENT_TOOL_CALL = "<|content_tool_call|>"
+_INK_CONTENT_INVOKE_TOOL_TEXT = "<|content_invoke_tool_text|>"
+_INK_CONTENT_TOOL_ERROR = "<|content_tool_error|>"
+_INK_CONTENT_XML = "<|content_xml|>"
+_INK_CONTENT_IMAGE = "<|content_image|>"
+_INK_END_MESSAGE = "<|end_message|>"
+_INK_END_SAMPLING = "<|content_model_end_sampling|>"
+_INK_END_OF_TEXT = "<|endoftext|>"
+_INK_END_OF_TEXT_ALT = "<|end_of_text|>"
+_INK_BEGIN_OF_TEXT = "<|begin_of_text|>"
+_INK_MARKERS = frozenset({
+    _INK_MESSAGE_MODEL, _INK_MESSAGE_USER, _INK_MESSAGE_SYSTEM, _INK_MESSAGE_TOOL,
+    _INK_CONTENT_THINKING, _INK_CONTENT_TEXT, _INK_CONTENT_INVOKE_TOOL_JSON, _INK_CONTENT_TOOL_CALL,
+    _INK_CONTENT_INVOKE_TOOL_TEXT, _INK_CONTENT_TOOL_ERROR, _INK_CONTENT_XML, _INK_CONTENT_IMAGE,
+    _INK_END_MESSAGE, _INK_END_SAMPLING, _INK_END_OF_TEXT, _INK_END_OF_TEXT_ALT, _INK_BEGIN_OF_TEXT,
+})
+_INK_MARKER_MAX = max(len(m) for m in _INK_MARKERS)
+_INK_TAG_RE = re.compile(r"<\|[A-Za-z0-9_]+\|>")
+_INK_HEADER_MAX = 64
+_INK_TOOL_MAX = 1 << 20
+
+
+def _is_inkling_marker(tag: str) -> bool:
+    return tag in _INK_MARKERS or tag.startswith("<|unused")
+
+
+def _could_be_inkling_marker(text: str) -> bool:
+    if len(text) > _INK_MARKER_MAX:
+        return False
+    if not text.startswith("<|"):
+        return "<|".startswith(text)
+    body = text[2:]
+    if "<" in body or ">" in body:
+        return False
+    tail = body.rpartition("|")[2]
+    if "unused".startswith(tail) or tail.startswith("unused_"):
+        return True
+    return any(tag.startswith(text) for tag in _INK_MARKERS)
+
+
+def parse_inkling_tool_call(body: str, header_name: str, schemas: dict[str, dict[str, Any]]) -> ToolCall | None:
+    s = body.strip()
+    if not s:
+        return None
+    try:
+        obj = _lenient_json(s)
+    except Exception:
+        obj = None
+    if isinstance(obj, dict):
+        name = (obj.get("name") if isinstance(obj.get("name"), str) else "").strip() or header_name.strip()
+        if name and not any(c in name for c in "<>\r\n"):
+            if "args" in obj:
+                raw_a = obj["args"]
+            elif "arguments" in obj:
+                raw_a = obj["arguments"]
+            elif "parameters" in obj:
+                raw_a = obj["parameters"]
+            elif "name" not in obj and header_name.strip():
+                raw_a = obj
+            else:
+                raw_a = {}
+            if isinstance(raw_a, str):
+                try:
+                    raw_a = _lenient_json(raw_a)
+                except Exception:
+                    return None
+            if raw_a is None:
+                raw_a = {}
+            if isinstance(raw_a, dict):
+                return ToolCall(id=f"call_{uuid.uuid4().hex[:12]}", name=name, arguments=raw_a)
+    return parse_qwen_tool_call(s, schemas)
+
+
 def _hold_prefix(buf: str, tags: tuple[str, ...]) -> int:
     lim = min(len(buf), max((len(t) for t in tags), default=0) - 1)
     return next((k for k in range(lim, 0, -1) if any(t.startswith(buf[-k:]) for t in tags)), 0)
 
 
 class OutputParser:
-    """Per-request streaming parser supporting Qwen and Gemma 4 thinking + tool calls with code-fence awareness."""
+    """Per-request streaming parser supporting Qwen, Gemma 4, and Inkling 2 thinking + tool calls."""
 
     def __init__(self, *, think_style: str = "think", tool_format: str = "qwen", thinking: bool = True,
                  think_prefilled: bool = False, tools: list[dict[str, Any]] | None = None):
+        self._is_inkling = think_style in ("inkling", "inkling2") or tool_format in ("inkling", "inkling2")
         g4t, g4c = think_style == "gemma4", tool_format == "gemma4"
         self.think_open, self.think_close = ("<|channel>thought", "<channel|>") if g4t else ("<think>", "</think>")
         self.tool_open, self.tool_close = ("<|tool_call>", "<tool_call|>") if g4c else ("<tool_call>", "</tool_call>")
-        self.tool_format = "gemma4" if g4c else "qwen"
+        self.tool_format = "inkling2" if self._is_inkling else ("gemma4" if g4c else "qwen")
         self.schemas = {t["name"]: t for t in (tools or []) if isinstance(t, dict) and t.get("name")}
         self.thinking_enabled = bool(thinking)
         self._state: Literal["thinking", "content", "tool_call"] = "thinking" if (thinking and think_prefilled) else "content"
         self._buf, self._trim_nl = "", False
         self._fence_char, self._fence_len, self._ticks, self._line = "", 0, 0, ""
+        # Inkling 2 typed-block state machine: header | thinking | content | tool | after | ended
+        self._ink_state: str = "thinking" if (self._is_inkling and think_prefilled) else "header"
+        self._ink_header: str = ""
+        self._ink_tool: str = ""
+        self._ink_suppressed_think: list[str] = []
+        self._ink_answered: bool = False
 
     def _advance_md(self, text: str) -> None:
         i, n = 0, len(text)
@@ -316,10 +403,145 @@ class OutputParser:
         if not delta:
             return []
         self._buf += delta
-        return self._pump(final=False)
+        return self._pump_inkling(final=False) if self._is_inkling else self._pump(final=False)
 
     def finish(self) -> list[ParsedEvent]:
-        return self._pump(final=True)
+        return self._pump_inkling(final=True) if self._is_inkling else self._pump(final=True)
+
+    def _ink_emit_text(self, text: str, events: list[ParsedEvent]) -> None:
+        if not text or self._ink_state == "ended":
+            return
+        if self._ink_state == "tool":
+            self._ink_tool += text
+            if len(self._ink_tool) > _INK_TOOL_MAX:
+                self._ink_answered = True
+                events.append(ParsedEvent("content", self._ink_tool))
+                self._ink_tool, self._ink_state = "", "content"
+            return
+        if self._ink_state == "thinking":
+            if self.thinking_enabled:
+                events.append(ParsedEvent("thinking", text))
+            else:
+                self._ink_suppressed_think.append(text)
+            return
+        if self._ink_state == "header":
+            if not self._ink_header and not text.strip():
+                return
+            self._ink_header += text
+            if len(self._ink_header) > _INK_HEADER_MAX or any(c in self._ink_header for c in "\r\n \t"):
+                if self._ink_header.strip():
+                    self._ink_answered = True
+                events.append(ParsedEvent("content", self._ink_header))
+                self._ink_header, self._ink_state = "", "content"
+            return
+        if self._ink_state == "after":
+            if not text.strip():
+                return
+            self._ink_state = "content"
+        if text.strip():
+            self._ink_answered = True
+        events.append(ParsedEvent("content", text))
+
+    def _ink_flush_header(self, events: list[ParsedEvent]) -> None:
+        hdr, self._ink_header = self._ink_header, ""
+        if hdr.strip():
+            self._ink_answered = True
+            events.append(ParsedEvent("content", hdr))
+            self._ink_state = "content"
+
+    def _ink_flush_tool(self, events: list[ParsedEvent]) -> None:
+        payload, hdr = self._ink_tool.strip(), self._ink_header
+        self._ink_tool, self._ink_header = "", ""
+        tc = parse_inkling_tool_call(payload, hdr, self.schemas)
+        if tc is not None:
+            self._ink_answered = True
+            events.append(ParsedEvent("tool_call", tool_call=tc))
+        elif payload:
+            self._ink_answered = True
+            events.append(ParsedEvent("content", payload))
+        self._ink_state = "after"
+
+    def _ink_marker(self, tag: str, events: list[ParsedEvent]) -> None:
+        if self._ink_state == "ended" or tag.startswith("<|unused") or tag == _INK_BEGIN_OF_TEXT:
+            return
+        if tag == _INK_MESSAGE_MODEL:
+            if self._ink_state == "tool":
+                self._ink_flush_tool(events)
+            self._ink_state, self._ink_header = "header", ""
+        elif tag in (_INK_MESSAGE_USER, _INK_MESSAGE_SYSTEM, _INK_MESSAGE_TOOL):
+            if self._ink_state == "tool":
+                self._ink_flush_tool(events)
+            self._ink_header = ""
+            self._ink_state = "ended"
+        elif tag == _INK_CONTENT_THINKING:
+            if self._ink_state == "tool":
+                self._ink_flush_tool(events)
+            self._ink_header = ""
+            self._ink_state = "thinking"
+        elif tag == _INK_CONTENT_TEXT:
+            if self._ink_state == "tool":
+                self._ink_flush_tool(events)
+            self._ink_header = ""
+            self._ink_state = "content"
+        elif tag in (_INK_CONTENT_INVOKE_TOOL_JSON, _INK_CONTENT_TOOL_CALL):
+            if self._ink_state == "tool":
+                self._ink_flush_tool(events)
+            self._ink_state, self._ink_tool = "tool", ""
+        elif tag in (_INK_CONTENT_INVOKE_TOOL_TEXT, _INK_CONTENT_TOOL_ERROR, _INK_CONTENT_XML, _INK_CONTENT_IMAGE):
+            if self._ink_state == "tool":
+                self._ink_flush_tool(events)
+            self._ink_header = ""
+            self._ink_state = "content"
+        elif tag in (_INK_END_MESSAGE, _INK_END_SAMPLING):
+            if self._ink_state == "tool":
+                self._ink_flush_tool(events)
+            elif self._ink_state == "header":
+                self._ink_flush_header(events)
+            self._ink_state = "ended" if tag == _INK_END_SAMPLING else "after"
+        elif tag in (_INK_END_OF_TEXT, _INK_END_OF_TEXT_ALT):
+            if self._ink_state == "tool":
+                self._ink_flush_tool(events)
+            self._ink_state = "ended"
+
+    def _pump_inkling(self, *, final: bool) -> list[ParsedEvent]:
+        events: list[ParsedEvent] = []
+        while self._buf:
+            i = self._buf.find("<")
+            if i < 0:
+                self._ink_emit_text(self._buf, events)
+                self._buf = ""
+                break
+            if i > 0:
+                self._ink_emit_text(self._buf[:i], events)
+                self._buf = self._buf[i:]
+            if self._buf.startswith("<|"):
+                m = _INK_TAG_RE.match(self._buf)
+                if m is not None:
+                    tag = m.group(0)
+                    self._buf = self._buf[m.end():]
+                    if _is_inkling_marker(tag):
+                        self._ink_marker(tag, events)
+                    else:
+                        self._ink_emit_text(tag, events)
+                    continue
+                if not final and _could_be_inkling_marker(self._buf):
+                    break
+            elif not final and "<|".startswith(self._buf):
+                break
+            self._ink_emit_text("<", events)
+            self._buf = self._buf[1:]
+        if final:
+            if self._ink_state == "tool":
+                self._ink_flush_tool(events)
+            elif self._ink_state == "header":
+                self._ink_flush_header(events)
+            if not self.thinking_enabled and not self._ink_answered and self._ink_suppressed_think:
+                fallback = "".join(self._ink_suppressed_think).strip()
+                self._ink_suppressed_think.clear()
+                if fallback:
+                    self._ink_answered = True
+                    events.append(ParsedEvent("content", fallback))
+        return events
 
     def _pump(self, *, final: bool) -> list[ParsedEvent]:
         events: list[ParsedEvent] = []

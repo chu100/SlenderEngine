@@ -10,8 +10,9 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from server.app import parse_args
 from server.media import MediaManager, decode_image_source, normalize_image, space_free_temp_dir
-from server.presets import PresetStore, build_engine_argv, discover_models, peek_gguf
+from server.presets import ENGINE_KEYS, PresetStore, build_engine_argv, discover_models, peek_gguf, peek_model_meta
 
 
 def _write_synthetic_gguf(path: Path, *, arch: str = "qwen35moe", name: str = "Qwen4-Test",
@@ -146,6 +147,74 @@ def test_preset_store_crud_and_argv(tmp_path: Path):
     assert "--resident-experts" in argv_auto
     re_idx = argv_auto.index("--resident-experts")
     assert re_idx == len(argv_auto) - 1 or argv_auto[re_idx + 1].startswith("--")
+
+
+def test_expanded_engine_flags_whitelist_and_parse_args(tmp_path: Path):
+    for key in ("mtp", "ple_io", "expert_profile", "ram_keep_gib", "inkling_kv", "spec_min_p", "draft_fallback"):
+        assert key in ENGINE_KEYS
+
+    cfg = parse_args([
+        "--model", "/m/model.gguf",
+        "--mtp", "/m/mtp_dir",
+        "--ple-io", "ram",
+        "--expert-profile", "/m/profile.bin",
+        "--ram-keep-gib", "4.5",
+        "--inkling-kv", "q8_0",
+        "--spec-min-p", "0.25",
+        "--draft-fallback", "none",
+        "--extra-arg=--no-graph",
+        "--extra-arg=--inkling-sparse-kv",
+    ])
+    eng = cfg.initial_engine
+    assert eng["mtp"] == "/m/mtp_dir"
+    assert eng["ple_io"] == "ram"
+    assert eng["expert_profile"] == "/m/profile.bin"
+    assert eng["ram_keep_gib"] == 4.5
+    assert eng["inkling_kv"] == "q8_0"
+    assert eng["spec_min_p"] == 0.25
+    assert eng["draft_fallback"] == "none"
+    assert eng["extra_args"] == ["--no-graph", "--inkling-sparse-kv"]
+
+    argv, backend = build_engine_argv(eng)
+    assert backend == "slenderengine"
+    for flag, val in (
+        ("--mtp", "/m/mtp_dir"),
+        ("--ple-io", "ram"),
+        ("--expert-profile", "/m/profile.bin"),
+        ("--ram-keep-gib", "4.5"),
+        ("--inkling-kv", "q8_0"),
+        ("--spec-min-p", "0.25"),
+        ("--draft-fallback", "none"),
+    ):
+        assert flag in argv, f"missing {flag} in {argv}"
+        assert argv[argv.index(flag) + 1] == val
+    assert "--no-graph" in argv
+    assert "--inkling-sparse-kv" in argv
+
+    # PresetStore preserves all 7 expanded keys cleanly
+    store = PresetStore(tmp_path / "presets_expanded.json")
+    saved = store.upsert({"id": "ink", "name": "Inkling", "engine": eng})
+    for key in ("mtp", "ple_io", "expert_profile", "ram_keep_gib", "inkling_kv", "spec_min_p", "draft_fallback", "extra_args"):
+        assert saved["engine"][key] == eng[key]
+
+    # Split (sfnx) forwards --mtp without forwarding non-sfnx flags
+    argv_sfnx, backend_sfnx = build_engine_argv({"model": "/m/q.gguf", "tp": 2, "mtp": "/m/mtp_dir", "ple_io": "ram"})
+    assert backend_sfnx == "sfnx"
+    assert "--mtp" in argv_sfnx and argv_sfnx[argv_sfnx.index("--mtp") + 1] == "/m/mtp_dir"
+    assert "--ple-io" not in argv_sfnx
+
+    # peek_model_meta reads safetensors directory config.json
+    st_dir = tmp_path / "Inkling-2-Mini-NVFP4"
+    st_dir.mkdir()
+    (st_dir / "config.json").write_text(
+        '{"model_type": "inkling2", "max_position_embeddings": 65536, "num_hidden_layers": 24}',
+        encoding="utf-8",
+    )
+    meta = peek_model_meta(st_dir)
+    assert meta["arch"] == "inkling2"
+    assert meta["context_length"] == 65536
+    assert meta["block_count"] == 24
+    assert meta["quant"] == "NVFP4"
 
 
 def test_media_exif_rgb_resize_ssrf_and_cleanup(tmp_path: Path):

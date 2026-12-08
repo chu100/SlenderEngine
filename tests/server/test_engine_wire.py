@@ -274,3 +274,55 @@ async def test_sfnx_load_sets_cuda_visible_devices_env(tmp_path: Path):
     assert eng.loaded and eng.backend == "sfnx"
     assert env_dump.read_text(encoding="utf-8") == "1,2|PCI_BUS_ID"
     await eng.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_terminate_proc_windows_without_sigkill(monkeypatch):
+    """On Windows (os.name == 'nt'), signal.SIGKILL does not exist; _terminate_proc must not raise AttributeError."""
+    import signal as _signal
+    import server.engine as engine_mod
+
+    events: list[str] = []
+
+    class _FakeStdin:
+        def __init__(self):
+            self.closed = False
+
+        def is_closing(self) -> bool:
+            return self.closed
+
+        def close(self) -> None:
+            self.closed = True
+            events.append("eof")
+
+    class _FakeProc:
+        pid = 42424
+        returncode = None
+
+        def __init__(self):
+            self.stdin = _FakeStdin()
+            self._killed = asyncio.Event()
+
+        def terminate(self) -> None:
+            events.append("terminate")
+
+        def kill(self) -> None:
+            events.append("kill")
+            self.returncode = -9
+            self._killed.set()
+
+        async def wait(self) -> int:
+            await self._killed.wait()
+            return self.returncode or 0
+
+    monkeypatch.setattr(engine_mod.os, "name", "nt")
+    monkeypatch.delattr(_signal, "SIGKILL", raising=False)
+
+    eng = AsyncEngineSupervisor()
+    eng._TERM_STAGES = (("eof", 0.01), ("term", 0.01), ("kill", 0.05))
+    eng._proc = _FakeProc()
+
+    await eng._terminate_proc()
+
+    assert eng._proc is None
+    assert events == ["eof", "terminate", "kill"]

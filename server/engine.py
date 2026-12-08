@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover
     _anyio = None
 
 from .chat import ChatFormatter
-from .presets import build_engine_argv, peek_gguf
+from .presets import build_engine_argv, peek_model_meta
 
 
 def _shield_cancel():
@@ -152,10 +152,13 @@ def _attach_windows_job(pid: int) -> int | None:
 class AsyncEngineSupervisor:
     """Manages one engine subprocess lifecycle, wire demux, batch slots, cancellation, and live metrics."""
 
+    _TERM_STAGES: tuple[tuple[str, float], ...] = (("eof", 3.0), ("term", 2.0), ("kill", 2.0))
+
     def __init__(self, *, bin_dir: str | None = None, startup_timeout: float = 300.0):
         self.bin_dir, self.startup_timeout = bin_dir, startup_timeout
         self.state: EngineState = "unloaded"
         self.error: str | None = None
+        self.vision_error: str | None = None
         self.load_progress = 0.0
         self.launch_config: dict[str, Any] = {}
         self.active_preset: str | None = None
@@ -196,6 +199,11 @@ class AsyncEngineSupervisor:
         return self.engine_info.get("vision") == "inproc"
 
     @property
+    def has_images(self) -> bool:
+        v = self.engine_info.get("vision")
+        return self.vision_inproc or str(v or "").lower() in ("1", "true", "on", "yes", "ext", "external")
+
+    @property
     def live_tok_per_s(self) -> float:
         cutoff = time.monotonic() - 5.0
         while self._tok_ts and self._tok_ts[0][0] < cutoff:
@@ -219,19 +227,21 @@ class AsyncEngineSupervisor:
         async with self._lifecycle_lock:
             if self._proc is not None:
                 await self._unload_locked()
-            self.state, self.error, self.load_progress = "loading", None, 0.0
+            self.state, self.error, self.vision_error, self.load_progress = "loading", None, None, 0.0
             self.engine_info, self.vram_info, self.launch_config, self.active_preset = {}, {}, dict(cfg), preset_id
             self.stderr_lines.clear()
 
             argv, backend = (list(argv_override), backend_override or "slenderengine") if argv_override is not None else build_engine_argv(cfg, self.bin_dir)
             self.backend = backend
             mpath = cfg.get("model")
-            meta = await asyncio.to_thread(peek_gguf, mpath) if (mpath and os.path.isfile(str(mpath))) else {}
-            self.model_meta = meta
+            meta = await asyncio.to_thread(peek_model_meta, mpath) if (mpath and os.path.exists(str(mpath))) else {}
+            self.model_meta = dict(meta)
             if formatter_override is not None:
                 self.formatter = formatter_override
             elif mpath and os.path.exists(str(mpath)):
                 self.formatter = await asyncio.to_thread(ChatFormatter.from_model, mpath, pack_dir=cfg.get("pack"), arch=meta.get("arch", ""))
+            if self.formatter is not None and self.formatter.arch and not self.model_meta.get("arch"):
+                self.model_meta["arch"] = self.formatter.arch
 
             self._ready_fut = asyncio.get_running_loop().create_future()
             kw: dict[str, Any] = {"stdin": asyncio.subprocess.PIPE, "stdout": asyncio.subprocess.PIPE,
@@ -292,6 +302,7 @@ class AsyncEngineSupervisor:
         await self.cancel_all()
         await self._terminate_proc()
         self.state, self.max_context, self.batch_slots, self.load_progress = "unloaded", 0, 1, 0.0
+        self.vision_error = None
         self.engine_info, self._control_req = {}, None
         self._slot_reqs.clear()
         self._requests.clear()
@@ -301,13 +312,32 @@ class AsyncEngineSupervisor:
     async def _terminate_proc(self) -> None:
         proc, self._proc = self._proc, None
         if proc is not None:
-            if proc.stdin and not proc.stdin.is_closing():
-                proc.stdin.close()
             if proc.returncode is None:
-                for sig, wait_s in ((None, 3.0), (signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)):
-                    if sig is not None:
+                for stage, wait_s in self._TERM_STAGES:
+                    if stage == "eof":
+                        if proc.stdin and not proc.stdin.is_closing():
+                            try:
+                                proc.stdin.close()
+                            except Exception:
+                                pass
+                    elif stage == "term":
                         try:
-                            os.killpg(os.getpgid(proc.pid), sig) if (os.name != "nt" and proc.pid) else (proc.kill() if sig == signal.SIGKILL else proc.terminate())
+                            if os.name == "nt":
+                                proc.terminate()
+                            elif proc.pid:
+                                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                            else:
+                                proc.terminate()
+                        except Exception:
+                            pass
+                    elif stage == "kill":
+                        try:
+                            if os.name == "nt":
+                                proc.kill()
+                            elif proc.pid:
+                                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                            else:
+                                proc.kill()
                         except Exception:
                             pass
                     try:
@@ -315,6 +345,11 @@ class AsyncEngineSupervisor:
                         break
                     except asyncio.TimeoutError:
                         continue
+            elif proc.stdin and not proc.stdin.is_closing():
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
             if tr := getattr(proc, "_transport", None):
                 tr.close()
         for t in self._tasks:

@@ -17,7 +17,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from tools.strata_tokenizer import PromptEncoder, Tokenizer  # noqa: E402
-from .presets import peek_gguf  # noqa: E402
+from .presets import _normalize_config_arch, peek_gguf  # noqa: E402
 
 BILLING_HEADER = "x-anthropic-billing-header:"
 QWEN_IMG_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
@@ -27,6 +27,10 @@ _BASE_LITERAL_TAGS = (
     "<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<|image>", "<|image|>", "<image|>",
     "<|channel>thought", "<channel|>", "<|tool_call>", "<tool_call|>",
     "<|tool_response>", "<tool_response|>", "<|tool>", "<tool|>", '<|"|>',
+    "<|message_model|>", "<|message_user|>", "<|message_system|>", "<|message_tool|>",
+    "<|content_thinking|>", "<|content_text|>", "<|content_tool_call|>",
+    "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|content_tool_error|>",
+    "<|content_xml|>", "<|content_image|>", "<|end_message|>", "<|content_model_end_sampling|>",
 )
 _DEFAULT_QWEN_TPL = (
     "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content or '' }}<|im_end|>\n{%- endfor %}"
@@ -35,6 +39,16 @@ _DEFAULT_QWEN_TPL = (
 _DEFAULT_GEMMA4_TPL = (
     "<|bos|>{%- for m in messages %}<|turn>{{ 'model' if m.role == 'assistant' else m.role }}\n"
     "{{ m.content or '' }}<turn|>\n{%- endfor %}{%- if add_generation_prompt %}<|turn>model\n{% endif %}"
+)
+_DEFAULT_INKLING2_TPL = (
+    "{%- for m in messages %}"
+    "{%- if m.role == 'system' %}<|message_system|><|content_text|>{{ m.content or '' }}<|end_message|>"
+    "{%- elif m.role == 'user' %}<|message_user|><|content_text|>{{ m.content or '' }}<|end_message|>"
+    "{%- elif m.role == 'assistant' %}<|message_model|><|content_text|>{{ m.content or '' }}<|end_message|>"
+    "{%- elif m.role == 'tool' %}<|message_tool|><|content_text|>{{ m.content or '' }}<|end_message|>"
+    "{%- endif %}"
+    "{%- endfor %}"
+    "{%- if add_generation_prompt %}<|message_model|>{% endif %}"
 )
 _EFFORT_CANDIDATES = ("off", "none", "minimal", "low", "medium", "high", "xhigh")
 _EFFORT_ALIASES: dict[str, tuple[str, ...]] = {
@@ -102,20 +116,236 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(chars)
 
 
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
+def _tok_content(val: Any) -> str | None:
+    if isinstance(val, str) and val:
+        return val
+    if isinstance(val, dict) and isinstance(val.get("content"), str) and val["content"]:
+        return val["content"]
+    return None
+
+
+def _first_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, list) and val and isinstance(val[0], int) and not isinstance(val[0], bool):
+        return val[0]
+    return None
+
+
+def _extract_hf_chat_template(tcfg: dict[str, Any]) -> str | None:
+    ct = tcfg.get("chat_template")
+    if isinstance(ct, str) and ct.strip():
+        return ct
+    if isinstance(ct, list):
+        for item in ct:
+            if isinstance(item, dict) and item.get("name") == "default" and isinstance(item.get("template"), str):
+                return item["template"]
+        for item in ct:
+            if isinstance(item, dict) and isinstance(item.get("template"), str):
+                return item["template"]
+    return None
+
+
+def _detect_arch_from_dir(d: Path) -> str:
+    cfg = _read_json_dict(d / "config.json")
+    if cfg:
+        a = _normalize_config_arch(cfg)
+        if a:
+            return a
+    tcfg = _read_json_dict(d / "tokenizer_config.json")
+    if tcfg:
+        dec = tcfg.get("added_tokens_decoder")
+        if isinstance(dec, dict):
+            for entry in dec.values():
+                c = _tok_content(entry)
+                if c in ("<|message_model|>", "<|content_thinking|>", "<|content_model_end_sampling|>"):
+                    return "inkling2"
+        if _tok_content(tcfg.get("eos_token")) == "<|content_model_end_sampling|>":
+            return "inkling2"
+    return ""
+
+
+def _build_hf_special_ids(
+    token_to_id: dict[str, int],
+    d: Path | None,
+) -> tuple[dict[str, int], bool | None]:
+    special_ids: dict[str, int] = {}
+    add_bos: bool | None = None
+    if d is None:
+        return special_ids, add_bos
+    tcfg = _read_json_dict(d / "tokenizer_config.json")
+    if isinstance(tcfg.get("add_bos_token"), bool):
+        add_bos = tcfg["add_bos_token"]
+    for cfg_key, ggml_key in (("eos_token", "tokenizer.ggml.eos_token_id"),
+                              ("eot_token", "tokenizer.ggml.eot_token_id"),
+                              ("bos_token", "tokenizer.ggml.bos_token_id")):
+        lit = _tok_content(tcfg.get(cfg_key))
+        if lit and lit in token_to_id:
+            special_ids[ggml_key] = token_to_id[lit]
+    for fn in ("config.json", "generation_config.json"):
+        doc = _read_json_dict(d / fn)
+        tc = doc.get("text_config") if isinstance(doc.get("text_config"), dict) else {}
+        for src in (doc, tc):
+            for k, ggml_key in (("eos_token_id", "tokenizer.ggml.eos_token_id"),
+                                ("bos_token_id", "tokenizer.ggml.bos_token_id")):
+                if ggml_key not in special_ids:
+                    tid = _first_int(src.get(k))
+                    if tid is not None:
+                        special_ids[ggml_key] = tid
+    if "<|content_model_end_sampling|>" in token_to_id and "tokenizer.ggml.eot_token_id" not in special_ids:
+        special_ids["tokenizer.ggml.eot_token_id"] = token_to_id["<|content_model_end_sampling|>"]
+    return special_ids, add_bos
+
+
+def _finalize_hf_vocab(
+    vocab: dict[str, int],
+    added: list[tuple[int, str, bool]],
+) -> tuple[list[str], list[int], dict[str, int]]:
+    max_id = -1
+    for idx in vocab.values():
+        if isinstance(idx, int) and idx > max_id:
+            max_id = idx
+    for tid, _, _ in added:
+        if tid > max_id:
+            max_id = tid
+    if max_id < 0:
+        raise ValueError("Empty vocabulary in tokenizer")
+    size = max_id + 1
+    tokens: list[str | None] = [None] * size
+    types: list[int] = [1] * size
+    for tok_str, idx in vocab.items():
+        if isinstance(idx, int) and 0 <= idx < size:
+            tokens[idx] = str(tok_str)
+    for tid, content, is_special in added:
+        if 0 <= tid < size:
+            tokens[tid] = content
+            types[tid] = 3 if is_special else 4
+    seen: set[str] = set()
+    final_tokens: list[str] = []
+    for i, t in enumerate(tokens):
+        if t is None or t in seen:
+            cand = f"<|unused_{i}|>"
+            while cand in seen:
+                cand = f"<|unused_{i}_{len(seen)}|>"
+            t = cand
+            if types[i] == 1:
+                types[i] = 3
+        seen.add(t)
+        final_tokens.append(t)
+    token_to_id = {t: i for i, t in enumerate(final_tokens)}
+    return final_tokens, types, token_to_id
+
+
+def _load_hf_tokenizer_json(tj_path: Path, *, cfg_dir: Path | None = None, arch: str = "") -> Tokenizer | None:
+    data = _read_json_dict(tj_path)
+    model_obj = data.get("model")
+    if not isinstance(model_obj, dict) or not isinstance(model_obj.get("vocab"), dict):
+        return None
+    added: list[tuple[int, str, bool]] = []
+    for item in data.get("added_tokens") or []:
+        if isinstance(item, dict) and isinstance(item.get("id"), int) and isinstance(item.get("content"), str):
+            added.append((int(item["id"]), item["content"], bool(item.get("special", True))))
+    if cfg_dir is not None:
+        tcfg = _read_json_dict(cfg_dir / "tokenizer_config.json")
+        dec = tcfg.get("added_tokens_decoder")
+        if isinstance(dec, dict):
+            seen_ids = {tid for tid, _, _ in added}
+            for k, entry in dec.items():
+                if isinstance(k, str) and k.isdigit() and isinstance(entry, dict):
+                    tid = int(k)
+                    c = entry.get("content")
+                    if tid not in seen_ids and isinstance(c, str):
+                        added.append((tid, c, bool(entry.get("special", True))))
+    tokens, types, token_to_id = _finalize_hf_vocab(model_obj["vocab"], added)
+    merges: list[str] = []
+    for m in model_obj.get("merges") or []:
+        if isinstance(m, (list, tuple)) and len(m) == 2:
+            a, b = str(m[0]), str(m[1])
+            if a in token_to_id and b in token_to_id and " " not in a and " " not in b:
+                merges.append(f"{a} {b}")
+        elif isinstance(m, str):
+            parts = m.split(" ")
+            if len(parts) == 2 and parts[0] in token_to_id and parts[1] in token_to_id:
+                merges.append(m)
+    low_arch = (arch or "").lower()
+    is_gemma4 = low_arch.startswith("gemma4") or "<turn|>" in token_to_id or bool(model_obj.get("byte_fallback"))
+    if is_gemma4:
+        for i, t in enumerate(tokens):
+            if types[i] == 1 and len(t) == 6 and t.startswith("<0x") and t.endswith(">"):
+                types[i] = 6
+        model_kind, pre = "gemma4", "gemma4"
+    else:
+        model_kind = "gpt2"
+        pre = "deepseek-v3" if low_arch.startswith("deepseek") else "qwen35"
+    ignore_merges = model_obj.get("ignore_merges") if isinstance(model_obj.get("ignore_merges"), bool) else None
+    special_ids, add_bos = _build_hf_special_ids(token_to_id, cfg_dir)
+    return Tokenizer(
+        tokens, merges, token_types=types, pre=pre, special_ids=special_ids,
+        ignore_merges=ignore_merges, model=model_kind, add_bos_token=add_bos,
+    )
+
+
+def _load_hf_vocab_dir(d: Path, *, arch: str = "") -> Tokenizer | None:
+    vocab = _read_json_dict(d / "vocab.json")
+    if not vocab:
+        return None
+    added: list[tuple[int, str, bool]] = []
+    tcfg = _read_json_dict(d / "tokenizer_config.json")
+    dec = tcfg.get("added_tokens_decoder")
+    if isinstance(dec, dict):
+        for k, entry in dec.items():
+            if isinstance(k, str) and k.isdigit() and isinstance(entry, dict) and isinstance(entry.get("content"), str):
+                added.append((int(k), entry["content"], bool(entry.get("special", True))))
+    tokens, types, token_to_id = _finalize_hf_vocab(vocab, added)
+    merges: list[str] = []
+    if (d / "merges.txt").is_file():
+        for line in (d / "merges.txt").read_text(encoding="utf-8").splitlines():
+            if not line or line.startswith("#version:"):
+                continue
+            parts = line.split(" ")
+            if len(parts) == 2 and parts[0] in token_to_id and parts[1] in token_to_id:
+                merges.append(line)
+    low_arch = (arch or "").lower()
+    is_gemma4 = low_arch.startswith("gemma4") or "<turn|>" in token_to_id
+    model_kind = "gemma4" if is_gemma4 else "gpt2"
+    pre = "gemma4" if is_gemma4 else ("deepseek-v3" if low_arch.startswith("deepseek") else "qwen35")
+    special_ids, add_bos = _build_hf_special_ids(token_to_id, d)
+    return Tokenizer(
+        tokens, merges, token_types=types, pre=pre, special_ids=special_ids,
+        model=model_kind, add_bos_token=add_bos,
+    )
+
+
 def _extract_eos_and_turn(tok: Tokenizer, family: str) -> tuple[list[int], int | None]:
     eos: list[int] = []
     add = lambda tid: eos.append(tid) if isinstance(tid, int) and 0 <= tid < len(tok.tokens) and tid not in eos else None
-    for key in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"):
+    for key in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "eos", "eot"):
         add(tok.special_ids.get(key))
     turn_id = None
-    for lit in (("<turn|>", "<end_of_turn>") if family == "gemma4" else ("<|im_end|>", "<|eot_id|>", "<turn|>")):
+    if family == "gemma4":
+        turn_lits: tuple[str, ...] = ("<turn|>", "<end_of_turn>")
+    elif family == "inkling2":
+        turn_lits = ("<|content_model_end_sampling|>", "<|end_of_text|>")
+    else:
+        turn_lits = ("<|im_end|>", "<|eot_id|>", "<turn|>")
+    for lit in turn_lits:
         tid = tok.ids.get(lit)
         if tid is not None:
             turn_id = tid if turn_id is None else turn_id
             add(tid)
-    for lit in ("<|endoftext|>", "<eos>", "</s>"):
+    for lit in ("<|endoftext|>", "<|end_of_text|>", "<eos>", "</s>"):
         tid = tok.ids.get(lit)
-        if tid is not None and (not eos or lit in ("<|endoftext|>", "<eos>")):
+        if tid is not None and (not eos or lit in ("<|endoftext|>", "<|end_of_text|>", "<eos>")):
             add(tid)
     return eos, turn_id
 
@@ -127,11 +357,30 @@ class ChatFormatter:
         self.tokenizer = tokenizer
         self.encoder = PromptEncoder(tokenizer)
         self.arch = (arch or "").lower()
-        self.family = "gemma4" if (self.arch.startswith("gemma4") or tokenizer.model == "gemma4" or "<turn|>" in tokenizer.ids) else "qwen"
-        self.template_source = template_source or (_DEFAULT_GEMMA4_TPL if self.family == "gemma4" else _DEFAULT_QWEN_TPL)
+        is_inkling = (
+            self.arch.startswith("inkling")
+            or "<|message_model|>" in tokenizer.ids
+            or "<|content_thinking|>" in tokenizer.ids
+            or (template_source is not None and ("<|message_model|>" in template_source or "<|content_thinking|>" in template_source))
+        )
+        is_gemma4 = (
+            not is_inkling
+            and (self.arch.startswith("gemma4") or tokenizer.model == "gemma4" or "<turn|>" in tokenizer.ids)
+        )
+        self.family = "inkling2" if is_inkling else ("gemma4" if is_gemma4 else "qwen")
+        if is_inkling and not self.arch:
+            self.arch = "inkling2"
+        default_tpl = (
+            _DEFAULT_INKLING2_TPL if self.family == "inkling2"
+            else (_DEFAULT_GEMMA4_TPL if self.family == "gemma4" else _DEFAULT_QWEN_TPL)
+        )
+        self.template_source = template_source or default_tpl
         self.template = _sandbox_env().from_string(self.template_source)
-        self.think_style = "gemma4" if ("<|channel>thought" in self.template_source or self.family == "gemma4") else "think"
-        self.tool_format = "gemma4" if ("<|tool_call>" in self.template_source or self.family == "gemma4") else "qwen"
+        if self.family == "inkling2":
+            self.think_style, self.tool_format = "inkling2", "inkling2"
+        else:
+            self.think_style = "gemma4" if ("<|channel>thought" in self.template_source or self.family == "gemma4") else "think"
+            self.tool_format = "gemma4" if ("<|tool_call>" in self.template_source or self.family == "gemma4") else "qwen"
         self.image_placeholder = GEMMA4_IMG_PLACEHOLDER if self.family == "gemma4" else QWEN_IMG_PLACEHOLDER
         self.eos_ids, self.turn_id = _extract_eos_and_turn(tokenizer, self.family)
         self.tools_wrapped = self._detect_tools_wrapped()
@@ -147,16 +396,65 @@ class ChatFormatter:
     @classmethod
     def from_model(cls, model_path: str | Path, *, pack_dir: str | Path | None = None, arch: str = "") -> ChatFormatter:
         mpath, tok, tpl = Path(model_path), None, None
-        cands = ([Path(pack_dir) / "tokenizer", Path(pack_dir)] if pack_dir else []) + [mpath.parent / "tokenizer", mpath.parent]
+        raw_cands: list[Path] = []
+        if pack_dir:
+            raw_cands.extend([Path(pack_dir) / "tokenizer", Path(pack_dir)])
+        if mpath.is_dir():
+            raw_cands.extend([mpath, mpath / "tokenizer", mpath.parent / "tokenizer", mpath.parent])
+        else:
+            raw_cands.extend([mpath.parent / "tokenizer", mpath.parent])
+        cands: list[Path] = []
+        seen_dirs: set[Path] = set()
+        for d in raw_cands:
+            if d not in seen_dirs:
+                seen_dirs.add(d)
+                cands.append(d)
+
+        if not arch:
+            for d in cands:
+                detected = _detect_arch_from_dir(d)
+                if detected:
+                    arch = detected
+                    break
+
         for d in cands:
+            if not d.is_dir():
+                continue
             if (d / "vocab.json").is_file() and (d / "token_type.json").is_file():
                 tok = Tokenizer.from_dir(d)
+            elif (d / "tokenizer.json").is_file():
+                tok = _load_hf_tokenizer_json(d / "tokenizer.json", cfg_dir=d, arch=arch)
+            elif (d / "vocab.json").is_file():
+                tok = _load_hf_vocab_dir(d, arch=arch)
+            if tok is not None:
                 if (d / "chat_template.jinja").is_file():
                     tpl = (d / "chat_template.jinja").read_text(encoding="utf-8")
+                elif (d / "tokenizer_config.json").is_file():
+                    tpl = _extract_hf_chat_template(_read_json_dict(d / "tokenizer_config.json"))
                 break
+
+        if tok is not None and tpl is None:
+            for d in cands:
+                if not d.is_dir():
+                    continue
+                if (d / "chat_template.jinja").is_file():
+                    tpl = (d / "chat_template.jinja").read_text(encoding="utf-8")
+                    break
+                if (d / "tokenizer_config.json").is_file():
+                    tpl = _extract_hf_chat_template(_read_json_dict(d / "tokenizer_config.json"))
+                    if tpl is not None:
+                        break
+
         if tok is None:
+            if mpath.is_dir() or mpath.suffix.lower() == ".safetensors":
+                searched = ", ".join(str(d) for d in cands)
+                raise FileNotFoundError(
+                    f"No tokenizer files (tokenizer.json, vocab.json, token_type.json, tokenizer_config.json) "
+                    f"found for checkpoint '{mpath}'. Searched: [{searched}]. "
+                    f"Pass --pack <dir> containing a tokenizer/ directory."
+                )
             tok = Tokenizer.from_gguf(mpath)
-        if tpl is None and mpath.is_file():
+        if tpl is None and mpath.is_file() and mpath.suffix.lower() != ".safetensors":
             try:
                 meta = peek_gguf(mpath, include_template=True)
                 tpl, arch = meta.get("chat_template"), arch or meta.get("arch") or ""
@@ -315,7 +613,7 @@ class ChatFormatter:
             bos = self.tokenizer.special_ids.get("tokenizer.ggml.bos_token_id")
             if isinstance(bos, int) and (not ids or ids[0] != bos):
                 ids = [bos] + ids
-        prefilled = clean.rstrip().endswith(("<think>", "<|channel>thought"))
+        prefilled = clean.rstrip().endswith(("<think>", "<|channel>thought", "<|content_thinking|>"))
         return ids, images, {
             "prompt_text": clean, "think_style": self.think_style, "tool_format": self.tool_format,
             "think_prefilled": prefilled, "thinking": True if think is None else bool(think), "tools": ordered or [],

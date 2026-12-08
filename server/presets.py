@@ -32,9 +32,10 @@ _QUANT_RE = re.compile(
 )
 _AUX_PATTERNS = ("mmproj", "ple", "engram", "dflash", "draft", ".lora")
 ENGINE_KEYS = (
-    "model", "pack", "ple", "mmproj", "no_mmproj", "draft", "draft_vocab", "spec",
-    "lora", "max_context", "kv", "kv_resident", "batch", "batch_mtp",
-    "resident_experts", "expert_cache", "gpu", "tp", "tp_weights", "extra_args",
+    "model", "pack", "ple", "ple_io", "mmproj", "no_mmproj", "mtp", "draft", "draft_vocab",
+    "draft_fallback", "spec", "spec_min_p", "lora", "max_context", "kv", "kv_resident",
+    "inkling_kv", "batch", "batch_mtp", "resident_experts", "ram_keep_gib",
+    "expert_cache", "expert_profile", "gpu", "tp", "tp_weights", "extra_args",
 )
 _WANT_FIXED = frozenset({
     "general.architecture", "general.name", "general.file_type", "split.count", "split.no",
@@ -106,6 +107,51 @@ def peek_gguf(path: Path | str, *, include_template: bool = False) -> dict[str, 
     if "tokenizer.chat_template" in out:
         res["chat_template"] = out["tokenizer.chat_template"]
     return res
+
+
+def _normalize_config_arch(cfg_doc: dict[str, Any]) -> str:
+    tc = cfg_doc.get("text_config") if isinstance(cfg_doc.get("text_config"), dict) else {}
+    raw_mt = str(cfg_doc.get("model_type") or tc.get("model_type") or "").strip()
+    archs = cfg_doc.get("architectures") or tc.get("architectures") or []
+    arch_str = " ".join(str(a) for a in archs) if isinstance(archs, list) else str(archs)
+    low = f"{raw_mt} {arch_str}".lower()
+    if "inkling" in low:
+        return "inkling2"
+    if "gemma4" in low or "gemma_4" in low:
+        return "gemma4"
+    return raw_mt.lower()
+
+
+def peek_model_meta(path: Path | str) -> dict[str, Any]:
+    """Read lightweight metadata for a GGUF file or a safetensors checkpoint directory/file."""
+    p = Path(path)
+    if p.is_file() and p.suffix.lower() != ".safetensors":
+        try:
+            return peek_gguf(p)
+        except Exception:
+            pass
+    cfg_dir = p if p.is_dir() else p.parent
+    cfg_path = cfg_dir / "config.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            return {}
+    except Exception:
+        return {}
+    tc = doc.get("text_config") if isinstance(doc.get("text_config"), dict) else {}
+    ctx = doc.get("max_position_embeddings") or tc.get("max_position_embeddings") or doc.get("max_seq_len")
+    blocks = doc.get("num_hidden_layers") or tc.get("num_hidden_layers")
+    name = cfg_dir.name if cfg_dir.name else p.stem
+    m_quant = _QUANT_RE.search(name)
+    return {
+        "arch": _normalize_config_arch(doc),
+        "name": name,
+        "quant": m_quant.group(1).upper() if m_quant else "",
+        "context_length": int(ctx) if isinstance(ctx, (int, float)) and int(ctx) > 0 else None,
+        "block_count": int(blocks) if isinstance(blocks, (int, float)) and int(blocks) > 0 else None,
+    }
 
 
 def _pack_matches_model(pack_dir: Path, model_name: str) -> int:
@@ -304,9 +350,9 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
     if cfg.get("tp_weights") is not None and str(cfg["tp_weights"]).strip() != "":
         argv += ["--tp-weights", str(cfg["tp_weights"]).strip()]
     for key, flag in (("model", "--model"), ("ple", "--ple-gguf"), ("max_context", "--max-context"),
-                      ("kv", "--kv"), ("draft", "--draft"), ("spec", "--spec")):
-        if cfg.get(key) is not None and cfg.get(key) != "":
-            argv += [flag, str(cfg[key])]
+                      ("kv", "--kv"), ("mtp", "--mtp"), ("draft", "--draft"), ("spec", "--spec")):
+        if cfg.get(key) is not None and str(cfg[key]).strip() != "":
+            argv += [flag, str(cfg[key]).strip()]
     if cfg.get("draft_vocab"):
         argv += ["--draft-vocab" if is_split else "--mtp-draft-vocab", str(cfg["draft_vocab"])]
     if cfg.get("batch") is not None and int(cfg["batch"]) > 1:
@@ -322,9 +368,19 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
         if pack_val is not None and str(pack_val).strip() != "":
             argv += ["--pack", str(pack_val)]
         for key, flag in (("kv_resident", "--kv-resident"),
-                          ("expert_cache", "--expert-cache"), ("gpu", "--gpu")):
+                          ("inkling_kv", "--inkling-kv"),
+                          ("ple_io", "--ple-io"),
+                          ("expert_cache", "--expert-cache"),
+                          ("expert_profile", "--expert-profile"),
+                          ("ram_keep_gib", "--ram-keep-gib"),
+                          ("spec_min_p", "--spec-min-p"),
+                          ("gpu", "--gpu")):
             if cfg.get(key) is not None and str(cfg[key]).strip() != "":
-                argv += [flag, str(cfg[key])]
+                argv += [flag, str(cfg[key]).strip()]
+        df = cfg.get("draft_fallback")
+        if df is not None and str(df).strip() != "":
+            df_val = ("mtp" if df else "none") if isinstance(df, bool) else str(df).strip()
+            argv += ["--draft-fallback", df_val]
         if cfg.get("resident_experts"):
             argv.append("--resident-experts")
         if cfg.get("no_mmproj"):
