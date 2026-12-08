@@ -721,7 +721,7 @@ __global__ void __launch_bounds__(128) q80_bp_screen_tc_kernel(
     const bool tile_valid = tile < n_tiles;
     const bool is_full = tile < n_full_tiles;
 
-    __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
+    __shared__ __align__(16) int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
     __shared__ float s_xsum[MAX_T * 8];
     __shared__ float s_xabs[MAX_T * 8];
@@ -957,7 +957,7 @@ __global__ void __launch_bounds__(128) q80_bp_refine_tc_kernel(
 
     const bool warp_active = (surv_mask != 0u);
 
-    __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
+    __shared__ __align__(16) int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
     __shared__ float s_xsum[MAX_T * 8];
     __shared__ float s_xabs[MAX_T * 8];
@@ -1176,7 +1176,7 @@ __global__ void __launch_bounds__(128) q80_bp_screen_dp4a_kernel(
     const bool tile_valid = tile < n_tiles;
     const bool is_full = tile < n_full_tiles;
 
-    __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
+    __shared__ __align__(16) int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
     __shared__ float s_xsum[MAX_T * 8];
     __shared__ float s_xabs[MAX_T * 8];
@@ -1394,7 +1394,7 @@ __global__ void __launch_bounds__(128) q80_bp_refine_dp4a_kernel(
 
     const bool warp_active = (surv_mask != 0u);
 
-    __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
+    __shared__ __align__(16) int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
     __shared__ float s_xsum[MAX_T * 8];
     __shared__ float s_xabs[MAX_T * 8];

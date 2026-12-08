@@ -397,7 +397,7 @@ __global__ void __launch_bounds__(kThreads) k_moe_out2(float* x, const float* pa
     for (int j = 0; j < NI; ++j) {
         const int i = threadIdx.x + j * kThreads;
 #pragma unroll
-        for (int k = 0; k < KK; ++k) pv[j][k] = __ldcs(pk[k] + i);
+        for (int k = 0; k < KK; ++k) pv[j][k] = ::__ldcs(pk[k] + i);
         sv[j] = shared[(size_t) t * n + i];
         xv[j] = xr[i];
     }
@@ -580,7 +580,7 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     const int half = n_rot / 2;
     if (i < n_rot) {
         const int p = i < half ? i : i - half;
-        const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
+        const int rp = mtab ? ::__ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
         const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
         float sn, cs;
         sincosf(theta, &sn, &cs);

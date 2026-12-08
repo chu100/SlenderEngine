@@ -1,4 +1,7 @@
 #pragma once
+#ifndef HIPBLAS_V2
+#define HIPBLAS_V2
+#endif
 #include <hipblas/hipblas.h>
 #include <hipblas/hipblas-version.h>
 
@@ -58,6 +61,13 @@ inline rocblas_status cublasGemmEx(rocblas_handle h, rocblas_operation trans_a,
 #define cublasHandle_t hipblasHandle_t
 #define cublasSetMathMode hipblasSetMathMode
 #define cublasSetStream hipblasSetStream
+#if hipblasVersionMajor < 3
+// hipBLAS 1.x / 2.x (ROCm 6.x) has no hipblasSetWorkspace; rocBLAS manages its own workspace.
+inline hipblasStatus_t cublasSetWorkspace(hipblasHandle_t h, void*, size_t) {
+    return h ? HIPBLAS_STATUS_SUCCESS : HIPBLAS_STATUS_NOT_INITIALIZED;
+}
+#else
 #define cublasSetWorkspace hipblasSetWorkspace
+#endif
 #define cublasStatus_t hipblasStatus_t
 #endif

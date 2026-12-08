@@ -28,6 +28,8 @@ namespace strata::json {
 
 enum class Kind : uint8_t { Null = 0, Bool, Number, String, Array, Object };
 
+struct Member;
+
 struct Value {
     Kind kind = Kind::Null;
     bool boolean = false;
@@ -35,14 +37,16 @@ struct Value {
     std::string text;       ///< Number: the literal as written, so a 64-bit count can be read exactly
     std::string string;     ///< String
     std::vector<Value> array;
-    std::vector<std::pair<std::string, Value>> object;
+    std::vector<Member> object;
 
-    const Value* get(const std::string& key) const {
-        if (kind != Kind::Object) return nullptr;
-        for (const auto& kv : object)
-            if (kv.first == key) return &kv.second;
-        return nullptr;
-    }
+    Value();
+    ~Value();
+    Value(const Value&);
+    Value(Value&&) noexcept;
+    Value& operator=(const Value&);
+    Value& operator=(Value&&) noexcept;
+
+    const Value* get(const std::string& key) const;
     bool is_num() const { return kind == Kind::Number; }
     bool is_str() const { return kind == Kind::String; }
     bool is_arr() const { return kind == Kind::Array; }
@@ -54,6 +58,25 @@ struct Value {
         return true;
     }
 };
+
+struct Member {
+    std::string first;
+    Value second;
+};
+
+inline Value::Value() = default;
+inline Value::~Value() = default;
+inline Value::Value(const Value&) = default;
+inline Value::Value(Value&&) noexcept = default;
+inline Value& Value::operator=(const Value&) = default;
+inline Value& Value::operator=(Value&&) noexcept = default;
+
+inline const Value* Value::get(const std::string& key) const {
+    if (kind != Kind::Object) return nullptr;
+    for (const auto& kv : object)
+        if (kv.first == key) return &kv.second;
+    return nullptr;
+}
 
 namespace detail {
 
@@ -218,7 +241,7 @@ private:
             Value item = value(depth + 1);
             for (const auto& kv : v.object)
                 if (kv.first == key) fail("the duplicate key \"" + key + "\"");
-            v.object.emplace_back(std::move(key), std::move(item));
+            v.object.push_back(Member{std::move(key), std::move(item)});
             if (eat('}')) break;
             expect(',');
         }
