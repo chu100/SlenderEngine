@@ -33,6 +33,14 @@ struct G4TierSlot {
     const uint8_t* dev_mapped = nullptr; // device-mapped pointer of the pinned copy (cold) or null
 };
 
+/// Cold expert candidate observed during decode/verify for asynchronous overlapped SLRU promotion (ADAPT_FETCH=2).
+struct G4ColdCand {
+    int32_t layer = 0;
+    int32_t expert = 0;
+    uint32_t hits = 0;
+    uint32_t max_nt = 1;
+};
+
 /// The counters a run reports: the wire bytes are the tier's whole result.
 struct G4TierStats {
     long long picks = 0;      // expert picks (8 a layer a position)
@@ -132,6 +140,17 @@ public:
     /// and sync `copy_stream`.  If `out_window_cold` is non-null, writes the total cold picks observed in this window.
     int maybe_promote(void* compute_stream, void* copy_stream, int max_promotions = 16,
                       long long* out_window_cold = nullptr);
+    /// ADAPT_FETCH=2: Non-blocking poll/commit of completed async `copy_stream` SLRU promotions.
+    /// Precondition: `compute_stream` is idle (between steps) so `h_is_cold_pin_` and `d_is_cold_` stay race-free.
+    int adapt_poll_commit(void* compute_stream, bool force_sync = false);
+    /// ADAPT_FETCH=2: Evict LRU/free SLRU slots and launch async H2D DMAs on `copy_stream` for the highest-priority
+    /// (high-`nt` / hot) cold candidates so PCIe DMA overlaps with GPU hits + CPU GeGLU misses on the next step.
+    /// Precondition: `compute_stream` is idle (between steps).
+    int adapt_start_fetch(void* compute_stream, void* copy_stream, const std::vector<G4ColdCand>& cands,
+                          int max_fetch = 4);
+    bool adapt_inflight() const { return adapt_inflight_; }
+    long long adapt_fetches() const { return adapt_fetches_; }
+    long long adapt_commits() const { return adapt_commits_; }
     /// Zeroes `d_cold_hits_` asynchronously on `stream` (e.g. on `g4_reset`).
     void reset_cold_hits(void* stream = nullptr);
 
@@ -157,10 +176,12 @@ public:
     std::string line() const;
 
 private:
+    enum class SlruState : uint8_t { Free = 0, Active = 1, Inflight = 2 };
     struct SlruEntry {
         int32_t layer = -1;
         int32_t expert = -1;
         uint64_t last_used_tick = 0;
+        SlruState state = SlruState::Free;
     };
     void free_all();
     bool on_ = false;
@@ -185,6 +206,11 @@ private:
     uint64_t slru_tick_ = 0;
     long long slru_promotions_ = 0;
     std::vector<SlruEntry> slru_table_;
+    void* ev_adapt_done_ = nullptr;
+    bool adapt_inflight_ = false;
+    std::vector<int> adapt_inflight_slots_;
+    long long adapt_fetches_ = 0;
+    long long adapt_commits_ = 0;
     uint8_t* stage_ = nullptr;
     size_t stage_bytes_ = 0;
     size_t stage_stride_ = 0;

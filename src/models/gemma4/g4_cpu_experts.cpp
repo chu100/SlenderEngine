@@ -77,7 +77,15 @@ struct G4CpuExperts::Impl {
     // Server thread scratch (pre-allocated once, zero allocation on hot path)
     uint8_t* acts = nullptr;   // [max_t][kNativeActBytes]
     std::vector<cpu::ExpertJobMulti> jobs;
+    std::vector<int> job_exp;
     std::vector<int> job_of;
+
+    // ADAPT_FETCH=2: lightweight host-observed cold miss & token-multiplicity tracker (zero D2H copy)
+    std::vector<uint32_t> cold_hits;
+    std::vector<uint8_t> cold_max_nt;
+    std::vector<uint32_t> dirty_slots;
+    long long window_cold_picks = 0;
+    std::mutex cand_mu;
 
     // Server thread lifecycle
     std::thread server;
@@ -137,6 +145,7 @@ struct G4CpuExperts::Impl {
                 j = nj++;
                 jobs[(size_t) j] = cpu::ExpertJobMulti{};
                 jobs[(size_t) j].blob = hb;
+                job_exp[(size_t) j] = e;
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
             job.nact[job.nt] = acts + (size_t) tok * cpu::kNativeActBytes;
@@ -154,6 +163,22 @@ struct G4CpuExperts::Impl {
             }
         }
         pool->run_split_multi_native(f, jobs.data(), nj);
+
+        {
+            std::lock_guard<std::mutex> lk(cand_mu);
+            const size_t base = (size_t) layer * (size_t) n_expert;
+            for (int j = 0; j < nj; ++j) {
+                const int e = job_exp[(size_t) j];
+                const uint32_t nt = (uint32_t) jobs[(size_t) j].nt;
+                const size_t idx = base + (size_t) e;
+                if (cold_hits[idx] == 0u) dirty_slots.push_back((uint32_t) idx);
+                cold_hits[idx] += nt;
+                if (nt > (uint32_t) cold_max_nt[idx]) {
+                    cold_max_nt[idx] = (uint8_t) (nt > 255u ? 255u : nt);
+                }
+            }
+            window_cold_picks += (long long) npicks;
+        }
 
         const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
         stat_rings.fetch_add(1, std::memory_order_relaxed);
@@ -254,7 +279,12 @@ bool G4CpuExperts::init(const G4Tier& tier, int n_layers, int n_expert, int top_
 
     const int max_pairs = max_t * top_k;
     p.jobs.resize((size_t) max_pairs);
+    p.job_exp.assign((size_t) max_pairs, -1);
     p.job_of.assign((size_t) n_expert, -1);
+    const size_t n_slots = (size_t) n_layers * (size_t) n_expert;
+    p.cold_hits.assign(n_slots, 0u);
+    p.cold_max_nt.assign(n_slots, 0u);
+    p.dirty_slots.reserve(256);
     p.acts = static_cast<uint8_t*>(alloc_aligned64((size_t) max_t * cpu::kNativeActBytes));
 
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
@@ -310,6 +340,41 @@ G4CpuExpertStats G4CpuExperts::stats() const {
     s.cpu_ms = (double) impl_->stat_ns.load(std::memory_order_relaxed) / 1e6;
     s.workers = workers();
     return s;
+}
+
+long long G4CpuExperts::drain_cold_cands(std::vector<G4ColdCand>& out) {
+    out.clear();
+    Impl& p = *impl_;
+    std::lock_guard<std::mutex> lk(p.cand_mu);
+    out.reserve(p.dirty_slots.size());
+    for (uint32_t idx : p.dirty_slots) {
+        const uint32_t h = p.cold_hits[idx];
+        const uint32_t mnt = (uint32_t) p.cold_max_nt[idx];
+        p.cold_hits[idx] = 0u;
+        p.cold_max_nt[idx] = 0u;
+        if (h == 0u) continue;
+        G4ColdCand c;
+        c.layer = (int32_t) (idx / (uint32_t) p.n_expert);
+        c.expert = (int32_t) (idx % (uint32_t) p.n_expert);
+        c.hits = h;
+        c.max_nt = mnt > 0u ? mnt : 1u;
+        out.push_back(c);
+    }
+    p.dirty_slots.clear();
+    const long long picks = p.window_cold_picks;
+    p.window_cold_picks = 0;
+    return picks;
+}
+
+void G4CpuExperts::reset_cold_cands() {
+    Impl& p = *impl_;
+    std::lock_guard<std::mutex> lk(p.cand_mu);
+    for (uint32_t idx : p.dirty_slots) {
+        p.cold_hits[idx] = 0u;
+        p.cold_max_nt[idx] = 0u;
+    }
+    p.dirty_slots.clear();
+    p.window_cold_picks = 0;
 }
 
 }  // namespace strata::models::gemma4

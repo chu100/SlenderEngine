@@ -52,8 +52,10 @@ struct G4Opts {
     size_t bench_staging_bytes = (size_t) 32 << 20;   // the scratch a chunked prefill stages into (never the arena's tail)
     // ---- M6: Gemma 4 Assistant MTP drafter + lossless multi-token speculative decode
     std::string mtp_path;             // --mtp <path>: gemma4-assistant GGUF drafter (empty = disabled)
+    std::string mtp_q4;               // --mtp-q4 <all|proj|head|off>: empty = auto-ON on <=16 GiB GPUs (SLENDER_G4_MTP_Q4=0 opts out)
     int draft_n = 4;                  // --draft-n <K>: draft length per round, clamped to 1..7
     float draft_pmin = 0.25f;         // --draft-pmin <p>: confidence early-exit threshold
+    bool deterministic = false;       // --deterministic: disables async overlapped SLRU fetches (ADAPT_FETCH) for bit-exact repeatability
     // ---- V1: Adaptive On-Demand 0-MiB-at-rest Vision Encoder (mmproj-F16.gguf)
     std::string mmproj_path;          // --mmproj <path> (or auto-discovered mmproj-F16.gguf when --vision)
     bool vision_enabled = false;      // --vision / --mmproj / --image / --emb: enables PictureHooks & vision prefill

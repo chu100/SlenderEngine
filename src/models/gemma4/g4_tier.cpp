@@ -135,6 +135,12 @@ void G4Tier::free_all() {
     slru_free_count_ = 0;
     slru_borrowed_ = false;
     slru_table_.clear();
+    if (ev_adapt_done_) cudaEventDestroy((cudaEvent_t) ev_adapt_done_);
+    ev_adapt_done_ = nullptr;
+    adapt_inflight_ = false;
+    adapt_inflight_slots_.clear();
+    adapt_fetches_ = 0;
+    adapt_commits_ = 0;
     for (uint8_t* p : pinned_host_)
         if (p) cudaFreeHost(p);
     pinned_host_.clear();
@@ -237,11 +243,18 @@ bool G4Tier::open(int n_layers, int n_expert, int n_ff, const std::vector<int>& 
     if (slru_bytes_ > 0) {
         TCK(cudaMalloc((void**) &slru_arena_, slru_bytes_));
         TCK(cudaMemset(slru_arena_, 0, slru_bytes_));
+        cudaEvent_t ev = nullptr;
+        TCK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        ev_adapt_done_ = (void*) ev;
     }
     slru_table_.assign((size_t) slru_slots_, {});
     slru_free_count_ = slru_slots_;
     slru_tick_ = 0;
     slru_promotions_ = 0;
+    adapt_inflight_ = false;
+    adapt_inflight_slots_.clear();
+    adapt_fetches_ = 0;
+    adapt_commits_ = 0;
 
     // ---- the pinned cold set: every expert that is not in the static core, one copy, device-mapped
     pinned_host_.assign((size_t) n_layers, nullptr);
@@ -367,23 +380,26 @@ bool G4Tier::borrow_slru_arena(void*& ptr, size_t& bytes, void* compute_stream, 
     if (copy_stream && copy_stream != compute_stream) TCK(cudaStreamSynchronize((cudaStream_t) copy_stream));
 
     // Evict every active SLRU occupant back to its pinned cold home (static core slots stay untouched).
+    // Any in-flight async copies (never committed to slots_) are simply discarded now that copy_stream is synced.
     bool evicted_any = false;
     for (int s = 0; s < slru_slots_; ++s) {
         SlruEntry& ent = slru_table_[(size_t) s];
-        if (ent.layer < 0) continue;
-        const size_t ev_idx = (size_t) ent.layer * (size_t) n_expert_ + (size_t) ent.expert;
-        slots_[ev_idx].dev = nullptr;
-        if (h_slot_ptrs_pin_) h_slot_ptrs_pin_[ev_idx] = (uint64_t) slots_[ev_idx].dev_mapped;
-        if (h_is_cold_pin_) h_is_cold_pin_[ev_idx] = 1u;
-        expert_slru_slot_[ev_idx] = -1;
-        ++layer_cold_count_[(size_t) ent.layer];
-        ++total_cold_;
-        ent.layer = -1;
-        ent.expert = -1;
-        ent.last_used_tick = 0;
-        evicted_any = true;
+        if (ent.state == SlruState::Free) continue;
+        if (ent.state == SlruState::Active && ent.layer >= 0) {
+            const size_t ev_idx = (size_t) ent.layer * (size_t) n_expert_ + (size_t) ent.expert;
+            slots_[ev_idx].dev = nullptr;
+            if (h_slot_ptrs_pin_) h_slot_ptrs_pin_[ev_idx] = (uint64_t) slots_[ev_idx].dev_mapped;
+            if (h_is_cold_pin_) h_is_cold_pin_[ev_idx] = 1u;
+            expert_slru_slot_[ev_idx] = -1;
+            ++layer_cold_count_[(size_t) ent.layer];
+            ++total_cold_;
+            evicted_any = true;
+        }
+        ent = {};
     }
     slru_free_count_ = slru_slots_;
+    adapt_inflight_ = false;
+    adapt_inflight_slots_.clear();
 
     // Sync updated device pointer/cold tables BEFORE prefill or subsequent decode graphs execute.
     if (evicted_any) {
@@ -426,6 +442,9 @@ int G4Tier::maybe_promote(void* compute_stream, void* copy_stream, int max_promo
     TCK(cudaMemcpyAsync(h_cold_hits_pin_, d_cold_hits_, n_slots * sizeof(uint32_t), cudaMemcpyDeviceToHost, cs));
     TCK(cudaMemsetAsync(d_cold_hits_, 0, n_slots * sizeof(uint32_t), cs));
     TCK(cudaStreamSynchronize(cs));
+    if (adapt_inflight_) {
+        adapt_poll_commit(compute_stream, /*force_sync=*/true);
+    }
 
     long long total_window_cold = 0;
     struct Cand {
@@ -463,11 +482,11 @@ int G4Tier::maybe_promote(void* compute_stream, void* copy_stream, int max_promo
         const uint32_t min_hits = (slru_free_count_ > 0) ? 1u : 3u;
         if (c.hits < min_hits) break;
 
-        // Pick a free slot if any exist, otherwise evict the oldest (LRU) slot.
+        // Pick a free slot if any exist, otherwise evict the oldest (LRU) active slot.
         int victim = -1;
         if (slru_free_count_ > 0) {
             for (int s = 0; s < slru_slots_; ++s) {
-                if (slru_table_[(size_t) s].layer < 0) {
+                if (slru_table_[(size_t) s].state == SlruState::Free) {
                     victim = s;
                     break;
                 }
@@ -475,7 +494,8 @@ int G4Tier::maybe_promote(void* compute_stream, void* copy_stream, int max_promo
         } else {
             uint64_t oldest = UINT64_MAX;
             for (int s = 0; s < slru_slots_; ++s) {
-                if (slru_table_[(size_t) s].last_used_tick < oldest) {
+                if (slru_table_[(size_t) s].state == SlruState::Active &&
+                    slru_table_[(size_t) s].last_used_tick < oldest) {
                     oldest = slru_table_[(size_t) s].last_used_tick;
                     victim = s;
                 }
@@ -484,7 +504,7 @@ int G4Tier::maybe_promote(void* compute_stream, void* copy_stream, int max_promo
         if (victim < 0) break;
 
         SlruEntry& ent = slru_table_[(size_t) victim];
-        if (ent.layer >= 0) {
+        if (ent.state == SlruState::Active && ent.layer >= 0) {
             // Evict previous occupant back to its pinned dev_mapped address.
             const size_t ev_idx = (size_t) ent.layer * (size_t) n_expert_ + (size_t) ent.expert;
             slots_[ev_idx].dev = nullptr;
@@ -504,6 +524,7 @@ int G4Tier::maybe_promote(void* compute_stream, void* copy_stream, int max_promo
         ent.layer = c.layer;
         ent.expert = c.expert;
         ent.last_used_tick = slru_tick_;
+        ent.state = SlruState::Active;
         expert_slru_slot_[idx] = victim;
         slots_[idx].dev = slot_dev;
         h_slot_ptrs_pin_[idx] = (uint64_t) slot_dev;
@@ -521,6 +542,147 @@ int G4Tier::maybe_promote(void* compute_stream, void* copy_stream, int max_promo
         TCK(cudaStreamSynchronize(cp));
     }
     return promoted;
+}
+
+int G4Tier::adapt_poll_commit(void* compute_stream, bool force_sync) {
+    if (!adapt_inflight_ || !ev_adapt_done_ || !on_ || slru_borrowed_) return 0;
+    const cudaEvent_t ev = (cudaEvent_t) ev_adapt_done_;
+    if (force_sync) {
+        TCK(cudaEventSynchronize(ev));
+    } else {
+        const cudaError_t q = cudaEventQuery(ev);
+        if (q == cudaErrorNotReady) return 0;
+        TCK(q);
+    }
+
+    const cudaStream_t cs = (cudaStream_t) compute_stream;
+    ++slru_tick_;
+    int committed = 0;
+    for (int s : adapt_inflight_slots_) {
+        if (s < 0 || s >= slru_slots_) continue;
+        SlruEntry& ent = slru_table_[(size_t) s];
+        if (ent.state != SlruState::Inflight || ent.layer < 0 || ent.expert < 0) continue;
+        const size_t idx = (size_t) ent.layer * (size_t) n_expert_ + (size_t) ent.expert;
+        uint8_t* slot_dev = slru_arena_ + (size_t) s * stage_stride_;
+        ent.state = SlruState::Active;
+        ent.last_used_tick = slru_tick_;
+        expert_slru_slot_[idx] = s;
+        slots_[idx].dev = slot_dev;
+        h_slot_ptrs_pin_[idx] = (uint64_t) slot_dev;
+        h_is_cold_pin_[idx] = 0u;
+        --layer_cold_count_[(size_t) ent.layer];
+        --total_cold_;
+        TCK(cudaMemcpyAsync(d_slot_ptrs_ + idx, h_slot_ptrs_pin_ + idx, sizeof(uint64_t),
+                            cudaMemcpyHostToDevice, cs));
+        TCK(cudaMemcpyAsync(d_is_cold_ + idx, h_is_cold_pin_ + idx, sizeof(uint8_t),
+                            cudaMemcpyHostToDevice, cs));
+        ++slru_promotions_;
+        ++adapt_commits_;
+        ++committed;
+    }
+    adapt_inflight_slots_.clear();
+    adapt_inflight_ = false;
+    return committed;
+}
+
+int G4Tier::adapt_start_fetch(void* compute_stream, void* copy_stream, const std::vector<G4ColdCand>& cands,
+                              int max_fetch) {
+    if (slru_borrowed_ || !on_ || slru_slots_ <= 0 || max_fetch <= 0 || adapt_inflight_ || cands.empty() ||
+        !ev_adapt_done_) {
+        return 0;
+    }
+    auto score_of = [](const G4ColdCand& c) -> uint64_t {
+        const uint64_t nt_boost = (c.max_nt >= 2u) ? ((uint64_t) c.max_nt * 2u) : 1u;
+        return (uint64_t) c.hits * nt_boost;
+    };
+    std::vector<G4ColdCand> ranked = cands;
+    std::sort(ranked.begin(), ranked.end(), [&](const G4ColdCand& a, const G4ColdCand& b) {
+        const uint64_t sa = score_of(a);
+        const uint64_t sb = score_of(b);
+        if (sa != sb) return sa > sb;
+        if (a.max_nt != b.max_nt) return a.max_nt > b.max_nt;
+        if (a.hits != b.hits) return a.hits > b.hits;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    });
+
+    const cudaStream_t cs = (cudaStream_t) compute_stream;
+    const cudaStream_t cp = copy_stream ? (cudaStream_t) copy_stream : cs;
+    int launched = 0;
+
+    for (const G4ColdCand& c : ranked) {
+        if (launched >= max_fetch) break;
+        if (c.layer < 0 || c.layer >= n_layers_ || c.expert < 0 || c.expert >= n_expert_ || c.hits == 0u) continue;
+        const size_t idx = (size_t) c.layer * (size_t) n_expert_ + (size_t) c.expert;
+        if (is_core_[idx] || expert_slru_slot_[idx] >= 0 || !slots_[idx].host) continue;
+
+        bool dup = false;
+        for (int s : adapt_inflight_slots_) {
+            const SlruEntry& e = slru_table_[(size_t) s];
+            if (e.layer == c.layer && e.expert == c.expert) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
+        const uint64_t min_score = (slru_free_count_ > 0) ? 1ull : 3ull;
+        if (score_of(c) < min_score) break;
+
+        int victim = -1;
+        if (slru_free_count_ > 0) {
+            for (int s = 0; s < slru_slots_; ++s) {
+                if (slru_table_[(size_t) s].state == SlruState::Free) {
+                    victim = s;
+                    break;
+                }
+            }
+        } else {
+            uint64_t oldest = UINT64_MAX;
+            for (int s = 0; s < slru_slots_; ++s) {
+                const SlruEntry& e = slru_table_[(size_t) s];
+                if (e.state == SlruState::Active && e.last_used_tick < slru_tick_ && e.last_used_tick < oldest) {
+                    oldest = e.last_used_tick;
+                    victim = s;
+                }
+            }
+        }
+        if (victim < 0) break;
+
+        SlruEntry& ent = slru_table_[(size_t) victim];
+        if (ent.state == SlruState::Active && ent.layer >= 0) {
+            const size_t ev_idx = (size_t) ent.layer * (size_t) n_expert_ + (size_t) ent.expert;
+            slots_[ev_idx].dev = nullptr;
+            h_slot_ptrs_pin_[ev_idx] = (uint64_t) slots_[ev_idx].dev_mapped;
+            h_is_cold_pin_[ev_idx] = 1u;
+            expert_slru_slot_[ev_idx] = -1;
+            ++layer_cold_count_[(size_t) ent.layer];
+            ++total_cold_;
+            TCK(cudaMemcpyAsync(d_slot_ptrs_ + ev_idx, h_slot_ptrs_pin_ + ev_idx, sizeof(uint64_t),
+                                cudaMemcpyHostToDevice, cs));
+            TCK(cudaMemcpyAsync(d_is_cold_ + ev_idx, h_is_cold_pin_ + ev_idx, sizeof(uint8_t),
+                                cudaMemcpyHostToDevice, cs));
+        } else {
+            --slru_free_count_;
+        }
+
+        ent.layer = c.layer;
+        ent.expert = c.expert;
+        ent.last_used_tick = slru_tick_;
+        ent.state = SlruState::Inflight;
+
+        uint8_t* slot_dev = slru_arena_ + (size_t) victim * stage_stride_;
+        TCK(cudaMemcpyAsync(slot_dev, slots_[idx].host, blob_[(size_t) c.layer], cudaMemcpyHostToDevice, cp));
+        adapt_inflight_slots_.push_back(victim);
+        ++launched;
+        ++adapt_fetches_;
+    }
+
+    if (launched > 0) {
+        TCK(cudaEventRecord((cudaEvent_t) ev_adapt_done_, cp));
+        adapt_inflight_ = true;
+    }
+    return launched;
 }
 
 G4TierStats G4Tier::combined_stats(void* stream) const {

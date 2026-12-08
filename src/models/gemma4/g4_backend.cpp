@@ -63,8 +63,10 @@ struct Cli {
     bool graph = true;               // M2: capture full decode step into bucketed CUDA Graphs
     bool batch_prefill = true;       // M5: chunked batched prefill
     std::string mtp_path;            // M6: --mtp <path> Gemma 4 Assistant drafter GGUF
+    std::string mtp_q4;              // --mtp-q4 <all|proj|head|off>: empty = auto-ON on <=16 GiB GPUs
     int draft_n = 4;                 // M6: --draft-n <K> (clamped 1..7)
     float draft_pmin = 0.25f;        // M6: --draft-pmin <p> confidence threshold
+    bool deterministic = false;      // --deterministic: disables async overlapped SLRU fetches (ADAPT_FETCH)
     // ---- V1: Adaptive On-Demand 0-MiB-at-rest Vision
     std::string mmproj_path;         // --mmproj <path> or --vision <path> (auto-discovered beside model if --vision/--image)
     bool vision = false;             // --vision / --mmproj / --image / --emb
@@ -188,6 +190,16 @@ Cli parse(int argc, char** argv) {
             c.batch_prefill = true;
         } else if (a == "--no-batch-prefill") {
             c.batch_prefill = false;
+        } else if (a == "--mtp-q4") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                c.mtp_q4 = argv[++i];
+            } else {
+                c.mtp_q4 = "all";
+            }
+        } else if (a == "--no-mtp-q4") {
+            c.mtp_q4 = "off";
+        } else if (a == "--deterministic") {
+            c.deterministic = true;
         } else if (a == "--mmproj" && i + 1 < argc) {
             c.mmproj_path = argv[++i];
             c.vision = true;
@@ -566,8 +578,10 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
     o.graph = c.graph;
     o.batch_prefill = c.batch_prefill;
     o.mtp_path = c.mtp_path;
+    o.mtp_q4 = c.mtp_q4;
     o.draft_n = c.draft_n;
     o.draft_pmin = c.draft_pmin;
+    o.deterministic = c.deterministic;
     o.mmproj_path = c.mmproj_path;
     o.vision_enabled = c.vision;
     o.vision_budget = c.vision_budget;

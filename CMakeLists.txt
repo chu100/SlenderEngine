@@ -1154,6 +1154,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(g4_host_cap_test tests/models/g4_host_cap_test.cpp src/models/gemma4/g4_profile.cpp)
   target_include_directories(g4_host_cap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   add_test(NAME g4_host_cap_test COMMAND g4_host_cap_test)
+  # GPU unit parity & microbench suite for the Gemma 4 26B-A4B Speed Pack (NQ=4 global attn, Q4_0 MTP, ADAPT_FETCH=2).
+  add_executable(g4_speedpack_parity tests/models/g4_speedpack_parity.cpp)
+  target_include_directories(g4_speedpack_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+                                                         ${_strata_gpu_include_directories})
+  target_link_libraries(g4_speedpack_parity PRIVATE strata_gemma4 strata_warnings ${_strata_gpu_runtime_target})
+  strata_utf8_manifest(g4_speedpack_parity)
+  add_test(NAME g4_speedpack_parity COMMAND g4_speedpack_parity)
   endif()  # NOT STRATA_ENABLE_HIP (gemma4 tools and tests)
   endif()  # gemma4
   # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/models/qwen36/, a

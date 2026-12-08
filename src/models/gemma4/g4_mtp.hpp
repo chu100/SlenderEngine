@@ -29,6 +29,14 @@ struct G4MtpDraftOut {
     int     n_draft = 0;
 };
 
+enum class G4MtpQ4Mode : int {
+    Auto = -1,
+    Off = 0,
+    All = 1,
+    Proj = 2,
+    Head = 3,
+};
+
 class G4MtpDrafter {
 public:
     G4MtpDrafter();
@@ -37,7 +45,8 @@ public:
     G4MtpDrafter& operator=(const G4MtpDrafter&) = delete;
 
     /// Load a `gemma4-assistant` GGUF into VRAM and validate compatibility with target `(target_N, target_vocab)`.
-    bool load(const std::string& path, int target_N, int target_vocab, std::string& err);
+    bool load(const std::string& path, int target_N, int target_vocab, std::string& err,
+              G4MtpQ4Mode q4_mode = G4MtpQ4Mode::Auto);
 
     /// Run `n_steps` (1..8, up to 16) draft steps starting from `first_tok` at `pos` (where target KV holds `[0..pos-1]`),
     /// reading target's `target_embd` (for `E`-wide embedding lookup), `target_tap` (target's post-output_norm hidden
@@ -52,11 +61,19 @@ public:
                float softcap, G4MtpDraftOut& out, void* stream);
 
     size_t vram_bytes() const;
+    size_t q4_saved_bytes() const;
+    bool q4_active() const;
     int max_draft() const;
 
 private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
+
+/// Host Q4_0 quantizer/dequantizer (GGML block_q4_0: 18 B per 32 weights) and GPU Q4_0 MTP GEMV entry points.
+void g4_mtp_quantize_q4_0(const float* src, uint8_t* dst, int n_in, int n_out);
+void g4_mtp_dequantize_q4_0(const uint8_t* src, float* dst, int n_in, int n_out);
+void g4_mtp_gemv_q4_0(const uint8_t* w0, const uint8_t* w1, size_t row_bytes, const float* x,
+                      float* y0, float* y1, int n_in, int n_out, bool pair, bool fuse_geglu, void* stream);
 
 }  // namespace strata::models::gemma4

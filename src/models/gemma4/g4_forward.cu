@@ -418,15 +418,21 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
     if (!state) return false;
     std::unique_ptr<G4State, void (*)(G4State*)> state_guard(state, &delete_state);
 
-    // M6: Load G4MtpDrafter (~428.6 MiB) BEFORE cudaMemGetInfo / G4Tier::open so G4Tier accounts for its VRAM
-    // and cudaMemGetInfo() strictly keeps >= reserve_bytes (1,024 MiB) free on both 12 GB and 16 GB cards.
+    // M6: Load G4MtpDrafter (~428.6 MiB Q8_0, or ~215 MiB with Q4_0 auto-ON on <=16 GiB) BEFORE cudaMemGetInfo /
+    // G4Tier::open so G4Tier accounts for its exact VRAM (saving ~213 MiB = +66 extra VRAM expert slots on 12 GB!).
     if (!o.mtp_path.empty()) {
+        G4MtpQ4Mode q4m = G4MtpQ4Mode::Auto;
+        if (o.mtp_q4 == "all" || o.mtp_q4 == "1") q4m = G4MtpQ4Mode::All;
+        else if (o.mtp_q4 == "proj") q4m = G4MtpQ4Mode::Proj;
+        else if (o.mtp_q4 == "head") q4m = G4MtpQ4Mode::Head;
+        else if (o.mtp_q4 == "off" || o.mtp_q4 == "none" || o.mtp_q4 == "0") q4m = G4MtpQ4Mode::Off;
         auto drafter = std::make_unique<G4MtpDrafter>();
-        if (!drafter->load(o.mtp_path, N, n_vocab, err)) {
+        if (!drafter->load(o.mtp_path, N, n_vocab, err, q4m)) {
             return false;
         }
-        std::fprintf(stderr, "slenderengine: mtp drafter loaded from %s (%.1f MiB VRAM, draft_n=%d, pmin=%.2f)\n",
+        std::fprintf(stderr, "slenderengine: mtp drafter loaded from %s (%.1f MiB VRAM%s, draft_n=%d, pmin=%.2f)\n",
                      o.mtp_path.c_str(), (double) drafter->vram_bytes() / (1 << 20),
+                     drafter->q4_active() ? ", Q4_0" : "",
                      std::clamp(o.draft_n, 1, 7), o.draft_pmin);
         mtp = std::move(drafter);
     }
@@ -697,6 +703,17 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
                 std::fprintf(stderr, "slenderengine: cpu cold experts enabled via GPU doorbell (%s; STRATA_G4_CPU_MOE=0 opts out)\n",
                              ce->placement_line().c_str());
                 cpu_experts = std::move(ce);
+                if (tier->slru_slots() > 0) {
+                    const char* af_env = std::getenv("SLENDER_G4_ADAPT_FETCH");
+                    if (!af_env || af_env[0] == '\0') af_env = std::getenv("STRATA_G4_ADAPT_FETCH");
+                    const bool af_on = !o.deterministic && !(af_env && af_env[0] == '0' && af_env[1] == '\0');
+                    if (af_on) {
+                        std::fprintf(stderr,
+                                     "slenderengine: g4 3-way decode overlap active (ADAPT_FETCH=2: copy_stream SLRU "
+                                     "fetches overlapped with GPU hits + CPU GeGLU misses; SLENDER_G4_ADAPT_FETCH=0 or "
+                                     "--deterministic opts out)\n");
+                    }
+                }
             } else {
                 std::fprintf(stderr, "slenderengine: cpu cold experts unavailable (%s); using PCIe DMA staging fallback\n",
                              ce_err.c_str());
@@ -804,6 +821,12 @@ struct G4State {
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t ev_router_done = nullptr;
     cudaEvent_t ev_dma_done = nullptr;
+    cudaEvent_t ev_step_done = nullptr;
+    bool step_ev_recorded = false;
+    bool deterministic = false;
+    int adapt_fetch_mode = 0;            // ADAPT_FETCH=2: 3-way overlapped copy_stream SLRU fetch (0 when --deterministic or opt-out)
+    int adapt_window_steps = 0;
+    std::vector<G4ColdCand> adapt_cands;
     int32_t* h_ids_pin = nullptr;        // pinned router pick readback (verify_cap * kMaxTopK * 4 B)
     uint64_t* h_eptr_pin = nullptr;      // pinned expert pointer table (verify_cap * kMaxTopK * 8 B)
     double rolling_rho = 1.0;            // M4 rolling hit-rate tracker (Fast Path A >= 0.94 vs Fast Path B < 0.94)
@@ -925,6 +948,7 @@ G4State::~G4State() {
     gpu::bp422_scratch_free(bp_scratch);
     if (ev_router_done) cudaEventDestroy(ev_router_done);
     if (ev_dma_done) cudaEventDestroy(ev_dma_done);
+    if (ev_step_done) cudaEventDestroy(ev_step_done);
     if (copy_stream) cudaStreamDestroy(copy_stream);
     if (stream) cudaStreamDestroy(stream);
     if (d_tap) cudaFree(d_tap);
@@ -981,6 +1005,18 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     batch_prefill = o.batch_prefill;
     capture_layers = o.capture_layers;
     reserve_bytes = o.reserve_bytes;
+    deterministic = o.deterministic;
+    {
+        const char* af_env = std::getenv("SLENDER_G4_ADAPT_FETCH");
+        if (!af_env || af_env[0] == '\0') af_env = std::getenv("STRATA_G4_ADAPT_FETCH");
+        if (deterministic) {
+            adapt_fetch_mode = 0;
+        } else if (af_env && af_env[0] != '\0') {
+            adapt_fetch_mode = std::atoi(af_env);
+        } else {
+            adapt_fetch_mode = 2;
+        }
+    }
     verify_cap = !o.mtp_path.empty() ? gpu::kMaxVerify : 1;
     draft_n = std::clamp(o.draft_n, 1, gpu::kMaxVerify - 1);
     draft_pmin = o.draft_pmin;
@@ -995,6 +1031,7 @@ bool G4State::init(const G4Model& model, const G4Opts& o, std::string& err) {
     G4CK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
     G4CK(cudaEventCreateWithFlags(&ev_router_done, cudaEventDisableTiming));
     G4CK(cudaEventCreateWithFlags(&ev_dma_done, cudaEventDisableTiming));
+    G4CK(cudaEventCreateWithFlags(&ev_step_done, cudaEventDisableTiming));
     G4CK(cudaHostAlloc(&h_ids_pin, Tcap * (size_t) kMaxTopK * sizeof(int32_t), cudaHostAllocDefault));
     G4CK(cudaHostAlloc(&h_eptr_pin, Tcap * (size_t) kMaxTopK * sizeof(uint64_t), cudaHostAllocDefault));
     G4CK(cudaHostAlloc(&h_args, (size_t) kArgsRing * sizeof(G4StepArgs), cudaHostAllocDefault));
@@ -1492,6 +1529,34 @@ void G4State::forward(int tok) {
         slot->pad1 = 0;
         const bool fast_path_a =
             (mm.cpu_experts != nullptr) || (mm.tier->plan().cold == 0) || (rolling_rho >= 0.94);
+        const bool use_adapt_fetch =
+            (adapt_fetch_mode > 0) && fast_path_a && (mm.cpu_experts != nullptr) && (mm.tier->slru_slots() > 0) &&
+            (mm.tier->plan().cold > 0);
+        if (use_adapt_fetch) {
+            // Non-blocking 3-way overlap tick when previous step on `stream` has finished (always true after argmax):
+            // commit any completed copy_stream SLRU DMA, then launch next hot cold fetches on copy_stream so PCIe DMA
+            // overlaps with GPU hits + CPU GeGLU misses during this forward step with zero blocking sync!
+            const bool stream_idle = !step_ev_recorded || (cudaEventQuery(ev_step_done) == cudaSuccess);
+            if (stream_idle) {
+                mm.tier->adapt_poll_commit(stream, /*force_sync=*/false);
+                if (!mm.tier->adapt_inflight()) {
+                    const long long wc = mm.cpu_experts->drain_cold_cands(adapt_cands);
+                    if (adapt_window_steps > 0) {
+                        const long long wp = (long long) adapt_window_steps * (long long) mm.n_layers * (long long) K;
+                        if (wp > 0) {
+                            const double wrho = (std::max)(0.0, 1.0 - (double) wc / (double) wp);
+                            rolling_rho = has_rho_sample ? (0.4 * rolling_rho + 0.6 * wrho) : wrho;
+                            has_rho_sample = true;
+                        }
+                        adapt_window_steps = 0;
+                    }
+                    if (!adapt_cands.empty()) {
+                        const bool filling = mm.tier->slru_used() < mm.tier->slru_slots();
+                        mm.tier->adapt_start_fetch(stream, copy_stream, adapt_cands, filling ? 4 : 2);
+                    }
+                }
+            }
+        }
         if (fast_path_a) {
             if (mm.cpu_experts != nullptr) mm.cpu_experts->wake();
             if (use_graph_opt) {
@@ -1525,7 +1590,11 @@ void G4State::forward(int tok) {
             forward_overlapped_body(pos + 1);
         }
         logits_full_mask = mm.bp_head.active() ? 0u : 1u;
-        if (mm.tier->plan().cold > 0) {
+        if (use_adapt_fetch) {
+            ++adapt_window_steps;
+            G4CK(cudaEventRecord(ev_step_done, stream));
+            step_ev_recorded = true;
+        } else if (mm.tier->plan().cold > 0) {
             ++steps_since_promote;
             const bool slru_filling = mm.tier->slru_used() < mm.tier->slru_slots();
             const int period = slru_filling ? kPromoteFillPeriod : kPromotePeriod;
@@ -2295,6 +2364,35 @@ int G4State::spec_step(int cur_tok, int32_t* out_toks, int max_out, int* out_n_d
         return fallback_single();
     }
 
+    // ADAPT_FETCH=2: Before MTP draft + batched verify, commit any completed copy_stream SLRU DMAs and launch next
+    // high-`nt` / hot cold expert fetches on copy_stream so PCIe DMA overlaps with MTP draft + GPU hits + CPU GeGLU!
+    const bool use_adapt_fetch =
+        (adapt_fetch_mode > 0) && (mm.cpu_experts != nullptr) && (mm.tier->slru_slots() > 0) &&
+        (mm.tier->plan().cold > 0);
+    if (use_adapt_fetch) {
+        const bool stream_idle = !step_ev_recorded || (cudaEventQuery(ev_step_done) == cudaSuccess);
+        if (stream_idle) {
+            mm.tier->adapt_poll_commit(stream, /*force_sync=*/false);
+            if (!mm.tier->adapt_inflight()) {
+                const long long wc = mm.cpu_experts->drain_cold_cands(adapt_cands);
+                if (adapt_window_steps > 0) {
+                    const long long wp =
+                        (long long) adapt_window_steps * (long long) mm.n_layers * (long long) mm.top_k;
+                    if (wp > 0) {
+                        const double wrho = (std::max)(0.0, 1.0 - (double) wc / (double) wp);
+                        rolling_rho = has_rho_sample ? (0.4 * rolling_rho + 0.6 * wrho) : wrho;
+                        has_rho_sample = true;
+                    }
+                    adapt_window_steps = 0;
+                }
+                if (!adapt_cands.empty()) {
+                    const bool filling = mm.tier->slru_used() < mm.tier->slru_slots();
+                    mm.tier->adapt_start_fetch(stream, copy_stream, adapt_cands, filling ? 4 : 2);
+                }
+            }
+        }
+    }
+
     // Step 1: Run Gemma 4 Assistant MTP drafter for K tokens at anchor `pos`
     G4MtpDraftOut draft_out{};
     mm.mtp->draft(cur_tok, pos, K, mm.embd, d_tap,
@@ -2405,7 +2503,11 @@ int G4State::spec_step(int cur_tok, int32_t* out_toks, int max_out, int* out_n_d
     spec_drafted += (long long) K_use;
     spec_accepted += (long long) n_acc;
 
-    if (mm.tier->plan().cold > 0) {
+    if (use_adapt_fetch) {
+        adapt_window_steps += T;
+        G4CK(cudaEventRecord(ev_step_done, stream));
+        step_ev_recorded = true;
+    } else if (mm.tier->plan().cold > 0) {
         steps_since_promote += T;
         const bool slru_filling = mm.tier->slru_used() < mm.tier->slru_slots();
         const int period = slru_filling ? kPromoteFillPeriod : kPromotePeriod;
@@ -2856,12 +2958,21 @@ int64_t g4_position(const G4Engine* e) { return e->state->pos; }
 void g4_reset(G4Engine* e) {
     e->state->pos = 0;
     e->state->steps_since_promote = 0;
+    e->state->adapt_window_steps = 0;
+    e->state->step_ev_recorded = false;
     e->state->last_verify_row = 0;
     e->state->history.clear();
     e->state->spec_rounds = 0;
     e->state->spec_drafted = 0;
     e->state->spec_accepted = 0;
-    if (e->model.tier) e->model.tier->reset_cold_hits(e->state->last_on_stream ? e->state->stream : nullptr);
+    if (e->model.cpu_experts) e->model.cpu_experts->reset_cold_cands();
+    if (e->model.tier) {
+        if (e->model.tier->adapt_inflight()) {
+            if (e->state->stream) cudaStreamSynchronize(e->state->stream);
+            e->model.tier->adapt_poll_commit(e->state->stream, /*force_sync=*/true);
+        }
+        e->model.tier->reset_cold_hits(e->state->last_on_stream ? e->state->stream : nullptr);
+    }
 }
 const float* g4_logits(const G4Engine* e) { return e->state->logits; }
 

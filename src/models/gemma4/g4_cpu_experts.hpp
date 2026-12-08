@@ -19,6 +19,7 @@
 namespace strata::models::gemma4 {
 
 class G4Tier;
+struct G4ColdCand;
 
 /// Cache-line-separated mapped doorbell between GPU stream and host CPU ExpertPool thread.
 struct alignas(64) G4MoeBell {
@@ -65,6 +66,10 @@ public:
     int workers() const;
     std::string placement_line() const;
     G4CpuExpertStats stats() const;
+    /// ADAPT_FETCH=2: Drains host-observed cold expert misses (`hits`, `max_nt`) since the last call
+    /// and returns total cold picks observed in that window (zero D2H copy / zero GPU sync).
+    long long drain_cold_cands(std::vector<G4ColdCand>& out);
+    void reset_cold_cands();
 
 private:
     struct Impl;

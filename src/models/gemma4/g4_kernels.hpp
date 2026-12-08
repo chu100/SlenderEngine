@@ -27,7 +27,7 @@ struct W {
 };
 
 /// GGML type ids this module reads (the same names g4ref uses), plus in-place 4+2+2 bit-plane Q8_0 (T_Q8_0_BP422).
-enum : int { T_F32 = 0, T_F16 = 1, T_Q5_1 = 7, T_Q8_0 = 8, T_Q4_K = 12, T_Q6_K = 14, T_BF16 = 30, T_Q8_0_BP422 = 108 };
+enum : int { T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q5_1 = 7, T_Q8_0 = 8, T_Q4_K = 12, T_Q6_K = 14, T_BF16 = 30, T_Q8_0_BP422 = 108 };
 
 // ---- g4_glue.cu ---------------------------------------------------------------------------------------------------
 void rms(const float* x, const float* w, float* y, int n, int groups = 1, float eps = kRmsEps);

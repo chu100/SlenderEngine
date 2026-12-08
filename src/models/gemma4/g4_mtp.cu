@@ -24,6 +24,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -73,6 +74,206 @@ inline void mtp_trim_pages(const uint8_t* p, size_t n) {
     (void) p;
     (void) n;
 #endif
+}
+
+// ---- Host IEEE-754 FP16 <-> FP32 + GGML Q4_0 quantizer/dequantizer (self-contained, zero external deps) ------------
+
+inline float f16_to_f32_host(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h >> 15) << 31;
+    uint32_t exp = (uint32_t) ((h >> 10) & 0x1Fu);
+    uint32_t mant = (uint32_t) (h & 0x3FFu);
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            exp = 127u - 14u;
+            while ((mant & 0x400u) == 0u) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x3FFu;
+            bits = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
+inline uint16_t f32_to_f16_host(float f) {
+    uint32_t x = 0u;
+    std::memcpy(&x, &f, sizeof(float));
+    const uint16_t sign = (uint16_t) ((x >> 16) & 0x8000u);
+    const uint32_t exp = (x >> 23) & 0xFFu;
+    const uint32_t mant = x & 0x7FFFFFu;
+    if (exp == 0xFFu) {
+        if (mant != 0u) return (uint16_t) (sign | 0x7E00u | (uint16_t) (mant >> 13));
+        return (uint16_t) (sign | 0x7C00u);
+    }
+    const int e = (int) exp - 127 + 15;
+    if (e >= 31) return (uint16_t) (sign | 0x7C00u);
+    if (e <= 0) {
+        if (e < -10) return sign;
+        const uint32_t m = mant | 0x800000u;
+        const int shift = 14 - e;
+        const uint32_t round_bit = 1u << (shift - 1);
+        const uint32_t rem = m & ((1u << shift) - 1u);
+        uint32_t h = m >> shift;
+        if (rem > round_bit || (rem == round_bit && (h & 1u) != 0u)) ++h;
+        return (uint16_t) (sign | (uint16_t) h);
+    }
+    const uint32_t rem = mant & 0x1FFFu;
+    uint32_t h = ((uint32_t) e << 10) | (mant >> 13);
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+    return (uint16_t) (sign | (uint16_t) h);
+}
+
+inline float host_ld_f16(const uint8_t* p) {
+    uint16_t h = 0u;
+    std::memcpy(&h, p, sizeof(uint16_t));
+    return f16_to_f32_host(h);
+}
+
+inline void quantize_row_q4_0_host(const float* src, uint8_t* dst, int n_in) {
+    const int nb = n_in >> 5;
+    for (int b = 0; b < nb; ++b) {
+        const float* xb = src + (size_t) b * 32u;
+        float amax = 0.0f;
+        float maxv = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float v = xb[i];
+            const float av = std::fabs(v);
+            if (av > amax) {
+                amax = av;
+                maxv = v;
+            }
+        }
+        const float d = maxv / -8.0f;
+        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        const uint16_t dh = f32_to_f16_host(d);
+        uint8_t* bp = dst + (size_t) b * 18u;
+        bp[0] = (uint8_t) (dh & 0xFFu);
+        bp[1] = (uint8_t) (dh >> 8);
+        for (int i = 0; i < 16; ++i) {
+            const int q0 = (std::min)(15, (std::max)(0, (int) (xb[i] * id + 8.5f)));
+            const int q1 = (std::min)(15, (std::max)(0, (int) (xb[i + 16] * id + 8.5f)));
+            bp[2 + i] = (uint8_t) (q0 | (q1 << 4));
+        }
+    }
+}
+
+inline void dequantize_row_q4_0_host(const uint8_t* src, float* dst, int n_in) {
+    const int nb = n_in >> 5;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp = src + (size_t) b * 18u;
+        const float d = host_ld_f16(bp);
+        float* ob = dst + (size_t) b * 32u;
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t q = bp[2 + i];
+            ob[i] = d * (float) ((int) (q & 0x0Fu) - 8);
+            ob[i + 16] = d * (float) ((int) (q >> 4) - 8);
+        }
+    }
+}
+
+inline bool can_dequant_host_for_q4(int type) {
+    return type == gpu::T_Q8_0 || type == gpu::T_F16 || type == gpu::T_BF16 || type == gpu::T_F32 ||
+           type == gpu::T_Q5_1 || type == gpu::T_Q6_K;
+}
+
+inline void dequant_row_f32_host(int type, const uint8_t* src, float* dst, int n_in) {
+    if (type == gpu::T_Q8_0) {
+        const int nb = n_in >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* bp = src + (size_t) b * 34u;
+            const float d = host_ld_f16(bp);
+            const int8_t* qp = reinterpret_cast<const int8_t*>(bp + 2);
+            float* ob = dst + (size_t) b * 32u;
+            for (int i = 0; i < 32; ++i) ob[i] = d * (float) qp[i];
+        }
+    } else if (type == gpu::T_F16) {
+        for (int i = 0; i < n_in; ++i) dst[i] = host_ld_f16(src + (size_t) i * 2u);
+    } else if (type == gpu::T_BF16) {
+        for (int i = 0; i < n_in; ++i) {
+            uint16_t h = 0u;
+            std::memcpy(&h, src + (size_t) i * 2u, sizeof(uint16_t));
+            const uint32_t bits = (uint32_t) h << 16;
+            std::memcpy(&dst[i], &bits, sizeof(float));
+        }
+    } else if (type == gpu::T_F32) {
+        std::memcpy(dst, src, (size_t) n_in * sizeof(float));
+    } else if (type == gpu::T_Q5_1) {
+        const int nb = n_in >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* bp = src + (size_t) b * 24u;
+            const float d = host_ld_f16(bp);
+            const float m = host_ld_f16(bp + 2);
+            uint32_t qh = 0u;
+            std::memcpy(&qh, bp + 4, sizeof(uint32_t));
+            float* ob = dst + (size_t) b * 32u;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t qs = bp[8 + j];
+                const int q0 = (int) ((qs & 0x0Fu) | (((qh >> j) << 4) & 0x10u));
+                const int q1 = (int) ((qs >> 4) | ((qh >> (j + 12)) & 0x10u));
+                ob[j] = (float) q0 * d + m;
+                ob[j + 16] = (float) q1 * d + m;
+            }
+        }
+    } else if (type == gpu::T_Q6_K) {
+        const int nsb = n_in >> 8;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* bp = src + (size_t) sb * 210u;
+            const float d = host_ld_f16(bp + 208);
+            float* ob = dst + (size_t) sb * 256u;
+            for (int n2 = 0; n2 < 2; ++n2) {
+                const uint8_t* ql = bp + 64 * n2;
+                const uint8_t* qh = bp + 128 + 32 * n2;
+                const int8_t* sc = reinterpret_cast<const int8_t*>(bp + 192) + 8 * n2;
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l >> 4;
+                    const int q0 = (int) ((ql[l] & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                    const int q1 = (int) ((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                    const int q2 = (int) ((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                    const int q3 = (int) ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                    ob[128 * n2 + l + 0] = d * (float) sc[is + 0] * (float) q0;
+                    ob[128 * n2 + l + 32] = d * (float) sc[is + 2] * (float) q1;
+                    ob[128 * n2 + l + 64] = d * (float) sc[is + 4] * (float) q2;
+                    ob[128 * n2 + l + 96] = d * (float) sc[is + 6] * (float) q3;
+                }
+            }
+        }
+    }
+}
+
+inline void requantize_rows_to_q4_0_host(int src_type, const uint8_t* src, size_t src_rb, uint8_t* dst, size_t dst_rb,
+                                         int n_in, int n_rows) {
+    const int hw = (int) std::thread::hardware_concurrency();
+    const int n_thr = (n_rows >= 512 && hw > 1) ? (std::min)(8, (std::min)(hw, (n_rows + 255) / 256)) : 1;
+    auto worker = [&](int r0, int r1) {
+        std::vector<float> tmp((size_t) n_in);
+        for (int r = r0; r < r1; ++r) {
+            dequant_row_f32_host(src_type, src + (size_t) r * src_rb, tmp.data(), n_in);
+            quantize_row_q4_0_host(tmp.data(), dst + (size_t) r * dst_rb, n_in);
+        }
+    };
+    if (n_thr <= 1) {
+        worker(0, n_rows);
+        return;
+    }
+    std::vector<std::thread> ts;
+    ts.reserve((size_t) n_thr);
+    const int chunk = (n_rows + n_thr - 1) / n_thr;
+    for (int t = 0; t < n_thr; ++t) {
+        const int r0 = t * chunk;
+        const int r1 = (std::min)(n_rows, r0 + chunk);
+        if (r0 < r1) ts.emplace_back(worker, r0, r1);
+    }
+    for (auto& th : ts) th.join();
 }
 
 /// Scans `tokenizer.ggml.tokens` in a Gemma 4 GGUF to locate the start of the single-character Unicode alphabet block
@@ -190,6 +391,13 @@ __global__ void k_mtp_embed_row(const uint8_t* __restrict__ w, size_t row_bytes,
         const int l = i & 31;
         const uint8_t* bp = r + (size_t) blk * 34u;
         val = mtp_ld_f16(bp) * (float) reinterpret_cast<const int8_t*>(bp + 2)[l];
+    } else if constexpr (T == gpu::T_Q4_0) {
+        const int blk = i >> 5;
+        const int l = i & 31;
+        const uint8_t* bp = r + (size_t) blk * 18u;
+        const uint8_t q = bp[2 + (l & 15)];
+        const int nib = (l < 16) ? (int) (q & 0x0Fu) : (int) (q >> 4);
+        val = mtp_ld_f16(bp) * (float) (nib - 8);
     } else if constexpr (T == gpu::T_Q5_1) {
         const int blk = i >> 5;
         const int l = i & 31;
@@ -245,6 +453,7 @@ void launch_mtp_embed(const W& w, const int32_t* d_tok, float scale, float* out,
     case gpu::T_F16:  k_mtp_embed_row<gpu::T_F16><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_tok, w.n_in, scale, out); break;
     case gpu::T_BF16: k_mtp_embed_row<gpu::T_BF16><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_tok, w.n_in, scale, out); break;
     case gpu::T_Q8_0: k_mtp_embed_row<gpu::T_Q8_0><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_tok, w.n_in, scale, out); break;
+    case gpu::T_Q4_0: k_mtp_embed_row<gpu::T_Q4_0><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_tok, w.n_in, scale, out); break;
     case gpu::T_Q5_1: k_mtp_embed_row<gpu::T_Q5_1><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_tok, w.n_in, scale, out); break;
     case gpu::T_Q4_K: k_mtp_embed_row<gpu::T_Q4_K><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_tok, w.n_in, scale, out); break;
     case gpu::T_Q6_K: k_mtp_embed_row<gpu::T_Q6_K><<<grid, 256, 0, s>>>(w.d, w.row_bytes, d_tok, w.n_in, scale, out); break;
@@ -320,6 +529,45 @@ __global__ __launch_bounds__(128) void k_mtp_gemv_q8_0(const uint8_t* __restrict
             dot4 = fmaf((float) (int8_t) (q23 >> 8), xv.w, dot4);
             acc1 = fmaf(d, dot4, acc1);
         }
+    }
+    mtp_gemv_store<Pair, FuseGeGLU>(lane, row, acc0, acc1, y0, y1);
+}
+
+template <bool Pair, bool FuseGeGLU>
+__global__ __launch_bounds__(128) void k_mtp_gemv_q4_0(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
+                                                       size_t row_bytes, const float* __restrict__ x,
+                                                       float* __restrict__ y0, float* __restrict__ y1,
+                                                       int n_in, int n_out) {
+    const int lane = (int) threadIdx.x;
+    const int row = (int) blockIdx.x * 4 + (int) threadIdx.y;
+    if (row >= n_out) return;
+    const uint8_t* r0 = w0 + (size_t) row * row_bytes;
+    const uint8_t* r1 = Pair ? (w1 + (size_t) row * row_bytes) : nullptr;
+    const int nb = n_in >> 5;
+    const int sub = lane & 3;
+    const int blk0 = lane >> 2;
+    float acc0 = 0.f, acc1 = 0.f;
+    for (int b = blk0; b < nb; b += 8) {
+        const float4 xl = reinterpret_cast<const float4*>(x + (b << 5))[sub];
+        const float4 xh = reinterpret_cast<const float4*>(x + (b << 5) + 16)[sub];
+        auto accum = [&](const uint8_t* bp, float& acc) {
+            const float d = mtp_ld_f16(bp);
+            // 18-byte blocks are 2-byte aligned, so load qs via two uint16_t reads (100% alignment-safe on CUDA & HIP)
+            const uint16_t* qp = reinterpret_cast<const uint16_t*>(bp + 2 + sub * 4);
+            const uint32_t q01 = (uint32_t) qp[0];
+            const uint32_t q23 = (uint32_t) qp[1];
+            float dot = (float) ((int) (q01 & 0x0Fu) - 8) * xl.x;
+            dot = fmaf((float) ((int) ((q01 >> 8) & 0x0Fu) - 8), xl.y, dot);
+            dot = fmaf((float) ((int) (q23 & 0x0Fu) - 8), xl.z, dot);
+            dot = fmaf((float) ((int) ((q23 >> 8) & 0x0Fu) - 8), xl.w, dot);
+            dot = fmaf((float) ((int) ((q01 >> 4) & 0x0Fu) - 8), xh.x, dot);
+            dot = fmaf((float) ((int) ((q01 >> 12) & 0x0Fu) - 8), xh.y, dot);
+            dot = fmaf((float) ((int) ((q23 >> 4) & 0x0Fu) - 8), xh.z, dot);
+            dot = fmaf((float) ((int) ((q23 >> 12) & 0x0Fu) - 8), xh.w, dot);
+            acc = fmaf(d, dot, acc);
+        };
+        accum(r0 + (size_t) b * 18u, acc0);
+        if constexpr (Pair) accum(r1 + (size_t) b * 18u, acc1);
     }
     mtp_gemv_store<Pair, FuseGeGLU>(lane, row, acc0, acc1, y0, y1);
 }
@@ -625,6 +873,7 @@ void launch_mtp_gemv_impl(int type, const uint8_t* w0, const uint8_t* w1, size_t
     const dim3 grid((unsigned) ((n_out + 3) / 4));
     switch (type) {
     case gpu::T_Q8_0: k_mtp_gemv_q8_0<Pair, FuseGeGLU><<<grid, block, 0, s>>>(w0, w1, row_bytes, x, y0, y1, n_in, n_out); break;
+    case gpu::T_Q4_0: k_mtp_gemv_q4_0<Pair, FuseGeGLU><<<grid, block, 0, s>>>(w0, w1, row_bytes, x, y0, y1, n_in, n_out); break;
     case gpu::T_Q4_K: k_mtp_gemv_q4_k<Pair, FuseGeGLU><<<grid, block, 0, s>>>(w0, w1, row_bytes, x, y0, y1, n_in, n_out); break;
     case gpu::T_Q5_1: k_mtp_gemv_q5_1<Pair, FuseGeGLU><<<grid, block, 0, s>>>(w0, w1, row_bytes, x, y0, y1, n_in, n_out); break;
     case gpu::T_Q6_K: k_mtp_gemv_q6_k<Pair, FuseGeGLU><<<grid, block, 0, s>>>(w0, w1, row_bytes, x, y0, y1, n_in, n_out); break;
@@ -1750,6 +1999,8 @@ struct G4MtpDrafter::Impl {
     // Ownership & graph cache
     std::vector<void*> owned_dev;
     size_t vram_bytes = 0;
+    size_t q4_saved_bytes = 0;
+    bool q4_active = false;
     std::map<MtpGraphKey, cudaGraphExec_t> graphs;
     std::set<MtpGraphKey> warmed;
 
@@ -1790,6 +2041,8 @@ struct G4MtpDrafter::Impl {
         out_norm = rope_freqs = nullptr;
         draft_V = 0;
         vram_bytes = 0;
+        q4_saved_bytes = 0;
+        q4_active = false;
         loaded = false;
     }
 
@@ -1921,9 +2174,14 @@ G4MtpDrafter::~G4MtpDrafter() {
 
 size_t G4MtpDrafter::vram_bytes() const { return impl_ ? impl_->vram_bytes : 0u; }
 
+size_t G4MtpDrafter::q4_saved_bytes() const { return impl_ ? impl_->q4_saved_bytes : 0u; }
+
+bool G4MtpDrafter::q4_active() const { return impl_ ? impl_->q4_active : false; }
+
 int G4MtpDrafter::max_draft() const { return kMtpDefaultMaxDraft; }
 
-bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab, std::string& err) {
+bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab, std::string& err,
+                        G4MtpQ4Mode q4_mode) {
     impl_->reset();
     auto fail = [&](const std::string& msg) {
         impl_->reset();
@@ -2038,6 +2296,43 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
         }
     }
 
+    // Resolve Q4_0 MTP quantization mode (explicit --mtp-q4 > SLENDER_G4_MTP_Q4 > auto-ON on <= 16 GiB GPUs).
+    G4MtpQ4Mode eff_q4 = q4_mode;
+    bool q4_auto_triggered = false;
+    if (eff_q4 == G4MtpQ4Mode::Auto) {
+        if (const char* env_q4 = std::getenv("SLENDER_G4_MTP_Q4"); env_q4 && env_q4[0] != '\0') {
+            if (std::strcmp(env_q4, "0") == 0 || std::strcmp(env_q4, "off") == 0 || std::strcmp(env_q4, "none") == 0) {
+                eff_q4 = G4MtpQ4Mode::Off;
+            } else if (std::strcmp(env_q4, "proj") == 0) {
+                eff_q4 = G4MtpQ4Mode::Proj;
+            } else if (std::strcmp(env_q4, "head") == 0) {
+                eff_q4 = G4MtpQ4Mode::Head;
+            } else {
+                eff_q4 = G4MtpQ4Mode::All;
+            }
+        } else {
+            const char* env_auto = std::getenv("STRATA_MTP_Q4_AUTO");
+            const bool auto_ok = !(env_auto && env_auto[0] == '0' && env_auto[1] == '\0');
+            if (auto_ok) {
+                size_t fr = 0, tot = 0;
+                if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && tot > 0 && tot <= (17ull << 30)) {
+                    eff_q4 = G4MtpQ4Mode::All;
+                    q4_auto_triggered = true;
+                } else {
+                    (void) cudaGetLastError();
+                    eff_q4 = G4MtpQ4Mode::Off;
+                }
+            } else {
+                eff_q4 = G4MtpQ4Mode::Off;
+            }
+        }
+    }
+    const bool want_q4_proj = (eff_q4 == G4MtpQ4Mode::All || eff_q4 == G4MtpQ4Mode::Proj);
+    const bool want_q4_head = (eff_q4 == G4MtpQ4Mode::All || eff_q4 == G4MtpQ4Mode::Head);
+    size_t q4_orig_bytes = 0;
+    size_t q4_new_bytes = 0;
+    int q4_tensors = 0;
+
     // Upload all tensors from GGUF to GPU VRAM
     std::map<std::string, W> t2d;
     std::map<std::string, const float*> t1d;
@@ -2074,34 +2369,93 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
                 if (rb == 0) {
                     return fail("g4_mtp: unsupported 2-D tensor type/shape for " + ti.name + " (" + ti.type_name() + ")");
                 }
+                const int n_in = (int) ti.shape[0];
+                const int n_out_full = (int) ti.shape[1];
                 const bool is_head = (ti.name == "token_embd.weight" || ti.name == "output.weight");
-                if (is_head && m.d_draft_to_full != nullptr && (int) ti.shape[1] == m.V) {
-                    const size_t sub_bytes = (size_t) m.draft_V * rb;
-                    void* d = m.dev_alloc(sub_bytes, err);
-                    if (!d) return fail(err);
-                    const size_t lo_bytes = (size_t) sub_n_lo * rb;
-                    const size_t hi_bytes = (size_t) sub_n_hi * rb;
-                    cudaError_t ec = cudaMemcpy(d, src, lo_bytes, cudaMemcpyHostToDevice);
-                    if (ec == cudaSuccess) {
-                        ec = cudaMemcpy(static_cast<uint8_t*>(d) + lo_bytes,
-                                        src + (size_t) sub_char_start * rb, hi_bytes, cudaMemcpyHostToDevice);
+                const size_t q4_rb = (n_in % 32 == 0) ? ((size_t) (n_in / 32) * 18u) : 0u;
+                const bool do_q4 = (is_head ? want_q4_head : want_q4_proj) && q4_rb > 0u && rb > q4_rb &&
+                                   can_dequant_host_for_q4((int) ti.type);
+                if (is_head && m.d_draft_to_full != nullptr && n_out_full == m.V) {
+                    const size_t orig_sub_bytes = (size_t) m.draft_V * rb;
+                    if (do_q4) {
+                        const size_t sub_bytes = (size_t) m.draft_V * q4_rb;
+                        std::vector<uint8_t> q4_buf(sub_bytes);
+                        requantize_rows_to_q4_0_host((int) ti.type, src, rb, q4_buf.data(), q4_rb, n_in, sub_n_lo);
+                        requantize_rows_to_q4_0_host((int) ti.type, src + (size_t) sub_char_start * rb, rb,
+                                                     q4_buf.data() + (size_t) sub_n_lo * q4_rb, q4_rb, n_in, sub_n_hi);
+                        void* d = m.dev_alloc(sub_bytes, err);
+                        if (!d) return fail(err);
+                        const cudaError_t ec = cudaMemcpy(d, q4_buf.data(), sub_bytes, cudaMemcpyHostToDevice);
+                        if (ec != cudaSuccess) {
+                            return fail("g4_mtp: cudaMemcpy(q4 subset head) failed for " + ti.name + ": " +
+                                        cudaGetErrorString(ec));
+                        }
+                        mtp_trim_pages(src, (size_t) nb);
+                        q4_orig_bytes += orig_sub_bytes;
+                        q4_new_bytes += sub_bytes;
+                        ++q4_tensors;
+                        std::fprintf(stderr,
+                                     "g4_mtp: smart vocab head %d/%d Q4_0 ([0..%d) U [%d..%d), %.1f MiB vs %.1f MiB; "
+                                     "STRATA_G4_MTP_FULL_VOCAB=1 for full)\n",
+                                     m.draft_V, m.V, sub_n_lo, sub_char_start, sub_char_start + sub_n_hi,
+                                     (double) sub_bytes / 1048576.0, (double) orig_sub_bytes / 1048576.0);
+                        W w;
+                        w.d = static_cast<const uint8_t*>(d);
+                        w.type = gpu::T_Q4_0;
+                        w.n_in = n_in;
+                        w.n_out = m.draft_V;
+                        w.row_bytes = q4_rb;
+                        w.expert_bytes = 0;
+                        t2d[ti.name] = w;
+                    } else {
+                        void* d = m.dev_alloc(orig_sub_bytes, err);
+                        if (!d) return fail(err);
+                        const size_t lo_bytes = (size_t) sub_n_lo * rb;
+                        const size_t hi_bytes = (size_t) sub_n_hi * rb;
+                        cudaError_t ec = cudaMemcpy(d, src, lo_bytes, cudaMemcpyHostToDevice);
+                        if (ec == cudaSuccess) {
+                            ec = cudaMemcpy(static_cast<uint8_t*>(d) + lo_bytes,
+                                            src + (size_t) sub_char_start * rb, hi_bytes, cudaMemcpyHostToDevice);
+                        }
+                        if (ec != cudaSuccess) {
+                            return fail("g4_mtp: cudaMemcpy(subset head) failed for " + ti.name + ": " +
+                                        cudaGetErrorString(ec));
+                        }
+                        mtp_trim_pages(src, (size_t) nb);
+                        std::fprintf(stderr,
+                                     "g4_mtp: smart vocab head %d/%d ([0..%d) U [%d..%d), %.1f MiB vs %.1f MiB; "
+                                     "STRATA_G4_MTP_FULL_VOCAB=1 for full)\n",
+                                     m.draft_V, m.V, sub_n_lo, sub_char_start, sub_char_start + sub_n_hi,
+                                     (double) orig_sub_bytes / 1048576.0, (double) nb / 1048576.0);
+                        W w;
+                        w.d = static_cast<const uint8_t*>(d);
+                        w.type = (int) ti.type;
+                        w.n_in = n_in;
+                        w.n_out = m.draft_V;
+                        w.row_bytes = rb;
+                        w.expert_bytes = 0;
+                        t2d[ti.name] = w;
                     }
+                } else if (do_q4) {
+                    const size_t q4_bytes = (size_t) n_out_full * q4_rb;
+                    std::vector<uint8_t> q4_buf(q4_bytes);
+                    requantize_rows_to_q4_0_host((int) ti.type, src, rb, q4_buf.data(), q4_rb, n_in, n_out_full);
+                    void* d = m.dev_alloc(q4_bytes, err);
+                    if (!d) return fail(err);
+                    const cudaError_t ec = cudaMemcpy(d, q4_buf.data(), q4_bytes, cudaMemcpyHostToDevice);
                     if (ec != cudaSuccess) {
-                        return fail("g4_mtp: cudaMemcpy(subset head) failed for " + ti.name + ": " +
-                                    cudaGetErrorString(ec));
+                        return fail("g4_mtp: cudaMemcpy(q4) failed for " + ti.name + ": " + cudaGetErrorString(ec));
                     }
                     mtp_trim_pages(src, (size_t) nb);
-                    std::fprintf(stderr,
-                                 "g4_mtp: smart vocab head %d/%d ([0..%d) U [%d..%d), %.1f MiB vs %.1f MiB; "
-                                 "STRATA_G4_MTP_FULL_VOCAB=1 for full)\n",
-                                 m.draft_V, m.V, sub_n_lo, sub_char_start, sub_char_start + sub_n_hi,
-                                 (double) sub_bytes / 1048576.0, (double) nb / 1048576.0);
+                    q4_orig_bytes += (size_t) nb;
+                    q4_new_bytes += q4_bytes;
+                    ++q4_tensors;
                     W w;
                     w.d = static_cast<const uint8_t*>(d);
-                    w.type = (int) ti.type;
-                    w.n_in = (int) ti.shape[0];
-                    w.n_out = m.draft_V;
-                    w.row_bytes = rb;
+                    w.type = gpu::T_Q4_0;
+                    w.n_in = n_in;
+                    w.n_out = n_out_full;
+                    w.row_bytes = q4_rb;
                     w.expert_bytes = 0;
                     t2d[ti.name] = w;
                 } else {
@@ -2115,14 +2469,27 @@ bool G4MtpDrafter::load(const std::string& path, int target_N, int target_vocab,
                     W w;
                     w.d = static_cast<const uint8_t*>(d);
                     w.type = (int) ti.type;
-                    w.n_in = (int) ti.shape[0];
-                    w.n_out = (int) ti.shape[1];
+                    w.n_in = n_in;
+                    w.n_out = n_out_full;
                     w.row_bytes = rb;
                     w.expert_bytes = 0;
                     t2d[ti.name] = w;
                 }
             }
         }
+    }
+
+    if (q4_tensors > 0) {
+        m.q4_active = true;
+        m.q4_saved_bytes = (q4_orig_bytes > q4_new_bytes) ? (q4_orig_bytes - q4_new_bytes) : 0u;
+        const char* mode_name = (eff_q4 == G4MtpQ4Mode::Proj) ? "proj"
+                              : (eff_q4 == G4MtpQ4Mode::Head) ? "head"
+                              : (q4_auto_triggered ? "auto <=16GiB all" : "all");
+        std::fprintf(stderr,
+                     "g4_mtp: Q4_0 (%s): %d tensors quantized (%.1f MiB vs %.1f MiB, saved %.1f MiB VRAM; "
+                     "SLENDER_G4_MTP_Q4=0 opts out)\n",
+                     mode_name, q4_tensors, (double) q4_new_bytes / 1048576.0,
+                     (double) q4_orig_bytes / 1048576.0, (double) m.q4_saved_bytes / 1048576.0);
     }
 
     // Release mmap now that all weights reside in VRAM
@@ -2405,6 +2772,36 @@ void G4MtpDrafter::draft(int first_tok, int pos, int n_steps,
         out.conf[j] = m.h_conf[j];
     }
     out.n_draft = n_steps;
+}
+
+void g4_mtp_quantize_q4_0(const float* src, uint8_t* dst, int n_in, int n_out) {
+    if (!src || !dst || n_in <= 0 || (n_in % 32) != 0 || n_out <= 0) return;
+    const size_t q4_rb = (size_t) (n_in / 32) * 18u;
+    for (int r = 0; r < n_out; ++r) {
+        quantize_row_q4_0_host(src + (size_t) r * (size_t) n_in, dst + (size_t) r * q4_rb, n_in);
+    }
+}
+
+void g4_mtp_dequantize_q4_0(const uint8_t* src, float* dst, int n_in, int n_out) {
+    if (!src || !dst || n_in <= 0 || (n_in % 32) != 0 || n_out <= 0) return;
+    const size_t q4_rb = (size_t) (n_in / 32) * 18u;
+    for (int r = 0; r < n_out; ++r) {
+        dequantize_row_q4_0_host(src + (size_t) r * q4_rb, dst + (size_t) r * (size_t) n_in, n_in);
+    }
+}
+
+void g4_mtp_gemv_q4_0(const uint8_t* w0, const uint8_t* w1, size_t row_bytes, const float* x,
+                      float* y0, float* y1, int n_in, int n_out, bool pair, bool fuse_geglu, void* stream) {
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (pair) {
+        if (fuse_geglu) {
+            launch_mtp_gemv_impl<true, true>(gpu::T_Q4_0, w0, w1, row_bytes, x, y0, y1, n_in, n_out, s);
+        } else {
+            launch_mtp_gemv_impl<true, false>(gpu::T_Q4_0, w0, w1, row_bytes, x, y0, y1, n_in, n_out, s);
+        }
+    } else {
+        launch_mtp_gemv_impl<false, false>(gpu::T_Q4_0, w0, nullptr, row_bytes, x, y0, nullptr, n_in, n_out, s);
+    }
 }
 
 }  // namespace strata::models::gemma4
