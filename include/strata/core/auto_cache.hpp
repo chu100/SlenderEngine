@@ -22,6 +22,12 @@ namespace strata::core {
 /// MiB the load allocates after the cache that no setting prices (see above; measured 244-247, a little margin).
 constexpr int64_t kLateAllocMib = 256;
 
+/// Late-allocation padding (MiB) applied only to automatic/default VRAM reserves.
+/// Explicit --vram-reserve-mib (`reserve_given == true`) or STRATA_DEFAULTS=026 honors the exact reserve requested.
+inline int64_t effective_late_alloc_mib(bool reserve_given, bool defaults_026 = false) {
+    return (reserve_given || defaults_026) ? 0 : kLateAllocMib;
+}
+
 struct AutoCacheSlots {
     int64_t slots = 0;       ///< the cache's slot count (of the largest blob), >= 0
     bool late_priced = false; ///< kLateAllocMib was left out of the cache

@@ -178,11 +178,41 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 }
 
 uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uint64_t commit, uint64_t headroom) {
-    const uint64_t available = std::min(physical, commit);
+    const uint64_t available = (std::min)(physical, commit);
     const uint64_t room = available > headroom ? available - headroom : 0;
     if (requested <= room) return requested;
     const uint64_t margin = 256ull << 20;
     return room > margin ? room - margin : 0;
+}
+
+uint64_t cap_kv_lazy_reserve(uint64_t kv_lazy_uncommitted, uint64_t total_ram_bytes) {
+    if (total_ram_bytes == 0 || kv_lazy_uncommitted == 0) return kv_lazy_uncommitted;
+    constexpr uint64_t kConstrainedRamThreshold = 40ull << 30;
+    constexpr uint64_t kConstrainedLazyCap = 2ull << 30;
+    const uint64_t pct12 = (total_ram_bytes / 100ull) * 12ull + ((total_ram_bytes % 100ull) * 12ull) / 100ull;
+    const uint64_t max_lazy =
+        (total_ram_bytes <= kConstrainedRamThreshold) ? (std::min)(kConstrainedLazyCap, pct12) : pct12;
+    return (std::min)(kv_lazy_uncommitted, max_lazy);
+}
+
+PartialResidentDefaults choose_partial_resident_defaults(
+    bool partial_complement, const char* ram_adapt_env, const char* direct_ahead_env) {
+    PartialResidentDefaults out;
+    const bool ra_set = ram_adapt_env != nullptr && ram_adapt_env[0] != '\0';
+    const bool da_set = direct_ahead_env != nullptr && direct_ahead_env[0] != '\0';
+    if (ra_set) {
+        out.ram_adapt = (std::max)(0, std::atoi(ram_adapt_env));
+    } else if (partial_complement) {
+        out.set_ram_adapt = true;
+        out.ram_adapt = 4;
+    }
+    if (da_set) {
+        out.direct_ahead = (std::max)(0, std::atoi(direct_ahead_env));
+    } else if (partial_complement) {
+        out.set_direct_ahead = true;
+        out.direct_ahead = 2;
+    }
+    return out;
 }
 
 bool pin_depends_on_reclaim(uint64_t free_now, uint64_t bytes, uint64_t reserve) {
@@ -3053,6 +3083,7 @@ bool FileExpertSource::recheck_unbuffered(std::string& why) {
     if (ub == !direct_.empty()) return ub;
     if (ub) return open_direct(why);
     // through the file cache after all: the mapped reads take over (staged() stays true for the GGUF in place)
+    direct_ahead_stop();
     for (void* d : direct_) close_direct(d);
     direct_.clear();
     return false;
@@ -4535,12 +4566,14 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
                 }
             }
         }
+        const uint64_t kv_host_cur = strata::core::qsa_kv_host_bytes();
         const uint64_t kv_host_rsv = strata::core::qsa_kv_host_reserved_bytes();
         const uint64_t total_ram_bytes = strata::platform::total_physical_memory();
+        const uint64_t kv_lazy_uncommitted = kv_host_rsv > kv_host_cur ? (kv_host_rsv - kv_host_cur) : 0ull;
+        const uint64_t kv_lazy_reserve = detail::cap_kv_lazy_reserve(kv_lazy_uncommitted, total_ram_bytes);
+        const uint64_t kv_host_capped_total = kv_host_cur + kv_lazy_reserve;
         if (!explicit_pin_cap) {
 #if defined(_WIN32)
-            const uint64_t kv_host_cur = strata::core::qsa_kv_host_bytes();
-            const uint64_t kv_lazy_uncommitted = kv_host_rsv > kv_host_cur ? (kv_host_rsv - kv_host_cur) : 0ull;
             uint64_t auto_pin_cap = pin_cap;
             int dev = 0;
             cudaDeviceProp prop{};
@@ -4549,7 +4582,7 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
             if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
                 strata::platform::gpu_shared_memory_budget(prop.luid, dxgi_budget, dxgi_usage, dxgi_err)) {
                 const uint64_t avail_wddm = dxgi_budget > dxgi_usage ? dxgi_budget - dxgi_usage : 0;
-                const uint64_t wddm_deduct = kPostComplementPinReserve + kv_lazy_uncommitted;
+                const uint64_t wddm_deduct = kPostComplementPinReserve + kv_lazy_reserve;
                 uint64_t cap = avail_wddm > wddm_deduct ? avail_wddm - wddm_deduct : 0;
                 cap = (cap / kPinCapGranularity) * kPinCapGranularity;
                 auto_pin_cap = cap;
@@ -4557,7 +4590,7 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
                 (void) cudaGetLastError();
                 if (total_ram_bytes > 0) {
                     const uint64_t half_ram = total_ram_bytes / 2;
-                    const uint64_t deduct = kv_host_rsv + kPostComplementPinReserve + (2ull << 30);
+                    const uint64_t deduct = kv_host_capped_total + kPostComplementPinReserve + (2ull << 30);
                     uint64_t cap = half_ram > deduct ? half_ram - deduct : 0;
                     cap = (cap / kPinCapGranularity) * kPinCapGranularity;
                     auto_pin_cap = cap;
@@ -4567,7 +4600,7 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
 #else
             uint64_t cap = std::numeric_limits<uint64_t>::max();
             if (total_ram_bytes > 0) {
-                const uint64_t kv_deduct = kv_host_rsv + kPostComplementPinReserve;
+                const uint64_t kv_deduct = kv_host_capped_total + kPostComplementPinReserve;
                 const uint64_t total_cap = total_ram_bytes > kv_deduct ? total_ram_bytes - kv_deduct : 0;
                 cap = (std::min)(cap, total_cap);
             }
@@ -4580,7 +4613,7 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
         } else {
 #if !defined(_WIN32)
             if (total_ram_bytes > 0) {
-                const uint64_t kv_deduct = kv_host_rsv + kPostComplementPinReserve;
+                const uint64_t kv_deduct = kv_host_capped_total + kPostComplementPinReserve;
                 const uint64_t total_cap = total_ram_bytes > kv_deduct ? total_ram_bytes - kv_deduct : 0;
                 if (total_cap < pin_cap) pin_cap = (total_cap / kPinCapGranularity) * kPinCapGranularity;
             }
@@ -4766,9 +4799,11 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
     const uint64_t kv_host_rsv = strata::core::qsa_kv_host_reserved_bytes();
     const uint64_t kv_lazy_uncommitted = kv_host_rsv > kv_host_cur ? (kv_host_rsv - kv_host_cur) : 0ull;
     const uint64_t total_ram_bytes = strata::platform::total_physical_memory();
+    const uint64_t kv_lazy_reserve = detail::cap_kv_lazy_reserve(kv_lazy_uncommitted, total_ram_bytes);
+    const uint64_t kv_host_capped_total = kv_host_cur + kv_lazy_reserve;
     const bool tight_ram_host = (total_ram_bytes > 0 && total_ram_bytes <= (36ull << 30));
     const uint64_t post_complement_reserve = [&]() -> uint64_t {
-        if (const char* v = std::getenv("STRATA_POST_COMPLEMENT_RESERVE_MIB"); v != nullptr && v[0] != '\0') {
+        if (const char* v = slender::env_get("POST_COMPLEMENT_RESERVE_MIB"); v != nullptr && v[0] != '\0') {
             const long long mib = std::atoll(v);
             return mib > 0 ? ((uint64_t) mib << 20) : 0ull;
         }
@@ -4779,14 +4814,21 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         return tight_ram_host ? (1228ull << 20) : 0ull;
 #endif
     }();
-    const uint64_t extra_host_reserve = kv_lazy_uncommitted + post_complement_reserve;
+    if (kv_lazy_reserve < kv_lazy_uncommitted) {
+        std::fprintf(stderr, "FileExpertSource: capping upfront lazy KV reserve to %.2f GiB (of %.2f GiB "
+                             "uncommitted max-context KV on %.0f GiB RAM host; grows on demand)\n",
+                     (double) kv_lazy_reserve / 1073741824.0,
+                     (double) kv_lazy_uncommitted / 1073741824.0,
+                     (double) total_ram_bytes / 1073741824.0);
+    }
+    const uint64_t extra_host_reserve = kv_lazy_reserve + post_complement_reserve;
     const uint64_t eff_headroom = headroom_bytes + extra_host_reserve;
     if (extra_host_reserve > 0 && slender::env_verbose()) {
         std::fprintf(stderr, "FileExpertSource: reserving %.2f GiB host RAM before complement sizing "
-                             "(%.2f GiB uncommitted lazy KV + %.2f GiB post-complement budget; "
+                             "(%.2f GiB lazy KV reserve + %.2f GiB post-complement budget; "
                              "SLENDER_POST_COMPLEMENT_RESERVE_MIB=0 opts out)\n",
                      (double) extra_host_reserve / 1073741824.0,
-                     (double) kv_lazy_uncommitted / 1073741824.0,
+                     (double) kv_lazy_reserve / 1073741824.0,
                      (double) post_complement_reserve / 1073741824.0);
     }
     if (budget_bytes > 0) {
@@ -5144,14 +5186,14 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             }
         }
         const uint64_t kv_host_bytes = kv_host_cur;
-        const uint64_t kv_host_total_bytes = kv_host_rsv;
+        const uint64_t kv_host_total_bytes = kv_host_capped_total;
 #if defined(_WIN32)
         std::string auto_pin_why;
 #endif
         if (pin && !explicit_pin_cap) {
 #if defined(_WIN32)
             // WDDM-aware auto hybrid partial-pin: query DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL AFTER KV host copies
-            // are already pinned, then subtract uncommitted lazy KV growth + 2.0 GiB post-complement pinned reserve
+            // are already pinned, then subtract capped lazy KV growth + 2.0 GiB post-complement pinned reserve
             // (prefill stager ring + refill pinned lanes + exchanges + verify scratch), clamped to 256 MiB multiples.
             uint64_t auto_pin_cap = pin_cap;
             int dev = 0;
@@ -5161,15 +5203,16 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
                 strata::platform::gpu_shared_memory_budget(prop.luid, dxgi_budget, dxgi_usage, dxgi_err)) {
                 const uint64_t avail_wddm = dxgi_budget > dxgi_usage ? dxgi_budget - dxgi_usage : 0;
-                const uint64_t wddm_deduct = kPostComplementPinReserve + kv_lazy_uncommitted;
+                const uint64_t wddm_deduct = kPostComplementPinReserve + kv_lazy_reserve;
                 uint64_t cap = avail_wddm > wddm_deduct ? avail_wddm - wddm_deduct : 0;
                 cap = (cap / kPinCapGranularity) * kPinCapGranularity;
                 auto_pin_cap = cap;
                 char why_buf[256];
                 std::snprintf(why_buf, sizeof why_buf,
-                              "WDDM non-local budget %.2f GiB - %.2f GiB in use (KV %.2f + %.2f GiB lazy) - 2.00 GiB reserve",
+                              "WDDM non-local budget %.2f GiB - %.2f GiB in use (KV %.2f + %.2f GiB lazy%s) - 2.00 GiB reserve",
                               (double) dxgi_budget / 1073741824.0, (double) dxgi_usage / 1073741824.0,
-                              (double) kv_host_bytes / 1073741824.0, (double) kv_lazy_uncommitted / 1073741824.0);
+                              (double) kv_host_bytes / 1073741824.0, (double) kv_lazy_reserve / 1073741824.0,
+                              kv_lazy_reserve < kv_lazy_uncommitted ? " capped" : "");
                 auto_pin_why = why_buf;
             } else {
                 (void) cudaGetLastError();
@@ -5191,12 +5234,12 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             pin_cap = auto_pin_cap;
 #else
             // Linux / POSIX: keep existing paced pinning path; compute auto_pin_cap guarding against
-            // available RAM (minus uncommitted lazy KV) and qsa_kv_host_reserved_bytes() + 2.0 GiB reserve.
+            // available RAM (minus capped lazy KV) and capped KV host ceiling + 2.0 GiB reserve.
             uint64_t avail_ram = 0;
             const uint64_t total_ram = total_ram_bytes;
             uint64_t cap = std::numeric_limits<uint64_t>::max();
             if (available_memory_bytes(avail_ram)) {
-                const uint64_t avail_deduct = kPostComplementPinReserve + kv_lazy_uncommitted;
+                const uint64_t avail_deduct = kPostComplementPinReserve + kv_lazy_reserve;
                 const uint64_t avail_cap = avail_ram > avail_deduct ? avail_ram - avail_deduct : 0;
                 cap = (std::min)(cap, avail_cap);
             }
@@ -5221,7 +5264,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             }
             uint64_t avail_ram = 0;
             if (available_memory_bytes(avail_ram)) {
-                const uint64_t avail_deduct = kPostComplementPinReserve + kv_lazy_uncommitted;
+                const uint64_t avail_deduct = kPostComplementPinReserve + kv_lazy_reserve;
                 const uint64_t avail_cap = avail_ram > avail_deduct ? avail_ram - avail_deduct : 0;
                 safe_cap = (std::min)(safe_cap, avail_cap);
             }

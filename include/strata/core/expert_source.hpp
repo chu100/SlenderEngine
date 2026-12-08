@@ -109,6 +109,26 @@ bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s
 /// Pass UINT64_MAX for commit when the platform does not report it.
 uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uint64_t commit, uint64_t headroom);
 
+/// Cap upfront host-RAM / WDDM-pin deduction for lazy uncommitted KV growth so extreme --max-context
+/// (e.g. 524K -> 5.14 GiB uncommitted) does not starve the RAM expert complement before any long prompt arrives.
+/// On constrained-RAM hosts (<= 40 GiB total RAM), caps at min(2 GiB, 12% of total RAM); on larger hosts (> 40 GiB),
+/// caps at 12% of total RAM (leaving 5.14 GiB uncapped on 64+ GiB hosts). Unknown RAM (0) leaves the value unchanged.
+uint64_t cap_kv_lazy_reserve(uint64_t kv_lazy_uncommitted, uint64_t total_ram_bytes);
+
+/// Adaptive RAM promotion + direct read-ahead defaults for partial resident complements (experts remaining on disk).
+struct PartialResidentDefaults {
+    bool set_ram_adapt = false;
+    bool set_direct_ahead = false;
+    int ram_adapt = 0;
+    int direct_ahead = 0;
+};
+
+/// Decide STRATA_RAM_ADAPT / STRATA_DIRECT_AHEAD when a resident complement is partial (`partial_complement == true`).
+/// Honors explicit environment values (including "0" to opt out); when unset/empty and `partial_complement` is true,
+/// enables RAM_ADAPT=4 and DIRECT_AHEAD=2. Full complements (`partial_complement == false`) never enable defaults.
+PartialResidentDefaults choose_partial_resident_defaults(
+    bool partial_complement, const char* ram_adapt_env, const char* direct_ahead_env);
+
 /// #1250: one cudaHostAlloc of the whole page-locked complement has no way back when the kernel does not give the
 /// pages as fast as the driver takes them (the process is OOM-killed, even with MemAvailable high: clean file cache
 /// that cannot be reclaimed at that moment).  `free_now` is MemFree (pages that are really free), `bytes` the

@@ -506,6 +506,85 @@ void test_resident_memory_budget() {
             "subtracting the clamping margin underflowed");
 }
 
+void test_kv_lazy_reserve_cap() {
+    using strata::core::detail::cap_kv_lazy_reserve;
+    using strata::core::detail::clamp_resident_budget;
+    constexpr uint64_t GiB = 1ull << 30;
+    constexpr uint64_t MiB = 1ull << 20;
+    constexpr uint64_t unlimited = std::numeric_limits<uint64_t>::max();
+    const uint64_t lazy_524k = (uint64_t) (5.14 * (double) GiB);
+
+    // 32 GiB constrained host: 524K uncommitted lazy KV (5.14 GiB) capped to 2.00 GiB
+    require(cap_kv_lazy_reserve(lazy_524k, 32 * GiB) == 2 * GiB,
+            "32 GiB host did not cap 5.14 GiB lazy KV reserve to 2 GiB");
+    require(cap_kv_lazy_reserve(1536 * MiB, 32 * GiB) == 1536 * MiB,
+            "32 GiB host altered lazy KV reserve already below 2 GiB");
+    // 16 GiB constrained host: capped at 12% of 16 GiB (< 2 GiB)
+    const uint64_t pct12_16 = ((16 * GiB) / 100ull) * 12ull + (((16 * GiB) % 100ull) * 12ull) / 100ull;
+    require(cap_kv_lazy_reserve(lazy_524k, 16 * GiB) == pct12_16 && pct12_16 < 2 * GiB,
+            "16 GiB host did not cap lazy KV reserve at 12% of total RAM");
+    // 40 GiB boundary: still constrained -> 2 GiB cap
+    require(cap_kv_lazy_reserve(lazy_524k, 40 * GiB) == 2 * GiB,
+            "40 GiB host did not apply 2 GiB constrained cap");
+    // 64 GiB / 128 GiB hosts: 5.14 GiB is under 12% of RAM -> NOT capped
+    require(cap_kv_lazy_reserve(lazy_524k, 64 * GiB) == lazy_524k,
+            "64 GiB host unnecessarily capped 5.14 GiB lazy KV reserve");
+    require(cap_kv_lazy_reserve(lazy_524k, 128 * GiB) == lazy_524k,
+            "128 GiB host unnecessarily capped 5.14 GiB lazy KV reserve");
+    // 64 GiB host with huge 10 GiB lazy KV -> capped at 12% (7.68 GiB)
+    const uint64_t pct12_64 = ((64 * GiB) / 100ull) * 12ull + (((64 * GiB) % 100ull) * 12ull) / 100ull;
+    require(cap_kv_lazy_reserve(10 * GiB, 64 * GiB) == pct12_64,
+            "64 GiB host did not cap extreme 10 GiB lazy KV at 12%");
+    // Edge cases: unknown RAM (0) or 0 uncommitted
+    require(cap_kv_lazy_reserve(lazy_524k, 0) == lazy_524k, "unknown total RAM capped lazy KV reserve");
+    require(cap_kv_lazy_reserve(0, 32 * GiB) == 0, "zero lazy KV became non-zero");
+
+    // End-to-end budget reclamation check on a 32 GiB box (20 GiB avail, 4 GiB headroom, 1.2 GiB post reserve)
+    const uint64_t avail = 20 * GiB;
+    const uint64_t base_headroom = 4 * GiB + 1228 * MiB;
+    const uint64_t uncapped_budget = clamp_resident_budget(unlimited, avail, unlimited, base_headroom + lazy_524k);
+    const uint64_t capped_budget = clamp_resident_budget(
+        unlimited, avail, unlimited, base_headroom + cap_kv_lazy_reserve(lazy_524k, 32 * GiB));
+    require(capped_budget - uncapped_budget == lazy_524k - 2 * GiB,
+            "capping lazy KV reserve on 32 GiB did not reclaim full 3.14 GiB for RAM complement");
+}
+
+void test_partial_resident_defaults() {
+    using strata::core::detail::choose_partial_resident_defaults;
+    // Partial complement with unset env -> auto-enables RAM_ADAPT=4, DIRECT_AHEAD=2
+    const auto p_unset = choose_partial_resident_defaults(true, nullptr, nullptr);
+    require(p_unset.set_ram_adapt && p_unset.ram_adapt == 4 &&
+            p_unset.set_direct_ahead && p_unset.direct_ahead == 2,
+            "partial complement with unset env did not enable RAM_ADAPT=4, DIRECT_AHEAD=2");
+    const auto p_empty = choose_partial_resident_defaults(true, "", "");
+    require(p_empty.set_ram_adapt && p_empty.ram_adapt == 4 &&
+            p_empty.set_direct_ahead && p_empty.direct_ahead == 2,
+            "partial complement with empty env did not enable defaults");
+    // Explicit env=0 opts out cleanly
+    const auto p_optout_both = choose_partial_resident_defaults(true, "0", "0");
+    require(!p_optout_both.set_ram_adapt && p_optout_both.ram_adapt == 0 &&
+            !p_optout_both.set_direct_ahead && p_optout_both.direct_ahead == 0,
+            "partial complement ignored explicit env=0 opt-out");
+    const auto p_optout_one = choose_partial_resident_defaults(true, "0", nullptr);
+    require(!p_optout_one.set_ram_adapt && p_optout_one.ram_adapt == 0 &&
+            p_optout_one.set_direct_ahead && p_optout_one.direct_ahead == 2,
+            "partial complement did not isolate single-var opt-out");
+    // Explicit custom values are preserved
+    const auto p_custom = choose_partial_resident_defaults(true, "8", "3");
+    require(!p_custom.set_ram_adapt && p_custom.ram_adapt == 8 &&
+            !p_custom.set_direct_ahead && p_custom.direct_ahead == 3,
+            "partial complement overwrote explicit env overrides");
+    // Full complement must NEVER auto-enable RAM_ADAPT / DIRECT_AHEAD (preserves exchange rotation)
+    const auto f_unset = choose_partial_resident_defaults(false, nullptr, nullptr);
+    require(!f_unset.set_ram_adapt && f_unset.ram_adapt == 0 &&
+            !f_unset.set_direct_ahead && f_unset.direct_ahead == 0,
+            "full complement unexpectedly enabled RAM_ADAPT or DIRECT_AHEAD");
+    const auto f_explicit = choose_partial_resident_defaults(false, "4", "2");
+    require(!f_explicit.set_ram_adapt && f_explicit.ram_adapt == 4 &&
+            !f_explicit.set_direct_ahead && f_explicit.direct_ahead == 2,
+            "full complement did not read explicit env values cleanly");
+}
+
 void test_cgroup_memory_budget() {
     using namespace strata::core::detail;
     constexpr uint64_t GiB = 1ull << 30;
@@ -1046,6 +1125,8 @@ int main(int argc, char** argv) {
         test_split_lend_regions();
         test_resident_exchange();
         test_resident_memory_budget();
+        test_kv_lazy_reserve_cap();
+        test_partial_resident_defaults();
         test_pin_pacing();
         test_wait_for_ram();
         test_numa_slice_ranges();

@@ -38,6 +38,22 @@ int main() {
     const int64_t edge_free = reserve_b + (kLateAllocMib * MiB) + min_slots * blob;
     check(auto_cache_slots(edge_free, reserve_b, blob, min_slots).late_priced, "exactly min_slots after the late allocation: priced");
     check(!auto_cache_slots(edge_free - 1, reserve_b, blob, min_slots).late_priced, "one byte less: the old sizing");
+    // explicit --vram-reserve-mib (e.g. 180 MiB on RTX 4080 16 GB) must NOT be inflated by hidden kLateAllocMib
+    check(effective_late_alloc_mib(/*reserve_given=*/false, /*defaults_026=*/false) == kLateAllocMib,
+          "automatic reserve applies kLateAllocMib");
+    check(effective_late_alloc_mib(/*reserve_given=*/true, /*defaults_026=*/false) == 0,
+          "explicit --vram-reserve-mib does not stack kLateAllocMib");
+    check(effective_late_alloc_mib(/*reserve_given=*/false, /*defaults_026=*/true) == 0,
+          "STRATA_DEFAULTS=026 disables kLateAllocMib");
+    const int64_t explicit_res_b = 180 * MiB;
+    const AutoCacheSlots exp_slots = auto_cache_slots(
+        free_b, explicit_res_b, blob, min_slots, effective_late_alloc_mib(/*reserve_given=*/true));
+    const AutoCacheSlots def_slots = auto_cache_slots(
+        free_b, explicit_res_b, blob, min_slots, effective_late_alloc_mib(/*reserve_given=*/false));
+    check(!exp_slots.late_priced && exp_slots.slots == (free_b - explicit_res_b) / blob,
+          "explicit --vram-reserve-mib 180 keeps exact reserve without +256 MiB penalty");
+    check(def_slots.late_priced && exp_slots.slots - def_slots.slots >= (kLateAllocMib * MiB) / blob,
+          "explicit reserve reclaims the ~100+ slots that kLateAllocMib otherwise took");
     std::printf("auto_cache_test: %d checks passed\n", checks);
     return 0;
 }

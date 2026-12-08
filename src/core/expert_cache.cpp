@@ -185,7 +185,20 @@ size_t device_free_bytes() {
                                  (long long) (budget >> 20), (long long) (usage >> 20),
                                  (long long) (dxgi_headroom >> 20));
                 }
+                const size_t before_clamp = free_b;
                 free_b = (std::min)(free_b, dxgi_headroom);
+                if (before_clamp > dxgi_headroom && (before_clamp - dxgi_headroom) > (size_t{512} << 20)) {
+                    static std::atomic<bool> said_dxgi_clamp{false};
+                    if (!said_dxgi_clamp.exchange(true)) {
+                        std::fprintf(stderr, "slenderengine: Windows WDDM DXGI local budget clamps free VRAM by %lld MiB "
+                                             "(CUDA/NVML free %lld MiB -> DXGI headroom %lld MiB of %lld MiB budget; "
+                                             "STRATA_WDDM_BUDGET=0 overrides)\n",
+                                     (long long) ((before_clamp - dxgi_headroom) >> 20),
+                                     (long long) (before_clamp >> 20),
+                                     (long long) (dxgi_headroom >> 20),
+                                     (long long) (budget >> 20));
+                    }
+                }
             }
         } else {
             (void) cudaGetLastError();

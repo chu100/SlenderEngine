@@ -5075,6 +5075,28 @@ int main(int argc, char** argv) {
         setenv(name, val, 0);
 #endif
     };
+    auto apply_partial_resident_defaults = [&](const char* why_label, bool log_on_enable) {
+        const auto prd = strata::core::detail::choose_partial_resident_defaults(
+            true, slender::env_get("RAM_ADAPT"), slender::env_get("DIRECT_AHEAD"));
+        if (prd.set_ram_adapt) {
+            set_env_if_unset("STRATA_RAM_ADAPT", std::to_string(prd.ram_adapt).c_str());
+        }
+        if (prd.set_direct_ahead) {
+            set_env_if_unset("STRATA_DIRECT_AHEAD", std::to_string(prd.direct_ahead).c_str());
+        }
+        if (log_on_enable && (prd.set_ram_adapt || prd.set_direct_ahead)) {
+            std::fprintf(stderr, "slenderengine: %s leaves experts on disk: auto-enabling%s%s "
+                                 "(STRATA_RAM_ADAPT=0 / STRATA_DIRECT_AHEAD=0 opt out)\n",
+                         why_label,
+                         prd.set_ram_adapt ? " STRATA_RAM_ADAPT=4" : "",
+                         prd.set_direct_ahead ? " STRATA_DIRECT_AHEAD=2" : "");
+        }
+    };
+    auto read_ram_adapt_n = []() -> int {
+        if (const char* t = std::getenv("STRATA_RAM_THROUGH"); t != nullptr && t[0] == '1') return 0;   // the reads themselves move the tier
+        const char* e = slender::env_get("RAM_ADAPT");
+        return e != nullptr ? (std::max)(0, std::atoi(e)) : 0;
+    };
     // Low-VRAM GPU profile (<= 4.5 GiB total VRAM, e.g. 4 GB GTX 1650, or <= 3.0 GiB effective free VRAM at start):
     // activates automatically with zero manual env vars (STRATA_LOW_VRAM_PROFILE=0 opts out).
     uint64_t init_vram_total = 0, init_vram_free = 0;
@@ -9983,8 +10005,7 @@ int main(int argc, char** argv) {
         if (o.resident_budget > 0) {
             // Auto-enable adaptive RAM tier promotion + direct read-ahead when a resident RAM budget is active
             // (explicit STRATA_RAM_ADAPT=0 / STRATA_DIRECT_AHEAD=0 opt out).
-            set_env_if_unset("STRATA_RAM_ADAPT", "4");
-            set_env_if_unset("STRATA_DIRECT_AHEAD", "2");
+            apply_partial_resident_defaults("resident RAM budget", /*log_on_enable=*/false);
             std::string why;
             const bool ub = src.set_unbuffered(o.resident_budget, why);
             std::fprintf(stderr, "slenderengine: the file tier reads %s (%s)\n",
@@ -10566,9 +10587,10 @@ int main(int argc, char** argv) {
         // #4474: what the load allocates after the cache that no setting prices (cuBLAS and the lazily loaded modules the prompt path and the
         // verifier warm up, ~245 MiB on every card measured) came out of the reserve, so a card ended 240 MiB under the reserve it was asked to
         // keep (459 MiB free at --vram-reserve-mib 700: under the 512 MiB line the serve check warns about, #2065).  The cache now leaves it too.
-        // Not on a card that could not keep min_slots after it, and not under STRATA_DEFAULTS=026 (the v0.2.6 sizing).
+        // Not on a card that could not keep min_slots after it, not when --vram-reserve-mib was given explicitly, and not under STRATA_DEFAULTS=026.
+        const int64_t late_alloc_mib = strata::core::effective_late_alloc_mib(o.vram_reserve_given, strata::qwen_defaults_026());
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
-            (int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
+            (int64_t) free_b, reserve, blob, min_slots, late_alloc_mib);
         int64_t slots = auto_slots.slots;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
 #if defined(STRATA_GPU_METAL)
@@ -10623,7 +10645,7 @@ int main(int argc, char** argv) {
                              o.expert_cache, (long long) min_slots, (long long) kTightKeep);
                 min_slots = tight_min;
                 g_lend_keep = kTightKeep;
-                auto_slots = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
+                auto_slots = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, late_alloc_mib);
                 int64_t s3 = auto_slots.slots;
                 if (!profile.empty()) s3 = std::min<int64_t>(s3, (int64_t) profile.size());
                 o.expert_cache = (int) std::max<int64_t>(s3, 0);
@@ -10666,7 +10688,7 @@ int main(int argc, char** argv) {
             int64_t pick_chunk = 0, pick_slots = 0, pick_own = 0, pick_late = 0;
             for (const int64_t c : {(int64_t) 1024, (int64_t) 512, (int64_t) 256}) {
                 const int64_t own = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) >> 20) + 64;
-                const int64_t late = strata::qwen_defaults_026() ? 0 : (int64_t) strata::core::kLateAllocMib;
+                const int64_t late = late_alloc_mib;
                 const int64_t room = (int64_t) free_b - mtp_bind - pipe_first - ((own + late + kSpillFloorMib) << 20);
                 const int64_t s = room > 0 ? std::min<int64_t>(room / blob, (int64_t) profile.size()) : 0;
                 if (s >= 64 || (s >= 1 && pick_slots < 64)) { pick_chunk = c; pick_slots = s; pick_own = own; pick_late = late; }
@@ -10712,7 +10734,7 @@ int main(int argc, char** argv) {
             std::string herr;
             if (native_head.to_host(herr)) {
                 free_b = strata::core::device_free_bytes();
-                strata::core::AutoCacheSlots a2 = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
+                strata::core::AutoCacheSlots a2 = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, late_alloc_mib);
                 int64_t s4 = a2.slots;
                 if (!profile.empty()) s4 = std::min<int64_t>(s4, (int64_t) profile.size());
                 if (s4 < min_slots && o.vram_reserve_mib > kSmallReserveMib) {   // the reserve lowered for the smaller cache, as above
@@ -10998,7 +11020,7 @@ int main(int argc, char** argv) {
             size_t free_b = 0, total_b = 0;
             free_b = strata::core::device_free_bytes(); (void) total_b;
 #if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-            const int64_t late_wddm = strata::qwen_defaults_026() ? 0 : ((int64_t) strata::core::kLateAllocMib << 20);
+            const int64_t late_wddm = strata::core::effective_late_alloc_mib(o.vram_reserve_given, strata::qwen_defaults_026()) << 20;
             const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first + mtp_bind + late_wddm;
 #else
             const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first;
@@ -11770,7 +11792,7 @@ int main(int argc, char** argv) {
     // Windows, an unbuffered experts.bin: the prediction reads ahead into the stage buffers (STRATA_DIRECT_AHEAD: threads,
     // default off: on an RTX 4070 Ti only about 28% of the blobs read were used, and text ran about 18% slower with it on)
     if (srcp == &src) {
-        const char* v = std::getenv("STRATA_DIRECT_AHEAD");
+        const char* v = slender::env_get("DIRECT_AHEAD");
         src.set_direct_ahead(v != nullptr ? std::atoi(v) : 0);
     }
     // The eligible top-four live policy uses the same ten guesses per row as the shadow capture.
@@ -11782,8 +11804,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "slenderengine: eligible top-four read-ahead requires the live file source and a guesser\n");
         return 1;
     }
-    if (srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats || at_shadow) &&
-        [] { const char* v = std::getenv("STRATA_LOOKAHEAD"); return v == nullptr || std::atoi(v) != 0; }()) {
+    auto maybe_start_lookahead = [&]() -> bool {
+        if (drive.d.lookahead != nullptr) return true;
+        if (!(srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats || at_shadow) &&
+              [] { const char* v = std::getenv("STRATA_LOOKAHEAD"); return v == nullptr || std::atoi(v) != 0; }()))
+            return true;
         std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
         bool ok = true;
         for (int64_t l = 0; l < g.n_layers && ok; ++l) {
@@ -11798,7 +11823,7 @@ int main(int argc, char** argv) {
         if (ok && lookahead.start(std::move(routers), g.n_embd, g.n_expert, top4 ? 10 : (kv ? std::atoi(kv) : (int) g.n_expert_used), srcp, err, fs_ahead || la_stats || at_shadow)) {
             if (top4 && !lookahead.configure_top4(src, guesser_path, err)) {
                 std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
-                return 1;
+                return false;
             }
             if (top4) std::fprintf(stderr, "slenderengine: eligible top-four SSD read-ahead active\n");
             drive.d.lookahead = &lookahead;
@@ -11815,7 +11840,9 @@ int main(int argc, char** argv) {
                          ok ? err.c_str() : "the routers are not BF16 in the arena");
             err.clear();
         }
-    }
+        return true;
+    };
+    if (!maybe_start_lookahead()) return 1;
     if (top4 && drive.d.lookahead != &lookahead) {
         std::fprintf(stderr, "slenderengine: eligible top-four read-ahead could not start\n");
         return 1;
@@ -13347,6 +13374,12 @@ int main(int argc, char** argv) {
                          o.resident_budget > 0 ? "A larger --resident-budget-gib (the lend region comes after the ranked experts), or a smaller --prefill,"
                                                : "A smaller --prefill, or auto,");
         if (resident_ok) {
+            // Partial RAM complement (auto/soft --resident-experts falling back to kResidentWhatFits or explicit
+            // budget): experts remain on disk outside RAM+VRAM, so auto-enable adaptive RAM promotion + direct
+            // read-ahead BEFORE reserve_exchanges() (so exchange_storage_ does not lock out replace_resident()).
+            if (!src.complement_full()) {
+                apply_partial_resident_defaults("partial RAM complement", /*log_on_enable=*/true);
+            }
             // --adapt-async: when 100% of non-GPU experts live in the page-locked RAM complement, async copy-in
             // reads resident_blob() directly with 0 bounce buffers. That allows raising the 24..36 GiB RAM cap
             // from 32 -> 96 (~166 MiB vs 111 MiB with 2x32, 3x faster warm-up), while keeping 32 on < 24 GiB RAM
@@ -13421,6 +13454,14 @@ int main(int argc, char** argv) {
             const bool ub = src.recheck_unbuffered(why);
             std::fprintf(stderr, "slenderengine: the file tier reads %s%s (%s)\n",
                          ub ? "unbuffered" : "through the file cache", ub == was ? "" : " (changed)", why.c_str());
+            if (ub && !src.direct_ahead_enabled()) {
+                const char* da = slender::env_get("DIRECT_AHEAD");
+                const int da_n = da != nullptr ? std::atoi(da) : 0;
+                if (da_n > 0) {
+                    src.set_direct_ahead(da_n);
+                    if (src.direct_ahead_enabled() && !maybe_start_lookahead()) return 1;
+                }
+            }
             // MODEL-UPDATE round 2 (opt-in STRATA_PROMPT_DIRECT=1): the prompt path's batched reads unbuffered while
             // decode keeps the file cache (z440, UD-Q4_K_XL, 39 GiB budget: all-unbuffered doubled the 6K prompt but
             // cost decode 9-13%).  The same bytes either way.
@@ -18641,6 +18682,7 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             }
         }
+        int serve_ram_adapt_n = read_ram_adapt_n();
         auto maybe_activate_bg_complement = [&]() {
             // Phase 2 (main thread ONLY, at the idle between-requests safe-point when GPU 0 is completely idle):
             if (!bg_comp_pending || !src.bg_complement_done()) return;
@@ -18657,12 +18699,24 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 return;
             }
+            if (!src.complement_full()) {
+                apply_partial_resident_defaults("background partial RAM complement", /*log_on_enable=*/true);
+                serve_ram_adapt_n = read_ram_adapt_n();
+            }
             if (srcp == &src && !experts_mapping_dropped && src.unbuffered() && std::getenv("STRATA_KEEP_MAPPING") == nullptr) {
                 std::string why;
                 const bool dropped = src.drop_mapping(why);
                 experts_mapping_dropped = dropped;
                 std::fprintf(stderr, "slenderengine: the mapped view of the experts %s (%s)\n",
                              dropped ? "is closed" : "stays open", why.c_str());
+            }
+            if (srcp == &src && src.unbuffered() && !src.direct_ahead_enabled()) {
+                const char* da = slender::env_get("DIRECT_AHEAD");
+                const int da_n = da != nullptr ? std::atoi(da) : 0;
+                if (da_n > 0) {
+                    src.set_direct_ahead(da_n);
+                    if (src.direct_ahead_enabled()) (void) maybe_start_lookahead();
+                }
             }
             update_pinned_share();
             if (drive.d.lookahead != nullptr && src.complement_full() && !fs_ahead && !la_stats && !at_shadow &&
@@ -24297,11 +24351,7 @@ int main(int argc, char** argv) {
                 // RAM places of experts of their layer that are not routed to (count below 0.5), one pair per layer,
                 // the largest difference first.  One blob read each, on this thread; the RAM stays the same size, and
                 // the routing, the weights and the VRAM tier's own rule are untouched.
-                static const int ram_adapt_n = [] {
-                    if (const char* t = std::getenv("STRATA_RAM_THROUGH"); t != nullptr && t[0] == '1') return 0;   // the reads themselves move the tier
-                    const char* e = std::getenv("STRATA_RAM_ADAPT");
-                    return e != nullptr ? std::max(0, std::atoi(e)) : 0;
-                }();
+                const int ram_adapt_n = serve_ram_adapt_n;
                 // STRATA_RAM_ADAPT_BG=1 (opt-in): the RAM moves below run on a helper thread during the draft, which reads nothing of the
                 // copy, and are joined right after it, instead of holding the host before the window.  The same moves, a window's copy earlier.
                 static const bool ram_adapt_bg = [] { const char* e = std::getenv("STRATA_RAM_ADAPT_BG"); return e != nullptr && e[0] == '1'; }();
