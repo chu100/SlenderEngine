@@ -16,6 +16,7 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/qsa_prompt_attn_nvfp4.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -290,54 +291,85 @@ void run_attn_suite(const k::QsaShapes& s, const char* label, std::mt19937& rng)
         ++g_fail;
     }
 
-    // 6a. qsa_prompt_attn_batch (ungated)
-    std::vector<float> got_pa((size_t) nq * H * D);
-    ck(cudaMemset(d_out, 0, got_pa.size() * 4), "zero out");
-    const bool pa_ok = k::qsa_prompt_attn_batch(d_q, pools, d_ids, d_steps, cap, s, d_out, nq, nullptr);
-    ck(cudaDeviceSynchronize(), "qsa_prompt_attn_batch");
-    float d_pa = 0.0f;
-    if (pa_ok) {
-        ck(cudaMemcpy(got_pa.data(), d_out, got_pa.size() * 4, cudaMemcpyDeviceToHost), "pa d2h");
-        d_pa = max_diff(got_pa, ref_out);
-        if (d_pa > 5e-4f) {
-            std::fprintf(stderr, "FAIL [%s]: qsa_prompt_attn_batch max_diff=%g\n", label, d_pa);
-            ++g_fail;
-        }
-    } else {
-        std::fprintf(stderr, "FAIL [%s]: qsa_prompt_attn_batch returned false on sm_80+\n", label);
-        ++g_fail;
-    }
-
-    // 6b. qsa_prompt_attn_batch_gated (fused sigmoid gate -> FP16)
-    ck(cudaMemset(d_o16, 0, (size_t) nq * H * D * 2), "zero o16");
-    const bool pag_ok = k::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, cap, s, d_qf, d_o16,
-                                                       (int64_t) H * D, nq, nullptr);
-    ck(cudaDeviceSynchronize(), "qsa_prompt_attn_batch_gated");
-    float d_pag = 0.0f;
-    if (pag_ok) {
-        std::vector<uint16_t> got_o16((size_t) nq * H * D);
-        ck(cudaMemcpy(got_o16.data(), d_o16, got_o16.size() * 2, cudaMemcpyDeviceToHost), "o16 d2h");
-        for (int qi = 0; qi < nq; ++qi) {
-            for (int h = 0; h < H; ++h) {
-                for (int d = 0; d < D; ++d) {
-                    const float a = ref_out[((size_t) qi * H + h) * D + d];
-                    const float gv = h_qf[((size_t) qi * H + h) * 2 * D + D + d];
-                    const float ref_g = k::f32_from_f16(k::f16_from_f32(a * (1.0f / (1.0f + std::exp(-gv)))));
-                    const float got_g = k::f32_from_f16(got_o16[((size_t) qi * H + h) * D + d]);
-                    d_pag = (std::max)(d_pag, std::fabs(got_g - ref_g));
+    // 6. qsa_prompt_attn_batch (ungated) & qsa_prompt_attn_batch_gated across Phase 2 fast paths (fp4 / fp8 / imma / auto)
+    int dev_id = 0;
+    cudaDeviceProp prop{};
+    ck(cudaGetDevice(&dev_id), "cudaGetDevice");
+    ck(cudaGetDeviceProperties(&prop, dev_id), "cudaGetDeviceProperties");
+    const int cc = prop.major * 10 + prop.minor;
+    struct PathSpec { int id; const char* name; int min_cc; };
+    const PathSpec paths[] = {
+        {1, "fp4", 120},
+        {3, "fp8", 89},
+        {2, "imma", 80},
+        {0, "auto", 80},
+    };
+    float d_pa = 0.0f, d_pag = 0.0f;
+    for (const auto& ps : paths) {
+        if (cc < ps.min_cc) continue;
+        k::qsa_prompt_attn_nvfp4_set_path(ps.id);
+        // Test nq=4 (exercises 8q union kernel on G=8, 1q on G=12) AND nq=1 (exercises 1q kernel on G=8 too)
+        const int test_nqs[2] = {nq, 1};
+        for (int ti = 0; ti < 2; ++ti) {
+            const int cur_nq = test_nqs[ti];
+            std::vector<float> got_pa((size_t) cur_nq * H * D);
+            ck(cudaMemset(d_out, 0, got_pa.size() * 4), "zero out");
+            const bool pa_ok = k::qsa_prompt_attn_batch(d_q, pools, d_ids, d_steps, cap, s, d_out, cur_nq, nullptr);
+            ck(cudaDeviceSynchronize(), "qsa_prompt_attn_batch");
+            float cur_pa = 0.0f;
+            if (pa_ok) {
+                ck(cudaMemcpy(got_pa.data(), d_out, got_pa.size() * 4, cudaMemcpyDeviceToHost), "pa d2h");
+                for (size_t i = 0; i < got_pa.size(); ++i)
+                    cur_pa = (std::max)(cur_pa, std::fabs(got_pa[i] - ref_out[i]));
+                if (cur_pa > 1e-3f) {
+                    std::fprintf(stderr, "FAIL [%s path=%s nq=%d]: qsa_prompt_attn_batch max_diff=%g\n",
+                                 label, ps.name, cur_nq, cur_pa);
+                    ++g_fail;
                 }
+            } else {
+                std::fprintf(stderr, "FAIL [%s path=%s nq=%d]: qsa_prompt_attn_batch returned false\n",
+                             label, ps.name, cur_nq);
+                ++g_fail;
+            }
+
+            ck(cudaMemset(d_o16, 0, (size_t) cur_nq * H * D * 2), "zero o16");
+            const bool pag_ok = k::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, cap, s, d_qf, d_o16,
+                                                               (int64_t) H * D, cur_nq, nullptr);
+            ck(cudaDeviceSynchronize(), "qsa_prompt_attn_batch_gated");
+            float cur_pag = 0.0f;
+            if (pag_ok) {
+                std::vector<uint16_t> got_o16((size_t) cur_nq * H * D);
+                ck(cudaMemcpy(got_o16.data(), d_o16, got_o16.size() * 2, cudaMemcpyDeviceToHost), "o16 d2h");
+                for (int qi = 0; qi < cur_nq; ++qi) {
+                    for (int h = 0; h < H; ++h) {
+                        for (int d = 0; d < D; ++d) {
+                            const float a = ref_out[((size_t) qi * H + h) * D + d];
+                            const float gv = h_qf[((size_t) qi * H + h) * 2 * D + D + d];
+                            const float ref_g = k::f32_from_f16(k::f16_from_f32(a * (1.0f / (1.0f + std::exp(-gv)))));
+                            const float got_g = k::f32_from_f16(got_o16[((size_t) qi * H + h) * D + d]);
+                            cur_pag = (std::max)(cur_pag, std::fabs(got_g - ref_g));
+                        }
+                    }
+                }
+                if (cur_pag > 2e-3f) {
+                    std::fprintf(stderr, "FAIL [%s path=%s nq=%d]: qsa_prompt_attn_batch_gated max_diff=%g\n",
+                                 label, ps.name, cur_nq, cur_pag);
+                    ++g_fail;
+                }
+            } else {
+                std::fprintf(stderr, "FAIL [%s path=%s nq=%d]: qsa_prompt_attn_batch_gated returned false\n",
+                             label, ps.name, cur_nq);
+                ++g_fail;
+            }
+            if (ti == 0) {
+                std::printf("    path=%-4s (nq=%d): prompt=%g prompt_gated=%g\n", ps.name, cur_nq, cur_pa, cur_pag);
+                if (ps.id == 0) { d_pa = cur_pa; d_pag = cur_pag; }
             }
         }
-        if (d_pag > 2e-3f) {
-            std::fprintf(stderr, "FAIL [%s]: qsa_prompt_attn_batch_gated max_diff=%g\n", label, d_pag);
-            ++g_fail;
-        }
-    } else {
-        std::fprintf(stderr, "FAIL [%s]: qsa_prompt_attn_batch_gated returned false on sm_80+\n", label);
-        ++g_fail;
     }
+    k::qsa_prompt_attn_nvfp4_set_path(0);
 
-    std::printf("  [%s] step=%g batch=%g rows=%g shared=%g prompt=%g prompt_gated=%g\n",
+    std::printf("  [%s] step=%g batch=%g rows=%g shared=%g prompt(auto)=%g prompt_gated(auto)=%g\n",
                 label, d_step, d_batch, d_rows, d_shared, d_pa, d_pag);
 
     cudaFree(d_k); cudaFree(d_v); cudaFree(d_pt); cudaFree(d_K); cudaFree(d_V);
@@ -475,9 +507,128 @@ void test_snapshot(bool streamed, bool idx_fp16, std::mt19937& rng) {
     for (void* p : h3) cudaFreeHost(p);
 }
 
+void run_bench(std::mt19937& rng) {
+    std::printf("\n=== NVFP4 vs INT8 Kernel Microbenchmark (Qwen4-35B-A3B G=8) ===\n");
+    const k::QsaShapes s = c::qsa_shapes(c::kQwen435BGeometry);
+    const int H = (int) s.n_head, HKV = (int) s.n_head_kv, D = (int) s.head_dim, P = (int) s.page_size;
+    const int n_cells = 8192, n_pages = n_cells / P, n_rows = n_pages * HKV * P;
+    std::vector<int32_t> h_pt(n_pages);
+    for (int i = 0; i < n_pages; ++i) h_pt[(size_t) i] = i;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> h_K((size_t) n_cells * HKV * D), h_V((size_t) n_cells * HKV * D);
+    for (size_t i = 0; i < h_K.size(); ++i) { h_K[i] = nd(rng); h_V[i] = nd(rng); }
+
+    int32_t* d_pt = dalloc<int32_t>(n_pages);
+    float* d_K = dalloc<float>(h_K.size());
+    float* d_V = dalloc<float>(h_V.size());
+    ck(cudaMemcpy(d_pt, h_pt.data(), (size_t) n_pages * 4, cudaMemcpyHostToDevice), "pt");
+    ck(cudaMemcpy(d_K, h_K.data(), h_K.size() * 4, cudaMemcpyHostToDevice), "K");
+    ck(cudaMemcpy(d_V, h_V.data(), h_V.size() * 4, cudaMemcpyHostToDevice), "V");
+
+    int8_t* dk8 = dalloc<int8_t>((size_t) n_rows * D);
+    int8_t* dv8 = dalloc<int8_t>((size_t) n_rows * D);
+    uint16_t* dks8 = dalloc<uint16_t>((size_t) n_rows * (D / 64));
+    uint16_t* dvs8 = dalloc<uint16_t>((size_t) n_rows * (D / 64));
+    ck(cudaMemset(dk8, 17, (size_t) n_rows * D), "dk8");
+    ck(cudaMemset(dv8, 19, (size_t) n_rows * D), "dv8");
+    ck(cudaMemset(dks8, 0x3C, (size_t) n_rows * (D / 64) * 2), "dks8");
+    ck(cudaMemset(dvs8, 0x3C, (size_t) n_rows * (D / 64) * 2), "dvs8");
+
+    uint8_t* dk4 = dalloc<uint8_t>((size_t) n_rows * sizeof(k::Nvfp4KvRow));
+    uint8_t* dv4 = dalloc<uint8_t>((size_t) n_rows * sizeof(k::Nvfp4KvRow));
+    k::kv_append_nvfp4(dk4, dv4, d_pt, 0, n_cells, d_K, d_V, s, nullptr);
+    ck(cudaDeviceSynchronize(), "append");
+
+    k::QsaAttnPools p8{}, p4{};
+    p8.k_q = dk8; p8.k_scale = dks8; p8.v_q = dv8; p8.v_scale = dvs8; p8.page_table = d_pt;
+    p4.k_nvfp4 = dk4; p4.v_nvfp4 = dv4; p4.page_table = d_pt;
+
+    auto bench_ms = [](auto&& fn, int warmup, int iters) {
+        for (int i = 0; i < warmup; ++i) fn();
+        ck(cudaDeviceSynchronize(), "warmup");
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        cudaEventRecord(e0);
+        for (int i = 0; i < iters; ++i) fn();
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        return ms / (float) iters;
+    };
+
+    // Decode microbench
+    const int cap_d = 8192;
+    const uint64_t scr_st = k::qsa_decode_attn_scratch_floats(cap_d, s);
+    float* d_q = dalloc<float>((size_t) 5 * H * D);
+    float* d_out = dalloc<float>((size_t) 5 * H * D);
+    float* d_scr = dalloc<float>(scr_st * 5);
+    int32_t* d_ids = dalloc<int32_t>((size_t) 5 * cap_d);
+    int32_t* d_st = dalloc<int32_t>(5 * k::kStepCount);
+    for (int w : {2048, 4096, 8192}) {
+        std::vector<int32_t> h_ids((size_t) 5 * cap_d, 0), h_st(5 * k::kStepCount, 0);
+        for (int qi = 0; qi < 5; ++qi) {
+            h_st[(size_t) qi * k::kStepCount + k::kStepPos] = w - 5 + qi;
+            h_st[(size_t) qi * k::kStepCount + k::kStepNKv] = w - 4 + qi;
+            h_st[(size_t) qi * k::kStepCount + k::kStepNBid] = (w - 4 + qi) / P;
+            h_st[(size_t) qi * k::kStepCount + k::kStepWidth] = w - 4;
+            for (int j = 0; j < w - 4; ++j) h_ids[(size_t) qi * cap_d + j] = j;
+        }
+        ck(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "ids");
+        ck(cudaMemcpy(d_st, h_st.data(), h_st.size() * 4, cudaMemcpyHostToDevice), "st");
+        const float t8_1 = bench_ms([&]() { k::qsa_decode_attn_step(d_q, p8, d_ids, d_st, cap_d, s, d_scr, d_out, nullptr); }, 10, 50);
+        const float t4_1 = bench_ms([&]() { k::qsa_decode_attn_step(d_q, p4, d_ids, d_st, cap_d, s, d_scr, d_out, nullptr); }, 10, 50);
+        const float t8_5 = bench_ms([&]() { k::qsa_decode_attn_batch_shared(d_q, p8, d_ids, d_st, cap_d, s, d_scr, scr_st, d_out, 5, nullptr); }, 10, 50);
+        const float t4_5 = bench_ms([&]() { k::qsa_decode_attn_batch_shared(d_q, p4, d_ids, d_st, cap_d, s, d_scr, scr_st, d_out, 5, nullptr); }, 10, 50);
+        std::printf("  DECODE w=%4d | step: int8=%.3fms nvfp4=%.3fms (%.2fx) | sh5: int8=%.3fms nvfp4=%.3fms (%.2fx)\n",
+                    w, t8_1, t4_1, t8_1 / t4_1, t8_5, t4_5, t8_5 / t4_5);
+    }
+
+    // Prefill microbench (nq=2048, w=2048, dense & sparse)
+    const int nq_p = 2048, w_p = 2048;
+    float* d_qp = dalloc<float>((size_t) nq_p * H * D);
+    float* d_qf = dalloc<float>((size_t) nq_p * H * 2 * D);
+    uint16_t* d_o16 = dalloc<uint16_t>((size_t) nq_p * H * D);
+    int32_t* d_idp = dalloc<int32_t>((size_t) nq_p * w_p);
+    int32_t* d_stp = dalloc<int32_t>((size_t) nq_p * k::kStepCount);
+    for (int sparse = 0; sparse <= 1; ++sparse) {
+        std::vector<int32_t> h_id((size_t) nq_p * w_p, 0), h_stp((size_t) nq_p * k::kStepCount, 0);
+        for (int qi = 0; qi < nq_p; ++qi) {
+            h_stp[(size_t) qi * k::kStepCount + k::kStepWidth] = w_p;
+            for (int j = 0; j < w_p; ++j) h_id[(size_t) qi * w_p + j] = sparse ? ((j * 3) % n_cells) : j;
+        }
+        ck(cudaMemcpy(d_idp, h_id.data(), h_id.size() * 4, cudaMemcpyHostToDevice), "idp");
+        ck(cudaMemcpy(d_stp, h_stp.data(), h_stp.size() * 4, cudaMemcpyHostToDevice), "stp");
+        const float t8 = bench_ms([&]() {
+            k::qsa_prompt_attn_batch_gated(d_qp, p8, d_idp, d_stp, w_p, s, d_qf, d_o16, (int64_t) H * D, nq_p, nullptr);
+        }, 3, 10);
+        std::printf("  PREFILL (%s, nq=%d, w=%d): int8=%.3fms", sparse ? "sparse" : "dense ", nq_p, w_p, t8);
+        for (auto [pid, pname] : std::initializer_list<std::pair<int, const char*>>{{1, "fp4"}, {3, "fp8"}, {2, "imma"}}) {
+            k::qsa_prompt_attn_nvfp4_set_path(pid);
+            const float tp = bench_ms([&]() {
+                k::qsa_prompt_attn_batch_gated(d_qp, p4, d_idp, d_stp, w_p, s, d_qf, d_o16, (int64_t) H * D, nq_p, nullptr);
+            }, 3, 10);
+            std::printf(" | %s=%.3fms (%.2fx)", pname, tp, t8 / tp);
+        }
+        k::qsa_prompt_attn_nvfp4_set_path(0);
+        std::printf("\n");
+    }
+
+    cudaFree(d_pt); cudaFree(d_K); cudaFree(d_V);
+    cudaFree(dk8); cudaFree(dv8); cudaFree(dks8); cudaFree(dvs8);
+    cudaFree(dk4); cudaFree(dv4);
+    cudaFree(d_q); cudaFree(d_out); cudaFree(d_scr); cudaFree(d_ids); cudaFree(d_st);
+    cudaFree(d_qp); cudaFree(d_qf); cudaFree(d_o16); cudaFree(d_idp); cudaFree(d_stp);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool do_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+    }
     std::printf("=== Running kv_nvfp4_parity test ===\n");
     std::mt19937 rng(12345);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -768,6 +919,7 @@ int main() {
 
     if (g_fail == 0) {
         std::printf("=== kv_nvfp4_parity: ALL TESTS PASSED! ===\n");
+        if (do_bench) run_bench(rng);
         return 0;
     }
     std::fprintf(stderr, "=== kv_nvfp4_parity: FAILED (%d failures) ===\n", g_fail);

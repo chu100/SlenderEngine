@@ -87,14 +87,51 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
         for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] >> 4) - 8) * d;
     }
 }
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+__device__ __forceinline__ __half ue4m3_to_f16_fast(uint8_t x) {
+    const uint32_t u = (x == 0x7Fu) ? 0u : (uint32_t) x;
+#if __CUDA_ARCH__ >= 890
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((unsigned short) u));
+    return __ushort_as_half((uint16_t) (h2 & 0xFFFFu));
+#else
+    const uint32_t e = (u >> 3) & 0xFu;
+    const uint32_t m = u & 0x7u;
+    const float norm = __uint_as_float(((e + 120u) << 23) | (m << 20));
+    const float sub = (float) m * 0.001953125f;
+    return __float2half_rn(e == 0u ? sub : norm);
+#endif
+}
+
+__device__ __forceinline__ __half2 e2m1x2_to_f16x2_fast(uint32_t u8) {
+    const uint32_t sel = ((u8 & 0x07u) << 4) | ((u8 & 0x70u) << 8);
+    uint32_t h = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+    h |= ((u8 & 0x08u) << 12) | ((u8 & 0x80u) << 24);
+    return *reinterpret_cast<const __half2*>(&h);
+}
+#endif
+
 __device__ __forceinline__ void load8_nvfp4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const Nvfp4KvRow* r = reinterpret_cast<const Nvfp4KvRow*>(
         (value ? p.v_nvfp4 : p.k_nvfp4) + row * (long long) sizeof(Nvfp4KvRow));
-    const uint32_t w = *reinterpret_cast<const uint32_t*>(r->qs + (d0 >> 1));
-    const float sc = 0.5f * nvfp4_ue4m3_to_f32(r->d[d0 >> 4]);
+    const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(r->qs + (d0 >> 1)));
+    const uint8_t d_byte = __ldg(&r->d[d0 >> 4]);
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+    // Every (E2M1 * UE4M3) product fits in 6 significand bits and [2^-10, 2688], so __hmul2 is 0-ULP exact in FP16.
+    const __half2 sc_h2 = __half2half2(ue4m3_to_f16_fast(d_byte));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __half2 v2 = __hmul2(e2m1x2_to_f16x2_fast((w >> (8 * j)) & 0xFFu), sc_h2);
+        const float2 f = __half22float2(v2);
+        out[2 * j] = f.x;
+        out[2 * j + 1] = f.y;
+    }
+#else
+    const float sc = 0.5f * nvfp4_ue4m3_to_f32(d_byte);
 #pragma unroll
     for (int k = 0; k < 8; ++k)
         out[k] = (float) nvfp4_e2m1_x2_i8((w >> (4 * k)) & 15u) * sc;
+#endif
 }
 template <int KV_MODE>
 __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
@@ -298,9 +335,15 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
             v = (float) p.v_q[srow[c] * HD + t] * sc;
         } else if constexpr (KV_MODE == 4) {   // native NVFP4 (kv_nvfp4.hpp, unrotated)
             const Nvfp4KvRow* r = reinterpret_cast<const Nvfp4KvRow*>(p.v_nvfp4 + srow[c] * (long long) sizeof(Nvfp4KvRow));
-            const uint8_t byte = r->qs[t >> 1];
+            const uint8_t byte = __ldg(&r->qs[t >> 1]);
+            const uint8_t d_byte = __ldg(&r->d[t >> 4]);
             const uint32_t nib = (t & 1) ? (uint32_t) (byte >> 4) : (uint32_t) (byte & 0x0Fu);
-            v = (float) nvfp4_e2m1_x2_i8(nib) * (0.5f * nvfp4_ue4m3_to_f32(r->d[t >> 4]));
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+            const uint32_t h16 = __byte_perm(0x3E3C3800u, 0x46444240u, (nib & 7u) << 4) | ((nib & 8u) << 12);
+            v = __half2float(__hmul(__ushort_as_half((uint16_t) h16), ue4m3_to_f16_fast(d_byte)));
+#else
+            v = (float) nvfp4_e2m1_x2_i8(nib) * (0.5f * nvfp4_ue4m3_to_f32(d_byte));
+#endif
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
@@ -576,9 +619,15 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
         return (float) p.v_q[row * HD + d] * sc;
     } else if constexpr (KV_MODE == 4) {   // native NVFP4 (kv_nvfp4.hpp, unrotated)
         const Nvfp4KvRow* r = reinterpret_cast<const Nvfp4KvRow*>(p.v_nvfp4 + row * (long long) sizeof(Nvfp4KvRow));
-        const uint8_t byte = r->qs[d >> 1];
+        const uint8_t byte = __ldg(&r->qs[d >> 1]);
+        const uint8_t d_byte = __ldg(&r->d[d >> 4]);
         const uint32_t nib = (d & 1) ? (uint32_t) (byte >> 4) : (uint32_t) (byte & 0x0Fu);
-        return (float) nvfp4_e2m1_x2_i8(nib) * (0.5f * nvfp4_ue4m3_to_f32(r->d[d >> 4]));
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+        const uint32_t h16 = __byte_perm(0x3E3C3800u, 0x46444240u, (nib & 7u) << 4) | ((nib & 8u) << 12);
+        return __half2float(__hmul(__ushort_as_half((uint16_t) h16), ue4m3_to_f16_fast(d_byte)));
+#else
+        return (float) nvfp4_e2m1_x2_i8(nib) * (0.5f * nvfp4_ue4m3_to_f32(d_byte));
+#endif
     } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
         constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
         const int b = d / QK4_0;

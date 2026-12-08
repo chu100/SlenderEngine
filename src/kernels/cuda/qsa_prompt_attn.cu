@@ -11,6 +11,8 @@
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_qsa_attn.hpp"
+#elif !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/qsa_prompt_attn_nvfp4.hpp"
 #endif
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -3685,12 +3687,18 @@ bool prompt_attn_batch_g(const float* q, const QsaAttnPools& pools, const int32_
     if constexpr (GATE) {
         if (volta) return false;
     }
-    if (pools.k_nvfp4 != nullptr) {   // NVFP4 K and V (--kv nvfp4): mode 5. STRATA_PROMPT_ATTN_NVFP4=0: old kernel (A/B)
+    if (pools.k_nvfp4 != nullptr) {   // NVFP4 K and V (--kv nvfp4): Phase 2 fast TC (sm_80+) or Phase 1 mode 5 fallback
         static const bool nvfp4_off = [] {
             const char* v = std::getenv("STRATA_PROMPT_ATTN_NVFP4");
             return v != nullptr && v[0] == '0';
         }();
         if (nvfp4_off || volta || pools.v_nvfp4 == nullptr) return false;
+#if !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        if (!turing && qsa_prompt_attn_nvfp4_fast(q, pools, ids, steps, cap, s, attn, n_q, st,
+                                                  GATE ? qf : nullptr, GATE ? o16 : nullptr, ld16)) {
+            return true;
+        }
+#endif
         return launch<G, 5, false, GATE>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
     }
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)
