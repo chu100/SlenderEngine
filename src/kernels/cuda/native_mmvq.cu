@@ -35,6 +35,8 @@
 #include "s26_tsum.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
+#elif !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_dense_gemv.hpp"
 #endif
 #include "strata/kernels/pdl.hpp"
 
@@ -4667,6 +4669,14 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         launch_check();
         return true;
     }
+#elif !defined(STRATA_HIP_GFX906)
+    if (ggml_type == 8 && ncols <= 8) {
+        const auto& reg = q8_packed_registry();
+        if (!reg.count(w1) && !reg.count(w2) &&
+            hip_dense_gemv_q8_0_dual(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out, ncols, stream)) {
+            return true;
+        }
+    }
 #endif
     if (ncols > 8) return false;
     using F = SmallTraits<Q80Block, 8>;
@@ -4694,6 +4704,12 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ncols >= 1 && ncols <= 8 &&
+        hip_dense_gemv_q8_0(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
+#endif
 #if !defined(__HIPCC__)
     if (g_multi_exact && q80_coalesced_on()) {
         validate_shape(n_in, ncols, 32);

@@ -4,6 +4,9 @@
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_dense_gemv.hpp"
+#endif
 
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -726,6 +729,10 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
     if (n_out < 64 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (hip_dense_gemv_bf16(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, stream, w_aux, y_aux, ldy_aux))
+        return true;
+#endif
     const cudaStream_t st = (cudaStream_t) stream;
     const int ni = (int) n_in, no = (int) n_out;
     if (mmvf_rows_enabled()) {
@@ -763,6 +770,12 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (n_tok >= 1 && n_tok <= 8 &&
+        hip_dense_gemv_bf16(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, stream)) {
+        return;
+    }
+#endif
     const cudaStream_t st = (cudaStream_t) stream;
     if (mmvf_rows_enabled() && n_out >= 64 && n_tok >= 2 && n_tok <= 8) {
         const int ni = (int) n_in, no = (int) n_out;
@@ -831,6 +844,11 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (hip_dense_gemv_bf16(x, n_in, w, y, n_out, (int) n_in, (int) n_out, 1, stream)) {
+        return;
+    }
+#endif
     const cudaStream_t st = (cudaStream_t) stream;
 #define STRATA_MMVF_CASE(N) case N: \
     bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break

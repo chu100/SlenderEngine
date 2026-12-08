@@ -27,6 +27,14 @@
 
 namespace {
 
+void set_env_var(const char* name, const char* val) {
+#if defined(_WIN32)
+    _putenv_s(name, val);
+#else
+    setenv(name, val, 1);
+#endif
+}
+
 constexpr int kHC = 4;
 
 uint32_t xorshift32(uint32_t& s) {
@@ -164,12 +172,12 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
     auto a_hip = make_args(hip);
 
     // 1. Run baseline fused_gr.cu launch_q8 (with SLENDER_HIP_NATIVE_HC=0)
-    setenv("SLENDER_HIP_NATIVE_HC", "0", 1);
+    set_env_var("SLENDER_HIP_NATIVE_HC", "0");
     const bool ref_q8 = strata::kernels::fused_gr_read_multi(a_ref.data(), T, dScratch, stream);
     CHECK_HIP(hipStreamSynchronize(stream));
 
     // 2. Run native HIP Q8_0 HC kernel (with SLENDER_HIP_NATIVE_HC=1)
-    setenv("SLENDER_HIP_NATIVE_HC", "1", 1);
+    set_env_var("SLENDER_HIP_NATIVE_HC", "1");
     const bool hip_q8 = strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);
     CHECK_HIP(hipStreamSynchronize(stream));
 
@@ -226,7 +234,7 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
     CHECK_HIP(hipEventCreate(&e1));
     constexpr int kReads = 80;
 
-    setenv("SLENDER_HIP_NATIVE_HC", "0", 1);
+    set_env_var("SLENDER_HIP_NATIVE_HC", "0");
     CHECK_HIP(hipEventRecord(e0, stream));
     for (int i = 0; i < kReads; ++i) {
         strata::kernels::fused_gr_read_multi(a_ref.data(), T, dScratch, stream);
@@ -236,7 +244,7 @@ int run_case(int N, int LR, int T, bool apply, hipStream_t stream) {
     float base_ms = 0.0f;
     CHECK_HIP(hipEventElapsedTime(&base_ms, e0, e1));
 
-    setenv("SLENDER_HIP_NATIVE_HC", "1", 1);
+    set_env_var("SLENDER_HIP_NATIVE_HC", "1");
     CHECK_HIP(hipEventRecord(e0, stream));
     for (int i = 0; i < kReads; ++i) {
         strata::kernels::fused_gr_read_multi(a_hip.data(), T, dScratch, stream);

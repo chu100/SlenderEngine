@@ -4993,6 +4993,16 @@ int main(int argc, char** argv) {
                     // (the box reports 84.7 GiB free at a 64K context).  STRATA_GFX1151_CHUNK=0 keeps 6,144.
                     o.prefill_chunk = std::max<int64_t>(o.prefill_chunk, 16384);
                 }
+            } else if (win_host && !all_igpu && o.prefill_auto_bare && ad.totalGlobalMem > 0 &&
+                       ad.totalGlobalMem <= (uint64_t) (10.5 * 1073741824.0)) {
+                // Windows WDDM 8 GB discrete HIP cards (RX 6600 gfx1032 / RX 7600 gfx1102): cap bare --prefill auto at
+                // 4096 tokens so single-chunk kernel submissions stay well inside Windows' 2s TDR timeout and keep
+                // WDDM commit charge / prompt-loan headroom safe on 32 GB hosts. Explicit --prefill N / auto:N wins.
+                constexpr int64_t kWinHip8GbAutoCap = 4096;
+                if (o.prefill_auto_cap == 0 || o.prefill_auto_cap > kWinHip8GbAutoCap) {
+                    o.prefill_auto_cap = kWinHip8GbAutoCap;
+                    o.prefill_chunk = (std::min)(o.prefill_chunk, o.prefill_auto_cap);
+                }
             }
             // 0.2.8: the Strix Halo prompt path keeps its own buffers instead of lending cache slots.  A lent slot's expert
             // is re-read from the host arena during every chunk, and on this box that copy runs at ~0.5 GB/s (the arena is
@@ -5153,17 +5163,36 @@ int main(int argc, char** argv) {
                                   : ((init_vram_total > 0 && init_vram_total <= (6ull << 30)) || long_ctx_tight);
         strata::core::qsa_set_idx_fp16(idx_fp16);
         const char* rope_env = slender::env_get("ROPE_ON_HOST");
+#if defined(STRATA_USE_HIP)
+        bool hip_discrete_tight = false;
+        if (o.max_context >= 16384 && init_vram_total > 0 && init_vram_total <= (uint64_t) (10.5 * 1073741824.0)) {
+            cudaDeviceProp hp{};
+            if (cudaGetDeviceProperties(&hp, primary_device) == cudaSuccess && hp.integrated == 0)
+                hip_discrete_tight = true;
+            else
+                (void) cudaGetLastError();
+        }
+        const bool rope_on_host = (rope_env != nullptr && rope_env[0] != '\0')
+                                      ? (std::atoi(rope_env) != 0)
+                                      : (low_vram_profile || hip_discrete_tight);
+#else
         const bool rope_on_host = (rope_env != nullptr && rope_env[0] != '\0')
                                       ? (std::atoi(rope_env) != 0)
                                       : (low_vram_profile ||
                                          (init_vram_total > 0 && init_vram_total <= (6ull << 30)) ||
                                          long_ctx_tight);
+#endif
         strata::core::qsa_set_rope_on_host(rope_on_host);
         if (idx_fp16) {
             std::fprintf(stderr, "slenderengine: QSA idx_pooled FP16 ON (-50%% indexer VRAM, -160 MiB at 262K; "
                                  "STRATA_IDX_FP16=0 opts out)\n");
         }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP)
+        if (rope_on_host && o.max_context >= 16384) {
+            std::fprintf(stderr, "slenderengine: QSA RoPE table on pinned host RAM ON (-64 MiB VRAM at 262K, "
+                                 "0-ULP identical; STRATA_ROPE_ON_HOST=0 opts out)\n");
+        }
+#elif !defined(STRATA_GPU_METAL)
         if (rope_on_host && o.max_context >= 65536) {
             std::fprintf(stderr, "slenderengine: QSA RoPE table on pinned host RAM ON (-64 MiB VRAM at 262K, "
                                  "0-ULP identical; STRATA_ROPE_ON_HOST=0 opts out)\n");
@@ -6545,6 +6574,27 @@ int main(int argc, char** argv) {
         if (probed_any && min_major >= 8) {
             if (o.batch >= 2) return strata::core::GdnStateDtype::BF16;
             if (min_vram != SIZE_MAX && min_vram <= (13ull << 30))
+                return strata::core::GdnStateDtype::BF16;
+        }
+#elif defined(STRATA_USE_HIP)
+        if (low_vram_profile) return strata::core::GdnStateDtype::BF16;
+        size_t min_vram = SIZE_MAX;
+        bool all_discrete = true;
+        bool probed_any = false;
+        std::vector<int> gdn_devs{primary_device};
+        if (multi_gpu) gdn_devs.insert(gdn_devs.end(), split_devs.begin(), split_devs.end());
+        for (int d : gdn_devs) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, d) == cudaSuccess) {
+                if (prop.integrated != 0) all_discrete = false;
+                if (prop.totalGlobalMem > 0) min_vram = (std::min)(min_vram, (size_t) prop.totalGlobalMem);
+                probed_any = true;
+            }
+            (void) cudaGetLastError();
+        }
+        if (probed_any && all_discrete) {
+            constexpr size_t kHipBf16MaxVram = (size_t) (10.5 * 1073741824.0);
+            if (o.batch >= 2 || (min_vram != SIZE_MAX && min_vram <= kHipBf16MaxVram))
                 return strata::core::GdnStateDtype::BF16;
         }
 #endif
@@ -10453,12 +10503,29 @@ int main(int argc, char** argv) {
         if (!o.vram_reserve_given && o.vram_reserve_mib < kWddmAutoReserveMib) {
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
             size_t fb_now = 0, tb_now = 0;
-            // #1709: a 16 GB card (RX 9070 XT, 7800 XT) reports 15.9 GiB, just under 16: the floor is for 15 GiB and up
-            if (cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess && tb_now >= (15ull << 30)) {
+            // #1709: a 16 GB card (RX 9070 XT, 7800 XT) reports 15.9 GiB, just under 16: the floor is for 15 GiB and up.
+            // On <= 9.5 GiB discrete Windows HIP cards (RX 6600 gfx1032 8 GB), keep 800 MiB (or STRATA_WDDM_RESERVE_MIB)
+            // so Windows 11 DWM compositor never forces WDDM paging of hot VRAM experts into DDR4 host RAM.
+            const char* wr_env = slender::env_get("WDDM_RESERVE_MIB");
+            const bool wr_given = wr_env != nullptr && wr_env[0] != '\0';
+            if (wr_given) {
+                const int wddm_reserve = (std::max)(0, std::atoi(wr_env));
+                std::fprintf(stderr, "slenderengine: expert cache auto: Windows HIP keeps %d MiB free "
+                                     "(STRATA_WDDM_RESERVE_MIB; was %d MiB)\n", wddm_reserve, o.vram_reserve_mib);
+                o.vram_reserve_mib = wddm_reserve;
+            } else if (cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess && tb_now >= (15ull << 30)) {
                 std::fprintf(stderr, "slenderengine: expert cache auto: Windows keeps %d MiB free after the cache on a card "
                                      "this size (the default %d MiB left 323 MiB on a 20 GB card and Windows paged, #1376); "
                                      "--vram-reserve-mib N sets it\n", kWddmAutoReserveMib, o.vram_reserve_mib);
                 o.vram_reserve_mib = kWddmAutoReserveMib;
+            } else if (tb_now > 0 && tb_now <= (uint64_t) (9.5 * 1073741824.0)) {
+                const int kWinHip8GbReserveMib = low_vram_profile ? 220 : 800;
+                if (o.vram_reserve_mib != kWinHip8GbReserveMib) {
+                    std::fprintf(stderr, "slenderengine: expert cache auto: Windows HIP 8 GB keeps %d MiB free "
+                                         "(was %d MiB) for WDDM compositor headroom; --vram-reserve-mib N or STRATA_WDDM_RESERVE_MIB sets it\n",
+                                 kWinHip8GbReserveMib, o.vram_reserve_mib);
+                    o.vram_reserve_mib = kWinHip8GbReserveMib;
+                }
             }
 #elif defined(_WIN32) && !defined(STRATA_GPU_METAL)
             // Windows WDDM CUDA: STRATA_WINDOW_GRAPH_CAP=4 + DFlash2 Windows <=4 graph cap +

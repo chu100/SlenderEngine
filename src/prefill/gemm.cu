@@ -625,7 +625,11 @@ bool prompt_f16() {
     if (on) std::fprintf(stderr, "slenderengine prefill: HIP device %d%s%s - STRATA_HIP_PROMPT_F16=1: the prompt's 16-bit GEMMs run FP16 in and out "
                                  "(rocBLAS is tuned only for that on gfx103x; not bit-identical to the default)%s",
                          dev, p.gcnArchName[0] ? " " : "", p.gcnArchName, "\n");
-    else if (e == nullptr && std::strncmp(p.gcnArchName, "gfx103", 6) == 0)
+    else if (e == nullptr && std::strncmp(p.gcnArchName, "gfx103", 6) == 0
+#if !defined(STRATA_HIP_GFX906)
+             && !strata::kernels::hip_dense_gemm_enabled()
+#endif
+    )
         std::fprintf(stderr, "slenderengine prefill: HIP device %d %s - tip: STRATA_HIP_PROMPT_F16=1 reads long prompts about 2x faster here "
                              "(FP16 prompt GEMMs, rocBLAS is tuned only for FP16 on gfx103x; the numbers differ slightly, see docs/AMD_HIP.md)%s",
                      dev, p.gcnArchName, "\n");

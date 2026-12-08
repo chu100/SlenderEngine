@@ -35,9 +35,10 @@ inline bool gfx_arch_is_gfx1151(const char* gcn) { return gfx_arch_is(gcn, "gfx1
 /// RDNA4 (Radeon AI PRO R9700 = gfx1201, RX 9070 / 9070 XT = gfx1201, RX 9060 = gfx1200).
 inline bool gfx_arch_is_gfx12(const char* gcn) { return gfx_arch_is(gcn, "gfx1200") || gfx_arch_is(gcn, "gfx1201"); }
 
-/// RDNA2 (RX 6800 / 6900 = gfx1030, RX 6700 = gfx1031, RX 6600 = gfx1032).
+/// RDNA2 (RX 6800/6900 = gfx1030, RX 6700 = gfx1031, RX 6600 = gfx1032, RX 6400/6500 = gfx1034, Rembrandt/Raphael = gfx1035/gfx1036).
 inline bool gfx_arch_is_gfx103(const char* gcn) {
-    return gfx_arch_is(gcn, "gfx1030") || gfx_arch_is(gcn, "gfx1031") || gfx_arch_is(gcn, "gfx1032");
+    return gfx_arch_is(gcn, "gfx1030") || gfx_arch_is(gcn, "gfx1031") || gfx_arch_is(gcn, "gfx1032") ||
+           gfx_arch_is(gcn, "gfx1034") || gfx_arch_is(gcn, "gfx1035") || gfx_arch_is(gcn, "gfx1036");
 }
 
 }  // namespace strata::kernels

@@ -621,6 +621,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/hip/moe_decode_kq_hip.hip
       src/kernels/hip/qsa_attn_hip.hip
       src/kernels/hip/dense_gemm_hip.hip
+      src/kernels/hip/dense_gemv_hip.hip
       src/kernels/hip/hc_q8_hip.hip)
   endif()
   target_include_directories(strata_kernels PRIVATE ${_strata_gpu_include_directories})
@@ -1410,6 +1411,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       target_link_libraries(hip_dense_gemm_parity PRIVATE strata_kernels strata_hip_runtime ${_strata_gpu_blas_target})
       add_test(NAME hip_dense_gemm_parity COMMAND hip_dense_gemm_parity)
       list(APPEND _strata_hip_tests hip_dense_gemm_parity)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/dense_gemv_hip_parity.cpp")
+      add_executable(hip_dense_gemv_parity tests/hip/dense_gemv_hip_parity.cpp)
+      target_link_libraries(hip_dense_gemv_parity PRIVATE strata_kernels strata_hip_runtime)
+      add_test(NAME hip_dense_gemv_parity COMMAND hip_dense_gemv_parity)
+      list(APPEND _strata_hip_tests hip_dense_gemv_parity)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/hc_q8_hip_parity.cpp")
       add_executable(hip_hc_q8_parity tests/hip/hc_q8_hip_parity.cpp)

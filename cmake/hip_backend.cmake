@@ -10,9 +10,9 @@ endif()
 # same LDS limit and wave32 but an older dot4 instruction (v_dot4_i32_i8, hip_compat/intrinsics.hpp); a community
 # report ran it (#311), the maintainers have not. gfx1151 (Ryzen AI Max / Strix Halo, Radeon 8060S, RDNA3.5) is the
 # same wave32 / 64 KiB LDS / sudot4 family as gfx1100, on a unified-memory APU; experimental.
-set(_strata_hip_validated gfx1100 gfx1201)
-set(_strata_hip_community gfx1101 gfx1200)
-set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1103 gfx1030 gfx1031 gfx1032 gfx1034 gfx1150 gfx1151 gfx1152)   # gfx1103: Radeon 780M iGPU, opt-in, WMMA kernels like gfx1100; gfx1152: Krackan, Radeon 860M / 840M (#1625), builds with the portable kernels, no card report yet
+set(_strata_hip_validated gfx1030 gfx1032 gfx1100 gfx1201)
+set(_strata_hip_community gfx1031 gfx1101 gfx1200)
+set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1034 gfx1035 gfx1036 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152)   # gfx1103: Radeon 780M iGPU, opt-in, WMMA kernels like gfx1100; gfx1152: Krackan, Radeon 860M / 840M (#1625), builds with the portable kernels, no card report yet
 # CMake hands HIP a ';' list, but a -DCMAKE_HIP_ARCHITECTURES typed by hand (or ROCm's own Windows tooling) may use
 # spaces, which foreach(IN LISTS) would otherwise treat as one element.
 string(REPLACE " " ";" _strata_hip_norm "${CMAKE_HIP_ARCHITECTURES}")
@@ -130,6 +130,12 @@ else()
 endif()
 target_compile_options(strata_hip_runtime INTERFACE
   "$<$<COMPILE_LANGUAGE:HIP>:-include>" "$<$<COMPILE_LANGUAGE:HIP>:${_strata_hip_force}>")
+list(LENGTH STRATA_HIP_ARCH_LIST _strata_hip_narch)
+set(STRATA_HIP_PARALLEL_JOBS 4 CACHE STRING "Clang -parallel-jobs count for multi-arch HIP device compilation (<=1 disables)")
+if(_strata_hip_narch GREATER 1 AND STRATA_HIP_PARALLEL_JOBS GREATER 1)
+  target_compile_options(strata_hip_runtime INTERFACE
+    "$<$<COMPILE_LANGUAGE:HIP>:-parallel-jobs=${STRATA_HIP_PARALLEL_JOBS}>")
+endif()
 
 # CMake does not infer HIP from Strata's existing CUDA-shaped .cu suffixes.
 file(GLOB_RECURSE _strata_hip_sources CONFIGURE_DEPENDS

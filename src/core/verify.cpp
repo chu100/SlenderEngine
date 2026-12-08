@@ -53,6 +53,9 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_dense_gemv.hpp"
+#endif
 #if !defined(STRATA_GPU_METAL)
 #include "strata/kernels/ple_p2p.hpp"
 #include "strata/kernels/q80_bitplane_head.hpp"
@@ -2914,6 +2917,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     std::getenv("STRATA_Q8_SM60") == nullptr &&
                     strata::kernels::native_mmvq_multi_exact() &&
                     strata::kernels::fused_gdn_qkv_z_q8_0_supported((int) N, n);
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    fuse_gdn_qkv_z_on() && !br && !prof_on_ &&
+                    wqkv->native_type == 8 && wg->native_type == 8 &&
+                    !strata::kernels::native_q8_0_packed_enabled() &&
+                    n >= 1 && n <= 8 && strata::kernels::hip_dense_gemv_enabled();
 #else
                     false;
 #endif
@@ -2950,9 +2958,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) gdn_sidem, (long) gdn_side_proj, (long) br);
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld qkv+z fused=%ld batch_rows=%ld", (long) fuse_ab, (long) fuse_qkv_z, (long) batch_rec_);
                 if (fuse_qkv_z) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    if (!strata::kernels::hip_dense_gemv_q8_0_dual(wqkv->native_data, wg->native_data, xq_,
+                                                                   qkv + (size_t) tb * C, z_ + (size_t) tb * ZV,
+                                                                   (int) N, (int) C, (int) ZV, n, cs)) {
+                        mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                        mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                    }
+#else
                     strata::kernels::fused_gdn_qkv_z_q8_0(wqkv->native_data, wg->native_data, xq_,
                                                           qkv + (size_t) tb * C, z_ + (size_t) tb * ZV,
                                                           (int) N, (int) C, (int) ZV, n, cs);
+#endif
                 } else if (!gdn_side_proj) {
                     mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with gdn_side_proj: above, first
                     if (z_early) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);

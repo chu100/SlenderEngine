@@ -1,0 +1,52 @@
+// include/strata/kernels/hip_dense_gemv.hpp - Native AMD RDNA wave32 decode dense GEMV (Q8_0, BF16, FP16).
+//
+// Zero-extra-VRAM, zero-LDS-barrier, 1-cycle DPP wave32 decode GEMVs for T = 1..8:
+//   - Q8_0 x Q8_1 (single & dual-matrix fused pair): 4-byte-aligned 8-block (256-elem) coalesced loads,
+//     1-cycle DPP quad broadcast + row_shl:1 unpack, native sdot4 (gfx103x) / sudot4 (gfx11/gfx12),
+//     zero dead warps on small-K shapes (shared_down n_in=512).
+//   - BF16 x FP32 (single & aux-fused router + shared_gate_inp): 128-bit uint4/float4 coalesced loads,
+//     1-cycle DPP wave32 reduction, 1-wave-per-block CU spreading for small n_out (ab, k_idx).
+//   - FP16 x FP32: 128-bit uint4/float4 coalesced loads, native v_dot2_f32_f16 (fdot2) + DPP reduction.
+//
+// Opt-out: SLENDER_HIP_NATIVE_GEMV=0.
+#pragma once
+
+#include <cstdint>
+
+namespace strata::kernels {
+
+/// Returns true if native RDNA wave32 HIP decode dense GEMV is enabled on the current device
+/// (false off HIP, on gfx906, or when SLENDER_HIP_NATIVE_GEMV=0).
+bool hip_dense_gemv_enabled();
+
+/// Native RDNA wave32 Q8_0 x Q8_1 decode GEMV for ncols in 1..8:
+///   y[c * n_out + o] = W_q8_0[o, :] . X_q8_1[c, :]
+/// Returns false if unsupported/disabled (leaving y untouched so caller falls back).
+bool hip_dense_gemv_q8_0(const void* w_q8_0, const void* x_q8_1, float* y,
+                         int n_in, int n_out, int ncols, void* stream);
+
+/// Native RDNA wave32 dual-matrix Q8_0 x Q8_1 decode GEMV for ncols in 1..8 sharing X_q8_1:
+///   y1[c * n_out1 + o] = W1[o, :] . X[c, :]
+///   y2[c * n_out2 + o] = W2[o, :] . X[c, :]
+/// When n_out1 == n_out2 (shared_gate + shared_up), computes both rows in the same wave to halve X reads.
+/// When n_out1 != n_out2 (gdn_qkv + gdn_z), runs both matrices in one fused launch.
+/// Returns false if unsupported/disabled.
+bool hip_dense_gemv_q8_0_dual(const void* w1_q8_0, const void* w2_q8_0, const void* x_q8_1,
+                              float* y1, float* y2, int n_in, int n_out1, int n_out2,
+                              int ncols, void* stream);
+
+/// Native RDNA wave32 BF16 x FP32 decode GEMV for ncols in 1..8:
+///   y[c * ldy + o] = W_bf16[o, :] . X_f32[c * ldx + :]
+/// Optional 1-row auxiliary matrix (w_aux, y_aux, ldy_aux) fuses router + shared_gate_inp in 1 launch.
+/// Returns false if unsupported/disabled.
+bool hip_dense_gemv_bf16(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                         int n_in, int n_out, int ncols, void* stream,
+                         const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0);
+
+/// Native RDNA wave32 FP16 x FP32 decode GEMV for ncols in 1..8:
+///   y[c * ldy + o] = W_f16[o, :] . X_f32[c * ldx + :]
+/// Returns false if unsupported/disabled.
+bool hip_dense_gemv_f16(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                        int n_in, int n_out, int ncols, void* stream);
+
+}  // namespace strata::kernels

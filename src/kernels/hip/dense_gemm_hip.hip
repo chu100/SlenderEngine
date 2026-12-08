@@ -54,6 +54,7 @@ __device__ __forceinline__ float hip_fdot2_u32(uint32_t a_bits, uint32_t b_bits,
     __builtin_memcpy(&a, &a_bits, sizeof(a));
     __builtin_memcpy(&b, &b_bits, sizeof(b));
 #if (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+     defined(__gfx1035__) || defined(__gfx1036__) || \
      defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)) && \
     __has_builtin(__builtin_amdgcn_fdot2)
@@ -85,6 +86,7 @@ template <int O>
 __device__ __forceinline__ int dpp_xor_i32(int bits) {
 #if defined(__HIP_DEVICE_COMPILE__) && \
     (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+     defined(__gfx1035__) || defined(__gfx1036__) || \
      defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
      defined(__gfx1200__) || defined(__gfx1201__))

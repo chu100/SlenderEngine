@@ -984,15 +984,29 @@ bool qsa_idx_fp16() { return g_idx_fp16; }
 void qsa_set_rope_on_host(bool enabled) { g_rope_on_host_override = enabled ? 1 : 0; }
 
 static bool qsa_rope_on_host(int64_t max_cells) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP)
+    if (max_cells < 16384) return false;
+#else
     if (max_cells < 65536) return false;
+#endif
     if (const char* v = slender::env_get("ROPE_ON_HOST"); v != nullptr && v[0] != '\0')
         return std::atoi(v) != 0;
     if (g_rope_on_host_override >= 0) return g_rope_on_host_override != 0;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+#if defined(STRATA_USE_HIP)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.integrated != 0)
+            return false;
+        (void) cudaGetLastError();
+        constexpr uint64_t kHipTightVram = (uint64_t) (10.5 * 1073741824.0);
+        return total_b <= kHipTightVram;
+#else
         constexpr uint64_t kLongCtxMaxVram = (uint64_t) (12.5 * 1073741824.0);
         return total_b <= (6ull << 30) || (max_cells >= 131072 && total_b <= kLongCtxMaxVram);
+#endif
     }
     (void) cudaGetLastError();
     return false;

@@ -170,10 +170,15 @@ def main() -> int:
                                     encoding="utf-8")
 
     version = re.search(r"project\(strata VERSION ([\d.]+)", (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")).group(1)
-    hl = (a.rocm / "include" / "hipblaslt" / "hipblaslt-version.h").read_text(encoding="utf-8")
-    hlv = [int(re.search(rf"#define\s+HIPBLASLT_VERSION_{k}\s+(\d+)", hl).group(1)) for k in ("MAJOR", "MINOR", "PATCH")]
+    hl_path = a.rocm / "include" / "hipblaslt" / "hipblaslt-version.h"
+    if hl_path.is_file():
+        hl = hl_path.read_text(encoding="utf-8")
+        hlv = [int(re.search(rf"#define\s+HIPBLASLT_VERSION_{k}\s+(\d+)", hl).group(1)) for k in ("MAJOR", "MINOR", "PATCH")]
+        hipblaslt_ver = hlv[0] * 100000 + hlv[1] * 100 + hlv[2]
+    else:
+        hipblaslt_ver = 0
     meta = {"source": "prebuilt", "backend": "hip", "platform": "windows-x64", "version": version, "archs": archs,
-            "rocm": a.rocm_version, "hipblaslt_version": hlv[0] * 100000 + hlv[1] * 100 + hlv[2], "vision": "none",
+            "rocm": a.rocm_version, "hipblaslt_version": hipblaslt_ver, "vision": "none",
             "lib_dirs": ["rocm/bin"]}
     if a.vision_cpu is not None:
         meta.update({"vision": "cpu", "vision_cpu": a.vision_cpu.name})
@@ -182,10 +187,13 @@ def main() -> int:
     (stage / "BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     # the hipBLASLt tuning tables of tools/hip for these archs and exactly this hipBLASLt version, in tuning/ (strata_control/hipblaslt_tuning.py):
     # the engine start points STRATA_HIPBLASLT_TUNING at the one for the card; an arch without a table keeps plain hipBLAS
-    tables = ht.stage_tables(stage, archs, meta["hipblaslt_version"], ROOT / "tools" / "hip")
-    for arch, have in ht.missing_report(archs, meta["hipblaslt_version"], ROOT / "tools" / "hip").items():
-        print(f"no hipBLASLt table for {arch} with hipBLASLt {meta['hipblaslt_version']} (the repo has: {', '.join(map(str, have)) or 'none'}): plain hipBLAS there")
-    print("hipBLASLt tuning tables:", ", ".join(tables) or "none")
+    if hipblaslt_ver > 0:
+        tables = ht.stage_tables(stage, archs, hipblaslt_ver, ROOT / "tools" / "hip")
+        for arch, have in ht.missing_report(archs, hipblaslt_ver, ROOT / "tools" / "hip").items():
+            print(f"no hipBLASLt table for {arch} with hipBLASLt {hipblaslt_ver} (the repo has: {', '.join(map(str, have)) or 'none'}): plain hipBLAS there")
+        print("hipBLASLt tuning tables:", ", ".join(tables) or "none")
+    else:
+        print("hipBLASLt tuning tables: none (hipBLASLt not installed; rocBLAS + native HIP kernels active)")
 
     z = a.out / ASSET
     z.unlink(missing_ok=True)
