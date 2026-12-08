@@ -7418,7 +7418,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     const int q = miss_q[mi];
                     const int64_t i0 = distinct[q];
                     const int32_t e = ids[i0];
-                    if (lay.is_cold(d.layers, e)) continue;   // mixed quant: cold experts run on CPU (zero CUDA kernel changes)
                     if (!d.src->pinned(d.layers, e)) continue;
                     if (P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr) continue;
                     cand_q[n_cand++] = q;
@@ -7446,7 +7445,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     const int q = miss_q[mi];
                     const int64_t i0 = distinct[q];
                     const int32_t e = ids[i0];
-                    if (lay.is_cold(d.layers, e)) continue;   // mixed quant: cold experts run on CPU (zero CUDA kernel changes)
                     if (!d.src->pinned(d.layers, e)) continue;
                     if (P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr) continue;
                     cand[n_cand++] = {q, nt_of[q], mi};
@@ -7484,6 +7482,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         if (P.dst2 != nullptr)
             for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging (always clear even when fetch_admit is paused)
+        if (P.bytes2 != nullptr)
+            for (int q = 0; q < fetches; ++q) P.bytes2[q] = (uint32_t) lay.blob_bytes(d.layers, ids[pcie_i0[q]]);
         if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
         if (fetch_on && fetches > 0) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
@@ -7639,17 +7639,25 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 act_quant_q8_1(x_f + (size_t) t * (size_t) h_dim, (int) h_dim, d.act_multi[(size_t) t]);
         }
     }
-    static thread_local std::vector<uint8_t> cold_act;
-    const bool cold_diff_act = native && lay.mixed_experts &&
-                               (lay.cold_fmt[(size_t) d.layers].gu_act != lay.fmt[(size_t) d.layers].gu_act ||
-                                lay.cold_fmt[(size_t) d.layers].eff_up_act() != lay.fmt[(size_t) d.layers].eff_up_act());
-    if (any_cpu && cold_diff_act) {
-        if (cold_act.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
-            cold_act.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
-        for (int64_t t = 0; t < n_tok; ++t) {
-            if (t < 64 && ((tok_used >> t) & 1ull) == 0) continue;
-            native_quant_act(lay.cold_fmt[(size_t) d.layers], x_f + (size_t) t * (size_t) h_dim,
-                             cold_act.data() + (size_t) t * kNativeActBytes);
+    static thread_local std::vector<uint8_t> tier_act[strata::kernels::cpu::kMaxExpertTiers];
+    uint8_t tier_diff_act[strata::kernels::cpu::kMaxExpertTiers] = {};
+    if (native && lay.mixed_experts) {
+        const auto& f0 = lay.fmt[(size_t) d.layers];
+        const int nt = lay.num_tiers(d.layers);
+        for (int ti = 1; ti < nt; ++ti) {
+            const auto& ft = lay.tier_format(d.layers, ti);
+            if (ft.gu_act != f0.gu_act || ft.eff_up_act() != f0.eff_up_act()) {
+                tier_diff_act[ti] = 1;
+                if (any_cpu) {
+                    if (tier_act[ti].size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
+                        tier_act[ti].resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
+                    for (int64_t t = 0; t < n_tok; ++t) {
+                        if (t < 64 && ((tok_used >> t) & 1ull) == 0) continue;
+                        native_quant_act(ft, x_f + (size_t) t * (size_t) h_dim,
+                                         tier_act[ti].data() + (size_t) t * kNativeActBytes);
+                    }
+                }
+            }
         }
     }
     static thread_local std::vector<uint8_t> alt_act;   // STRATA_TAIL_ALT: the activations in the alternate layer's format
@@ -7829,9 +7837,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
             jb.act[jb.nt] = &d.act_multi[(size_t) t];
+            const uint8_t etier = lay.expert_tier(d.layers, e);
             jb.nact[jb.nt] = native
-                                 ? ((cold_diff_act && lay.is_cold(d.layers, e))
-                                        ? cold_act.data() + (size_t) t * kNativeActBytes
+                                 ? ((etier > 0 && tier_diff_act[etier])
+                                        ? tier_act[etier].data() + (size_t) t * kNativeActBytes
                                         : d.nact_multi.data() + (size_t) t * kNativeActBytes)
                                  : nullptr;
             jb.x_f32[jb.nt] = layer_moe_lora != nullptr ? (x_f + (size_t) t * (size_t) h_dim) : nullptr;

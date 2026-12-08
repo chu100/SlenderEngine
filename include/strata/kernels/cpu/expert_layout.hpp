@@ -9,11 +9,15 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace strata::kernels::cpu {
+
+/// Maximum per-expert quantization tiers within a single layer (v6 = 2 tiers: hot + cold; v7 = 3 tiers: hot + warm + cold).
+inline constexpr int kMaxExpertTiers = 3;
 
 struct ExpertLayout {
     bool native = false;
@@ -32,23 +36,44 @@ struct ExpertLayout {
     uint64_t max_blob = BLOB;
     uint64_t total = 0;                   ///< experts.bin size
 
-    /// v6: per-expert mixed quant (hot class 0 = fmt[l], cold class 1 = cold_fmt[l], packed in experts.bin).
+    /// v6/v7: per-expert mixed quant (v6: tier 0 = hot, tier 1 = cold; v7: tier 0 = hot, tier 1 = warm, tier 2 = cold).
+    /// Packed contiguously in experts.bin with per-expert exact offsets and `expert_quants.bin` tier IDs.
     bool mixed_experts = false;
-    std::vector<NativeFmt> cold_fmt;          ///< per layer (size n_layers when mixed_experts)
-    std::vector<uint8_t> expert_class;        ///< [n_layers * n_expert]: 0 = hot, 1 = cold
-    std::vector<uint64_t> expert_off;         ///< [n_layers * n_expert]: exact byte offset in experts.bin
-    std::vector<uint64_t> layer_bytes_total;  ///< per layer: exact total bytes across all n_expert blobs
+    std::vector<NativeFmt> cold_fmt;                                        ///< per layer: tier 1 (v6) or tier 2 (v7)
+    std::vector<std::array<NativeFmt, kMaxExpertTiers>> tier_fmt;           ///< per layer: [0..layer_tiers[l]-1]
+    std::vector<uint8_t> layer_tiers;                                       ///< per layer: number of tiers (1..kMaxExpertTiers)
+    std::vector<uint8_t> expert_class;                                      ///< [n_layers * n_expert]: tier ID in [0, layer_tiers[l])
+    std::vector<uint64_t> expert_off;                                       ///< [n_layers * n_expert]: exact byte offset in experts.bin
+    std::vector<uint64_t> layer_bytes_total;                                ///< per layer: exact total bytes across all n_expert blobs
 
+    int num_tiers(int64_t layer) const {
+        if (!mixed_experts || layer < 0 || (size_t) layer >= layer_tiers.size()) return 1;
+        return (int) layer_tiers[(size_t) layer];
+    }
+    bool has_cold(int64_t layer) const {
+        return num_tiers(layer) > 1;
+    }
+    uint8_t expert_tier(int64_t layer, int64_t expert) const {
+        if (!mixed_experts) return 0;
+        const size_t idx = (size_t) layer * (size_t) n_expert + (size_t) expert;
+        return idx < expert_class.size() ? expert_class[idx] : 0;
+    }
     bool is_cold(int64_t layer, int64_t expert) const {
-        return mixed_experts && expert_class[(size_t) layer * (size_t) n_expert + (size_t) expert] != 0;
+        return expert_tier(layer, expert) != 0;
+    }
+    const NativeFmt& tier_format(int64_t layer, int tier) const {
+        if (!mixed_experts || tier <= 0 || (size_t) layer >= tier_fmt.size() || tier >= num_tiers(layer))
+            return fmt[(size_t) layer];
+        return tier_fmt[(size_t) layer][(size_t) tier];
     }
     const NativeFmt& expert_fmt(int64_t layer, int64_t expert) const {
-        return is_cold(layer, expert) ? cold_fmt[(size_t) layer] : fmt[(size_t) layer];
+        return tier_format(layer, (int) expert_tier(layer, expert));
     }
+    /// Per-layer maximum blob size across all tiers (used for VRAM slot / staging slot sizing so any tier fits safely).
     uint64_t blob_bytes(int64_t layer) const { return native ? bytes[(size_t) layer] : (uint64_t) BLOB; }
     uint64_t blob_bytes(int64_t layer, int64_t expert) const {
         if (!native) return (uint64_t) BLOB;
-        return is_cold(layer, expert) ? (uint64_t) cold_fmt[(size_t) layer].bytes : (uint64_t) fmt[(size_t) layer].bytes;
+        return (uint64_t) expert_fmt(layer, expert).bytes;
     }
     uint64_t layer_total_bytes(int64_t layer) const {
         if (!native) return (uint64_t) n_expert * (uint64_t) BLOB;
@@ -122,7 +147,8 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 /// written only when some layer's roles are in different shards (every other pack stays v3, byte for byte).
 /// v5 = v4 plus `hadamard.txt` beside it: Hadamard-folded experts (hadamard.hpp), written only for such models,
 /// so an engine that cannot rotate the activations refuses the pack instead of running it wrong.
-/// v6 = per-expert mixed quant (`expert_quants.bin` beside it, hot+cold formats per layer in `experts.bin`).
-inline constexpr int kExpertLayoutVersion = 6;
+/// v6 = per-expert mixed quant (2-tier: hot + cold formats per layer in `experts.bin`, `expert_quants.bin` tier IDs).
+/// v7 = per-expert 3-tier mixed quant (hot + warm + cold formats per layer in `experts.bin`, `expert_quants.bin` tier IDs 0/1/2).
+inline constexpr int kExpertLayoutVersion = 7;
 
 }  // namespace strata::kernels::cpu

@@ -1231,6 +1231,29 @@ __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, c
     }
 }
 
+__global__ void fetch_blobs_sized_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+                                         uint4* __restrict__ dst, long long stride_u4,
+                                         const unsigned long long* __restrict__ dst2,
+                                         const uint32_t* __restrict__ bytes_per) {
+    const int nb = *n;
+    if (nb <= 0 || stride_u4 <= 0) return;
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long) gridDim.x * blockDim.x;
+    for (int k = 0; k < nb; ++k) {
+        const long long nbytes = (long long) bytes_per[k];
+        const long long per_k = nbytes >> 4;
+        const uint4* s = (const uint4*) (uintptr_t) src[k];
+        uint4* d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) (uintptr_t) dst2[k] : dst + (long long) k * stride_u4;
+        for (long long off = tid; off < per_k; off += stride) d[off] = s[off];
+        const long long tail_off = per_k << 4;
+        if (tail_off < nbytes) {
+            const uint8_t* sb = (const uint8_t*) s;
+            uint8_t* db = (uint8_t*) d;
+            for (long long b = tail_off + tid; b < nbytes; b += stride) db[b] = sb[b];
+        }
+    }
+}
+
 __global__ void res_patch_kernel(int32_t* __restrict__ table, const volatile int32_t* pairs, int n) {
     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) table[pairs[2 * k]] = pairs[2 * k + 1];
 }
@@ -1381,23 +1404,33 @@ __global__ void force_token_kernel(int32_t* tok, const int32_t* force, int j) {
 }  // namespace
 
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
-                 void* stream, const unsigned long long* dst2) {
+                 void* stream, const unsigned long long* dst2, const uint32_t* bytes_per) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
-    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    if (bytes_per != nullptr) {
+        fetch_blobs_sized_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(
+            src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2, bytes_per);
+    } else {
+        fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    }
     check("fetch_blobs");
 }
 
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
-    fetch_blobs(src, n, dst, blob_bytes, cap, stream, nullptr);
+    fetch_blobs(src, n, dst, blob_bytes, cap, stream, nullptr, nullptr);
 }
 
 void fetch_blobs_narrow(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
-                        int grid_blocks, void* stream, const unsigned long long* dst2) {
+                        int grid_blocks, void* stream, const unsigned long long* dst2, const uint32_t* bytes_per) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs_narrow: blob size must be a multiple of 16\n"); std::exit(1); }
     const int blocks = grid_blocks > 0 ? grid_blocks : 16;
-    fetch_blobs_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    if (bytes_per != nullptr) {
+        fetch_blobs_sized_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+            src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2, bytes_per);
+    } else {
+        fetch_blobs_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    }
     check("fetch_blobs_narrow");
 }
 

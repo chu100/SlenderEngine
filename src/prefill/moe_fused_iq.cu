@@ -794,6 +794,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         if ((row0 - tb.off[e]) % TR != 0) continue;              // a 64-row tile inside an earlier item's TR rows
         const int nrows = min(TR, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
+        if (blob == nullptr) continue;
         const int rbase = fb * WR;
         // local row ur: gate/up - feature (WR / 2) fb + 8 (ur >> 4) + (ur & 7), its up row when bit 3 is set
         const uint8_t* wrow = GU ? blob + ((ur & 8) ? geo.up_off : 0) +
@@ -1277,6 +1278,16 @@ template <> struct V2Traits<T_IQ4_NL> {
     static constexpr bool kPer16 = false;
     static constexpr int kMetaFloats = 4;
 };
+template <> struct V2Traits<T_IQ3_S> {
+    static constexpr bool kSupported = true;
+    static constexpr int kBK_W = 256;
+    static constexpr int kWBytes = 110;  // d(2) + qs(64) + qh(8) + signs(32) + scales(4)
+    static constexpr int kChunks = 8;    // (110 + 14 + 15) / 16 = 8
+    static constexpr int kStride = 144;  // 36 u32 words -> 0 bank conflicts across 8 rows (38.25 KB SMEM -> 2 CTAs/SM!)
+    static constexpr bool kHasMin = false;
+    static constexpr bool kPer16 = false;
+    static constexpr int kMetaFloats = 4;
+};
 
 constexpr int kV2BK = 128;
 
@@ -1297,7 +1308,8 @@ __host__ __device__ constexpr size_t v2_smem_bytes() {
     constexpr size_t am_stage = (size_t) BT * V2Traits<WT>::kMetaFloats * 4;
     constexpr size_t b_stage = (size_t) BN * (size_t) v2_b_stride<WT, CompactB>();
     constexpr size_t srow_bytes = ((size_t) BT * 4 + 15) / 16 * 16;
-    constexpr size_t loop_bytes = (size_t) NST_A * (aq_stage + am_stage) + (size_t) NST_B * b_stage + srow_bytes;
+    constexpr size_t grid_bytes = (WT == T_IQ3_S) ? (512 * 4) : 0;
+    constexpr size_t loop_bytes = (size_t) NST_A * (aq_stage + am_stage) + (size_t) NST_B * b_stage + srow_bytes + grid_bytes;
     constexpr size_t epi_bytes = GU ? (size_t) BT * (BN / 2) * 4 : 0;
     return loop_bytes > epi_bytes ? loop_bytes : epi_bytes;
 }
@@ -1504,9 +1516,11 @@ __device__ __forceinline__ void v2_sub_step(const uint8_t* aq_st, const float* a
 
 template <int WT, int HALF, int MT, int NR, int AlignMode>
 __device__ __forceinline__ void v2_compute_half(const uint8_t* aq_st, const float* am_st, const uint8_t* b_st,
-                                                const int (&bp_off)[NR], const uint32_t (&kv)[4], int warp_rows,
+                                                const int (&bp_off)[NR], const uint32_t (&kv)[4],
+                                                const uint32_t* s_grid, int warp_rows,
                                                 int warp_m, int group, int tig, int lane, int a_row, int a_col,
                                                 int shfl_c0, int shfl_c1, float (&acc)[MT][NR][4]) {
+    (void) s_grid;
     if constexpr (WT == T_Q4_K || WT == T_Q5_K) {
         // Pair-reused qs (50% fewer qs SMEM loads) + hoisted d/m/scales/qh per half
         constexpr int qs_base = (WT == T_Q4_K) ? 16 : 48;
@@ -1674,6 +1688,50 @@ __device__ __forceinline__ void v2_compute_half(const uint8_t* aq_st, const floa
             }
             v2_mma_step<WT, MT, NR>(aq_ptr0, am_st, sl, warp_rows, warp_m, group, af, b0, b1, bd0, bd1, bm0, bm1, acc);
         }
+    } else if constexpr (WT == T_IQ3_S) {
+        // Hoisted d, qh[HALF*4..HALF*4+3], and scales[HALF*2..HALF*2+1] once per half; SMEM iq3s_grid[512] lookup.
+        float d_val[NR];
+        uint32_t qh_val[NR], sc_val[NR];
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const int bpo = bp_off[r];
+            d_val[r] = half_at(*reinterpret_cast<const uint16_t*>(b_st + bpo));
+            const int qh_off = bpo + 66 + HALF * 4;
+            qh_val[r] = (uint32_t) (*reinterpret_cast<const uint16_t*>(b_st + qh_off)) |
+                        ((uint32_t) (*reinterpret_cast<const uint16_t*>(b_st + qh_off + 2)) << 16);
+            const int sc_off = bpo + 106 + HALF * 2;
+            sc_val[r] = (uint32_t) (*reinterpret_cast<const uint16_t*>(b_st + sc_off));
+        }
+        const int sg_byte_off = tig >> 1;
+        const int sg_nib_sh = (tig & 1) << 2;
+#pragma unroll 1
+        for (int sl = 0; sl < 4; ++sl) {
+            const int S = HALF * 4 + sl;
+            const uint8_t* aq_ptr0 = aq_st + v2_sw_a(warp_m * (MT * 16) + a_row, sl * 32 + a_col);
+            uint32_t af[4];
+            ldsm4(af, aq_ptr0);
+            uint32_t b0[NR], b1[NR];
+            float bd0[NR], bd1[NR], bm0[NR], bm1[NR];
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const int bpo = bp_off[r];
+                const uint32_t qh_s = (qh_val[r] >> (sl << 3)) & 0xFFu;
+                const uint32_t idx0 = (uint32_t) b_st[bpo + 2 + (S << 3) + tig] | (((qh_s >> tig) & 1u) << 8);
+                const uint32_t idx1 = (uint32_t) b_st[bpo + 6 + (S << 3) + tig] | (((qh_s >> (4 + tig)) & 1u) << 8);
+                const uint32_t g0 = s_grid[idx0];
+                const uint32_t g1 = s_grid[idx1];
+                const uint32_t s_lo = ((uint32_t) b_st[bpo + 74 + (S << 2) + sg_byte_off] >> sg_nib_sh) & 0xFu;
+                const uint32_t s_hi = ((uint32_t) b_st[bpo + 76 + (S << 2) + sg_byte_off] >> sg_nib_sh) & 0xFu;
+                const uint32_t s_pair = (s_lo | (s_hi << 4)) * 0x01010101u;
+                signed8(g0, g1, s_pair, b0[r], b1[r]);
+                const uint32_t ls = (sc_val[r] >> (sl << 2)) & 0xFu;
+                const float bd_self = d_val[r] * (float) (1u + (ls << 1));
+                bd0[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c0);
+                bd1[r] = __shfl_sync(0xffffffffu, bd_self, shfl_c1);
+                bm0[r] = 0.0f; bm1[r] = 0.0f;
+            }
+            v2_mma_step<WT, MT, NR>(aq_ptr0, am_st, sl, warp_rows, warp_m, group, af, b0, b1, bd0, bd1, bm0, bm1, acc);
+        }
     } else {
         v2_sub_step<WT, HALF, 0, MT, NR, AlignMode>(aq_st, am_st, b_st, bp_off, kv, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
         v2_sub_step<WT, HALF, 1, MT, NR, AlignMode>(aq_st, am_st, b_st, bp_off, kv, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
@@ -1686,22 +1744,27 @@ template <int WT, int HALF, int MT, int NR>
 __device__ __forceinline__ void v2_dispatch_half(bool align4_ok, int kb_idx, int warp_rows,
                                                  const uint8_t* aq_p, const float* am_p, const uint8_t* b_p,
                                                  const int (&bp_off)[NR], const uint32_t (&kv)[4],
+                                                 const uint32_t* s_grid,
                                                  int warp_m, int group, int tig, int lane, int a_row, int a_col,
                                                  int shfl_c0, int shfl_c1, float (&acc)[MT][NR][4]) {
     if constexpr (WT == T_Q6_K) {
         if (align4_ok && ((kb_idx & 1) == 0)) {
-            v2_compute_half<WT, HALF, MT, NR, 0>(aq_p, am_p, b_p, bp_off, kv, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+            v2_compute_half<WT, HALF, MT, NR, 0>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
         } else if (align4_ok) {
-            v2_compute_half<WT, HALF, MT, NR, 1>(aq_p, am_p, b_p, bp_off, kv, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+            v2_compute_half<WT, HALF, MT, NR, 1>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
         } else {
-            v2_compute_half<WT, HALF, MT, NR, 2>(aq_p, am_p, b_p, bp_off, kv, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+            v2_compute_half<WT, HALF, MT, NR, 2>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
         }
+    } else if constexpr (WT == T_IQ3_S) {
+        (void) align4_ok;
+        (void) kb_idx;
+        v2_compute_half<WT, HALF, MT, NR, 2>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
     } else {
         (void) kb_idx;
         if (align4_ok) {
-            v2_compute_half<WT, HALF, MT, NR, 0>(aq_p, am_p, b_p, bp_off, kv, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+            v2_compute_half<WT, HALF, MT, NR, 0>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
         } else {
-            v2_compute_half<WT, HALF, MT, NR, 2>(aq_p, am_p, b_p, bp_off, kv, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+            v2_compute_half<WT, HALF, MT, NR, 2>(aq_p, am_p, b_p, bp_off, kv, s_grid, warp_rows, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
         }
     }
 }
@@ -1742,6 +1805,7 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
     const int nrows = min(BT, tb.off[e + 1] - row0);
     if (nrows <= 0) return;
     const uint8_t* blob = b.blob[e - b.e0];
+    if (blob == nullptr) return;
 
     constexpr size_t kAQStage = (size_t) BT * kV2BK;
     constexpr size_t kAMStage = (size_t) BT * kMF * 4;
@@ -1752,6 +1816,7 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
     float* am_base = reinterpret_cast<float*>(aq_base + NST_A * kAQStage);
     uint8_t* b_base = reinterpret_cast<uint8_t*>(am_base) + NST_A * kAMStage;
     int* srow = reinterpret_cast<int*>(b_base + NST_B * kBStage);
+    uint32_t* s_grid = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(srow) + (((size_t) BT * 4 + 15) / 16 * 16));
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
@@ -1767,6 +1832,10 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
     if (tid < BT) {
         const int r = row0 + min(tid, nrows - 1);
         srow[tid] = GU ? src[r] : r;
+    }
+    if constexpr (WT == T_IQ3_S) {
+#pragma unroll
+        for (int i = tid; i < 512; i += NT) s_grid[i] = iq3s_grid[i];
     }
     __syncthreads();
 
@@ -1888,7 +1957,7 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
                     const int rl = warp_n * (NR * 8) + r * 8 + group;
                     bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
                 }
-                if (warp_active) v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, kv, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                if (warp_active) v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
                 __syncthreads();
 
                 load_a(0, 2 * kb + 1);
@@ -1902,7 +1971,7 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
                 }
                 __syncthreads();
 
-                if (warp_active) v2_dispatch_half<WT, 1, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, kv, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                if (warp_active) v2_dispatch_half<WT, 1, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
                 if (has_next) {
                     __syncthreads();
                     load_a(0, 2 * kb + 2);
@@ -1930,7 +1999,7 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
                     const int rl = warp_n * (NR * 8) + r * 8 + group;
                     bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
                 }
-                if (warp_active) v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, kv, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                if (warp_active) v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
                 __syncthreads();
 
                 if (has_next) {
@@ -1942,7 +2011,7 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
                 }
                 __syncthreads();
 
-                if (warp_active) v2_dispatch_half<WT, 1, MT, NR>(align4_ok, kb, warp_rows, aq1, am1, b_cur, bp_off, kv, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                if (warp_active) v2_dispatch_half<WT, 1, MT, NR>(align4_ok, kb, warp_rows, aq1, am1, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
                 if (has_next) __syncthreads();
             }
         } else {
@@ -1963,7 +2032,7 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
                     const int rl = warp_n * (NR * 8) + r * 8 + group;
                     bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
                 }
-                if (warp_active) v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_base, bp_off, kv, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                if (warp_active) v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kb, warp_rows, aq0, am0, b_base, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
 
                 cp_wait<0>();
                 __syncthreads();
@@ -1972,7 +2041,7 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
                     cp_commit();
                 }
 
-                if (warp_active) v2_dispatch_half<WT, 1, MT, NR>(align4_ok, kb, warp_rows, aq1, am1, b_base, bp_off, kv, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                if (warp_active) v2_dispatch_half<WT, 1, MT, NR>(align4_ok, kb, warp_rows, aq1, am1, b_base, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
 
                 if (has_next) {
                     __syncthreads();
@@ -2007,7 +2076,7 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
                         bp_off[r] = rl * kStride + ((row_shift[r] + k_sh) & 15);
                     }
                     const uint8_t* b_cur = b_base + (size_t) bst * kBStage;
-                    v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kt, warp_rows, aq_base, am_base, b_cur, bp_off, kv, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                    v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kt, warp_rows, aq_base, am_base, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
                 }
                 if (has_next) {
                     __syncthreads();
@@ -2043,7 +2112,7 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
                     const uint8_t* aq_cur = aq_base + (size_t) st * kAQStage;
                     const float* am_cur = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(am_base) + (size_t) st * kAMStage);
                     const uint8_t* b_cur = b_base + (size_t) st * kBStage;
-                    v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kt, warp_rows, aq_cur, am_cur, b_cur, bp_off, kv, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                    v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kt, warp_rows, aq_cur, am_cur, b_cur, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
                 }
                 if (has_next) __syncthreads();
             }
@@ -2073,7 +2142,7 @@ native_v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uin
                     }
                     const uint8_t* aq_cur = aq_base + (size_t) ast * kAQStage;
                     const float* am_cur = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(am_base) + (size_t) ast * kAMStage);
-                    v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kt, warp_rows, aq_cur, am_cur, b_base, bp_off, kv, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
+                    v2_dispatch_half<WT, 0, MT, NR>(align4_ok, kt, warp_rows, aq_cur, am_cur, b_base, bp_off, kv, s_grid, warp_m, group, tig, lane, a_row, a_col, shfl_c0, shfl_c1, acc);
                 }
                 if (has_next) {
                     __syncthreads();
@@ -2301,6 +2370,7 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
             int e, row0, nrows, fb;
             item(k, e, row0, nrows, fb);
             const uint8_t* blob = b.blob[e - b.e0];
+            if (blob == nullptr) continue;
             const uint8_t* wrow = GU ? blob + ((ur & 8) ? geo.up_off : 0) +
                                            (size_t) (fb * (WR / 2) + 8 * (ur >> 4) + (ur & 7)) * geo.gu_row
                                      : blob + geo.down_off + (size_t) (fb * WR + ur) * geo.d_row;
@@ -2420,6 +2490,7 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
     for (int k = 0; k < nmine; ++k) {
         int e, row0, nrows, fb;
         item(k, e, row0, nrows, fb);
+        if (b.blob[e - b.e0] == nullptr) continue;
         const bool on0 = nb0 < nrows;
         float acc[4][NB][4];
 #pragma unroll
@@ -2655,6 +2726,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         const int2 tl = tb.tiles[t0 + w / NFB];
         const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
+        if (blob == nullptr) continue;
         const int rbase = fb * NW_ROWS;
         const uint8_t* wrow = GU ? blob + ((ur & 1) ? geo.up_off : 0) + (size_t) (fb * (NW_ROWS / 2) + (ur >> 1)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
@@ -2915,6 +2987,7 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     }
     const int live_tiles = (nrows + 15) / 16;
     const uint8_t* blob = b.blob[e - b.e0];
+    if (blob == nullptr) return;
     if (tid < BN) srow[tid] = tid < nrows ? (GU ? src[row0 + tid] : row0 + tid) : -1;   // tokens; H by routed row
     __syncthreads();
 
@@ -3409,12 +3482,14 @@ const DevInfo& dev_info() {
     try_setup_v2<T_Q6_K,   true,  64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_gu, d.occ_v2_64_2048_gu);
     try_setup_v2<T_Q8_0,   true,  64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_gu, d.occ_v2_64_2048_gu);
     try_setup_v2<T_IQ4_XS, true,  64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_gu, d.occ_v2_64_2048_gu);
+    try_setup_v2<T_IQ3_S,  true,  64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_gu, d.occ_v2_64_2048_gu);
 
     try_setup_v2<T_Q4_K,   false, 64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_d,  d.occ_v2_64_2048_d);
     try_setup_v2<T_Q5_K,   false, 64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_d,  d.occ_v2_64_2048_d);
     try_setup_v2<T_Q6_K,   false, 64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_d,  d.occ_v2_64_2048_d);
     try_setup_v2<T_Q8_0,   false, 64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_d,  d.occ_v2_64_2048_d);
     try_setup_v2<T_IQ4_XS, false, 64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_d,  d.occ_v2_64_2048_d);
+    try_setup_v2<T_IQ3_S,  false, 64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_d,  d.occ_v2_64_2048_d);
     try_setup_v2<T_IQ4_NL, false, 64, 128, 128, 2, 2, 2, 2048, 512>(d.ok_v2_64_2048_d,  d.occ_v2_64_2048_d);
 
     // CompactB double-buffered B (8B aligned blobs, kStride=144 -> 0 bank conflicts, 45.25 KB SMEM -> 2 CTAs/SM): Q8_0 (kBK_W=128)
@@ -3426,6 +3501,7 @@ const DevInfo& dev_info() {
     try_setup_v2<T_Q6_K,   true,  64, 128, 128, 2, 1, 2, 2560, 640>(d.ok_v2_64_2560_gu, d.occ_v2_64_2560_gu);
     try_setup_v2<T_Q8_0,   true,  64, 128, 128, 2, 1, 2, 2560, 640>(d.ok_v2_64_2560_gu, d.occ_v2_64_2560_gu);
     try_setup_v2<T_IQ4_XS, true,  64, 128, 128, 2, 1, 2, 2560, 640>(d.ok_v2_64_2560_gu, d.occ_v2_64_2560_gu);
+    try_setup_v2<T_IQ3_S,  true,  64, 128, 128, 2, 1, 2, 2560, 640>(d.ok_v2_64_2560_gu, d.occ_v2_64_2560_gu);
 
     try_setup_v2<T_Q8_0,   false, 64, 128, 128, 2, 1, 2, 2560, 640>(d.ok_v2_64_2560_d,  d.occ_v2_64_2560_d);
     try_setup_v2<T_IQ4_NL, false, 64, 128, 128, 2, 2, 2, 2560, 640>(d.ok_v2_64_2560_d,  d.occ_v2_64_2560_d);
@@ -3605,6 +3681,7 @@ bool v2_compact_b_ok(const Batch& b, const NativeGeom& g, bool gu, int wt) {
                                    : ((uintptr_t) g.d_row | (uintptr_t) g.down_off);
     if ((geom_bits & 7u) != 0u) return false;
     for (int e = b.e0; e < b.e1; ++e) {
+        if (b.blob[e - b.e0] == nullptr) continue;
         if ((reinterpret_cast<uintptr_t>(b.blob[e - b.e0]) & 7u) != 0u) return false;
     }
     return true;
@@ -3622,6 +3699,7 @@ bool launch_v2_gu(bool use_db, unsigned grid, const Batch& b, const NativeGeom& 
         case T_Q6_K:   launch_v2_one<T_Q6_K,   true, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
         case T_Q8_0:   launch_v2_one<T_Q8_0,   true, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
         case T_IQ4_XS: launch_v2_one<T_IQ4_XS, true, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+        case T_IQ3_S:  launch_v2_one<T_IQ3_S,  true, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
         default: return false;
     }
 }
@@ -3639,6 +3717,7 @@ bool launch_v2_d(bool use_db, unsigned grid, const Batch& b, const NativeGeom& g
             case T_Q6_K:   launch_v2_one<T_Q6_K,   false, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
             case T_Q8_0:   launch_v2_one<T_Q8_0,   false, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
             case T_IQ4_XS: launch_v2_one<T_IQ4_XS, false, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+            case T_IQ3_S:  launch_v2_one<T_IQ3_S,  false, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
             case T_IQ4_NL: launch_v2_one<T_IQ4_NL, false, 64, 128, 128, 2, 2, 2, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
             default: return false;
         }
@@ -3808,6 +3887,7 @@ bool staged_blobs_ok(const Batch& b, const NativeGeom& g) {
     } else {
         for (int e = b.e0; e < b.e1; ++e) {
             const uint8_t* p = b.blob[e - b.e0];
+            if (p == nullptr) continue;
             cudaPointerAttributes pa{};
             ft::BlobMem m = ft::BlobMem::kUnknown;
             if (cudaPointerGetAttributes(&pa, p) != cudaSuccess) cudaGetLastError();

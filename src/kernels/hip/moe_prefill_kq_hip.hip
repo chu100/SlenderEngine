@@ -366,6 +366,7 @@ hip_moe_prefill_kq_kernel(const Batch b, const NativeGeom g, const Tables tb, co
         const int rem = row_end - row0;
         const int row_cnt = rem < kBM ? rem : kBM;
         const uint8_t* blob = b.blob[e - b.e0];
+        if (blob == nullptr) continue;
 
         if constexpr (GU) {
             if (tid < kBM) {

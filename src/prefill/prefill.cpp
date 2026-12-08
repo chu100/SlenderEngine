@@ -502,6 +502,16 @@ int64_t g_ring_small_max = 0;
 inline bool fused_nat_geom(int64_t n, int64_t ff) {
     return (n == 2560 && ff == 640) || (n == 2048 && ff == 512);
 }
+inline bool layer_fused_native_ok(const strata::kernels::cpu::ExpertLayout& lay, int64_t l, int n_embd, int n_ff) {
+    if (!lay.native || l < 0 || (size_t) l >= lay.fmt.size()) return false;
+    const int nt = lay.num_tiers(l);
+    for (int ti = 0; ti < nt; ++ti) {
+        const auto& f = lay.tier_format(l, ti);
+        if (f.mixed_gu() || f.tail_off || !fused::native_supported(f.gu_type, f.d_type, n_embd, n_ff)) return false;
+    }
+    return true;
+}
+
 inline bool fused_ring() {
     if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path decided on MMQ's layout
     if (core::peer_portable()) return false;   // multi-GPU: --peer-device keeps the MMQ path and its buffer sizes
@@ -529,10 +539,11 @@ inline bool fused_ring() {
     const int8_t known = per_dev[dev].load(std::memory_order_relaxed);
     if (known != 0) return known == 1;
     bool all = !lay.fmt.empty();
-    for (const auto& f : lay.fmt) {
+    for (int64_t l = 0; l < (int64_t) lay.fmt.size(); ++l) {
+        const auto& f = lay.fmt[(size_t) l];
         const int fn = f.n_embd > 0 ? (int) f.n_embd : (int) n_embd;
         const int fff = f.n_ff > 0 ? (int) f.n_ff : (int) n_ff;
-        if (f.mixed_gu() || !fused::native_supported(f.gu_type, f.d_type, fn, fff)) { all = false; break; }
+        if (!layer_fused_native_ok(lay, l, fn, fff)) { all = false; break; }
     }
     per_dev[dev].store(all ? 1 : 2, std::memory_order_relaxed);
     return all;
@@ -1947,6 +1958,14 @@ const MmqPlan& mmq_plan(int device = -1) {
     p.fo.assign(p.layer.size(), 0);
     p.wmma_only.assign(p.layer.size(), 0);
     p.fallback = !on || layers <= 0;
+    if (lay.mixed_experts && lay.native && fused::built() && fused_nat_geom(n_embd, n_ff)) {
+        for (int64_t l = 0; l < layers; ++l) {
+            if (layer_fused_native_ok(lay, l, (int) n_embd, (int) n_ff)) {
+                p.fo[(size_t) l] = 1;
+                p.any = true;
+            }
+        }
+    }
     for (int64_t l = 0; on && l < layers; ++l) {
         if (lay.native && lay.fmt[(size_t) l].mixed_gu()) {
             // Mixed gate_type != up_type layer: use the FP16 dequant + GEMM path (iq_dequant_gu_f16 takes both types).
@@ -2046,16 +2065,17 @@ bool pf_group_scratch(int device = -1) {
         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
         if (lay.native) {
             const bool nat_geom = fused_nat_geom(N, FF);
-            for (const auto& f : lay.fmt) {
+            for (int64_t l = 0; l < (int64_t) lay.fmt.size(); ++l) {
+                const auto& f = lay.fmt[(size_t) l];
                 if (f.had_gu || f.had_d) continue;
                 const int fn = f.n_embd > 0 ? (int) f.n_embd : (int) N;
                 const int fff = f.n_ff > 0 ? (int) f.n_ff : (int) FF;
-                if (!f.mixed_gu() && (nat_geom || fused_nat_geom(fn, fff)) && fused::native_supported(f.gu_type, f.d_type, fn, fff)) {
+                if ((nat_geom || fused_nat_geom(fn, fff)) && layer_fused_native_ok(lay, l, fn, fff)) {
                     why = "a layer can take the fused expert kernels";
                     break;
                 }
 #if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                if (!f.mixed_gu() && nvfp4_tc::available() && nvfp4_tc::supported(fn, fff, f.gu_type, f.d_type)) {
+                if (!f.mixed_gu() && !lay.has_cold(l) && nvfp4_tc::available() && nvfp4_tc::supported(fn, fff, f.gu_type, f.d_type)) {
                     why = "a layer can take the NVFP4 Tensor Core expert kernels";
                     break;
                 }
@@ -5707,9 +5727,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool allow_fused = (m.group_cap == 0);
                     const bool mixed_gu = lay.native && lay.fmt[(size_t) l].mixed_gu();
                     const bool fused_nat = allow_fused && !mixed_gu && !moe_lora_l && (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
-                                           fused_nat_geom(N, FF) && fused::native_supported(mmq_gt, mmq_dt, (int) N, (int) FF);
+                                           fused_nat_geom(N, FF) && layer_fused_native_ok(lay, l, (int) N, (int) FF);
 #if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                    const bool nvfp4_tc_l = allow_fused && !mixed_gu && !moe_lora_l && stream_all && no_peer && lay.native && !had_gu && !had_d &&
+                    const bool nvfp4_tc_l = allow_fused && !mixed_gu && !lay.has_cold(l) && !moe_lora_l && stream_all && no_peer && lay.native && !had_gu && !had_d &&
                                             nvfp4_tc::available() && nvfp4_tc::supported((int) N, (int) FF, mmq_gt, mmq_dt) &&
                                             m.Xq != nullptr && m.GU != nullptr && m.H != nullptr &&
                                             m.xq_bytes >= nvfp4_tc::act_bytes((int) T, (int) N) &&
@@ -5835,16 +5855,50 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else
 #endif
                             if (fused_nat) {
-                                const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, (int) N, (int) FF};
-                                if (wb) {
-                                    wb->e0 = b.e0;
-                                    wb->e1 = b.e1;
-                                    fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
-                                                          m.H, m.Dm, m.cs);
+                                if (lay.has_cold(l)) {
+                                    const int nt = lay.num_tiers(l);
+                                    for (int ti = 0; ti < nt; ++ti) {
+                                        const auto& tf = lay.tier_format(l, ti);
+                                        const fused::NativeGeom ng{tf.gu_type, tf.d_type, tf.gu_row, tf.d_row, tf.up_off, tf.down_off, (int) N, (int) FF};
+                                        bool any_t = false;
+                                        if (wb) {
+                                            fused::WideBatch wbt;
+                                            wbt.e0 = b.e0;
+                                            wbt.e1 = b.e1;
+                                            for (int ee = b.e0; ee < b.e1; ++ee) {
+                                                const bool match = (int) lay.expert_tier(l, ee) == ti;
+                                                wbt.blob[ee - b.e0] = match ? blob[ee - b.e0] : nullptr;
+                                                any_t = any_t || match;
+                                            }
+                                            if (any_t)
+                                                fused::experts_native(wbt, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
+                                                                      m.H, m.Dm, m.cs);
+                                        } else {
+                                            fused::Batch bt;
+                                            bt.e0 = b.e0;
+                                            bt.e1 = b.e1;
+                                            for (int ee = b.e0; ee < b.e1; ++ee) {
+                                                const bool match = (int) lay.expert_tier(l, ee) == ti;
+                                                bt.blob[ee - b.e0] = match ? blob[ee - b.e0] : nullptr;
+                                                any_t = any_t || match;
+                                            }
+                                            if (any_t)
+                                                fused::experts_native(bt, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                                      m.Dm, m.cs);
+                                        }
+                                    }
                                 } else {
-                                    fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
-                                                          m.Dm, m.cs);
+                                    const auto& f = lay.fmt[(size_t) l];
+                                    const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, (int) N, (int) FF};
+                                    if (wb) {
+                                        wb->e0 = b.e0;
+                                        wb->e1 = b.e1;
+                                        fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
+                                                              m.H, m.Dm, m.cs);
+                                    } else {
+                                        fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                              m.Dm, m.cs);
+                                    }
                                 }
                             } else {
                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
@@ -6291,7 +6345,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if STRATA_EXPERT_NIBBLE_BUILT
                                                !nib_l.on &&
 #endif
-                                               fused::native_supported(mmq_gt, mmq_dt, (int) N, (int) FF);
+                                               layer_fused_native_ok(lay, l, (int) N, (int) FF);
                         // the routed experts' input: `mixed`, or (APR) its rotated copy, which the peer / the layer
                         // split's helper also take (one rotation for both cards; `mixed` itself feeds the shared expert)
                         const float* xsrc = m.mixed;
@@ -6942,7 +6996,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 fz_b.e0 = (int) fz_j0;
                                 fz_b.e1 = (int) (j + 1);
                                 pt.mark(kPfGemmGU, cs);
-                                fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                if (lay.has_cold(l)) {
+                                    const int nt = lay.num_tiers(l);
+                                    for (int ti = 0; ti < nt; ++ti) {
+                                        const auto& tf = lay.tier_format(l, ti);
+                                        const fused::NativeGeom ng{tf.gu_type, tf.d_type, tf.gu_row, tf.d_row, tf.up_off, tf.down_off, (int) N, (int) FF};
+                                        fused::Batch bt;
+                                        bt.e0 = fz_b.e0;
+                                        bt.e1 = fz_b.e1;
+                                        bool any_t = false;
+                                        for (int idx = fz_b.e0; idx < fz_b.e1; ++idx) {
+                                            const bool match = (int) lay.expert_tier(l, order[(size_t) idx]) == ti;
+                                            bt.blob[idx - fz_b.e0] = match ? fz_b.blob[idx - fz_b.e0] : nullptr;
+                                            any_t = any_t || match;
+                                        }
+                                        if (any_t)
+                                            fused::experts_native(bt, ng, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                    }
+                                } else {
+                                    fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                }
                                 if (gg_nslots > 0) {   // staged blobs read: one event releases all ring slots of this batch
                                     const int rel = gg_slots[gg_nslots - 1];
                                     cudaEventRecord(m.used[rel], m.cs);
@@ -8159,15 +8232,15 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             if (f.had_gu || f.had_d) { why = "an APR (Hadamard-folded) layer"; return 0; }
             if (f.tail_off || mmq::fp4_activations(f.gu_type)) { why = "an NVFP4 layer"; return 0; }
         }
-        if (mp.layer[(size_t) l]) {
-            ++n_mmq;
+        if (mp.layer[(size_t) l] || (lay.mixed_experts && mp.fo[(size_t) l])) {
+            if (mp.layer[(size_t) l]) ++n_mmq;
 #if defined(STRATA_HAVE_LORA)
             const bool lora_moe_l = (lora_ != nullptr && lora_->layer((int) l) != nullptr && lora_->layer((int) l)->has_moe());
 #else
             const bool lora_moe_l = false;
 #endif
             const bool fz_l = !lora_moe_l && !wmma_only_l && lay.native && fused_nat_geom(N, FF) &&
-                              fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, (int) N, (int) FF);
+                              layer_fused_native_ok(lay, l, (int) N, (int) FF);
             const bool wmma_l = !fz_l && pf_wmma_on(m.device) && lay.native &&
                                 wmma_layer_fits(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, N, FF, lay.fmt[(size_t) l].tail_off);
             if (wmma_only_l && !wmma_l) { why = "a layer needs the WMMA tiles"; return 0; }
@@ -9079,12 +9152,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #if defined(STRATA_HAVE_LORA)
         if (lora_ && lora_->layer((int) l) && lora_->layer((int) l)->has_moe()) return false;
 #endif
-        if (!mmq_plan(m.device).layer[(size_t) l] || !lay.native) return false;
-        if (l < (int64_t) mmq_plan(m.device).wmma_only.size() && mmq_plan(m.device).wmma_only[(size_t) l]) return false;
-        const int mmq_gt = lay.fmt[(size_t) l].gu_type;
-        const int mmq_dt = lay.fmt[(size_t) l].d_type;
+        const auto& mp_lm = mmq_plan(m.device);
+        if ((!mp_lm.layer[(size_t) l] && !(lay.mixed_experts && mp_lm.fo[(size_t) l])) || !lay.native) return false;
+        if (l < (int64_t) mp_lm.wmma_only.size() && mp_lm.wmma_only[(size_t) l]) return false;
         return fused_nat_geom(N, FF) &&
-               fused::native_supported(mmq_gt, mmq_dt, (int) N, (int) FF) &&
+               layer_fused_native_ok(lay, l, (int) N, (int) FF) &&
                m.GU != nullptr && m.H != nullptr &&
                m.gu_bytes >= fused::group_bytes(G, MMQ_GROUP) &&
                m.h_bytes >= fused::act_bytes(G, FF) &&
@@ -9715,7 +9787,26 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 fz_b.e0 = fz_sub_e0;
                 fz_b.e1 = sub_e1;
-                fused::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                if (lay.has_cold(l)) {
+                    const int nt = lay.num_tiers(l);
+                    for (int ti = 0; ti < nt; ++ti) {
+                        const auto& tf = lay.tier_format(l, ti);
+                        const fused::NativeGeom ng{tf.gu_type, tf.d_type, tf.gu_row, tf.d_row, tf.up_off, tf.down_off, (int) N, (int) FF};
+                        fused::Batch bt;
+                        bt.e0 = fz_b.e0;
+                        bt.e1 = fz_b.e1;
+                        bool any_t = false;
+                        for (int idx = fz_b.e0; idx < fz_b.e1; ++idx) {
+                            const bool match = (int) lay.expert_tier(l, ents[gp.j0 + (size_t) idx].e) == ti;
+                            bt.blob[idx - fz_b.e0] = match ? fz_b.blob[idx - fz_b.e0] : nullptr;
+                            any_t = any_t || match;
+                        }
+                        if (any_t)
+                            fused::experts_native(bt, ng, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                    }
+                } else {
+                    fused::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                }
                 fz_sub_e0 = sub_e1;
                 fz_last_stream_k = -1;
             }
@@ -9852,7 +9943,26 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     fz_b.e1 = ngx;
                     pt.mark(kPfGemmGU, cs);
                     fused::group_bounds(d_bounds + gp.b_at, ngx, m.GU, cs);
-                    fused::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                    if (lay.has_cold(l)) {
+                        const int nt = lay.num_tiers(l);
+                        for (int ti = 0; ti < nt; ++ti) {
+                            const auto& tf = lay.tier_format(l, ti);
+                            const fused::NativeGeom ng{tf.gu_type, tf.d_type, tf.gu_row, tf.d_row, tf.up_off, tf.down_off, (int) N, (int) FF};
+                            fused::Batch bt;
+                            bt.e0 = fz_b.e0;
+                            bt.e1 = fz_b.e1;
+                            bool any_t = false;
+                            for (int idx = fz_b.e0; idx < fz_b.e1; ++idx) {
+                                const bool match = (int) lay.expert_tier(l, ents[gp.j0 + (size_t) idx].e) == ti;
+                                bt.blob[idx - fz_b.e0] = match ? fz_b.blob[idx - fz_b.e0] : nullptr;
+                                any_t = any_t || match;
+                            }
+                            if (any_t)
+                                fused::experts_native(bt, ng, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                        }
+                    } else {
+                        fused::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                    }
                     if (fz_n_rel > 0) {
                         const int rel = fz_rel_slots[fz_n_rel - 1];
                         cudaEventRecord(m.used[rel], cs);

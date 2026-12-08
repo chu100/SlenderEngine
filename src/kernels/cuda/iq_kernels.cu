@@ -2792,4 +2792,131 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     finish_down_lora();
 }
 
+namespace {
+
+constexpr int kMixedMaxTiers = 3;
+
+__global__ void __launch_bounds__(32)
+partition_grouped_by_tier_kernel(int n_tiers, const uint8_t* __restrict__ expert_tier,
+                                 const int32_t* __restrict__ ent_ids,
+                                 const unsigned long long* __restrict__ grp_ptr,
+                                 const int32_t* __restrict__ grp_start,
+                                 const int32_t* __restrict__ n_groups,
+                                 const int32_t* __restrict__ ent_dst,
+                                 const int32_t* __restrict__ ent_tok,
+                                 int64_t cap_groups, int64_t cap_entries,
+                                 unsigned long long* __restrict__ b_ptr,
+                                 int32_t* __restrict__ b_start,
+                                 int32_t* __restrict__ b_n,
+                                 int32_t* __restrict__ b_dst,
+                                 int32_t* __restrict__ b_tok) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int g0 = 0, g1 = 0, g2 = 0;
+    int ec0 = 0, ec1 = 0, ec2 = 0;
+    const int ng = *n_groups;
+    const int nt = n_tiers < kMixedMaxTiers ? n_tiers : kMixedMaxTiers;
+    const size_t cg = (size_t) cap_groups;
+    const size_t cs = (size_t) (cap_groups + 1);
+    const size_t ce = (size_t) cap_entries;
+    for (int g = 0; g < ng; ++g) {
+        const int e0 = grp_start[g];
+        const int e1 = grp_start[g + 1];
+        if (e1 <= e0) continue;
+        const int32_t d0 = ent_dst[e0];
+        const int32_t eid = ent_ids[d0];
+        int t = (int) expert_tier[eid];
+        if (t < 0 || t >= nt) t = 0;
+        int bg = 0, be0 = 0;
+        if (t == 0) { bg = g0++; be0 = ec0; ec0 += (e1 - e0); }
+        else if (t == 1) { bg = g1++; be0 = ec1; ec1 += (e1 - e0); }
+        else { bg = g2++; be0 = ec2; ec2 += (e1 - e0); }
+        const size_t ts = (size_t) t;
+        b_ptr[ts * cg + (size_t) bg] = grp_ptr[g];
+        b_start[ts * cs + (size_t) bg] = be0;
+        for (int e = e0; e < e1; ++e) {
+            const size_t be = ts * ce + (size_t) (be0 + (e - e0));
+            b_dst[be] = ent_dst[e];
+            b_tok[be] = ent_tok[e];
+        }
+    }
+    b_start[0 * cs + (size_t) g0] = ec0;
+    b_n[0] = g0;
+    if (nt > 1) {
+        b_start[1 * cs + (size_t) g1] = ec1;
+        b_n[1] = g1;
+    }
+    if (nt > 2) {
+        b_start[2 * cs + (size_t) g2] = ec2;
+        b_n[2] = g2;
+    }
+}
+
+inline size_t align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
+
+}  // namespace
+
+size_t native_expert_mixed_bucket_bytes(int64_t cap_groups, int64_t cap_entries) {
+    if (cap_groups <= 0 || cap_entries <= 0) return 0;
+    const size_t bn_b = align256((size_t) kMixedMaxTiers * sizeof(int32_t));
+    const size_t bp_b = align256((size_t) kMixedMaxTiers * (size_t) cap_groups * sizeof(unsigned long long));
+    const size_t bs_b = align256((size_t) kMixedMaxTiers * (size_t) (cap_groups + 1) * sizeof(int32_t));
+    const size_t bd_b = align256((size_t) kMixedMaxTiers * (size_t) cap_entries * sizeof(int32_t));
+    const size_t bt_b = align256((size_t) kMixedMaxTiers * (size_t) cap_entries * sizeof(int32_t));
+    return bn_b + bp_b + bs_b + bd_b + bt_b;
+}
+
+void native_expert_grouped_mixed(const NativeExpertLayout* tiers, int n_tiers,
+                                 const uint8_t* expert_tier, const int32_t* ent_ids,
+                                 const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                 const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                                 int64_t cap_groups, int64_t cap_entries,
+                                 const void* x_q8_1, void* scratch, void* bucket_scratch, float* out, void* stream,
+                                 int64_t grid_groups
+#if defined(STRATA_HAVE_LORA)
+                                 , const float* x_f32,
+                                 const strata::core::MoeExpertLora* moe_lora
+#endif
+) {
+    if (tiers == nullptr || n_tiers <= 0 || cap_groups <= 0 || cap_entries <= 0) return;
+    if (n_tiers <= 1 || expert_tier == nullptr || ent_ids == nullptr || bucket_scratch == nullptr) {
+        native_expert_grouped(tiers[0], grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                              x_q8_1, scratch, out, stream, grid_groups
+#if defined(STRATA_HAVE_LORA)
+                              , ent_ids, x_f32, moe_lora
+#endif
+        );
+        return;
+    }
+    const int nt = n_tiers < kMixedMaxTiers ? n_tiers : kMixedMaxTiers;
+    uint8_t* base = static_cast<uint8_t*>(bucket_scratch);
+    const size_t bn_b = align256((size_t) kMixedMaxTiers * sizeof(int32_t));
+    const size_t bp_b = align256((size_t) kMixedMaxTiers * (size_t) cap_groups * sizeof(unsigned long long));
+    const size_t bs_b = align256((size_t) kMixedMaxTiers * (size_t) (cap_groups + 1) * sizeof(int32_t));
+    const size_t bd_b = align256((size_t) kMixedMaxTiers * (size_t) cap_entries * sizeof(int32_t));
+    int32_t* b_n = reinterpret_cast<int32_t*>(base);
+    unsigned long long* b_ptr = reinterpret_cast<unsigned long long*>(base + bn_b);
+    int32_t* b_start = reinterpret_cast<int32_t*>(base + bn_b + bp_b);
+    int32_t* b_dst = reinterpret_cast<int32_t*>(base + bn_b + bp_b + bs_b);
+    int32_t* b_tok = reinterpret_cast<int32_t*>(base + bn_b + bp_b + bs_b + bd_b);
+    cudaStream_t s = (cudaStream_t) stream;
+    partition_grouped_by_tier_kernel<<<1, 1, 0, s>>>(
+        nt, expert_tier, ent_ids, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+        cap_groups, cap_entries, b_ptr, b_start, b_n, b_dst, b_tok);
+    check("native_expert_grouped_mixed/partition");
+    for (int t = 0; t < nt; ++t) {
+        native_expert_grouped(
+            tiers[t],
+            b_ptr + (size_t) t * (size_t) cap_groups,
+            b_start + (size_t) t * (size_t) (cap_groups + 1),
+            b_n + t,
+            b_dst + (size_t) t * (size_t) cap_entries,
+            b_tok + (size_t) t * (size_t) cap_entries,
+            cap_groups, cap_entries, x_q8_1, scratch, out, stream, grid_groups
+#if defined(STRATA_HAVE_LORA)
+            , ent_ids, x_f32, moe_lora
+#endif
+        );
+    }
+}
+
 }  // namespace strata::kernels

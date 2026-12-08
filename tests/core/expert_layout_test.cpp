@@ -453,6 +453,104 @@ void mixed_gate_up() {
               std::string("malformed gu_type token '") + bad_tok + "' is refused");
     }
 }
+
+void mixed_per_expert_v6_v7() {
+    using strata::kernels::cpu::NativeFmt;
+    using strata::kernels::cpu::native_fmt;
+    constexpr int64_t N_E = 2048, N_FF = 512, NL = 2, NE_T = 6;
+    std::string err;
+    NativeFmt f_hot, f_warm, f_cold;
+    check(native_fmt(13, 13, 13, N_E, N_FF, f_hot, err), "native_fmt Q5_K/Q5_K: " + err);
+    check(native_fmt(23, 23, 23, N_E, N_FF, f_warm, err), "native_fmt IQ4_XS/IQ4_XS: " + err);
+    check(native_fmt(21, 21, 21, N_E, N_FF, f_cold, err), "native_fmt IQ3_S/IQ3_S: " + err);
+
+    // ---- v6 (2-tier: Q5_K hot + IQ3_S cold) ----
+    {
+        TempDir d6;
+        // Layer 0: [0, 1, 0, 1, 0, 1], Layer 1: [1, 1, 0, 0, 1, 0]
+        const std::vector<uint8_t> cls6 = {0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0};
+        const uint64_t l0_bytes = 3 * f_hot.bytes + 3 * f_cold.bytes;
+        const uint64_t l1_bytes = 3 * f_hot.bytes + 3 * f_cold.bytes;
+        std::ostringstream txt;
+        txt << "# strata native experts v6: layer gu_type d_type offset blob_bytes cold_gu_type cold_d_type cold_blob_bytes "
+            << "(n_expert " << NE_T << ", total " << (l0_bytes + l1_bytes) << ")\n";
+        txt << "0 13 13 0 " << f_hot.bytes << " 21 21 " << f_cold.bytes << "\n";
+        txt << "1 13 13 " << l0_bytes << " " << f_hot.bytes << " 21 21 " << f_cold.bytes << "\n";
+        write_text(d6.path / "native_experts.txt", txt.str());
+        {
+            std::ofstream qf(d6.path / "expert_quants.bin", std::ios::binary);
+            qf.write(reinterpret_cast<const char*>(cls6.data()), (std::streamsize) cls6.size());
+        }
+        check(strata::kernels::cpu::expert_layout_load(d6.path.string(), NL, NE_T, err, N_E, N_FF),
+              "v6 2-tier manifest loads: " + err);
+        const ExpertLayout& L = strata::kernels::cpu::expert_layout();
+        check(L.version == 6 && L.mixed_experts && L.has_cold(0) && L.num_tiers(0) == 2 && L.num_tiers(1) == 2,
+              "v6 layout reports mixed_experts=true, num_tiers=2");
+        check(L.blob_bytes(0) == f_hot.bytes && L.max_blob == f_hot.bytes,
+              "v6 per-layer slot size is max(hot, cold)");
+        check(L.blob_bytes(0, 0) == f_hot.bytes && L.blob_bytes(0, 1) == f_cold.bytes,
+              "v6 exact per-expert blob_bytes(l, e)");
+        check(L.blob_offset(0, 2) == f_hot.bytes + f_cold.bytes &&
+              L.blob_offset(1, 0) == l0_bytes && L.total == l0_bytes + l1_bytes,
+              "v6 exact per-expert offsets and total");
+    }
+
+    // ---- v7 (3-tier: Q5_K hot + IQ4_XS warm + IQ3_S cold) ----
+    {
+        TempDir d7;
+        const std::vector<uint8_t> cls7 = {0, 1, 2, 0, 1, 2, 2, 1, 0, 2, 1, 0};
+        const uint64_t l0_bytes = 2 * f_hot.bytes + 2 * f_warm.bytes + 2 * f_cold.bytes;
+        const uint64_t l1_bytes = 2 * f_hot.bytes + 2 * f_warm.bytes + 2 * f_cold.bytes;
+        std::ostringstream txt;
+        txt << "# strata native experts v7: layer gu_type d_type offset blob_bytes "
+            << "warm_gu_type warm_d_type warm_blob_bytes cold_gu_type cold_d_type cold_blob_bytes "
+            << "(n_expert " << NE_T << ", total " << (l0_bytes + l1_bytes) << ")\n";
+        txt << "0 13 13 0 " << f_hot.bytes << " 23 23 " << f_warm.bytes << " 21 21 " << f_cold.bytes << "\n";
+        txt << "1 13 13 " << l0_bytes << " " << f_hot.bytes << " 23 23 " << f_warm.bytes << " 21 21 " << f_cold.bytes << "\n";
+        write_text(d7.path / "native_experts.txt", txt.str());
+        {
+            std::ofstream qf(d7.path / "expert_quants.bin", std::ios::binary);
+            qf.write(reinterpret_cast<const char*>(cls7.data()), (std::streamsize) cls7.size());
+        }
+        check(strata::kernels::cpu::expert_layout_load(d7.path.string(), NL, NE_T, err, N_E, N_FF),
+              "v7 3-tier manifest loads: " + err);
+        const ExpertLayout& L = strata::kernels::cpu::expert_layout();
+        check(L.version == 7 && L.mixed_experts && L.has_cold(0) && L.num_tiers(0) == 3 && L.num_tiers(1) == 3,
+              "v7 layout reports mixed_experts=true, num_tiers=3");
+        check(L.blob_bytes(0) == f_hot.bytes && L.max_blob == f_hot.bytes,
+              "v7 per-layer slot size is max(hot, warm, cold)");
+        check(L.expert_tier(0, 0) == 0 && L.expert_tier(0, 1) == 1 && L.expert_tier(0, 2) == 2 &&
+              L.blob_bytes(0, 0) == f_hot.bytes && L.blob_bytes(0, 1) == f_warm.bytes && L.blob_bytes(0, 2) == f_cold.bytes,
+              "v7 exact per-expert tier IDs and blob_bytes(l, e)");
+        check(L.tier_format(0, 0).gu_type == 13 && L.tier_format(0, 1).gu_type == 23 && L.tier_format(0, 2).gu_type == 21,
+              "v7 tier_format returns Q5_K / IQ4_XS / IQ3_S");
+        check(L.blob_offset(0, 1) == f_hot.bytes &&
+              L.blob_offset(0, 2) == f_hot.bytes + f_warm.bytes &&
+              L.blob_offset(1, 0) == l0_bytes && L.total == l0_bytes + l1_bytes,
+              "v7 exact per-expert offsets and total");
+
+        // Invalid class 3 must be refused
+        std::vector<uint8_t> bad_cls = cls7;
+        bad_cls[3] = 3;
+        {
+            std::ofstream qf(d7.path / "expert_quants.bin", std::ios::binary | std::ios::trunc);
+            qf.write(reinterpret_cast<const char*>(bad_cls.data()), (std::streamsize) bad_cls.size());
+        }
+        std::string berr;
+        check(!strata::kernels::cpu::expert_layout_load(d7.path.string(), NL, NE_T, berr, N_E, N_FF),
+              "v7 invalid class 3 is refused");
+    }
+
+    // Newer version (v8) must be refused cleanly
+    {
+        TempDir d8;
+        write_text(d8.path / "native_experts.txt",
+                   "# strata native experts v8: future format\n0 13 13 0 " + std::to_string(f_hot.bytes) + "\n");
+        std::string berr;
+        check(!strata::kernels::cpu::expert_layout_load(d8.path.string(), 1, NE_T, berr, N_E, N_FF),
+              "future manifest v8 is refused");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -481,6 +579,7 @@ int main(int argc, char** argv) {
     columns();
     arena();
     mixed_gate_up();
+    mixed_per_expert_v6_v7();
     std::printf(g_fail ? "expert_layout_test: %d FAILED\n" : "expert_layout_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
     } catch (const std::exception& e) {

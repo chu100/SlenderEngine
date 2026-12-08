@@ -89,6 +89,9 @@ bool native_expert_supported(int gate_type, int up_type, int d_type, int64_t n_e
 /// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries.
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);
 
+/// Bytes of bucket-partition scratch `native_expert_grouped_mixed` needs for up to 3 per-expert quant tiers.
+size_t native_expert_mixed_bucket_bytes(int64_t cap_groups, int64_t cap_entries);
+
 /// A770 port (STRATA_PF_XMX=2): up to kXmxGroupMax experts' products in one XMX launch, the weights decoded from the
 /// quantized rows into local memory.  Expert i: Y_i[cnt[i]][N] = X_i . W_i^T (X FP16, Y FP32, rows back to back).
 /// gate/up: b != nullptr (a = gate, b = up rows of n_embd = K; the output's virtual rows interleave gate/up);
@@ -110,6 +113,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #if defined(STRATA_HAVE_LORA)
                            , const int32_t* ent_ids = nullptr, const float* x_f32 = nullptr,
                            const strata::core::MoeExpertLora* moe_lora = nullptr
+#endif
+);
+/// Multi-tier per-expert mixed-quant grouped dispatch (v6 2-tier / v7 3-tier): partitions groups on device by
+/// `expert_tier[ent_ids[ent_dst[grp_start[g]]]]` into disjoint per-tier buckets inside `bucket_scratch` (1-block
+/// kernel, CUDA-Graph safe, zero host sync) and dispatches each tier through `native_expert_grouped` (CUDA + HIP).
+/// Falls through directly to `native_expert_grouped(tiers[0], ...)` with zero overhead when `n_tiers <= 1`.
+void native_expert_grouped_mixed(const NativeExpertLayout* tiers, int n_tiers,
+                                 const uint8_t* expert_tier, const int32_t* ent_ids,
+                                 const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                 const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                                 int64_t cap_groups, int64_t cap_entries,
+                                 const void* x_q8_1, void* scratch, void* bucket_scratch, float* out, void* stream,
+                                 int64_t grid_groups = 0
+#if defined(STRATA_HAVE_LORA)
+                                 , const float* x_f32 = nullptr,
+                                 const strata::core::MoeExpertLora* moe_lora = nullptr
 #endif
 );
 /// true: `native_expert_grouped`'s launches before the group stride (STRATA_GROUPED_V1=1 at startup) - a block row

@@ -515,29 +515,41 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                   " B but its formats make " + std::to_string(f.bytes);
             return false;
         }
-        if (L.version == 6) {
-            std::string cgt_tok;
-            int cgt = -1, cut = -1;
-            long long cdt = -1;
-            unsigned long long cblob = 0;
-            if (!(ss >> cgt_tok >> cdt >> cblob) || !parse_gu_tok(cgt_tok, cgt, cut)) {
-                err = "native_experts.txt v6: missing cold format columns: " + line;
-                return false;
-            }
-            NativeFmt cf;
-            if (!native_fmt(cgt, cut, (int) cdt, n_embd, n_ff, cf, err)) return false;
-            if (cf.bytes != cblob) {
-                err = "native_experts.txt v6: layer " + std::to_string(l) + " cold blob is " + std::to_string(cblob) +
-                      " B but its formats make " + std::to_string(cf.bytes);
-                return false;
-            }
+        if (L.version == 6 || L.version == 7) {
+            const int expect_tiers = (L.version == 7) ? 3 : 2;
             if (L.cold_fmt.empty()) L.cold_fmt.resize((size_t) n_layers);
-            L.cold_fmt[(size_t) l] = cf;
+            if (L.tier_fmt.empty()) L.tier_fmt.resize((size_t) n_layers);
+            if (L.layer_tiers.empty()) L.layer_tiers.assign((size_t) n_layers, 0);
+            L.tier_fmt[(size_t) l][0] = f;
+            uint64_t max_b = blob;
+            for (int ti = 1; ti < expect_tiers; ++ti) {
+                std::string tgt_tok;
+                int tgt = -1, tut = -1;
+                long long tdt = -1;
+                unsigned long long tblob = 0;
+                if (!(ss >> tgt_tok >> tdt >> tblob) || !parse_gu_tok(tgt_tok, tgt, tut)) {
+                    err = "native_experts.txt v" + std::to_string(L.version) + ": missing tier " + std::to_string(ti) +
+                          " format columns: " + line;
+                    return false;
+                }
+                NativeFmt tf;
+                if (!native_fmt(tgt, tut, (int) tdt, n_embd, n_ff, tf, err)) return false;
+                if (tf.bytes != tblob) {
+                    err = "native_experts.txt v" + std::to_string(L.version) + ": layer " + std::to_string(l) +
+                          " tier " + std::to_string(ti) + " blob is " + std::to_string(tblob) +
+                          " B but its formats make " + std::to_string(tf.bytes);
+                    return false;
+                }
+                L.tier_fmt[(size_t) l][(size_t) ti] = tf;
+                if (tblob > max_b) max_b = tblob;
+            }
+            L.cold_fmt[(size_t) l] = L.tier_fmt[(size_t) l][(size_t) (expect_tiers - 1)];
+            L.layer_tiers[(size_t) l] = (uint8_t) expect_tiers;
             L.mixed_experts = true;
             L.fmt[(size_t) l] = f;
             L.offset[(size_t) l] = off;
-            L.bytes[(size_t) l] = blob > cblob ? blob : cblob;
-            if (L.bytes[(size_t) l] > L.max_blob) L.max_blob = L.bytes[(size_t) l];
+            L.bytes[(size_t) l] = max_b;
+            if (max_b > L.max_blob) L.max_blob = max_b;
             continue;
         }
         if (ss >> go >> uo >> dox) {   // v2 lines: the GGUF offsets
@@ -577,15 +589,22 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         L.bytes[(size_t) l] = blob;
         if (blob > L.max_blob) L.max_blob = blob;
     }
-    if (L.version == 6) {
-        if (!L.mixed_experts || L.cold_fmt.size() != (size_t) n_layers) {
-            err = "native_experts.txt v6: incomplete cold format table";
+    if (L.version == 6 || L.version == 7) {
+        const uint8_t expect_tiers = (L.version == 7) ? 3u : 2u;
+        if (!L.mixed_experts || L.tier_fmt.size() != (size_t) n_layers || L.layer_tiers.size() != (size_t) n_layers) {
+            err = "native_experts.txt v" + std::to_string(L.version) + ": incomplete mixed tier format table";
             return false;
+        }
+        for (int64_t l = 0; l < n_layers; ++l) {
+            if (L.layer_tiers[(size_t) l] != expect_tiers) {
+                err = "native_experts.txt v" + std::to_string(L.version) + ": layer " + std::to_string(l) + " is missing";
+                return false;
+            }
         }
         const std::string qpath = pack_dir + "/expert_quants.bin";
         std::ifstream qf(qpath, std::ios::binary);
         if (!qf) {
-            err = "native_experts.txt v6 declares mixed per-expert quant, but " + qpath + " is missing";
+            err = "native_experts.txt v" + std::to_string(L.version) + " declares mixed per-expert quant, but " + qpath + " is missing";
             return false;
         }
         const size_t total_exps = (size_t) n_layers * (size_t) L.n_expert;
@@ -600,25 +619,27 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         uint64_t at = 0;
         for (int64_t l = 0; l < n_layers; ++l) {
             if (L.offset[(size_t) l] != at) {
-                err = "native_experts.txt v6: layer " + std::to_string(l) + " offset mismatch (expected " +
-                      std::to_string(at) + ", got " + std::to_string(L.offset[(size_t) l]) + ")";
+                err = "native_experts.txt v" + std::to_string(L.version) + ": layer " + std::to_string(l) +
+                      " offset mismatch (expected " + std::to_string(at) + ", got " + std::to_string(L.offset[(size_t) l]) + ")";
                 return false;
             }
             const uint64_t lstart = at;
+            const uint8_t nt = L.layer_tiers[(size_t) l];
             for (int64_t e = 0; e < L.n_expert; ++e) {
                 const size_t idx = (size_t) l * (size_t) L.n_expert + (size_t) e;
                 const uint8_t cls = L.expert_class[idx];
-                if (cls > 1) {
+                if (cls >= nt) {
                     err = qpath + ": invalid class " + std::to_string(cls) + " at (" + std::to_string(l) + "," +
                           std::to_string(e) + ")";
                     return false;
                 }
                 L.expert_off[idx] = at;
-                at += cls ? (uint64_t) L.cold_fmt[(size_t) l].bytes : (uint64_t) L.fmt[(size_t) l].bytes;
+                at += (uint64_t) L.tier_fmt[(size_t) l][(size_t) cls].bytes;
             }
             L.layer_bytes_total[(size_t) l] = at - lstart;
             L.fmt[(size_t) l].layer = (int) l;
             L.cold_fmt[(size_t) l].layer = (int) l;
+            for (uint8_t ti = 0; ti < nt; ++ti) L.tier_fmt[(size_t) l][ti].layer = (int) l;
         }
         L.total = at;
         hadamard_set({});

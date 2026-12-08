@@ -2880,6 +2880,12 @@ if(STRATA_NATIVE_EXPERTS)
       set_tests_properties(prefill_fused_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
       add_test(NAME prefill_fused_iq_test_qwen4 COMMAND prefill_fused_iq_test --geom=2048x512 --no-timing)
       set_tests_properties(prefill_fused_iq_test_qwen4 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+      # Item 7 Stage 1: mixed per-expert 3-tier decode (GPU hits + sized PCIe + ADAPT_FETCH=2 + CUDA Graph) +
+      # V2Traits<T_IQ3_S> fused prefill parity & microbench vs MMQ
+      add_executable(mixed_per_expert_parity tests/kernels/mixed_per_expert_parity.cpp)
+      target_link_libraries(mixed_per_expert_parity PRIVATE strata_mmq strata_kernels ggml-base ${_strata_gpu_runtime_target})
+      add_test(NAME mixed_per_expert_parity COMMAND mixed_per_expert_parity)
+      set_tests_properties(mixed_per_expert_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
       # the opt-in STRATA_PF_FUSED_Q2N=1 on its own (the test leaves STRATA_PF_FUSED unset): the native Q2_0 pack's Q2_0 / Q2_0
       # layers on sm_80+ (77 below sm_80 and without a card)
       add_test(NAME prefill_fused_iq_test_q2n COMMAND prefill_fused_iq_test "--only=Q2_0 / Q2_0" --unset-pf-fused)

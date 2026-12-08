@@ -666,7 +666,7 @@ int refill_pinned(strata::core::ExpertSource& src, strata::core::ExpertCache& ca
                 if (cudaEventSynchronize(L.done[b]) != cudaSuccess || !src.copy_blobs(ls, es, ds, n)) { ok = false; break; }
                 for (size_t k = 0; k < n; ++k) {
                     uint8_t* d = cache.device_slot(lent[j + k].second);
-                    if (d == nullptr || cudaMemcpyAsync(d, ds[k], (size_t) lay.blob_bytes(ls[k]), cudaMemcpyHostToDevice, L.st) != cudaSuccess)
+                    if (d == nullptr || cudaMemcpyAsync(d, ds[k], (size_t) lay.blob_bytes(ls[k], es[k]), cudaMemcpyHostToDevice, L.st) != cudaSuccess)
                         ok = false;
                 }
                 if (cudaEventRecord(L.done[b], L.st) != cudaSuccess) ok = false;
@@ -714,8 +714,10 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
     std::vector<SwapHome> used;
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
+    const auto& lay_sw = strata::kernels::cpu::expert_layout();
     for (const Swap& s : swaps) {
         if (!src.has_resident(s.layer, s.in) || src.has_resident(s.out_layer, s.out)) { kept.push_back(s); continue; }
+        if (lay_sw.mixed_experts && lay_sw.blob_bytes(s.out_layer, s.out) > lay_sw.blob_bytes(s.layer, s.in)) continue;
         const int64_t q = (int64_t) staged.size();
         if (q >= src.exchange_capacity()) continue;
         const int32_t slot = host_res[(size_t) s.out_layer * (size_t) n_expert + (size_t) s.out];
@@ -724,7 +726,7 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         const strata::core::OnDevice on(home.dev);
         nib::guard_raw(s.out_layer, "the adaptive tier's copy back (resident_stage_swaps)");
         if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.out_layer), home.cache->device_slot(slot),
-                            (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.out_layer), cudaMemcpyDeviceToHost,
+                            (size_t) lay_sw.blob_bytes(s.out_layer, s.out), cudaMemcpyDeviceToHost,
                             home.stream); e != cudaSuccess) {
             std::fprintf(stderr, "slenderengine: copy back of layer %d slot %d (device %d) failed: %s\n", (int) s.out_layer,
                          (int) slot, home.dev, cudaGetErrorString(e));
@@ -6427,23 +6429,26 @@ int main(int argc, char** argv) {
         // an unsupported dequant type left the prompt path's fp16 buffer unwritten.
         const auto& lay = strata::kernels::cpu::expert_layout();
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
-            const auto& f = lay.fmt[(size_t) l];
-            if (!strata::kernels::native_expert_supported(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff)) {
-                std::fprintf(stderr, "slenderengine: layer %lld's experts are %s/%s/%s (ggml types %d/%d/%d), which this "
-                                     "engine has no GPU kernels for\n", (long long) l,
-                             strata::ggml_type_name((uint32_t) f.gu_type),
-                             strata::ggml_type_name((uint32_t) f.eff_up_type()),
-                             strata::ggml_type_name((uint32_t) f.d_type),
-                             f.gu_type, f.eff_up_type(), f.d_type);
-                return 1;
-            }
+            const int nt = lay.num_tiers(l);
+            for (int ti = 0; ti < nt; ++ti) {
+                const auto& f = lay.tier_format(l, ti);
+                if (!strata::kernels::native_expert_supported(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff)) {
+                    std::fprintf(stderr, "slenderengine: layer %lld tier %d's experts are %s/%s/%s (ggml types %d/%d/%d), which this "
+                                         "engine has no GPU kernels for\n", (long long) l, ti,
+                                 strata::ggml_type_name((uint32_t) f.gu_type),
+                                 strata::ggml_type_name((uint32_t) f.eff_up_type()),
+                                 strata::ggml_type_name((uint32_t) f.d_type),
+                                 f.gu_type, f.eff_up_type(), f.d_type);
+                    return 1;
+                }
 #if defined(STRATA_PREFILL_MMQ)
-            // MODEL-UPDATE Phase 1: the K-quants' prompt kernels (STRATA_MMQ_KQ=1) are a library of their own on CUDA
-            // (strata_kq): asking for the formats opens it now, before the expert cache takes the free VRAM
-            (void) strata::prefill::mmq::supported(f.gu_type);
-            if (f.mixed_gu()) (void) strata::prefill::mmq::supported(f.eff_up_type());
-            (void) strata::prefill::mmq::supported(f.d_type);
+                // MODEL-UPDATE Phase 1: the K-quants' prompt kernels (STRATA_MMQ_KQ=1) are a library of their own on CUDA
+                // (strata_kq): asking for the formats opens it now, before the expert cache takes the free VRAM
+                (void) strata::prefill::mmq::supported(f.gu_type);
+                if (f.mixed_gu()) (void) strata::prefill::mmq::supported(f.eff_up_type());
+                (void) strata::prefill::mmq::supported(f.d_type);
 #endif
+            }
         }
         // APR (prism.hadamard) packs: every expert path rotates its activations (CPU pool: native_quant_act / _h;
         // GPU verify, remote GPUs, prompt FP16 path: hadamard_rows).  Validated end to end on CUDA (sm_86, sm_89 with
@@ -11212,7 +11217,6 @@ int main(int argc, char** argv) {
         for (int64_t i = 0; i < want; ++i) {
             const int32_t pl = profile[(size_t) i].first;
             const int32_t pe = profile[(size_t) i].second;
-            if (lay_fill.mixed_experts && lay_fill.is_cold(pl, pe)) continue;
             const int32_t slot = xcache.admit(pl, pe);
             if (slot == strata::core::kNotResident) {
                 if (per_layer) continue;
@@ -11586,7 +11590,7 @@ int main(int argc, char** argv) {
             const uint8_t* b = srcp->blob_stable(pr.first, pr.second);
             const bool nib_pair = nib_c.active() && nib::layer(pr.first).on;   // STRATA_EXPERT_NIBBLE
             if (b == nullptr || !(nib_pair ? nib_c.add(pr.first, pr.second, slot, b, err)
-                                           : st.cache.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first)))) {
+                                           : st.cache.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first, pr.second)))) {
                 std::fprintf(stderr, "slenderengine: layer split, CUDA%d profile fill failed at pair %lld: %s\n",
                              st.dev, (long long) filled, err.c_str());
                 return 1;
@@ -11601,7 +11605,7 @@ int main(int argc, char** argv) {
         if (filled == 0 || (!nib::layer(st.profile[0].first).on &&
                             !st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
                                                   srcp->blob_stable(st.profile[0].first, st.profile[0].second), err,
-                                                  (int64_t) lay.blob_bytes(st.profile[0].first)))) {
+                                                  (int64_t) lay.blob_bytes(st.profile[0].first, st.profile[0].second)))) {
             std::fprintf(stderr, "slenderengine: layer split, CUDA%d expert cache: %s\n", st.dev,
                          filled == 0 ? "nothing filled" : err.c_str());
             return 1;
@@ -14228,7 +14232,7 @@ int main(int argc, char** argv) {
                 } else if (rp_rc == 0) {
                     for (const auto& [idx, slot] : vis_lent) {
                         const uint8_t* b = srcp->blob_stable(idx / g.n_expert, idx % g.n_expert);
-                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(idx / g.n_expert);
+                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(idx / g.n_expert, idx % g.n_expert);
                         if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, rerr, nb)
                                                                 : xcache.fill_slot_queued(slot, b, rerr, nb))) {
                             refill_err = rerr.empty() ? "refilling vision-borrowed cache slot failed" : rerr;
@@ -17487,7 +17491,7 @@ int main(int argc, char** argv) {
                             if (u[e] >= cand_floor && !(peer.valid() && peer.has(l, e)) &&
                                 !(coproc.valid() && coproc.has(l, e)) &&
                                 !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) &&
-                                !fetch_skips(l, e) && !lay.is_cold(l, e))
+                                !fetch_skips(l, e))
                                 cand.push_back({u[e], rk, l, e});
                         } else if (!allow_cross || xc_st->slot_room(r[e]) >= min_room) {
                             vict.push_back({u[e], rk, l, e});
@@ -17538,7 +17542,7 @@ int main(int argc, char** argv) {
                     cfg.skip_cand = [&](int32_t l, int32_t e) {
                         return (peer.valid() && peer.has(l, e)) || (coproc.valid() && coproc.has(l, e)) ||
                                (remote_opt && remote_opt->owns(l, e)) || helper_holds(l, e) ||
-                               fetch_skips(l, e) || lay.is_cold(l, e);
+                               fetch_skips(l, e);
                     };
                     std::vector<strata::core::SlruGraduation> grads;
                     std::vector<strata::core::SlruSwap> core_sw, tail_sw, merged;
@@ -17597,7 +17601,7 @@ int main(int argc, char** argv) {
                     cfg.skip_cand = [&](int32_t l, int32_t e) {
                         return (peer.valid() && peer.has(l, e)) || (coproc.valid() && coproc.has(l, e)) ||
                                (remote_opt && remote_opt->owns(l, e)) || helper_holds(l, e) ||
-                               fetch_skips(l, e) || lay.is_cold(l, e);
+                               fetch_skips(l, e);
                     };
                     std::vector<strata::core::SlruGraduation> grads;
                     std::vector<strata::core::SlruSwap> core_sw, tail_sw, merged;
@@ -17664,7 +17668,7 @@ int main(int argc, char** argv) {
                 for (const Swap& s : swaps)
                     if (const uint8_t* b = srcp->blob_stable(s.layer, s.in))
                         spans.emplace_back((uintptr_t) b,
-                                           (uintptr_t) b + strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
+                                           (uintptr_t) b + strata::kernels::cpu::expert_layout().blob_bytes(s.layer, s.in));
                 pin_blobs(std::move(spans), pin_live);
             }
             // --pipeline-windows: windows are in flight while the tier adapts.  The evicted experts stop being planned
@@ -17706,7 +17710,7 @@ int main(int argc, char** argv) {
                 if (dma_mode != 0 && slot >= 0 && b != nullptr) {
                     cp_dst.push_back(xcache.device_slot(slot));
                     cp_src.push_back(b);
-                    cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
+                    cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer, s.in));
                     main_live = true;
                     host_res[out] = strata::core::kNotResident;
                     srcp->prefetch(s.out_layer, s.out);
@@ -17716,7 +17720,7 @@ int main(int argc, char** argv) {
                 }
                 if (slot < 0 || b == nullptr ||
                     adapt_copy_h2d(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
-                                   (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer),
+                                   (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer, s.in),
                                    gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
                     std::fprintf(stderr, "slenderengine serve: adaptive swap copy failed (layer %d, slot %d, pinned %d): %s\n",
                                  (int) s.layer, (int) slot, pin_live.empty() ? 0 : 1, cudaGetErrorString(cudaGetLastError()));
@@ -17949,7 +17953,7 @@ int main(int argc, char** argv) {
                         const int32_t rk = profile_rank[base + (size_t) e];
                         // STRATA_ADAPT_SSD_BOOST=B (opt-in, default 1): a candidate the RAM copy lacks counts B times, as each of its misses is a file read
                         if (r[e] < 0) {
-                            if (u[e] >= a_cand_floor && !helper_holds(l, e) && !lay.is_cold(l, e))
+                            if (u[e] >= a_cand_floor && !helper_holds(l, e))
                                 cand.push_back({a_ssd_boost != 1.0f && !src.has_resident(l, e) ? u[e] * a_ssd_boost : u[e], rk, l, e});
                         } else if (!allow_cross || xc_st->slot_room(r[e]) >= min_room) {
                             vict.push_back({u[e], rk, l, e});
@@ -17989,7 +17993,7 @@ int main(int argc, char** argv) {
                 cfg.min_gain_tail = 1.0f;
                 cfg.write_through = drive.d.slru_write_through;
                 cfg.ssd_boost = a_ssd_boost;
-                cfg.skip_cand = [&](int32_t l, int32_t e) { return helper_holds(l, e) || lay.is_cold(l, e); };
+                cfg.skip_cand = [&](int32_t l, int32_t e) { return helper_holds(l, e); };
                 if (a_ssd_boost != 1.0f) cfg.is_ssd = [&](int32_t l, int32_t e) { return !src.has_resident(l, e); };
                 std::vector<strata::core::SlruSwap> core_sw, tail_sw, merged;
                 if (allow_cross) {
@@ -18066,7 +18070,7 @@ int main(int argc, char** argv) {
                     if (w.home != hi || !w.exchange) continue;
                     nib::guard_raw(w.out_layer, "the async adaptive tier's copy back (a_back)");
                     if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer), h.cache->device_slot(w.slot),
-                                                              (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer),
+                                                              (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer, w.out),
                                                               cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
                         std::fprintf(stderr, "slenderengine serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
                                      (int) w.out_layer, (int) w.slot, h.dev, cudaGetErrorString(e));
@@ -18088,7 +18092,7 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on(h.dev);
                 nib::guard_raw(w.out_layer, "the async adaptive tier's copy back (a_copy_back_batch)");
                 if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer), h.cache->device_slot(w.slot),
-                                                          (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer),
+                                                          (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer, w.out),
                                                           cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
                     std::fprintf(stderr, "slenderengine serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
                                  (int) w.out_layer, (int) w.slot, h.dev, cudaGetErrorString(e));
@@ -18133,7 +18137,7 @@ int main(int argc, char** argv) {
             const strata::core::OnDevice on(h.dev);
             nib::guard_raw(w.layer, "the async adaptive tier's copy in (a_in_one)");
             if (const cudaError_t e = cudaMemcpyAsync(h.cache->device_slot(w.slot), b,
-                                                      (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer),
+                                                      (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer, w.in),
                                                       cudaMemcpyHostToDevice, h.stream); e != cudaSuccess) {
                 std::fprintf(stderr, "slenderengine serve: adaptive tier: copy of layer %d into slot %d (CUDA%d) failed: %s\n",
                              (int) w.layer, (int) w.slot, h.dev, cudaGetErrorString(e));
@@ -19053,7 +19057,7 @@ int main(int argc, char** argv) {
                         float best = -1.0f;
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t j = (size_t) (layer * g.n_expert + ex);
-                            if (host_res[j] >= 0 || strata::kernels::cpu::expert_layout().is_cold(layer, (int32_t) ex)) continue;
+                            if (host_res[j] >= 0) continue;
                             const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                             if (u > best) { best = u; pick = (int64_t) j; }
                         }
@@ -19061,7 +19065,7 @@ int main(int argc, char** argv) {
                     if (pick < 0) continue;
                     const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
                     if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
-                            (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                            (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer, pick % g.n_expert))) {
                         e = "VRAM: refilling the cache failed: " + ferr;
                         return false;
                     }
@@ -22121,7 +22125,7 @@ int main(int argc, char** argv) {
                                 if (pcounts[base + (size_t) ex] == 0) continue;
                                 if (check_comp && !src.has_resident(l, ex)) continue;
                                 if ((peer.valid() && peer.has(l, ex)) || (remote_opt && remote_opt->owns(l, ex)) ||
-                                    helper_holds(l, ex) || strata::kernels::cpu::expert_layout().is_cold(l, ex)) continue;
+                                    helper_holds(l, ex)) continue;
                                 hot_nonres.push_back(ex);
                             }
                             if (hot_nonres.empty()) continue;
@@ -22164,7 +22168,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
-                    const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                    const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert, i % g.n_expert);
                     if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
                                                             : p.cache->fill_slot_queued(slot, b, e, nb)))
                         return false;
@@ -22202,7 +22206,7 @@ int main(int argc, char** argv) {
                     ++lc.refills;
                     lc.refilled += n_lent;
                     for (const PfPart& p : pf_parts)
-                        for (const auto& [i, slot] : p.lent) lc.refill_bytes += (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                        for (const auto& [i, slot] : p.lent) lc.refill_bytes += (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert, i % g.n_expert);
                 }
                 if (n_parts > 1 && !refill_serial) {
                     for (PfPart& p : pf_parts)
@@ -22225,12 +22229,12 @@ int main(int argc, char** argv) {
                     std::vector<uint8_t> vb, fb;
                     int64_t kept = 0, back = 0, bad = 0;
                     for (int64_t l = 0; l < g.n_layers; ++l) {
-                        const size_t nb = (size_t) lay.blob_bytes(l);
-                        vb.resize(nb);
-                        fb.resize(nb);
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const int32_t slot = host_res[(size_t) (l * g.n_expert + ex)];
                             if (slot < 0) continue;
+                            const size_t nb = (size_t) lay.blob_bytes(l, ex);
+                            vb.resize(nb);
+                            fb.resize(nb);
                             int32_t ll = (int32_t) l, ee = (int32_t) ex;
                             uint8_t* d = fb.data();
                             bool same = cudaMemcpy(vb.data(), pf_parts[0].cache->device_slot(slot), nb, cudaMemcpyDeviceToHost) == cudaSuccess &&
@@ -24501,8 +24505,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     const auto& lay_ra = strata::kernels::cpu::expert_layout();
-                    const int n_cls = lay_ra.mixed_experts ? 2 : 1;
                     for (int64_t l = 0; l < g.n_layers; ++l) {
+                        const int n_cls = lay_ra.num_tiers(l);
                         const float* u = drive.d.usage.data() + l * g.n_expert;
                         const int32_t* r = host_res.data() + l * g.n_expert;
                         const uint8_t* ex = in_round ? round_excl.data() + l * g.n_expert : nullptr;
@@ -24510,7 +24514,7 @@ int main(int argc, char** argv) {
                             ins.clear();
                             outs.clear();
                             for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                                if (lay_ra.mixed_experts && (lay_ra.is_cold(l, e) ? 1 : 0) != cls) continue;
+                                if (lay_ra.mixed_experts && (int) lay_ra.expert_tier(l, e) != cls) continue;
                                 if (r[e] >= 0) continue;   // in VRAM: the RAM copy does not hold it
                                 if (ex != nullptr && ex[e]) continue;   // the round in flight is moving it
                                 if (src.has_resident(l, e)) outs.push_back(e);
@@ -25785,7 +25789,7 @@ int main(int argc, char** argv) {
                         if (in_lent[(size_t) ex] || host_res[base + (size_t) ex] >= 0) continue;
                         if (prompt_counts_saved[base + (size_t) ex] == 0) continue;
                         if (check_comp && !src.has_resident(l, ex)) continue;
-                        if (helper_holds(l, ex) || strata::kernels::cpu::expert_layout().is_cold(l, ex)) continue;
+                        if (helper_holds(l, ex)) continue;
                         hot_nonres.push_back(ex);
                     }
                     if (hot_nonres.empty()) continue;
@@ -25812,7 +25816,7 @@ int main(int argc, char** argv) {
             }
             for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
                 const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
-                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert, i % g.n_expert);
                 if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, err, nb)
                                                         : xcache.fill_slot_queued(slot, b, err, nb))) {
                     std::fprintf(stderr, "slenderengine: refilling a lent slot failed: %s\n", err.c_str());
@@ -26525,7 +26529,7 @@ int main(int argc, char** argv) {
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                         const int32_t rk = profile_rank[base + (size_t) e];
                         if (r[e] < 0) {
-                            if (u[e] >= cand_floor && !helper_holds(l, e) && !fetch_skips(l, e) && !lay.is_cold(l, e)) cand.push_back({u[e], rk, l, e});
+                            if (u[e] >= cand_floor && !helper_holds(l, e) && !fetch_skips(l, e)) cand.push_back({u[e], rk, l, e});
                         } else if (!allow_cross || xcache.slot_room(r[e]) >= min_room) {
                             vict.push_back({u[e], rk, l, e});
                         }
@@ -26561,7 +26565,7 @@ int main(int argc, char** argv) {
                 cfg.eff_min_gain = eff_min_gain;
                 cfg.min_gain_tail = 1.0f;
                 cfg.write_through = drive.d.slru_write_through;
-                cfg.skip_cand = [&](int32_t l, int32_t e) { return helper_holds(l, e) || fetch_skips(l, e) || lay.is_cold(l, e); };
+                cfg.skip_cand = [&](int32_t l, int32_t e) { return helper_holds(l, e) || fetch_skips(l, e); };
                 std::vector<strata::core::SlruGraduation> grads;
                 std::vector<strata::core::SlruSwap> core_sw, tail_sw, merged;
                 if (allow_cross) {
@@ -26626,7 +26630,7 @@ int main(int argc, char** argv) {
                 for (const Swap& s : swaps)
                     if (const uint8_t* b = srcp->blob_stable(s.layer, s.in))
                         spans.emplace_back((uintptr_t) b,
-                                           (uintptr_t) b + strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
+                                           (uintptr_t) b + strata::kernels::cpu::expert_layout().blob_bytes(s.layer, s.in));
                 pin_blobs(std::move(spans), pin_live);
             }
             // STRATA_DMA_BATCH (F12): the round's copies as one cudaMemcpyBatchAsync; mode 0 is the loop of one copy each
@@ -26639,7 +26643,7 @@ int main(int argc, char** argv) {
                 const int32_t slot = host_res[out];
                 const uint8_t* b = srcp->blob_stable(s.layer, s.in);
                 nib::guard_raw(s.layer, "the adaptive refill's copy in");
-                const size_t blob_n = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                const size_t blob_n = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer, s.in);
                 // asynchronous: the copies run while the MTP drafts; the next window waits for them
                 if (slot < 0 || b == nullptr) {
                     std::fprintf(stderr, "slenderengine: an adaptive refill failed\n");
@@ -27010,7 +27014,7 @@ int main(int argc, char** argv) {
                     const int64_t l = i / g.n_expert;
                     const bool same = host_res[(size_t) i] != slot ||   // evicted again since: nothing to check
                         xcache.verify_slot(slot, srcp->blob_stable(l, i % g.n_expert), verr,
-                                           (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l));
+                                           (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l, i % g.n_expert));
                     ++checked;
                     if (!same) {
                         ++bad;

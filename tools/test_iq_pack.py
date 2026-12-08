@@ -945,5 +945,94 @@ class MixedGateUpTests(unittest.TestCase):
             self.assertIn("differ in shape", res)
 
 
+class MixedPerExpertV6V7Tests(unittest.TestCase):
+    """Per-expert 2-tier (v6) and 3-tier (v7) mixed quant packing in tools/iq_pack.py."""
+    setUpClass = require_gguf_py(unittest.TestCase)
+
+    def _write_synth_gguf(self, path, n_layers, ne, n_embd, n_ff, qt, row_b_gu, row_b_d, fill_byte):
+        w = GGUFWriter(path, "qwen4exp")
+        w.add_tensor("token_embd.weight", quants.quantize(np.ones((4, n_embd), np.float32), Q.BF16), raw_dtype=Q.BF16)
+        w.add_tensor("output_norm.weight", np.ones((n_embd,), np.float32), raw_dtype=Q.F32)
+        w.add_tensor("output.weight", quants.quantize(np.ones((4, n_embd), np.float32), Q.BF16), raw_dtype=Q.BF16)
+        for l in range(n_layers):
+            w.add_tensor(f"blk.{l}.ffn_gate_inp.weight", quants.quantize(np.ones((ne, n_embd), np.float32), Q.BF16), raw_dtype=Q.BF16)
+            w.add_tensor(f"blk.{l}.ffn_gate_exps.weight", np.full((ne, n_ff, row_b_gu), fill_byte, np.uint8), raw_dtype=qt)
+            w.add_tensor(f"blk.{l}.ffn_up_exps.weight", np.full((ne, n_ff, row_b_gu), fill_byte + 1, np.uint8), raw_dtype=qt)
+            w.add_tensor(f"blk.{l}.ffn_down_exps.weight", np.full((ne, n_embd, row_b_d), fill_byte + 2, np.uint8), raw_dtype=qt)
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+
+    def _write_profile(self, path, n_layers, ne, pairs):
+        import struct
+        header = b"STRP" + struct.pack("<5I", 1, n_layers, ne, len(pairs), len(pairs))
+        body = b"".join(struct.pack("<HH", l, e) for l, e in pairs)
+        path.write_bytes(header + body)
+
+    def test_v6_two_tier_and_v7_three_tier_packing(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            n_layers, ne, n_embd, n_ff = 2, 6, 256, 256
+            hot_g = root / "hot_q5k.gguf"
+            warm_g = root / "warm_iq4xs.gguf"
+            cold_g = root / "cold_iq3s.gguf"
+            # 256 cols = 1 super-block: Q5_K=176 B, IQ4_XS=136 B, IQ3_S=110 B
+            self._write_synth_gguf(hot_g, n_layers, ne, n_embd, n_ff, Q.Q5_K, 176, 176, 0x10)
+            self._write_synth_gguf(warm_g, n_layers, ne, n_embd, n_ff, Q.IQ4_XS, 136, 136, 0x40)
+            self._write_synth_gguf(cold_g, n_layers, ne, n_embd, n_ff, Q.IQ3_S, 110, 110, 0x70)
+            # Rank: first 4 pairs hot, next 4 warm, remaining 4 cold
+            ranked = [(0, 0), (0, 1), (1, 0), (1, 1), (0, 2), (0, 3), (1, 2), (1, 3), (0, 4), (0, 5), (1, 4), (1, 5)]
+            prof = root / "prof.bin"
+            self._write_profile(prof, n_layers, ne, ranked)
+
+            h_blob = 2 * n_ff * 176 + n_embd * 176
+            w_blob = 2 * n_ff * 136 + n_embd * 136
+            c_blob = 2 * n_ff * 110 + n_embd * 110
+
+            # 1) 2-tier v6 (--cold-gguf without --warm-gguf)
+            out6 = root / "pack_v6"
+            (out6 / "tokenizer").mkdir(parents=True)
+            (out6 / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+            (out6 / "tokenizer" / "chat_template.jinja").write_text("", encoding="utf-8")
+            log6 = io.StringIO()
+            argv6 = ["iq_pack.py", "--gguf", str(hot_g), "--cold-gguf", str(cold_g),
+                     "--hot-profile", str(prof), "--hot-frac", "0.3334", "--out", str(out6)]
+            with patch.object(sys, "argv", argv6), contextlib.redirect_stdout(log6):
+                self.assertEqual(iq_pack.main(), 0)
+            txt6 = (out6 / "native_experts.txt").read_text(encoding="utf-8")
+            self.assertTrue(txt6.startswith("# strata native experts v6:"))
+            cls6 = np.frombuffer((out6 / "expert_quants.bin").read_bytes(), dtype=np.uint8).reshape(n_layers, ne)
+            self.assertEqual(int(np.sum(cls6 == 0)), 4)
+            self.assertEqual(int(np.sum(cls6 == 1)), 8)
+            self.assertEqual(len((out6 / "experts.bin").read_bytes()), 4 * h_blob + 8 * c_blob)
+
+            # 2) 3-tier v7 (--warm-gguf + --cold-gguf)
+            out7 = root / "pack_v7"
+            (out7 / "tokenizer").mkdir(parents=True)
+            (out7 / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+            (out7 / "tokenizer" / "chat_template.jinja").write_text("", encoding="utf-8")
+            log7 = io.StringIO()
+            argv7 = ["iq_pack.py", "--gguf", str(hot_g), "--warm-gguf", str(warm_g), "--cold-gguf", str(cold_g),
+                     "--hot-profile", str(prof), "--hot-frac", "0.3334", "--warm-frac", "0.3334", "--out", str(out7)]
+            with patch.object(sys, "argv", argv7), contextlib.redirect_stdout(log7):
+                self.assertEqual(iq_pack.main(), 0)
+            txt7 = (out7 / "native_experts.txt").read_text(encoding="utf-8")
+            self.assertTrue(txt7.startswith("# strata native experts v7:"))
+            lines7 = [ln for ln in txt7.splitlines() if ln and not ln.startswith("#")]
+            self.assertEqual(len(lines7), 2)
+            self.assertEqual(len(lines7[0].split()), 11)
+            cls7 = np.frombuffer((out7 / "expert_quants.bin").read_bytes(), dtype=np.uint8).reshape(n_layers, ne)
+            self.assertEqual(int(np.sum(cls7 == 0)), 4)
+            self.assertEqual(int(np.sum(cls7 == 1)), 4)
+            self.assertEqual(int(np.sum(cls7 == 2)), 4)
+            ebin7 = (out7 / "experts.bin").read_bytes()
+            self.assertEqual(len(ebin7), 4 * h_blob + 4 * w_blob + 4 * c_blob)
+            # Spot-check layer 0 expert 0 (hot=0x10), expert 2 (warm=0x40), expert 4 (cold=0x70)
+            self.assertEqual(ebin7[0], 0x10)
+            self.assertEqual(ebin7[2 * h_blob], 0x40)
+            self.assertEqual(ebin7[2 * h_blob + 2 * w_blob], 0x70)
+
+
 if __name__ == "__main__":
     unittest.main()

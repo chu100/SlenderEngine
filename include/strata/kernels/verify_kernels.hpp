@@ -289,13 +289,15 @@ void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* i
 /// into VRAM before the grouped expert kernel reads them.  Launched for a capacity of `cap` blobs.
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream);
 /// The same with `dst2` (device memory, may be null): blob k goes to dst2[k] instead where that is not 0
-/// (STRATA_ADAPT_FETCH: a VRAM cache slot).  A separate overload, so the SYCL copy keeps the one above.
+/// (STRATA_ADAPT_FETCH: a VRAM cache slot).  Optional `bytes_per` (device memory, may be null) copies exact per-blob
+/// byte counts (mixed per-expert quant) while keeping `blob_bytes` as the staging slot stride.
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
-                 void* stream, const unsigned long long* dst2);
+                 void* stream, const unsigned long long* dst2, const uint32_t* bytes_per = nullptr);
 /// Queue 9.1 (STRATA_PCIE_OVERLAP): narrow-grid variant of fetch_blobs launching `grid_blocks` blocks of 256 threads
 /// on a side stream so PCIe blob staging overlaps with VRAM grouped experts without saturating all SMs.
 void fetch_blobs_narrow(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
-                        int grid_blocks, void* stream, const unsigned long long* dst2 = nullptr);
+                        int grid_blocks, void* stream, const unsigned long long* dst2 = nullptr,
+                        const uint32_t* bytes_per = nullptr);
 /// Queue 9.4 (STRATA_GPU_HIT_PLAN): 1-block GPU-side partial-hit planner. Reads routed `ids[0..n_entries)` and
 /// `res_layer`, emitting ONLY resident hits (`slot >= 0`, deduped in first-occurrence routing order) into `hit_plan`
 /// without aborting on misses and without waiting on the host pool.

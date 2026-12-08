@@ -782,6 +782,7 @@ private:
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)
+    int64_t bytes2_off_ = 0;                                      // mixed-quant per-PCIe-group exact blob sizes (GpuPlanSink::bytes2)
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
     bool early_flag_ok_ = false;                                  // true when publish_plan may raise h_flag_ alongside h_flagA_ (all VRAM+PCIe, zero CPU misses)
@@ -826,6 +827,8 @@ private:
     const float* had_sh_ = nullptr;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
+    uint8_t* d_expert_tier_ = nullptr;                            // mixed-quant [n_layers * n_expert] tier IDs (0/1/2)
+    void* mixed_bucket_scratch_ = nullptr;                        // bucket-partition scratch for native_expert_grouped_mixed
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     uint16_t* sh_bf16_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters

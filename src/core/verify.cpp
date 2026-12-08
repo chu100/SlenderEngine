@@ -1974,13 +1974,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         staging_blobs_ = sb;
     }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
-    // | pad | dst2(staging_blobs_ u64)
+    // | pad | dst2(staging_blobs_ u64) [| bytes2(staging_blobs_ u32) when mixed_experts]
     {
+        const auto& lay_pl = strata::kernels::cpu::expert_layout();
         const int64_t cap = (int64_t) (T * K);
         const int64_t i32 = 4 + (cap + 1) + cap + cap;
         const int64_t ptr_off = (i32 + 1) & ~1ll;
         dst2_off_ = (ptr_off + 4 * cap + (cap + 1) + 1 + 1) & ~1ll;
-        plan_i32_ = dst2_off_ + 2 * staging_blobs_;
+        bytes2_off_ = lay_pl.mixed_experts ? (dst2_off_ + 2 * staging_blobs_) : 0;
+        plan_i32_ = lay_pl.mixed_experts ? (bytes2_off_ + staging_blobs_) : (dst2_off_ + 2 * staging_blobs_);
         if (!mapped((size_t) plan_i32_ * 4 * 2 + 64, (void**) &h_plan_, (void**) &m_plan_)) {
             err = "verify: mapped plan allocation failed " + strata::core::pin_exhausted_hint();
             return false;
@@ -1993,6 +1995,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sink_.ptr2 = sink_.ptr + cap;
         sink_.start2 = h_plan_ + ptr_off + 4 * cap;
         sink_.dst2 = (unsigned long long*) (h_plan_ + dst2_off_);
+        sink_.bytes2 = bytes2_off_ > 0 ? (uint32_t*) (h_plan_ + bytes2_off_) : nullptr;
         sink_.cap = cap;
         sink_.publish = &Verifier::publish_plan;
         sink_.fetch = &Verifier::fetch_dma;
@@ -2044,6 +2047,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
             strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+        {
+            const auto& lay_m = strata::kernels::cpu::expert_layout();
+            d_expert_tier_ = (lay_m.mixed_experts && !lay_m.expert_class.empty())
+                                 ? b.take<uint8_t>((uint64_t) lay_m.expert_class.size())
+                                 : nullptr;
+            mixed_bucket_scratch_ = lay_m.mixed_experts
+                                        ? b.take<uint8_t>(strata::kernels::native_expert_mixed_bucket_bytes(
+                                              (int64_t) (T * K), (int64_t) (T * K)))
+                                        : nullptr;
+        }
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
         sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
@@ -2060,6 +2073,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     cudaMemset(arena_, 0, count.used);
+    {
+        const auto& lay_m = strata::kernels::cpu::expert_layout();
+        if (lay_m.mixed_experts && d_expert_tier_ != nullptr && !lay_m.expert_class.empty()) {
+            cudaMemcpy(d_expert_tier_, lay_m.expert_class.data(), lay_m.expert_class.size(), cudaMemcpyHostToDevice);
+        }
+    }
     if (lora_ != nullptr && !lora_->empty()) alloc_lora_scratch();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     // Queue 12 (Item M5): Zero-host-bounce Layer 1 PLE buffer + high-priority helper stream on stage 0.
@@ -2477,7 +2496,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                  : 128;
     unsigned long long* const la_stats_ptr = expert_lookahead_stats() ? la_stats_ : nullptr;
     const int zd_env = zero_doorbell_mode();
-    const bool zd_eligible = zd_env != 0 && !adapt_fetch_ && !host_ptrs_dynamic_ && dres_coherent &&
+    const bool zd_eligible = zd_env != 0 && !adapt_fetch_ && !host_ptrs_dynamic_ && !lay_win.mixed_experts && dres_coherent &&
                              d_host_ptrs_ != nullptr && d_host_ptrs_count_ >= g.n_layers * g.n_expert &&
                              sink_.pcie_mode == 2 && !ar_on() && !remote_opt_ && !prof_on_ &&
                              !device_plan_ && !batch_rec_ && G == 1 && skip_ != nullptr &&
@@ -2500,7 +2519,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               pcie_overlap_on() && sink_.pcie_mode == 2 && !prof_on_ && !ar_on() &&
                               (!gpu_hit_plan || la_mode != 0) &&
                               pcie_cs_ != nullptr && ev_pcie_fork_ != nullptr && ev_pcie_join_ != nullptr;
-    const bool lookahead_on = la_mode != 0 && (gpu_hit_overlap || pcie_overlap) && dres_coherent &&
+    const bool lookahead_on = la_mode != 0 && !lay_win.mixed_experts && (gpu_hit_overlap || pcie_overlap) && dres_coherent &&
                               la_ready_ && la_cap_ > 0 &&
                               d_host_ptrs_ != nullptr && d_host_ptrs_count_ >= g.n_layers * g.n_expert &&
                               (pcie_frac_hint_ > 0.0 || bal_ != nullptr) &&
@@ -4183,7 +4202,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // gate/up there as 4-bit codes (expert_nibble.hpp); the PCIe share's blobs (host memory, staging) never do.
         auto grouped_with = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn,
                                 const int32_t* gdst, const int32_t* gtok, int64_t gy, float* dst_buf, bool vram) {
-            if (lay.native) {
+            if (lay.native && lay.has_cold(l) && d_expert_tier_ != nullptr && mixed_bucket_scratch_ != nullptr) {
+                (void) vram;
+                const int nt = lay.num_tiers(l);
+                NativeExpertLayout tiers[strata::kernels::cpu::kMaxExpertTiers];
+                for (int ti = 0; ti < nt; ++ti) {
+                    const auto& tf = lay.tier_format(l, ti);
+                    tiers[ti] = native_expert_layout(tf.gu_type, tf.eff_up_type(), tf.d_type, tf.n_embd, tf.n_ff);
+                    if (tf.had_d) { tiers[ti].had_block = tf.had_block; tiers[ti].d_signs = had_sh_; }
+                }
+                native_expert_grouped_mixed(
+                    tiers, nt, d_expert_tier_ + (size_t) l * (size_t) g.n_expert, ids_ + tb * K,
+                    gp, gs, gn, gdst, gtok, cap, cap,
+                    nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, mixed_bucket_scratch_, dst_buf, cs, gy
+#if defined(STRATA_HAVE_LORA)
+                    , (ll_post && ll_post->has_moe()) ? xm_post : nullptr,
+                    (ll_post && ll_post->has_moe()) ? &ll_post->moe : nullptr
+#endif
+                );
+            } else if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
 #if STRATA_EXPERT_NIBBLE_BUILT
@@ -4216,6 +4253,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const unsigned long long* p_dst2 = (adapt_fetch_ && G == 1)
                                                ? (const unsigned long long*) (pl + dst2_off_)
                                                : nullptr;
+        const uint32_t* p_bytes2 = (lay.mixed_experts && bytes2_off_ > 0)
+                                       ? (const uint32_t*) (pl + bytes2_off_)
+                                       : nullptr;
         auto launch_pcie_overlap = [&](const unsigned long long* dst2) {
             const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
             uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
@@ -4231,7 +4271,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 fetch_blobs_narrow(fetch_src_tmp_, fetch_n_tmp_, stage, bb, (int) per, narrow_blocks, pcie_cs_, fetch_dst_tmp_);
                 la_pending = false;
             } else {
-                fetch_blobs_narrow(p_ptr2, p_counts + 2, stage, bb, (int) per, narrow_blocks, pcie_cs_, dst2);
+                fetch_blobs_narrow(p_ptr2, p_counts + 2, stage, bb, (int) per, narrow_blocks, pcie_cs_, dst2, p_bytes2);
                 rebase_ptrs(const_cast<unsigned long long*>(p_ptr2), p_counts + 2, stage, bb, pcie_cs_, dst2);
             }
             note_prio_tail(pcie_cs_, +1);
@@ -4323,7 +4363,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fetch_blobs_narrow(fetch_src_tmp_, fetch_n_tmp_, stage, bb, (int) per, narrow_blocks, pcie_cs_, fetch_dst_tmp_);
                     la_pending = false;
                 } else {
-                    fetch_blobs_narrow(p_ptr2, p_counts + 2, stage, bb, (int) per, narrow_blocks, pcie_cs_, p_dst2);
+                    fetch_blobs_narrow(p_ptr2, p_counts + 2, stage, bb, (int) per, narrow_blocks, pcie_cs_, p_dst2, p_bytes2);
                     rebase_ptrs(const_cast<unsigned long long*>(p_ptr2), p_counts + 2, stage, bb, pcie_cs_, p_dst2);
                 }
                 note_prio_tail(pcie_cs_, +1);
@@ -4403,7 +4443,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                         uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
 #if !defined(STRATA_GPU_METAL)
-                        fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
+                        fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2, p_bytes2);
                         rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
 #else
                         fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
@@ -6042,6 +6082,7 @@ void Verifier::set_plan_slot(int grp) {
     sink_.start2 = base + ptr_off + 4 * cap;
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     sink_.dst2 = G == 1 ? (unsigned long long*) (base + dst2_off_) : nullptr;
+    sink_.bytes2 = bytes2_off_ > 0 ? (uint32_t*) (base + bytes2_off_) : nullptr;
     const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.staging_cap = per;
@@ -6078,7 +6119,10 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     // cannot be submitted stops the engine: flag B must not release the consumers to expert weights that were never
     // copied.
     const int batch_mode = strata::core::dma_batch_mode();
-    if (batch_mode == 0) {
+    if (v->sink_.bytes2 != nullptr) {
+        for (int i = 0; i < n; ++i)
+            cudaMemcpyAsync(stage + (size_t) i * bytes, src[i], (size_t) v->sink_.bytes2[i], cudaMemcpyHostToDevice, v->copy_);
+    } else if (batch_mode == 0) {
         for (int i = 0; i < n; ++i) cudaMemcpyAsync(stage + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
     } else {
         const auto copied = strata::core::copy_expert_blobs(stage, src, n, bytes, v->copy_, batch_mode);

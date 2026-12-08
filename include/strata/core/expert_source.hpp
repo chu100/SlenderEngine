@@ -432,6 +432,9 @@ struct GpuPlanSink {
     /// STRATA_ADAPT_FETCH (pcie_mode 2): per PCIe group, the VRAM cache slot its blob is copied into instead of
     /// staging (0: staging).  staging_cap entries.
     unsigned long long* dst2 = nullptr;
+    /// Mixed per-expert quant (v6/v7): exact byte size of each PCIe group's blob (nullptr for homogeneous models).
+    /// Allows cold IQ3_S/IQ4_XS experts to transfer exact smaller byte counts over PCIe without over-reading.
+    uint32_t* bytes2 = nullptr;
     unsigned long long staging = 0;
     int64_t staging_cap = 0;
     int64_t cap = 0;
