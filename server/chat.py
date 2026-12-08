@@ -359,6 +359,9 @@ def _extract_eos_and_turn(tok: Tokenizer, family: str) -> tuple[list[int], int |
         if tid is not None:
             turn_id = tid if turn_id is None else turn_id
             add(tid)
+    if family == "gemma4":
+        # After a tool call Gemma 4 opens the tool's answer itself: end its turn there without changing turn_id.
+        add(tok.ids.get("<|tool_response>"))
     for lit in ("<|endoftext|>", "<|end_of_text|>", "<eos>", "</s>"):
         tid = tok.ids.get(lit)
         if tid is not None and (not eos or lit in ("<|endoftext|>", "<|end_of_text|>", "<eos>")):
