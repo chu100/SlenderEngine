@@ -580,7 +580,13 @@ class AsyncEngineSupervisor:
             if self.state == "loading" and (m := _PROGRESS_RE.search(line)):
                 self._load_pct_seen = True
                 self.load_progress = max(self.load_progress, min(1.0, float(m.group(1)) / 100.0))
-            if self.state == "loading" or self.console.level == "verbose":
+            if (
+                self.state == "loading"
+                or self.warming
+                or self.console.level == "verbose"
+                or "resident complement" in line.lower()
+                or "warning:" in line.lower()
+            ):
                 self.console.forward_engine_line(line)
 
     async def _stdout_loop(self) -> None:
