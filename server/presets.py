@@ -322,10 +322,20 @@ class PresetStore:
         return self.upsert(dup)
 
 
+def _exe_suffix() -> str:
+    return ".exe" if os.name == "nt" else ""
+
+
 def _find_binary(names: list[str], bin_dir: Path | None) -> str:
-    suf = ".exe" if os.name == "nt" else ""
+    suf = _exe_suffix()
     root = Path(__file__).resolve().parent.parent
-    dirs = ([bin_dir] if bin_dir else []) + [root / "build", root / "build" / "Release", root / "bin"]
+    dirs = ([bin_dir] if bin_dir else []) + [
+        root / "build",
+        root / "build" / "Release",
+        root / "build" / "src" / "split",
+        root / "build" / "src" / "split" / "Release",
+        root / "bin",
+    ]
     for name in names:
         fn = name + suf if suf and not name.endswith(suf) else name
         for d in dirs:
@@ -334,7 +344,8 @@ def _find_binary(names: list[str], bin_dir: Path | None) -> str:
         hit = shutil.which(fn) or shutil.which(name)
         if hit:
             return hit
-    return str((bin_dir / names[0]) if bin_dir else names[0])
+    fn0 = names[0] + suf if suf and not names[0].endswith(suf) else names[0]
+    return str((bin_dir / fn0) if bin_dir else fn0)
 
 
 def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) -> tuple[list[str], str]:

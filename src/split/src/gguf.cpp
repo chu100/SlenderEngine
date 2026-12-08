@@ -1,10 +1,5 @@
 #include "gguf.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -104,7 +99,7 @@ Gguf::Gguf(const std::string& first, OpenMode mode) {
             char num[8];
             std::snprintf(num, sizeof num, "%05d", i);
             const std::string p = m[1].str() + num + m[3].str() + m[4].str() + m[5].str();
-            if (mode == OpenMode::AllowMissingPle && i == n && n >= 2 && access(p.c_str(), R_OK) != 0) {
+            if (mode == OpenMode::AllowMissingPle && i == n && n >= 2 && !fnx_file_readable(p.c_str())) {
                 std::fprintf(stderr,
                              "slenderengine: GGUF split %s not found; assuming it only holds "
                              "per_layer_token_embd.weight (supplied via --ple-gguf)\n",
@@ -175,25 +170,15 @@ void Gguf::convert_small_tensors() {
 #endif
 }
 
-Gguf::~Gguf() {
-    for (Map& mp : maps_) {
-        if (mp.base) munmap(mp.base, mp.size);
-        if (mp.fd >= 0) close(mp.fd);
-    }
-}
+Gguf::~Gguf() = default;
 
 void Gguf::load_shard(const std::string& path, bool meta) {
-    Map mp;
-    mp.path = path;
-    mp.fd = open(path.c_str(), O_RDONLY);
-    if (mp.fd < 0) throw std::runtime_error("gguf: cannot open " + path);
-    struct stat st;
-    fstat(mp.fd, &st);
-    mp.size = (size_t) st.st_size;
-    mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
-    if (mp.base == MAP_FAILED) throw std::runtime_error("gguf: mmap failed for " + path);
-    maps_.push_back(mp);
-    Cur c{(const uint8_t*) mp.base, (const uint8_t*) mp.base + mp.size};
+    FnxMmap mp;
+    std::string merr;
+    if (!mp.open(path, merr, true)) throw std::runtime_error("gguf: " + merr);
+    maps_.push_back(std::move(mp));
+    const FnxMmap& cur_map = maps_.back();
+    Cur c{(const uint8_t*) cur_map.data, (const uint8_t*) cur_map.data + cur_map.size};
     if (c.get<uint32_t>() != 0x46554747u) throw std::runtime_error("gguf: bad magic in " + path);
     c.get<uint32_t>();
     const uint64_t n_t = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
@@ -264,21 +249,21 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         offs.push_back(c.get<uint64_t>());
         ts.push_back(t);
     }
-    const uint64_t data0 = ((uint64_t) (c.p - (const uint8_t*) mp.base) + align - 1) / align * align;
+    const uint64_t data0 = ((uint64_t) (c.p - (const uint8_t*) cur_map.data) + align - 1) / align * align;
     for (size_t i = 0; i < ts.size(); ++i) {
         Tensor& t = ts[i];
         const TypeInfo ti = type_info(t.type);
         // element count, byte count and end offset in checked arithmetic: a wrapped product would pass the end check
         uint64_t n_el = 1, nbytes = 0, end = 0;
         for (int d = 0; d < 4; ++d)
-            if (__builtin_mul_overflow(n_el, (uint64_t) t.ne[d], &n_el))
+            if (fnx_mul_overflow_u64(n_el, (uint64_t) t.ne[d], &n_el))
                 throw std::runtime_error("gguf: tensor " + t.name + "'s element count overflows in " + path);
-        if (__builtin_mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
-            __builtin_add_overflow(data0, offs[i], &end) || __builtin_add_overflow(end, nbytes, &end) ||
-            end > mp.size)
+        if (fnx_mul_overflow_u64(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
+            fnx_add_overflow_u64(data0, offs[i], &end) || fnx_add_overflow_u64(end, nbytes, &end) ||
+            end > cur_map.size)
             throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of " + path);
         t.nbytes = (size_t) nbytes;
-        t.data = (const uint8_t*) mp.base + data0 + offs[i];
+        t.data = (const uint8_t*) cur_map.data + data0 + offs[i];
         t.shard = (int) maps_.size() - 1;
         t.offset = data0 + offs[i];
         tensors_[t.name] = t;
@@ -333,6 +318,7 @@ constexpr uint64_t MERGE_GAP = 1ull << 20;   // tensors closer than this in a fi
 
 Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahead) : g_(g), consumers_(consumers), ahead_(ahead) {
     if (consumers < 1 || ahead < 1) throw std::runtime_error("stager: needs a consumer and a group ahead");
+#if !defined(_WIN32)
     bool no_direct = false;
     for (int s = 0; s < g.shards(); ++s) {
         const int pf = ::open(g.shard_path(s).c_str(), O_RDONLY);
@@ -345,6 +331,7 @@ Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahea
         direct_fd_.push_back(df);
     }
     if (no_direct) std::fprintf(stderr, "gguf: the model's file system refuses O_DIRECT: read through the page cache\n");
+#endif
     groups_.resize(groups.size());
     for (size_t i = 0; i < groups.size(); ++i) {
         G& gr = groups_[i];
@@ -396,11 +383,13 @@ Stager::~Stager() {
     }
     cv_.notify_all();
     reader_.join();
-    for (G& gr : groups_) std::free(gr.buf);
-    for (uint8_t* b : free_) std::free(b);
+    for (G& gr : groups_) fnx_aligned_free(gr.buf);
+    for (uint8_t* b : free_) fnx_aligned_free(b);
+#if !defined(_WIN32)
     for (int fd : plain_fd_) ::close(fd);
     for (int fd : direct_fd_)
         if (fd >= 0) ::close(fd);
+#endif
 }
 
 void Stager::run() {
@@ -415,8 +404,8 @@ void Stager::run() {
         }
         try {
             if (!buf) {
-                void* p = nullptr;
-                if (posix_memalign(&p, PAGE, std::max(buf_bytes_, PAGE)))
+                void* p = fnx_aligned_alloc((size_t) PAGE, (size_t) (std::max)(buf_bytes_, (size_t) PAGE));
+                if (!p)
                     throw std::runtime_error("stager: " + std::to_string(buf_bytes_ >> 20) + " MiB for a group's buffer");
                 buf = (uint8_t*) p;
             }
@@ -448,12 +437,19 @@ void Stager::read_group(G& gr) {
     std::vector<std::thread> th;
     for (int r = 0; r < READERS; ++r)
         th.emplace_back([&, r] {
+#if !defined(_WIN32)
             std::vector<unsigned char> inc(PIECE / PAGE);
+#endif
             try {
                 for (size_t i; (i = next.fetch_add(1)) < pieces.size();) {
                     const Span& s = *pieces[i].s;
-                    const uint64_t fo = s.off + pieces[i].k, n = std::min(PIECE, s.len - pieces[i].k);
-                    const uint64_t file = g_.shard_size(s.shard), valid = std::min(n, file - fo);   // the span's last page may pass the end
+                    const uint64_t fo = s.off + pieces[i].k, n = (std::min)(PIECE, s.len - pieces[i].k);
+                    const uint64_t file = g_.shard_size(s.shard), valid = (std::min)(n, file - fo);   // the span's last page may pass the end
+                    uint8_t* dst = gr.buf + s.at + pieces[i].k;
+#if defined(_WIN32)
+                    std::memcpy(dst, g_.shard_base(s.shard) + fo, (size_t) valid);
+                    cache_bytes_ += valid;
+#else
                     if (mincore((void*) (g_.shard_base(s.shard) + fo), valid, inc.data()) != 0)
                         throw std::runtime_error(std::string("stager: mincore: ") + std::strerror(errno));
                     bool cached = gr.spec.cached;
@@ -462,7 +458,6 @@ void Stager::read_group(G& gr) {
                         for (uint64_t p = 0; p < (valid + PAGE - 1) / PAGE; ++p) cached &= inc[p] & 1;
                     }
                     const int fd = cached || direct_fd_[(size_t) s.shard] < 0 ? plain_fd_[(size_t) s.shard] : direct_fd_[(size_t) s.shard];
-                    uint8_t* dst = gr.buf + s.at + pieces[i].k;
                     uint64_t got = 0;
                     while (got < valid) {
                         // O_DIRECT reads whole pages: the last piece of a file asks past its end and gets what is there
@@ -474,6 +469,7 @@ void Stager::read_group(G& gr) {
                         got += (uint64_t) k;
                     }
                     (cached ? cache_bytes_ : disk_bytes_) += valid;
+#endif
                 }
             } catch (const std::exception& e) {
                 errs[(size_t) r] = e.what();

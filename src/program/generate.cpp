@@ -3974,12 +3974,22 @@ int main(int argc, char** argv) {
             }
             std::filesystem::path target;
             std::error_code ec;
-            for (const std::string& name : cands) {
-                const std::filesystem::path p = exe_dir / name;
-                if (std::filesystem::is_regular_file(p, ec)) {
-                    target = p;
-                    break;
+            std::vector<std::filesystem::path> search_dirs = {exe_dir};
+            if (!exe_dir.empty()) {
+                search_dirs.push_back(exe_dir / "src" / "split");
+                if (exe_dir.has_parent_path() && !exe_dir.filename().empty()) {
+                    search_dirs.push_back(exe_dir.parent_path() / "src" / "split" / exe_dir.filename());
                 }
+            }
+            for (const std::string& name : cands) {
+                for (const auto& dir : search_dirs) {
+                    const std::filesystem::path p = dir / name;
+                    if (std::filesystem::is_regular_file(p, ec)) {
+                        target = p;
+                        break;
+                    }
+                }
+                if (!target.empty()) break;
             }
 
             bool exec_tp = !want_tp_auto;
@@ -4220,14 +4230,39 @@ int main(int argc, char** argv) {
                     child_args.emplace_back("--tp-weights");
                     child_args.emplace_back("auto");
                 }
-                std::vector<char*> child_argv;
-                child_argv.reserve(child_args.size() + 1);
-                for (auto& s : child_args) child_argv.push_back(s.data());
-                child_argv.push_back(nullptr);
                 std::fflush(stdout);
                 std::fflush(stderr);
 #if defined(_WIN32)
-                const intptr_t rc = _spawnv(_P_WAIT, target.string().c_str(), child_argv.data());
+                // Windows _spawnv joins argv without quoting spaces; quote each arg per CommandLineToArgvW rules.
+                auto quote_win32_arg = [](const std::string& s) -> std::string {
+                    if (!s.empty() && s.find_first_of(" \t\n\v\"") == std::string::npos) return s;
+                    std::string out = "\"";
+                    size_t bs = 0;
+                    for (char ch : s) {
+                        if (ch == '\\') {
+                            ++bs;
+                        } else if (ch == '"') {
+                            out.append(bs * 2 + 1, '\\');
+                            out.push_back('"');
+                            bs = 0;
+                        } else {
+                            out.append(bs, '\\');
+                            bs = 0;
+                            out.push_back(ch);
+                        }
+                    }
+                    out.append(bs * 2, '\\');
+                    out.push_back('"');
+                    return out;
+                };
+                std::vector<std::string> win_args;
+                win_args.reserve(child_args.size());
+                for (const auto& s : child_args) win_args.push_back(quote_win32_arg(s));
+                std::vector<const char*> win_argv;
+                win_argv.reserve(win_args.size() + 1);
+                for (const auto& s : win_args) win_argv.push_back(s.c_str());
+                win_argv.push_back(nullptr);
+                const intptr_t rc = _spawnv(_P_WAIT, target.string().c_str(), win_argv.data());
                 if (rc < 0) {
                     std::fprintf(stderr, "slenderengine: failed to launch %s: %s\n",
                                  target.string().c_str(), std::strerror(errno));
@@ -4235,6 +4270,10 @@ int main(int argc, char** argv) {
                 }
                 return (int) rc;
 #else
+                std::vector<char*> child_argv;
+                child_argv.reserve(child_args.size() + 1);
+                for (auto& s : child_args) child_argv.push_back(s.data());
+                child_argv.push_back(nullptr);
                 ::execv(target.string().c_str(), child_argv.data());
                 std::fprintf(stderr, "slenderengine: failed to exec %s: %s\n",
                              target.string().c_str(), std::strerror(errno));

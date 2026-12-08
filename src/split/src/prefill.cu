@@ -983,11 +983,11 @@ void pf_swap_rows(void* Mv, size_t row_bytes, int C, int g, int pieces, const vo
         if (e > a)
             ckc(cudaMemcpyAsync(nin + (size_t) (a - ob) * row_bytes, M + (size_t) a * row_bytes, (size_t) (e - a) * row_bytes, cudaMemcpyDefault, s),
                 "swap send");
-        cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) (nflags + i), seq, 0), "swap flag");
+        fnx_stream_write32(s, nflags + i, seq, "swap flag");
     }
     for (int i = 0; i < pieces; ++i) {
         const int a = pb + (int) ((long) (pe - pb) * i / pieces), e = pb + (int) ((long) (pe - pb) * (i + 1) / pieces);
-        cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) (flags + i), seq, CU_STREAM_WAIT_VALUE_GEQ), "swap wait");
+        fnx_stream_wait32_geq(s, flags + i, seq, "swap wait");
         if (e > a)
             ckc(cudaMemcpyAsync(M + (size_t) a * row_bytes, in + (size_t) (a - pb) * row_bytes, (size_t) (e - a) * row_bytes, cudaMemcpyDefault, s),
                 "swap recv");
@@ -1062,14 +1062,14 @@ void pf_allgather_rows(void* Mv, void* const* peer_M, size_t row_bytes, int C, i
         char* dst_buf = static_cast<char*>(peer_in[dst]) + (size_t) slot * slot_bytes;
         if (oe > ob)
             ckc(cudaMemcpyAsync(dst_buf, M + (size_t) ob * row_bytes, (size_t) (oe - ob) * row_bytes, cudaMemcpyDefault, s), "hcs send");
-        cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) (peer_flags[dst] + g * 8), seq, 0), "hcs flag");
+        fnx_stream_write32(s, peer_flags[dst] + g * 8, seq, "hcs flag");
     }
     for (int src = 0; src < NCARD; ++src) {
         if (src == g) continue;
         const int slot = (src - g + NCARD) % NCARD - 1;
         const int sp = (src + 1) % NCARD;
         const int pb = b0(sp), pe = b0(sp + 1);
-        cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) (flags + src * 8), seq, CU_STREAM_WAIT_VALUE_GEQ), "hcs wait");
+        fnx_stream_wait32_geq(s, flags + src * 8, seq, "hcs wait");
         if (pe > pb)
             ckc(cudaMemcpyAsync(M + (size_t) pb * row_bytes, in + (size_t) slot * slot_bytes, (size_t) (pe - pb) * row_bytes, cudaMemcpyDefault, s), "hcs recv");
     }
@@ -1158,7 +1158,7 @@ void pf_attn_send(Engine::Pf& p, int set, int g, int C, int r0, int nr, int i, u
         }
 #endif
         ckc(cudaMemcpyAsync(dst, src, nfloats * sizeof(float), cudaMemcpyDefault, s), "attn copy");   // device -> host buffer
-        cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) (p.paflags[set][k] + slot * ATT_PIECES_MAX + i), seq, 0), "attn flag");
+        fnx_stream_write32(s, p.paflags[set][k] + slot * ATT_PIECES_MAX + i, seq, "attn flag");
     }
 }
 
@@ -1182,7 +1182,7 @@ void pf_attn_start(Engine::Pf& p, CardBuf& b, uint16_t* kc, uint16_t* vc, int g,
             const int r0 = (int) ((long) C * i / n), r1 = (int) ((long) C * (i + 1) / n);
             const size_t off = attn_prompt_block_floats(r0);
             for (int slot = 0; slot < NCARD - 1; ++slot) {
-                cud(cuStreamWaitValue32((CUstream) p.st3, (CUdeviceptr) (p.aflags[set] + slot * ATT_PIECES_MAX + i), seq, CU_STREAM_WAIT_VALUE_GEQ), "attn wait (dma)");
+                fnx_stream_wait32_geq(p.st3, p.aflags[set] + slot * ATT_PIECES_MAX + i, seq, "attn wait (dma)");
                 ckc(cudaMemcpyAsync(p.arecv_dev[set] + slot * blk + off, p.arecv[set] + slot * blk + off, attn_prompt_block_floats(r1 - r0) * sizeof(float),
                                     cudaMemcpyDefault, p.st3), "attn recv copy");   // host buffer -> device, on the copy engine
             }
@@ -1208,9 +1208,7 @@ void pf_attn_finish(Engine::Pf& p, int g, int C, int set, cudaStream_t s, unsign
                 continue;
             }
 #endif
-            cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) (p.aflags[set] + slot * ATT_PIECES_MAX + i), p.att_seq[set],
-                                    CU_STREAM_WAIT_VALUE_GEQ),
-                "attn wait");
+            fnx_stream_wait32_geq(s, p.aflags[set] + slot * ATT_PIECES_MAX + i, p.att_seq[set], "attn wait");
         }
     (void) err;
     ckc(cudaStreamWaitEvent(s, p.ev_j[set], 0), "attn join");
@@ -1270,6 +1268,13 @@ void Engine::prefill_alloc() {
     const bool pf_ring_dma = pf_peer_ ? false : (env_int("FNX_PF_DMA", 1) != 0);
 #else
     const bool pf_ring_dma = env_int("FNX_PF_DMA", 1) != 0;
+#endif
+#if !FNX_HIP
+    {
+        int devs[NCARD];
+        for (int c = 0; c < NCARD; ++c) devs[c] = cb_[c]->dev;
+        fnx_stream_memop_init(devs, NCARD);
+    }
 #endif
     pf_.resize(NCARD);
     for (int c = 0; c < NCARD; ++c) {
@@ -2513,6 +2518,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     const auto t_enq = std::chrono::steady_clock::now();
     between();
     unsigned err = 0;
+    // Flush user-mode command queues (critical on Windows WDDM) across all cards before waiting sequentially on card 0.
+    each([&](int, CardBuf& b, const CardW&, Pf& p) {
+        (void) cudaStreamQuery(b.st);
+        if (b.st2) (void) cudaStreamQuery(b.st2);
+        if (p.st3) (void) cudaStreamQuery(p.st3);
+        if (p.ring_st && p.ring_st != b.st) (void) cudaStreamQuery(p.ring_st);
+    });
     // bounded: a copy-engine ring step waits on its flag without a timeout of its own
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     each([&](int, CardBuf& b, const CardW&, Pf&) {

@@ -48,6 +48,7 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "../src/split_lora.hpp"
+#include "../src/win_compat.hpp"
 #include "sfnx_input.hpp"
 #if defined(FNX_VISION)
 #include "strata/vision/encoder_cuda.hpp"
@@ -137,15 +138,15 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--kv") {
             const std::string kv = val();
             if (kv == "int8" || kv == "q8" || kv == "q8_0") {
-                ::setenv("SLENDER_KV8", "1", 1);
-                ::setenv("SLENDER_KV_Q8", "1", 1);
-                ::setenv("FNX_KV8", "1", 1);
-                ::setenv("FNX_KV_Q8", "1", 1);
+                fnx::fnx_setenv("SLENDER_KV8", "1", 1);
+                fnx::fnx_setenv("SLENDER_KV_Q8", "1", 1);
+                fnx::fnx_setenv("FNX_KV8", "1", 1);
+                fnx::fnx_setenv("FNX_KV_Q8", "1", 1);
             } else if (kv == "f16" || kv == "fp16") {
-                ::setenv("SLENDER_KV8", "0", 1);
-                ::setenv("SLENDER_KV_Q8", "0", 1);
-                ::setenv("FNX_KV8", "0", 1);
-                ::setenv("FNX_KV_Q8", "0", 1);
+                fnx::fnx_setenv("SLENDER_KV8", "0", 1);
+                fnx::fnx_setenv("SLENDER_KV_Q8", "0", 1);
+                fnx::fnx_setenv("FNX_KV8", "0", 1);
+                fnx::fnx_setenv("FNX_KV_Q8", "0", 1);
             } else {
                 throw std::runtime_error("--kv takes int8 or f16, got '" + kv + "'");
             }
@@ -157,8 +158,8 @@ Args parse_args(int argc, char** argv) {
             double x = 0.0;
             if (!fnx::parse_number(s.c_str(), x) || x < 0.0 || x > 1.0)
                 throw std::runtime_error("--draft-conf takes a number in [0, 1], got '" + s + "'");
-            ::setenv("SLENDER_DF2_CONF", s.c_str(), 1);
-            ::setenv("FNX_DF2_CONF", s.c_str(), 1);
+            fnx::fnx_setenv("SLENDER_DF2_CONF", s.c_str(), 1);
+            fnx::fnx_setenv("FNX_DF2_CONF", s.c_str(), 1);
         }
         else if (k == "--max-context" || k == "--ctx" || k == "-c") a.max_ctx = parse_ctx_suffix(val(), k);
         else if (k == "--spec") { a.K = std::stoi(val()); spec_set = true; }
@@ -167,8 +168,8 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--batch") a.batch = std::stoi(val());
         else if (k == "--tp-weights") {
             const std::string s = val();
-            ::setenv("SLENDER_TP_WEIGHTS", s.c_str(), 1);
-            ::setenv("FNX_TP_WEIGHTS", s.c_str(), 1);
+            fnx::fnx_setenv("SLENDER_TP_WEIGHTS", s.c_str(), 1);
+            fnx::fnx_setenv("FNX_TP_WEIGHTS", s.c_str(), 1);
         }
         else if (k == "--lora") {
             const std::string raw = val();
@@ -204,7 +205,7 @@ Args parse_args(int argc, char** argv) {
             const std::string s = val();
             if (const char* e = fnx::env_raw("FNX_ROPE_SCALE"); e && s != e)
                 throw std::runtime_error("--rope-scale " + s + " and FNX_ROPE_SCALE=" + e + " disagree");
-            ::setenv("FNX_ROPE_SCALE", s.c_str(), 1);
+            fnx::fnx_setenv("FNX_ROPE_SCALE", s.c_str(), 1);
         }
         else if (k == "--mmproj") { a.mmproj_path = val(); a.vision = true; a.no_mmproj = false; }
         else if (k == "--no-mmproj" || k == "--no-vision") { a.no_mmproj = true; a.vision = false; a.mmproj_path.clear(); }
@@ -1494,6 +1495,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     Args a;
     try {
         a = parse_args(argc, argv);

@@ -314,6 +314,41 @@ def test_split_tp3_and_mmproj_forwarded_to_sfnx(tmp_path: Path):
         assert "--no-mmproj" in argv_novis
 
 
+def test_split_windows_exe_resolution(tmp_path: Path, monkeypatch):
+    import server.presets as presets_mod
+
+    monkeypatch.setattr(presets_mod, "_exe_suffix", lambda: ".exe")
+    win_bin = tmp_path / "Release"
+    win_bin.mkdir()
+    exe2 = win_bin / "slenderengine-split-qwen4-2.exe"
+    exe4 = win_bin / "slenderengine-split-qwen4-4.exe"
+    exe2.write_bytes(b"MZ")
+    exe4.write_bytes(b"MZ")
+
+    argv2, kind2 = build_engine_argv(
+        {"model": r"C:\models\Qwen4.gguf", "tp": 2, "tp_weights": "auto"},
+        bin_dir=win_bin,
+    )
+    assert kind2 == "sfnx"
+    assert argv2[0] == str(exe2)
+    assert argv2[argv2.index("--tp-weights") + 1] == "auto"
+
+    argv4, kind4 = build_engine_argv(
+        {"model": r"C:\models\Qwen4.gguf", "tp": 4},
+        bin_dir=win_bin,
+    )
+    assert kind4 == "sfnx"
+    assert argv4[0] == str(exe4)
+
+    # Fallback when binary is absent still preserves .exe suffix on Windows
+    empty_bin = tmp_path / "empty"
+    empty_bin.mkdir()
+    monkeypatch.setattr(presets_mod.shutil, "which", lambda _: None)
+    argv_fb, kind_fb = build_engine_argv({"model": r"C:\models\Qwen4.gguf", "tp": 2}, bin_dir=empty_bin)
+    assert kind_fb == "sfnx"
+    assert argv_fb[0].endswith("slenderengine-split-qwen4-2.exe")
+
+
 def test_media_exif_rgb_resize_ssrf_and_cleanup(tmp_path: Path):
     # Create 40x20 RGBA image with EXIF Orientation=6 (90 deg CW -> becomes 20x40 after transpose)
     im = Image.new("RGB", (40, 20), (255, 0, 0))

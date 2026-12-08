@@ -18,6 +18,8 @@
 #include <thread>
 #include <vector>
 
+#include "win_compat.hpp"
+
 namespace fnx {
 
 enum GgmlType : uint32_t {
@@ -72,11 +74,10 @@ public:
     int converted() const { return converted_; }   // tensors re-quantized at load (0 for every file the engine reads as it is)
     const std::string& shard_path(int s) const { return maps_[(size_t) s].path; }
     size_t shard_size(int s) const { return maps_[(size_t) s].size; }
-    const uint8_t* shard_base(int s) const { return (const uint8_t*) maps_[(size_t) s].base; }
+    const uint8_t* shard_base(int s) const { return (const uint8_t*) maps_[(size_t) s].data; }
 
 private:
-    struct Map { void* base = nullptr; size_t size = 0; int fd = -1; std::string path; };
-    std::vector<Map> maps_;
+    std::vector<FnxMmap> maps_;
     std::map<std::string, Tensor> tensors_;
     std::map<std::string, int64_t> ints_;
     std::map<std::string, double> floats_;

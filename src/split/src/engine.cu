@@ -11,7 +11,6 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -1161,9 +1160,9 @@ void Engine::arena_fill(int c, cudaStream_t st) {
 
 int Engine::arena_slots_for(int c, int w) const {
     const ExpertCache& ec = m_.cards[c].ec;
-    const long need = (long) w * (long) (eng_kvp_page(c) * sizeof(uint16_t)) - (long) arena_slot_off(c);
+    const int64_t need = (int64_t) w * (int64_t) (eng_kvp_page(c) * sizeof(uint16_t)) - (int64_t) arena_slot_off(c);
     if (need <= 0) return 0;
-    const long sb = (long) ec.slot_bytes[ec.arena_pool];
+    const int64_t sb = (int64_t) ec.slot_bytes[ec.arena_pool];
     return (int) ((need + sb - 1) / sb);
 }
 
@@ -2571,6 +2570,9 @@ void Engine::df2_attach(df2::Bridge& br) {
                 for (int c = 1; c < NCARD; ++c) {
                     ck(cudaSetDevice(st->devs[c]), "set");
                     ck(cudaGraphLaunch(st->graph[c], st->st[c]), "df2 remote launch");
+#if defined(_WIN32)
+                    (void) cudaStreamQuery(st->st[c]);
+#endif
                 }
                 ck(cudaSetDevice(st->devs[0]), "set");
             };

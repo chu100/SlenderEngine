@@ -4,6 +4,7 @@
 #include "kernels.hpp"
 #include "rope_gguf.hpp"
 #include "tensor_convert.hpp"
+#include "win_compat.hpp"
 
 #include "store.hpp"
 #if FNX_HIP
@@ -15,12 +16,6 @@
 #endif
 
 #include <cuda_runtime.h>
-
-#include <sys/mman.h>
-#include <sys/stat.h>
-
-#include <fcntl.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -58,6 +53,7 @@ void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+#if !FNX_HOSTRING && !defined(_WIN32)
 // a card's PCI address in sysfs's spelling
 std::string card_bdf(int dev) {
     char bus[32];
@@ -108,6 +104,7 @@ void check_bar1(int dev, const std::string& bdf, const std::string& dir, const c
     if (bad) throw std::runtime_error("card " + std::to_string(dev) + ": cannot read " + path);
     require_bar1_covers(dev, bdf, prop.name, bar1_bytes(text, path), prop.totalGlobalMem, NCARD);
 }
+#endif
 // the Makefile passes the arch the kernels were compiled for (ARCH): a default here would let a card of another one
 // run them through the driver's PTX compiler unchecked
 #ifndef FNX_ARCH
@@ -143,7 +140,7 @@ void check_cards() {
 #endif
 #endif
         (void) probe_card_cap(dev);
-#if FNX_HOSTRING
+#if FNX_HOSTRING || defined(_WIN32)
         (void) skip_bar1;   // no card writes into another: the identity-domain and BAR1 requirements do not apply
 #else
         const std::string bdf = card_bdf(dev), dir = "/sys/bus/pci/devices/" + bdf;
@@ -233,7 +230,12 @@ void lock_in_ram(const Tensor& t) {
     std::vector<std::thread> th;
     for (int i = 0; i < LOCKERS; ++i)
         th.emplace_back([&, i] {
-            const uintptr_t lo = std::min(e, a + (uintptr_t) i * part), hi = std::min(e, lo + part);
+            const uintptr_t lo = (std::min)(e, a + (uintptr_t) i * part), hi = (std::min)(e, lo + part);
+#if defined(_WIN32)
+            volatile unsigned char sink = 0;
+            for (uintptr_t p = lo; p < hi; p += PG) sink = sink + *(const volatile unsigned char*) p;
+            (void) sink;
+#else
             if (hi > lo && mlock((const void*) lo, hi - lo) != 0) {
                 err[(size_t) i] = errno;
 #if FNX_HIP || FNX_QWEN4
@@ -244,8 +246,13 @@ void lock_in_ram(const Tensor& t) {
                 (void) sink;
 #endif
             }
+#endif
         });
     for (auto& x : th) x.join();
+#if defined(_WIN32)
+    (void) err;
+    return;
+#endif
 #if FNX_HIP || FNX_QWEN4
     for (int en : err)
         if (en) {
@@ -1188,18 +1195,13 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
 // Strata's runtime files: dense.txt lines "name kind rows cols offset bytes" into dense.bin (kind q8_0 | bf16 | f32)
 struct MtpFiles {
     std::map<std::string, Tensor> t;
-    void* base = nullptr;
-    size_t size = 0;
+    FnxMmap map;
     std::vector<uint8_t> gate_b, up_b, down_b;   // the experts' blocks: [512][640][2560], [512][640][2560], [512][2560][640]
     uint32_t etype = T_Q4_0;
     Tensor gate, up, down;
     explicit MtpFiles(const std::string& dir) {
-        const int fd = ::open((dir + "/dense.bin").c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("mtp: cannot open " + dir + "/dense.bin");
-        size = (size_t) lseek(fd, 0, SEEK_END);
-        base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-        ::close(fd);
-        if (base == MAP_FAILED) throw std::runtime_error("mtp: cannot map dense.bin");
+        std::string merr;
+        if (!map.open(dir + "/dense.bin", merr, false)) throw std::runtime_error("mtp: " + merr);
         std::ifstream idx(dir + "/dense.txt");
         if (!idx) throw std::runtime_error("mtp: cannot open " + dir + "/dense.txt");
         std::string line;
@@ -1217,9 +1219,9 @@ struct MtpFiles {
             x.ne[0] = cols;
             x.ne[1] = rows;
             x.n_dims = 2;
-            x.data = (const uint8_t*) base + off;
+            x.data = (const uint8_t*) map.data + off;
             x.nbytes = bytes;
-            if (off + bytes > size || x.row_bytes() * rows != bytes) throw std::runtime_error("mtp: dense.txt: " + name + " does not fit");
+            if (off + bytes > map.size || x.row_bytes() * rows != bytes) throw std::runtime_error("mtp: dense.txt: " + name + " does not fit");
             t[name] = x;
         }
         // FNX_MTP_EXPERTS: q2_0 is Strata's experts.bin (unpacked to Q4_0 blocks), q4_0 is tools/mtp_experts.py's
@@ -1233,7 +1235,7 @@ struct MtpFiles {
         std::fprintf(stderr, "slenderengine: draft layer experts %s\n", ex.c_str());
         views();
     }
-    ~MtpFiles() { if (base) munmap(base, size); }
+    ~MtpFiles() = default;
     const Tensor& operator[](const std::string& n) const {
         const auto it = t.find(n);
         if (it == t.end()) throw std::runtime_error("mtp: " + n + " is missing");
@@ -1458,9 +1460,9 @@ std::string detect_mtp_block_prefix(const Gguf& g) {
 std::string resolve_draft_vocab_path(const std::string& dir, const std::string& vocab_file, bool gguf_mode) {
     auto try_en = []() -> std::string {
         const std::string p1 = std::string(FNX_DIR) + "/data/draft_vocab_en.bin";
-        if (access(p1.c_str(), R_OK) == 0) return p1;
+        if (fnx_file_readable(p1.c_str())) return p1;
         const std::string p2 = "data/draft_vocab_en.bin";
-        if (access(p2.c_str(), R_OK) == 0) return p2;
+        if (fnx_file_readable(p2.c_str())) return p2;
         return p1;
     };
     if (vocab_file == "en") return try_en();
@@ -1593,18 +1595,18 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     {
         std::FILE* f = std::fopen(vocab_file.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + vocab_file);
-        struct stat stb{};
-        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
+        uint64_t fsz = 0;
+        if (!fnx_file_size_from_fp(f, fsz) || fsz % 4 != 0) {
             std::fclose(f);
-            throw std::runtime_error("mtp: " + vocab_file + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
+            throw std::runtime_error("mtp: " + vocab_file + " is not whole int32 token ids (" + std::to_string((unsigned long long) fsz) + " bytes)");
         }
         int32_t id;
         while (std::fread(&id, 4, 1, f) == 1) vocab.push_back(id);
         const bool io_bad = std::ferror(f) != 0;
         std::fclose(f);
-        if (io_bad || vocab.size() * 4 != (size_t) stb.st_size)
+        if (io_bad || vocab.size() * 4 != (size_t) fsz)
             throw std::runtime_error("mtp: " + vocab_file + " stopped at " + std::to_string(vocab.size() * 4) +
-                                     " of its " + std::to_string((long long) stb.st_size) + " bytes");
+                                     " of its " + std::to_string((unsigned long long) fsz) + " bytes");
         if (vocab.empty()) throw std::runtime_error("mtp: " + vocab_file + " is empty");
         for (int id2 : vocab)
             if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vocab_file + " holds a token outside the vocabulary");
@@ -1652,18 +1654,18 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         const std::string vf = resolve_draft_vocab_path(dir, vocab_file, gguf_mode);
         std::FILE* f = std::fopen(vf.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + vf);
-        struct stat stb{};
-        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
+        uint64_t fsz = 0;
+        if (!fnx_file_size_from_fp(f, fsz) || fsz % 4 != 0) {
             std::fclose(f);
-            throw std::runtime_error("mtp: " + vf + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
+            throw std::runtime_error("mtp: " + vf + " is not whole int32 token ids (" + std::to_string((unsigned long long) fsz) + " bytes)");
         }
         int32_t id;
         while (std::fread(&id, 4, 1, f) == 1) vocab.push_back(id);
         const bool io_bad = std::ferror(f) != 0;
         std::fclose(f);
-        if (io_bad || vocab.size() * 4 != (size_t) stb.st_size)
+        if (io_bad || vocab.size() * 4 != (size_t) fsz)
             throw std::runtime_error("mtp: " + vf + " stopped at " + std::to_string(vocab.size() * 4) +
-                                     " of its " + std::to_string((long long) stb.st_size) + " bytes");
+                                     " of its " + std::to_string((unsigned long long) fsz) + " bytes");
         if (vocab.empty()) throw std::runtime_error("mtp: " + vf + " is empty");
         for (int id2 : vocab)
             if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vf + " holds a token outside the vocabulary");

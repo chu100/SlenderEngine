@@ -1,5 +1,6 @@
 // See df2_bridge.hpp. Compiled with the strata tree's headers (not the fnx ones).
 #include "df2_bridge.hpp"
+#include "win_compat.hpp"
 
 #include "strata/core/dflash2.hpp"
 #include "strata/kernels/dflash2.hpp"
@@ -56,11 +57,11 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     I.device = device;
     I.embed = std::move(embed);
     // the ring log (host copies of the activation rows for a rebuild) is the main engine's way of resuming a conversation; the split starts a lane's ring over instead
-    ::setenv("STRATA_DF2_RING_LOG", "0", 0);
+    fnx_setenv("STRATA_DF2_RING_LOG", "0", 0);
     // Multi-GPU split: default DF2_OVERLAP=0 unless explicitly set, so Dflash2Drafter::prepare() captures the fused
     // single-graph exec_[1..cap_n] without card-0 LM head / commit stream contention (+3.2..3.4 tok/s on TP4).
     if (!std::getenv("SLENDER_DF2_OVERLAP") && !std::getenv("STRATA_DF2_OVERLAP"))
-        ::setenv("SLENDER_DF2_OVERLAP", "0", 0);
+        fnx_setenv("SLENDER_DF2_OVERLAP", "0", 0);
     if (cudaSetDevice(device) != cudaSuccess) { err = "dflash2: cannot select the card"; return false; }
     I.d.emplace_back(new Dflash2Drafter);
     Dflash2Drafter& parent = *I.d[0];

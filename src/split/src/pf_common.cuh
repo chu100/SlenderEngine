@@ -10,10 +10,15 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
+#include "env.hpp"
 #include "kernels.hpp"
 #include "owned.hpp"
 #include "pf_ring_plan.hpp"
@@ -39,6 +44,177 @@ inline void cud(CUresult e, const char* what) {
         cuGetErrorString(e, &s);
         throw std::runtime_error(std::string("prefill: ") + what + ": " + (s ? s : "?"));
     }
+}
+
+#if !FNX_HIP
+// Windows WDDM / device stream memory-op fallback kernels: 1-thread system-coherent write & GEQ wait.
+static __global__ void __launch_bounds__(32) k_fnx_write_u32(volatile uint32_t* p, uint32_t v) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        uint32_t* raw = const_cast<uint32_t*>(p);
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(raw), "r"(v) : "memory");
+#else
+        *p = v;
+#endif
+        __threadfence_system();
+    }
+}
+
+static __global__ void __launch_bounds__(32) k_fnx_wait_u32(const volatile uint32_t* p, uint32_t v) {
+    if (threadIdx.x != 0) return;
+    for (;;) {
+        uint32_t cur;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        const uint32_t* raw = const_cast<const uint32_t*>(p);
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(cur) : "l"(raw) : "memory");
+#else
+        cur = *p;
+#endif
+        if (static_cast<int32_t>(cur - v) >= 0) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        __nanosleep(64);
+#endif
+    }
+    __threadfence_system();
+}
+
+namespace detail {
+inline std::atomic<int>& stream_memop_state() {
+    static std::atomic<int> state{-1};  // -1 = uninitialized, 0 = native, 1 = kernel fallback
+    return state;
+}
+inline std::mutex& stream_memop_mu() {
+    static std::mutex mu;
+    return mu;
+}
+}  // namespace detail
+
+inline bool fnx_stream_memop_init(const int* devs, int n) {
+    std::lock_guard<std::mutex> lk(detail::stream_memop_mu());
+    const int prev = detail::stream_memop_state().load(std::memory_order_acquire);
+    if (prev >= 0) return prev != 0;
+
+    const char* raw = env_raw("FNX_CUDA_MEMOP");
+    std::string mode = (raw && raw[0]) ? std::string(raw) : std::string("auto");
+    bool use_kernel = false;
+    if (mode == "kernel") {
+        use_kernel = true;
+        std::fprintf(stderr, "split: FNX_CUDA_MEMOP=kernel: using kernel wait/write fallback\n");
+    } else if (mode == "native") {
+        use_kernel = false;
+    } else if (mode == "auto") {
+        (void) cuInit(0);
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 11070
+        constexpr CUdevice_attribute kStreamMemOpAttr = CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1;
+#else
+        constexpr CUdevice_attribute kStreamMemOpAttr = CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS;
+#endif
+        bool attr_all_ok = (n > 0);
+        for (int i = 0; i < n; ++i) {
+            CUdevice cudev = 0;
+            int ok = 0;
+            if (cuDeviceGet(&cudev, devs[i]) != CUDA_SUCCESS ||
+                cuDeviceGetAttribute(&ok, kStreamMemOpAttr, cudev) != CUDA_SUCCESS ||
+                ok == 0) {
+                attr_all_ok = false;
+                break;
+            }
+        }
+        // Live v2 write+wait+sync probe on pinned mapped host memory when V1 attr is 0 (CUDA 12/13+ deprecates
+        // the V1 attr even when v2 works natively, e.g. Blackwell Linux) or always on Windows WDDM.
+        bool all_ok = attr_all_ok;
+#if defined(_WIN32)
+        const bool run_live_probe = (n > 0);
+#else
+        const bool run_live_probe = (!attr_all_ok && n > 0);
+#endif
+        if (run_live_probe) {
+            all_ok = true;
+            int prev_dev = -1;
+            const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+            if (!had_prev) (void) cudaGetLastError();
+            uint32_t* probe_flag = nullptr;
+            if (cudaHostAlloc((void**) &probe_flag, 64, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || !probe_flag) {
+                (void) cudaGetLastError();
+                all_ok = false;
+            } else {
+                *probe_flag = 0u;
+                for (int i = 0; i < n && all_ok; ++i) {
+                    if (cudaSetDevice(devs[i]) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        all_ok = false;
+                        break;
+                    }
+                    cudaStream_t pst = nullptr;
+                    if (cudaStreamCreateWithFlags(&pst, cudaStreamNonBlocking) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        all_ok = false;
+                        break;
+                    }
+                    const uint32_t expect = static_cast<uint32_t>(i + 1);
+                    const CUresult rw = cuStreamWriteValue32((CUstream) pst, (CUdeviceptr) probe_flag, expect, 0);
+                    const CUresult rwait = (rw == CUDA_SUCCESS)
+                        ? cuStreamWaitValue32((CUstream) pst, (CUdeviceptr) probe_flag, expect, CU_STREAM_WAIT_VALUE_GEQ)
+                        : rw;
+                    const cudaError_t es = (rwait == CUDA_SUCCESS) ? cudaStreamSynchronize(pst) : cudaErrorNotSupported;
+                    if (rw != CUDA_SUCCESS || rwait != CUDA_SUCCESS || es != cudaSuccess ||
+                        *static_cast<volatile uint32_t*>(probe_flag) != expect) {
+                        (void) cudaGetLastError();
+                        all_ok = false;
+                    }
+                    (void) cudaStreamDestroy(pst);
+                }
+                (void) cudaFreeHost(probe_flag);
+            }
+            if (had_prev && prev_dev >= 0) {
+                if (cudaSetDevice(prev_dev) != cudaSuccess) (void) cudaGetLastError();
+            }
+        }
+        if (!all_ok) {
+            use_kernel = true;
+            std::fprintf(stderr, "split: WDDM/device stream memops unavailable, using kernel wait/write fallback\n");
+        }
+    } else {
+        throw std::runtime_error("FNX_CUDA_MEMOP: expected auto, native, or kernel, got '" + mode + "'");
+    }
+    detail::stream_memop_state().store(use_kernel ? 1 : 0, std::memory_order_release);
+    return use_kernel;
+}
+
+inline bool fnx_stream_memop_use_kernel() {
+    const int s = detail::stream_memop_state().load(std::memory_order_acquire);
+    if (s >= 0) return s != 0;
+    int devs[NCARD];
+    for (int c = 0; c < NCARD; ++c) devs[c] = c;
+    return fnx_stream_memop_init(devs, NCARD);
+}
+#endif  // !FNX_HIP
+
+inline void fnx_stream_write32(cudaStream_t s, volatile uint32_t* p, uint32_t v, const char* what = "stream write32") {
+#if FNX_HIP
+    cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) const_cast<uint32_t*>(p), v, 0), what);
+#else
+    if (fnx_stream_memop_use_kernel()) {
+        k_fnx_write_u32<<<1, 1, 0, s>>>(p, v);
+        ckc(cudaGetLastError(), what);
+    } else {
+        cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) const_cast<uint32_t*>(p), v, 0), what);
+    }
+#endif
+}
+
+inline void fnx_stream_wait32_geq(cudaStream_t s, const volatile uint32_t* p, uint32_t v, const char* what = "stream wait32") {
+#if FNX_HIP
+    cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) const_cast<uint32_t*>(p), v, CU_STREAM_WAIT_VALUE_GEQ), what);
+#else
+    if (fnx_stream_memop_use_kernel()) {
+        k_fnx_wait_u32<<<1, 1, 0, s>>>(p, v);
+        ckc(cudaGetLastError(), what);
+    } else {
+        cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) const_cast<uint32_t*>(p), v, CU_STREAM_WAIT_VALUE_GEQ), what);
+    }
+#endif
 }
 
 // the prompt path's allocations on the card being set up: reset per card as it is built; Flash-Next's later stages
@@ -424,7 +600,6 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
     __half* const own_ag = r.dma ? r.dag[set] : r.ag[set];             // where this card's gathered rows are (device with DMA, host without)
     auto r0 = [&](int k) { return k * C / NCARD; };
     auto rows = [&](int k) { return r0(k + 1) - r0(k); };
-    CUstream cs = (CUstream) s;
     auto signal_to = [&](unsigned* dst_flags, int step) {
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
         if (r.peer_flags) {
@@ -432,7 +607,7 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
             return;
         }
 #endif
-        cud(cuStreamWriteValue32(cs, (CUdeviceptr) (dst_flags + set * PF_RING_STEPS + step), seq, 0), "ring flag");
+        fnx_stream_write32(s, dst_flags + set * PF_RING_STEPS + step, seq, "ring flag");
     };
     auto wait_at = [&](int step) {
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
@@ -441,7 +616,7 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
             return;
         }
 #endif
-        cud(cuStreamWaitValue32(cs, (CUdeviceptr) (r.flags + set * PF_RING_STEPS + step), seq, CU_STREAM_WAIT_VALUE_GEQ), "ring wait");
+        fnx_stream_wait32_geq(s, r.flags + set * PF_RING_STEPS + step, seq, "ring wait");
     };
 #if FNX_NCARD == 4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
     if (r.hier_pix && r.pix_peer >= 0 && r.pxb_peer >= 0 && r.far_peer >= 0) {

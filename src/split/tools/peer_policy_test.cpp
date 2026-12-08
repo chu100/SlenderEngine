@@ -5,6 +5,7 @@
 #include <string>
 
 #include "../src/hip/peer_policy.hpp"
+#include "../src/win_compat.hpp"
 
 static int bad = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++bad; } } while (0)
@@ -14,7 +15,7 @@ int main() {
     int calls = 0;
     auto pass = [&](std::string& why) { ++calls; why = "all pairs ok"; return true; };
     auto fail = [&](std::string& why) { ++calls; why = "card 0 -> card 2: 3 of 1048576 words arrived wrong"; return false; };
-    unsetenv("FNX_PEER_PROBE_FAIL");
+    fnx_unsetenv("FNX_PEER_PROBE_FAIL");
 
     // FNX_PEER=0: the host exchange, no probe, no line, whatever the default
     calls = 0;
@@ -40,7 +41,7 @@ int main() {
     d = peer_decide(nullptr, true, fail);
     CHECK(!d.use);
     // a forced probe failure (the tester hook): the probe is not even called, the line says why
-    setenv("FNX_PEER_PROBE_FAIL", "1", 1);
+    fnx_setenv("FNX_PEER_PROBE_FAIL", "1", 1);
     calls = 0;
     d = peer_decide("1", false, pass);
     CHECK(!d.use && calls == 0 && d.line.find("forced failure (FNX_PEER_PROBE_FAIL=1)") != std::string::npos && d.line.find("using the host exchange for this run.") != std::string::npos);
@@ -49,7 +50,7 @@ int main() {
     // but FNX_PEER=0 stays silent and off
     d = peer_decide("0", true, pass);
     CHECK(!d.use && d.line.empty());
-    unsetenv("FNX_PEER_PROBE_FAIL");
+    fnx_unsetenv("FNX_PEER_PROBE_FAIL");
     std::printf(bad ? "peer_policy_test: %d FAILED\n" : "peer_policy_test: ok\n", bad);
     return bad ? 1 : 0;
 }

@@ -3,6 +3,7 @@
 #include "env.hpp"
 #include "split_lora.hpp"
 #include "strata/kernels/lora.hpp"
+#include "win_compat.hpp"
 
 #include <cuda_runtime.h>
 
@@ -69,14 +70,8 @@ void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>&
 }
 
 long host_available_mib() {
-    std::FILE* f = std::fopen("/proc/meminfo", "r");
-    if (!f) return -1;
-    char line[256];
-    long kb = -1;
-    while (std::fgets(line, sizeof line, f))
-        if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
-    std::fclose(f);
-    return kb < 0 ? -1 : kb / 1024;
+    const int64_t avail = fnx_avail_ram_bytes();
+    return avail < 0 ? -1 : (long) (avail >> 20);
 }
 
 struct CardPool {
@@ -499,7 +494,7 @@ size_t Engine::SeqState::total() const {
 }
 
 Engine::SeqState::~SeqState() {
-    for (void* p : host) std::free(p);
+    for (void* p : host) fnx_aligned_free(p);
 }
 
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
@@ -595,7 +590,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
-        s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
+        s->host[c] = fnx_aligned_alloc(4096, (n + 4095) / 4096 * 4096);
         if (!s->host[c])
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
                                      " MiB available)");
@@ -905,6 +900,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
             upload(c, b, m_.cards[c]);
             ck(cudaGraphLaunch(b.win_graphs[T].exec, b.st), "graph launch");
             download(c, b, m_.cards[c]);
+#if defined(_WIN32)
+            (void) cudaStreamQuery(b.st);
+#endif
         });
         last_launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
 #if FNX_DF2 && !FNX_HIP && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
@@ -1043,6 +1041,9 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.ev1, b.st), "event");
+#if defined(_WIN32)
+        (void) cudaStreamQuery(b.st);
+#endif
     });
     unsigned err = 0;
     float gpu_ms = 0.f;
@@ -1343,6 +1344,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.ev1, b.st), "event");
+#if defined(_WIN32)
+        (void) cudaStreamQuery(b.st);
+#endif
     });
 #if FNX_DF2 && !FNX_HIP && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     if (df2_ && !warming_ && !eager && nl == 1 && lanes[0] == 0 && T <= df2::kRows && df2_->overlap_on() &&
@@ -1548,6 +1552,9 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
             ck(cudaMemcpyAsync(h_.mtp_tk_i + (size_t) c * TOPK_N, b.mtp_tk_i, TOPK_N * 4, cudaMemcpyDeviceToHost, b.st), "draft top i");
             ck(cudaMemcpyAsync(h_.mtp_tk_err + c, b.mtp_tk_err, 4, cudaMemcpyDeviceToHost, b.st), "draft top err");
         }
+#if defined(_WIN32)
+        (void) cudaStreamQuery(b.st);
+#endif
     });
     unsigned err = 0;
     float gpu_ms = 0.f;
