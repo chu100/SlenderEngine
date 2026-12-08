@@ -64,9 +64,21 @@ export async function copyText(text, btn) {
     return false;
   }
   if (btn) {
-    const old = btn.innerHTML;
+    if (btn._copyTimer) {
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = 0;
+    }
+    if (btn._copyOrigHtml == null) {
+      btn._copyOrigHtml = btn.innerHTML;
+    }
     btn.innerHTML = icon("check", btn.querySelector(".ico--sm") ? "ico--sm" : "");
-    setTimeout(() => { btn.innerHTML = old; }, 1200);
+    btn._copyTimer = setTimeout(() => {
+      btn._copyTimer = 0;
+      if (btn._copyOrigHtml != null) {
+        btn.innerHTML = btn._copyOrigHtml;
+        btn._copyOrigHtml = null;
+      }
+    }, 1200);
   }
   return true;
 }

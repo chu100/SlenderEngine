@@ -1,7 +1,7 @@
 // web/js/typing.js - GPU-friendly streaming word fade-in effect (transform/opacity only).
 
 export const LIFE = 520; // ms (slightly longer than CSS animation)
-const SKIP = "[data-math], .code__head, .tool, .katex, button, .wait";
+const SKIP = "[data-math], .code__head, .tool, .katex, button, .wait, pre, code";
 
 function textNodes(container) {
   const out = [];

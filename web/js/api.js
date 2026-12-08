@@ -79,6 +79,7 @@ function normalizeHealthFallback(h) {
     load_progress: h.load_progress || null,
     error: h.error || null,
     vram: h.vram || null,
+    park: h.park || null,
     api_key_required: !!(h.api_key_required || h.api_key),
     capabilities: h.capabilities || { vision: !!h.images, presets: false, model_switch: false },
   };
@@ -106,14 +107,15 @@ function normalizeLoadProgress(lp, state) {
     };
   }
   if (typeof lp === "object") {
-    const pct =
-      typeof lp.percent === "number"
+    const rawPct =
+      typeof lp.percent === "number" && Number.isFinite(lp.percent)
         ? lp.percent
-        : typeof lp.progress === "number"
+        : typeof lp.progress === "number" && Number.isFinite(lp.progress)
         ? lp.progress <= 1
           ? lp.progress * 100
           : lp.progress
         : null;
+    const pct = rawPct != null ? Math.max(0, Math.min(100, rawPct)) : null;
     return {
       phase: lp.phase || (state === "unloading" ? "Unloading engine…" : "Loading model…"),
       percent: pct,
@@ -159,6 +161,18 @@ export function resetStatusFallback() {
 
 export async function fetchLive() {
   return requestJson("v1/live");
+}
+
+export async function fetchPark() {
+  return requestJson("v1/park");
+}
+
+export async function clearPark() {
+  return requestJson("v1/park", { method: "DELETE" });
+}
+
+export async function deleteParkEntry(id) {
+  return requestJson(`v1/park/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function cancelRequest(id = null) {

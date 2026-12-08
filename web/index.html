@@ -80,10 +80,11 @@
           <div class="chat-head" id="chat-head" hidden>
             <span class="chat-head__project" id="chat-head-project"></span>
           </div>
-          <div id="messages" class="messages" aria-live="polite"></div>
+          <div id="messages" class="messages"></div>
         </div>
       </div>
       <div class="dock" id="dock">
+        <button class="jump" id="jump" type="button" aria-label="Scroll to newest message" data-icon="arrow-down" hidden></button>
         <h1 class="greeting" id="greeting">Ready when you are.</h1>
         <form class="composer" id="composer" autocomplete="off">
           <div class="attachments" id="attachments" hidden></div>
@@ -123,7 +124,6 @@
           </button>
         </div>
       </div>
-      <button class="jump" id="jump" type="button" aria-label="Scroll to newest message" data-icon="arrow-down" hidden></button>
     </section>
 
     <!-- =============================================================== Analytics view -->
@@ -159,6 +159,11 @@
           <span class="an__req-meta" id="an-req-meta"></span>
         </div>
         <div class="an-reqs" id="an-reqs"></div>
+        <div class="an__req-head" id="an-park-head" hidden>
+          <h3 class="an__h">Conversation parking</h3>
+          <button type="button" class="btn btn--xs btn--danger" id="an-park-clear" hidden>Clear SSD Park</button>
+        </div>
+        <div class="an-park" id="an-park" hidden></div>
         <h3 class="an__h" id="an-hw-h">Hardware</h3>
         <div class="an__cards" id="an-cards"></div>
         <h3 class="an__h" id="an-disks-h" hidden>Disks</h3>
@@ -240,7 +245,7 @@
             <div class="field"><span class="field__label">Model GGUF path</span><input type="text" id="mm-manual-path" placeholder="/path/to/model.gguf"></div>
             <div class="field-pair">
               <div class="field"><span class="field__label">Vision mmproj (optional)</span><input type="text" id="mm-manual-mmproj" placeholder="/path/to/mmproj.gguf"></div>
-              <div class="field"><span class="field__label">Context size</span><input type="number" id="mm-manual-ctx" min="1024" step="1024" placeholder="32768"></div>
+              <div class="field"><span class="field__label">Context size</span><input type="number" id="mm-manual-ctx" min="1024" step="1024" placeholder="Auto"></div>
             </div>
             <div class="dialog-actions">
               <button type="button" class="btn btn--primary btn--sm" id="mm-manual-load">Load Model</button>
@@ -269,9 +274,9 @@
             </div>
             <label class="field"><span class="field__label">Model GGUF path</span><input type="text" id="mm-pf-model" placeholder="/path/to/model.gguf"></label>
             <div class="field-grid-4">
-              <label class="field"><span class="field__label">Context</span><input type="number" id="mm-pf-ctx" min="1024" step="1024" placeholder="32768"></label>
+              <label class="field"><span class="field__label">Context</span><input type="number" id="mm-pf-ctx" min="1024" step="1024" placeholder="Auto"></label>
               <label class="field"><span class="field__label">KV cache</span>
-                <select id="mm-pf-kv"><option value="fp16">fp16</option><option value="int8">int8</option><option value="q8_0">q8_0</option><option value="q4_0">q4_0</option><option value="k8v4">k8v4</option></select>
+                <select id="mm-pf-kv"><option value="">auto</option><option value="fp16">fp16</option><option value="fp8">fp8</option><option value="nvfp4">nvfp4</option><option value="int8">int8</option><option value="q8_0">q8_0</option><option value="q4_k">q4_k</option><option value="q4_0">q4_0</option><option value="k8v4">k8v4</option><option value="f32">f32</option></select>
               </label>
               <label class="field"><span class="field__label">TP</span>
                 <select id="mm-pf-tp"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="auto">auto</option></select>
@@ -431,6 +436,7 @@
         <div class="field">
           <span class="field__label">Context size (<code>--max-context</code>)</span>
           <div class="seg seg--wrap" id="e-ctx-presets" role="radiogroup" aria-label="Context presets">
+            <button type="button" role="radio" data-v="">Auto</button>
             <button type="button" role="radio" data-v="8192">8K</button>
             <button type="button" role="radio" data-v="16384">16K</button>
             <button type="button" role="radio" data-v="32768">32K</button>
@@ -438,16 +444,21 @@
             <button type="button" role="radio" data-v="131072">128K</button>
             <button type="button" role="radio" data-v="262144">262K</button>
           </div>
-          <input type="number" id="e-ctx" min="1024" max="1048576" step="1024" placeholder="32768">
+          <input type="number" id="e-ctx" min="1024" max="1048576" step="1024" placeholder="Auto (engine default)">
         </div>
         <div class="field">
           <span class="field__label">KV cache dtype (<code>--kv</code>)</span>
           <div class="seg seg--wrap" id="e-kv" role="radiogroup" aria-label="KV cache dtype">
+            <button type="button" role="radio" data-v="">auto</button>
             <button type="button" role="radio" data-v="fp16">fp16</button>
+            <button type="button" role="radio" data-v="fp8">fp8</button>
+            <button type="button" role="radio" data-v="nvfp4">nvfp4</button>
             <button type="button" role="radio" data-v="int8">int8</button>
             <button type="button" role="radio" data-v="q8_0">q8_0</button>
+            <button type="button" role="radio" data-v="q4_k">q4_k</button>
             <button type="button" role="radio" data-v="q4_0">q4_0</button>
             <button type="button" role="radio" data-v="k8v4">k8v4</button>
+            <button type="button" role="radio" data-v="f32">f32</button>
           </div>
         </div>
         <div class="field-pair">

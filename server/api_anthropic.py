@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-import uuid
 from typing import Any
 
 from starlette.requests import Request
@@ -20,6 +19,7 @@ from .api_openai import (
     merge_sampling,
     parse_stops,
     resolve_max_tokens,
+    resolve_request_id,
     run_parsed_generation,
     sse_bytes,
 )
@@ -74,7 +74,7 @@ async def messages_endpoint(request: Request) -> JSONResponse | StreamingRespons
     sampling = merge_sampling(body, preset_smp)
     max_tok = resolve_max_tokens(body.get("max_tokens"), preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids), reserve=engine_context_reserve(eng))
     stops = parse_stops(body.get("stop_sequences"))
-    mid, msg_id = active_model_id(eng), f"msg_{uuid.uuid4().hex[:16]}"
+    mid, msg_id = active_model_id(eng), resolve_request_id(request, "msg_")
 
     if not body.get("stream", False):
         try:
@@ -171,7 +171,8 @@ async def messages_endpoint(request: Request) -> JSONResponse | StreamingRespons
             raise
         except Exception as exc:
             err_str = str(exc)
-            raise
+            finish_lbl = "error"
+            yield sse_bytes({"type": "error", "error": {"message": err_str, "type": "server_error"}}, event="error")
         finally:
             if not done_seen and err_str is None:
                 finish_lbl = "cancelled"

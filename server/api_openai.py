@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from pathlib import Path
@@ -16,10 +17,21 @@ from .parsers import Detokenizer, OutputParser, ParsedEvent, StopHoldback, ToolC
 
 _SAMPLING_FIELDS = (
     "temperature", "top_p", "top_k", "min_p", "seed",
-    "repetition_penalty", "frequency_penalty", "presence_penalty",
+    "repeat_penalty", "repetition_penalty", "frequency_penalty", "presence_penalty",
     "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n",
     "repeat_last_n", "logprobs", "logit_bias",
 )
+_REQ_ID_DISALLOWED_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def resolve_request_id(request: Request, prefix: str) -> str:
+    """Honor sanitized X-Request-Id header (<=128 chars, [A-Za-z0-9._-]) or fall back to a generated ID."""
+    raw = (request.headers.get("x-request-id") or "").strip()
+    if raw:
+        cleaned = _REQ_ID_DISALLOWED_RE.sub("", raw)[:128]
+        if cleaned:
+            return cleaned
+    return f"{prefix}{uuid.uuid4().hex[:16]}"
 
 
 def active_model_id(engine) -> str:
@@ -80,11 +92,21 @@ def map_finish(reason: str, has_tools: bool = False) -> str:
     return "tool_calls" if (has_tools and reason != "length") else ("length" if reason == "length" else "stop")
 
 
-def make_timings(stats: dict[str, Any], comp: int) -> dict[str, Any]:
+def make_timings(stats: dict[str, Any], comp: int, prompt_tokens: int | None = None) -> dict[str, Any]:
     pm, dm = float(stats.get("prompt_ms") or 0.0), float(stats.get("decode_ms") or 0.0)
-    return {"prompt_ms": round(pm, 1), "decode_ms": round(dm, 1),
-            "predicted_per_second": round(1000.0 * comp / dm, 2) if (dm > 0 and comp > 0) else 0.0,
-            "cached_tokens": int(stats.get("cached_tokens") or 0)}
+    cached = int(stats.get("cached_tokens") or 0)
+    pt = int(prompt_tokens) if prompt_tokens is not None else int(stats.get("prompt_tokens") or 0)
+    prompt_n = max(0, pt - cached)
+    return {
+        "prompt_n": prompt_n,
+        "prompt_ms": round(pm, 1),
+        "prompt_per_second": round(1000.0 * prompt_n / pm, 2) if (pm > 0 and prompt_n > 0) else 0.0,
+        "predicted_n": int(comp),
+        "predicted_ms": round(dm, 1),
+        "decode_ms": round(dm, 1),
+        "predicted_per_second": round(1000.0 * comp / dm, 2) if (dm > 0 and comp > 0) else 0.0,
+        "cached_tokens": cached,
+    }
 
 
 def active_preset_defaults(request: Request) -> tuple[dict[str, Any], str]:
@@ -128,18 +150,23 @@ async def run_parsed_generation(
                           media_spec=prepared.media_spec or None, img_keys=prepared.img_keys or None,
                           eos_ids=eos_ids, request_id=request_id)
     try:
+        stopped = False
         async for ev in gen:
             if ev.kind == "token" and ev.token_id is not None:
+                if stopped:
+                    continue
                 comp += 1
                 txt, mstop = hold.feed(detok.feed(ev.token_id))
                 for pe in parser.feed(txt):
                     (think_p if pe.kind == "thinking" else cont_p).append(pe.text) if pe.kind != "tool_call" else (calls.append(pe.tool_call) if pe.tool_call else None)
                 if mstop is not None:
-                    matched, finish = mstop, "stop"
+                    matched, finish, stopped = mstop, "stop", True
                     await engine.cancel(request_id)
-                    break
             elif ev.kind == "done":
-                finish, stats = ev.finish_reason, ev.stats
+                stats = ev.stats
+                if not stopped:
+                    finish = ev.finish_reason
+                break
         for pe in parser.feed(hold.flush() + detok.finish()) + parser.finish():
             (think_p if pe.kind == "thinking" else cont_p).append(pe.text) if pe.kind != "tool_call" else (calls.append(pe.tool_call) if pe.tool_call else None)
     finally:
@@ -163,22 +190,27 @@ async def iter_parsed_stream(
                           media_spec=prepared.media_spec or None, img_keys=prepared.img_keys or None,
                           eos_ids=eos_ids, request_id=request_id)
     try:
+        stopped = False
         async for ev in gen:
-            if await request.is_disconnected():
+            if not stopped and await request.is_disconnected():
                 finish = "cancelled"
                 await engine.cancel(request_id)
                 break
             if ev.kind == "token" and ev.token_id is not None:
+                if stopped:
+                    continue
                 comp += 1
                 txt, mstop = hold.feed(detok.feed(ev.token_id))
                 for pe in parser.feed(txt):
                     yield "event", pe
                 if mstop is not None:
-                    matched, finish = mstop, "stop"
+                    matched, finish, stopped = mstop, "stop", True
                     await engine.cancel(request_id)
-                    break
             elif ev.kind == "done":
-                finish, stats = ev.finish_reason, ev.stats
+                stats = ev.stats
+                if not stopped:
+                    finish = ev.finish_reason
+                break
         for pe in parser.feed(hold.flush() + detok.finish()) + parser.finish():
             yield "event", pe
         yield "done", (comp, finish, matched, stats)
@@ -229,7 +261,7 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
     req_max = body.get("max_completion_tokens") if body.get("max_completion_tokens") is not None else body.get("max_tokens")
     max_tok = resolve_max_tokens(req_max, preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids), reserve=engine_context_reserve(eng))
     stops = parse_stops(body.get("stop"))
-    cid, created, mid = f"chatcmpl-{uuid.uuid4().hex[:16]}", int(time.time()), active_model_id(eng)
+    cid, created, mid = resolve_request_id(request, "chatcmpl-"), int(time.time()), active_model_id(eng)
     eos_ids = set(eng.formatter.eos_ids) | {int(x) for x in (body.get("stop_token_ids") or [])}
 
     if not body.get("stream", False):
@@ -261,7 +293,7 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             "choices": [{"index": 0, "message": msg, "finish_reason": finish_lbl}],
             "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": comp, "total_tokens": len(prompt_ids) + comp,
                       "prompt_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}},
-            "timings": make_timings(stats, comp),
+            "timings": make_timings(stats, comp, prompt_tokens=len(prompt_ids)),
         })
 
     async def sse():
@@ -296,7 +328,7 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
                         "choices": [{"index": 0, "delta": {}, "finish_reason": map_finish(finish, tool_idx > 0)}],
                         "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": comp, "total_tokens": len(prompt_ids) + comp,
                                   "prompt_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}},
-                        "timings": make_timings(stats, comp),
+                        "timings": make_timings(stats, comp, prompt_tokens=len(prompt_ids)),
                     })
                     yield sse_bytes("[DONE]")
         except asyncio.CancelledError:
@@ -304,7 +336,8 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             raise
         except Exception as exc:
             err_str = str(exc)
-            raise
+            finish_lbl = "error"
+            yield sse_bytes({"error": {"message": err_str, "type": "server_error"}})
         finally:
             if not done_seen and err_str is None:
                 finish_lbl = "cancelled"
@@ -342,22 +375,28 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
     sampling = merge_sampling(body, preset_smp)
     max_tok = resolve_max_tokens(body.get("max_tokens"), preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids), reserve=engine_context_reserve(eng))
     hold, detok = StopHoldback(parse_stops(body.get("stop"))), Detokenizer(eng.formatter.tokenizer.token_bytes)
-    cid, created, mid = f"cmpl-{uuid.uuid4().hex[:16]}", int(time.time()), active_model_id(eng)
+    cid, created, mid = resolve_request_id(request, "cmpl-"), int(time.time()), active_model_id(eng)
 
     if not body.get("stream", False):
         parts, comp, finish, stats, err_str = [], 0, "stop", {}, None
         gen = eng.generate(prompt_ids, max_tokens=max_tok, sampling=sampling, request_id=cid)
         try:
+            stopped = False
             async for ev in gen:
                 if ev.kind == "token" and ev.token_id is not None:
+                    if stopped:
+                        continue
                     comp += 1
                     txt, m = hold.feed(detok.feed(ev.token_id))
                     parts.append(txt)
                     if m is not None:
+                        finish, stopped = "stop", True
                         await eng.cancel(cid)
-                        break
                 elif ev.kind == "done":
-                    finish, stats = ev.finish_reason, ev.stats
+                    stats = ev.stats
+                    if not stopped:
+                        finish = ev.finish_reason
+                    break
             parts.append(hold.flush() + detok.finish())
         except Exception as exc:
             err_str = str(exc)
@@ -375,29 +414,35 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
             "id": cid, "object": "text_completion", "created": created, "model": mid,
             "choices": [{"index": 0, "text": "".join(parts), "finish_reason": map_finish(finish)}],
             "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": comp, "total_tokens": len(prompt_ids) + comp},
-            "timings": make_timings(stats, comp),
+            "timings": make_timings(stats, comp, prompt_tokens=len(prompt_ids)),
         })
 
     async def sse():
         comp, finish, stats, err_str, done_seen = 0, "stop", {}, None, False
         gen = eng.generate(prompt_ids, max_tokens=max_tok, sampling=sampling, request_id=cid)
         try:
+            stopped = False
             async for ev in gen:
-                if await request.is_disconnected():
+                if not stopped and await request.is_disconnected():
                     finish = "cancelled"
                     await eng.cancel(cid)
                     break
                 if ev.kind == "token" and ev.token_id is not None:
+                    if stopped:
+                        continue
                     comp += 1
                     txt, m = hold.feed(detok.feed(ev.token_id))
                     if txt:
                         yield sse_bytes({"id": cid, "object": "text_completion", "created": created, "model": mid,
                                          "choices": [{"index": 0, "text": txt, "finish_reason": None}]})
                     if m is not None:
+                        finish, stopped = "stop", True
                         await eng.cancel(cid)
-                        break
                 elif ev.kind == "done":
-                    finish, stats, done_seen = ev.finish_reason, ev.stats, True
+                    stats, done_seen = ev.stats, True
+                    if not stopped:
+                        finish = ev.finish_reason
+                    break
             if rem := hold.flush() + detok.finish():
                 yield sse_bytes({"id": cid, "object": "text_completion", "created": created, "model": mid,
                                  "choices": [{"index": 0, "text": rem, "finish_reason": None}]})
@@ -410,7 +455,8 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
             raise
         except Exception as exc:
             err_str = str(exc)
-            raise
+            finish = "error"
+            yield sse_bytes({"error": {"message": err_str, "type": "server_error"}})
         finally:
             try:
                 import anyio
@@ -453,7 +499,7 @@ async def codex_responses(request: Request) -> JSONResponse | StreamingResponse:
     sampling = merge_sampling(body, preset_smp)
     req_max = body.get("max_output_tokens") if body.get("max_output_tokens") is not None else body.get("max_tokens")
     max_tok = resolve_max_tokens(req_max, preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids), reserve=engine_context_reserve(eng))
-    rid, mid, created = f"resp_{uuid.uuid4().hex[:16]}", active_model_id(eng), int(time.time())
+    rid, mid, created = resolve_request_id(request, "resp_"), active_model_id(eng), int(time.time())
 
     def build_output(th: str, co: str, calls: list[ToolCall]) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -530,7 +576,8 @@ async def codex_responses(request: Request) -> JSONResponse | StreamingResponse:
             raise
         except Exception as exc:
             err_str = str(exc)
-            raise
+            finish_lbl = "error"
+            yield sse_bytes({"type": "error", "error": {"message": err_str, "type": "server_error"}}, event="error")
         finally:
             if not done_seen and err_str is None:
                 finish_lbl = "cancelled"

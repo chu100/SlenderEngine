@@ -7,7 +7,18 @@ export function createStore({ onProblem = () => {} } = {}) {
   let db = null;
   let told = false;
   const mem = { chats: new Map(), projects: new Map(), blobs: new Map() };
-  const blobCache = new Map(); // hash -> dataUrl in-memory cache
+  const BLOB_CACHE_MAX = 50;
+  const blobCache = new Map(); // hash -> dataUrl in-memory LRU cache (capped at 50 entries)
+
+  function setBlobCache(hash, dataUrl) {
+    if (!hash || !dataUrl) return;
+    if (blobCache.has(hash)) blobCache.delete(hash);
+    blobCache.set(hash, dataUrl);
+    while (blobCache.size > BLOB_CACHE_MAX) {
+      const oldest = blobCache.keys().next().value;
+      blobCache.delete(oldest);
+    }
+  }
 
   const problem = (k) => {
     if (!told) {
@@ -92,7 +103,7 @@ export function createStore({ onProblem = () => {} } = {}) {
   // Store an image dataUrl in the separate "blobs" object store keyed by content hash.
   async function putBlob(dataUrl, type = "") {
     const hash = await hashText(dataUrl);
-    blobCache.set(hash, dataUrl);
+    setBlobCache(hash, dataUrl);
     const rec = { hash, dataUrl, type: type || "", size: dataUrl.length, created: Date.now() };
     mem.blobs.set(hash, rec);
     await write("blobs", (s) => s.put(rec));
@@ -101,17 +112,26 @@ export function createStore({ onProblem = () => {} } = {}) {
 
   async function getBlob(hash) {
     if (!hash) return null;
-    if (blobCache.has(hash)) return blobCache.get(hash);
+    if (blobCache.has(hash)) {
+      const val = blobCache.get(hash);
+      blobCache.delete(hash);
+      blobCache.set(hash, val);
+      return val;
+    }
     const rec = await getOne("blobs", hash);
     if (rec && rec.dataUrl) {
-      blobCache.set(hash, rec.dataUrl);
+      setBlobCache(hash, rec.dataUrl);
       return rec.dataUrl;
     }
     return null;
   }
 
   function getCachedBlob(hash) {
-    return hash ? blobCache.get(hash) || null : null;
+    if (!hash || !blobCache.has(hash)) return null;
+    const val = blobCache.get(hash);
+    blobCache.delete(hash);
+    blobCache.set(hash, val);
+    return val;
   }
 
   // Strip transient data URLs from image references so chat serialization stays lightweight.

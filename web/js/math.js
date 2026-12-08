@@ -157,19 +157,31 @@ function loadScript(url) {
 
 async function initKatex() {
   if (globalThis.katex && document.querySelector("link[data-katex-ready]")) return;
-  const css = document.createElement("link");
-  css.rel = "stylesheet";
-  css.href = KATEX_CSS;
-  const loaded = new Promise((resolve, reject) => {
-    css.onload = resolve;
-    css.onerror = reject;
-  });
-  document.head.append(css);
-  await Promise.all([
-    loaded,
-    globalThis.katex ? Promise.resolve() : loadScript(KATEX_JS),
-  ]);
-  css.dataset.katexReady = "1";
+  let css = document.querySelector("link[data-katex-ready]");
+  let loaded = Promise.resolve();
+  if (!css) {
+    css = document.createElement("link");
+    css.rel = "stylesheet";
+    css.href = KATEX_CSS;
+    loaded = new Promise((resolve, reject) => {
+      css.onload = resolve;
+      css.onerror = () => {
+        css.remove();
+        reject(new Error("KaTeX stylesheet unavailable"));
+      };
+    });
+    document.head.append(css);
+  }
+  try {
+    await Promise.all([
+      loaded,
+      globalThis.katex ? Promise.resolve() : loadScript(KATEX_JS),
+    ]);
+    css.dataset.katexReady = "1";
+  } catch (err) {
+    if (css && !css.dataset.katexReady) css.remove();
+    throw err;
+  }
 }
 
 function renderOne(source, display) {
@@ -209,13 +221,20 @@ async function renderCached(source, display) {
       await initialization;
       return renderOne(source, display);
     } catch (_) {
+      initialization = null;
+      for (const l of document.querySelectorAll(`link[href="${KATEX_CSS}"]:not([data-katex-ready])`)) {
+        l.remove();
+      }
       return { ok: false, reason: "unavailable" };
     }
   });
   queue = task.then(() => undefined, () => undefined);
   cache.set(key, task);
   task.then((r) => {
-    if (cache.get(key) === task) done.set(key, r);
+    if (cache.get(key) === task) {
+      if (r.ok || r.reason !== "unavailable") done.set(key, r);
+      else cache.delete(key);
+    }
   });
   return task;
 }

@@ -3,7 +3,7 @@
 // Tab 2: Engine & Hardware (Restart required, with Sticky Dirty Bar)
 // Tab 3: Interface & Data (4 themes, fonts, corners, typing, thinking auto-collapse, KaTeX, API key, export/import)
 import { loadEngine, getApiKey, setApiKey } from "./api.js";
-import { $, esc, fmt, toast } from "./utils.js";
+import { $, esc, fmt, fmtBytes, toast } from "./utils.js";
 
 const ENGINE_KEYS = [
   "model",
@@ -95,8 +95,8 @@ function normalizeEngineConfig(raw = {}) {
     spec: normNum(raw.spec, 0),
     spec_min_p: normNum(raw.spec_min_p, ""),
     lora: normLora(raw.lora),
-    max_context: normNum(raw.max_context, 32768),
-    kv: normStr(raw.kv) || "fp16",
+    max_context: normNum(raw.max_context, ""),
+    kv: normStr(raw.kv),
     kv_resident: normNum(raw.kv_resident, ""),
     inkling_kv: normStr(raw.inkling_kv),
     batch: normNum(raw.batch, 1),
@@ -144,25 +144,57 @@ export function createSettingsDrawer({
   let engineDraft = normalizeEngineConfig({});
   let engineDirty = false;
   let applyingEngine = false;
+  let lastEffortSig = "";
+  let lastFactsHtml = "";
+
+  function setValIfIdle(id, val) {
+    const el = $(id);
+    if (!el || document.activeElement === el) return;
+    const str = val == null ? "" : String(val);
+    if (el.value !== str) el.value = str;
+  }
 
   function setSwitch(id, on) {
     const el = $(id);
     if (el) el.setAttribute("aria-checked", String(!!on));
   }
 
+  function ensureChoiceOption(id, value) {
+    const root = $(id);
+    if (!root) return;
+    const val = value == null ? "" : String(value);
+    for (const dyn of [...root.querySelectorAll('[data-dynamic="1"]')]) {
+      if (dyn.dataset.v !== val) dyn.remove();
+    }
+    if (val && ![...root.querySelectorAll("[data-v]")].some((b) => b.dataset.v === val)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.setAttribute("role", "radio");
+      btn.dataset.v = val;
+      btn.dataset.dynamic = "1";
+      btn.textContent = val;
+      root.append(btn);
+    }
+  }
+
   function markChoice(id, value) {
     const root = $(id);
     if (!root) return;
+    const val = value == null ? "" : String(value);
     for (const b of root.querySelectorAll("[data-v]")) {
-      b.setAttribute("aria-checked", String(b.dataset.v === String(value)));
+      b.setAttribute("aria-checked", String(b.dataset.v === val));
     }
   }
 
   // ---------------------------------------------------------------- Tab 1: Sampling & Prompt (Live)
-  function renderSamplingTab() {
+  function renderEffortControls(force = false) {
     // Effort segmented pills synced dynamically from status.reasoning_efforts
     const effBox = $("s-effort-seg");
+    if (!effBox) return;
     const opts = getEffortOptions();
+    const sig = JSON.stringify([settings.effort, opts]);
+    if (!force && sig === lastEffortSig) return;
+    lastEffortSig = sig;
     effBox.innerHTML = opts
       .map(
         (o) =>
@@ -175,39 +207,43 @@ export function createSettingsDrawer({
       b.onclick = () => {
         settings.effort = b.dataset.v;
         saveSettings();
-        renderSamplingTab();
+        renderEffortControls(true);
         onEffortChanged();
       };
     }
+  }
 
-    $("s-system").value = settings.system || "";
+  function renderSamplingTab() {
+    renderEffortControls(true);
+
+    setValIfIdle("s-system", settings.system || "");
     setSwitch("s-card", settings.card);
     $("sampling-fields").classList.toggle("is-off", !!settings.card);
 
-    $("s-temp").value = settings.temperature;
+    setValIfIdle("s-temp", settings.temperature);
     updateTempLabel();
 
-    $("s-topp").value = settings.top_p;
+    setValIfIdle("s-topp", settings.top_p);
     $("o-topp").textContent = fmt(settings.top_p, 2);
 
-    $("s-topk").value = settings.top_k;
+    setValIfIdle("s-topk", settings.top_k);
     $("o-topk").textContent = fmt(settings.top_k, 0);
 
-    $("s-minp").value = settings.min_p;
+    setValIfIdle("s-minp", settings.min_p);
     $("o-minp").textContent = fmt(settings.min_p, 2);
 
-    $("s-rep").value = settings.repeat_penalty;
+    setValIfIdle("s-rep", settings.repeat_penalty);
     $("o-rep").textContent = fmt(settings.repeat_penalty, 2);
 
-    $("s-pres").value = settings.presence_penalty;
+    setValIfIdle("s-pres", settings.presence_penalty);
     $("o-pres").textContent = fmt(settings.presence_penalty, 2);
 
-    $("s-freq").value = settings.frequency_penalty;
+    setValIfIdle("s-freq", settings.frequency_penalty);
     $("o-freq").textContent = fmt(settings.frequency_penalty, 2);
 
-    $("s-max").value = settings.max ?? "";
-    $("s-seed").value = settings.seed ?? "";
-    $("s-stop").value = settings.stop || "";
+    setValIfIdle("s-max", settings.max ?? "");
+    setValIfIdle("s-seed", settings.seed ?? "");
+    setValIfIdle("s-stop", settings.stop || "");
   }
 
   function updateTempLabel() {
@@ -219,59 +255,75 @@ export function createSettingsDrawer({
 
   // ---------------------------------------------------------------- Tab 2: Engine & Hardware (Restart required)
   function syncEngineFromStatus(st, force = false) {
-    const nextBase = normalizeEngineConfig(st.launch_config || {});
-    const stMaxCtx = (st.context && st.context.max) || st.max_context;
-    if (!nextBase.max_context && stMaxCtx) nextBase.max_context = stMaxCtx;
+    const rawCfg = { ...(st.launch_config || {}) };
+    // Populate --park* defaults from live status.park (fallback to launch_config, then defaults)
+    const pk = st.park && typeof st.park === "object" ? st.park : null;
+    if (pk) {
+      if (pk.mode != null && String(pk.mode).trim() !== "") rawCfg.park = pk.mode;
+      if (pk.dir != null && String(pk.dir).trim() !== "") rawCfg.park_dir = pk.dir;
+      if (pk.max_bytes != null && Number.isFinite(Number(pk.max_bytes)) && (pk.ssd_enabled || Number(pk.max_bytes) > 0)) {
+        rawCfg.park_max_gb = Math.round((Number(pk.max_bytes) / 1073741824) * 100) / 100;
+      }
+      if (pk.min_tokens != null && Number.isFinite(Number(pk.min_tokens))) {
+        rawCfg.park_min_tokens = Number(pk.min_tokens);
+      }
+      if (pk.save_stride != null && Number.isFinite(Number(pk.save_stride))) {
+        rawCfg.park_save_stride = Number(pk.save_stride);
+      }
+    }
+    const nextBase = normalizeEngineConfig(rawCfg);
+    const baselineChanged = ENGINE_KEYS.some((k) => nextBase[k] !== serverEngineBaseline[k]);
     serverEngineBaseline = nextBase;
-    if (force || !engineDirty) {
+    if (force || (!engineDirty && baselineChanged)) {
       engineDraft = { ...serverEngineBaseline };
       engineDirty = false;
-      if (drawer.classList.contains("is-open")) fillEngineForm();
+      if (drawer.classList.contains("is-open") && activeTab === "engine") fillEngineForm();
     }
     updateDirtyBar();
   }
 
   function fillEngineForm() {
     const e = engineDraft;
-    $("e-model").value = e.model;
-    $("e-pack").value = e.pack;
-    $("e-ple").value = e.ple;
-    $("e-ple-io").value = e.ple_io;
-    $("e-mmproj").value = e.mmproj;
+    setValIfIdle("e-model", e.model);
+    setValIfIdle("e-pack", e.pack);
+    setValIfIdle("e-ple", e.ple);
+    setValIfIdle("e-ple-io", e.ple_io);
+    setValIfIdle("e-mmproj", e.mmproj);
     setSwitch("e-no-mmproj", e.no_mmproj);
     $("e-mmproj").disabled = !!e.no_mmproj;
-    $("e-mtp").value = e.mtp;
-    $("e-draft").value = e.draft;
-    $("e-draft-vocab").value = e.draft_vocab;
-    $("e-draft-fallback").value = e.draft_fallback;
-    $("e-spec").value = e.spec;
+    setValIfIdle("e-mtp", e.mtp);
+    setValIfIdle("e-draft", e.draft);
+    setValIfIdle("e-draft-vocab", e.draft_vocab);
+    setValIfIdle("e-draft-fallback", e.draft_fallback);
+    setValIfIdle("e-spec", e.spec);
     $("o-spec").textContent = e.spec > 0 ? String(e.spec) : "Auto";
-    $("e-spec-min-p").value = e.spec_min_p;
-    $("e-lora").value = e.lora;
-    $("e-ctx").value = e.max_context;
+    setValIfIdle("e-spec-min-p", e.spec_min_p);
+    setValIfIdle("e-lora", e.lora);
+    setValIfIdle("e-ctx", e.max_context);
     markChoice("e-ctx-presets", e.max_context);
+    ensureChoiceOption("e-kv", e.kv);
     markChoice("e-kv", e.kv);
-    $("e-kv-resident").value = e.kv_resident;
-    $("e-inkling-kv").value = e.inkling_kv;
-    $("e-batch").value = e.batch;
+    setValIfIdle("e-kv-resident", e.kv_resident);
+    setValIfIdle("e-inkling-kv", e.inkling_kv);
+    setValIfIdle("e-batch", e.batch);
     $("o-batch").textContent = String(e.batch);
     setSwitch("e-batch-mtp", e.batch_mtp);
     setSwitch("e-res-exp", e.resident_experts);
-    $("e-ram-keep-gib").value = e.ram_keep_gib;
-    $("e-exp-cache").value = e.expert_cache;
-    $("e-expert-profile").value = e.expert_profile;
-    $("e-gpu").value = e.gpu;
+    setValIfIdle("e-ram-keep-gib", e.ram_keep_gib);
+    setValIfIdle("e-exp-cache", e.expert_cache);
+    setValIfIdle("e-expert-profile", e.expert_profile);
+    setValIfIdle("e-gpu", e.gpu);
     markChoice("e-tp", e.tp);
-    $("e-tp-weights").value = e.tp_weights;
+    setValIfIdle("e-tp-weights", e.tp_weights);
     markChoice("e-park", e.park);
-    $("e-park-dir").value = e.park_dir;
-    $("e-park-max-gb").value = e.park_max_gb;
-    $("e-park-min-tokens").value = e.park_min_tokens;
-    $("e-park-save-stride").value = e.park_save_stride;
-    $("e-conv-cache-mib").value = e.conversation_cache_mib;
-    $("e-conv-cache-slots").value = e.conversation_cache_slots;
-    $("e-prompt-cache").value = e.prompt_cache;
-    $("e-extra").value = e.extra_args;
+    setValIfIdle("e-park-dir", e.park_dir);
+    setValIfIdle("e-park-max-gb", e.park_max_gb);
+    setValIfIdle("e-park-min-tokens", e.park_min_tokens);
+    setValIfIdle("e-park-save-stride", e.park_save_stride);
+    setValIfIdle("e-conv-cache-mib", e.conversation_cache_mib);
+    setValIfIdle("e-conv-cache-slots", e.conversation_cache_slots);
+    setValIfIdle("e-prompt-cache", e.prompt_cache);
+    setValIfIdle("e-extra", e.extra_args);
     updateDirtyBar();
   }
 
@@ -350,8 +402,8 @@ export function createSettingsDrawer({
       spec: specVal > 0 ? Math.trunc(specVal) : null,
       spec_min_p: engineDraft.spec_min_p === "" ? null : Number(engineDraft.spec_min_p),
       lora: parseLoraPayload(engineDraft.lora),
-      max_context: Number(engineDraft.max_context) || 32768,
-      kv: engineDraft.kv || "fp16",
+      max_context: engineDraft.max_context === "" ? null : Number(engineDraft.max_context),
+      kv: engineDraft.kv || null,
       kv_resident: engineDraft.kv_resident === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.kv_resident))),
       inkling_kv: engineDraft.inkling_kv || null,
       batch: Number(engineDraft.batch) || 1,
@@ -376,16 +428,18 @@ export function createSettingsDrawer({
       conversation_cache_mib: engineDraft.conversation_cache_mib === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.conversation_cache_mib))),
       conversation_cache_slots: engineDraft.conversation_cache_slots === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.conversation_cache_slots))),
       prompt_cache: engineDraft.prompt_cache === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.prompt_cache))),
-      extra_args: engineDraft.extra_args ? engineDraft.extra_args.split(/\s+/).filter(Boolean) : [],
+      extra_args: engineDraft.extra_args || "",
     };
+    toast("Loading model…", "Applying engine settings & restarting engine…");
+    onEngineApplied();
     try {
       await loadEngine(payload);
       serverEngineBaseline = { ...engineDraft };
       engineDirty = false;
-      toast("Applying engine settings", "Restarting engine…");
       onEngineApplied();
     } catch (err) {
       toast("Engine apply failed", err.message || String(err), { kind: "error", ms: 7000 });
+      onEngineApplied();
     } finally {
       applyingEngine = false;
       updateDirtyBar();
@@ -393,21 +447,9 @@ export function createSettingsDrawer({
   }
 
   // ---------------------------------------------------------------- Tab 3: Interface & Data
-  function renderInterfaceTab() {
-    markChoice("s-theme", settings.theme);
-    markChoice("s-font", settings.font);
-    markChoice("s-corners", settings.corners);
-    markChoice("s-size", settings.textSize);
-    setSwitch("s-enter", settings.enterSends);
-    setSwitch("s-typing", settings.typing);
-    setSwitch("s-think-open", settings.thinkOpen);
-    setSwitch("s-think-collapse", settings.thinkAutoCollapse);
-    setSwitch("s-math", settings.math);
-    setSwitch("s-compact", settings.autoCompact);
-    $("s-compact-at").value = settings.compactAt;
-    $("o-compact").textContent = `${settings.compactAt}%`;
-    $("s-key").value = getApiKey();
-
+  function renderServerFacts() {
+    const factsEl = $("facts");
+    if (!factsEl) return;
     const st = getStatus();
     const ctxMax = (st.context && st.context.max) || st.max_context || 0;
     const ctxNative = (st.context && st.context.native) || 0;
@@ -441,9 +483,48 @@ export function createSettingsDrawer({
       ["Context", ctxText],
       ["Vision", visionText],
       ["Batch slots", st.batch_slots ? String(st.batch_slots) : "1"],
-      ["Chats stored", `${getChatsCount()} (local IndexedDB)`],
     ];
-    $("facts").innerHTML = facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+    if (st.park && typeof st.park === "object") {
+      const pk = st.park;
+      const mode = String(pk.mode || (pk.ssd_enabled ? "ssd" : "ram")).toUpperCase();
+      const parts = [mode];
+      if (pk.ssd_enabled) {
+        const usage =
+          pk.max_bytes > 0
+            ? `${fmtBytes(pk.used_bytes || 0)} / ${fmtBytes(pk.max_bytes)}`
+            : fmtBytes(pk.used_bytes || 0);
+        parts.push(`${fmt(pk.count || 0)} parked (${usage})`);
+      } else if (pk.count > 0) {
+        parts.push(`${fmt(pk.count)} parked`);
+      }
+      if (pk.hits || pk.saves || pk.restores) {
+        parts.push(`${fmt(pk.hits || 0)} hits / ${fmt(pk.saves || 0)} saves / ${fmt(pk.restores || 0)} restores`);
+      }
+      facts.push(["Parking", parts.join(" · ")]);
+    }
+    facts.push(["Chats stored", `${getChatsCount()} (local IndexedDB)`]);
+    const html = facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+    if (html !== lastFactsHtml) {
+      factsEl.innerHTML = html;
+      lastFactsHtml = html;
+    }
+  }
+
+  function renderInterfaceTab() {
+    markChoice("s-theme", settings.theme);
+    markChoice("s-font", settings.font);
+    markChoice("s-corners", settings.corners);
+    markChoice("s-size", settings.textSize);
+    setSwitch("s-enter", settings.enterSends);
+    setSwitch("s-typing", settings.typing);
+    setSwitch("s-think-open", settings.thinkOpen);
+    setSwitch("s-think-collapse", settings.thinkAutoCollapse);
+    setSwitch("s-math", settings.math);
+    setSwitch("s-compact", settings.autoCompact);
+    setValIfIdle("s-compact-at", settings.compactAt);
+    $("o-compact").textContent = `${settings.compactAt}%`;
+    setValIfIdle("s-key", getApiKey());
+    renderServerFacts();
   }
 
   // ---------------------------------------------------------------- Drawer open / close / tabs
@@ -479,7 +560,14 @@ export function createSettingsDrawer({
 
   // ---------------------------------------------------------------- Event bindings
   $("drawer-close").onclick = close;
-  backdrop.onclick = close;
+  let backdropMouseDown = false;
+  backdrop.addEventListener("mousedown", (e) => {
+    backdropMouseDown = e.target === backdrop;
+  });
+  backdrop.addEventListener("click", (e) => {
+    if (e.target === backdrop && backdropMouseDown) close();
+    backdropMouseDown = false;
+  });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && drawer.classList.contains("is-open")) close();
   });
@@ -676,10 +764,15 @@ export function createSettingsDrawer({
     close,
     isOpen: () => drawer.classList.contains("is-open"),
     syncEngineFromStatus,
-    refreshIfOpen() {
+    refreshIfOpen(full = false) {
       if (!drawer.classList.contains("is-open")) return;
-      if (activeTab === "sampling") renderSamplingTab();
-      else if (activeTab === "interface") renderInterfaceTab();
+      if (full) {
+        if (activeTab === "sampling") renderSamplingTab();
+        else if (activeTab === "interface") renderInterfaceTab();
+        return;
+      }
+      if (activeTab === "sampling") renderEffortControls();
+      else if (activeTab === "interface") renderServerFacts();
     },
   };
 }

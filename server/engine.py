@@ -36,8 +36,11 @@ CORE_KEYS = frozenset({
 })
 SFNX_KEYS = CORE_KEYS | frozenset({"keep", "ckpt"})
 ENGINE_KEYS = CORE_KEYS | frozenset({"keep", "ckpt", "pin", "logprobs", "logit_bias", "pen_from"})
-_ALIASES = {"repetition_penalty": "penalty_repeat", "frequency_penalty": "penalty_freq",
-            "presence_penalty": "penalty_present", "repeat_last_n": "penalty_last_n"}
+_ALIASES = {
+    "repeat_penalty": "penalty_repeat", "repetition_penalty": "penalty_repeat",
+    "frequency_penalty": "penalty_freq", "presence_penalty": "penalty_present",
+    "repeat_last_n": "penalty_last_n",
+}
 _INT_KEYS = frozenset({"top_k", "penalty_last_n", "seed", "keep", "ckpt", "pin", "logprobs", "pen_from"})
 _PROGRESS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 
@@ -68,6 +71,13 @@ class _InFlight:
     prompt_ms: float = 0.0
     decode_ms: float = 0.0
     started_at: float = dataclasses.field(default_factory=time.monotonic)
+    first_token_at: float | None = None
+    last_token_at: float | None = None
+    prompt_read: int = 0
+    prompt_total: int = 0
+    prefill_tps: float = 0.0
+    max_tokens: int = 0
+    _tok_ts: collections.deque[float] = dataclasses.field(default_factory=lambda: collections.deque(maxlen=1024))
     done_event: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     admit_event: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     last_ev: EngineEvent | None = None
@@ -174,6 +184,7 @@ class AsyncEngineSupervisor:
         self.error: str | None = None
         self.vision_error: str | None = None
         self.load_progress = 0.0
+        self._load_pct_seen = False
         self.launch_config: dict[str, Any] = {}
         self.active_preset: str | None = None
         self.backend = "slenderengine"
@@ -209,8 +220,11 @@ class AsyncEngineSupervisor:
         self._slot_busy, self._slot_history, self._slot_last_used = [False], [[]], [0.0]
         self.stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
         self.recent_requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=50)
-        self.totals = {"requests": 0, "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0}
-        self._tok_ts: collections.deque[tuple[float, int]] = collections.deque(maxlen=256)
+        self.totals = {
+            "requests": 0, "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0,
+            "prompt_eval_tokens": 0, "prompt_ms": 0.0, "decode_ms": 0.0,
+        }
+        self._tok_ts: collections.deque[tuple[float, int]] = collections.deque(maxlen=1024)
 
     @property
     def loaded(self) -> bool:
@@ -225,15 +239,72 @@ class AsyncEngineSupervisor:
         v = self.engine_info.get("vision")
         return self.vision_inproc or str(v or "").lower() in ("1", "true", "on", "yes", "ext", "external")
 
+    @staticmethod
+    def _req_tok_per_s(req: _InFlight, now: float) -> float:
+        ts_q = req._tok_ts
+        if not ts_q:
+            return 0.0
+        last_ts = ts_q[-1]
+        if now - last_ts > 0.75:
+            return 0.0
+        cutoff = now - 1.5
+        prev_ts = last_ts
+        first_ts = last_ts
+        count = 0
+        for ts in reversed(ts_q):
+            if ts < cutoff:
+                break
+            if prev_ts - ts > 0.75:
+                break
+            first_ts = ts
+            count += 1
+            prev_ts = ts
+        dt = max(now - first_ts, last_ts - first_ts)
+        if count >= 2 and dt >= 0.05:
+            return round((count - 1) / dt, 1)
+        if req.first_token_at is not None and req.produced > 0:
+            age = now - req.first_token_at
+            if age <= 0.15:
+                return round(req.produced / max(0.05, age), 1)
+        return 0.0
+
     @property
     def live_tok_per_s(self) -> float:
-        cutoff = time.monotonic() - 5.0
+        now = time.monotonic()
+        cutoff = now - 1.5
         while self._tok_ts and self._tok_ts[0][0] < cutoff:
             self._tok_ts.popleft()
-        if len(self._tok_ts) < 2:
+        if not self._requests or not self._tok_ts:
             return 0.0
-        dt = self._tok_ts[-1][0] - self._tok_ts[0][0]
-        return round((sum(n for _, n in self._tok_ts) - self._tok_ts[0][1]) / dt, 1) if dt > 0.05 else 0.0
+        last_ts = self._tok_ts[-1][0]
+        if now - last_ts > 0.75:
+            return 0.0
+        prev_ts = last_ts
+        first_ts = last_ts
+        total = 0
+        first_n = 0
+        count = 0
+        for ts, n in reversed(self._tok_ts):
+            if ts < cutoff:
+                break
+            if prev_ts - ts > 0.75:
+                break
+            first_ts = ts
+            first_n = n
+            total += n
+            count += 1
+            prev_ts = ts
+        dt = max(now - first_ts, last_ts - first_ts)
+        if count >= 2 and dt >= 0.05:
+            return round((total - first_n) / dt, 1)
+        fallback = 0.0
+        for req in self._requests.values():
+            if req.first_token_at is not None and req.produced > 0:
+                last_t = req.last_token_at if req.last_token_at is not None else req.first_token_at
+                age = now - req.first_token_at
+                if (now - last_t) <= 0.75 and age <= 0.15:
+                    fallback += req.produced / max(0.05, age)
+        return round(fallback, 1)
 
     async def _send_line(self, line: str) -> None:
         async with self._write_lock:
@@ -251,6 +322,8 @@ class AsyncEngineSupervisor:
                 await self._unload_locked()
             t0 = time.monotonic()
             self.state, self.error, self.vision_error, self.load_progress = "loading", None, None, 0.0
+            self._load_pct_seen = False
+            self._tok_ts.clear()
             self.engine_info, self.vram_info, self.launch_config, self.active_preset = {}, {}, dict(cfg), preset_id
             self.live_tokens, self._live_prompt_len = [], 0
             self._live_park_id, self._live_saved_len, self._park_unsupported_logged = None, 0, False
@@ -425,6 +498,8 @@ class AsyncEngineSupervisor:
         await self.cancel_all()
         await self._terminate_proc()
         self.state, self.max_context, self.batch_slots, self.load_progress = "unloaded", 0, 1, 0.0
+        self._load_pct_seen = False
+        self._tok_ts.clear()
         self.vision_error = None
         self.engine_info, self._control_req = {}, None
         self.live_tokens, self._live_prompt_len = [], 0
@@ -499,6 +574,7 @@ class AsyncEngineSupervisor:
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             self.stderr_lines.append(line)
             if self.state == "loading" and (m := _PROGRESS_RE.search(line)):
+                self._load_pct_seen = True
                 self.load_progress = max(self.load_progress, min(1.0, float(m.group(1)) / 100.0))
             if self.state == "loading" or self.console.level == "verbose":
                 self.console.forward_engine_line(line)
@@ -549,15 +625,35 @@ class AsyncEngineSupervisor:
             if self._ready_fut and not self._ready_fut.done():
                 self._ready_fut.set_result(ctx)
         elif cmd == "RESUME" and self._control_req and len(parts) > 1:
-            self._control_req.reused_tokens = int(parts[1])
+            req = self._control_req
+            req.reused_tokens = int(parts[1])
+            if req.prompt_read == 0:
+                req.prompt_total = max(0, len(req.prompt_ids) - req.reused_tokens)
         elif cmd == "PP" and self._control_req and len(parts) >= 5:
-            self._control_req.queue.put_nowait(EngineEvent("pp", stats={
-                "done": int(parts[1]), "total": int(parts[2]), "ms": float(parts[3]), "tps": float(parts[4]),
+            req = self._control_req
+            done, total, ms, tps = int(parts[1]), int(parts[2]), float(parts[3]), float(parts[4])
+            req.prompt_read = done
+            req.prompt_total = total
+            if tps > 0.0:
+                req.prefill_tps = tps
+            elif ms > 0.0 and done > 0:
+                req.prefill_tps = 1000.0 * done / ms
+            elif done > 0:
+                elapsed = time.monotonic() - req.started_at
+                if elapsed > 0.0:
+                    req.prefill_tps = done / elapsed
+            req.queue.put_nowait(EngineEvent("pp", stats={
+                "done": done, "total": total, "ms": ms, "tps": tps,
             }))
         elif cmd == "T" and self._control_req and len(parts) >= 2:
             req = self._control_req
+            now = time.monotonic()
             req.produced += 1
-            self._tok_ts.append((time.monotonic(), 1))
+            if req.first_token_at is None:
+                req.first_token_at = now
+            req.last_token_at = now
+            req._tok_ts.append(now)
+            self._tok_ts.append((now, 1))
             req.last_ev = EngineEvent("token", token_id=int(parts[1]))
             req.queue.put_nowait(req.last_ev)
         elif cmd == "LP" and self._control_req and self._control_req.last_ev and len(parts) >= 2:
@@ -569,6 +665,10 @@ class AsyncEngineSupervisor:
             req, st = self._control_req, _parse_done(parts)
             st["cached_tokens"] = st["cached_tokens"] or req.reused_tokens
             req.prompt_ms, req.decode_ms = st["prompt_ms"], st["decode_ms"]
+            if req.prefill_tps <= 0.0 and req.prompt_ms > 0.0:
+                fresh = max(0, len(req.prompt_ids) - int(st["cached_tokens"] or 0))
+                if fresh > 0:
+                    req.prefill_tps = 1000.0 * fresh / req.prompt_ms
             ev = EngineEvent("done", finish_reason=st["finish_reason"], stats=st)
             if req.slot is None:
                 self._control_req, req.finished = None, True
@@ -596,8 +696,13 @@ class AsyncEngineSupervisor:
                     req.queue.put_nowait(ev)
                 req.admit_event.set()
         elif cmd == "BT" and len(parts) >= 3 and (req := self._slot_reqs.get(int(parts[1]))):
+            now = time.monotonic()
             req.produced += 1
-            self._tok_ts.append((time.monotonic(), 1))
+            if req.first_token_at is None:
+                req.first_token_at = now
+            req.last_token_at = now
+            req._tok_ts.append(now)
+            self._tok_ts.append((now, 1))
             req.queue.put_nowait(EngineEvent("token", token_id=int(parts[2])))
         elif cmd == "BDONE" and len(parts) >= 4:
             slot, st = _parse_bdone(parts)
@@ -889,18 +994,24 @@ class AsyncEngineSupervisor:
         rid = request_id or f"req_{uuid.uuid4().hex[:12]}"
         use_batch = self.batch_slots > 1
         slot = await self._acquire_slot(prompt_ids) if use_batch else None
-        req = _InFlight(rid, list(prompt_ids), asyncio.Queue(), slot=slot, is_text_only=(media_spec is None))
+        max_tok = max(1, int(max_tokens))
+        req = _InFlight(
+            rid, list(prompt_ids), asyncio.Queue(),
+            slot=slot, is_text_only=(media_spec is None),
+            prompt_total=len(prompt_ids), max_tokens=max_tok,
+        )
         self._requests[rid] = req
         if use_batch and media_spec is None and len(prompt_ids) >= 3:
             self._bco_waiters.append(req)
 
         params = {**(sampling or {}), **({"img_keys": img_keys} if media_spec and img_keys else {})}
         cmd = ("BGENI" if media_spec else "BGEN") if use_batch else ("GENI" if media_spec else "GEN")
-        head = [cmd] + ([str(slot)] if use_batch else []) + [str(max(1, int(max_tokens)))]
+        head = [cmd] + ([str(slot)] if use_batch else []) + [str(max_tok)]
         wire = " ".join(head + format_sampling_kv(params, self.backend) + ([media_spec] if media_spec else []) + [",".join(map(str, prompt_ids))])
         stop_set = set(eos_ids) if eos_ids is not None else (set(self.formatter.eos_ids) if self.formatter else set())
         gen_ids: list[int] = []
         admit_held, final_stats, final_reason = False, {}, "stop"
+        finished_at: float | None = None
 
         async def _finish_admit() -> None:
             nonlocal admit_held
@@ -984,6 +1095,7 @@ class AsyncEngineSupervisor:
                     yield ev
                 elif ev.kind == "done":
                     final_stats, final_reason = ev.stats, ev.finish_reason
+                    finished_at = time.monotonic()
                     if not use_batch:
                         await self._maybe_park_after_done_locked(prompt_ids, gen_ids, final_reason, restored_id)
                     yield ev
@@ -992,6 +1104,7 @@ class AsyncEngineSupervisor:
                     yield ev
 
             await self._drain(req)
+            finished_at = time.monotonic()
             if not final_stats and req.last_ev and req.last_ev.kind == "done" and req.last_ev.stats:
                 final_stats = dict(req.last_ev.stats)
             if not use_batch:
@@ -1001,6 +1114,8 @@ class AsyncEngineSupervisor:
                 "cached_tokens": req.reused_tokens, "prompt_ms": req.prompt_ms, "decode_ms": req.decode_ms, **final_stats,
             })
         except BaseException:
+            if finished_at is None:
+                finished_at = time.monotonic()
             with _shield_cancel():
                 await self.cancel(rid)
                 await _finish_admit()
@@ -1017,6 +1132,8 @@ class AsyncEngineSupervisor:
             if admit_held:
                 self._admit_lock.release()
             self._requests.pop(rid, None)
+            if not self._requests:
+                self._tok_ts.clear()
             if slot is not None:
                 with _shield_cancel():
                     async with self._slot_cond:
@@ -1024,14 +1141,28 @@ class AsyncEngineSupervisor:
                         self._slot_last_used[slot] = time.monotonic()
                         self._slot_busy[slot] = False
                         self._slot_cond.notify(1)
-            cached = int(final_stats.get("cached_tokens", req.reused_tokens) or 0)
+            st = final_stats or (req.last_ev.stats if (req.last_ev and req.last_ev.kind == "done") else {})
+            cached = int(st.get("cached_tokens", req.reused_tokens) or 0)
+            prompt_ms = float(st.get("prompt_ms", req.prompt_ms) or 0.0)
+            decode_ms = float(st.get("decode_ms", req.decode_ms) or 0.0)
+            fresh_prompt = max(0, len(prompt_ids) - cached)
+            comp_tokens = len(gen_ids)
+            prefill_tok_s = round(1000.0 * fresh_prompt / prompt_ms, 2) if (prompt_ms > 0.0 and fresh_prompt > 0) else 0.0
+            decode_tok_s = round(1000.0 * comp_tokens / decode_ms, 2) if (decode_ms > 0.0 and comp_tokens > 0) else 0.0
+            end_ts = finished_at if finished_at is not None else time.monotonic()
+            elapsed_ms = round(max(0.0, (end_ts - req.started_at) * 1000.0), 1)
             self.totals["requests"] += 1
             self.totals["prompt_tokens"] += len(prompt_ids)
             self.totals["cached_tokens"] += cached
-            self.totals["completion_tokens"] += len(gen_ids)
+            self.totals["completion_tokens"] += comp_tokens
+            self.totals["prompt_eval_tokens"] += fresh_prompt
+            self.totals["prompt_ms"] = round(float(self.totals["prompt_ms"]) + prompt_ms, 1)
+            self.totals["decode_ms"] = round(float(self.totals["decode_ms"]) + decode_ms, 1)
             self.recent_requests.append({
                 "id": rid, "slot": slot, "prompt_tokens": len(prompt_ids), "cached_tokens": cached,
-                "completion_tokens": len(gen_ids), "elapsed_ms": round((time.monotonic() - req.started_at) * 1000.0, 1),
+                "completion_tokens": comp_tokens, "elapsed_ms": elapsed_ms,
+                "prompt_ms": round(prompt_ms, 1), "decode_ms": round(decode_ms, 1),
+                "prefill_tok_s": prefill_tok_s, "decode_tok_s": decode_tok_s,
                 "finish_reason": final_reason, "ts": time.time(),
             })
 
@@ -1044,6 +1175,21 @@ class AsyncEngineSupervisor:
 
     def active_requests_snapshot(self) -> list[dict[str, Any]]:
         now = time.monotonic()
-        return [{"id": r.request_id, "slot": r.slot, "prompt_tokens": len(r.prompt_ids),
-                 "produced": r.produced, "elapsed_ms": round((now - r.started_at) * 1000.0, 1)}
-                for r in self._requests.values()]
+        out: list[dict[str, Any]] = []
+        for r in self._requests.values():
+            phase = "reading" if r.produced == 0 else "generating"
+            tok_s = self._req_tok_per_s(r, now)
+            tok_s_mean = (
+                round(r.produced / max(0.05, now - r.first_token_at), 1)
+                if (r.first_token_at is not None and r.produced > 0)
+                else 0.0
+            )
+            out.append({
+                "id": r.request_id, "slot": r.slot, "phase": phase, "state": phase,
+                "prompt_tokens": len(r.prompt_ids), "reused": r.reused_tokens,
+                "prompt_read": r.prompt_read, "prompt_total": r.prompt_total,
+                "prefill_tok_s": round(r.prefill_tps, 1), "max_tokens": r.max_tokens,
+                "produced": r.produced, "tok_s": tok_s, "tok_s_mean": tok_s_mean,
+                "elapsed_ms": round((now - r.started_at) * 1000.0, 1),
+            })
+        return out

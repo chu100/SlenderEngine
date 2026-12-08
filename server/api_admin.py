@@ -22,19 +22,28 @@ def _log_event(request: Request, tag: str, msg: str) -> None:
             pass
 
 
-async def _hardware_telemetry(cache: dict[str, Any]) -> dict[str, Any]:
-    now = time.monotonic()
-    if cache.get("data") is not None and now - float(cache.get("ts") or 0.0) < 2.0:
-        return cache["data"]
+_HW_TTL = 2.0
+
+
+def _host_telemetry_fast() -> dict[str, Any]:
     hw: dict[str, Any] = {"cpu_percent": None, "ram_used_gb": None, "ram_total_gb": None, "gpus": []}
     try:
         import psutil
         vm = psutil.virtual_memory()
-        hw.update(cpu_percent=psutil.cpu_percent(interval=None),
-                  ram_used_gb=round(vm.used / (1024 ** 3), 2), ram_total_gb=round(vm.total / (1024 ** 3), 2))
+        hw.update(
+            cpu_percent=psutil.cpu_percent(interval=None),
+            ram_used_gb=round(vm.used / (1024 ** 3), 2),
+            ram_total_gb=round(vm.total / (1024 ** 3), 2),
+        )
     except Exception:
         pass
+    return hw
+
+
+async def _probe_hardware_telemetry() -> dict[str, Any]:
+    hw = _host_telemetry_fast()
     if shutil.which("nvidia-smi"):
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "nvidia-smi", "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
@@ -48,10 +57,73 @@ async def _hardware_telemetry(cache: dict[str, Any]) -> dict[str, Any]:
                         "index": int(cols[0]), "name": cols[1], "vram_used_mib": int(float(cols[2])),
                         "vram_total_mib": int(float(cols[3])), "util_percent": int(float(cols[4])), "temp_c": int(float(cols[5])),
                     })
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            raise
         except Exception:
-            pass
-    cache["ts"], cache["data"] = now, hw
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+        finally:
+            if proc is not None:
+                if tr := getattr(proc, "_transport", None):
+                    tr.close()
     return hw
+
+
+async def _hardware_telemetry(cache: dict[str, Any]) -> dict[str, Any]:
+    """Stale-while-revalidate hardware telemetry: never blocks the request on `nvidia-smi`."""
+    now = time.monotonic()
+    loop = asyncio.get_running_loop()
+    if cache.get("_loop") is not loop:
+        cache["_loop"] = loop
+        cache["_lock"] = asyncio.Lock()
+        cache["_task"] = None
+
+    data = cache.get("data")
+    ts = float(cache.get("ts") or 0.0)
+    if data is not None and now - ts < _HW_TTL:
+        return data
+
+    lock: asyncio.Lock = cache["_lock"]
+    task: asyncio.Task[None] | None = cache.get("_task")
+    if task is None or task.done():
+        async def _refresh() -> None:
+            async with lock:
+                t_now = time.monotonic()
+                if cache.get("data") is not None and t_now - float(cache.get("ts") or 0.0) < _HW_TTL:
+                    return
+                hw = await _probe_hardware_telemetry()
+                cache["data"] = hw
+                cache["ts"] = time.monotonic()
+
+        cache["_task"] = loop.create_task(_refresh())
+
+    if data is not None:
+        return data
+    return _host_telemetry_fast()
+
+
+def _format_load_progress(eng) -> float | dict[str, Any]:
+    if eng.state in ("loading", "unloading"):
+        pct_seen = bool(getattr(eng, "_load_pct_seen", False)) or (float(eng.load_progress or 0.0) > 0.0)
+        pct = round(float(eng.load_progress) * 100.0, 1) if (eng.state == "loading" and pct_seen) else None
+        return {"percent": pct, "lines": list(eng.stderr_lines)[-30:]}
+    return round(float(eng.load_progress or 0.0), 3)
 
 
 async def health(request: Request) -> JSONResponse:
@@ -110,7 +182,7 @@ async def status(request: Request) -> JSONResponse:
         "reasoning_efforts": fmt.reasoning_efforts if fmt else [],
         "default_reasoning_effort": fmt.default_reasoning_effort if fmt else "medium",
         "launch_config": eng.launch_config, "active_preset": eng.active_preset,
-        "load_progress": round(eng.load_progress, 3), "error": eng.error, "vram": vram,
+        "load_progress": _format_load_progress(eng), "error": eng.error, "vram": vram,
         "park": parker.stats() if parker is not None else None,
         "capabilities": {"vision": vis_enabled, "presets": True, "model_switch": True},
     })
@@ -118,10 +190,70 @@ async def status(request: Request) -> JSONResponse:
 
 async def live(request: Request) -> JSONResponse:
     eng = request.app.state.engine
+    active = eng.active_requests_snapshot()
+    recent = list(eng.recent_requests)
+    tok_per_s = eng.live_tok_per_s
+    parker = getattr(request.app.state, "parker", None) or getattr(eng, "parker", None)
+
+    live_state = (
+        ("generating" if any(a.get("phase") == "generating" for a in active) else "reading")
+        if active else "idle"
+    )
+    pf_vals = [float(a["prefill_tok_s"]) for a in active if float(a.get("prefill_tok_s") or 0.0) > 0.0]
+    live_block = {
+        "state": live_state,
+        "tok_s": tok_per_s if live_state == "generating" else 0.0,
+        "tok_s_mean": (
+            round(sum(float(a.get("tok_s_mean") or 0.0) for a in active if a.get("phase") == "generating"), 1)
+            if live_state == "generating" else 0.0
+        ),
+        "generated": sum(int(a.get("produced") or 0) for a in active),
+        "elapsed_s": round(float(active[0]["elapsed_ms"]) / 1000.0, 1) if active else None,
+        "prompt_tokens": sum(int(a.get("prompt_tokens") or 0) for a in active),
+        "prompt_read": sum(int(a.get("prompt_read") or 0) for a in active),
+        "prompt_total": sum(int(a.get("prompt_total") or 0) for a in active),
+        "prefill_tok_s_mean": round(sum(pf_vals) / len(pf_vals), 1) if pf_vals else 0.0,
+        "reused": sum(int(a.get("reused") or 0) for a in active),
+    }
+
+    last_block: dict[str, Any] = {}
+    if recent:
+        latest = recent[-1]
+        pt = int(latest.get("prompt_tokens") or 0)
+        cached = int(latest.get("cached_tokens") or 0)
+        comp = int(latest.get("completion_tokens") or 0)
+        pm = float(latest.get("prompt_ms") or 0.0)
+        dm = float(latest.get("decode_ms") or 0.0)
+        pf_s = float(latest.get("prefill_tok_s") or 0.0)
+        dec_s = float(latest.get("decode_tok_s") or 0.0)
+        last_block = {
+            "at": latest.get("ts"),
+            "prompt_ms": pm,
+            "decode_ms": dm,
+            "predicted_ms": dm,
+            "prompt_per_second": pf_s,
+            "predicted_per_second": dec_s,
+            "prompt_tokens": pt,
+            "prompt_n": max(0, pt - cached),
+            "cached_tokens": cached,
+            "cache_n": cached,
+            "output_tokens": comp,
+            "predicted_n": comp,
+        }
+
     return JSONResponse({
-        "state": eng.state, "tok_per_s": eng.live_tok_per_s,
-        "active_requests": eng.active_requests_snapshot(), "recent_requests": list(eng.recent_requests),
-        "totals": dict(eng.totals), "hardware": await _hardware_telemetry(request.app.state.hw_cache),
+        "state": eng.state,
+        "model": active_model_id(eng) if eng.loaded else None,
+        "max_context": int(eng.max_context or 0),
+        "load_progress": _format_load_progress(eng),
+        "park": parker.stats() if parker is not None else None,
+        "tok_per_s": tok_per_s,
+        "live": live_block,
+        "last": last_block,
+        "active_requests": active,
+        "recent_requests": recent,
+        "totals": dict(eng.totals),
+        "hardware": await _hardware_telemetry(request.app.state.hw_cache),
     })
 
 

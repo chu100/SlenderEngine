@@ -83,6 +83,7 @@ let status = {
   load_progress: null,
   error: null,
   vram: null,
+  park: null,
   api_key_required: false,
   capabilities: { vision: false, presets: true, model_switch: true },
 };
@@ -289,7 +290,7 @@ function applyPresetLocally(preset) {
   if (typeof preset.system_prompt === "string") settings.system = preset.system_prompt;
   saveSettings();
   renderEffort();
-  settingsDrawer.refreshIfOpen();
+  settingsDrawer.refreshIfOpen(true);
 }
 
 const modelManager = createModelManager({
@@ -329,6 +330,7 @@ const settingsDrawer = createSettingsDrawer({
 // ------------------------------------------------------------------ consolidated /v1/status polling
 let statusTimer = 0;
 let statusInflight = false;
+let fastPollUntil = 0;
 
 function paintModelPill() {
   const dot = $("model-dot");
@@ -352,11 +354,18 @@ function paintModelPill() {
     }
   } else if (state === "loading" || state === "unloading") {
     dotCls = "dot is-busy";
-    const pct = status.load_progress && typeof status.load_progress.percent === "number"
-      ? ` ${Math.round(status.load_progress.percent)}%`
-      : "";
+    const lp = status.load_progress;
+    const rawPct =
+      typeof lp === "number" && Number.isFinite(lp)
+        ? lp <= 1
+          ? lp * 100
+          : lp
+        : lp && typeof lp.percent === "number" && Number.isFinite(lp.percent)
+        ? lp.percent
+        : null;
+    const pct = rawPct != null ? ` ${Math.round(rawPct)}%` : "";
     label = `${state === "unloading" ? "Unloading" : "Loading"}${pct}…`;
-    tip = (status.load_progress && status.load_progress.phase) || label;
+    tip = (lp && typeof lp === "object" && lp.phase) || label;
   } else if (state === "error") {
     dotCls = "dot is-off";
     label = status.model || "Engine error";
@@ -409,21 +418,29 @@ async function pollStatus() {
   renderEffort();
   renderDockStats();
 
-  // 1s polling ONLY while loading/unloading; 5s when idle; paused while tab hidden
+  // Fast polling while loading/unloading or right after an engine transition trigger; 5s when idle
   const isTransitioning = status.state === "loading" || status.state === "unloading";
-  const delay = isTransitioning ? 1000 : 5000;
+  const delay = isTransitioning ? 750 : Date.now() < fastPollUntil ? 600 : 5000;
   if (!document.hidden) {
     statusTimer = setTimeout(pollStatus, delay);
   }
 }
 
 function triggerStatusPoll(immediate = true) {
+  if (immediate) fastPollUntil = Date.now() + 6000;
   if (statusTimer) {
     clearTimeout(statusTimer);
     statusTimer = 0;
   }
-  if (immediate) pollStatus();
-  else if (!document.hidden) statusTimer = setTimeout(pollStatus, 5000);
+  if (immediate) {
+    if (statusInflight) {
+      statusTimer = setTimeout(pollStatus, 200);
+    } else {
+      pollStatus();
+    }
+  } else if (!document.hidden) {
+    statusTimer = setTimeout(pollStatus, 5000);
+  }
 }
 
 document.addEventListener("visibilitychange", () => {
@@ -840,11 +857,16 @@ for (const b of $("proj-dialog").querySelectorAll("[data-close]")) {
     $("proj-dialog").close();
   };
 }
+let projMouseDownOnBackdrop = false;
+$("proj-dialog").addEventListener("mousedown", (e) => {
+  projMouseDownOnBackdrop = e.target === $("proj-dialog");
+});
 $("proj-dialog").addEventListener("click", (e) => {
-  if (e.target === $("proj-dialog")) {
+  if (e.target === $("proj-dialog") && projMouseDownOnBackdrop) {
     projectEditing = undefined;
     $("proj-dialog").close();
   }
+  projMouseDownOnBackdrop = false;
 });
 $("proj-form").addEventListener("submit", (e) => {
   const v = e.submitter ? e.submitter.value : "save";
@@ -972,7 +994,7 @@ function startInlineEdit(el, m, idx) {
   ta.focus();
   ta.setSelectionRange(ta.value.length, ta.value.length);
 
-  const cancel = () => renderChat();
+  const cancel = () => renderChat({ preserveScroll: true });
   const commit = () => {
     const nextText = ta.value.trim();
     if (!nextText && !(m.images && m.images.length) && !(m.files && m.files.length)) {
@@ -1121,16 +1143,29 @@ function answerHtml(m) {
 
 function safeCut(text, from) {
   let i = from;
-  let fence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
   let math = false;
   let best = -1;
   while (i < text.length) {
     const nl = text.indexOf("\n", i);
     if (nl < 0) break;
     const line = text.slice(i, nl);
-    if (/^\s*(```|~~~)/.test(line)) fence = !fence;
-    else if (!fence && (line.match(/\$\$/g) || []).length % 2) math = !math;
-    if (!fence && !math && !line.trim() && i > from) best = nl + 1;
+    const fm = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+    if (fm) {
+      if (!fenceChar) {
+        if (!(fm[1][0] === "`" && fm[2].includes("`"))) {
+          fenceChar = fm[1][0];
+          fenceLen = fm[1].length;
+        }
+      } else if (fm[1][0] === fenceChar && fm[1].length >= fenceLen && !fm[2].trim()) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+    } else if (!fenceChar && (line.match(/\$\$/g) || []).length % 2) {
+      math = !math;
+    }
+    if (!fenceChar && !math && !line.trim() && i > from) best = nl + 1;
     i = nl + 1;
   }
   return best;
@@ -1140,9 +1175,9 @@ const SETTLE_MS = 650;
 function paintAnswer(el, m, streaming, animate) {
   const answer = el.querySelector(".answer");
   if (m.tools && m.tools.length) {
-    el._inc = null;
     const html = answerHtml(m);
     if (html !== el._full) {
+      el._inc = null;
       answer.innerHTML = html;
       el._full = html;
       applyTyping(answer, el._twA, animate);
@@ -1271,9 +1306,9 @@ function updateAssistant(el, m, streaming) {
   if (streaming && !m.text && !m.reasoning && !(m.tools || []).length) {
     if (!answer.querySelector(".wait")) {
       answer.innerHTML = '<span class="wait" aria-label="Waiting for answer"><i></i><i></i><i></i></span>';
+      el._inc = null;
+      el._full = null;
     }
-    el._inc = null;
-    el._full = null;
   } else {
     paintAnswer(el, m, streaming, animate);
   }
@@ -1309,7 +1344,9 @@ function summaryEl(c, live) {
   return d;
 }
 
-function renderChat() {
+function renderChat({ preserveScroll = false } = {}) {
+  const prevTop = preserveScroll ? thread.scrollTop : 0;
+  const prevStick = stick;
   const box = $("messages");
   box.replaceChildren();
   const msgs = chat.messages;
@@ -1338,27 +1375,150 @@ function renderChat() {
   box.append(frag);
   setBusyUi();
   renderDockStats();
-  stick = true;
-  scrollDown(true);
+  if (preserveScroll) {
+    thread.scrollTop = prevTop;
+    lastScrollTop = thread.scrollTop;
+    stick = prevStick;
+    updateJumpBtn();
+  } else {
+    stick = true;
+    scrollDown(true);
+  }
 }
 
 // ------------------------------------------------------------------ scrolling
 let stick = true;
+let jumpingToBottom = false;
+let jumpFallbackTimer = 0;
+let lastScrollTop = 0;
+let touchStartY = null;
 const thread = $("thread");
+
+function updateJumpBtn() {
+  $("jump").hidden = stick || !chat || !chat.messages.length;
+}
+
 thread.addEventListener(
-  "scroll",
-  () => {
-    stick = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
-    $("jump").hidden = stick || !chat.messages.length;
+  "wheel",
+  (e) => {
+    if (e.deltaY < 0) {
+      jumpingToBottom = false;
+      if (jumpFallbackTimer) {
+        clearTimeout(jumpFallbackTimer);
+        jumpFallbackTimer = 0;
+      }
+      if (stick) {
+        stick = false;
+        updateJumpBtn();
+      }
+    }
   },
   { passive: true }
 );
+
+thread.addEventListener(
+  "touchstart",
+  (e) => {
+    if (e.touches && e.touches.length) {
+      touchStartY = e.touches[0].clientY;
+    }
+  },
+  { passive: true }
+);
+
+thread.addEventListener(
+  "touchmove",
+  (e) => {
+    if (touchStartY != null && e.touches && e.touches.length) {
+      const dy = e.touches[0].clientY - touchStartY;
+      // Swiping down pulls older content into view (scrolling upward)
+      if (dy > 4) {
+        jumpingToBottom = false;
+        if (jumpFallbackTimer) {
+          clearTimeout(jumpFallbackTimer);
+          jumpFallbackTimer = 0;
+        }
+        if (stick) {
+          stick = false;
+          updateJumpBtn();
+        }
+      }
+      touchStartY = e.touches[0].clientY;
+    }
+  },
+  { passive: true }
+);
+
+thread.addEventListener(
+  "touchend",
+  () => {
+    touchStartY = null;
+  },
+  { passive: true }
+);
+
+thread.addEventListener(
+  "scroll",
+  () => {
+    const st = thread.scrollTop;
+    const dist = thread.scrollHeight - st - thread.clientHeight;
+    const scrolledDown = st >= lastScrollTop;
+    lastScrollTop = st;
+    if (jumpingToBottom) {
+      if (dist < 24) {
+        jumpingToBottom = false;
+        if (jumpFallbackTimer) {
+          clearTimeout(jumpFallbackTimer);
+          jumpFallbackTimer = 0;
+        }
+        stick = true;
+      }
+      updateJumpBtn();
+      return;
+    }
+    if (dist < 24 && scrolledDown) {
+      stick = true;
+    } else if (dist >= 24 && !scrolledDown) {
+      stick = false;
+    }
+    updateJumpBtn();
+  },
+  { passive: true }
+);
+
 function scrollDown(force) {
-  if (force || stick) thread.scrollTop = thread.scrollHeight;
+  if (force) {
+    jumpingToBottom = false;
+    if (jumpFallbackTimer) {
+      clearTimeout(jumpFallbackTimer);
+      jumpFallbackTimer = 0;
+    }
+    stick = true;
+  }
+  if (force || stick) {
+    thread.scrollTop = thread.scrollHeight;
+    lastScrollTop = thread.scrollTop;
+    updateJumpBtn();
+  }
 }
+
 $("jump").onclick = () => {
   stick = true;
+  jumpingToBottom = true;
+  updateJumpBtn();
   thread.scrollTo({ top: thread.scrollHeight, behavior: "smooth" });
+  if (jumpFallbackTimer) clearTimeout(jumpFallbackTimer);
+  jumpFallbackTimer = setTimeout(() => {
+    jumpFallbackTimer = 0;
+    if (jumpingToBottom) {
+      jumpingToBottom = false;
+      if (stick) {
+        thread.scrollTop = thread.scrollHeight;
+        lastScrollTop = thread.scrollTop;
+      }
+      updateJumpBtn();
+    }
+  }, 700);
 };
 
 // ------------------------------------------------------------------ API message preparation
@@ -1451,21 +1611,28 @@ function renderDockStats() {
   const ctxFill = $("dock-ctx-fill");
   if (!speedEl || !ctxEl) return;
 
-  // Fixed: busy.chatId is now set cleanly to c.id!
+  // Fixed: busy.chatId is set cleanly to c.id; never light .is-live with previous turn's lastTokS during prefill!
   const isBusyHere = !!(busy && chat && busy.chatId === chat.id);
-  const tokS = isBusyHere
-    ? liveDecodeTokS ?? chat.lastTokS ?? lastDecodeTokS
-    : chat && chat.lastTokS != null
-    ? chat.lastTokS
-    : lastDecodeTokS;
-  speedVal.textContent = fmtDockSpeed(tokS);
-  speedEl.classList.toggle("is-live", isBusyHere && tokS != null && tokS > 0);
-  speedEl.title =
-    isBusyHere && tokS
-      ? `Live decode: ${fmt(tokS, 1)} tok/s (click to open Analytics)`
-      : tokS
+  if (isBusyHere) {
+    if (liveDecodeTokS != null && liveDecodeTokS > 0) {
+      speedVal.textContent = fmtDockSpeed(liveDecodeTokS);
+      speedEl.classList.add("is-live");
+      speedEl.title = `Live decode: ${fmt(liveDecodeTokS, 1)} tok/s (click to open Analytics)`;
+    } else {
+      speedVal.textContent = busy.compacting ? "compacting…" : "reading…";
+      speedEl.classList.remove("is-live");
+      speedEl.title = busy.compacting
+        ? "Compacting conversation (click to open Analytics)"
+        : "Reading prompt (click to open Analytics)";
+    }
+  } else {
+    const tokS = chat && chat.lastTokS != null ? chat.lastTokS : lastDecodeTokS;
+    speedVal.textContent = fmtDockSpeed(tokS);
+    speedEl.classList.remove("is-live");
+    speedEl.title = tokS
       ? `Last decode: ${fmt(tokS, 1)} tok/s (click to open Analytics)`
       : "Decode speed (click to open Analytics)";
+  }
 
   const max = getMaxContext();
   const native = getNativeContext();
@@ -1577,12 +1744,12 @@ async function compact(c, why) {
     summary = ((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "").trim();
     if (!summary) throw new Error("The model returned an empty summary.");
   } catch (e) {
-    busy = null;
-    if (chat === c) renderChat();
     if (e.name !== "AbortError") toast("Compaction failed", e.message || String(e), { kind: "error", ms: 7000 });
     return false;
+  } finally {
+    busy = null;
+    if (!summary && chat === c) renderChat();
   }
-  busy = null;
   c.summary = { text: summary, upTo: keepFrom, at: Date.now(), tokensBefore: before, why };
   c.ctx = {
     tokens:
@@ -1664,6 +1831,7 @@ function regenerate(m) {
   const i = chat.messages.indexOf(m);
   if (i < 0 || i !== chat.messages.length - 1) return;
   chat.messages.splice(i, 1);
+  delete chat.ctx;
   generateReply(chat);
 }
 
@@ -1674,6 +1842,7 @@ function retryAssistant(m) {
   // Truncate from this failed/aborted assistant turn onward and re-generate
   chat.messages.splice(i);
   if (chat.summary && chat.summary.upTo > i) delete chat.summary;
+  delete chat.ctx;
   generateReply(chat);
 }
 
@@ -1687,37 +1856,6 @@ async function generateReply(c, retried = false) {
   const controller = new AbortController();
   const requestId = uid();
   busy = { requestId, controller, msg: m, chat: c, chatId: c.id, compacting: false };
-  if (chat === c) renderChat();
-  const elNow = () => (chat === c ? elOf.get(m) : null);
-  if (elNow()) {
-    elNow()._twA = newTypingState(0);
-    elNow()._th = { len: 0, live: [], n: 0 };
-  }
-
-  const messagesPayload = await apiMessages(c, m);
-  const body = {
-    model: status.model || "slender",
-    messages: messagesPayload,
-    stream: true,
-    stream_options: { include_usage: true },
-    reasoning_effort: settings.effort,
-  };
-  if (!settings.card) {
-    const temp = Number(settings.temperature);
-    body.temperature = temp;
-    if (temp > 0) {
-      body.top_p = Number(settings.top_p);
-      body.top_k = Number(settings.top_k);
-      if (Number(settings.min_p) > 0) body.min_p = Number(settings.min_p);
-    }
-    if (Number(settings.repeat_penalty) !== 1.0) body.repeat_penalty = Number(settings.repeat_penalty);
-    if (Number(settings.presence_penalty) !== 0.0) body.presence_penalty = Number(settings.presence_penalty);
-    if (Number(settings.frequency_penalty) !== 0.0) body.frequency_penalty = Number(settings.frequency_penalty);
-  }
-  if (settings.seed !== "" && settings.seed != null) body.seed = Number(settings.seed);
-  if (settings.max) body.max_tokens = Number(settings.max);
-  const stops = parseStopSequences(settings.stop);
-  if (stops.length) body.stop = stops;
 
   let firstAt = null;
   let usage = null;
@@ -1731,153 +1869,199 @@ async function generateReply(c, retried = false) {
   let frame = 0;
   let fallback = 0;
   let timer = 0;
+  let thinkTick = 0;
   let nextAt = 0;
   let cost = 0;
-  const arm = () => {
-    frame = requestAnimationFrame(run);
-    fallback = setTimeout(run, 250);
-  };
-  const run = () => {
-    if (frame) {
-      cancelAnimationFrame(frame);
-      frame = 0;
-    }
-    if (fallback) {
-      clearTimeout(fallback);
-      fallback = 0;
-    }
-    const t0 = performance.now();
-    if (t0 < nextAt) {
-      timer = setTimeout(() => {
-        timer = 0;
-        arm();
-      }, nextAt - t0);
-      return;
-    }
-    const el = elNow();
-    if (el) {
-      updateAssistant(el, m, true);
-      scrollDown();
-    }
-    if (t0 - lastDockPaint > 200) {
-      lastDockPaint = t0;
-      renderDockStats();
-    }
-    const t1 = performance.now();
-    cost = cost * 0.7 + (t1 - t0) * 0.3;
-    nextAt = t1 + Math.min(220, cost * 3);
-    if (t1 - lastSave > 5000) {
-      lastSave = t1;
-      persist(c);
-    }
-  };
-  const schedule = () => {
-    if (!frame && !fallback && !timer) arm();
-  };
 
-  // Lightweight 200ms timer ONLY to tick live "Thinking… 3.4 s" elapsed clock while thinking
-  const thinkTick = setInterval(() => {
-    if (!m._thinkStart || m.text) return;
-    const el = elNow();
-    if (!el) return;
-    const label = el.querySelector(".think__label");
-    if (label) {
-      const secs = (performance.now() - m._thinkStart) / 1000;
-      label.textContent = secs >= 0.1 ? `Thinking… ${fmt(secs, 1)} s` : "Thinking…";
-    }
-  }, 200);
-
-  function recordStreamTokens(chunkText) {
-    const now = performance.now();
-    if (!firstAt) firstAt = now;
-    // Estimate tokens in this SSE delta (typically 1 token per chunk, or ~chars/3.8 if batched)
-    const n = Math.max(1, Math.round(chunkText.length / 4));
-    streamTokenEst += n;
-    liveGenTokens = streamTokenEst;
-    tokenSamples.push({ t: now, n });
-    // Keep 1.8s rolling window
-    const cutoff = now - 1800;
-    while (tokenSamples.length > 2 && tokenSamples[0].t < cutoff) tokenSamples.shift();
-    if (tokenSamples.length >= 2) {
-      const span = (now - tokenSamples[0].t) / 1000;
-      if (span >= 0.25) {
-        let sum = 0;
-        for (let i = 1; i < tokenSamples.length; i++) sum += tokenSamples[i].n;
-        liveDecodeTokS = sum / span;
-      }
-    }
-  }
-
-  liveDecodeTokS = null;
-  liveGenTokens = 0;
-  renderDockStats();
+  const elNow = () => (chat === c ? elOf.get(m) : null);
 
   try {
+    if (chat === c) renderChat();
+    if (elNow()) {
+      elNow()._twA = newTypingState(0);
+      elNow()._th = { len: 0, live: [], n: 0 };
+    }
+
+    liveDecodeTokS = null;
+    liveGenTokens = 0;
+    renderDockStats();
+
+    const messagesPayload = await apiMessages(c, m);
+    const body = {
+      model: status.model || "slender",
+      messages: messagesPayload,
+      stream: true,
+      stream_options: { include_usage: true },
+      reasoning_effort: settings.effort,
+    };
+    if (!settings.card) {
+      const temp = Number(settings.temperature);
+      body.temperature = temp;
+      if (temp > 0) {
+        body.top_p = Number(settings.top_p);
+        body.top_k = Number(settings.top_k);
+        if (Number(settings.min_p) > 0) body.min_p = Number(settings.min_p);
+      }
+      if (Number(settings.repeat_penalty) !== 1.0) body.repeat_penalty = Number(settings.repeat_penalty);
+      if (Number(settings.presence_penalty) !== 0.0) body.presence_penalty = Number(settings.presence_penalty);
+      if (Number(settings.frequency_penalty) !== 0.0) body.frequency_penalty = Number(settings.frequency_penalty);
+    }
+    if (settings.seed !== "" && settings.seed != null) body.seed = Number(settings.seed);
+    if (settings.max) body.max_tokens = Number(settings.max);
+    const stops = parseStopSequences(settings.stop);
+    if (stops.length) body.stop = stops;
+
+    const arm = () => {
+      frame = requestAnimationFrame(run);
+      fallback = setTimeout(run, 250);
+    };
+    const run = () => {
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
+      if (fallback) {
+        clearTimeout(fallback);
+        fallback = 0;
+      }
+      const t0 = performance.now();
+      if (t0 < nextAt) {
+        timer = setTimeout(() => {
+          timer = 0;
+          arm();
+        }, nextAt - t0);
+        return;
+      }
+      const el = elNow();
+      if (el) {
+        updateAssistant(el, m, true);
+        scrollDown();
+      }
+      if (t0 - lastDockPaint > 150) {
+        lastDockPaint = t0;
+        renderDockStats();
+      }
+      const t1 = performance.now();
+      cost = cost * 0.7 + (t1 - t0) * 0.3;
+      nextAt = t1 + Math.min(220, cost * 3);
+      if (t1 - lastSave > 5000) {
+        lastSave = t1;
+        persist(c);
+      }
+    };
+    const schedule = () => {
+      if (!frame && !fallback && !timer) arm();
+    };
+
+    // Lightweight 200ms timer ONLY to tick live "Thinking… 3.4 s" elapsed clock while thinking
+    thinkTick = setInterval(() => {
+      if (!m._thinkStart || m.text) return;
+      const el = elNow();
+      if (!el) return;
+      const label = el.querySelector(".think__label");
+      if (label) {
+        const secs = (performance.now() - m._thinkStart) / 1000;
+        label.textContent = secs >= 0.1 ? `Thinking… ${fmt(secs, 1)} s` : "Thinking…";
+      }
+    }, 200);
+
+    function recordStreamTokens(chunkText) {
+      const now = performance.now();
+      if (!firstAt) firstAt = now;
+      // 1 token per SSE chunk for single-token chunks (<=16 chars), else ~chars/4 for batched chunks
+      const n = chunkText.length <= 16 ? 1 : Math.max(1, Math.round(chunkText.length / 4));
+      streamTokenEst += n;
+      liveGenTokens = streamTokenEst;
+      tokenSamples.push({ t: now, n });
+      // Keep 1.2s rolling window with 120ms warmup
+      const cutoff = now - 1200;
+      while (tokenSamples.length > 2 && tokenSamples[0].t < cutoff) tokenSamples.shift();
+      if (tokenSamples.length >= 2) {
+        const span = (now - tokenSamples[0].t) / 1000;
+        if (span >= 0.12) {
+          let sum = 0;
+          for (let i = 1; i < tokenSamples.length; i++) sum += tokenSamples[i].n;
+          liveDecodeTokS = sum / span;
+        }
+      }
+    }
+
+    function processSseLine(rawLine) {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) return;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]" || !data) return;
+      let j;
+      try {
+        j = JSON.parse(data);
+      } catch (_) {
+        return;
+      }
+      if (j.error) throw new Error(j.error.message || String(j.error));
+      if (j.usage) {
+        usage = j.usage;
+        if (usage.prompt_tokens) c.ctx = { tokens: usage.prompt_tokens };
+        if (usage.completion_tokens) liveGenTokens = usage.completion_tokens;
+      }
+      if (j.timings) {
+        timings = j.timings;
+        if (timings.predicted_per_second > 0) liveDecodeTokS = timings.predicted_per_second;
+        else if (timings.predicted_ms > 0 && timings.predicted_n > 1) {
+          liveDecodeTokS = timings.predicted_n / (timings.predicted_ms / 1000);
+        }
+        if (timings.predicted_n > 0) liveGenTokens = timings.predicted_n;
+      }
+      const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+      if (Array.isArray(d.tool_calls) && d.tool_calls.length) {
+        m.tools = m.tools || [];
+        for (const tc of d.tool_calls) {
+          const idx = tc.index != null ? tc.index : m.tools.length;
+          let t = m.tools[idx];
+          if (!t) {
+            t = { id: tc.id || `tc-${idx}`, name: "", arguments: "", at: m.text.length, state: "writing" };
+            m.tools[idx] = t;
+          }
+          if (tc.id) t.id = tc.id;
+          if (tc.function && tc.function.name) t.name += tc.function.name;
+          if (tc.function && tc.function.arguments) t.arguments += tc.function.arguments;
+        }
+        schedule();
+      }
+      if (d.reasoning_content) {
+        if (!m._thinkStart) m._thinkStart = performance.now();
+        m.reasoning += d.reasoning_content;
+        recordStreamTokens(d.reasoning_content);
+        schedule();
+      }
+      if (d.content) {
+        if (m._thinkStart && m.thinkSecs == null) {
+          m.thinkSecs = (performance.now() - m._thinkStart) / 1000;
+        }
+        m.text += d.content;
+        recordStreamTokens(d.content);
+        schedule();
+      }
+    }
+
     const r = await streamChat(body, { requestId, signal: controller.signal });
     const reader = r.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        buf += dec.decode();
+        if (buf.trim()) {
+          for (const rem of buf.split("\n")) processSseLine(rem);
+        }
+        break;
+      }
       buf += dec.decode(value, { stream: true });
       let nl;
       while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
+        const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
-        if (!line.startsWith("data:")) continue;
-        const data = line.slice(5).trim();
-        if (data === "[DONE]") continue;
-        let j;
-        try {
-          j = JSON.parse(data);
-        } catch (_) {
-          continue;
-        }
-        if (j.error) throw new Error(j.error.message || String(j.error));
-        if (j.usage) {
-          usage = j.usage;
-          if (usage.prompt_tokens) c.ctx = { tokens: usage.prompt_tokens };
-          if (usage.completion_tokens) liveGenTokens = usage.completion_tokens;
-        }
-        if (j.timings) {
-          timings = j.timings;
-          if (timings.predicted_per_second > 0) liveDecodeTokS = timings.predicted_per_second;
-          else if (timings.predicted_ms > 0 && timings.predicted_n > 1) {
-            liveDecodeTokS = timings.predicted_n / (timings.predicted_ms / 1000);
-          }
-          if (timings.predicted_n > 0) liveGenTokens = timings.predicted_n;
-        }
-        const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
-        if (Array.isArray(d.tool_calls) && d.tool_calls.length) {
-          m.tools = m.tools || [];
-          for (const tc of d.tool_calls) {
-            const idx = tc.index != null ? tc.index : m.tools.length;
-            let t = m.tools[idx];
-            if (!t) {
-              t = { id: tc.id || `tc-${idx}`, name: "", arguments: "", at: m.text.length, state: "writing" };
-              m.tools[idx] = t;
-            }
-            if (tc.id) t.id = tc.id;
-            if (tc.function && tc.function.name) t.name += tc.function.name;
-            if (tc.function && tc.function.arguments) t.arguments += tc.function.arguments;
-          }
-          schedule();
-        }
-        if (d.reasoning_content) {
-          if (!m._thinkStart) m._thinkStart = performance.now();
-          m.reasoning += d.reasoning_content;
-          recordStreamTokens(d.reasoning_content);
-          schedule();
-        }
-        if (d.content) {
-          if (m._thinkStart && m.thinkSecs == null) {
-            m.thinkSecs = (performance.now() - m._thinkStart) / 1000;
-          }
-          m.text += d.content;
-          recordStreamTokens(d.content);
-          schedule();
-        }
+        processSseLine(line);
       }
     }
   } catch (e) {
@@ -1887,63 +2071,63 @@ async function generateReply(c, retried = false) {
       m.error = e.status === 401 ? "API key required — set it in Settings > Interface & Data." : e.message || String(e);
       if (e.status === 401) promptForApiKey();
     }
-  }
+  } finally {
+    if (thinkTick) clearInterval(thinkTick);
+    if (frame) cancelAnimationFrame(frame);
+    if (fallback) clearTimeout(fallback);
+    if (timer) clearTimeout(timer);
 
-  clearInterval(thinkTick);
-  if (frame) cancelAnimationFrame(frame);
-  if (fallback) clearTimeout(fallback);
-  if (timer) clearTimeout(timer);
+    if (m._thinkStart && m.thinkSecs == null) {
+      m.thinkSecs = (performance.now() - m._thinkStart) / 1000;
+    }
+    delete m._thinkStart;
+    for (const t of m.tools || []) {
+      if (t.state === "writing") t.state = "done";
+    }
 
-  if (m._thinkStart && m.thinkSecs == null) {
-    m.thinkSecs = (performance.now() - m._thinkStart) / 1000;
-  }
-  delete m._thinkStart;
-  for (const t of m.tools || []) {
-    if (t.state === "writing") t.state = "done";
-  }
+    const parts = [];
+    const n = usage ? usage.completion_tokens : timings ? timings.predicted_n : streamTokenEst || null;
+    if (n) parts.push(`${fmt(n)} tokens`);
 
-  const parts = [];
-  const n = usage ? usage.completion_tokens : timings ? timings.predicted_n : streamTokenEst || null;
-  if (n) parts.push(`${fmt(n)} tokens`);
+    let finalTokS = null;
+    if (timings && timings.predicted_per_second > 0) {
+      finalTokS = timings.predicted_per_second;
+    } else if (timings && timings.predicted_ms > 0 && timings.predicted_n > 1) {
+      finalTokS = timings.predicted_n / (timings.predicted_ms / 1000);
+    } else if (n && firstAt) {
+      const s = (performance.now() - firstAt) / 1000;
+      if (s > 0.25) finalTokS = n / s;
+    }
+    if (finalTokS != null) {
+      parts.push(`${fmt(finalTokS, 1)} tok/s`);
+      c.lastTokS = finalTokS;
+      lastDecodeTokS = finalTokS;
+    }
+    liveDecodeTokS = null;
+    liveGenTokens = 0;
 
-  let finalTokS = null;
-  if (timings && timings.predicted_per_second > 0) {
-    finalTokS = timings.predicted_per_second;
-  } else if (timings && timings.predicted_ms > 0 && timings.predicted_n > 1) {
-    finalTokS = timings.predicted_n / (timings.predicted_ms / 1000);
-  } else if (n && firstAt) {
-    const s = (performance.now() - firstAt) / 1000;
-    if (s > 0.25) finalTokS = n / s;
-  }
-  if (finalTokS != null) {
-    parts.push(`${fmt(finalTokS, 1)} tok/s`);
-    c.lastTokS = finalTokS;
-    lastDecodeTokS = finalTokS;
-  }
-  liveDecodeTokS = null;
-  liveGenTokens = 0;
+    if (timings && timings.prompt_n > 0 && timings.prompt_ms > 0) {
+      parts.push(`read ${fmt(timings.prompt_n)} in ${fmt(timings.prompt_ms / 1000, 1)} s`);
+    }
+    if (m.stopped) parts.push("stopped");
+    m.meta = parts.join(" · ");
+    if (usage && usage.prompt_tokens) {
+      c.ctx = { tokens: usage.prompt_tokens + (usage.completion_tokens || 0) };
+    }
 
-  if (timings && timings.prompt_n > 0 && timings.prompt_ms > 0) {
-    parts.push(`read ${fmt(timings.prompt_n)} in ${fmt(timings.prompt_ms / 1000, 1)} s`);
-  }
-  if (m.stopped) parts.push("stopped");
-  m.meta = parts.join(" · ");
-  if (usage && usage.prompt_tokens) {
-    c.ctx = { tokens: usage.prompt_tokens + (usage.completion_tokens || 0) };
-  }
+    busy = null;
+    c.updated = Date.now();
+    persist(c);
 
-  busy = null;
-  c.updated = Date.now();
-  persist(c);
-
-  const el = elNow();
-  if (el) {
-    updateAssistant(el, m, false);
-    scrollDown();
+    const el = elNow();
+    if (el) {
+      updateAssistant(el, m, false);
+      scrollDown();
+    }
+    setBusyUi();
+    renderSidebar();
+    renderDockStats();
   }
-  setBusyUi();
-  renderSidebar();
-  renderDockStats();
 
   // Auto-compact once if context overflowed
   if (

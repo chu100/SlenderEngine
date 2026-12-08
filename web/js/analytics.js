@@ -1,9 +1,9 @@
-// web/js/analytics.js - Analytics tab: decode & prefill dials, active/recent requests, hardware & disks.
-// Polls GET /v1/live every 1.5s ONLY while Analytics tab is open and page is visible.
+// web/js/analytics.js - Analytics tab: decode & prefill dials, active/recent requests, parking, hardware & disks.
+// Adaptive polling on GET /v1/live (350ms active, 1200ms idle) ONLY while Analytics tab is open and visible.
 // Explicit auth via api.js, visible cancel error feedback, and stale hardware card cleanup.
-import { fetchLive, cancelRequest } from "./api.js";
+import { fetchLive, cancelRequest, clearPark } from "./api.js";
 import { icon } from "./icons.js";
-import { $, esc, fmt, toast } from "./utils.js";
+import { $, esc, fmt, fmtBytes, toast } from "./utils.js";
 
 const gib = (b) => b / 1073741824;
 
@@ -48,7 +48,10 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
   let timer = 0;
   let inflight = false;
   let failures = 0;
+  let lastActive = false;
   let reqStamp = "";
+  let parkStamp = "";
+  let parkClearing = false;
   let ink = null;
   const sparkState = new WeakMap();
   const hwCards = new Map();
@@ -60,10 +63,12 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
     let arr = localHist.get(key);
     if (!arr) {
       arr = [];
+      arr._seq = 0;
       localHist.set(key, arr);
     }
     arr.push(Number(val));
     if (arr.length > 60) arr.shift();
+    arr._seq = (arr._seq || 0) + 1;
     return arr;
   }
 
@@ -76,8 +81,14 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
     const active = rawActive.map((a) => {
       const generated = a.generated ?? a.produced ?? 0;
       const elapsed_s = a.elapsed_s ?? (a.elapsed_ms != null ? a.elapsed_ms / 1000 : null);
-      const tok_s = a.tok_s ?? (generated > 0 && elapsed_s > 0.25 ? generated / elapsed_s : raw.tok_per_s || 0);
-      return { ...a, generated, elapsed_s, tok_s };
+      const phase = a.phase || a.state || (generated > 0 ? "generating" : "reading");
+      const tok_s = a.tok_s != null ? a.tok_s : a.tok_s_mean ?? 0;
+      const tok_s_mean = a.tok_s_mean ?? tok_s;
+      const reused = a.reused ?? a.cached_tokens ?? 0;
+      const prompt_total = a.prompt_total ?? a.prompt_tokens ?? null;
+      const prompt_read = a.prompt_read ?? null;
+      const prefill_tok_s = a.prefill_tok_s ?? 0;
+      return { ...a, phase, generated, elapsed_s, tok_s, tok_s_mean, reused, prompt_total, prompt_read, prefill_tok_s };
     });
 
     const rawReqs = Array.isArray(raw.requests)
@@ -88,25 +99,70 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
     const requests = rawReqs.map((r) => {
       const output_tokens = r.output_tokens ?? r.completion_tokens ?? 0;
       const reused = r.reused ?? r.cached_tokens ?? 0;
-      const duration_s = r.duration_s ?? (r.elapsed_ms != null ? r.elapsed_ms / 1000 : null);
+      const prompt_fresh =
+        r.prompt_fresh ?? r.prompt_eval_tokens ?? Math.max(0, (r.prompt_tokens || 0) - reused);
+      const prompt_ms = r.prompt_ms ?? null;
+      const decode_ms = r.decode_ms ?? r.predicted_ms ?? null;
+      const duration_s =
+        r.duration_s ??
+        (r.elapsed_ms != null
+          ? r.elapsed_ms / 1000
+          : prompt_ms != null || decode_ms != null
+          ? ((prompt_ms || 0) + (decode_ms || 0)) / 1000
+          : null);
+      // Use true decode_tok_s or output_tokens / decode_ms; never divide by prefill+park elapsed_ms!
       const decode_tok_s =
-        r.decode_tok_s ?? (output_tokens > 0 && duration_s > 0.1 ? output_tokens / duration_s : 0);
+        r.decode_tok_s != null && r.decode_tok_s > 0
+          ? r.decode_tok_s
+          : decode_ms > 0 && output_tokens > 0
+          ? output_tokens / (decode_ms / 1000)
+          : 0;
+      const prefill_tok_s =
+        r.prefill_tok_s != null && r.prefill_tok_s > 0
+          ? r.prefill_tok_s
+          : prompt_ms > 0 && prompt_fresh > 0
+          ? prompt_fresh / (prompt_ms / 1000)
+          : 0;
       return {
         ...r,
         time: r.time ?? r.ts,
         finish: r.finish ?? r.finish_reason ?? "done",
         output_tokens,
         reused,
+        prompt_fresh,
+        prompt_ms,
+        decode_ms,
         duration_s,
+        prefill_tok_s,
         decode_tok_s,
       };
     });
 
-    const live = raw.live
-      ? { ...raw.live }
+    const rawLive = raw.live && typeof raw.live === "object" ? raw.live : null;
+    const live = rawLive
+      ? {
+          ...rawLive,
+          state:
+            rawLive.state ||
+            (active.length ? (active[0].phase === "reading" ? "reading" : "generating") : "idle"),
+          tok_s: rawLive.tok_s ?? 0,
+          tok_s_mean: rawLive.tok_s_mean ?? rawLive.tok_s ?? 0,
+          generated:
+            rawLive.generated != null
+              ? rawLive.generated
+              : active.length
+              ? active.reduce((s, a) => s + (a.generated || 0), 0)
+              : null,
+          elapsed_s: rawLive.elapsed_s != null ? rawLive.elapsed_s : active.length ? active[0].elapsed_s : null,
+          prompt_tokens:
+            rawLive.prompt_tokens ?? rawLive.prompt_total ?? (active.length ? active[0].prompt_tokens : null),
+          reused: rawLive.reused ?? (active.length ? active[0].reused : 0),
+        }
       : {
           state: active.length
-            ? "generating"
+            ? active[0].phase === "reading"
+              ? "reading"
+              : "generating"
             : raw.state === "ready"
             ? "idle"
             : raw.state || "idle",
@@ -114,28 +170,62 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
           tok_s_mean: raw.tok_per_s || 0,
           generated: active.reduce((s, a) => s + (a.generated || 0), 0),
           elapsed_s: active.length ? active[0].elapsed_s : null,
+          reused: active.length ? active[0].reused : 0,
         };
 
     const rawTotals = raw.totals || {};
+    const totalReused = rawTotals.reused ?? rawTotals.cached_tokens ?? 0;
     const totals = {
       ...rawTotals,
       output_tokens: rawTotals.output_tokens ?? rawTotals.completion_tokens ?? 0,
-      reused: rawTotals.reused ?? rawTotals.cached_tokens ?? 0,
+      reused: totalReused,
+      prompt_eval_tokens:
+        rawTotals.prompt_eval_tokens != null
+          ? rawTotals.prompt_eval_tokens
+          : Math.max(0, (rawTotals.prompt_tokens || 0) - totalReused),
+      prompt_ms: rawTotals.prompt_ms ?? 0,
+      decode_ms: rawTotals.decode_ms ?? 0,
     };
 
-    let last = raw.last || {};
-    if (!last.predicted_per_second && !last.predicted_ms && requests.length) {
-      const latest = requests[0];
-      if (latest.decode_tok_s > 0) {
-        last = {
-          at: latest.time,
-          predicted_per_second: latest.decode_tok_s,
-          predicted_n: latest.output_tokens,
-          prompt_n: Math.max(0, (latest.prompt_tokens || 0) - (latest.reused || 0)),
-          cache_n: latest.reused || 0,
-        };
-      }
-    }
+    const rawLast = raw.last && typeof raw.last === "object" ? raw.last : {};
+    const latest = requests.length ? requests[0] : null;
+    const lastCached = rawLast.cache_n ?? rawLast.cached_tokens ?? (latest ? latest.reused : 0) ?? 0;
+    const lastPromptTotal = rawLast.prompt_tokens ?? (latest ? latest.prompt_tokens : 0) ?? 0;
+    const lastPromptFresh =
+      rawLast.prompt_n ??
+      rawLast.prompt_eval_tokens ??
+      Math.max(0, lastPromptTotal - lastCached);
+    const lastOut = rawLast.predicted_n ?? rawLast.output_tokens ?? (latest ? latest.output_tokens : 0) ?? 0;
+    const lastDecodeMs = rawLast.predicted_ms ?? rawLast.decode_ms ?? (latest ? latest.decode_ms : 0) ?? 0;
+    const lastPromptMs = rawLast.prompt_ms ?? (latest ? latest.prompt_ms : 0) ?? 0;
+    const lastPredPerSec =
+      rawLast.predicted_per_second > 0
+        ? rawLast.predicted_per_second
+        : lastDecodeMs > 0 && lastOut > 0
+        ? lastOut / (lastDecodeMs / 1000)
+        : latest && latest.decode_tok_s > 0
+        ? latest.decode_tok_s
+        : 0;
+    const lastPromptPerSec =
+      rawLast.prompt_per_second > 0
+        ? rawLast.prompt_per_second
+        : lastPromptMs > 0 && lastPromptFresh > 0
+        ? lastPromptFresh / (lastPromptMs / 1000)
+        : latest && latest.prefill_tok_s > 0
+        ? latest.prefill_tok_s
+        : 0;
+    const last = {
+      ...rawLast,
+      at: rawLast.at ?? (latest ? latest.time : null),
+      prompt_ms: lastPromptMs,
+      decode_ms: lastDecodeMs,
+      predicted_ms: lastDecodeMs,
+      prompt_n: lastPromptFresh,
+      predicted_n: lastOut,
+      cache_n: lastCached,
+      prompt_per_second: lastPromptPerSec,
+      predicted_per_second: lastPredPerSec,
+    };
 
     const rawHw = raw.hardware || {};
     const rawGpus = Array.isArray(rawHw.gpus) ? rawHw.gpus : [];
@@ -168,7 +258,8 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
     const hist = raw.history
       ? raw.history
       : {
-          tok_s: pushHist("tok_s", live.tok_s || 0),
+          tok_s: pushHist("tok_s", live.state === "generating" ? live.tok_s || 0 : 0),
+          prefill_tok_s_mean: pushHist("prefill_tok_s_mean", live.prefill_tok_s_mean || 0),
           cpu: pushHist("cpu", hw.cpu),
           ram_used: pushHist("ram_used", hw.ram_used),
           gpu_util: pushHist("gpu_util", hw.gpu_util),
@@ -190,6 +281,7 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
       requests,
       totals,
       last,
+      park: raw.park || null,
       hardware: hw,
       static: st,
       history: hist,
@@ -211,13 +303,17 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
   function drawSpark(cv, values, max) {
     if (!cv) return;
     const pts = (values || []).filter((v) => v != null && Number.isFinite(+v));
-    const stamp = pts.length + ":" + pts.slice(-4).join(",") + ":" + (max || 0);
+    if (values && values._seq != null) pts._seq = values._seq;
+    const stamp =
+      pts._seq != null
+        ? `seq:${pts._seq}:${max || 0}`
+        : `${pts.length}:${pts.join(",")}:${max || 0}`;
     if (sparkState.get(cv) === stamp) return;
-    sparkState.set(cv, stamp);
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = cv.clientWidth;
     const h = cv.clientHeight;
     if (!w || !h) return;
+    sparkState.set(cv, stamp);
     if (cv.width !== Math.round(w * dpr)) {
       cv.width = Math.round(w * dpr);
       cv.height = Math.round(h * dpr);
@@ -360,6 +456,87 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
   const stopBtn = $("an-stop");
   if (stopBtn) stopBtn.addEventListener("click", () => handleCancel(null, stopBtn));
 
+  const parkClearBtn = $("an-park-clear");
+  if (parkClearBtn) {
+    parkClearBtn.addEventListener("click", async () => {
+      if (parkClearing) return;
+      parkClearing = true;
+      parkClearBtn.disabled = true;
+      try {
+        await clearPark();
+        toast("SSD park cleared");
+        if (open && !document.hidden) poll();
+      } catch (err) {
+        toast("Could not clear SSD park", err.message || String(err), { kind: "error", ms: 6000 });
+        if (err.status === 401) onAuthRequired();
+      } finally {
+        parkClearing = false;
+        parkClearBtn.disabled = false;
+      }
+    });
+  }
+
+  function renderPark(park) {
+    const head = $("an-park-head");
+    const box = $("an-park");
+    const btn = $("an-park-clear");
+    if (!head || !box) return;
+    if (!park || typeof park !== "object") {
+      head.hidden = true;
+      box.hidden = true;
+      return;
+    }
+    head.hidden = false;
+    box.hidden = false;
+    if (btn) {
+      btn.hidden = !park.ssd_enabled;
+      btn.disabled = parkClearing;
+    }
+    const stamp = JSON.stringify(park);
+    if (stamp === parkStamp) return;
+    parkStamp = stamp;
+
+    const mode = String(park.mode || (park.ssd_enabled ? "ssd" : "ram")).toUpperCase();
+    const count = park.count != null ? fmt(park.count) : "0";
+    const used = park.used_bytes != null ? Number(park.used_bytes) : 0;
+    const max = park.max_bytes != null ? Number(park.max_bytes) : 0;
+    const pct = max > 0 ? Math.min(100, Math.max(0, (used / max) * 100)) : 0;
+    const barCls = pct >= 95 ? "is-full" : pct >= 85 ? "is-warn" : "";
+    const storageHtml = park.ssd_enabled
+      ? `${esc(fmtBytes(used))}${max > 0 ? ` / ${esc(fmtBytes(max))}` : ""}` +
+        (max > 0
+          ? `<div class="an-park__bar"><div class="an-park__fill ${barCls}" style="width:${pct.toFixed(1)}%"></div></div>`
+          : "")
+      : mode === "OFF"
+      ? "Disabled"
+      : "RAM only";
+    const hits = fmt(park.hits || 0);
+    const saves = fmt(park.saves || 0);
+    const restores = fmt(park.restores || 0);
+
+    const metaParts = [];
+    if (park.dir) metaParts.push(park.dir);
+    if (park.min_tokens != null) metaParts.push(`min ${fmt(park.min_tokens)} tok`);
+    if (park.save_stride != null) {
+      metaParts.push(
+        park.save_stride === 0 ? "stride off (evict/shutdown)" : `stride ${fmt(park.save_stride)} tok`
+      );
+    }
+
+    box.innerHTML =
+      `<div class="an-park__grid">` +
+      `<div class="an-park__stat"><span class="an-park__label">Mode</span><span class="an-park__val"><span class="badge ${
+        mode === "OFF" ? "" : "badge--accent"
+      }">${esc(mode)}</span></span></div>` +
+      `<div class="an-park__stat"><span class="an-park__label">Parked</span><span class="an-park__val">${esc(count)}</span></div>` +
+      `<div class="an-park__stat"><span class="an-park__label">SSD Usage</span><span class="an-park__val">${storageHtml}</span></div>` +
+      `<div class="an-park__stat"><span class="an-park__label">Hits / Saves / Restores</span><span class="an-park__val">${esc(
+        `${hits} / ${saves} / ${restores}`
+      )}</span></div>` +
+      `</div>` +
+      (metaParts.length ? `<div class="an-park__meta" title="${esc(metaParts.join(" · "))}">${esc(metaParts.join(" · "))}</div>` : "");
+  }
+
   function renderRequests(active, requests, now) {
     const box = $("an-reqs");
     const meta = $("an-req-meta");
@@ -387,11 +564,19 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
     const rows = [];
     for (const a of aList) {
       const phase = a.phase || (a.state === "reading" ? "reading" : "generating");
-      const pt = a.prompt_tokens != null ? fmt(a.prompt_tokens) : "–";
+      const pt =
+        phase === "reading" && a.prompt_total > 0 && a.prompt_read != null
+          ? `${fmt(a.prompt_read)} / ${fmt(a.prompt_total)}`
+          : a.prompt_tokens != null
+          ? fmt(a.prompt_tokens)
+          : a.prompt_total != null
+          ? fmt(a.prompt_total)
+          : "–";
       const cacheNote = a.reused > 0 ? `<span class="an-reqs__sub">${fmt(a.reused)} cached</span>` : "";
       const outTxt = a.max_tokens ? `${fmt(a.generated || 0)} / ${fmt(a.max_tokens)}` : fmt(a.generated || 0);
-      const pfTxt = a.prefill_tok_s > 0 ? `${fmt(a.prefill_tok_s)} tok/s` : a.state === "reading" ? "reading…" : "–";
-      const decTxt = a.tok_s > 0 ? `${fmt(a.tok_s, 1)} tok/s` : "–";
+      const pfTxt = a.prefill_tok_s > 0 ? `${fmt(a.prefill_tok_s)} tok/s` : phase === "reading" ? "reading…" : "–";
+      const decRate = a.tok_s > 0 ? a.tok_s : a.tok_s_mean > 0 ? a.tok_s_mean : 0;
+      const decTxt = decRate > 0 ? `${fmt(decRate, 1)} tok/s` : "–";
       const durTxt = a.elapsed_s != null ? `${fmt(a.elapsed_s, 1)}s` : "–";
       const idAttr = a.id ? ` data-cancel-id="${esc(a.id)}"` : "";
       rows.push(`<tr class="is-active">
@@ -447,6 +632,7 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
     const requests = Array.isArray(d.requests) ? d.requests : [];
     const now = d.time || Date.now() / 1000;
     const state = live.state || "idle";
+    lastActive = state === "generating" || state === "reading" || active.length > 0;
 
     const names = { idle: "Idle", reading: "Reading prompt", generating: "Generating", unloaded: "Unloaded", loading: "Loading engine" };
     let stateText = names[state] || state;
@@ -495,12 +681,19 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
     const lastDecode =
       last.predicted_per_second > 0
         ? last.predicted_per_second
-        : last.predicted_ms > 0 && last.predicted_n > 1
+        : last.predicted_ms > 0 && last.predicted_n > 0
         ? last.predicted_n / (last.predicted_ms / 1000)
         : null;
     const avgDecode = t.decode_ms > 0 && t.output_tokens > 0 ? t.output_tokens / (t.decode_ms / 1000) : null;
     const histDec = (hist.tok_s || []).filter((v) => typeof v === "number" && v > 0);
-    const liveDec = state === "generating" && live.tok_s > 0 ? live.tok_s : 0;
+    const liveDec =
+      state === "generating"
+        ? live.tok_s > 0
+          ? live.tok_s
+          : live.tok_s_mean > 0
+          ? live.tok_s_mean
+          : 0
+        : 0;
     const maxDecode = niceMax(Math.max(liveDec, lastDecode || 0, ...histDec), 30);
     const footD = [
       ["Last answer", lastDecode ? `${fmt(lastDecode, 1)} tok/s` : "–"],
@@ -531,7 +724,8 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
         : null;
     const livePrefill =
       typeof live.prefill_tok_s_mean === "number" && live.prefill_tok_s_mean > 0 ? live.prefill_tok_s_mean : null;
-    const freshTotal = Math.max(0, (t.prompt_tokens || 0) - (t.reused || 0));
+    const freshTotal =
+      t.prompt_eval_tokens != null ? t.prompt_eval_tokens : Math.max(0, (t.prompt_tokens || 0) - (t.reused || 0));
     const avgPrefill = t.prompt_ms > 0 && freshTotal > 0 ? freshTotal / (t.prompt_ms / 1000) : null;
     const histPf = (hist.prefill_tok_s_mean || []).filter((v) => typeof v === "number" && v > 0);
     const maxPrefill = niceMax(Math.max(livePrefill || 0, lastPrefill || 0, ...histPf), 500);
@@ -586,6 +780,7 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
     drawSpark($("g-prefill-spark"), hist.prefill_tok_s_mean, maxPrefill);
 
     renderRequests(active, requests, now);
+    renderPark(d.park);
 
     // Hardware cards (with stale card pruning when device inventory changes!)
     const box = $("an-cards");
@@ -760,6 +955,7 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
         failures = 0;
       } catch (err) {
         failures++;
+        lastActive = false;
         const dot = $("an-state").querySelector(".dot");
         if (err.status === 401) {
           setText($("an-state-text"), "API key required");
@@ -775,8 +971,9 @@ export function createAnalytics({ onAuthRequired = () => {} } = {}) {
       }
       inflight = false;
     }
-    // 1.5s when healthy, 4s backoff after consecutive failures
-    if (open && !document.hidden) timer = setTimeout(poll, failures > 2 ? 4000 : 1500);
+    // Adaptive polling: 350ms when reading/generating or active requests exist, 1200ms when idle, 4s on failures
+    const delay = failures > 2 ? 4000 : lastActive ? 350 : 1200;
+    if (open && !document.hidden) timer = setTimeout(poll, delay);
   }
 
   function start() {

@@ -30,6 +30,7 @@ export function createModelManager({
   let filterText = "";
   let editingPresetId = null; // null = hidden, "__new__" = create, or preset id
   let discoverBusy = false;
+  let presetsBusy = false;
   let actionBusy = false;
   let stderrExpanded = false;
 
@@ -37,9 +38,23 @@ export function createModelManager({
   function renderLoadingState(st) {
     const isLoading = st.state === "loading" || st.state === "unloading";
     const banner = $("load-banner");
-    const prog = st.load_progress || {};
+    const rawProg = st.load_progress;
+    const prog =
+      typeof rawProg === "number" && Number.isFinite(rawProg)
+        ? { percent: rawProg <= 1 ? rawProg * 100 : rawProg, lines: [] }
+        : rawProg && typeof rawProg === "object"
+        ? rawProg
+        : {};
     const phase = prog.phase || (st.state === "unloading" ? "Unloading engine…" : "Loading model…");
-    const pct = typeof prog.percent === "number" && Number.isFinite(prog.percent) ? Math.max(0, Math.min(100, prog.percent)) : null;
+    const rawPct =
+      typeof prog.percent === "number" && Number.isFinite(prog.percent)
+        ? prog.percent
+        : typeof prog.progress === "number" && Number.isFinite(prog.progress)
+        ? prog.progress <= 1
+          ? prog.progress * 100
+          : prog.progress
+        : null;
+    const pct = rawPct != null ? Math.max(0, Math.min(100, rawPct)) : null;
     const lines = Array.isArray(prog.lines) ? prog.lines : [];
 
     if (banner) {
@@ -190,10 +205,13 @@ export function createModelManager({
     }
 
     const canSwitch = !st.capabilities || st.capabilities.model_switch !== false;
+    const hasModel = !!(st.launch_config && st.launch_config.model);
     const unloadBtn = $("mm-unload-btn");
     const restartBtn = $("mm-restart-btn");
     if (unloadBtn) unloadBtn.disabled = actionBusy || !canSwitch || state === "unloaded" || state === "unloading";
-    if (restartBtn) restartBtn.disabled = actionBusy || !canSwitch || state === "loading" || state === "unloading";
+    if (restartBtn) {
+      restartBtn.disabled = actionBusy || !canSwitch || !hasModel || state === "loading" || state === "unloading";
+    }
 
     renderLoadingState(st);
   }
@@ -330,6 +348,7 @@ export function createModelManager({
   }
 
   async function refreshModels() {
+    if (discoverBusy) return;
     discoverBusy = true;
     const btn = $("mm-discover-btn");
     if (btn) btn.disabled = true;
@@ -353,31 +372,84 @@ export function createModelManager({
     const dm = resolveDiscoveredMeta(m);
     const st = getStatus();
     const baseCfg = st.launch_config || {};
+    const pk = st.park && typeof st.park === "object" ? st.park : null;
     const payload = {
       model: m.path,
       mmproj: dm.mmproj || null,
       no_mmproj: !dm.mmproj,
-      max_context: baseCfg.max_context || dm.nativeCtx || 32768,
-      kv: baseCfg.kv || "fp16",
       tp: parseTp(baseCfg.tp),
     };
+    if (baseCfg.max_context != null && Number(baseCfg.max_context) > 0) {
+      payload.max_context = Number(baseCfg.max_context);
+    }
+    if (baseCfg.kv != null && String(baseCfg.kv).trim() !== "") {
+      payload.kv = String(baseCfg.kv).trim();
+    }
     if (dm.pack) payload.pack = dm.pack;
     if (dm.ple) payload.ple = dm.ple;
     if (dm.draft) payload.draft = dm.draft;
     if (dm.loras.length === 1) payload.lora = dm.loras[0];
     else if (dm.loras.length > 1) payload.lora = dm.loras;
-    if (baseCfg.tp_weights != null && String(baseCfg.tp_weights).trim() !== "") {
-      payload.tp_weights = baseCfg.tp_weights;
+
+    // Preserve engine, hardware, cache, and parking flags across model switches
+    for (const k of [
+      "tp_weights",
+      "gpu",
+      "ple_io",
+      "batch",
+      "batch_mtp",
+      "kv_resident",
+      "inkling_kv",
+      "resident_experts",
+      "ram_keep_gib",
+      "expert_cache",
+      "expert_profile",
+      "conversation_cache_mib",
+      "conversation_cache_slots",
+      "prompt_cache",
+      "park",
+      "park_dir",
+      "park_max_gb",
+      "park_min_tokens",
+      "park_save_stride",
+    ]) {
+      const v = baseCfg[k];
+      if (v !== undefined && v !== null && String(v).trim() !== "") {
+        payload[k] = v;
+      }
     }
-    if (baseCfg.gpu != null && String(baseCfg.gpu).trim() !== "") {
-      payload.gpu = baseCfg.gpu;
+    // Fallback to live status.park if launch_config didn't carry CLI --park* flags
+    if (pk) {
+      if (payload.park === undefined && pk.mode != null && String(pk.mode).trim() !== "") {
+        payload.park = pk.mode;
+      }
+      if (payload.park_dir === undefined && pk.dir != null && String(pk.dir).trim() !== "") {
+        payload.park_dir = pk.dir;
+      }
+      if (
+        payload.park_max_gb === undefined &&
+        pk.max_bytes != null &&
+        Number.isFinite(Number(pk.max_bytes)) &&
+        (pk.ssd_enabled || Number(pk.max_bytes) > 0)
+      ) {
+        payload.park_max_gb = Math.round((Number(pk.max_bytes) / 1073741824) * 100) / 100;
+      }
+      if (payload.park_min_tokens === undefined && pk.min_tokens != null && Number.isFinite(Number(pk.min_tokens))) {
+        payload.park_min_tokens = Number(pk.min_tokens);
+      }
+      if (payload.park_save_stride === undefined && pk.save_stride != null && Number.isFinite(Number(pk.save_stride))) {
+        payload.park_save_stride = Number(pk.save_stride);
+      }
     }
+
+    toast("Loading model…", m.name || basename(m.path));
+    onStatusChanged(true);
     try {
       await loadEngine(payload);
-      toast("Loading model", m.name || basename(m.path));
       onStatusChanged(true);
     } catch (err) {
       toast("Failed to load model", err.message || String(err), { kind: "error", ms: 7000 });
+      onStatusChanged(true);
     } finally {
       actionBusy = false;
       renderModelsList();
@@ -395,6 +467,8 @@ export function createModelManager({
     const ctxVal = parseInt($("mm-manual-ctx").value, 10);
     actionBusy = true;
     $("mm-manual-load").disabled = true;
+    toast("Loading model…", basename(path));
+    onStatusChanged(true);
     try {
       const payload = {
         model: path,
@@ -402,10 +476,10 @@ export function createModelManager({
         ...(ctxVal > 0 ? { max_context: ctxVal } : {}),
       };
       await loadEngine(payload);
-      toast("Loading model", basename(path));
       onStatusChanged(true);
     } catch (err) {
       toast("Failed to load model", err.message || String(err), { kind: "error", ms: 7000 });
+      onStatusChanged(true);
     } finally {
       actionBusy = false;
       $("mm-manual-load").disabled = false;
@@ -483,7 +557,19 @@ export function createModelManager({
     $("mm-pf-desc").value = preset ? preset.description || "" : "";
     $("mm-pf-model").value = engine.model || "";
     $("mm-pf-ctx").value = engine.max_context || "";
-    $("mm-pf-kv").value = engine.kv || "fp16";
+    const kvSelect = $("mm-pf-kv");
+    const kvVal = engine.kv == null ? "" : String(engine.kv).trim();
+    for (const opt of [...kvSelect.querySelectorAll('option[data-dynamic="1"]')]) {
+      if (opt.value !== kvVal) opt.remove();
+    }
+    if (kvVal && ![...kvSelect.options].some((o) => o.value === kvVal)) {
+      const opt = document.createElement("option");
+      opt.value = kvVal;
+      opt.textContent = kvVal;
+      opt.dataset.dynamic = "1";
+      kvSelect.append(opt);
+    }
+    kvSelect.value = kvVal;
     $("mm-pf-tp").value = String(parseTp(engine.tp));
     $("mm-pf-spec").value = Number(engine.spec) > 0 ? Math.trunc(Number(engine.spec)) : 0;
     $("mm-pf-mmproj").value = engine.mmproj || "";
@@ -509,11 +595,14 @@ export function createModelManager({
     }
     const baseEngine = { ...(formBox._extraEngine || {}) };
     const specVal = Number($("mm-pf-spec").value);
+    const rawCtx = ($("mm-pf-ctx").value || "").trim();
+    const parsedCtx = rawCtx ? parseInt(rawCtx, 10) : null;
+    const kvVal = ($("mm-pf-kv").value || "").trim();
     const engine = {
       ...baseEngine,
       model: ($("mm-pf-model").value || "").trim(),
-      max_context: parseInt($("mm-pf-ctx").value, 10) || baseEngine.max_context || 32768,
-      kv: $("mm-pf-kv").value || "fp16",
+      max_context: Number.isFinite(parsedCtx) && parsedCtx > 0 ? parsedCtx : null,
+      kv: kvVal || null,
       tp: parseTp($("mm-pf-tp").value),
       spec: specVal > 0 ? Math.trunc(specVal) : null,
       mmproj: ($("mm-pf-mmproj").value || "").trim(),
@@ -542,12 +631,16 @@ export function createModelManager({
   }
 
   async function refreshPresets() {
+    if (presetsBusy) return;
+    presetsBusy = true;
     try {
       const res = await listPresets();
       presets = Array.isArray(res.presets) ? res.presets : Array.isArray(res) ? res : [];
       if (res.active_preset !== undefined) activePresetId = res.active_preset;
     } catch (_) {
       // Server may not support presets yet; keep current list cleanly
+    } finally {
+      presetsBusy = false;
     }
     renderPresetsList();
     renderActiveCard(getStatus());
@@ -558,14 +651,16 @@ export function createModelManager({
     const p = presets.find((x) => x.id === id);
     actionBusy = true;
     renderPresetsList();
+    toast("Loading model…", p ? `Activating preset: ${p.name}` : id);
+    onStatusChanged(true);
     try {
       await activatePreset(id);
       activePresetId = id;
       if (p) onApplyPresetToLocal(p);
-      toast("Activating preset", p ? p.name : id);
       onStatusChanged(true);
     } catch (err) {
       toast("Could not activate preset", err.message || String(err), { kind: "error", ms: 7000 });
+      onStatusChanged(true);
     } finally {
       actionBusy = false;
       renderPresetsList();
@@ -624,21 +719,23 @@ export function createModelManager({
   }
 
   // ---------------------------------------------------------------- modal tabs & actions
-  function showModalTab(tab) {
+  function showModalTab(tab, { fetch = true } = {}) {
     activeTab = tab;
     for (const b of modal.querySelectorAll(".mm-tab")) {
       b.setAttribute("aria-selected", String(b.dataset.mmTab === tab));
     }
     $("mm-pane-models").hidden = tab !== "models";
     $("mm-pane-presets").hidden = tab !== "presets";
-    if (tab === "models" && !discovered.length) refreshModels();
-    if (tab === "presets") refreshPresets();
+    if (fetch) {
+      if (tab === "models" && !discovered.length) refreshModels();
+      if (tab === "presets") refreshPresets();
+    }
   }
 
   function open(tab = "models") {
     renderActiveCard(getStatus());
     $("mm-dir-input").value = discoverDir;
-    showModalTab(tab);
+    showModalTab(tab, { fetch: false });
     if (!modal.open) modal.showModal();
     refreshPresets();
     if (tab === "models") refreshModels();
@@ -646,8 +743,13 @@ export function createModelManager({
 
   // Bind UI events
   $("mm-close").onclick = () => modal.close();
+  let modalMouseDownOnBackdrop = false;
+  modal.addEventListener("mousedown", (e) => {
+    modalMouseDownOnBackdrop = e.target === modal;
+  });
   modal.addEventListener("click", (e) => {
-    if (e.target === modal) modal.close();
+    if (e.target === modal && modalMouseDownOnBackdrop) modal.close();
+    modalMouseDownOnBackdrop = false;
   });
   for (const b of modal.querySelectorAll(".mm-tab")) {
     b.onclick = () => showModalTab(b.dataset.mmTab);
@@ -656,12 +758,15 @@ export function createModelManager({
     if (actionBusy) return;
     actionBusy = true;
     renderActiveCard(getStatus());
+    toast("Unloading engine…");
+    onStatusChanged(true);
     try {
       await unloadEngine();
       toast("Engine unloaded");
       onStatusChanged(true);
     } catch (err) {
       toast("Unload failed", err.message || String(err), { kind: "error" });
+      onStatusChanged(true);
     } finally {
       actionBusy = false;
       renderActiveCard(getStatus());
@@ -671,12 +776,14 @@ export function createModelManager({
     if (actionBusy) return;
     actionBusy = true;
     renderActiveCard(getStatus());
+    toast("Restarting engine…");
+    onStatusChanged(true);
     try {
       await restartEngine();
-      toast("Restarting engine…");
       onStatusChanged(true);
     } catch (err) {
       toast("Restart failed", err.message || String(err), { kind: "error" });
+      onStatusChanged(true);
     } finally {
       actionBusy = false;
       renderActiveCard(getStatus());
