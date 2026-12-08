@@ -866,6 +866,15 @@ int main(int argc, char** argv) {
                     continue;
             }
             if (!fused::native_supported((int) p.gu, (int) p.d, N, FF)) {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+                // Multi-arch HIP builds register hip_prefill_fused_iq_qwen4_q8 when gfx1151 is in CMAKE_HIP_ARCHITECTURES,
+                // but Q8_0 / Q8_0 at 2048x512 is only covered on a gfx1151 runtime device: skip cleanly elsewhere.
+                if (only && geom2048 && p.gu == GGML_TYPE_Q8_0 && p.d == GGML_TYPE_Q8_0) {
+                    std::printf("%s (2048x512): not set up on this HIP device (skipped)\n", p.name);
+                    ck(cudaStreamDestroy(s), "destroy");
+                    return 77;
+                }
+#endif
                 // the Q2_0 / Q2_0 pair is the Turing opt-in's (STRATA_PF_FUSED_SM75=1; the only pair set up there) or, on sm_80+,
                 // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)
                 const bool turing_pair = p.gu == GGML_TYPE_Q2_0 && p.d == GGML_TYPE_Q2_0;

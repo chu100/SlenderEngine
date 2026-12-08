@@ -731,9 +731,10 @@ constexpr int TK_T = STRATA_TK_T;
 constexpr int TK_PER = 33 * 1024 / TK_T;   // the same reach (4 * 1024 * 33 cells) at any block size
 #if defined(__HIPCC__)
 // AMD (RDNA, wave32): a 1,024-thread block may use 192 VGPRs per lane, so the keys of 66 blocks per thread fit - contexts
-// up to 4 * 1024 * 66 = 270,336 cells (the 262,144 --max-context) keep the register kernel. NVIDIA's 64 registers per
-// thread at 1,024 threads allow only TK_PER.
-constexpr int TK_PER_MAX = 66 * 1024 / TK_T;
+// up to 4 * 1024 * 66 = 270,336 cells (the 262,144 --max-context) keep the register kernel. When TK_T < 1024 (512 on
+// gfx1151), cap TK_PER_MAX at TK_PER (66) so block_topk_reg_kernel avoids a 132-VGPR blowup and falls back to the wide
+// kernel beyond 4 * 512 * 66 cells. NVIDIA's 64 registers per thread at 1,024 threads allow only TK_PER.
+constexpr int TK_PER_MAX = (TK_T == 1024) ? (66 * 1024 / TK_T) : TK_PER;
 #else
 constexpr int TK_PER_MAX = TK_PER;
 #endif
@@ -749,7 +750,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     if (lane == 31) s_warp[warp] = x;
     __syncthreads();
     if (warp == 0) {
-        int w = s_warp[lane];
+        int w = lane < TK_T / 32 ? s_warp[lane] : 0;
         int z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {

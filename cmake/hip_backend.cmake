@@ -105,8 +105,9 @@ endif()
 if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_WMMA_GFX11=1)
 endif()
-# gfx1151 (Strix Halo) rejects a 1,024-thread dispatch of the QSA top-k register kernel (158 VGPRs): 512 threads there
-if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx1151")
+# gfx1151 (Strix Halo) rejects a 1,024-thread dispatch of the QSA top-k register kernel (158 VGPRs): 512 threads for
+# single-arch gfx1151 builds only, so multi-arch RDNA2/3/4 + gfx1151 builds keep TK_T=1024 for RDNA2/3/4 cards.
+if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_TK_T=512)
 endif()
 target_link_libraries(strata_hip_runtime INTERFACE hip::host)

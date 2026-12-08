@@ -1,5 +1,6 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/core/emulate.hpp"
+#include "strata/platform/slender_env.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/fp8_block_gemm.hpp"
@@ -1187,11 +1188,11 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
 #ifdef STRATA_USE_HIP
-    // opt-in STRATA_PF_BF16_SMALL=1 (gfx11): the prompt's narrow BF16 products (router, gates: N 1..512) on the matrix
-    // cores, through the hyper-connection down kernel with no inject half.  The library kernels take about 1.2 ms each
-    // for these on a Strix Halo.  FP32 accumulation in another k order: rounding-level.
-    static const bool small_on = [] { const char* v = std::getenv("STRATA_PF_BF16_SMALL"); return v && v[0] == '1'; }();
-    if (small_on && !f16_io_ && !x_f16 && beta == 0.0f && ldy == N && N <= 512 &&
+    // opt-in STRATA_PF_BF16_SMALL=1 / SLENDER_PF_BF16_SMALL=1 (gfx11): the prompt's narrow BF16 products (router, gates:
+    // N 1..512, K >= 64) on the matrix cores, through the hyper-connection down kernel with no inject half.  The library
+    // kernels take about 1.2 ms each for these on a Strix Halo.  FP32 accumulation in another k order: rounding-level.
+    static const bool small_on = [] { const char* v = slender::env_get("PF_BF16_SMALL"); return v && v[0] == '1'; }();
+    if (small_on && !f16_io_ && !x_f16 && beta == 0.0f && ldy == N && N <= 512 && K >= 64 &&
         strata_pf_hcdown_bf16(X, ldx ? ldx : K, W, W, N, 0, Y, Y, T, K, stream_)) {
         return;
     }

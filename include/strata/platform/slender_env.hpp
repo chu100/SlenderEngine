@@ -148,6 +148,7 @@ inline constexpr EnvSpec kPublicEnvVars[] = {
     {"SLENDER_GDN_STATE",             "auto",   "memory",  true,  "GDN recurrent state storage dtype: f32, bf16, or auto (bf16 on sm_80+ <=13 GB or batch>=2)"},
     {"SLENDER_GDN_TC_NP",             "1",      "prefill", false, "Tensor-core GDN non-padded prefill kernel on sm_80+ CUDA (0 opts out)"},
     {"SLENDER_PF_WMMA",               "auto",   "prefill", true,  "Use FP16 tensor-core WMMA grouped expert tiles during prefill (auto ON for Volta sm_70 per device; 0 disables)"},
+    {"SLENDER_PF_BF16_SMALL",         "0",      "prefill", true,  "Opt-in gfx11 WMMA path for narrow BF16 prefill GEMMs (N<=512, K>=64; e.g. Strix Halo Qwen4)"},
     {"SLENDER_COALESCE_PREFILL",      "4",      "prefill", false, "Max concurrent text prompts coalesced via BCO/BCOK in one prefill pass when batch_slots > 1 (0/1 disables)"},
     {"SLENDER_NUMA_STAGE_ORDER",      "1",      "split",   false, "Order multi-GPU layer-split stages contiguously by NUMA socket to cap UPI crossings at 1 (0 opts out)"},
     {"SLENDER_HIER_NUMA",             "1",      "split",   false, "3-card NUMA-aware socket-local hierarchical all-reduce in strata-split when 2 cards share a socket (0 opts out)"},

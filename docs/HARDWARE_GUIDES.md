@@ -253,3 +253,38 @@ For deeper multi-GPU options (`--layer-split`, `--peer-device`, `--batch-groups`
 ## AMD Radeon (ROCm / HIP)
 
 For AMD RDNA2 (`gfx1030/1031/1032` incl. RX 6600), RDNA3 (`gfx1100/1101/1102`), RDNA4 (`gfx1200/1201`), Strix Halo (`gfx1151`), and Instinct MI50 (`gfx906`), build with `-DSTRATA_ENABLE_HIP=ON` (or `-DSTRATA_HIP_GFX906=ON` for MI50) and follow [AMD_HIP.md](AMD_HIP.md).
+
+### Strix Halo (`gfx1151`)
+
+On Ryzen AI Max+ "Strix Halo" APUs (Radeon 8060S, `gfx1151`, up to 124 GB UMA), build single-arch for `gfx1151` (which automatically sets `STRATA_TK_T=512` for QSA top-k while keeping multi-arch RDNA2/3/4 builds at `1024`):
+
+```bash
+cmake -S . -B build-hip-gfx1151 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1151
+cmake --build build-hip-gfx1151 --target strata -j
+```
+
+For **Qwen4-35B-A3B `Q8_0`** on Linux ROCm 7.14 (Radeon 8060S, 124 GB UMA), the opt-in WMMA prompt switches unlock a ~3.7× prefill speedup (verified in PR #7):
+
+| Mode | Environment switches | Prefill throughput |
+| --- | --- | ---: |
+| Default | *(none)* | 622–645 tok/s |
+| Opt-in WMMA prompt set + fused F16 `Q8_0` experts | `STRATA_IGPU_PROMPT_SET=1 STRATA_PF_FUSED=1 STRATA_PF_F16=1 STRATA_PF_HCDOWN=1` | 2,256–2,324 tok/s |
+| + Narrow BF16 WMMA GEMMs (`N<=512`, `K>=64`) | `+ STRATA_PF_BF16_SMALL=1` *(or `SLENDER_PF_BF16_SMALL=1`)* | **2,318 tok/s @ 4.2K / 2,389–2,398 tok/s @ 19.8K** |
+
+```bash
+STRATA_IGPU_PROMPT_SET=1 \
+STRATA_PF_FUSED=1 \
+STRATA_PF_F16=1 \
+STRATA_PF_HCDOWN=1 \
+SLENDER_PF_BF16_SMALL=1 \
+./build-hip-gfx1151/strata --serve \
+  --pack pack/qwen4-q8 \
+  --native models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --mtp models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --kv int8
+```
+
+See [AMD_HIP.md](AMD_HIP.md) for ROCm wheel setup, hipBLASLt tuning tables, and additional RDNA switches.

@@ -2,7 +2,7 @@
 
 Strata runs on AMD Radeon cards through its HIP backend, the same engine as on NVIDIA compiled for AMD. This page is for
 people with an RX 6000, 7000 or 9000 card or a Radeon AI PRO R9700, and for anyone building the engine from source.
-The Ryzen AI Max "Strix Halo" APU has its own page: [STRIX_HALO.md](STRIX_HALO.md). Integrated Radeon chips in mini PCs are
+The Ryzen AI Max "Strix Halo" APU has its own guide: [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#strix-halo-gfx1151). Integrated Radeon chips in mini PCs are
 covered under [Integrated GPUs](#integrated-gpus-mini-pcs).
 
 ## Quick start
@@ -35,7 +35,7 @@ runs are not supported. Use the [package table](#ready-made-packages) to match y
 | RX 7800 XT / 7700 XT | gfx1101 | Validated by its owner |
 | RX 7600 XT | gfx1102 | Reported working, not validated |
 | RX 6800 / 6900 series, RX 6700 XT | gfx1030, gfx1031 | Has a package, not tested on a real card ([RDNA2](#rdna2-gfx1030)) |
-| Ryzen AI Max (Strix Halo) | gfx1151 | [STRIX_HALO.md](STRIX_HALO.md) |
+| Ryzen AI Max (Strix Halo) | gfx1151 | [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#strix-halo-gfx1151) |
 | Radeon 780M / 760M | gfx1103 | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
 | Instinct MI50 / MI60, Radeon VII | gfx906 | Source build, community-tested ([gfx906](#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source)) |
 
@@ -138,7 +138,7 @@ and a current AMD driver. No ROCm or HIP SDK, no compiler, no admin rights. `STA
 source-checkout option for developers, not a way to start the released app.
 
 - **Detection:** setup reads the display adapters Windows lists. An integrated Radeon is listed as not supported, except Strix
-  Halo ([STRIX_HALO.md](STRIX_HALO.md)). Phoenix / Hawk Point (780M / 760M) is not supported on Windows; on Linux it has an
+  Halo ([HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#strix-halo-gfx1151)). Phoenix / Hawk Point (780M / 760M) is not supported on Windows; on Linux it has an
   opt-in build ([RADEON_780M.md](RADEON_780M.md)).
 - **HIP runtime:** the engine folder holds its own `amdhip64_7.dll` and `amd_comgr.dll`, because Windows looks in the
   program's folder before System32, where some AMD drivers install an `amdhip64_7.dll` that crashes the bundled libraries. The
@@ -306,6 +306,7 @@ them in the server config's `env`, or in the shell.
 | `STRATA_HC_Q8` | gfx12, gfx1151 | On | 8-bit hyper-connection weights; `=0` restores the bf16 read ([below](#strix-halo-8-bit-hyper-connection-weights-default-on-gfx1151)) |
 | `STRATA_GDN_CHUNKED=1` | gfx11 | Off | Chunked prompt GDN (next section) |
 | `STRATA_PF_GEMM`, `STRATA_PF_PAD` | gfx11 only | Off | RDNA4 runs neither; the engine does not pad where no kernel reads the stride |
+| `STRATA_PF_BF16_SMALL=1` (`SLENDER_PF_BF16_SMALL=1`) | gfx11 | Off | Narrow BF16 prompt GEMMs (`N <= 512`, `K >= 64`: router, gates) on WMMA matrix cores via `strata_pf_hcdown_bf16` |
 | `STRATA_HIP_ROUTER_OLD=1` | all HIP | Off | Run the portable MoE router kernel instead of the fast one |
 | `STRATA_PREFILL_WARM=0` | all | On | Turn off the warm-up BF16 and FP16 products run while the expert arena loads |
 | `STRATA_HIP_QUEUE_PRIME=0` | gfx1200, gfx1201, Linux | On | Turn off the ordered opening of two GPU queues at start (it avoids slow starts) |
@@ -460,7 +461,7 @@ The engine prints one line at start-up that names what it set.
 
 `STRATA_IGPU_PROMPT_SET=0` turns the whole set off, `=1` turns it on where it is not the default. Each switch keeps `=0` as its
 off switch. `STRATA_IGPU_DEFAULTS=0` turns the set off whatever else is set. The same code applies on Windows but was not
-tested there. Strix Halo has separate speed switches ([STRIX_HALO.md](STRIX_HALO.md)).
+tested there. Strix Halo has separate speed switches ([HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#strix-halo-gfx1151)).
 
 > **Measured on:** Radeon 780M (Ryzen 7 255), Q2_0, `--kv int8`, 4K prompt, engine version not recorded, one run each.
 
@@ -728,6 +729,26 @@ bit-identical to the bf16 read: a greedy answer can pick another token at a near
 For scale, bf16 on both sides with only the experts computed on the CPU instead of the GPU (a rounding-only difference the
 engine takes whenever an expert is not resident) gives KL 0.0228 over all positions with top-1 95.4%. The 8-bit read is at
 that level.
+
+### Strix Halo: Qwen4-35B-A3B `Q8_0` opt-in prompt path (gfx1151)
+
+For a single-arch Strix Halo build (`-DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1151`),
+`cmake/hip_backend.cmake` sets `STRATA_TK_T=512` so `qsa_select` avoids the 1,024-thread dispatch limit on `gfx1151` while
+keeping multi-arch RDNA2/3/4 + `gfx1151` builds at `STRATA_TK_T=1024`.
+
+Qwen4-35B-A3B (`2048 x 512` `Q8_0` / `Q8_0` experts) supports an opt-in WMMA prompt path on `gfx1151` via
+`native_f16_kernel` (`STRATA_PF_FUSED=1 STRATA_PF_F16=1`) and narrow BF16 GEMMs (`STRATA_PF_BF16_SMALL=1`, also accepted as
+`SLENDER_PF_BF16_SMALL=1`).
+
+> **Measured on:** Ryzen AI Max+ Strix Halo (`gfx1151`, Radeon 8060S, 124 GB UMA), Linux, ROCm 7.14, Qwen4-35B-A3B `Q8_0` (PR #7).
+
+| Prompt path configuration | Prefill throughput |
+| --- | ---: |
+| Default (no opt-in prompt switches) | 622–645 tok/s |
+| `STRATA_IGPU_PROMPT_SET=1 STRATA_PF_FUSED=1 STRATA_PF_F16=1 STRATA_PF_HCDOWN=1` | 2,256–2,324 tok/s |
+| Above + `STRATA_PF_BF16_SMALL=1` (or `SLENDER_PF_BF16_SMALL=1`) | **2,318 tok/s @ 4.2K / 2,389–2,398 tok/s @ 19.8K** |
+
+See [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md#strix-halo-gfx1151) for the copy-paste build and launch recipe.
 
 ## History / older measurements
 
