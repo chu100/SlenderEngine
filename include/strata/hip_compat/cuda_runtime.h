@@ -115,6 +115,8 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaPeekAtLastError hipPeekAtLastError
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
 #define cudaSetDevice hipSetDevice
+#define cudaSetDeviceFlags hipSetDeviceFlags
+#define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
 #define cudaStreamBeginCapture hipStreamBeginCapture
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureStatus hipStreamCaptureStatus
@@ -156,7 +158,19 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
 template <class T> __device__ __forceinline__ T __ldcs(const T* p) { return *p; }
 #endif
 #define __trap() __builtin_trap()   // the compiled-out sm_80 paths (never selected on AMD)
+#define cudaDeviceMapHost hipDeviceMapHost
+// CUDA callers use this only to load a kernel's code before first use; HIP loads it on launch.
+struct cudaFuncAttributes {};
+template <class Kernel>
+inline hipError_t cudaFuncGetAttributes(cudaFuncAttributes*, Kernel) { return hipSuccess; }
+#if defined(__HIPCC__)
+// named only inside NVIDIA-assembly helpers that no AMD path calls
+__device__ __forceinline__ unsigned __cvta_generic_to_shared(const void*) { __builtin_trap(); return 0u; }
+#endif
 #define cudaMemcpyToSymbol(symbol, ...) hipMemcpyToSymbol(HIP_SYMBOL(symbol), __VA_ARGS__)
 #define cudaMemcpyFromSymbol(dst, symbol, ...) hipMemcpyFromSymbol(dst, HIP_SYMBOL(symbol), __VA_ARGS__)
 
+#if defined(STRATA_HIP_BF16) && defined(__HIPCC__)
+#include <hip/hip_bf16.h>   // before intrinsics.hpp: its shuffle macros would rename this header's BF16 overloads
+#endif
 #include "intrinsics.hpp"

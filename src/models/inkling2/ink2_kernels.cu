@@ -5235,7 +5235,9 @@ __global__ void moe_down_finish_q8_fused_kernel(const unsigned char* __restrict_
     __shared__ uint32_t sh_hq_raw[TOPK * (NFF / 32) * 9];
     const uint32_t* hq_src = (const uint32_t*) (hq_all + (size_t) col * TOPK * (NFF / 32));
     for (int i = tid; i < TOPK * (NFF / 32) * 9; i += 256) sh_hq_raw[i] = hq_src[i];
-    __shared__ ExpertJob sh_jobs[TOPK];
+    __shared__ int4 sh_jobs_raw[TOPK];   // ExpertJob has member initializers, which HIP refuses in __shared__
+    static_assert(sizeof(ExpertJob) == sizeof(int4), "ExpertJob is 16 bytes");
+    ExpertJob* const sh_jobs = reinterpret_cast<ExpertJob*>(sh_jobs_raw);
     if (tid < TOPK) sh_jobs[tid] = jobs[(size_t) col * TOPK + tid];
     __shared__ float sh_part[16][TOPK];
     __syncthreads();
@@ -5663,6 +5665,9 @@ void control_bf16_fused(float* dst, const float* cur, const float* msg,
             sm80_ok[dev] = ok ? 2 : 1;
         }
         use_tc = (sm80_ok[dev] == 2);
+#if defined(STRATA_USE_HIP)
+        use_tc = false;   // NVIDIA assembly; HIP's compute capability is the gfx major
+#endif
     } else {
         (void) cudaGetLastError();
     }

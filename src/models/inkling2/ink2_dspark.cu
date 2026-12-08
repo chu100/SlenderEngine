@@ -1231,7 +1231,13 @@ ds_fold_screen_2bit_kernel(const __half* __restrict__ fold_d2,
     const int lane = tid & 31;
     const int slot = tid >> 3;          // 0..31 quarter-warp index within block
     const int sub_lane = tid & 7;       // 0..7 == Q8_1 block index in 0..kFoldRowU2-1
+#if defined(STRATA_USE_HIP)
+    // HIP has no partial-wave shuffles; the exchanges stay inside 8 lanes that share `slot`, so they loop together
+    const unsigned sub_mask = 0xFFFFFFFFu;
+    (void) lane;
+#else
     const unsigned sub_mask = 0xFFu << ((lane >> 3) * 8);
+#endif
 
     constexpr int kLatU32 = kFoldRowU2 * 9;  // 8 * 9 = 72 uint32s = 288 B
     __shared__ uint32_t sh_lat_raw[kLatU32];

@@ -3573,10 +3573,10 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     if (const strata::MetaValue* a = m.file->meta().get("general.architecture"); a && a->s == "inkling2") {
         (void) t0;
         (void) want_mtp;
-#ifdef STRATA_HAVE_CUDA_FAMILIES
+#ifdef STRATA_HAVE_INKLING2
         return strata::models::load_inkling2(m, err);
 #else
-        err = "inkling2 is not in this build (CUDA only)";
+        err = "inkling2 is not in this build (HIP: -DSTRATA_HIP_INKLING2=ON)";
         return false;
 #endif
     }

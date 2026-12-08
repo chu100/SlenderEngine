@@ -61,6 +61,9 @@
 #include "ink2_kernels.hpp"
 #include "ink2_native_load_api.hpp"
 #include "ink2_nvfp4_prefill.hpp"
+#if defined(STRATA_USE_HIP)
+#include "ink2_wmma_hip.hpp"
+#endif
 #include "ink2_q8_gemm.hpp"
 #include "ink2_residency.hpp"
 #include "ink2_cpu_moe.hpp"
@@ -3202,6 +3205,19 @@ bool GpuModel::Impl::moe_grouped(const Block& b, int ncols) {
     // the combine is an accumulation, so the layer's output starts at zero
     CK(cudaMemsetAsync(work.moe, 0, sizeof(float) * (size_t) NE * (size_t) ncols, stream));
 
+#if defined(STRATA_USE_HIP)
+    // gfx11: one matrix-core product over every routed expert, NVFP4 decoded inside it (STRATA_INK2_NO_WMMA=1 off)
+    if (resident && L.gu_type == 40 && L.dn_type == 40 && gu_e == (size_t) (2 * NFF) * (NE / 64 * 36) &&
+        dn_e == (size_t) NE * (NFF / 64 * 36)) {
+        ProfZone zr(PC_MOE_RES);
+        const unsigned char* gu0 = (const unsigned char*) L.dev;
+        const strata::ink2wmma::MoeLayer ml{gu0, gu0 + L.gu_bytes, gu_e, dn_e, s_gu_d, s_dn_d, work.cur2, work.moe,
+                                            pf_counts.data(), pf_off.data(), pf_tok_h.data(), pf_wts_h.data(),
+                                            pf_ids_h.data(), ncols, TOPK, NEXP, NE, NFF};
+        if (strata::ink2wmma::moe(ml, stream)) return true;
+    }
+#endif
+
     if (resident) {
         ProfZone zr(PC_MOE_RES);
         const unsigned char* gu0 = (const unsigned char*) L.dev;
@@ -4254,21 +4270,35 @@ void GpuModel::Impl::apply(int il, int ip, int ncols, int base) {
             sparse_attention(il, c, base, pa != nullptr, q_ptr, r_ptr, sink_ptr, w.attn);
         }
     } else if (pa == nullptr) {
-        if (c > 1 && !verify_mode && kv_mode == KV_MODE_Q8 && !acc_double() && attn_prompt_tc_available()) {
+        bool matrix_attn = false;
+#if defined(STRATA_USE_HIP)
+        // gfx11: the matrix-core prompt kernel (ink2_wmma_hip.cu), with the same chunk staging as the sm_80 one
+        // Every width: the plain path overwrites the sliding-window ring (1,032 rows) once a chunk passes 9 tokens.
+        matrix_attn = strata::ink2wmma::available();
+#endif
+        const auto prompt_attn = [&](const void* k_chunk, const void* v_chunk, int window) {
+#if defined(STRATA_USE_HIP)
+            if (matrix_attn) {
+                strata::ink2wmma::attention(q_ptr, r_ptr, sink_ptr, b.relbias.f(), slot.ck, slot.cv, slot.cap, k_chunk,
+                                            v_chunk, base, c, window, w.attn, stream);
+                return;
+            }
+#endif
+            attention_prompt_q8_tc(q_ptr, r_ptr, sink_ptr, b.relbias.f(), slot.ck, slot.cv, slot.cap, k_chunk, v_chunk,
+                                   base, c, window, w.attn, stream);
+        };
+        if (c > 1 && !verify_mode && kv_mode == KV_MODE_Q8 && !acc_double() &&
+            (matrix_attn || attn_prompt_tc_available())) {
             // Stage 1 Prefill: Tensor-Core FlashAttention-2 (m16n8k16 FP16 TC, GQA-3, sm_80+ portable) for
             // BOTH Full attention (4-stage cp.async far fast-path) and SWA (chunk-staged so ring never overwrites).
             if (!b.swa) {
                 ensure_cap(slot, base + c - 1);
                 kv_store_q8_vec(w.k, w.v, slot.ck, slot.cv, c, KVROW, (int64_t) base, (int64_t) slot.cap, false, stream);
-                attention_prompt_q8_tc(q_ptr, r_ptr, sink_ptr, b.relbias.f(),
-                                       slot.ck, slot.cv, slot.cap,
-                                       nullptr, nullptr, base, c, 0, w.attn, stream);
+                prompt_attn(nullptr, nullptr, 0);
             } else {
                 ensure_swa_stage(c);
                 kv_store_q8_vec(w.k, w.v, d_swa_stage_k, d_swa_stage_v, c, KVROW, 0, (int64_t) c, false, stream);
-                attention_prompt_q8_tc(q_ptr, r_ptr, sink_ptr, b.relbias.f(),
-                                       slot.ck, slot.cv, slot.cap,
-                                       d_swa_stage_k, d_swa_stage_v, base, c, RELEXT, w.attn, stream);
+                prompt_attn(d_swa_stage_k, d_swa_stage_v, RELEXT);
                 kv_stage_to_ring_q8(slot.ck, slot.cv, d_swa_stage_k, d_swa_stage_v, base, c, slot.cap, stream);
             }
         } else {
@@ -5366,6 +5396,9 @@ std::unique_ptr<GpuModel> GpuModel::open_impl(const strata::GgufModel* gm,
     }();
     // Read Stage 2 Prefill switches BEFORE `place_experts()` so workspace & tile compaction match exact runtime usage!
     const bool dev_sm80_plus = [] {
+#if defined(STRATA_USE_HIP)
+        return false;   // HIP reports the gfx major as the compute capability; the sm_80+ kernels are NVIDIA assembly
+#endif
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {

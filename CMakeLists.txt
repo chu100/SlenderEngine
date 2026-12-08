@@ -1180,8 +1180,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata_memory PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_memory PUBLIC strata_warnings ${_strata_gpu_runtime_target})
-  # Inkling 2 and MiniCPM5 are CUDA-only (PTX, cuda_bf16/fp8.h, cudaFuncGetAttributes); a HIP build runs without them.
-  if(NOT STRATA_ENABLE_HIP)
+  # Inkling 2 on HIP is opt-in (-DSTRATA_HIP_INKLING2=ON): the port is new.  MiniCPM5 is CUDA-only.
+  option(STRATA_HIP_INKLING2 "Build the Inkling 2 backend in a HIP build (experimental)" OFF)
+  if(NOT STRATA_ENABLE_HIP OR STRATA_HIP_INKLING2)
   # MR-5: the Inkling 2 backend - the loader, its host forward and the runtime contract over it.  MR-7a adds the CUDA
   # path beside the host one: ink2_kernels.cu holds the kernels, inkling2_gpu.cu the device model that drives them.
   # MR-7c P8 Step 3: 2-term NVFP4 grouped MoE prefill (Blackwell sm_120a mxf4nvf4 + Ada sm_89 mma.f16 fallback).
@@ -1210,6 +1211,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_inkling2 PUBLIC strata_runtime strata_artifact strata_warnings ${_strata_gpu_runtime_target})
+  if(STRATA_ENABLE_HIP)
+    target_compile_definitions(strata_inkling2 PRIVATE STRATA_HIP_BF16=1)
+    target_compile_definitions(strata_ink2_fp4 PRIVATE STRATA_HIP_BF16=1)
+    target_sources(strata_inkling2 PRIVATE src/models/inkling2/ink2_wmma_hip.cu)
+  endif()
   # MR-7c P5: Inkling 2 registers its eight full-attention slots in the model-agnostic paged-sparse KV store, so the
   # module that owns the store (strata_memory) is linked here.  The dependency goes one way (a model calls the store;
   # the store knows no model), and strata_memory does not depend on this target, so there is no cycle.
@@ -1237,6 +1243,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_source_files_properties(src/models/inkling2/ink2_cpu_moe.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     endif()
   endif()
+  if(NOT STRATA_ENABLE_HIP)   # the CUDA-shaped benchmark and kernel tests
   # MR-7b: how a spilled (pinned-arena) routed expert is served - PCIe staging vs UVA in-place vs the same bytes'
   # H2D rate - on the real card, at one token and eight experts.  A benchmark, not a test: it allocates its own arena
   # and reads no model file.
@@ -1272,6 +1279,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(native_ckpt_check tools/native_ckpt_check.cpp src/models/inkling2/ink2_native_load.cpp)
   target_include_directories(native_ckpt_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(native_ckpt_check PRIVATE strata_artifact)
+  endif()  # NOT STRATA_ENABLE_HIP (inkling2 tools and tests)
+  endif()  # inkling2
+  if(NOT STRATA_ENABLE_HIP)
   # MiniCPM5-15B-A2.5B backend: GGUF loader, CPU FP32 oracle, GPU forward, prompt attention & DSpark speculative decode.
   add_library(strata_minicpm5 STATIC src/models/minicpm5/minicpm5.cu
                                      src/models/minicpm5/mcpm5_kernels.cu
@@ -1282,7 +1292,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_minicpm5 PUBLIC strata_runtime strata_artifact strata_memory strata_kernels
                                                strata_prefill strata_inkling2 strata_warnings ${_strata_gpu_runtime_target})
-  endif()  # NOT STRATA_ENABLE_HIP (inkling2, minicpm5)
+  endif()  # NOT STRATA_ENABLE_HIP (minicpm5)
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
   set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_ENABLE_HIP}>,-ffast-math,--use_fast_math>")
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1290,8 +1300,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # MM2b-3 (G1a): src/models/backends.cpp names every family, so the manifest's library links each family's module.
   target_link_libraries(strata_qwen35 PRIVATE strata_runtime strata_memory
                                   strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  if(STRATA_ENABLE_HIP AND STRATA_HIP_INKLING2)
+    target_link_libraries(strata_qwen35 PRIVATE strata_inkling2)
+    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_INKLING2=1)
+  endif()
   if(NOT STRATA_ENABLE_HIP)
     target_link_libraries(strata_qwen35 PRIVATE strata_inkling2 strata_minicpm5 strata_gemma4)
+    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_INKLING2=1)
     target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_CUDA_FAMILIES=1)
   endif()
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)

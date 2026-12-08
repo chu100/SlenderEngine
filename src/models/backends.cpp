@@ -12,8 +12,10 @@
 
 #ifdef STRATA_HAVE_CUDA_FAMILIES  // gemma4, inkling2 and minicpm5 are CUDA-only: a HIP build leaves them out
 #include "strata/models/gemma4.hpp"
-#include "strata/models/inkling2.hpp"
 #include "strata/models/minicpm5.hpp"
+#endif
+#ifdef STRATA_HAVE_INKLING2
+#include "strata/models/inkling2.hpp"
 #endif
 #include "strata/models/qwen36.hpp"
 #include "strata/runtime/registry.hpp"
@@ -22,8 +24,10 @@ namespace strata::models {
 
 void register_backends() {
     strata::runtime::register_backend({{"qwen35moe", "Qwen3.6-35B-A3B"}, &qwen36_open});
-#ifdef STRATA_HAVE_CUDA_FAMILIES
+#ifdef STRATA_HAVE_INKLING2
     strata::runtime::register_backend({{"inkling2", "Inkling 2 Mini"}, &inkling2_open});
+#endif
+#ifdef STRATA_HAVE_CUDA_FAMILIES
     strata::runtime::register_backend({{"minicpm5_moe", "MiniCPM5-15B-A2.5B"}, &minicpm5_open});
     // MM2b-3 (G1a): Gemma 4 26B-A4B.  Its own module owns the loader and the exact forward; this line is the whole
     // registration, and the family answers to `general.architecture = gemma4`.

@@ -83,6 +83,18 @@ DEEPSEEK3_PATTERNS = (
 GEMMA4_PATTERN = r"[^\n]+|[\n]+"
 
 
+# Inkling 2 (tiktoken-style): the Split regex of the model's own tokenizer.json, with ignore_merges set there too.
+INKLING2_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+
 def _sequence_findall(patterns, text: str) -> list[str]:
     """llama.cpp's unicode_regex_split: the pieces of `text` after each pattern in turn splits every piece into its
     matches and the unmatched spans between them."""
@@ -140,7 +152,7 @@ class Tokenizer:
             seq = [regex.compile(x) for x in DEEPSEEK3_PATTERNS]
             self._split = lambda text: _sequence_findall(seq, text)
         else:
-            self._re = regex.compile(QWEN35_PATTERN)
+            self._re = regex.compile(INKLING2_PATTERN if str(pre).startswith("inkling") else QWEN35_PATTERN)
             self._split = self._re.findall
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
@@ -600,6 +612,8 @@ def extract(gguf_path, out_dir) -> dict:
             "pre_pattern": QWEN35_PATTERN,
             "pre_pattern_source": ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
         }
+        if str(tk.pre).startswith("inkling"):
+            cfg.update(pre_pattern=INKLING2_PATTERN, pre_pattern_source="Inkling 2's tokenizer.json (pre_tokenizer Split)")
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     if tk.model == "gemma4":
         # Gemma 4 merges contain literal newlines (e.g. '\n\n \n'): store losslessly in merges.json, and keep
@@ -620,18 +634,63 @@ def extract(gguf_path, out_dir) -> dict:
     return cfg
 
 
+def extract_hf(model_dir, out_dir) -> dict:
+    """tokenizer/ from a Hugging Face model folder, for Inkling 2's native safetensors checkpoint (no GGUF)."""
+    src = pathlib.Path(model_dir)
+    hf = json.loads((src / "tokenizer.json").read_text(encoding="utf-8"))
+    model = hf.get("model") or {}
+    pre = hf.get("pre_tokenizer") or {}
+    split = [((p.get("pattern") or {}).get("Regex")) for p in pre.get("pretokenizers", []) if p.get("type") == "Split"]
+    # Only a tokenizer whose splitting rule is the one transcribed above: any other would encode silently differently.
+    if model.get("type") != "BPE" or split != [INKLING2_PATTERN]:
+        raise ValueError("--hf takes Inkling 2's tokenizer.json only (BPE with its Split pattern)")
+    vocab = dict(model["vocab"])
+    types = {i: 1 for i in vocab.values()}                     # GGUF token types: 1 normal, 3 control, 4 user-defined
+    for a in hf.get("added_tokens", []):
+        vocab[a["content"]] = a["id"]
+        types[a["id"]] = 3 if a.get("special") else 4
+    if sorted(vocab.values()) != list(range(len(vocab))):
+        raise ValueError("token ids are not 0..%d without gaps" % (len(vocab) - 1))
+    merges = [m if isinstance(m, str) else " ".join(m) for m in model["merges"]]
+    gen = src / "generation_config.json"
+    eos = json.loads(gen.read_text(encoding="utf-8")).get("eos_token_id") if gen.exists() else None
+    cfg = {
+        "model": "gpt2",
+        "pre": "inkling2",
+        "ignore_merges": bool(model.get("ignore_merges")),
+        "vocab_size": len(vocab),
+        "n_merges": len(merges),
+        "special_ids": {"eos": eos} if isinstance(eos, int) else {},
+        "add_bos_token": False,
+        "pre_pattern": INKLING2_PATTERN,
+        "pre_pattern_source": "the model's tokenizer.json (pre_tokenizer Split)",
+    }
+    out = pathlib.Path(out_dir) / "tokenizer"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
+    (out / "merges.txt").write_text("\n".join(merges), encoding="utf-8")
+    (out / "token_type.json").write_text(json.dumps([types[i] for i in range(len(vocab))]), encoding="utf-8")
+    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+    tpl = src / "chat_template.jinja"
+    if tpl.exists():
+        (out / "chat_template.jinja").write_bytes(tpl.read_bytes())
+    return cfg
+
+
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("--gguf", required=True)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--gguf")
+    src.add_argument("--hf", help="a Hugging Face model folder (Inkling 2's tokenizer.json)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--check", action="store_true", help="round-trip a corpus and report")
     args = ap.parse_args()
-    cfg = extract(args.gguf, args.out)
+    cfg = extract_hf(args.hf, args.out) if args.hf else extract(args.gguf, args.out)
     print("tokenizer/: vocab %d, merges %d, pre %s, specials %s"
           % (cfg["vocab_size"], cfg["n_merges"], cfg["pre"], cfg["special_ids"]))
     if args.check:
-        tk = Tokenizer.from_gguf(args.gguf)
+        tk = Tokenizer.from_dir(pathlib.Path(args.out) / "tokenizer") if args.hf else Tokenizer.from_gguf(args.gguf)
         corpus = ["", "Hello, world!", "  leading and trailing  ", "a\n\n\nb",
                   "def f(x):\n\treturn x  # comment\n", "\u4f60\u597d\uff0c\u4e16\u754c", "\u0645\u0631\u062d\u0628\u0627",
                   "\U0001f600\U0001f680\U0001f1fa\U0001f1f8", "e\u0301\u0301 combining", "\x00\x01\x7f control",

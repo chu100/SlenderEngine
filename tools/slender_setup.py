@@ -626,7 +626,8 @@ def main() -> int:
             "gpu": args.gpu or "0",
         }
         tok_dir = "pack/inkling2/tokenizer"
-        tokenizer_hint = f"python3 tools/strata_tokenizer.py --gguf {mpath} --out pack/inkling2"
+        src_flag = "--gguf" if str(mpath).lower().endswith(".gguf") else "--hf"  # the native safetensors folder has no GGUF
+        tokenizer_hint = f"python3 tools/strata_tokenizer.py {src_flag} {mpath} --out pack/inkling2"
         _, _, cli_l, web_l = write_configs_and_launchers(
             "inkling2", "Inkling-2-Mini", "inkling2", "inkling-2-mini", cfg, tok_dir, bin_rel, args.port, args.dry_run
         )

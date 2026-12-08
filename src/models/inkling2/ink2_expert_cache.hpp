@@ -24,8 +24,10 @@
 
 #include "ink2_residency.hpp"
 
+#if !defined(STRATA_USE_HIP)   // HIP: cudaStream_t is hipStream_t (hip_compat/cuda_runtime.h)
 struct CUstream_st;
 typedef struct CUstream_st* cudaStream_t;
+#endif
 
 namespace strata::ink2gpu {
 

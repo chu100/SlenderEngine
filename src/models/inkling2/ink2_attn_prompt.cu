@@ -711,6 +711,9 @@ __global__ void kv_stage_to_ring_q8_kernel(uint8_t* __restrict__ k_ring, uint8_t
 }  // namespace
 
 bool attn_prompt_tc_available() {
+#if defined(STRATA_USE_HIP)
+    return false;   // the tensor-core kernel is NVIDIA assembly (an empty stub here)
+#endif
     static int cached = -1;
     if (cached >= 0) return cached != 0;
     const char* no_tc = std::getenv("STRATA_INK2_NO_TC_PREFILL");
