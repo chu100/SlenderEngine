@@ -3009,6 +3009,9 @@ bool mcpm5_device_no_tensor_cores() noexcept {
 }
 
 bool mcpm5_device_has_sm80_tc() noexcept {
+#if defined(STRATA_USE_HIP)
+    return false;   // NVIDIA assembly; HIP reports the gfx major as the compute capability
+#endif
     const char* no_tc = std::getenv("STRATA_MCPM5_NO_TC");
     if (no_tc != nullptr && no_tc[0] != '\0' && std::strcmp(no_tc, "0") != 0) return false;
     int dev = 0;

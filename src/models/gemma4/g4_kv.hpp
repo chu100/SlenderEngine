@@ -19,8 +19,10 @@
 #include <cstdint>
 #include <string>
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#endif
 
 namespace strata::models::gemma4 {
 
@@ -68,6 +70,7 @@ struct G4KvLayer {
     KvType type = KvType::F32;
 };
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
 /// One stored element -> float.  These live in the header so the kernels of every file (attention, split/merge, the
 /// MMA tile path and the parity harness) decode a cell the same way.
 __device__ __forceinline__ float kv_get(KvType t, const void* base, size_t i) {
@@ -107,6 +110,7 @@ __device__ __forceinline__ void kv_set(KvType t, void* base, size_t i, float x) 
         *pd = __float2half_rn(d);
     }
 }
+#endif
 
 /// fp8 E4M3's largest finite value: the one thing a caller must keep a normed k/v under.
 inline constexpr float kFp8Max = 448.0f;

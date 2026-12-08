@@ -10,8 +10,10 @@
 // family's library has to link the other's.
 #include "strata/models/backends.hpp"
 
-#ifdef STRATA_HAVE_CUDA_FAMILIES  // gemma4, inkling2 and minicpm5 are CUDA-only: a HIP build leaves them out
+#ifdef STRATA_HAVE_GEMMA4  // a HIP build takes each of these families only when asked (CMakeLists.txt)
 #include "strata/models/gemma4.hpp"
+#endif
+#ifdef STRATA_HAVE_MINICPM5
 #include "strata/models/minicpm5.hpp"
 #endif
 #ifdef STRATA_HAVE_INKLING2
@@ -27,8 +29,10 @@ void register_backends() {
 #ifdef STRATA_HAVE_INKLING2
     strata::runtime::register_backend({{"inkling2", "Inkling 2 Mini"}, &inkling2_open});
 #endif
-#ifdef STRATA_HAVE_CUDA_FAMILIES
+#ifdef STRATA_HAVE_MINICPM5
     strata::runtime::register_backend({{"minicpm5_moe", "MiniCPM5-15B-A2.5B"}, &minicpm5_open});
+#endif
+#ifdef STRATA_HAVE_GEMMA4
     // MM2b-3 (G1a): Gemma 4 26B-A4B.  Its own module owns the loader and the exact forward; this line is the whole
     // registration, and the family answers to `general.architecture = gemma4`.
     strata::runtime::register_backend({{"gemma4", "Gemma 4 26B-A4B"}, &gemma4_open});

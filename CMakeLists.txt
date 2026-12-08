@@ -1064,7 +1064,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata-g4ref PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   # V1-Vision-Encoder: in-process 2-slot double-buffered layer-streaming CUDA Vision Encoder (Qwen4 + Gemma 4 mmproj,
   # 0 MiB VRAM at rest, BF16 TC + m16n8k16 FlashAttention + GPU Pillow-exact bicubic resize).
-  if(NOT STRATA_ENABLE_HIP)
+  # On HIP it is opt-in (-DSTRATA_HIP_VISION=ON) and runs the portable attention kernel: the port is new.
+  option(STRATA_HIP_VISION "Build the vision encoder (image input) in a HIP build (experimental)" OFF)
+  if(NOT STRATA_ENABLE_HIP OR STRATA_HIP_VISION)
     add_library(strata_vision STATIC
       src/vision/mmproj.cpp
       src/vision/preprocess.cpp
@@ -1075,15 +1077,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     )
     target_include_directories(strata_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
-    target_link_libraries(strata_vision PUBLIC CUDA::cudart CUDA::cublas strata_warnings)
+    if(STRATA_ENABLE_HIP)
+      target_link_libraries(strata_vision PUBLIC ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target} strata_warnings)
+      target_compile_definitions(strata_vision PRIVATE STRATA_HIP_BF16=1)
+    else()
+      target_link_libraries(strata_vision PUBLIC CUDA::cudart CUDA::cublas strata_warnings)
+    endif()
     set_target_properties(strata_vision PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   endif()
-  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
+  if((STRATA_ENABLE_CUDA OR STRATA_HIP_VISION) AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
     target_link_libraries(strata PRIVATE strata_vision)
     target_compile_definitions(strata PRIVATE STRATA_HAVE_VISION=1)
   endif()
-  # Gemma 4 is CUDA-only (cuda_fp8.h); a HIP build runs without it.
-  if(NOT STRATA_ENABLE_HIP)
+  # Gemma 4 on HIP is opt-in (-DSTRATA_HIP_GEMMA4=ON): the port is new.
+  option(STRATA_HIP_GEMMA4 "Build the Gemma 4 backend in a HIP build (experimental)" OFF)
+  if(NOT STRATA_ENABLE_HIP OR STRATA_HIP_GEMMA4)
   # MM2b-3 / G1a-G1b-2: the Gemma 4 26B-A4B backend - the same family's engine path, in its own module (src/models/gemma4/),
   # registered through src/models/backends.cpp like every other family.  `strata --model <gemma4.gguf>` reaches it.
   # g4_test_parity is gate E1 (the global layers' proportional RoPE, and then the forward's own parity lanes): it needs no
@@ -1102,7 +1110,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_gemma4 PUBLIC strata_runtime strata_artifact strata_warnings
                                   PRIVATE ${_strata_gpu_runtime_target} strata_core strata_kernels strata_prefill)
-  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
+  if((STRATA_ENABLE_CUDA OR STRATA_HIP_VISION) AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
     target_link_libraries(strata_gemma4 PRIVATE strata_vision)
     target_compile_definitions(strata_gemma4 PRIVATE STRATA_G4_HAVE_VISION=1)
   endif()
@@ -1113,14 +1121,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                               src/models/gemma4/g4_forward.cu
                               PROPERTIES COMPILE_OPTIONS "")
   # G1b-2 / M5 / M6: g4_fast.cu, batched prefill, and the MTP drafter take --use_fast_math on CUDA (the way q36_swq.cu does).
-  if(STRATA_ENABLE_CUDA)
+  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_source_files_properties(src/models/gemma4/g4_fast.cu
                                 src/models/gemma4/g4_prefill_attn.cu
                                 src/models/gemma4/g4_prefill.cu
                                 src/models/gemma4/g4_mtp.cu
                                 src/models/gemma4/g4_bp_head.cu
-                                PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
+                                PROPERTIES COMPILE_OPTIONS
+                                "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,$<IF:$<BOOL:${STRATA_ENABLE_HIP}>,-ffast-math,--use_fast_math>>")
   endif()
+  if(STRATA_ENABLE_HIP)
+    target_compile_definitions(strata_gemma4 PRIVATE STRATA_HIP_BF16=1)
+  endif()
+  if(NOT STRATA_ENABLE_HIP)   # the Gemma 4 tools and tests
   add_executable(g4_run EXCLUDE_FROM_ALL src/models/gemma4/g4_run.cpp)
   target_include_directories(g4_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
                                             ${_strata_gpu_include_directories})
@@ -1140,7 +1153,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(g4_host_cap_test tests/models/g4_host_cap_test.cpp src/models/gemma4/g4_profile.cpp)
   target_include_directories(g4_host_cap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   add_test(NAME g4_host_cap_test COMMAND g4_host_cap_test)
-  endif()  # NOT STRATA_ENABLE_HIP (gemma4)
+  endif()  # NOT STRATA_ENABLE_HIP (gemma4 tools and tests)
+  endif()  # gemma4
   # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/models/qwen36/, a
   # library that `strata` switches to for a qwen35moe model (the family switch at the top of its main) and that
   # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
@@ -1180,8 +1194,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata_memory PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_memory PUBLIC strata_warnings ${_strata_gpu_runtime_target})
-  # Inkling 2 on HIP is opt-in (-DSTRATA_HIP_INKLING2=ON): the port is new.  MiniCPM5 is CUDA-only.
+  # Inkling 2 and MiniCPM5 on HIP are opt-in (-DSTRATA_HIP_INKLING2=ON, -DSTRATA_HIP_MINICPM5=ON): the ports are new.
   option(STRATA_HIP_INKLING2 "Build the Inkling 2 backend in a HIP build (experimental)" OFF)
+  option(STRATA_HIP_MINICPM5 "Build the MiniCPM5 backend in a HIP build (experimental)" OFF)
+  if(STRATA_HIP_MINICPM5 AND NOT STRATA_HIP_INKLING2)
+    set(STRATA_HIP_INKLING2 ON)   # MiniCPM5 links the Inkling 2 library
+  endif()
   if(NOT STRATA_ENABLE_HIP OR STRATA_HIP_INKLING2)
   # MR-5: the Inkling 2 backend - the loader, its host forward and the runtime contract over it.  MR-7a adds the CUDA
   # path beside the host one: ink2_kernels.cu holds the kernels, inkling2_gpu.cu the device model that drives them.
@@ -1281,7 +1299,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(native_ckpt_check PRIVATE strata_artifact)
   endif()  # NOT STRATA_ENABLE_HIP (inkling2 tools and tests)
   endif()  # inkling2
-  if(NOT STRATA_ENABLE_HIP)
+  if(NOT STRATA_ENABLE_HIP OR STRATA_HIP_MINICPM5)
   # MiniCPM5-15B-A2.5B backend: GGUF loader, CPU FP32 oracle, GPU forward, prompt attention & DSpark speculative decode.
   add_library(strata_minicpm5 STATIC src/models/minicpm5/minicpm5.cu
                                      src/models/minicpm5/mcpm5_kernels.cu
@@ -1292,7 +1310,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_minicpm5 PUBLIC strata_runtime strata_artifact strata_memory strata_kernels
                                                strata_prefill strata_inkling2 strata_warnings ${_strata_gpu_runtime_target})
-  endif()  # NOT STRATA_ENABLE_HIP (minicpm5)
+  endif()  # minicpm5
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
   set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_ENABLE_HIP}>,-ffast-math,--use_fast_math>")
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -1304,12 +1322,20 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(strata_qwen35 PRIVATE strata_inkling2)
     target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_INKLING2=1)
   endif()
+  if(STRATA_ENABLE_HIP AND STRATA_HIP_GEMMA4)
+    target_link_libraries(strata_qwen35 PRIVATE strata_gemma4)
+    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_GEMMA4=1)
+  endif()
+  if(STRATA_ENABLE_HIP AND STRATA_HIP_MINICPM5)
+    target_link_libraries(strata_qwen35 PRIVATE strata_minicpm5)
+    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_MINICPM5=1)
+  endif()
   if(NOT STRATA_ENABLE_HIP)
     target_link_libraries(strata_qwen35 PRIVATE strata_inkling2 strata_minicpm5 strata_gemma4)
     target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_INKLING2=1)
-    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_CUDA_FAMILIES=1)
+    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_MINICPM5=1 STRATA_HAVE_GEMMA4=1)
   endif()
-  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
+  if((STRATA_ENABLE_CUDA OR STRATA_HIP_VISION) AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
     target_link_libraries(strata_qwen35 PRIVATE strata_vision)
     target_compile_definitions(strata_qwen35 PRIVATE STRATA_Q36_HAVE_VISION=1)
   endif()

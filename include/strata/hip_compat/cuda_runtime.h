@@ -156,9 +156,14 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
 #if defined(__HIPCC__)
 // CUDA's streaming (evict-first) load; HIP only has it for scalars, so vector loads (int4) are a plain load here.
 template <class T> __device__ __forceinline__ T __ldcs(const T* p) { return *p; }
+// CUDA's uncached (volatile) load.
+template <class T> __device__ __forceinline__ T __ldcv(const T* p) { return *static_cast<const volatile T*>(p); }
 #endif
 #define __trap() __builtin_trap()   // the compiled-out sm_80 paths (never selected on AMD)
 #define cudaDeviceMapHost hipDeviceMapHost
+#define cudaPointerAttributes hipPointerAttribute_t
+#define cudaPointerGetAttributes hipPointerGetAttributes
+#define cudaMemoryTypeDevice hipMemoryTypeDevice
 // CUDA callers use this only to load a kernel's code before first use; HIP loads it on launch.
 struct cudaFuncAttributes {};
 template <class Kernel>

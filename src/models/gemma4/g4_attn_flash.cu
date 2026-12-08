@@ -57,7 +57,7 @@ __device__ __forceinline__ void rope_cs(const float2* __restrict__ lo, const flo
 
 /// Bytes per 256-dim slice of one KV head row for type `T`.
 template <KvType T>
-__device__ __forceinline__ constexpr size_t kv_slice256_bytes() {
+__host__ __device__ __forceinline__ constexpr size_t kv_slice256_bytes() {   // __host__: HIP checks the callers below
     if constexpr (T == KvType::F32) return 256u * 4u;        // 1024 B
     else if constexpr (T == KvType::F16) return 256u * 2u;   // 512 B
     else if constexpr (T == KvType::Fp8) return 256u * 1u;   // 256 B
@@ -1776,6 +1776,9 @@ bool use_global_keqv_8h() {
         return !(v && v[0] == '0' && v[1] == '\0');
     }();
     if (!env_ok) return false;
+#if defined(STRATA_USE_HIP)
+    return false;   // NVIDIA assembly; HIP reports the gfx major as the compute capability
+#endif
     static int dev_ok[64] = {};   // 0 unknown, 1 no (< sm_80), 2 yes (sm_80+)
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {

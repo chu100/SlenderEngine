@@ -282,6 +282,9 @@ __global__ void __launch_bounds__(128) attention_simt_k(const __half* __restrict
 }
 
 bool vision_device_has_tc() {
+#if defined(STRATA_USE_HIP)
+    return false;   // NVIDIA assembly; HIP reports the gfx major as the compute capability
+#endif
     static int cached[64] = {};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {

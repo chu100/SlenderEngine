@@ -1452,6 +1452,9 @@ __global__ void k_prefill_attn_fa2(const Fa2Args) {}
 
 // Per-device FA2 path: 3 = sm_80+ double-buffered cp.async+m16n8k16, 2 = sm_75 single-buffered m16n8k8 x2, 1 = portable SIMT.
 int fa2_arch_tier(int dev, size_t sm80_smem) {
+#if defined(STRATA_USE_HIP)
+    return 1;   // the portable SIMT path: both tensor-core tiers are NVIDIA assembly
+#endif
     static int tier_cc[64] = {};   // 0 unknown, 1 SIMT, 2 sm_75 TC, 3 sm_80+ TC
     static int optin_smem[64] = {};
     if (dev < 0 || dev >= 64) return 1;

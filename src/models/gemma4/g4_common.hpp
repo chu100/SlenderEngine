@@ -43,7 +43,7 @@ struct G4StepArgs {
 /// The tanh form of GELU, the expression g4ref.cu's gelu() and llama.cpp use: 0.5 x (1 + tanh(sqrt(2/pi)(x + 0.044715x^3))).
 /// __host__ __device__ so one expression is both the host oracle and the kernel (g4ref's k_gelu_mul is the GPU copy);
 /// a plain C++ translation unit (g4_run.cpp) sees an ordinary inline function.
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define G4_HD __host__ __device__
 #else
 #define G4_HD

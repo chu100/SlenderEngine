@@ -13,9 +13,11 @@
 #define CUBLAS_COMPUTE_32F rocblas_datatype_f32_r
 #define CUBLAS_DEFAULT_MATH 0
 #define CUBLAS_GEMM_DEFAULT rocblas_gemm_algo_standard
+#define CUBLAS_GEMM_ALGO2 rocblas_gemm_algo_standard
 #define CUBLAS_OP_N rocblas_operation_none
 #define CUBLAS_OP_T rocblas_operation_transpose
 #define CUBLAS_STATUS_SUCCESS rocblas_status_success
+#define CUBLAS_STATUS_INTERNAL_ERROR rocblas_status_internal_error
 #define CUDA_R_16BF rocblas_datatype_bf16_r
 #define CUDA_R_16F rocblas_datatype_f16_r
 #define CUDA_R_32F rocblas_datatype_f32_r
@@ -23,6 +25,7 @@
 #define cublasDestroy rocblas_destroy_handle
 #define cublasHandle_t rocblas_handle
 #define cublasSetStream rocblas_set_stream
+#define cublasGetStream rocblas_get_stream
 #define cublasSetWorkspace rocblas_set_workspace
 #define cublasStatus_t rocblas_status
 
@@ -46,9 +49,11 @@ inline rocblas_status cublasGemmEx(rocblas_handle h, rocblas_operation trans_a,
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
 #define CUBLAS_DEFAULT_MATH HIPBLAS_DEFAULT_MATH
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
+#define CUBLAS_GEMM_ALGO2 HIPBLAS_GEMM_DEFAULT   // hipBLAS has no algorithm list: the retry is the same call
 #define CUBLAS_OP_N HIPBLAS_OP_N
 #define CUBLAS_OP_T HIPBLAS_OP_T
 #define CUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
+#define CUBLAS_STATUS_INTERNAL_ERROR HIPBLAS_STATUS_INTERNAL_ERROR
 #define CUDA_R_16BF HIP_R_16BF
 #define CUDA_R_16F HIP_R_16F
 #define CUDA_R_32F HIP_R_32F
@@ -61,6 +66,7 @@ inline rocblas_status cublasGemmEx(rocblas_handle h, rocblas_operation trans_a,
 #define cublasHandle_t hipblasHandle_t
 #define cublasSetMathMode hipblasSetMathMode
 #define cublasSetStream hipblasSetStream
+#define cublasGetStream hipblasGetStream
 #if hipblasVersionMajor < 3
 // hipBLAS 1.x / 2.x (ROCm 6.x) has no hipblasSetWorkspace; rocBLAS manages its own workspace.
 inline hipblasStatus_t cublasSetWorkspace(hipblasHandle_t h, void*, size_t) {
