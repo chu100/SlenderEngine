@@ -531,7 +531,7 @@ inline bool fused_ring() {
     for (const auto& f : lay.fmt) {
         const int fn = f.n_embd > 0 ? (int) f.n_embd : (int) n_embd;
         const int fff = f.n_ff > 0 ? (int) f.n_ff : (int) n_ff;
-        if (!fused::native_supported(f.gu_type, f.d_type, fn, fff)) { all = false; break; }
+        if (f.mixed_gu() || !fused::native_supported(f.gu_type, f.d_type, fn, fff)) { all = false; break; }
     }
     per_dev[dev].store(all ? 1 : 2, std::memory_order_relaxed);
     return all;
@@ -1943,6 +1943,11 @@ const MmqPlan& mmq_plan(int device = -1) {
     p.wmma_only.assign(p.layer.size(), 0);
     p.fallback = !on || layers <= 0;
     for (int64_t l = 0; on && l < layers; ++l) {
+        if (lay.native && lay.fmt[(size_t) l].mixed_gu()) {
+            // Mixed gate_type != up_type layer: use the FP16 dequant + GEMM path (iq_dequant_gu_f16 takes both types).
+            p.fallback = true;
+            continue;
+        }
         const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
         // #420: a tile on every GPU for these shapes (gate+up: 2*n_ff rows, down: n_embd rows), else the FP16 path
         if (!mmq::fits(gt, n_ff2) || !mmq::fits(dt, n_embd)) {
@@ -2040,12 +2045,12 @@ bool pf_group_scratch(int device = -1) {
                 if (f.had_gu || f.had_d) continue;
                 const int fn = f.n_embd > 0 ? (int) f.n_embd : (int) N;
                 const int fff = f.n_ff > 0 ? (int) f.n_ff : (int) FF;
-                if ((nat_geom || fused_nat_geom(fn, fff)) && fused::native_supported(f.gu_type, f.d_type, fn, fff)) {
+                if (!f.mixed_gu() && (nat_geom || fused_nat_geom(fn, fff)) && fused::native_supported(f.gu_type, f.d_type, fn, fff)) {
                     why = "a layer can take the fused expert kernels";
                     break;
                 }
 #if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                if (nvfp4_tc::available() && nvfp4_tc::supported(fn, fff, f.gu_type, f.d_type)) {
+                if (!f.mixed_gu() && nvfp4_tc::available() && nvfp4_tc::supported(fn, fff, f.gu_type, f.d_type)) {
                     why = "a layer can take the NVFP4 Tensor Core expert kernels";
                     break;
                 }
@@ -5690,10 +5695,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool moe_lora_l = false;
 #endif
                     const bool allow_fused = (m.group_cap == 0);
-                    const bool fused_nat = allow_fused && !moe_lora_l && (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
+                    const bool mixed_gu = lay.native && lay.fmt[(size_t) l].mixed_gu();
+                    const bool fused_nat = allow_fused && !mixed_gu && !moe_lora_l && (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
                                            fused_nat_geom(N, FF) && fused::native_supported(mmq_gt, mmq_dt, (int) N, (int) FF);
 #if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                    const bool nvfp4_tc_l = allow_fused && !moe_lora_l && stream_all && no_peer && lay.native && !had_gu && !had_d &&
+                    const bool nvfp4_tc_l = allow_fused && !mixed_gu && !moe_lora_l && stream_all && no_peer && lay.native && !had_gu && !had_d &&
                                             nvfp4_tc::available() && nvfp4_tc::supported((int) N, (int) FF, mmq_gt, mmq_dt) &&
                                             m.Xq != nullptr && m.GU != nullptr && m.H != nullptr &&
                                             m.xq_bytes >= nvfp4_tc::act_bytes((int) T, (int) N) &&
@@ -6165,7 +6171,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const auto t0 = std::chrono::steady_clock::now();
                                 constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
                                 // a Q2_0 layer (gate/up on the pool's Q2_0 kernels): ActQ activations, as decode's
-                                const bool q2 = strata::kernels::cpu::q2_native_kernels(cf.gu_type);
+                                const bool q2 = !cf.mixed_gu() && strata::kernels::cpu::q2_native_kernels(cf.gu_type);
                                 if (q2 && m.cpu_actq.size() < (size_t) T) m.cpu_actq.resize((size_t) T);
                                 if (!q2 && m.cpu_nact.size() < (size_t) T * AB) m.cpu_nact.resize((size_t) T * AB);
                                 std::vector<char> need((size_t) T, 0);
@@ -6259,7 +6265,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // P4-SMALL (fz_staged): a staged chunk's (< stream_all_min()) routed experts of a native layer the fused
                         // int8 kernels cover run directly where they sit (VRAM slot or staging ring slot) via group_bounds +
                         // experts_native, simultaneously with the CPU ExpertPool hybrid share (share_keeps_own_kernels).
-                        const bool fz_staged = !moe_lora_l && !stream_all &&
+                        const bool fz_staged = !moe_lora_l && !mixed_gu && !stream_all &&
                                                strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) &&
                                                lay.native && !fused_l && !wmma_l && !had_gu && !had_d &&
                                                share_keeps_own_kernels(rows_cpu) &&
@@ -7262,7 +7268,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.expert_fmt(l, e);
-                                strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                strata::kernels::iq_dequant_gu_f16(f.gu_type, f.eff_up_type(), blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
                                                                    m.dq_gu[q], m.cs,
                                                                    f.tail_off ? (const float*) (blob_dev + f.tail_off) : nullptr);
                                 strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
@@ -9242,7 +9248,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const bool moe_lora_l = false;
 #endif
         if (lm_cpu_rows > 0 && !moe_lora_l && lb.mixed != nullptr && cpu_pool_ != nullptr && m.src != nullptr && cpu_fmt != nullptr && !lay.mixed_experts &&
-            !strata::kernels::cpu::q2_native_kernels(cpu_fmt->gu_type)) {
+            (cpu_fmt->mixed_gu() || !strata::kernels::cpu::q2_native_kernels(cpu_fmt->gu_type))) {
             bool expect = false;
             pool_layer.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
         }
@@ -9862,7 +9868,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     dq = (dq + 1) % DQ;
                     if (lay.native) {
                         const auto& f = lay.expert_fmt(l, e);
-                        strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                        strata::kernels::iq_dequant_gu_f16(f.gu_type, f.eff_up_type(), blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
                                                            m.dq_gu[dq], cs, nullptr);
                         strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
                                                         nullptr);

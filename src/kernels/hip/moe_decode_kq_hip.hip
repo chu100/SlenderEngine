@@ -670,7 +670,7 @@ bool hip_native_moe_enabled() noexcept {
 bool hip_moe_gu_swiglu_kq(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                           const int32_t* n_groups, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
                           int64_t grid_groups, const void* x_q8_1, void* hq, void* stream) {
-    if (L.act != 0 || L.had_block != 0 || L.tail_off != 0 || L.gu_nib) return false;
+    if (L.act != 0 || L.had_block != 0 || L.tail_off != 0 || L.gu_nib || L.mixed_gu()) return false;
     if (!kq_type_supported(L.gu_type) || !kq_width_ok(L.gu_type, L.n_embd) || (L.n_ff % 32) != 0) return false;
 
     const int cn_cap = (cap_entries < kMaxChunk) ? static_cast<int>(cap_entries) : kMaxChunk;

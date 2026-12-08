@@ -336,6 +336,123 @@ void arena() {
                                                                                   strata::kernels::cpu::expert_layout(), err);
     check(ok && err.find("is not [640, 2560, 2]") != std::string::npos, "a down tensor of another shape is refused");
 }
+
+// ---- 4. mixed gate_type != up_type layers (llama.cpp Q4_K_M / Q5_K_M / Q6_K / IQ3_M)
+void mixed_gate_up() {
+    using fixture::Tensor;
+    constexpr int64_t H = 2048, FF = 512, NE = 2;
+    const uint32_t Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ3_S = 21;
+    strata::kernels::cpu::NativeFmt f0, f1, f2, f3;
+    std::string err;
+    if (!strata::kernels::cpu::native_fmt(Q4_K, Q6_K, Q4_K, H, FF, f0, err) ||
+        !strata::kernels::cpu::native_fmt(Q5_K, Q8_0, Q5_K, H, FF, f1, err) ||
+        !strata::kernels::cpu::native_fmt(Q6_K, Q8_0, Q8_0, H, FF, f2, err) ||
+        !strata::kernels::cpu::native_fmt(IQ3_S, Q5_K, Q4_K, H, FF, f3, err)) {
+        check(false, "mixed gate/up native_fmt failed: " + err);
+        return;
+    }
+    check(f0.mixed_gu() && f0.up_act_off == 0 && f0.down_off == f0.up_off + f0.up_row * (size_t) FF,
+          "mixed Q4_K/Q6_K: shares Q8_K activation buffer and exact down_off");
+    check(f1.mixed_gu() && f1.up_act_off > 0 && f1.up_act_off + f1.up_act_bytes <= strata::kernels::cpu::kNativeActBytes,
+          "mixed Q5_K/Q8_0: dual activation buffer (Q8_K + Q8_0) fits in kNativeActBytes");
+    check(f2.mixed_gu() && f2.up_act_off > 0 && f3.mixed_gu() && f3.up_act_off == 0,
+          "mixed Q6_K/Q8_0 (dual act) and IQ3_S/Q5_K (shared Q8_K act) geometry");
+
+    TempDir d;
+    const fs::path G = d.path / "mixed.gguf";
+    const std::vector<Tensor> ts = {
+        {"blk.0.ffn_gate_exps.weight", {H, FF, NE}, Q4_K, 41},
+        {"blk.0.ffn_up_exps.weight",   {H, FF, NE}, Q6_K, 42},
+        {"blk.0.ffn_down_exps.weight", {FF, H, NE}, Q4_K, 43},
+        {"blk.1.ffn_gate_exps.weight", {H, FF, NE}, Q5_K, 51},
+        {"blk.1.ffn_up_exps.weight",   {H, FF, NE}, Q8_0, 52},
+        {"blk.1.ffn_down_exps.weight", {FF, H, NE}, Q5_K, 53},
+        {"blk.2.ffn_gate_exps.weight", {H, FF, NE}, Q6_K, 61},
+        {"blk.2.ffn_up_exps.weight",   {H, FF, NE}, Q8_0, 62},
+        {"blk.2.ffn_down_exps.weight", {FF, H, NE}, Q8_0, 63},
+        {"blk.3.ffn_gate_exps.weight", {H, FF, NE}, IQ3_S, 71},
+        {"blk.3.ffn_up_exps.weight",   {H, FF, NE}, Q5_K, 72},
+        {"blk.3.ffn_down_exps.weight", {FF, H, NE}, Q4_K, 73},
+    };
+    const auto wg = fixture::write(G, {}, ts);
+    auto at = [&](size_t i) { return std::to_string(wg.data_start + wg.offsets[i]); };
+    const uint64_t o0 = 0;
+    const uint64_t o1 = o0 + f0.bytes * NE;
+    const uint64_t o2 = o1 + f1.bytes * NE;
+    const uint64_t o3 = o2 + f2.bytes * NE;
+    const uint64_t total = o3 + f3.bytes * NE;
+    const std::string manifest_text =
+        "# strata native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard] "
+        "(n_expert 2, total " + std::to_string(total) + ")\n"
+        "0 12,14 12 " + std::to_string(o0) + " " + std::to_string(f0.bytes) + " " + at(0) + " " + at(1) + " " + at(2) + "\n"
+        "1 13,8 13 "  + std::to_string(o1) + " " + std::to_string(f1.bytes) + " " + at(3) + " " + at(4) + " " + at(5) + "\n"
+        "2 14,8 8 "   + std::to_string(o2) + " " + std::to_string(f2.bytes) + " " + at(6) + " " + at(7) + " " + at(8) + "\n"
+        "3 21,13 12 " + std::to_string(o3) + " " + std::to_string(f3.bytes) + " " + at(9) + " " + at(10) + " " + at(11) + "\n";
+    const fs::path pack = d.path / "pack";
+    fs::create_directories(pack);
+    write_text(pack / "native_experts.txt", manifest_text);
+
+    bool ok = strata::kernels::cpu::expert_layout_load(pack.string(), 4, 512, err, H, FF);
+    check(ok, "mixed gate,up native_experts.txt loads" + (ok ? "" : ": " + err));
+    if (!ok) return;
+    const ExpertLayout& L = strata::kernels::cpu::expert_layout();
+    check(L.fmt[0].gu_type == 12 && L.fmt[0].up_type == 14 && L.fmt[1].gu_type == 13 && L.fmt[1].up_type == 8 &&
+              L.fmt[2].gu_type == 14 && L.fmt[2].up_type == 8 && L.fmt[3].gu_type == 21 && L.fmt[3].up_type == 13,
+          "parsed mixed gate/up types match manifest");
+    ok = strata::core::check_experts_gguf(G.string(), L, err);
+    check(ok, "check_experts_gguf accepts mixed gate/up GGUF" + (ok ? "" : ": " + err));
+
+    std::vector<uint8_t> dst((size_t) L.total, 0xCC);
+    const strata::core::LoadStats st = strata::core::load_experts_gguf(G.string(), dst.data(), L, 2);
+    check(st.ok && st.bytes == L.total && L.total == total, "load_experts_gguf reads mixed gate/up arena");
+
+    bool exact = true;
+    const uint8_t seeds[4][3] = {{41, 42, 43}, {51, 52, 53}, {61, 62, 63}, {71, 72, 73}};
+    for (int64_t l = 0; l < 4 && exact; ++l) {
+        const auto& fm = L.fmt[(size_t) l];
+        const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, fm.bytes - fm.down_off};
+        const uint64_t off[3] = {0, fm.up_off, fm.down_off};
+        for (int64_t e = 0; e < NE && exact; ++e)
+            for (int r = 0; r < 3 && exact; ++r) {
+                const uint8_t* got = dst.data() + L.blob_offset(l, e) + off[r];
+                for (uint64_t j = 0; j < per[r]; ++j)
+                    if (got[j] != fixture::pattern(seeds[l][r], (uint64_t) e * per[r] + j)) { exact = false; break; }
+            }
+    }
+    check(exact, "every mixed blob byte is [gate | up | down] verbatim from GGUF");
+
+    strata::core::FileExpertSource fsrc;
+    fsrc.set_gguf(G.string());
+    std::string ferr;
+    const bool opened = fsrc.open(pack.string(), 4, NE, ferr);
+    check(opened && fsrc.gguf_mode(), "FileExpertSource opens mixed gate/up GGUF in place" + (opened ? "" : ": " + ferr));
+    if (opened) {
+        bool same = true;
+        std::vector<uint8_t> cbuf((size_t) L.max_blob);
+        for (int64_t l = 0; l < 4; ++l) {
+            fsrc.begin_layer(l, nullptr, 0);
+            for (int64_t e = 0; e < NE; ++e) {
+                const uint8_t* b = fsrc.blob(l, e);
+                const size_t nb = (size_t) L.blob_bytes(l);
+                same = same && b != nullptr && std::memcmp(b, dst.data() + L.blob_offset(l, e), nb) == 0 &&
+                       fsrc.copy_blob(l, e, cbuf.data()) &&
+                       std::memcmp(cbuf.data(), dst.data() + L.blob_offset(l, e), nb) == 0;
+            }
+        }
+        check(same, "FileExpertSource blob() and copy_blob() match mixed gate/up arena byte-for-byte");
+    }
+
+    // Malformed gate,up tokens must be refused.
+    for (const char* bad_tok : {"12,14,8", "12,", ",14", "12,abc"}) {
+        TempDir dbad;
+        write_text(dbad.path / "native_experts.txt",
+                   "# strata native experts v3: (n_expert 2, total " + std::to_string(f0.bytes * NE) + ")\n0 " +
+                   std::string(bad_tok) + " 12 0 " + std::to_string(f0.bytes) + " 0 0 0\n");
+        std::string berr;
+        check(!strata::kernels::cpu::expert_layout_load(dbad.path.string(), 1, 512, berr, H, FF),
+              std::string("malformed gu_type token '") + bad_tok + "' is refused");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -363,6 +480,7 @@ int main(int argc, char** argv) {
     real_packs(argv[1]);
     columns();
     arena();
+    mixed_gate_up();
     std::printf(g_fail ? "expert_layout_test: %d FAILED\n" : "expert_layout_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
     } catch (const std::exception& e) {

@@ -328,7 +328,7 @@ inline LayerVram plan_layer(int64_t l, const strata::kernels::cpu::NativeFmt& f,
     for (const int t : c.fmts) listed = listed || t == f.gu_type;
     for (const int64_t s : c.skip) skipped = skipped || s == l;
     // [gate | up | down] exactly, no NVFP4 tail, the down rows a whole number of 16-byte words (the gathers copy them so)
-    const bool shape = f.n_embd == kNEmbd && f.n_ff == kNFf && f.gu_row == raw_gu_row(f.gu_type) &&
+    const bool shape = !f.mixed_gu() && f.n_embd == kNEmbd && f.n_ff == kNFf && f.gu_row == raw_gu_row(f.gu_type) &&
                        f.up_off == (uint64_t) kNFf * f.gu_row && f.down_off == 2 * f.up_off && f.bytes > f.down_off &&
                        f.tail_off == 0 && (f.bytes - f.down_off) % 16 == 0;
     if (c.on && c.error.empty() && listed && !skipped && fmt_built(f.gu_type) && shape) {

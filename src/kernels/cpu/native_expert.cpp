@@ -247,52 +247,71 @@ bool kq256_supported(int type) noexcept {
 }
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
+    return native_fmt(gu_type, gu_type, d_type, n_embd, n_ff, f, err);
+}
+
+bool native_fmt(int gate_type, int up_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
     // The trellis types (Gyro, ggml types 144-146) are not in a ggml built from upstream (and an upstream ggml indexes its
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
-    const bool tq_g = tq_supported(gu_type), tq_d = tq_supported(d_type);
-    const ggml_type_traits_cpu* tg = tq_g ? nullptr : traits(gu_type);
+    const bool tq_g = tq_supported(gate_type), tq_u = tq_supported(up_type), tq_d = tq_supported(d_type);
+    const ggml_type_traits_cpu* tg = tq_g ? nullptr : traits(gate_type);
+    const ggml_type_traits_cpu* tu = tq_u ? nullptr : traits(up_type);
     const ggml_type_traits_cpu* td = tq_d ? nullptr : traits(d_type);
-    if ((!tq_g && (tg == nullptr || tg->vec_dot == nullptr)) || (!tq_d && (td == nullptr || td->vec_dot == nullptr))) {
-        err = "native experts: ggml-cpu has no dot product for type " +
-              std::to_string(!tq_g && !(tg && tg->vec_dot) ? gu_type : d_type);
+    if ((!tq_g && (tg == nullptr || tg->vec_dot == nullptr)) ||
+        (!tq_u && (tu == nullptr || tu->vec_dot == nullptr)) ||
+        (!tq_d && (td == nullptr || td->vec_dot == nullptr))) {
+        const int bad = (!tq_g && !(tg && tg->vec_dot)) ? gate_type
+                        : ((!tq_u && !(tu && tu->vec_dot)) ? up_type : d_type);
+        err = "native experts: ggml-cpu has no dot product for type " + std::to_string(bad);
         return false;
     }
     const ggml_type vdt_g = tq_g ? GGML_TYPE_Q8_0 : tg->vec_dot_type;
+    const ggml_type vdt_u = tq_u ? GGML_TYPE_Q8_0 : tu->vec_dot_type;
     const ggml_type vdt_d = tq_d ? GGML_TYPE_Q8_0 : td->vec_dot_type;
     const ggml_type_traits_cpu* ag = traits(vdt_g);
+    const ggml_type_traits_cpu* au = traits(vdt_u);
     const ggml_type_traits_cpu* ad = traits(vdt_d);
-    if (ag == nullptr || ag->from_float == nullptr || ad == nullptr || ad->from_float == nullptr) {
+    if (ag == nullptr || ag->from_float == nullptr || au == nullptr || au->from_float == nullptr ||
+        ad == nullptr || ad->from_float == nullptr) {
         err = "native experts: ggml-cpu cannot quantize an activation for this layer";
         return false;
     }
-    if ((tq_g ? n_embd % kTqBlock : n_embd % ggml_blck_size((ggml_type) gu_type)) ||
+    if ((tq_g ? n_embd % kTqBlock : n_embd % ggml_blck_size((ggml_type) gate_type)) ||
+        (tq_u ? n_embd % kTqBlock : n_embd % ggml_blck_size((ggml_type) up_type)) ||
         (tq_d ? n_ff % kTqBlock : n_ff % ggml_blck_size((ggml_type) d_type)) ||
-        n_embd % ggml_blck_size(vdt_g) || n_ff % ggml_blck_size(vdt_d)) {
+        n_embd % ggml_blck_size(vdt_g) || n_embd % ggml_blck_size(vdt_u) || n_ff % ggml_blck_size(vdt_d)) {
         err = "native experts: expert geometry is not whole blocks";
         return false;
     }
-    f.gu_type = gu_type;
+    f.gu_type = gate_type;
+    f.up_type = up_type;
     f.d_type = d_type;
     f.gu_act = (int) vdt_g;
+    f.up_act = (int) vdt_u;
     f.d_act = (int) vdt_d;
     f.n_embd = n_embd;
     f.n_ff = n_ff;
-    f.gu_row = tq_g ? (size_t) (n_embd / kTqBlock) * tq_block_bytes(gu_type) : ggml_row_size((ggml_type) gu_type, n_embd);
+    f.gu_row = tq_g ? (size_t) (n_embd / kTqBlock) * tq_block_bytes(gate_type) : ggml_row_size((ggml_type) gate_type, n_embd);
+    f.up_row = tq_u ? (size_t) (n_embd / kTqBlock) * tq_block_bytes(up_type) : ggml_row_size((ggml_type) up_type, n_embd);
     f.d_row = tq_d ? (size_t) (n_ff / kTqBlock) * tq_block_bytes(d_type) : ggml_row_size((ggml_type) d_type, n_ff);
     f.up_off = f.gu_row * (size_t) n_ff;
-    f.down_off = 2 * f.up_off;
+    f.down_off = f.up_off + f.up_row * (size_t) n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
+    f.tail_off = 0;
     // NVFP4 in any projection: one scale tail per blob; a mixed expert (e.g. NVFP4 gate/up + Q8_0 down) has 1.0 for
     // the other projection's scale (tools/iq_pack.py), so every path below multiplies by the tail unconditionally
-    if (gu_type == kNvfp4Type || d_type == kNvfp4Type) {
+    if (gate_type == kNvfp4Type || up_type == kNvfp4Type || d_type == kNvfp4Type) {
         f.tail_off = f.bytes;
         f.bytes += kNvfp4Tail;
     }
     f.act_bytes = ggml_row_size(vdt_g, n_embd);
+    f.up_act_bytes = ggml_row_size(vdt_u, n_embd);
+    f.up_act_off = (vdt_u == vdt_g) ? 0 : ((f.act_bytes + 63u) & ~(size_t) 63u);
     f.h_bytes = ggml_row_size(vdt_d, n_ff);
-    if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes || n_ff > kNativeFFMax) {
+    if (f.act_bytes > kNativeActBytes || (f.up_act_off + f.up_act_bytes) > kNativeActBytes ||
+        f.h_bytes > kNativeHBytes || n_ff > kNativeFFMax) {
         err = "native experts: activation or intermediate width larger than the pool's buffers";
         return false;
     }
@@ -406,9 +425,15 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
-    if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
-    if (q8k_avx1(f.gu_act)) { q8k_quant_avx1(x, dst, f.n_embd); return; }
-    traits(f.gu_act)->from_float(x, dst, f.n_embd);
+    auto quant_one = [&](int act_type, void* out) {
+        if (q8k_avx2(act_type)) { q8k_quant_avx2(x, out, f.n_embd); return; }
+        if (q8k_avx1(act_type)) { q8k_quant_avx1(x, out, f.n_embd); return; }
+        traits(act_type)->from_float(x, out, f.n_embd);
+    };
+    quant_one(f.gu_act, dst);
+    if (f.up_act_off != 0) {
+        quant_one(f.eff_up_act(), static_cast<uint8_t*>(dst) + f.up_act_off);
+    }
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
@@ -449,8 +474,67 @@ int native_gu_mt_min(int gu_type) {
 }
 
 template <NativeArithmetic Arithmetic>
+void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
+                           int r0, int r1);
+
+template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.mixed_gu()) {
+        // Mixed gate_type != up_type: compute gate and up separately using each type's own single-matrix row
+        // dispatcher and activation format (up's activation sits at act[t] + f.up_act_off when vec_dot_types differ),
+        // then apply optional NVFP4 tail scales and SwiGLU/GeGLU.
+        float sg = 1.f, su = 1.f;
+        if (f.tail_off) {
+            float tail[4];
+            std::memcpy(tail, blob + f.tail_off, sizeof tail);
+            sg = tail[0];
+            su = tail[1];
+        }
+        NativeFmt fg = f;
+        fg.d_type = f.gu_type;
+        fg.d_act = f.gu_act;
+        fg.d_row = f.gu_row;
+        fg.n_ff = f.n_embd;
+        fg.down_off = 0;
+        fg.tail_off = 0;
+        NativeFmt fu = fg;
+        fu.d_type = f.eff_up_type();
+        fu.d_act = f.eff_up_act();
+        fu.d_row = f.eff_up_row();
+        const size_t up_row = f.eff_up_row();
+        float gbuf[MAXT][64], ubuf[MAXT][64];
+        float* gp[MAXT];
+        float* up[MAXT];
+        const void* act_g[MAXT];
+        const void* act_u[MAXT];
+        for (int t0 = 0; t0 < nt; t0 += MAXT) {
+            const int tcnt = (std::min)(nt - t0, MAXT);
+            for (int k = 0; k < tcnt; ++k) {
+                gp[k] = gbuf[k];
+                up[k] = ubuf[k];
+                act_g[k] = act[t0 + k];
+                act_u[k] = static_cast<const uint8_t*>(act[t0 + k]) + f.up_act_off;
+            }
+            for (int c0 = r0; c0 < r1; c0 += 64) {
+                const int cnt = (std::min)(r1 - c0, 64);
+                native_down_rows_impl<Arithmetic>(fg, blob + (size_t) c0 * f.gu_row, act_g, tcnt, gp, 0, cnt);
+                native_down_rows_impl<Arithmetic>(fu, blob + f.up_off + (size_t) c0 * up_row, act_u, tcnt, up, 0, cnt);
+                for (int k = 0; k < tcnt; ++k) {
+                    float* dst = ff[t0 + k] + c0;
+                    for (int i = 0; i < cnt; ++i) {
+                        const float g = gbuf[k][i] * sg;
+                        const float u = ubuf[k][i] * su;
+                        if (f.act == 1)
+                            dst[i] = 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * g * (1.0f + 0.044715f * g * g))) * u;
+                        else
+                            dst[i] = (g / (1.f + std::exp(-g))) * u;
+                    }
+                }
+            }
+        }
+        return;
+    }
     if (f.act == 1) {   // MM2b GeGLU (Gemma 4): fast AVX-512 / AVX2+VNNI K-quant & legacy kernels + IQ + ggml fallback
         if (cpu_avx512_ok() && !no_kq512() && kq512_supported(f.gu_type) && nt >= 1) {
             kq512_gu_rows_geglu(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);

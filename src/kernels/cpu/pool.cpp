@@ -1498,7 +1498,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const bool has_gu_lora = (ml != nullptr && mjobs_[e].expert_id >= 0 &&
                                           (ml->gate != nullptr || ml->up != nullptr));
                 const bool has_down_lora = (ml != nullptr && mjobs_[e].expert_id >= 0 && ml->down != nullptr);
-                if (gu && q2_native_kernels(nfmt->gu_type)) {
+                if (gu && !nfmt->mixed_gu() && q2_native_kernels(nfmt->gu_type)) {
                     // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
                     thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
                     float* gp[MAXT];
@@ -1530,13 +1530,19 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     fg.down_off = 0;
                     fg.tail_off = 0;
                     NativeFmt fu = fg;
+                    fu.d_type = nfmt->eff_up_type();
+                    fu.d_act = nfmt->eff_up_act();
+                    fu.d_row = nfmt->eff_up_row();
                     fu.down_off = nfmt->up_off;
+                    const void* nact_up[MAXT];
+                    for (int t = 0; t < mjobs_[e].nt; ++t)
+                        nact_up[t] = static_cast<const uint8_t*>(mjobs_[e].nact[t]) + nfmt->up_act_off;
                     if (narithmetic_ == NativeArithmetic::WindowInvariant) {
                         native_down_rows_invariant(fg, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, gp, r0, r1);
-                        native_down_rows_invariant(fu, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, up, r0, r1);
+                        native_down_rows_invariant(fu, mjobs_[e].blob, nact_up, mjobs_[e].nt, up, r0, r1);
                     } else {
                         native_down_rows(fg, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, gp, r0, r1);
-                        native_down_rows(fu, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, up, r0, r1);
+                        native_down_rows(fu, mjobs_[e].blob, nact_up, mjobs_[e].nt, up, r0, r1);
                     }
                     if (nfmt->tail_off != 0) {
                         float tail[4];
@@ -1815,7 +1821,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         }
         nfmt_ = &f;
         narithmetic_ = arithmetic;
-        const int64_t gu_row_bytes = (int64_t) f.gu_row * 2;
+        const int64_t gu_row_bytes = (int64_t) f.gu_row + (int64_t) f.eff_up_row();
         const int64_t d_row_bytes = (int64_t) f.d_row;
         if (fused_on_ && numa_n_ == 0) {   // STRATA_POOL_FUSED: one batch, mode 7 (pool.hpp)
             r5_ = (int64_t) nb * f.n_ff;

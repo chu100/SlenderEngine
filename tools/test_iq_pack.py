@@ -381,14 +381,14 @@ def expert(seed, shape):
     return np.random.default_rng(seed).standard_normal((N_EXPERT, *shape)).astype(np.float32)
 
 
-def split_model(root, name="model", split_layer=True, dup=False, split_no=None, gate1=None, seed=0):
+def split_model(root, name="model", split_layer=True, dup=False, split_no=None, gate1=None, seed=0, gate1_shape=None):
     """Writes the 4 shards; returns their paths."""
     gate1 = Q.Q8_0 if gate1 is None else gate1      # not a default arg: the module imports without gguf-py
     gu, dn = (32, 32), (32, 32)
     router = [(f"blk.{l}.ffn_gate_inp.weight", np.full((N_EXPERT, 32), 0.5, np.float32), Q.F32) for l in (0, 1)]
     l0 = [(f"blk.0.ffn_{r}_exps.weight", expert(seed + 10 + i, gu if r != "down" else dn), Q.Q8_0)
           for i, r in enumerate(("gate", "up", "down"))]
-    l1_gu = [("blk.1.ffn_gate_exps.weight", expert(seed + 20, gu), gate1),
+    l1_gu = [("blk.1.ffn_gate_exps.weight", expert(seed + 20, gate1_shape or gu), gate1),
              ("blk.1.ffn_up_exps.weight", expert(seed + 21, gu), Q.Q8_0)]
     l1_d = [("blk.1.ffn_down_exps.weight", expert(seed + 22, dn), Q.F32)]
     shards = [[], router + l0 + (l1_d if split_layer else []), l1_gu + ([] if split_layer else l1_d),
@@ -498,13 +498,13 @@ class SplitArtifactTests(unittest.TestCase):
     def test_wrong_type_or_shape_leaves_the_pack_alone(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
-            paths = split_model(root, gate1=Q.F32)            # layer 1: gate F32, up Q8_0
+            paths = split_model(root, gate1=Q.F32, gate1_shape=(16, 32))   # layer 1: gate shape differs from up
             pack = root / "pack"
             pack.mkdir()
             (pack / "native_experts.txt").write_text("previous pack")
             rc, log = run_pack(paths[0], pack)
             self.assertEqual(rc, 1)
-            self.assertIn("layer 1: gate and up differ in type", log)
+            self.assertIn("layer 1: gate and up differ in shape", log)
             self.assertEqual((pack / "native_experts.txt").read_text(), "previous pack")
             self.assertFalse((pack / "dense.bin").exists())
 
@@ -733,8 +733,12 @@ class V31HeaderOnlyLayoutTests(unittest.TestCase):
                     m.where[ti.name] = (g, ti, Map, p)
             return iq_pack.expert_layout(m, first)
 
-    def test_gate_and_up_must_agree_ud_iq1_s_is_refused(self):
-        self.assertEqual(self.layout("UD-IQ1_S"), "layer 18: gate and up differ in type")
+    def test_mixed_gate_up_ud_iq1_s_is_packed_with_pair_column(self):
+        layout, text, n_expert, _total = self.layout("UD-IQ1_S")
+        self.assertEqual(n_expert, 512)
+        rows = [ln.split() for ln in text.splitlines()[1:]]
+        self.assertIn(",", rows[18][1])
+        self.assertEqual(rows[18][1], "%d,%d" % (layout[18][5][0].type_id, layout[18][5][1].type_id))
 
     def test_q5_0_downs_are_packed_with_their_type_id(self):
         for set_name, n_q5 in (("UD-IQ4_XS", 33), ("UD-Q3_K_XL", 20), ("UD-IQ2_XS", 1), ("UD-Q2_K_XL", 1), ("UD-IQ3_XXS", 0), ("UD-IQ1_M", 0)):
@@ -836,6 +840,109 @@ class SeparatePleEngramTests(unittest.TestCase):
             ], split=(1, 2, 882), arch=False)
             with self.assertRaisesRegex(ValueError, "does not declare itself shard 2 of 2"):
                 iq_pack.Model(s1)
+
+
+class MixedGateUpTests(unittest.TestCase):
+    """Mixed gate != up routed expert packing (standard llama.cpp Q4_K_M / Q5_K_M / Q6_K / IQ3_M recipes)."""
+    setUpClass = require_gguf_py(unittest.TestCase)
+
+    def test_mixed_gate_up_layout_and_experts_bin(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            src = root / "mixed.gguf"
+            out = root / "pack"
+            (out / "tokenizer").mkdir(parents=True)
+            for name in ("vocab.json", "chat_template.jinja"):
+                (out / "tokenizer" / name).touch()
+
+            ne, n_ff, n_embd = 2, 4, 256
+            # Layer 0: Q4_K gate, Q6_K up, Q4_K down (Q4_K_M L0-9)
+            # Layer 1: Q5_K gate, Q8_0 up, Q5_K down (Q5_K_M L0-9)
+            # Layer 2: Q6_K gate, Q8_0 up, Q8_0 down (Q6_K L0-9 / Q4_K_M L39)
+            # Layer 3: IQ3_S gate, Q5_K up, Q4_K down (IQ3_M L0-9; raw byte buffer for IQ3_S)
+            # Layer 4: Q4_K gate, Q4_K up, Q4_K down (same-type layer must keep single gu_type syntax)
+            spec = [
+                (0, Q.Q4_K, 144, Q.Q6_K, 210, Q.Q4_K, 144),
+                (1, Q.Q5_K, 176, Q.Q8_0, 272, Q.Q5_K, 176),
+                (2, Q.Q6_K, 210, Q.Q8_0, 272, Q.Q8_0, 272),
+                (3, Q.IQ3_S, 110, Q.Q5_K, 176, Q.Q4_K, 144),
+                (4, Q.Q4_K, 144, Q.Q4_K, 144, Q.Q4_K, 144),
+            ]
+            writer = GGUFWriter(src, "qwen4exp")
+            for l, gt, gb, ut, ub, dt, db in spec:
+                writer.add_tensor(f"blk.{l}.ffn_gate_inp.weight",
+                                  quants.quantize(np.ones((ne, n_embd), np.float32), Q.BF16), raw_dtype=Q.BF16)
+                g_raw = np.full((ne, n_ff, gb), 0x10 + l, dtype=np.uint8)
+                u_raw = np.full((ne, n_ff, ub), 0x20 + l, dtype=np.uint8)
+                d_raw = np.full((ne, n_embd, db), 0x30 + l, dtype=np.uint8)
+                writer.add_tensor(f"blk.{l}.ffn_gate_exps.weight", g_raw, raw_dtype=gt)
+                writer.add_tensor(f"blk.{l}.ffn_up_exps.weight", u_raw, raw_dtype=ut)
+                writer.add_tensor(f"blk.{l}.ffn_down_exps.weight", d_raw, raw_dtype=dt)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+
+            log = io.StringIO()
+            argv = ["iq_pack.py", "--gguf", str(src), "--out", str(out), "--experts-bin"]
+            with patch.object(sys, "argv", argv), contextlib.redirect_stdout(log):
+                self.assertEqual(iq_pack.main(), 0)
+
+            text = (out / "native_experts.txt").read_text(encoding="utf-8")
+            data_lines = [ln for ln in text.splitlines() if ln and not ln.startswith("#")]
+            self.assertEqual(len(data_lines), len(spec))
+            # Mixed layers emit "gate_id,up_id"; same-type layer emits single "gu_id".
+            self.assertEqual(data_lines[0].split()[1], f"{int(Q.Q4_K)},{int(Q.Q6_K)}")
+            self.assertEqual(data_lines[1].split()[1], f"{int(Q.Q5_K)},{int(Q.Q8_0)}")
+            self.assertEqual(data_lines[2].split()[1], f"{int(Q.Q6_K)},{int(Q.Q8_0)}")
+            self.assertEqual(data_lines[3].split()[1], f"{int(Q.IQ3_S)},{int(Q.Q5_K)}")
+            self.assertEqual(data_lines[4].split()[1], f"{int(Q.Q4_K)}")
+
+            # Verify exact blob sizes and bytes inside experts.bin: [gate | up | down]
+            ebin = (out / "experts.bin").read_bytes()
+            off = 0
+            for l, gt, gb, ut, ub, dt, db in spec:
+                fields = data_lines[l].split()
+                g_bytes, u_bytes, d_bytes = n_ff * gb, n_ff * ub, n_embd * db
+                blob_bytes = g_bytes + u_bytes + d_bytes
+                self.assertEqual(int(fields[3]), off)
+                self.assertEqual(int(fields[4]), blob_bytes)
+                for e in range(ne):
+                    chunk = ebin[off + e * blob_bytes : off + (e + 1) * blob_bytes]
+                    self.assertEqual(chunk[:g_bytes], bytes([0x10 + l]) * g_bytes)
+                    self.assertEqual(chunk[g_bytes : g_bytes + u_bytes], bytes([0x20 + l]) * u_bytes)
+                    self.assertEqual(chunk[g_bytes + u_bytes :], bytes([0x30 + l]) * d_bytes)
+                off += blob_bytes * ne
+            self.assertEqual(len(ebin), off)
+
+    def test_same_type_pack_stays_unchanged_and_shape_mismatch_refused(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            same = root / "same.gguf"
+            w = GGUFWriter(same, "qwen4exp")
+            w.add_tensor("blk.0.ffn_gate_inp.weight", quants.quantize(np.ones((2, 256), np.float32), Q.BF16), raw_dtype=Q.BF16)
+            w.add_tensor("blk.0.ffn_gate_exps.weight", np.zeros((2, 4, 144), np.uint8), raw_dtype=Q.Q4_K)
+            w.add_tensor("blk.0.ffn_up_exps.weight", np.zeros((2, 4, 144), np.uint8), raw_dtype=Q.Q4_K)
+            w.add_tensor("blk.0.ffn_down_exps.weight", np.zeros((2, 256, 144), np.uint8), raw_dtype=Q.Q4_K)
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            got = iq_pack.expert_layout(iq_pack.Model(same), same)
+            self.assertIsInstance(got, tuple)
+            _, text, _, _ = got
+            self.assertTrue(text.startswith("# strata native experts v3:"))
+            row = [ln for ln in text.splitlines() if ln and not ln.startswith("#")][0]
+            self.assertEqual(row.split()[1], str(int(Q.Q4_K)))
+            self.assertNotIn(",", row.split()[1])
+
+            bad = root / "bad_shape.gguf"
+            w2 = GGUFWriter(bad, "qwen4exp")
+            w2.add_tensor("blk.0.ffn_gate_inp.weight", quants.quantize(np.ones((2, 256), np.float32), Q.BF16), raw_dtype=Q.BF16)
+            w2.add_tensor("blk.0.ffn_gate_exps.weight", np.zeros((2, 4, 144), np.uint8), raw_dtype=Q.Q4_K)
+            w2.add_tensor("blk.0.ffn_up_exps.weight", np.zeros((2, 8, 210), np.uint8), raw_dtype=Q.Q6_K)
+            w2.add_tensor("blk.0.ffn_down_exps.weight", np.zeros((2, 256, 144), np.uint8), raw_dtype=Q.Q4_K)
+            w2.write_header_to_file(); w2.write_kv_data_to_file(); w2.write_tensors_to_file(); w2.close()
+            res = iq_pack.expert_layout(iq_pack.Model(bad), bad)
+            self.assertIsInstance(res, str)
+            self.assertIn("differ in shape", res)
 
 
 if __name__ == "__main__":

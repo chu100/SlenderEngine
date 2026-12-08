@@ -1849,7 +1849,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
     role_file_.assign((size_t) (3 * n_layers_), 0);
     for (int64_t l = 0; l < n_layers_; ++l) {
         const auto& fm = lay.fmt[(size_t) l];
-        const uint64_t per[3] = {fm.up_off, fm.up_off, lay.bytes[(size_t) l] - fm.down_off};
+        const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, lay.bytes[(size_t) l] - fm.down_off};
         const size_t drive = n_stripes >= 2 ? (size_t) (l % (int64_t) n_stripes) : 0;
         bool layer_striped = (n_stripes >= 2);
         for (int r = 0; r < 3; ++r) {
@@ -6784,7 +6784,8 @@ inline bool cpu_type_supports_wide_nt(int t) noexcept {
     return t == 8 || t == 12 || t == 7 || t == 13 || t == 14;
 }
 inline int cpu_job_max_t(bool native, const strata::kernels::cpu::NativeFmt* f) noexcept {
-    if (native && f != nullptr && cpu_type_supports_wide_nt(f->gu_type) && cpu_type_supports_wide_nt(f->d_type))
+    if (native && f != nullptr && cpu_type_supports_wide_nt(f->gu_type) &&
+        cpu_type_supports_wide_nt(f->eff_up_type()) && cpu_type_supports_wide_nt(f->d_type))
         return strata::kernels::cpu::MAXT;
     return 8;
 }
@@ -7570,7 +7571,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // Single-GPU and multi-GPU: skip quantizing any token that has 0 CPU misses (all experts on GPU or skipped).
         for (int64_t t = 0; t < n_tok; ++t) {
             if (t < 64 && ((tok_used >> t) & 1ull) == 0) continue;
-            if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
+            if (native && !lay.fmt[(size_t) d.layers].mixed_gu() &&
+                strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * (size_t) h_dim, (int) h_dim, d.act_multi[(size_t) t]);
             else if (native)
                 native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * (size_t) h_dim, d.nact_multi.data() + (size_t) t * kNativeActBytes);
@@ -7580,7 +7582,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     static thread_local std::vector<uint8_t> cold_act;
     const bool cold_diff_act = native && lay.mixed_experts &&
-                               lay.cold_fmt[(size_t) d.layers].gu_act != lay.fmt[(size_t) d.layers].gu_act;
+                               (lay.cold_fmt[(size_t) d.layers].gu_act != lay.fmt[(size_t) d.layers].gu_act ||
+                                lay.cold_fmt[(size_t) d.layers].eff_up_act() != lay.fmt[(size_t) d.layers].eff_up_act());
     if (any_cpu && cold_diff_act) {
         if (cold_act.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
             cold_act.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
@@ -8213,14 +8216,14 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
-            const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+            const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
             for (int r = 0; r < 3; ++r) {
                 const std::string path = expert_gguf_file(gguf, lay, l, r);
                 auto& f = files[path];
                 if (!f) f = std::make_unique<strata::GgufFile>(path);
                 const std::string name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
                 const strata::TensorInfo* t = f->find(name);
-                const uint64_t want_type = (uint64_t) (r < 2 ? fm.gu_type : fm.d_type);
+                const uint64_t want_type = (uint64_t) (r == 0 ? fm.gu_type : (r == 1 ? fm.eff_up_type() : fm.d_type));
                 // GGUF order: dim 0 is the row (the input), dim 1 the rows, dim 2 the experts
                 const uint64_t cols = (uint64_t) (r < 2 ? fm.n_embd : fm.n_ff);
                 const uint64_t rows = (uint64_t) (r < 2 ? fm.n_ff : fm.n_embd);
@@ -8284,7 +8287,8 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         uint64_t max_chunk = 0;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
-            max_chunk = std::max<uint64_t>(max_chunk, std::max<uint64_t>(fm.up_off, lay.bytes[(size_t) l] - fm.down_off) * 16);
+            const uint64_t role_max = (std::max)(fm.up_off, (std::max)(fm.down_off - fm.up_off, lay.bytes[(size_t) l] - fm.down_off));
+            max_chunk = (std::max)(max_chunk, role_max * 16);
         }
         std::mutex err_mu;
         std::string err;
@@ -8306,7 +8310,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 wait_ready(l);
                 const auto& fm = lay.fmt[(size_t) l];
                 const uint64_t blob = lay.bytes[(size_t) l];
-                const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+                const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
                 const uint64_t at[3] = {0, fm.up_off, fm.down_off};
                 for (int r = 0; r < 3 && !bad; ++r) {
                     // the handle is kept while consecutive roles share a file (every layer of a v3 pack)
@@ -8385,7 +8389,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             wait_ready(l);
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
-            const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+            const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
             const uint64_t at[3] = {0, fm.up_off, fm.down_off};
             for (int r = 0; r < 3; ++r) {
                 // the handle is kept while consecutive roles share a file (every layer of a v3 pack)

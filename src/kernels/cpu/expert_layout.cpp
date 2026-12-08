@@ -423,6 +423,7 @@ void act_quant_any(const float* x, int n, ActQ& a) {
 // Without ggml-cpu no native pack loads (expert_layout_load refuses), so these are never reached.
 bool native_experts_available() noexcept { return false; }
 bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err) { err = "built without native experts"; return false; }
+bool native_fmt(int, int, int, int64_t, int64_t, NativeFmt&, std::string& err) { err = "built without native experts"; return false; }
 void native_quant_act(const NativeFmt&, const float*, void*) { std::abort(); }
 void native_quant_h(const NativeFmt&, const float*, void*) { std::abort(); }
 int native_gu_mt_min(int) { return 2; }
@@ -477,29 +478,54 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             }
             continue;
         }
+        auto parse_gu_tok = [](const std::string& tok, int& gate_t, int& up_t) -> bool {
+            auto parse_nonneg = [](const std::string& s, int& out) -> bool {
+                if (s.empty()) return false;
+                long long v = 0;
+                for (char ch : s) {
+                    if (ch < '0' || ch > '9') return false;
+                    v = v * 10 + (ch - '0');
+                    if (v > 1000000) return false;
+                }
+                out = (int) v;
+                return true;
+            };
+            const size_t comma = tok.find(',');
+            if (comma == std::string::npos) {
+                if (!parse_nonneg(tok, gate_t)) return false;
+                up_t = gate_t;
+                return true;
+            }
+            if (tok.find(',', comma + 1) != std::string::npos) return false;
+            return parse_nonneg(tok.substr(0, comma), gate_t) && parse_nonneg(tok.substr(comma + 1), up_t);
+        };
         std::istringstream ss(line);
-        long long l = -1, gt = -1, dt = -1;
+        long long l = -1, dt = -1;
+        std::string gt_tok;
+        int gt = -1, ut = -1;
         unsigned long long off = 0, blob = 0, go = 0, uo = 0, dox = 0;
-        if (!(ss >> l >> gt >> dt >> off >> blob) || l < 0 || l >= n_layers) {
+        if (!(ss >> l >> gt_tok >> dt >> off >> blob) || !parse_gu_tok(gt_tok, gt, ut) || l < 0 || l >= n_layers) {
             err = "native_experts.txt: a malformed line: " + line;
             return false;
         }
         NativeFmt f;
-        if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err)) return false;
+        if (!native_fmt(gt, ut, (int) dt, n_embd, n_ff, f, err)) return false;
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);
             return false;
         }
         if (L.version == 6) {
-            long long cgt = -1, cdt = -1;
+            std::string cgt_tok;
+            int cgt = -1, cut = -1;
+            long long cdt = -1;
             unsigned long long cblob = 0;
-            if (!(ss >> cgt >> cdt >> cblob)) {
+            if (!(ss >> cgt_tok >> cdt >> cblob) || !parse_gu_tok(cgt_tok, cgt, cut)) {
                 err = "native_experts.txt v6: missing cold format columns: " + line;
                 return false;
             }
             NativeFmt cf;
-            if (!native_fmt((int) cgt, (int) cdt, n_embd, n_ff, cf, err)) return false;
+            if (!native_fmt(cgt, cut, (int) cdt, n_embd, n_ff, cf, err)) return false;
             if (cf.bytes != cblob) {
                 err = "native_experts.txt v6: layer " + std::to_string(l) + " cold blob is " + std::to_string(cblob) +
                       " B but its formats make " + std::to_string(cf.bytes);
@@ -638,7 +664,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 return false;
             }
             // the Q2_0 rows quantize their activations with Strata's own act_quant_any, which does not rotate
-            if ((f.had_gu && f.gu_type == 42) || (f.had_d && f.d_type == 42)) {
+            if ((f.had_gu && (f.gu_type == 42 || f.eff_up_type() == 42)) || (f.had_d && f.d_type == 42)) {
                 err = "hadamard.txt: layer " + std::to_string(l) + " folds a Q2_0 expert, which this engine cannot rotate";
                 return false;
             }

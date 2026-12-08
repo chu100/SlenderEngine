@@ -2932,7 +2932,7 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
         for (int t = 0; t < kTok; ++t) {
             for (int64_t i = 0; i < h; ++i) x[(size_t) i] = std::sin((float) (i + 13 * t + 7 * (int) l) * 0.031f);
             const size_t at = (size_t) l * kTok + (size_t) t;
-            if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), (int) h, qact[at]);
+            if (!lay.fmt[(size_t) l].mixed_gu() && cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), (int) h, qact[at]);
             else cpu::native_quant_act(lay.fmt[(size_t) l], x.data(), nact.data() + at * cpu::kNativeActBytes);
         }
     }
@@ -3899,7 +3899,7 @@ int main(int argc, char** argv) {
                             routed_quant_ok = false;
                         } else {
                             auto split_q_ok = [](uint32_t t) -> bool {
-                                return t == 2 || t == 3 || t == 7 || t == 8 || t == 12 || t == 13 ||
+                                return t == 2 || t == 3 || t == 7 || t == 8 || t == 12 || t == 13 || t == 14 ||
                                        t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 42;
                             };
                             std::vector<std::string> missing_s;
@@ -6321,17 +6321,20 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
-            if (!strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
-                std::fprintf(stderr, "slenderengine: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
+            if (!strata::kernels::native_expert_supported(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff)) {
+                std::fprintf(stderr, "slenderengine: layer %lld's experts are %s/%s/%s (ggml types %d/%d/%d), which this "
                                      "engine has no GPU kernels for\n", (long long) l,
-                             strata::ggml_type_name((uint32_t) f.gu_type), strata::ggml_type_name((uint32_t) f.d_type),
-                             f.gu_type, f.d_type);
+                             strata::ggml_type_name((uint32_t) f.gu_type),
+                             strata::ggml_type_name((uint32_t) f.eff_up_type()),
+                             strata::ggml_type_name((uint32_t) f.d_type),
+                             f.gu_type, f.eff_up_type(), f.d_type);
                 return 1;
             }
 #if defined(STRATA_PREFILL_MMQ)
             // MODEL-UPDATE Phase 1: the K-quants' prompt kernels (STRATA_MMQ_KQ=1) are a library of their own on CUDA
             // (strata_kq): asking for the formats opens it now, before the expert cache takes the free VRAM
             (void) strata::prefill::mmq::supported(f.gu_type);
+            if (f.mixed_gu()) (void) strata::prefill::mmq::supported(f.eff_up_type());
             (void) strata::prefill::mmq::supported(f.d_type);
 #endif
         }
@@ -16770,6 +16773,7 @@ int main(int argc, char** argv) {
             if (native_pack)
                 for (const auto& f : strata::kernels::cpu::expert_layout().fmt)
                     nvfp4_experts = nvfp4_experts || f.gu_type == strata::kernels::cpu::kNvfp4Type ||
+                                    f.eff_up_type() == strata::kernels::cpu::kNvfp4Type ||
                                     f.d_type == strata::kernels::cpu::kNvfp4Type;
             const bool tail_default_path = tse == nullptr && !all_experts_resident && !nearly_all_cached && o.batch == 0 &&
                                            decode_defaults_arch_ok() &&

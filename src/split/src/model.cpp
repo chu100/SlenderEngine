@@ -716,11 +716,29 @@ struct Up {
         w.p = put<uint8_t>(h.data(), h.size());
         return w;
     }
-    // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major
+    // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major.
+    // When gate and up have different quant types (standard llama.cpp Q4_K_M / Q5_K_M / IQ3_M recipes),
+    // upcast at load time into unified Q8_0 (verbatim memcpy for any half already Q8_0, dequant+Q8_0 for the other).
     DW expert_rows2(const Tensor& t1, const Tensor& t2, int r0, int r1, size_t& stride, const char** host_of = nullptr) {
-        if (t1.type != t2.type || t1.ne[0] != t2.ne[0] || t1.ne[2] != t2.ne[2]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
+        if (t1.ne[0] != t2.ne[0] || t1.ne[2] != t2.ne[2]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
         row_range(t1, r0, r1);
         row_range(t2, r0, r1);
+        if (t1.type != t2.type) {
+            if (t1.ne[0] % 32 != 0)
+                throw std::runtime_error(t1.name + " and " + t2.name + ": mixed gate/up width is not a multiple of 32");
+            DW w;
+            w.type = T_Q8_0;
+            w.n_in = (int) t1.ne[0];
+            w.n_out = 2 * (r1 - r0);
+            w.row_bytes = (size_t) (w.n_in / 32) * 34;
+            stride = (size_t) w.n_out * w.row_bytes;
+            std::vector<uint8_t> tmp;
+            const size_t bytes = (size_t) t1.ne[2] * stride;
+            uint8_t* h = expert_buf(bytes, host_of, tmp);
+            conv::pack_mixed_expert_rows2_q8_0(t1, t2, r0, r1, h, w.row_bytes, stride);
+            place(w, h, bytes, stride, host_of);
+            return w;
+        }
         DW w;
         w.type = t1.type;
         w.n_in = (int) t1.ne[0];

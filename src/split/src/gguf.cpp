@@ -151,7 +151,12 @@ void Gguf::convert_small_tensors() {
     if (converted_ > 0)
         std::fprintf(stderr, "gguf: %d tensors converted to Q8_0/F32 at load (%d Q6_K routed expert tensors -> Q8_0)\n", converted_, q6k_exps);
 #else
-    if (!mixed) return;
+    bool has_q6k_exps = false;
+    for (const auto& kv : tensors_)
+        has_q6k_exps |= (kv.second.type == T_Q6_K && kv.second.name.find("_exps.weight") != std::string::npos &&
+                         kv.second.name.find("shexp") == std::string::npos);
+    if (!mixed && !has_q6k_exps) return;
+    int q6k_exps = 0;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
         if (t.type == T_Q2_0 && t.name != "per_layer_token_embd.weight") {   // the routed down experts of some layers: the same values as Q4_0 blocks
@@ -160,13 +165,21 @@ void Gguf::convert_small_tensors() {
             ++converted_;
             continue;
         }
+        if (t.type == T_Q6_K && t.name.find("_exps.weight") != std::string::npos && t.name.find("shexp") == std::string::npos) {
+            owned_.emplace_back();
+            conv::convert(t, T_Q8_0, owned_.back());
+            ++converted_;
+            ++q6k_exps;
+            continue;
+        }
+        if (!mixed) continue;
         const uint32_t want = conv::wanted_type(t.name);
         if (want == 0xFFFFFFFFu || want == t.type) continue;
         owned_.emplace_back();
         conv::convert(t, want, owned_.back());
         ++converted_;
     }
-    std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
+    std::fprintf(stderr, "gguf: %d tensors converted to Q8_0/F32 at load (%d Q6_K routed expert tensors -> Q8_0)\n", converted_, q6k_exps);
 #endif
 }
 

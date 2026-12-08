@@ -13,8 +13,9 @@
 
 namespace strata::kernels::cpu {
 
-/// Bytes of the largest quantized activation any native layer uses (2816 values as Q8_K: 11 x 292 = 3212 <= 4096).
-inline constexpr size_t kNativeActBytes = 4096;
+/// Bytes of the largest quantized activation any native layer uses (up to 2816 values as Q8_K: 3212 B, plus an
+/// optional second activation format such as Q8_0: 2992 B when gate and up have different vec_dot_types, 64B aligned).
+inline constexpr size_t kNativeActBytes = 8192;
 /// Bytes of the largest quantized down activation (704 values as Q8_1: 22 x 36 = 792 <= 1024; 640 as Q8_K: 876).
 inline constexpr size_t kNativeHBytes = 1024;
 /// Largest expert intermediate width supported by `ExpertPool::run_split_multi_native` (Qwen4: 640, Gemma 4: 704).
@@ -25,13 +26,18 @@ enum class NativeArithmetic { Default, WindowInvariant };
 
 /// One layer's native expert geometry.
 struct NativeFmt {
-    int gu_type = -1, d_type = -1;      ///< ggml types of gate/up and of down
-    int gu_act = -1, d_act = -1;        ///< their vec_dot_type (the activation formats)
+    int gu_type = -1, up_type = -1, d_type = -1;  ///< ggml types of gate, up (defaults to gu_type), and down
+    int gu_act = -1, up_act = -1, d_act = -1;     ///< their vec_dot_type (the activation formats)
     int64_t n_embd = 0, n_ff = 0;
-    size_t gu_row = 0, d_row = 0;       ///< bytes per weight row
-    size_t up_off = 0, down_off = 0;    ///< inside the blob
-    size_t bytes = 0;                   ///< the whole blob
-    size_t act_bytes = 0, h_bytes = 0;  ///< quantized activation sizes (n_embd of gu_act, n_ff of d_act)
+    size_t gu_row = 0, up_row = 0, d_row = 0;     ///< bytes per weight row (gate, up, down)
+    size_t up_off = 0, down_off = 0;              ///< inside the blob
+    size_t bytes = 0;                             ///< the whole blob
+    size_t act_bytes = 0, h_bytes = 0;            ///< quantized activation sizes (n_embd of gu_act, n_ff of d_act)
+    size_t up_act_off = 0, up_act_bytes = 0;      ///< byte offset & size of up's activation in kNativeActBytes (0 = shared)
+    bool mixed_gu() const noexcept { return up_type >= 0 && up_type != gu_type; }
+    int eff_up_type() const noexcept { return up_type >= 0 ? up_type : gu_type; }
+    int eff_up_act() const noexcept { return up_act >= 0 ? up_act : gu_act; }
+    size_t eff_up_row() const noexcept { return up_row ? up_row : gu_row; }
     /// NVFP4 (ggml type 40) only: the blob ends with {s_gate, s_up, s_down, 0} at this offset, the per-expert
     /// weight_scale_2 the block format has no room for (tools/iq_pack.py). 0 = no tail. Each scale goes on its own
     /// projection's FP32 output: gate * s_gate, up * s_up, down * s_down. Do not fold s_down into up: the hidden
@@ -55,6 +61,7 @@ constexpr size_t kNvfp4Tail = 16;
 bool native_experts_available() noexcept;
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
+bool native_fmt(int gate_type, int up_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 
 /// x (n_embd floats) -> the gate/up activation (act_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);

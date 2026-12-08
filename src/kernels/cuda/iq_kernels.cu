@@ -2475,6 +2475,39 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
     }
 }
 
+// Single-projection (gate-only or up-only) grouped kernel for layers where gate_type != up_type
+// (e.g. llama.cpp Q4_K_M / Q5_K_M / Q6_K / IQ3_M). Uses the exact same row_dot<TG> arithmetic as native_gu_kernel.
+template<int TG>
+__global__ void __launch_bounds__(256) native_single_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                               const int32_t* __restrict__ grp_start,
+                                                               const int32_t* __restrict__ n_groups,
+                                                               const int32_t* __restrict__ ent_tok,
+                                                               const block_q8_1* __restrict__ xq,
+                                                               int64_t n_embd, int64_t n_ff, size_t base_off,
+                                                               size_t row_bytes, size_t tail_off, int tail_idx,
+                                                               float* __restrict__ dst) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * GU_ROWS + warp;
+    if (r >= n_ff) return;
+    const size_t off = base_off + (size_t) r * row_bytes;
+    const int nb = (int) (n_embd / Fmt<TG>::qk), xb = (int) (n_embd / 32);
+    const int ng = *n_groups;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const uint8_t* wr = blob + off;
+        float scale = 1.0f;
+        if (tail_off) {
+            const float* tail = (const float*) (blob + tail_off);
+            scale = tail[tail_idx];
+        }
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; ++e) {
+            const float s = row_dot<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane);
+            if (lane == 0) dst[(size_t) e * n_ff + r] = s * scale;
+        }
+    }
+}
+
 // native_gu_kernel with the group's entries taken GRP_NC at a time, each weight part decoded once per pass.
 // A group has at most one entry per token of the window (kVerifyMaxT = 8; setup writes --spec 4, and a split window
 // has halves of <= 4), so 4 takes such windows in one pass; 8 would take ~64-80 registers against ~48 (ptxas -v).
@@ -4149,13 +4182,13 @@ __global__ void dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* 
     }
 }
 // gate/up: superblock i of a role matrix (n_embd/256 per row) -> interleaved row 2r + parity
-__global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const void* __restrict__ up, int64_t per_row,
-                                  __half* __restrict__ y, const float* __restrict__ tail) {
+__global__ void dequant_gu_kernel(int gate_ty, int up_ty, const void* __restrict__ gate, const void* __restrict__ up,
+                                  int64_t per_row, __half* __restrict__ y, const float* __restrict__ tail) {
     const int64_t i = blockIdx.x;
     const int parity = blockIdx.y;
     const int64_t r = i / per_row, c = i % per_row;
     __half* dst = y + ((2 * r + parity) * per_row + c) * QK_K;
-    dq_dispatch<__half>(ty, parity ? up : gate, i, dst, threadIdx.x);
+    dq_dispatch<__half>(parity ? up_ty : gate_ty, parity ? up : gate, i, dst, threadIdx.x);
     if (tail != nullptr) {        // NVFP4: gate * s_gate, up * s_up (s_down on the down output: FP16 would underflow)
         __syncwarp();
         const float sc = parity ? tail[1] : tail[0];
@@ -5034,6 +5067,20 @@ bool expdec_down(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cu
     if (L.d_type == 20) expdec_down_t<20>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else expdec_down_t<42>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     return true;
+}
+
+void launch_single_gu(int ty, dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                      const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
+                      int64_t n_embd, int64_t n_ff, size_t base_off, size_t row_bytes, size_t tail_off, int tail_idx,
+                      float* dst) {
+    switch (ty) {
+#define STRATA_SGU(T) \
+    case T: native_single_gu_kernel<T><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, n_embd, n_ff, \
+                                                            base_off, row_bytes, tail_off, tail_idx, dst); break;
+        STRATA_GU_FMTS(STRATA_SGU)
+#undef STRATA_SGU
+        default: std::fprintf(stderr, "native_expert_grouped: mixed gate/up type %d\n", ty); std::exit(1);
+    }
 }
 
 template<int TG>
@@ -6264,10 +6311,18 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* tail) {
+    iq_dequant_gu_f16(t, t, gate, up, n_ff, n_embd, dst, stream, tail);
+}
+
+void iq_dequant_gu_f16(int gate_t, int up_t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst,
+                       void* stream, const float* tail) {
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
-    if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
+    if (n_embd % 256 != 0 || !is_iq(gate_t) || !is_iq(up_t)) {
+        std::fprintf(stderr, "iq_dequant_gu_f16: type %d,%d / %lld\n", gate_t, up_t, (long long) n_embd);
+        std::exit(1);
+    }
     const int64_t per_row = n_embd / 256;
-    dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
+    dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(gate_t, up_t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
     check("iq_dequant_gu_f16");
 }
@@ -6330,26 +6385,38 @@ const float* hadamard_device_signs(const float* host, int width) {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
-    const int qg = gu_qk(gu_type), qd = d_qk(d_type);
+    return native_expert_supported(gu_type, gu_type, d_type, n_embd, n_ff);
+}
+
+bool native_expert_supported(int gate_type, int up_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+    const int qg = gu_qk(gate_type), qu = gu_qk(up_type), qd = d_qk(d_type);
     // a type without row bytes would make every row (and the up/down offsets) 0: refused, not run wrong
-    return qg > 0 && qd > 0 && iq_row_bytes(gu_type, n_embd) > 0 && iq_row_bytes(d_type, n_ff) > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
+    return qg > 0 && qu > 0 && qd > 0 && iq_row_bytes(gate_type, n_embd) > 0 && iq_row_bytes(up_type, n_embd) > 0 &&
+           iq_row_bytes(d_type, n_ff) > 0 && is_iq(gate_type) && is_iq(up_type) && is_iq(d_type) &&
+           n_embd % qg == 0 && n_embd % qu == 0 && n_ff % qd == 0 &&
            n_embd % 256 == 0 && (n_ff * n_embd) % 256 == 0;
 }
 
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
+    return native_expert_layout(gu_type, gu_type, d_type, n_embd, n_ff);
+}
+
+NativeExpertLayout native_expert_layout(int gate_type, int up_type, int d_type, int64_t n_embd, int64_t n_ff) {
     NativeExpertLayout L;
-    L.gu_type = gu_type;
+    L.gu_type = gate_type;
+    L.up_type = up_type;
     L.d_type = d_type;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
-    L.gu_row = iq_row_bytes(gu_type, n_embd);
+    L.gu_row = iq_row_bytes(gate_type, n_embd);
+    L.up_row = iq_row_bytes(up_type, n_embd);
     L.d_row = iq_row_bytes(d_type, n_ff);
     L.up_off = (size_t) n_ff * L.gu_row;
-    L.down_off = 2 * L.up_off;
+    L.down_off = L.up_off + (size_t) n_ff * L.up_row;
     L.bytes = L.down_off + (size_t) n_embd * L.d_row;
     // NVFP4: {s_gate, s_up, s_down, 0} after down (tools/iq_pack.py) whenever any projection is NVFP4; a mixed
     // expert's other projection has 1.0 there, so the kernels below multiply by it unconditionally
-    if (gu_type == 40 || d_type == 40) {
+    if (gate_type == 40 || up_type == 40 || d_type == 40) {
         L.tail_off = L.bytes;
         L.bytes += 16;
     }
@@ -7589,10 +7656,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         std::exit(1);
     }
 #endif
+    const bool mixed_gu = L.mixed_gu();
     // STRATA_EXPERT_NIBBLE (nib_layout): only the gate/up step below takes another kernel (launch_gu_nib, in place of
     // launch_gu); SwiGLU, the q8_1 quantization and the down rows (GGUF, at L.down_off) are the layout's own
     static const bool v2 = [] { const char* v = std::getenv("STRATA_EXPERT_V2"); return v && v[0] == '1'; }();
-    if (!has_lora && v2 && L.act == 0 && !nib_layout(L) && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
+    if (!mixed_gu && !has_lora && v2 && L.act == 0 && !nib_layout(L) && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
         // S26 STRATA_TSUM=1: the sums as one transposed butterfly per warp (s26_tsum.cuh; bitwise the same values)
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
         // (+ down rows' items spread evenly over the lanes, one load group: bitwise, harness 1.09-1.12x vs 1.03-1.06x;
@@ -7624,7 +7692,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }();
     // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
-    if (!has_lora && v2k && L.act == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
+    if (!mixed_gu && !has_lora && v2k && L.act == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
         const long long nh = (long long) cap_entries * L.n_ff;
@@ -7666,14 +7734,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     bool hip_gu_done = false;
 #if defined(STRATA_USE_HIP)
-    if (hip_native_moe_enabled() && !has_lora && !v1 && g_exp_phase != 2 && g_exp_phase != 3) {
+    if (!mixed_gu && hip_native_moe_enabled() && !has_lora && !v1 && g_exp_phase != 2 && g_exp_phase != 3) {
         hip_gu_done = hip_moe_gu_swiglu_kq(L, grp_ptr, grp_start, n_groups, ent_tok, cap_groups, cap_entries,
                                            gy, X, hq, s);
         if (hip_gu_done) check("native_expert_grouped/hip_gu_swiglu");
     }
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = !hip_gu_done && !has_lora && !nib_layout(L) && L.act == 0 && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+    const bool fused_gu = !mixed_gu && !hip_gu_done && !has_lora && !nib_layout(L) && L.act == 0 && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
@@ -7705,7 +7773,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool gs_layout = true;
 #endif
-    if (!gs_done && !has_lora && gs_layout && L.act == 0 && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on(L.n_embd) && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
+    if (!mixed_gu && !gs_done && !has_lora && gs_layout && L.act == 0 && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on(L.n_embd) && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
 #define STRATA_GS(T) case T: gs_done = launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq); break;
             STRATA_GU_FMTS(STRATA_GS)
@@ -7727,6 +7795,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     if (g_exp_phase != 2 && !gs_done) {
 #endif
+    if (mixed_gu) {
+        const dim3 gs_grid((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
+        launch_single_gu(L.gu_type, gs_grid, s, grp_ptr, grp_start, n_groups, ent_tok, X,
+                         L.n_embd, L.n_ff, 0, L.gu_row, L.tail_off, 0, gate);
+        launch_single_gu(L.eff_up_type(), gs_grid, s, grp_ptr, grp_start, n_groups, ent_tok, X,
+                         L.n_embd, L.n_ff, L.up_off, L.eff_up_row(), L.tail_off, 1, up);
+    } else {
 #if STRATA_EXP_LAYOUTS
     const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
@@ -7773,6 +7848,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #if STRATA_EXP_LAYOUTS
     }
 #endif
+    }
     check("native_expert_grouped/gu");
 #if defined(STRATA_HAVE_LORA)
     if (has_lora_gu) {

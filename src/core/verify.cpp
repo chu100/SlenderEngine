@@ -4168,10 +4168,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if STRATA_EXPERT_NIBBLE_BUILT
                 NativeExpertLayout L = vram && strata::core::nibble::layer(l).on
                                            ? native_expert_layout_nib(f.gu_type, f.d_type, f.n_embd, f.n_ff)
-                                           : native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                                           : native_expert_layout(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff);
 #else
                 (void) vram;
-                NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                NativeExpertLayout L = native_expert_layout(f.gu_type, f.eff_up_type(), f.d_type, f.n_embd, f.n_ff);
 #endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
                 native_expert_grouped(L, gp, gs, gn, gdst, gtok, cap, cap,
