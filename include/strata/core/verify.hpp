@@ -844,6 +844,7 @@ private:
     int64_t d_host_ptrs_count_ = 0;
     int64_t d_host_ptrs_cap_ = 0;
     bool host_ptrs_dynamic_ = false;                              ///< true for dynamic FileExpertSource complement pointers
+    bool d_host_ptrs_dynamic_ = false;                            ///< last uploaded host_ptrs_dynamic_ baked into graphs
     static constexpr int64_t kHostPtrPatchCap = 4096;
     int32_t* h_ptr_idx_ = nullptr;                                ///< mapped host staging for dynamic u64_patch indices
     int32_t* m_ptr_idx_ = nullptr;

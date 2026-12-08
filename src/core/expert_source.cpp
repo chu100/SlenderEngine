@@ -1676,6 +1676,8 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
 }
 
 void FileExpertSource::close() {
+    cancel_cache_complement();
+    free_bg_pending();
     prefetch_end();
     ram_stop();
     io_stop();
@@ -1717,7 +1719,11 @@ void FileExpertSource::close() {
     complement_registered_ = false;
     complement_pin_limit_ = 0;
     complement_lock_off_ = 0;
-    complement_ready_ = false;
+    complement_ready_.store(false, std::memory_order_release);
+    bg_complement_done_.store(false, std::memory_order_release);
+    bg_complement_staged_.store(false, std::memory_order_release);
+    bg_complement_running_.store(false, std::memory_order_release);
+    stop_bg_complement_.store(false, std::memory_order_release);
     complement_full_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
@@ -4206,6 +4212,24 @@ uint64_t FileExpertSource::expert_file_offset(int64_t layer, int64_t expert) con
                              : layer_offsets_[(size_t) layer] + (uint64_t) expert * layer_blob_bytes_[(size_t) layer];
 }
 
+std::pair<int32_t, uint64_t> FileExpertSource::blob_file_location(int64_t layer, int64_t expert) const {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return {0, 0};
+    if (!role_ptr_.empty()) {
+        const size_t i = (size_t) (3 * layer);
+        if (i < role_file_.size() && i < role_ptr_.size() && i < role_bytes_.size()) {
+            const int32_t f = role_file_[i];
+            uint64_t off = (uint64_t) expert * role_bytes_[i];
+            if (f >= 0 && (size_t) f < maps_.size() && maps_[(size_t) f].base != nullptr && role_ptr_[i] != nullptr)
+                off += (uint64_t) (role_ptr_[i] - maps_[(size_t) f].base);
+            return {f, off};
+        }
+    }
+    const int32_t f = (!layer_file_.empty() && (size_t) layer < layer_file_.size())
+                          ? layer_file_[(size_t) layer]
+                          : 0;
+    return {f, expert_file_offset(layer, expert)};
+}
+
 bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     if (base_ == nullptr || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
         return false;
@@ -4346,16 +4370,12 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 #endif
 }
 
-bool FileExpertSource::pin_cache_complement(
-    const ExpertCache& cache, std::string& err, bool pin,
-    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
-    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+bool FileExpertSource::snapshot_cache_for_complement(const ExpertCache& cache, ComplementSnapshot& snap, std::string& err) {
     err.clear();
-    const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
-    if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
-    const bool cache_open = cache.valid();
-    if (cache_open && cache.fills() != cache.resident()) {
+    if (complement_ready()) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
+    snap.cache_open = cache.valid();
+    if (snap.cache_open && cache.fills() != cache.resident()) {
         err = "FileExpertSource: the GPU expert cache is not fully filled";
         return false;
     }
@@ -4365,25 +4385,346 @@ bool FileExpertSource::pin_cache_complement(
         (void) cudaGetLastError();
         return false;
     }
-
-    // The GPU cache's experts, and the bytes each slot's expert takes here (for the lend region below).
-    const int64_t n_slots = cache_open ? cache.slots() : 0;
-    std::vector<std::pair<int32_t, int32_t>> primary_gpu_pairs;
-    std::vector<int32_t> pair_slot;
-    std::vector<uint64_t> slot_bytes((size_t) (std::max)(n_slots, (int64_t) 0), 0);
-    if (cache_open) {
-        primary_gpu_pairs.reserve((size_t) cache.resident());
-        pair_slot.reserve((size_t) cache.resident());
+    snap.n_slots = snap.cache_open ? cache.slots() : 0;
+    snap.primary_gpu_pairs.clear();
+    snap.pair_slot.clear();
+    snap.slot_bytes.assign((size_t) (std::max)(snap.n_slots, (int64_t) 0), 0);
+    if (snap.cache_open) {
+        snap.primary_gpu_pairs.reserve((size_t) cache.resident());
+        snap.pair_slot.reserve((size_t) cache.resident());
         for (int64_t layer = 0; layer < n_layers_; ++layer) {
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
                 const int32_t slot = cache.slot_of(layer, expert);
                 if (slot == kNotResident) continue;
-                primary_gpu_pairs.emplace_back((int32_t) layer, (int32_t) expert);
-                pair_slot.push_back(slot);
-                if (slot >= 0 && slot < n_slots) slot_bytes[(size_t) slot] = layer_blob_bytes_[(size_t) layer];
+                snap.primary_gpu_pairs.emplace_back((int32_t) layer, (int32_t) expert);
+                snap.pair_slot.push_back(slot);
+                if (slot >= 0 && slot < snap.n_slots) snap.slot_bytes[(size_t) slot] = layer_blob_bytes_[(size_t) layer];
             }
         }
     }
+    return true;
+}
+
+void FileExpertSource::free_bg_pending() {
+    std::lock_guard<std::mutex> lk(bg_mu_);
+    if (bg_pending_.arena != nullptr) {
+#if defined(_WIN32)
+        _aligned_free(bg_pending_.arena);
+#else
+        std::free(bg_pending_.arena);
+#endif
+    }
+    bg_pending_ = BgPendingComplement{};
+    bg_complement_staged_.store(false, std::memory_order_release);
+}
+
+void FileExpertSource::wait_cache_complement_done() {
+    if (bg_complement_thread_.joinable()) bg_complement_thread_.join();
+}
+
+void FileExpertSource::cancel_cache_complement() {
+    stop_bg_complement_.store(true, std::memory_order_release);
+    if (bg_complement_thread_.joinable()) bg_complement_thread_.join();
+}
+
+bool FileExpertSource::start_cache_complement_async(
+    const ExpertCache& cache, std::string& err, bool pin,
+    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+    bool soft_fallback) {
+    cancel_cache_complement();
+    free_bg_pending();
+    ComplementSnapshot snap;
+    if (!snapshot_cache_for_complement(cache, snap, err)) return false;
+
+    // Estimate target bytes quickly from snapshot for startup log line.
+    uint64_t est_bytes = 0;
+    {
+        std::vector<uint64_t> tmp_off;
+        std::string tmp_err;
+        if (detail::make_cache_complement_plan(n_layers_, n_expert_, layer_blob_bytes_, snap.primary_gpu_pairs,
+                                               additional_gpu_pairs, tmp_off, est_bytes, tmp_err)) {
+            if (budget_bytes > 0 && budget_bytes != kResidentWhatFits && budget_bytes < est_bytes) est_bytes = budget_bytes;
+        }
+    }
+
+    std::vector<std::pair<int32_t, int32_t>> rank_copy;
+    const bool have_rank = (rank != nullptr);
+    if (have_rank) rank_copy = *rank;
+
+    stop_bg_complement_.store(false, std::memory_order_release);
+    bg_complement_done_.store(false, std::memory_order_release);
+    bg_complement_staged_.store(false, std::memory_order_release);
+    bg_complement_running_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        bg_complement_err_.clear();
+    }
+
+    std::fprintf(stderr, "slenderengine: resident complement staging in background (%.2f GiB target, zero-CUDA pageable copy)\n",
+                 (double) est_bytes / 1073741824.0);
+    std::fflush(stderr);
+
+    // Phase 1 background thread: ZERO CUDA API calls (no cudaSetDevice, cudaHostAlloc, cudaHostRegister, etc.),
+    // never flips complement_ready_, and never drops file page cache while foreground decode is running.
+    bg_complement_thread_ = std::thread(
+        [this, snap = std::move(snap), pin, add_pairs = additional_gpu_pairs, lend_from_slot, headroom_bytes,
+         budget_bytes, rank_copy = std::move(rank_copy), have_rank, soft_fallback]() mutable {
+            std::string berr;
+            const auto* rptr = have_rank ? &rank_copy : nullptr;
+            bool ok = pin_cache_complement_from_snapshot(snap, berr, pin, add_pairs, lend_from_slot, headroom_bytes,
+                                                         budget_bytes, rptr, /*allow_cancel=*/true, /*bg_mode=*/true);
+            if (!ok && soft_fallback && !stop_bg_complement_.load(std::memory_order_acquire)) {
+                const std::string whole_err = berr;
+                berr.clear();
+                ok = pin_cache_complement_from_snapshot(snap, berr, pin, add_pairs, lend_from_slot, headroom_bytes,
+                                                        kResidentWhatFits, rptr, /*allow_cancel=*/true, /*bg_mode=*/true);
+                if (!ok && !whole_err.empty()) berr = whole_err + "; " + berr;
+            }
+            {
+                std::lock_guard<std::mutex> lk(bg_mu_);
+                bg_complement_err_ = ok ? std::string{} : berr;
+            }
+            bg_complement_running_.store(false, std::memory_order_release);
+            bg_complement_done_.store(true, std::memory_order_release);
+        });
+    return true;
+}
+
+bool FileExpertSource::commit_bg_complement(std::string& err) {
+    err.clear();
+    wait_cache_complement_done();
+    BgPendingComplement p;
+    {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        p = std::move(bg_pending_);
+        bg_pending_ = BgPendingComplement{};
+        bg_complement_staged_.store(false, std::memory_order_release);
+        if (!p.valid) {
+            err = bg_complement_err_.empty() ? "no staged background complement" : bg_complement_err_;
+            return false;
+        }
+    }
+    const auto commit_t0 = std::chrono::steady_clock::now();
+    constexpr uint64_t kPage = 4096;
+    const uint8_t* device = nullptr;
+    uint64_t partial_pin = 0;
+    uint64_t locked = 0;
+    uint64_t lock_off = 0;
+    std::string note;
+
+    if (p.bytes > 0 && p.want_pin && p.arena != nullptr) {
+        constexpr uint64_t kPostComplementPinReserve = 2ull << 30;
+        constexpr uint64_t kPinCapGranularity = 256ull << 20;
+        const bool partial_on = [] {
+            const char* v = std::getenv("STRATA_PARTIAL_PIN");
+            return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
+        }();
+        bool explicit_pin_cap = false;
+        uint64_t pin_cap = 24ull << 30;
+        {
+            const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
+            const bool is_auto = v == nullptr || v[0] == '\0' ||
+                                 std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0;
+            if (!is_auto) {
+                char* end = nullptr;
+                const double g = std::strtod(v, &end);
+                if (end != v && g >= 0.0) {
+                    explicit_pin_cap = true;
+                    pin_cap = (uint64_t) (g * 1073741824.0);
+                }
+            }
+        }
+        const uint64_t kv_host_rsv = strata::core::qsa_kv_host_reserved_bytes();
+        const uint64_t total_ram_bytes = strata::platform::total_physical_memory();
+        if (!explicit_pin_cap) {
+#if defined(_WIN32)
+            const uint64_t kv_host_cur = strata::core::qsa_kv_host_bytes();
+            const uint64_t kv_lazy_uncommitted = kv_host_rsv > kv_host_cur ? (kv_host_rsv - kv_host_cur) : 0ull;
+            uint64_t auto_pin_cap = pin_cap;
+            int dev = 0;
+            cudaDeviceProp prop{};
+            uint64_t dxgi_budget = 0, dxgi_usage = 0;
+            std::string dxgi_err = "no CUDA device properties";
+            if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                strata::platform::gpu_shared_memory_budget(prop.luid, dxgi_budget, dxgi_usage, dxgi_err)) {
+                const uint64_t avail_wddm = dxgi_budget > dxgi_usage ? dxgi_budget - dxgi_usage : 0;
+                const uint64_t wddm_deduct = kPostComplementPinReserve + kv_lazy_uncommitted;
+                uint64_t cap = avail_wddm > wddm_deduct ? avail_wddm - wddm_deduct : 0;
+                cap = (cap / kPinCapGranularity) * kPinCapGranularity;
+                auto_pin_cap = cap;
+            } else {
+                (void) cudaGetLastError();
+                if (total_ram_bytes > 0) {
+                    const uint64_t half_ram = total_ram_bytes / 2;
+                    const uint64_t deduct = kv_host_rsv + kPostComplementPinReserve + (2ull << 30);
+                    uint64_t cap = half_ram > deduct ? half_ram - deduct : 0;
+                    cap = (cap / kPinCapGranularity) * kPinCapGranularity;
+                    auto_pin_cap = cap;
+                }
+            }
+            pin_cap = auto_pin_cap;
+#else
+            uint64_t cap = std::numeric_limits<uint64_t>::max();
+            if (total_ram_bytes > 0) {
+                const uint64_t kv_deduct = kv_host_rsv + kPostComplementPinReserve;
+                const uint64_t total_cap = total_ram_bytes > kv_deduct ? total_ram_bytes - kv_deduct : 0;
+                cap = (std::min)(cap, total_cap);
+            }
+            if (cap != std::numeric_limits<uint64_t>::max()) {
+                pin_cap = (cap / kPinCapGranularity) * kPinCapGranularity;
+            } else {
+                pin_cap = p.bytes;
+            }
+#endif
+        } else {
+#if !defined(_WIN32)
+            if (total_ram_bytes > 0) {
+                const uint64_t kv_deduct = kv_host_rsv + kPostComplementPinReserve;
+                const uint64_t total_cap = total_ram_bytes > kv_deduct ? total_ram_bytes - kv_deduct : 0;
+                if (total_cap < pin_cap) pin_cap = (total_cap / kPinCapGranularity) * kPinCapGranularity;
+            }
+#endif
+        }
+        const uint64_t step = 1ull << 30;
+        const uint64_t start_want = (std::min)(p.bytes, pin_cap);
+        const uint64_t min_want = partial_on ? (std::min<uint64_t>)(step, start_want) : start_want;
+        for (uint64_t want = start_want; want >= min_want && want > 0;
+             want = want > step ? want - step : 0) {
+            uint64_t w = want;
+            if (w < p.bytes) {
+                for (size_t i = 0; i < p.offsets.size(); ++i) {
+                    if (p.offsets[i] == kNoComplement) continue;
+                    const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
+                    if (p.offsets[i] < want && p.offsets[i] + b > want) { w = p.offsets[i]; break; }
+                }
+            }
+            if (w == 0) break;
+            if (cudaHostRegister(p.arena, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
+                void* alias = nullptr;
+                if (cudaHostGetDevicePointer(&alias, p.arena, 0) == cudaSuccess && alias != nullptr) {
+                    device = (const uint8_t*) alias;
+                    partial_pin = w;
+                } else {
+                    (void) cudaGetLastError();
+                    (void) cudaHostUnregister(p.arena);
+                }
+                break;
+            }
+            (void) cudaGetLastError();
+            if (!partial_on || want <= step) break;
+        }
+        if (partial_pin > 0) {
+            char msg[160];
+            std::snprintf(msg, sizeof msg, "%.2f GiB registered for GPU", (double) partial_pin / 1073741824.0);
+            note = msg;
+        } else {
+            note = "kept as fast pageable RAM complement";
+        }
+        lock_off = partial_pin > 0 ? (std::min<uint64_t>)(p.bytes, (partial_pin + kPage - 1) & ~(kPage - 1)) : 0;
+        if (lock_off < p.bytes) {
+            const strata::platform::LockResult lr =
+                strata::platform::lock_resident((uint8_t*) p.arena + lock_off, p.bytes - lock_off);
+            locked = lr.locked_bytes;
+            if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
+        }
+    }
+
+    // Publish complement atomically at the idle safe-point.
+    {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        complement_arena_ = p.arena;
+        complement_host_ = (const uint8_t*) p.arena;
+        complement_device_ = device;
+        complement_bytes_ = p.bytes;
+        complement_offsets_ = std::move(p.offsets);
+        complement_pinned_ = (partial_pin > 0) && p.bytes > 0;
+        complement_pin_limit_ = partial_pin;
+        complement_registered_ = partial_pin > 0;
+        complement_partial_ = complement_registered_ && (partial_pin < p.bytes);
+        complement_locked_ = locked;
+        complement_lock_off_ = lock_off;
+        complement_lent_slots_ = p.lent_slots;
+        complement_full_ = p.full_complement;
+        through_padded_ = p.through_padded;
+        complement_ready_.store(true, std::memory_order_release);
+    }
+
+    // Defer page-cache release until AFTER complement_ready_ is true (GPU and foreground decode are idle).
+#if !defined(_WIN32)
+    if (role_ptr_.empty()) {
+        if (base_ != nullptr && !unmapped_ && mapped_bytes_ > 0)
+            (void) madvise((void*) base_, (size_t) mapped_bytes_, MADV_DONTNEED);
+#if !defined(__APPLE__)
+        if (fd_ >= 0) (void) posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    }
+#if defined(__linux__)
+    else if (p.full_complement) {
+        for (const Map& m : maps_) {
+            if (!m.closed && m.base != nullptr && m.bytes > 0)
+                (void) madvise((void*) m.base, (size_t) m.bytes, MADV_DONTNEED);
+            if (m.fd >= 0) (void) posix_fadvise(m.fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
+#endif
+#else
+    if (maps_.empty() && !unmapped_ && base_ != nullptr && mapped_bytes_ > 0)
+        (void) VirtualUnlock((LPVOID) base_, (SIZE_T) mapped_bytes_);
+    for (const Map& m : maps_)
+        if (!m.closed && m.base != nullptr && m.bytes > 0) (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
+#endif
+
+    const double commit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - commit_t0).count();
+    std::fprintf(stderr,
+                 "slenderengine: resident complement ready (%.2f GiB resident, %.2f GiB pinned, %.1f s copy + %.0f ms commit%s%s)\n",
+                 (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
+                 p.copy_elapsed_s, commit_ms, note.empty() ? "" : "; ", note.c_str());
+    if (p.lendable_all > 0) {
+        std::fprintf(stderr, "FileExpertSource: %lld of the prompt path's %lld lendable slots keep their experts in RAM too%s\n",
+                     (long long) p.lend_kept, (long long) p.lendable_all,
+                     p.lend_kept < p.lendable_all ? " (the others are read from the file when lent: not enough RAM for them)" : "");
+    }
+    if (!stage_lend_regions_.empty()) {
+        int64_t offered = 0;
+        for (const auto& region : stage_lend_regions_) offered += (int64_t) region.size();
+        std::fprintf(stderr, "FileExpertSource: the split stages lend %lld slots to the prompt path: %lld keep "
+                             "their experts in RAM too (%.2f GiB)%s\n",
+                     (long long) offered, (long long) p.stage_lent, (double) p.stage_lent_bytes / 1073741824.0,
+                     p.stage_lent < offered ? " (the rest are read from the file when lent: not enough RAM for them)" : "");
+    }
+    if (p.additional_gpu_count > 0) {
+        std::fprintf(stderr, "FileExpertSource: %zu verified additional-GPU experts remain on the mmap fallback\n",
+                     p.additional_gpu_count);
+    }
+    std::fflush(stderr);
+    return true;
+}
+
+bool FileExpertSource::pin_cache_complement(
+    const ExpertCache& cache, std::string& err, bool pin,
+    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+    ComplementSnapshot snap;
+    if (!snapshot_cache_for_complement(cache, snap, err)) return false;
+    return pin_cache_complement_from_snapshot(snap, err, pin, additional_gpu_pairs, lend_from_slot, headroom_bytes,
+                                              budget_bytes, rank, /*allow_cancel=*/false, /*bg_mode=*/false);
+}
+
+bool FileExpertSource::pin_cache_complement_from_snapshot(
+    const ComplementSnapshot& snap, std::string& err, bool pin,
+    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+    bool allow_cancel, bool bg_mode) {
+    err.clear();
+    const auto pin_t0 = std::chrono::steady_clock::now();
+    auto is_cancelled = [&]() -> bool {
+        return allow_cancel && stop_bg_complement_.load(std::memory_order_relaxed);
+    };
+    const int64_t n_slots = snap.n_slots;
+    const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs = snap.primary_gpu_pairs;
+    const std::vector<int32_t>& pair_slot = snap.pair_slot;
+    const std::vector<uint64_t>& slot_bytes = snap.slot_bytes;
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_blob_bytes_, primary_gpu_pairs,
@@ -4405,7 +4746,7 @@ bool FileExpertSource::pin_cache_complement(
     // counts those file pages in this process's working set, not as available: a 32 GB PC read 0.44 GiB here
     // (20.7 GiB before the start).  Trimmed, they move to the standby list (still cached, counted as available).
     // Resident mode only: nothing else calls this function.  Locked/pinned pages stay; the rest fault back softly.
-    {
+    if (!bg_mode) {
         uint64_t before = 0, after = 0;
         const bool read_before = available_memory_bytes(before);
         (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
@@ -4417,6 +4758,7 @@ bool FileExpertSource::pin_cache_complement(
 #endif
     const bool full_complement = (budget_bytes == 0);
     const bool what_fits = budget_bytes == kResidentWhatFits;   // #467: the soft mode's second try
+    bool through_pad_chosen = false;
     int64_t budget_lent = 0, budget_lendable = 0;   // the lend region's slots kept by a budget (below), and its size
     uint64_t budget_physical = 0;   // #403: reuse the memory snapshot a budget was sized from
     uint64_t budget_commit = std::numeric_limits<uint64_t>::max();
@@ -4558,7 +4900,8 @@ bool FileExpertSource::pin_cache_complement(
         offsets.swap(ranked);
         bytes = at;
         lend_from_slot = -1;
-        through_padded_ = through_pad;
+        through_pad_chosen = through_pad;
+        if (!bg_mode) through_padded_ = through_pad;
         if (through_pad) std::fprintf(stderr, "strata ram through: the tier's %lld places are padded and aligned, reads land in them\n", (long long) held);
     }
 
@@ -4691,41 +5034,68 @@ bool FileExpertSource::pin_cache_complement(
         }
     };
 #endif
-    if (bytes > 0) {
+    const uint64_t pace_reserve = [&] {
+        const char* v = std::getenv("STRATA_PIN_RESERVE_GIB");
+        return v != nullptr && std::atof(v) > 0 ? (uint64_t) (std::atof(v) * 1073741824.0)
+                                                 : (std::max<uint64_t>)(headroom_bytes, 2ull << 30);
+    }();
+#if defined(__linux__)
+    int pin_guard_val = 0;
+    bool low_avail_guard = false;
+#endif
+    if (bytes > 0 && bg_mode) {
+        // Phase 1 background mode: ZERO CUDA APIs, ZERO file-cache drops, pure 4 KiB-aligned pageable host RAM.
+        if (is_cancelled()) { err = "cancelled"; return false; }
+        std::fprintf(stderr, "FileExpertSource: staging %.2f GiB pageable cache complement in background\n",
+                     (double) bytes / 1073741824.0);
+        log_complement_memory("before background complement allocation", bytes);
+        std::fflush(stderr);
+        errno = 0;
+        constexpr uint64_t kPage = 4096;
+        const uint64_t alloc_bytes = (bytes + kPage - 1) / kPage * kPage;
+#if defined(_WIN32)
+        arena = _aligned_malloc((size_t) alloc_bytes, (size_t) kPage);
+#else
+        {
+            void* aligned = nullptr;
+            const int rc = posix_memalign(&aligned, (size_t) kPage, (size_t) alloc_bytes);
+            if (rc == 0) arena = aligned;
+            else errno = rc;
+        }
+#endif
+        if (arena == nullptr) {
+            const int allocation_errno = errno;
+            err = "FileExpertSource: background pageable complement allocation failed (alloc errno " +
+                  std::to_string(allocation_errno) + ": " + std::strerror(allocation_errno) + ")";
+            log_complement_memory("after background pageable allocation failure", bytes);
+            return false;
+        }
+        host = (const uint8_t*) arena;
+    } else if (bytes > 0) {
+        if (is_cancelled()) { err = "cancelled"; return false; }
         std::fprintf(stderr, "FileExpertSource: allocating %.2f GiB %s cache complement\n",
                      (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
         log_complement_memory("before complement allocation", bytes);
         std::fflush(stderr);
-        // #1250: the driver takes page-locked pages in one go and cannot wait for the kernel to reclaim file cache: with
-        // the cache of the model files the engine read itself in the way (MemFree low, MemAvailable high) a host was
-        // OOM-killed here.  First give those pages back (the engine's own mappings); when what is really free still
-        // does not cover the complement, register it in steps, each only while the RAM left stays above the reserve.
-        // STRATA_PIN_GUARD=0 pages-locks in one go as before, =2 always registers in steps (a test); STRATA_PIN_RESERVE_GIB
-        // is the RAM that must stay above every step (default: the resident headroom, at least 2 GiB)
-        // STRATA_NUMA_SPLIT placement forces the drop and the paced path whatever the guard (STRATA_PIN_GUARD=0 included)
-        const uint64_t pace_reserve = [&] {
-            const char* v = std::getenv("STRATA_PIN_RESERVE_GIB");
-            return v != nullptr && std::atof(v) > 0 ? (uint64_t) (std::atof(v) * 1073741824.0)
-                                                     : std::max<uint64_t>(headroom_bytes, 2ull << 30);
-        }();
+        // #1250: check MemAvailable (not MemFree!) and NEVER drop the GGUF shards' page cache BEFORE copying
+        // from them — dropping cached pages before copying forced a full cold NVMe re-read on warm Linux starts!
+        // When available RAM is genuinely low under STRATA_PIN_GUARD=1, page-lock in steps and release each
+        // copied layer's byte range via posix_fadvise(POSIX_FADV_DONTNEED) *after* copying it.
 #if defined(__linux__)
         if (pin) {
             static const int guard = [] {
                 const char* v = std::getenv("STRATA_PIN_GUARD");
                 return v == nullptr ? 1 : std::atoi(v);
             }();
-            uint64_t free_now = 0;
+            pin_guard_val = guard;
+            uint64_t avail_now = 0;
             numa.init(offsets, n_expert_, layer_blob_bytes_, role_bytes_);   // STRATA_NUMA_SPLIT: placed by the paced loop
             if (numa.place) {
-                // the engine's own mapped model pages sit on whichever node read them, and a toucher on a full node
-                // gets its pages from the other one (no local reclaim): give them back first, as the guard=1 path does
                 drop_file_cache();
                 numa.free_after = NumaComplementPlacement::node_free();
                 std::fprintf(stderr, "FileExpertSource: NUMA placement: the model files' cached pages were released; "
                                      "free after the drop: %s\n",
                              NumaComplementPlacement::free_text(numa.free_after).c_str());
-                // CBA: half the pace reserve as each node's share of the headroom; a per-node reserve if one node
-                // carries the host's other allocations
                 numa.check_room(pace_reserve / 2);
                 if (guard == 0)
                     std::fprintf(stderr, "FileExpertSource: STRATA_PIN_GUARD=0 overridden: NUMA placement needs the "
@@ -4733,21 +5103,17 @@ bool FileExpertSource::pin_cache_complement(
             }
             if (guard == 2 || numa.place) {
                 paced = true;
+                low_avail_guard = (guard != 0);
                 std::fprintf(stderr, "FileExpertSource: %s: page-locking the complement in steps\n",
                              guard == 2 ? "STRATA_PIN_GUARD=2" : "STRATA_NUMA_SPLIT");
-            } else if (guard != 0 && free_memory_bytes(free_now) &&
-                       detail::pin_depends_on_reclaim(free_now, bytes, pace_reserve)) {
-                drop_file_cache();
-                const uint64_t before = free_now;
-                if (free_memory_bytes(free_now))
-                    std::fprintf(stderr, "FileExpertSource: %.2f GiB really free for a %.2f GiB page-locked complement; "
-                                         "the model files' cached pages were released: %.2f GiB free\n",
-                                 (double) before / 1073741824.0, (double) bytes / 1073741824.0,
-                                 (double) free_now / 1073741824.0);
-                paced = detail::pin_depends_on_reclaim(free_now, bytes, pace_reserve);
-                if (paced)
-                    std::fprintf(stderr, "FileExpertSource: the rest comes from reclaimed cache of other files: "
-                                         "page-locking it in steps, as far as the RAM allows (#1250)\n");
+            } else if (guard != 0 && available_memory_bytes(avail_now) &&
+                       detail::pin_depends_on_reclaim(avail_now, bytes, pace_reserve)) {
+                low_avail_guard = true;
+                paced = true;
+                std::fprintf(stderr, "FileExpertSource: %.2f GiB available RAM for a %.2f GiB page-locked complement "
+                                     "(reserve %.2f GiB): page-locking in steps and releasing copied layers after copy (#1250)\n",
+                             (double) avail_now / 1073741824.0, (double) bytes / 1073741824.0,
+                             (double) pace_reserve / 1073741824.0);
             }
         } else if (strata::kernels::cpu::active_numa_split().on && !strata::kernels::cpu::active_numa_split().test) {
             std::fprintf(stderr, "FileExpertSource: WARNING: NUMA placement FAILED: the complement is not page-locked, "
@@ -4886,6 +5252,7 @@ bool FileExpertSource::pin_cache_complement(
         }
 #endif
         if (pin && !paced && !skip_full_pin) {
+            if (is_cancelled()) { err = "cancelled"; return false; }
             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
                                                          cudaHostAllocMapped | cudaHostAllocPortable);
             if (allocated == cudaSuccess) {
@@ -4908,6 +5275,7 @@ bool FileExpertSource::pin_cache_complement(
                 (void) cudaGetLastError();
                 arena = nullptr;
             }
+            if (is_cancelled()) { err = "cancelled"; release(); return false; }
         }
         if (arena == nullptr) {
             if (!note.empty() && !skip_full_pin) {
@@ -4974,12 +5342,13 @@ bool FileExpertSource::pin_cache_complement(
                     uint64_t got = 0;
                     const char* stop = nullptr;
                     while (got < bytes) {
+                        if (is_cancelled()) { err = "cancelled"; release(); return false; }
                         if (got >= pace_limit) {
                             stop = explicit_pin_cap ? "STRATA_PARTIAL_PIN_GIB cap reached"
                                                     : "KV host + 2 GiB pinned reserve";
                             break;
                         }
-                        const uint64_t step = std::min<uint64_t>(kStep, pace_limit - got);
+                        const uint64_t step = (std::min<uint64_t>)(kStep, pace_limit - got);
                         uint64_t avail_now = 0;
                         if (!available_memory_bytes(avail_now) || !detail::pin_step_fits(avail_now, step, pace_reserve)) {
                             stop = "the RAM left would fall under the reserve";
@@ -4989,9 +5358,28 @@ bool FileExpertSource::pin_cache_complement(
                         if (numa.place) numa.touch_step((uint8_t*) arena, got, got + step);   // slices on their nodes
                         else
 #endif
-                            for (uint64_t at = got; at < got + step; at += kPage) ((volatile uint8_t*) arena)[at] = 0;
+                        {
+                            // Multi-threaded page touch across up to 8 threads for faster fault-in.
+                            const unsigned hw = std::thread::hardware_concurrency();
+                            const size_t nt = (std::min<size_t>)(8u, (std::max<size_t>)(1u, hw > 0 ? (size_t) hw / 2 : 4u));
+                            const uint64_t pages = (step + kPage - 1) / kPage;
+                            auto touch_range = [&](size_t tid) {
+                                const uint64_t p0 = pages * (uint64_t) tid / (uint64_t) nt;
+                                const uint64_t p1 = pages * (uint64_t) (tid + 1) / (uint64_t) nt;
+                                volatile uint8_t* ptr = (volatile uint8_t*) arena;
+                                for (uint64_t p = p0; p < p1; ++p) {
+                                    const uint64_t at = got + p * kPage;
+                                    if (at < got + step) ptr[at] = 0;
+                                }
+                            };
+                            std::vector<std::thread> tpool;
+                            for (size_t tid = 1; tid < nt; ++tid) tpool.emplace_back(touch_range, tid);
+                            touch_range(0);
+                            for (auto& th : tpool) th.join();
+                        }
                         got += step;
                     }
+                    if (is_cancelled()) { err = "cancelled"; release(); return false; }
                     // cut at an expert boundary: a blob that runs past the registered range would be refused by a
                     // cudaMemcpyAsync as not page-locked
                     uint64_t w = got;
@@ -5116,11 +5504,13 @@ bool FileExpertSource::pin_cache_complement(
     };
     auto worker = [&]() {
         for (;;) {
+            if (is_cancelled() || failed.load()) return;
             const int64_t layer = next_layer.fetch_add(1);
-            if (layer >= n_layers_ || failed.load()) return;
+            if (layer >= n_layers_ || failed.load() || is_cancelled()) return;
             std::vector<Fill> batch;   // #286, unbuffered: 32 blobs' reads in flight at once, merged where near
             auto flush = [&]() {
                 if (batch.empty()) return true;
+                if (is_cancelled()) return false;
                 bool ok = read_direct(batch.data(), batch.size());
                 for (size_t i = 0; !ok && i < batch.size(); ++i)
                     if (!copy_from_files(batch[i].layer, batch[i].e, batch[i].dst)) return false;
@@ -5138,6 +5528,7 @@ bool FileExpertSource::pin_cache_complement(
                 (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
             }
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                if (is_cancelled()) return;
                 const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
                 const uint64_t offset = offsets[index];
                 if (offset == kNoComplement) continue;
@@ -5150,6 +5541,7 @@ bool FileExpertSource::pin_cache_complement(
                 if (!direct_.empty()) {
                     batch.push_back({0, layer, expert, dst});
                     if (batch.size() == 32 && !flush()) {
+                        if (is_cancelled()) return;
                         fail("FileExpertSource: an expert could not be read while building the cache complement");
                         return;
                     }
@@ -5162,31 +5554,51 @@ bool FileExpertSource::pin_cache_complement(
                 copied.fetch_add(blob_bytes);
             }
             if (!flush()) {
+                if (is_cancelled()) return;
                 fail("FileExpertSource: an expert could not be read while building the cache complement");
                 return;
             }
 #if !defined(_WIN32)
-            if (role_ptr_.empty()) {   // experts.bin; the GGUF in place leaves its pages to the OS
-            const uint64_t layer_offset = layer_offsets_[(size_t) layer];
-            const uint64_t layer_bytes = strata::kernels::cpu::expert_layout().layer_total_bytes(layer);
-            const uint64_t layer_end = layer_offset + layer_bytes;
-            const uint64_t page = (uint64_t) page_size;
-            const uint64_t advice_start = layer_offset - layer_offset % page;
-            const uint64_t end_remainder = layer_end % page;
-            const uint64_t extra = end_remainder == 0 ? 0 : page - end_remainder;
-            const uint64_t advice_end = extra > mapped_bytes_ - layer_end ? mapped_bytes_ : layer_end + extra;
-            if (advice_end > advice_start &&
-                madvise((void*) (base_ + (size_t) advice_start), (size_t) (advice_end - advice_start), MADV_DONTNEED) != 0) {
-                fail("FileExpertSource: madvise could not release mapped expert layer " + std::to_string(layer));
-                return;
-            }
+            if (!bg_mode && role_ptr_.empty()) {   // experts.bin: release layer's cached pages AFTER copying it
+                const uint64_t layer_offset = layer_offsets_[(size_t) layer];
+                const uint64_t layer_bytes = strata::kernels::cpu::expert_layout().layer_total_bytes(layer);
+                const uint64_t layer_end = layer_offset + layer_bytes;
+                const uint64_t page = (uint64_t) page_size;
+                const uint64_t advice_start = layer_offset - layer_offset % page;
+                const uint64_t end_remainder = layer_end % page;
+                const uint64_t extra = end_remainder == 0 ? 0 : page - end_remainder;
+                const uint64_t advice_end = extra > mapped_bytes_ - layer_end ? mapped_bytes_ : layer_end + extra;
+                if (advice_end > advice_start &&
+                    madvise((void*) (base_ + (size_t) advice_start), (size_t) (advice_end - advice_start), MADV_DONTNEED) != 0) {
+                    fail("FileExpertSource: madvise could not release mapped expert layer " + std::to_string(layer));
+                    return;
+                }
 #if !defined(__APPLE__)   // macOS has no posix_fadvise; the madvise above already released the mapping
-            if (posix_fadvise(fd_, (off_t) layer_offset, (off_t) layer_bytes, POSIX_FADV_DONTNEED) != 0) {
-                fail("FileExpertSource: posix_fadvise could not release expert layer " + std::to_string(layer));
-                return;
-            }
+                if (posix_fadvise(fd_, (off_t) layer_offset, (off_t) layer_bytes, POSIX_FADV_DONTNEED) != 0) {
+                    fail("FileExpertSource: posix_fadvise could not release expert layer " + std::to_string(layer));
+                    return;
+                }
 #endif
             }
+#if defined(__linux__)
+            else if (!bg_mode && pin_guard_val != 0) {
+                // GGUF shards in place: only release this layer's byte ranges AFTER copying it, and only when
+                // available RAM is genuinely low under STRATA_PIN_GUARD=1.
+                uint64_t av_cur = 0;
+                const bool need_trim = low_avail_guard || (available_memory_bytes(av_cur) && av_cur < pace_reserve);
+                if (need_trim) {
+                    for (int r = 0; r < 3; ++r) {
+                        const size_t ri = (size_t) (3 * layer + r);
+                        if (ri >= role_file_.size() || ri >= role_ptr_.size() || ri >= role_bytes_.size()) continue;
+                        const size_t fi = (size_t) role_file_[ri];
+                        if (fi >= maps_.size() || maps_[fi].fd < 0 || maps_[fi].base == nullptr || role_ptr_[ri] == nullptr) continue;
+                        const uint64_t role_off = (uint64_t) (role_ptr_[ri] - maps_[fi].base);
+                        const uint64_t role_len = (uint64_t) n_expert_ * role_bytes_[ri];
+                        if (role_len > 0) (void) posix_fadvise(maps_[fi].fd, (off_t) role_off, (off_t) role_len, POSIX_FADV_DONTNEED);
+                    }
+                }
+            }
+#endif
 #endif
             const int64_t done = layers_done.fetch_add(1) + 1;
 #if defined(_WIN32)
@@ -5194,8 +5606,8 @@ bool FileExpertSource::pin_cache_complement(
             // set, not as available: on the owner's 64 GB PC (8 GiB headroom asked for) available RAM fell to 0.9 GiB for
             // ~10 s during the copy.  Every 4 layers the mapped pages go to the standby list (VirtualUnlock on pages that
             // are not locked does exactly that; the same call runs once after the copy below).  No data changes.
-            if (done % 4 == 0 && direct_.empty() && maps_.empty() && !unmapped_) (void) VirtualUnlock((LPVOID) base_, (SIZE_T) mapped_bytes_);
-            if (done % 4 == 0 && direct_.empty()) for (const Map& m : maps_) if (!m.closed) (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
+            if (!bg_mode && done % 4 == 0 && direct_.empty() && maps_.empty() && !unmapped_) (void) VirtualUnlock((LPVOID) base_, (SIZE_T) mapped_bytes_);
+            if (!bg_mode && done % 4 == 0 && direct_.empty()) for (const Map& m : maps_) if (!m.closed) (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
 #endif
             if (done % 8 == 0 || done == n_layers_)
                 std::fprintf(stderr, "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s)\n",
@@ -5211,6 +5623,11 @@ bool FileExpertSource::pin_cache_complement(
         for (auto& t : pool) t.join();
     }
     std::fflush(stderr);
+    if (is_cancelled()) {
+        err = "cancelled";
+        release();
+        return false;
+    }
     if (failed.load()) {
         err = fail_msg;
         release();
@@ -5220,8 +5637,10 @@ bool FileExpertSource::pin_cache_complement(
     // The mapped pages this process touched (the GPU cache's fill and this copy) leave its working set for the
     // standby list: VirtualUnlock on pages that are not locked does exactly that (it then reports ERROR_NOT_LOCKED).
     // Not with the view closed (begin_startup_unbuffered): its range may hold other memory by now.
-    if (maps_.empty() && !unmapped_) (void) VirtualUnlock((LPVOID) base_, (SIZE_T) mapped_bytes_);
-    for (const Map& m : maps_) if (!m.closed) (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
+    if (!bg_mode) {
+        if (maps_.empty() && !unmapped_) (void) VirtualUnlock((LPVOID) base_, (SIZE_T) mapped_bytes_);
+        for (const Map& m : maps_) if (!m.closed) (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
+    }
 #endif
     if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr && host != nullptr && bytes > 0) {
         // tests: the copy's checksum (FNV-1a of each 1 GiB piece on its own thread, then of those), any reader
@@ -5243,27 +5662,68 @@ bool FileExpertSource::pin_cache_complement(
                      (unsigned long long) h, (double) bytes / 1073741824.0);
     }
 
-    complement_arena_ = arena;
-    complement_host_ = host;
-    complement_device_ = device;
-    complement_bytes_ = bytes;
-    complement_offsets_ = std::move(offsets);
-    complement_pinned_ = (pinned_ok || partial_pin > 0) && bytes > 0;
-    complement_pin_limit_ = pinned_ok ? bytes : partial_pin;
-    complement_registered_ = !pinned_ok && partial_pin > 0;
-    // a paced registration that covers the whole arena is as good as a cudaHostAlloc'd one
-    complement_partial_ = complement_registered_ && !(paced && partial_pin >= bytes);
-    complement_locked_ = locked;
-    complement_lock_off_ = lock_off;
-    complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
-    complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
-    complement_ready_ = true;
-    complement_full_ = full_complement;
-    std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s\n",
+    if (bg_mode) {
+        // Phase 1 complete: stash staged pageable buffer in bg_pending_ for main-thread idle commit_bg_complement().
+        // Do NOT touch complement_* or flip complement_ready_ from the background thread!
+        const double copy_elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count();
+        {
+            std::lock_guard<std::mutex> lk(bg_mu_);
+            bg_pending_.arena = arena;
+            bg_pending_.bytes = bytes;
+            bg_pending_.offsets = std::move(offsets);
+            bg_pending_.want_pin = pin;
+            bg_pending_.full_complement = full_complement;
+            bg_pending_.through_padded = through_pad_chosen;
+            bg_pending_.lent_slots = (lend ? n_slots - keep_from : budget_lent) + stage_lent;
+            bg_pending_.lendable_all = lend ? n_slots - lend_from_slot : budget_lendable;
+            bg_pending_.lend_kept = lend ? n_slots - keep_from : budget_lent;
+            bg_pending_.lend_mode = lend;
+            bg_pending_.stage_lent = stage_lent;
+            bg_pending_.stage_lent_bytes = stage_lent_bytes;
+            bg_pending_.headroom_bytes = headroom_bytes;
+            bg_pending_.budget_bytes = budget_bytes;
+            bg_pending_.additional_gpu_count = additional_gpu_pairs.size();
+            bg_pending_.copy_elapsed_s = copy_elapsed_s;
+            bg_pending_.valid = true;
+        }
+        arena = nullptr;   // ownership transferred to bg_pending_
+        bg_complement_staged_.store(true, std::memory_order_release);
+        std::fprintf(stderr,
+                     "slenderengine: resident complement staged in background (%.2f GiB pageable, %.1f s; awaiting idle commit)\n",
+                     (double) bytes / 1073741824.0, copy_elapsed_s);
+        std::fflush(stderr);
+        return true;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        complement_arena_ = arena;
+        complement_host_ = host;
+        complement_device_ = device;
+        complement_bytes_ = bytes;
+        complement_offsets_ = std::move(offsets);
+        complement_pinned_ = (pinned_ok || partial_pin > 0) && bytes > 0;
+        complement_pin_limit_ = pinned_ok ? bytes : partial_pin;
+        complement_registered_ = !pinned_ok && partial_pin > 0;
+        // a paced registration that covers the whole arena is as good as a cudaHostAlloc'd one
+        complement_partial_ = complement_registered_ && !(paced && partial_pin >= bytes);
+        complement_locked_ = locked;
+        complement_lock_off_ = lock_off;
+        complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
+        complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
+        complement_full_ = full_complement;
+        complement_ready_.store(true, std::memory_order_release);
+    }
+    const double pin_elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count();
+    std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.1f s%s%s\n",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
-                 std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count(),
-                 note.empty() ? "" : "; ", note.c_str());
+                 pin_elapsed_s, note.empty() ? "" : "; ", note.c_str());
+    if (bg_mode) {
+        std::fprintf(stderr, "slenderengine: resident complement ready (%.2f GiB resident, %.2f GiB pinned, %.1f s)\n",
+                     (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
+                     pin_elapsed_s);
+    }
     const int64_t lendable_all = lend ? n_slots - lend_from_slot : budget_lendable;   // 0: no lend region at all
     if (lendable_all > 0)
         std::fprintf(stderr, "FileExpertSource: %lld of the prompt path's %lld lendable slots keep their experts in RAM "

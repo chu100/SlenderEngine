@@ -108,8 +108,10 @@ struct G4ImageRef {
 
 /// True when vision input (`PictureHooks` / `.sve` / raw images) is enabled on this engine.
 bool g4_has_vision(const G4Engine* e);
-/// True when an in-process `mmproj` CUDA vision encoder is staged in host RAM (0 MiB VRAM at rest).
+/// True when an in-process `mmproj` CUDA vision encoder is staged or prepared for lazy staging (0 MiB VRAM at rest).
 bool g4_has_vision_encoder(const G4Engine* e);
+/// Starts background staging of a lazily prepared mmproj vision encoder (no-op if already staged or absent).
+void g4_start_vision_stage_async(G4Engine* e);
 /// Token ID of `<|image|>` placeholder runs (default 258880 for Gemma 4).
 int32_t g4_image_token_id(const G4Engine* e);
 /// Plan a raw image file's Gemma 4 soft-token cell count & target canvas without touching the GPU.

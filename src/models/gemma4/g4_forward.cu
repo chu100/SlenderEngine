@@ -708,29 +708,43 @@ bool G4Model::load(const std::string& path, const G4Opts& o, std::string& err, G
     // and G4Tier retains 100% of static-core and SLRU expert slots.
     if (!o.mmproj_path.empty()) {
 #if defined(STRATA_G4_HAVE_VISION)
-        strata::vision::Mmproj mp;
-        if (!mp.open(o.mmproj_path, err, "gemma4v")) {
-            err = "slenderengine: mmproj open failed (" + o.mmproj_path + "): " + err;
-            return false;
-        }
-        if (mp.hp().proj != N) {
-            err = "slenderengine: mmproj projection width (" + std::to_string(mp.hp().proj) +
-                  ") differs from Gemma 4 embedding width (" + std::to_string(N) + ")";
-            return false;
-        }
         auto enc = std::make_unique<strata::vision::CudaEncoder>();
-        if (!enc->stage(mp, true, err)) {
-            err = "slenderengine: mmproj stage failed: " + err;
-            return false;
+        if (strata::vision::lazy_vision_enabled()) {
+            int vdev = 0;
+            (void) cudaGetDevice(&vdev);
+            if (!enc->prepare_lazy(o.mmproj_path, "gemma4v", N, true, vdev, err)) {
+                err = "slenderengine: mmproj prepare failed (" + o.mmproj_path + "): " + err;
+                return false;
+            }
+            std::fprintf(stderr,
+                         "slenderengine: vision projector validated from %s (%.1f MiB deferred staging, 0 MiB VRAM at rest, "
+                         "patch=%d, pool=%dx%d, budget=%d)\n",
+                         o.mmproj_path.c_str(), (double) enc->weights_bytes() / (1024.0 * 1024.0),
+                         enc->hp().patch, enc->hp().merge, enc->hp().merge, vision_budget);
+        } else {
+            strata::vision::Mmproj mp;
+            if (!mp.open(o.mmproj_path, err, "gemma4v")) {
+                err = "slenderengine: mmproj open failed (" + o.mmproj_path + "): " + err;
+                return false;
+            }
+            if (mp.hp().proj != N) {
+                err = "slenderengine: mmproj projection width (" + std::to_string(mp.hp().proj) +
+                      ") differs from Gemma 4 embedding width (" + std::to_string(N) + ")";
+                return false;
+            }
+            if (!enc->stage(mp, true, err)) {
+                err = "slenderengine: mmproj stage failed: " + err;
+                return false;
+            }
+            const int vp = mp.hp().patch;
+            const int vm = mp.hp().merge;
+            mp.release();
+            std::fprintf(stderr,
+                         "slenderengine: vision projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
+                         "pool=%dx%d, budget=%d)\n",
+                         o.mmproj_path.c_str(), (double) enc->weights_bytes() / (1024.0 * 1024.0),
+                         enc->is_pinned() ? "pinned" : "pageable", vp, vm, vm, vision_budget);
         }
-        const int vp = mp.hp().patch;
-        const int vm = mp.hp().merge;
-        mp.release();
-        std::fprintf(stderr,
-                     "slenderengine: vision projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
-                     "pool=%dx%d, budget=%d)\n",
-                     o.mmproj_path.c_str(), (double) enc->weights_bytes() / (1024.0 * 1024.0),
-                     enc->is_pinned() ? "pinned" : "pageable", vp, vm, vm, vision_budget);
         vision_enc = std::move(enc);
         vision_enabled = true;
 #else
@@ -2576,8 +2590,12 @@ bool G4State::load_images(const std::vector<std::string>& paths, const std::vect
     }
 
 #if defined(STRATA_G4_HAVE_VISION)
-    if (!mm.vision_enc || !mm.vision_enc->staged()) {
+    if (!mm.vision_enc || !mm.vision_enc->available()) {
         err = "raw image input requires --mmproj <path> or --vision with mmproj-F16.gguf beside the model";
+        return false;
+    }
+    if (!mm.vision_enc->ensure_staged(err)) {
+        err = "vision projector staging failed: " + err;
         return false;
     }
     if (paths.size() != runs.size()) {
@@ -2882,10 +2900,20 @@ bool g4_has_vision(const G4Engine* e) { return e && e->model.vision_enabled; }
 
 bool g4_has_vision_encoder(const G4Engine* e) {
 #if defined(STRATA_G4_HAVE_VISION)
-    return e && e->model.vision_enc != nullptr && e->model.vision_enc->staged();
+    return e && e->model.vision_enc != nullptr && e->model.vision_enc->available();
 #else
     (void) e;
     return false;
+#endif
+}
+
+void g4_start_vision_stage_async(G4Engine* e) {
+#if defined(STRATA_G4_HAVE_VISION)
+    if (e && e->model.vision_enc != nullptr && !e->model.vision_enc->staged()) {
+        e->model.vision_enc->start_stage_async();
+    }
+#else
+    (void) e;
 #endif
 }
 
@@ -2894,7 +2922,7 @@ int32_t g4_image_token_id(const G4Engine* e) { return e ? e->model.image_token_i
 bool g4_plan_image_file(const G4Engine* e, const std::string& path, int& out_cells, int& out_w, int& out_h,
                         std::string& err) {
 #if defined(STRATA_G4_HAVE_VISION)
-    if (!e || !e->model.vision_enc || !e->model.vision_enc->staged()) {
+    if (!e || !e->model.vision_enc || !e->model.vision_enc->available()) {
         err = "slenderengine: vision projector not staged (pass --mmproj <path> or --vision)";
         return false;
     }

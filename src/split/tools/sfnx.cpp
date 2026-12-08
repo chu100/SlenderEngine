@@ -371,9 +371,14 @@ void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_
         }
     } else {
 #if defined(FNX_VISION)
-        if (vctx == nullptr || vctx->enc == nullptr || !vctx->enc->staged())
+        if (vctx == nullptr || vctx->enc == nullptr || !vctx->enc->available())
             throw std::runtime_error("GENI: raw image input requires --mmproj <path> (or sibling mmproj-F16.gguf / mmproj-BF16.gguf)");
         strata::vision::CudaEncoder& enc = *vctx->enc;
+        {
+            std::string serr;
+            if (!enc.ensure_staged(serr))
+                throw std::runtime_error("GENI: vision projector staging failed: " + serr);
+        }
         const size_t K = media_paths.size();
         strata::vision::Geometry vg;
         vg.patch = enc.hp().patch;
@@ -1529,27 +1534,37 @@ int main(int argc, char** argv) {
             const std::string found = strata::vision::resolve_mmproj_path(
                 a.mmproj_path, search_dirs, strata::vision::ProjectorKind::Qwen3VL, fnx::N, &diag);
             if (!found.empty()) {
-                strata::vision::Mmproj mp;
                 std::string verr;
-                if (!mp.open(found, verr, "qwen3vl_merger"))
-                    throw std::runtime_error("cannot open mmproj " + found + ": " + verr);
-                if (mp.hp().proj != fnx::N)
-                    throw std::runtime_error("mmproj projection width (" + std::to_string(mp.hp().proj) +
-                                             ") differs from model n_embd (" + std::to_string(fnx::N) + ")");
-                if (cudaSetDevice(m->cards[0].dev) != cudaSuccess)
-                    throw std::runtime_error("cudaSetDevice failed staging mmproj on card 0");
                 auto enc = std::make_unique<strata::vision::CudaEncoder>();
-                if (!enc->stage(mp, true, verr))
-                    throw std::runtime_error("staging mmproj failed: " + verr);
-                const int vp = mp.hp().patch;
-                const int vm = mp.hp().merge;
-                const int vproj = mp.hp().proj;
-                mp.release();
-                std::fprintf(stderr,
-                             "slenderengine vision: projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, "
-                             "card %d, patch=%d, merge=%dx%d, proj=%d)\n",
-                             found.c_str(), (double) enc->weights_bytes() / 1048576.0,
-                             enc->is_pinned() ? "pinned" : "pageable", m->cards[0].dev, vp, vm, vm, vproj);
+                if (strata::vision::lazy_vision_enabled()) {
+                    if (!enc->prepare_lazy(found, "qwen3vl_merger", fnx::N, true, m->cards[0].dev, verr))
+                        throw std::runtime_error("cannot prepare mmproj " + found + ": " + verr);
+                    std::fprintf(stderr,
+                                 "slenderengine vision: projector validated from %s (%.1f MiB deferred staging, 0 MiB VRAM at rest, "
+                                 "card %d, patch=%d, merge=%dx%d, proj=%d)\n",
+                                 found.c_str(), (double) enc->weights_bytes() / 1048576.0, m->cards[0].dev,
+                                 enc->hp().patch, enc->hp().merge, enc->hp().merge, enc->hp().proj);
+                } else {
+                    strata::vision::Mmproj mp;
+                    if (!mp.open(found, verr, "qwen3vl_merger"))
+                        throw std::runtime_error("cannot open mmproj " + found + ": " + verr);
+                    if (mp.hp().proj != fnx::N)
+                        throw std::runtime_error("mmproj projection width (" + std::to_string(mp.hp().proj) +
+                                                 ") differs from model n_embd (" + std::to_string(fnx::N) + ")");
+                    if (cudaSetDevice(m->cards[0].dev) != cudaSuccess)
+                        throw std::runtime_error("cudaSetDevice failed staging mmproj on card 0");
+                    if (!enc->stage(mp, true, verr))
+                        throw std::runtime_error("staging mmproj failed: " + verr);
+                    const int vp = mp.hp().patch;
+                    const int vm = mp.hp().merge;
+                    const int vproj = mp.hp().proj;
+                    mp.release();
+                    std::fprintf(stderr,
+                                 "slenderengine vision: projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, "
+                                 "card %d, patch=%d, merge=%dx%d, proj=%d)\n",
+                                 found.c_str(), (double) enc->weights_bytes() / 1048576.0,
+                                 enc->is_pinned() ? "pinned" : "pageable", m->cards[0].dev, vp, vm, vm, vproj);
+                }
                 vision_enc = std::move(enc);
                 a.vision = true;
                 vision_inproc = true;
@@ -1602,6 +1617,9 @@ int main(int argc, char** argv) {
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") +
             (vision_inproc ? " vision=inproc" : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
+#if defined(FNX_VISION)
+        if (vision_enc && !vision_enc->staged()) vision_enc->start_stage_async();
+#endif
         std::thread reader([&] { in.run(); });
         reader.detach();
         try {
@@ -1609,6 +1627,9 @@ int main(int argc, char** argv) {
         } catch (const std::exception& ex) {
             fail(ex);
         }
+#if defined(FNX_VISION)
+        vision_enc.reset();
+#endif
     } catch (const std::exception& ex) {
         fail(ex);
     }

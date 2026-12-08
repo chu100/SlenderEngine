@@ -1,4 +1,4 @@
-# strata-split: the opt-in engine that splits EVERY layer of Qwen3.8-Flash-Next across 2-4 NVIDIA or AMD cards (sFNX, MIT,
+# slenderengine-split: the opt-in engine that splits EVERY layer of Qwen3.8-Flash-Next across 2-4 NVIDIA or AMD cards (sFNX, MIT,
 # Copyright (c) 2026 John Fink, https://github.com/johnfink8/sfnx; third_party/sfnx/NOTICE.md).  Its own executable, one per card
 # count and architecture, driven by serve/server.py through the same line protocol as `strata --serve`.  OFF by default
 # (-DSTRATA_BUILD_SPLIT=ON), Linux + CUDA (sm_86) or Linux + HIP (-DSTRATA_ENABLE_HIP=ON, gfx1201: R9700, RX 9070), and nothing else
@@ -13,12 +13,12 @@
 #   STRATA_SPLIT_CARDS   card counts to build, e.g. "2;3" (default "2": 3 and 4 cards have not been run with the host exchange)
 #   STRATA_SPLIT_ARCH    the one compute capability the kernels are built for (default: the first number in CMAKE_CUDA_ARCHITECTURES, else 86);
 #                        the engine refuses a card of any other architecture
-set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (2, 3, 4)")
-set(STRATA_SPLIT_ARCH "" CACHE STRING "single compute capability strata-split is built for (legacy override, e.g. 86)")
-set(STRATA_SPLIT_ARCHS "" CACHE STRING "compute capabilities strata-split is built for (e.g. 86;89;120)")
+set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts slenderengine-split is built for (2, 3, 4)")
+set(STRATA_SPLIT_ARCH "" CACHE STRING "single compute capability slenderengine-split is built for (legacy override, e.g. 86)")
+set(STRATA_SPLIT_ARCHS "" CACHE STRING "compute capabilities slenderengine-split is built for (e.g. 86;89;120)")
 set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
-option(STRATA_SPLIT_QWEN4 "Build strata-split-qwen4-N targets for Qwen4-35B-A3B" ON)
-set(STRATA_SPLIT_QWEN4_CARDS "2;4" CACHE STRING "card counts strata-split-qwen4 is built for (2, 4)")
+option(STRATA_SPLIT_QWEN4 "Build slenderengine-split-qwen4-N targets for Qwen4-35B-A3B" ON)
+set(STRATA_SPLIT_QWEN4_CARDS "2;4" CACHE STRING "card counts slenderengine-split-qwen4 is built for (2, 4)")
 
 set(_fnx_hip OFF)
 if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT WIN32 AND NOT APPLE)
@@ -33,7 +33,7 @@ if((NOT _sp_ggml_dir OR NOT EXISTS "${_sp_ggml_dir}/ggml/src/ggml-cuda/vecdotq.c
   set(_sp_ggml_dir "${strata_llamacpp_SOURCE_DIR}")
 endif()
 if(NOT _sp_ggml_dir OR NOT EXISTS "${_sp_ggml_dir}/ggml/src/ggml-cuda/vecdotq.cuh")
-  message(WARNING "STRATA_BUILD_SPLIT: -DSTRATA_GGML_DIR=<llama.cpp checkout> is needed (its ggml-cuda headers); strata-split skipped")
+  message(WARNING "STRATA_BUILD_SPLIT: -DSTRATA_GGML_DIR=<llama.cpp checkout> is needed (its ggml-cuda headers); slenderengine-split skipped")
   return()
 endif()
 if(_fnx_hip)
@@ -43,7 +43,7 @@ if(_fnx_hip)
   # (strata_control/split_engine.py AUTO_SPLIT_AMD_ARCHS); on another card the engine runs src/selftest.cu before it loads the model
   # STRATA_SPLIT_HIP_ARCHS names the split engine's code objects when they are not the tree's CMAKE_HIP_ARCHITECTURES (whose list the HIP backend checks for the main
   # engine and does not know gfx11-generic); empty: the tree's list
-  set(STRATA_SPLIT_HIP_ARCHS "" CACHE STRING "code objects of strata-split-N (gfx1201;gfx1200;gfx11-generic), empty: CMAKE_HIP_ARCHITECTURES")
+  set(STRATA_SPLIT_HIP_ARCHS "" CACHE STRING "code objects of slenderengine-split-N (gfx1201;gfx1200;gfx11-generic), empty: CMAKE_HIP_ARCHITECTURES")
   if(STRATA_SPLIT_HIP_ARCHS)
     set(_fnx_hip_archs ${STRATA_SPLIT_HIP_ARCHS})
   else()
@@ -156,12 +156,8 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   if(NOT _n MATCHES "^[234]$")
     message(FATAL_ERROR "STRATA_SPLIT_CARDS: 2, 3 or 4, not ${_n}")
   endif()
-  set(_t strata-split-${_n})
+  set(_t slenderengine-split-${_n})
   add_executable(${_t} ${_sp_engine} ${_sp_kparts})
-  set_target_properties(${_t} PROPERTIES OUTPUT_NAME slenderengine-split-${_n})
-  add_custom_command(TARGET ${_t} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:${_t}> $<TARGET_FILE_DIR:${_t}>/strata-split-${_n}
-    COMMENT "Creating compatibility symlink strata-split-${_n} -> $<TARGET_FILE_NAME:${_t}>")
   if(_fnx_hip)
     # HIP: src/hip first (cuda.h, mma.h stand-ins), the force-included fnx_hip.h after the tree's cuda_runtime.h shim
     target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools ${_sp_ggml_dir}/ggml/src/ggml-cuda
@@ -204,8 +200,8 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   set_target_properties(${_t} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endforeach()
 
-# Qwen4-35B-A3B split targets (strata-split-qwen4-2, strata-split-qwen4-4): CUDA PLX P2P peer push lives in
-# src/kernels/cuda/split_cuda_peer.cu (linked ONLY here, never into Flash-Next strata-split-*), with automatic
+# Qwen4-35B-A3B split targets (slenderengine-split-qwen4-2, slenderengine-split-qwen4-4): CUDA PLX P2P peer push lives in
+# src/kernels/cuda/split_cuda_peer.cu (linked ONLY here, never into Flash-Next slenderengine-split-*), with automatic
 # fallback to FNX_HOSTRING when peer access is unavailable or FNX_PEER=0 / STRATA_NO_P2P=1.
 if(STRATA_SPLIT_QWEN4 AND NOT _fnx_hip)
   find_package(Threads REQUIRED)
@@ -231,12 +227,8 @@ if(STRATA_SPLIT_QWEN4 AND NOT _fnx_hip)
     if(NOT _n MATCHES "^[248]$")
       message(FATAL_ERROR "STRATA_SPLIT_QWEN4_CARDS: 2, 4 or 8, not ${_n}")
     endif()
-    set(_tq strata-split-qwen4-${_n})
+    set(_tq slenderengine-split-qwen4-${_n})
     add_executable(${_tq} ${_sp_engine} ${_sp_qwen4_kparts})
-    set_target_properties(${_tq} PROPERTIES OUTPUT_NAME slenderengine-split-qwen4-${_n})
-    add_custom_command(TARGET ${_tq} POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:${_tq}> $<TARGET_FILE_DIR:${_tq}>/strata-split-qwen4-${_n}
-      COMMENT "Creating compatibility symlink strata-split-qwen4-${_n} -> $<TARGET_FILE_NAME:${_tq}>")
     target_include_directories(${_tq} PRIVATE ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools
                                ${_sp_ggml_dir}/ggml/src/ggml-cuda ${_sp_ggml_dir}/ggml/src
                                ${_sp_ggml_dir}/ggml/include)

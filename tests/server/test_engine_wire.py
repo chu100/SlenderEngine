@@ -338,3 +338,177 @@ async def test_terminate_proc_windows_without_sigkill(monkeypatch):
 
     assert eng._proc is None
     assert events == ["eof", "terminate", "kill"]
+
+
+@pytest.mark.asyncio
+async def test_load_overlaps_formatter_and_subprocess_startup(tmp_path: Path, monkeypatch):
+    """Rank 6 Fast Startup: peek_model_meta + ChatFormatter.from_model run concurrently with engine startup."""
+    import io
+    import time
+    import server.engine as engine_mod
+    from server.console import ConsoleLog
+
+    model_file = tmp_path / "fast-model.gguf"
+    model_file.write_bytes(b"GGUF")
+
+    delay = 0.20
+    fmt_window: list[float] = []
+
+    class _FakeFormatter:
+        arch = "qwen4exp"
+        eos_ids = {2}
+
+    fake_fmt = _FakeFormatter()
+
+    def _slow_peek(path):
+        assert Path(path) == model_file
+        return {"name": "FastModel", "quant": "Q4_K_M", "arch": ""}
+
+    def _slow_from_model(path, *, pack_dir=None, arch=""):
+        t_start = time.monotonic()
+        time.sleep(delay)
+        t_end = time.monotonic()
+        fmt_window.extend([t_start, t_end])
+        return fake_fmt
+
+    monkeypatch.setattr(engine_mod, "peek_model_meta", _slow_peek)
+    monkeypatch.setattr(engine_mod.ChatFormatter, "from_model", staticmethod(_slow_from_model))
+
+    sub_script = (
+        "import sys, time; "
+        f"time.sleep({delay}); "
+        "print('READY 8192', flush=True); "
+        "sys.stdin.read()"
+    )
+    buf = io.StringIO()
+    eng = AsyncEngineSupervisor(console=ConsoleLog("normal", stream=buf, color=False))
+
+    t0 = time.monotonic()
+    await eng.load(
+        {"model": str(model_file)},
+        argv_override=[sys.executable, "-u", "-c", sub_script],
+    )
+    elapsed = time.monotonic() - t0
+
+    # Sequential would take >= 2 * delay (0.40s) + python startup; overlapped finishes well below 2 * delay.
+    assert elapsed < (2 * delay - 0.04), f"expected concurrent startup < {2 * delay - 0.04:.2f}s, got {elapsed:.3f}s"
+    assert len(fmt_window) == 2
+    assert eng.state == "ready" and eng.loaded
+    assert eng.max_context == 8192
+    assert eng.formatter is fake_fmt
+    assert eng.model_meta == {"name": "FastModel", "quant": "Q4_K_M", "arch": "qwen4exp"}
+    ready_out = buf.getvalue()
+    assert "[ready] FastModel (Q4_K_M" in ready_out
+    assert "qwen4exp" in ready_out
+
+    await eng.unload()
+    assert eng.state == "unloaded"
+
+
+@pytest.mark.asyncio
+async def test_load_concurrent_error_cleanup_terminates_proc_with_zero_leaks(tmp_path: Path, monkeypatch):
+    """Errors in either formatter loading or engine startup cleanly terminate the subprocess with zero leaked tasks."""
+    import os
+    import time
+    import server.engine as engine_mod
+
+    # 1. Formatter error (real empty safetensors dir -> FileNotFoundError) terminates a still-starting subprocess cleanly.
+    empty_dir = tmp_path / "empty_ckpt"
+    empty_dir.mkdir()
+    pid_file = tmp_path / "slow_engine.pid"
+    slow_sub = (
+        "import os, pathlib, sys, time; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        "time.sleep(5.0); "
+        "print('READY 8192', flush=True); "
+        "sys.stdin.read()"
+    )
+    orig_from_model = engine_mod.ChatFormatter.from_model
+
+    def _delayed_real_from_model(path, *, pack_dir=None, arch=""):
+        # Give subprocess a moment to spawn and write its PID before failing.
+        deadline = time.monotonic() + 1.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return orig_from_model(path, pack_dir=pack_dir, arch=arch)
+
+    monkeypatch.setattr(engine_mod.ChatFormatter, "from_model", staticmethod(_delayed_real_from_model))
+
+    eng = AsyncEngineSupervisor()
+    eng._TERM_STAGES = (("eof", 0.05), ("term", 0.5), ("kill", 0.5))
+    t0 = time.monotonic()
+    with pytest.raises(FileNotFoundError, match="--pack"):
+        await eng.load(
+            {"model": str(empty_dir)},
+            argv_override=[sys.executable, "-u", "-c", slow_sub],
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0, f"formatter failure should abort immediately, took {elapsed:.2f}s"
+    assert eng.state == "error"
+    assert eng._proc is None
+    assert eng._tasks == []
+    assert pid_file.exists()
+    spawned_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    if os.name != "nt":
+        with pytest.raises(ProcessLookupError):
+            os.kill(spawned_pid, 0)
+
+    # 2. Engine startup failure cancels meta/formatter task cleanly without masking the engine error.
+    model_file = tmp_path / "fail-engine.gguf"
+    model_file.write_bytes(b"GGUF")
+    bg_done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _slow_failing_from_model(path, *, pack_dir=None, arch=""):
+        try:
+            time.sleep(0.20)
+            raise ValueError("should never mask engine error")
+        finally:
+            loop.call_soon_threadsafe(bg_done.set)
+
+    monkeypatch.setattr(engine_mod, "peek_model_meta", lambda _p: {"name": "FailEng"})
+    monkeypatch.setattr(engine_mod.ChatFormatter, "from_model", staticmethod(_slow_failing_from_model))
+
+    crash_sub = "import sys; print('FATAL bad weights', flush=True); sys.exit(1)"
+    eng2 = AsyncEngineSupervisor()
+    before_tasks = set(asyncio.all_tasks())
+    with pytest.raises(RuntimeError, match="bad weights"):
+        await eng2.load(
+            {"model": str(model_file)},
+            argv_override=[sys.executable, "-u", "-c", crash_sub],
+        )
+    assert eng2.state == "error"
+    assert eng2._proc is None
+    assert eng2._tasks == []
+    # Wait for the worker thread to finish and confirm zero dangling asyncio tasks remain.
+    await asyncio.wait_for(bg_done.wait(), timeout=2.0)
+    await asyncio.sleep(0)
+    assert set(asyncio.all_tasks()) == before_tasks
+
+    # 3. Formatter error AFTER subprocess already emitted READY still terminates subprocess cleanly.
+    pid_file_ready = tmp_path / "ready_engine.pid"
+    fast_ready_sub = (
+        "import os, pathlib, sys; "
+        f"pathlib.Path({str(pid_file_ready)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        "print('READY 4096', flush=True); "
+        "sys.stdin.read()"
+    )
+
+    def _late_failing_from_model(path, *, pack_dir=None, arch=""):
+        time.sleep(0.15)
+        raise FileNotFoundError("tokenizer missing after READY")
+
+    monkeypatch.setattr(engine_mod.ChatFormatter, "from_model", staticmethod(_late_failing_from_model))
+    eng3 = AsyncEngineSupervisor()
+    with pytest.raises(FileNotFoundError, match="tokenizer missing after READY"):
+        await eng3.load(
+            {"model": str(model_file)},
+            argv_override=[sys.executable, "-u", "-c", fast_ready_sub],
+        )
+    assert eng3.state == "error"
+    assert eng3._proc is None
+    assert eng3._tasks == []
+    if os.name != "nt":
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid_file_ready.read_text(encoding="utf-8").strip()), 0)
+    assert set(asyncio.all_tasks()) == before_tasks

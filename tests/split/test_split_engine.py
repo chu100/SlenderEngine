@@ -155,7 +155,7 @@ class Qwen4Split(unittest.TestCase):
         self.assertNotIn("FNX_CUDA_PEER", fnx_block)
         self.assertNotIn("FNX_QWEN4", fnx_block)
         self.assertIn("strata_split_cuda_peer", qwen4_block)
-        self.assertIn("strata-split-qwen4-${_n}", qwen4_block)
+        self.assertIn("slenderengine-split-qwen4-${_n}", qwen4_block)
         self.assertIn("FNX_CUDA_PEER=1", qwen4_block)
         self.assertIn("FNX_QWEN4=1", qwen4_block)
 

@@ -1473,6 +1473,22 @@ struct Prefill::Impl {
     float* ple_emb = nullptr;
     std::vector<float> ple_pageable[2];      // the fallback when no more RAM can be pinned
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
+    size_t ple_emb_host_cap[2] = {0, 0};     // token capacity currently allocated in ple_emb_host[b]
+    void ensure_ple_emb_host(int b, size_t need_T, size_t N) {
+        if (need_T == 0 || N == 0) return;
+        if (ple_emb_host[b] != nullptr && ple_emb_host_cap[b] >= need_T) return;
+        if (ple_emb_host[b] != nullptr && ple_pageable[b].empty()) (void) cudaFreeHost(ple_emb_host[b]);
+        ple_emb_host[b] = nullptr;
+        ple_pageable[b].clear();
+        ple_emb_host_cap[b] = 0;
+        if (force_pageable() ||
+            cudaHostAlloc((void**) &ple_emb_host[b], need_T * N * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ple_pageable[b].resize(need_T * N);
+            ple_emb_host[b] = ple_pageable[b].data();
+        }
+        ple_emb_host_cap[b] = need_T;
+    }
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
     uint8_t ple_compact[2] = {0, 0};         // STRATA_PLE_COMPACT: 0 = FP32, 1 = raw IQ4_NL, 2 = raw Q8_0
@@ -2363,12 +2379,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             }
         }
     }
+    const size_t init_ple_T = ss.ple.ready() ? (std::min<size_t>)((size_t) T, 4096u) : 0u;
     for (int b = 0; b < 2; ++b) {
-        if (!m.ple_emb_host[b] &&
-            (force_pageable() || cudaHostAlloc((void**) &m.ple_emb_host[b], (size_t) T * N * 4, cudaHostAllocDefault) != cudaSuccess)) {
-            cudaGetLastError();
-            m.ple_pageable[b].resize(T * N);          // pageable: the upload is staged before it returns
-            m.ple_emb_host[b] = m.ple_pageable[b].data();
+        if (init_ple_T > 0 && m.ple_emb_host_cap[b] < init_ple_T) {
+            m.ensure_ple_emb_host(b, init_ple_T, N);
         }
         if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventDisableTiming) != cudaSuccess)
             ok = false;
@@ -4103,9 +4117,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool ple_async = !ple_p2p && ple_async_on();
     int ple_dev = 0;
     (void) cudaGetDevice(&ple_dev);
+    // Grow ple_emb_host[0..1] up front on the main thread before spawning any async ple_next helper so
+    // ple_gather NEVER calls cudaFreeHost/cudaHostAlloc concurrently with active GPU prefill.
+    if (ple_on && !ple_p2p && n > 0 && C > 0) {
+        const size_t ple_need_T = (size_t) (std::min)(C, n);
+        for (int b = 0; b < 2; ++b) {
+            if (ple_need_T > m.ple_emb_host_cap[b]) {
+                m.ensure_ple_emb_host(b, ple_need_T, (size_t) m.g->n_embd);
+            }
+            const size_t need_rows = ple_need_T * (size_t) strata::kernels::PLE_N_HEADS;
+            if (m.ple_rows[b].size() < need_rows) m.ple_rows[b].resize(need_rows);
+        }
+    }
     auto ple_gather = [&m, &ss, tokens, n, prev0, C, ple_dev](int64_t c0, int buf, std::string& e,
                                                               bool wait_copied = false) -> bool {
-        const int64_t T = std::min(C, n - c0);
+        const int64_t T = (std::min)(C, n - c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -4123,6 +4149,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 e = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+        }
+        if ((size_t) T > m.ple_emb_host_cap[buf]) {
+            e = "prefill: PLE host buffer undersized";
+            return false;
         }
         // STRATA_PLE_COMPACT (default ON): upload raw IQ4_NL or Q8_0 rows into the same pinned buffer and dequantize
         // on the GPU (0-ULP identical to host dequant, 3.8x-7x fewer PCIe bytes).
@@ -8783,6 +8813,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const bool ple_async = !ple_p2p && ple_async_on();
     int ple_dev = 0;
     (void) cudaGetDevice(&ple_dev);
+    // Grow ple_emb_host[0..1] up front on the main thread before spawning any async ple_next helper so
+    // ple_gather NEVER calls cudaFreeHost/cudaHostAlloc concurrently with active GPU prefill.
+    if (ple_on && !ple_p2p && !flat.empty()) {
+        size_t ple_max_T = 0;
+        for (size_t gi = 0; gi < flat.size(); ++gi)
+            ple_max_T = (std::max)(ple_max_T, (size_t) sub_at((int64_t) gi).T);
+        if (ple_max_T > 0) {
+            for (int b = 0; b < 2; ++b) {
+                if (ple_max_T > m.ple_emb_host_cap[b]) {
+                    m.ensure_ple_emb_host(b, ple_max_T, (size_t) m.g->n_embd);
+                }
+                const size_t need_rows = ple_max_T * (size_t) strata::kernels::PLE_N_HEADS;
+                if (m.ple_rows[b].size() < need_rows) m.ple_rows[b].resize(need_rows);
+            }
+        }
+    }
     auto ple_gather = [&m, &segs, &ss_of, &prev0s, &sub_at, ple_dev](int64_t gi, int buf, std::string& e,
                                                                      bool wait_copied = false) -> bool {
         const LmSub& sb = sub_at(gi);
@@ -8804,6 +8850,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 e = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+        }
+        if ((size_t) T > m.ple_emb_host_cap[buf]) {
+            e = "prefill: PLE host buffer undersized";
+            return false;
         }
         m.ple_compact[buf] = 0;
         if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr && m.ss->ple.table != nullptr) {

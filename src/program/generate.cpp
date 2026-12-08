@@ -2809,8 +2809,8 @@ static bool pcie_auto_split_ok() {
 // burst's reading for the log.
 double g_last_h2d_gbps = -1.0;   // the last probe's reading, for the prompt planner (#2824)
 double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
-    constexpr size_t kBytes = 256ull << 20;
-    constexpr int kBursts = 4;
+    constexpr size_t kBytes = 32ull << 20;
+    constexpr int kBursts = 2;
     void* h = nullptr;
     void* d = nullptr;
     if (cudaMallocHost(&h, kBytes) != cudaSuccess) return -1.0;
@@ -2853,7 +2853,7 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     if (samples != nullptr) samples->clear();
     for (int b = 0; b < kBursts && ok; ++b) {
         const double s = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
-        bw = std::max(bw, s);
+        bw = (std::max)(bw, s);
         if (samples != nullptr) {
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%s%.1f", b == 0 ? "" : " ", s);
@@ -7371,9 +7371,14 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
-        // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
-        if (pio.mode == strata::kernels::PleIo::Direct && std::getenv("STRATA_PLE_PROBE") == nullptr) {
+        // Recommend, never force: skip the ~600 ms synchronous direct-read probe when STRATA_PLE_AUTO_MMAP is off
+        // (it cannot change mode) unless SLENDER_PLE_PROBE=1 explicitly asks for it.
+        const char* ple_probe_env = slender::env_get("PLE_PROBE");
+        const bool ple_probe_force = (ple_probe_env != nullptr && std::atoi(ple_probe_env) != 0);
+        const bool ple_probe_off = (ple_probe_env != nullptr && std::atoi(ple_probe_env) == 0);
+        const bool ple_auto_mmap_on = !o.ple_io_explicit &&
+            ([] { const char* am = slender::env_get("PLE_AUTO_MMAP"); return am != nullptr && std::atoi(am) != 0; }());
+        if (pio.mode == strata::kernels::PleIo::Direct && !ple_probe_off && (ple_auto_mmap_on || ple_probe_force)) {
             constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
             const double rps = ple_direct_rows_per_s(ple_table);
             if (rps >= kSlowRowsPerS)
@@ -10873,8 +10878,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (!auto_cache || attempt - failed >= 6) break;
-            cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
-            cudaDeviceSynchronize();
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            // Under WDDM, device allocations are not resident until touched; zero the slots so
+            // device_free_bytes() reflects true remaining VRAM for the auto-shrink probe.
+            if (xcache.bytes() > 0 && xcache.device_slot(0) != nullptr) {
+                (void) cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
+                (void) cudaDeviceSynchronize();
+            }
+#endif
             size_t free_b = 0, total_b = 0;
             free_b = strata::core::device_free_bytes(); (void) total_b;
 #if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
@@ -10969,33 +10980,233 @@ int main(int argc, char** argv) {
             }
         }
         int32_t first_l = -1, first_e = -1;
+        struct PrefillJob {
+            int32_t layer;
+            int32_t expert;
+            int32_t slot;
+            int32_t shard;
+            int64_t bytes;
+            uint64_t offset;
+        };
+        std::vector<PrefillJob> fill_jobs;
+        fill_jobs.reserve((size_t) (std::min)(want, xcache.slots()));
         for (int64_t i = 0; i < want; ++i) {
             const int32_t pl = profile[(size_t) i].first;
             const int32_t pe = profile[(size_t) i].second;
             if (lay_fill.mixed_experts && lay_fill.is_cold(pl, pe)) continue;
-            if (!per_layer && !lay_fill.mixed_experts && srcp == &src && src.unbuffered() && i % 64 == 0) {
-                if (ahead.valid()) ahead.get();
-                else read_batch(i);
-                if (i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, i + 64);
-            }
-            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile.data() + i + fill_ahead, 1);
             const int32_t slot = xcache.admit(pl, pe);
             if (slot == strata::core::kNotResident) {
                 if (per_layer) continue;
                 break;
             }
-            const uint8_t* b = srcp->blob_stable(pl, pe);
             const int64_t bb = (int64_t) lay_fill.blob_bytes(pl, pe);
-            const bool nib_pair = nib_x.active() && nib::layer(pl).on;   // STRATA_EXPERT_NIBBLE
-            if (b == nullptr || !(nib_pair ? nib_x.add(pl, pe, slot, b, err)
-                                           : xcache.fill_slot_blocking(slot, b, err, bb))) {
-                std::fprintf(stderr, "slenderengine: the profile fill failed at pair %lld: %s\n",
-                             (long long) i, err.c_str());
-                return 1;
-            }
             if (first_l < 0) { first_l = pl; first_e = pe; }
+            int32_t shard = 0;
+            uint64_t off = (uint64_t) pl * (uint64_t) g.n_expert + (uint64_t) pe;
+            if (srcp == &src) {
+                const auto loc = src.blob_file_location(pl, pe);
+                shard = loc.first;
+                off = loc.second;
+            }
+            fill_jobs.push_back({pl, pe, slot, shard, bb, off});
             fill_bytes += (uint64_t) bb;
-            ++prefilled;
+        }
+
+        bool used_fast_fill = false;
+#if !defined(STRATA_GPU_METAL)
+        if (!fill_jobs.empty() && !nib_x.active()) {
+            constexpr int kRun = 2;
+            const unsigned hw = std::thread::hardware_concurrency();
+            const int max_t = (std::min<int>)(8, (std::max<int>)(4, hw > 0 ? (int) (hw / 2) : 4));
+            const int nt = (std::min<int>)(max_t, (int) fill_jobs.size());
+            size_t maxb = 0;
+            for (const PrefillJob& j : fill_jobs) maxb = (std::max)(maxb, (size_t) j.bytes);
+            int fill_dev = 0;
+            (void) cudaGetDevice(&fill_dev);
+
+            struct FillLane {
+                uint8_t* buf[2] = {nullptr, nullptr};
+                cudaEvent_t done[2] = {nullptr, nullptr};
+                cudaStream_t st = nullptr;
+            };
+            std::vector<FillLane> lanes((size_t) nt);
+            struct LaneGuard {
+                std::vector<FillLane>& ls;
+                int dev;
+                ~LaneGuard() {
+                    const strata::core::OnDevice on_g(dev);
+                    for (FillLane& L : ls) {
+                        if (L.st) { (void) cudaStreamSynchronize(L.st); (void) cudaStreamDestroy(L.st); }
+                        for (int b = 0; b < 2; ++b) {
+                            if (L.done[b]) (void) cudaEventDestroy(L.done[b]);
+                            if (L.buf[b]) (void) cudaFreeHost(L.buf[b]);
+                        }
+                    }
+                }
+            } lane_guard{lanes, fill_dev};
+
+            bool alloc_ok = maxb > 0;
+            for (int t = 0; t < nt && alloc_ok; ++t) {
+                FillLane& L = lanes[(size_t) t];
+                if (cudaStreamCreateWithFlags(&L.st, cudaStreamNonBlocking) != cudaSuccess) { alloc_ok = false; break; }
+                for (int b = 0; b < 2; ++b) {
+                    if (cudaHostAlloc((void**) &L.buf[b], maxb * (size_t) kRun, cudaHostAllocDefault) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&L.done[b], cudaEventDisableTiming) != cudaSuccess) {
+                        alloc_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!alloc_ok) {
+                (void) cudaGetLastError();
+            } else {
+                // Sort only after alloc_ok == true so the sequential fallback preserves exact `profile` order
+                // matching read_batch(i) and advise_pairs(profile.data() + i + fill_ahead, 1).
+                std::sort(fill_jobs.begin(), fill_jobs.end(), [](const PrefillJob& a, const PrefillJob& b) {
+                    if (a.shard != b.shard) return a.shard < b.shard;
+                    return a.offset < b.offset;
+                });
+                if (fill_ahead > 0 && srcp == &src && !src.unbuffered()) {
+                    std::vector<std::pair<int32_t, int32_t>> sorted_pairs;
+                    sorted_pairs.reserve((size_t) (std::min<int64_t>)(fill_ahead, (int64_t) fill_jobs.size()));
+                    for (size_t k = 0; k < fill_jobs.size() && (int64_t) k < fill_ahead; ++k)
+                        sorted_pairs.emplace_back(fill_jobs[k].layer, fill_jobs[k].expert);
+                    (void) src.advise_pairs(sorted_pairs.data(), (int64_t) sorted_pairs.size());
+                }
+                std::atomic<size_t> next_job{0};
+                std::atomic<bool> copy_ok{true};
+                std::atomic<int> first_cuda_err{(int) cudaSuccess};
+                std::atomic<bool> copy_blob_failed{false};
+                auto note_cuda_err = [&](cudaError_t ce) {
+                    if (ce != cudaSuccess) {
+                        int expected = (int) cudaSuccess;
+                        (void) first_cuda_err.compare_exchange_strong(expected, (int) ce, std::memory_order_relaxed);
+                    }
+                    copy_ok.store(false, std::memory_order_relaxed);
+                };
+                std::vector<std::thread> workers;
+                workers.reserve((size_t) nt);
+                for (int t = 0; t < nt; ++t) {
+                    workers.emplace_back([&, t]() {
+                        const strata::core::OnDevice on_t(fill_dev);
+                        FillLane& L = lanes[(size_t) t];
+                        int b = 0;
+                        bool ev_live[2] = {false, false};
+                        for (;;) {
+                            if (!copy_ok.load(std::memory_order_relaxed)) break;
+                            const size_t idx = next_job.fetch_add((size_t) kRun, std::memory_order_relaxed);
+                            if (idx >= fill_jobs.size()) break;
+                            const size_t n = (std::min<size_t>)((size_t) kRun, fill_jobs.size() - idx);
+                            if (ev_live[b]) {
+                                const cudaError_t ce = cudaEventSynchronize(L.done[b]);
+                                if (ce != cudaSuccess) {
+                                    note_cuda_err(ce);
+                                    break;
+                                }
+                            }
+                            bool direct_pinned_all = (srcp == &arena_src);
+                            if (direct_pinned_all) {
+                                for (size_t k = 0; k < n; ++k)
+                                    if (!arena_src.pinned(fill_jobs[idx + k].layer, fill_jobs[idx + k].expert)) {
+                                        direct_pinned_all = false;
+                                        break;
+                                    }
+                            }
+                            if (direct_pinned_all) {
+                                for (size_t k = 0; k < n; ++k) {
+                                    const PrefillJob& jb = fill_jobs[idx + k];
+                                    const uint8_t* sp = arena_src.blob_stable(jb.layer, jb.expert);
+                                    uint8_t* dp = xcache.device_slot(jb.slot);
+                                    if (sp == nullptr || dp == nullptr) {
+                                        copy_blob_failed.store(true, std::memory_order_relaxed);
+                                        copy_ok.store(false, std::memory_order_relaxed);
+                                        break;
+                                    }
+                                    const cudaError_t ce = cudaMemcpyAsync(dp, sp, (size_t) jb.bytes, cudaMemcpyHostToDevice, L.st);
+                                    if (ce != cudaSuccess) {
+                                        note_cuda_err(ce);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                int32_t ls[kRun], es[kRun];
+                                uint8_t* ds[kRun];
+                                for (size_t k = 0; k < n; ++k) {
+                                    ls[k] = fill_jobs[idx + k].layer;
+                                    es[k] = fill_jobs[idx + k].expert;
+                                    ds[k] = L.buf[b] + k * maxb;
+                                }
+                                if (!srcp->copy_blobs(ls, es, ds, n)) {
+                                    copy_blob_failed.store(true, std::memory_order_relaxed);
+                                    copy_ok.store(false, std::memory_order_relaxed);
+                                    break;
+                                }
+                                for (size_t k = 0; k < n; ++k) {
+                                    const PrefillJob& jb = fill_jobs[idx + k];
+                                    uint8_t* dp = xcache.device_slot(jb.slot);
+                                    if (dp == nullptr) {
+                                        copy_blob_failed.store(true, std::memory_order_relaxed);
+                                        copy_ok.store(false, std::memory_order_relaxed);
+                                        break;
+                                    }
+                                    const cudaError_t ce = cudaMemcpyAsync(dp, ds[k], (size_t) jb.bytes, cudaMemcpyHostToDevice, L.st);
+                                    if (ce != cudaSuccess) {
+                                        note_cuda_err(ce);
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!copy_ok.load(std::memory_order_relaxed)) break;
+                            const cudaError_t rec_ce = cudaEventRecord(L.done[b], L.st);
+                            if (rec_ce != cudaSuccess) {
+                                note_cuda_err(rec_ce);
+                                break;
+                            }
+                            ev_live[b] = true;
+                            b ^= 1;
+                        }
+                        const cudaError_t sync_ce = cudaStreamSynchronize(L.st);
+                        if (sync_ce != cudaSuccess) note_cuda_err(sync_ce);
+                    });
+                }
+                for (std::thread& w : workers) w.join();
+                if (!copy_ok.load()) {
+                    const cudaError_t ce = (cudaError_t) first_cuda_err.load(std::memory_order_relaxed);
+                    if (ce != cudaSuccess) {
+                        std::fprintf(stderr, "slenderengine: the parallel profile fill failed: %s\n",
+                                     cudaGetErrorString(ce));
+                    } else if (copy_blob_failed.load(std::memory_order_relaxed)) {
+                        std::fprintf(stderr, "slenderengine: the parallel profile fill failed: source read or slot pointer failed\n");
+                    } else {
+                        std::fprintf(stderr, "slenderengine: the parallel profile fill failed: %s\n",
+                                     cudaGetErrorString(cudaGetLastError()));
+                    }
+                    return 1;
+                }
+                xcache.note_external_fills((int64_t) fill_jobs.size());
+                prefilled = (int64_t) fill_jobs.size();
+                used_fast_fill = true;
+            }
+        }
+#endif
+        if (!used_fast_fill) {
+            for (size_t i = 0; i < fill_jobs.size(); ++i) {
+                const PrefillJob& jb = fill_jobs[i];
+                if (!per_layer && !lay_fill.mixed_experts && srcp == &src && src.unbuffered() && i % 64 == 0) {
+                    if (ahead.valid()) ahead.get();
+                    else read_batch((int64_t) i);
+                    if ((int64_t) i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, (int64_t) i + 64);
+                }
+                if (fill_ahead > 0 && (int64_t) i + fill_ahead < want) (void) src.advise_pairs(profile.data() + i + fill_ahead, 1);
+                const uint8_t* b = srcp->blob_stable(jb.layer, jb.expert);
+                const bool nib_pair = nib_x.active() && nib::layer(jb.layer).on;   // STRATA_EXPERT_NIBBLE
+                if (b == nullptr || !(nib_pair ? nib_x.add(jb.layer, jb.expert, jb.slot, b, err)
+                                               : xcache.fill_slot_blocking(jb.slot, b, err, jb.bytes))) {
+                    std::fprintf(stderr, "slenderengine: the profile fill failed at pair %zu: %s\n", i, err.c_str());
+                    return 1;
+                }
+                ++prefilled;
+            }
         }
         if (nib_x.active() && !nib_x.finish(err)) {
             std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE: CUDA0: %s\n", err.c_str());
@@ -12860,6 +13071,18 @@ int main(int argc, char** argv) {
                                  "streamed ring %d slots\n", 100.0 * res_share, ring);
         }
     };
+    bool bg_comp_deferred = false;
+    bool bg_comp_want_adapt_async = false;
+    int64_t bg_comp_lend_from = -1;
+    std::vector<std::pair<int32_t, int32_t>> bg_comp_stage_pairs;
+    std::vector<std::pair<int32_t, int32_t>> bg_comp_rank_all;
+    const bool bg_comp_enabled = [&]() -> bool {
+        if (!o.resident_cpu_experts || !o.serve || o.deterministic) return false;
+        if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr) return false;
+        const char* v = slender::env_get("BG_COMPLEMENT");
+        if (v != nullptr && v[0] != '\0') return slender::env_truthy(v);
+        return true;   // default ON in --serve
+    }();
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;
         if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {
@@ -12952,6 +13175,23 @@ int main(int argc, char** argv) {
             src.set_extra_drop_files(std::move(drop));
         }
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
+        if (bg_comp_enabled) {
+            if (src.startup_unbuffered()) {
+                std::string why;
+                const auto end_t0 = std::chrono::steady_clock::now();
+                const bool kept = !src.end_startup_unbuffered(why);
+                if (kept) std::fprintf(stderr, "slenderengine: WARNING: %s\n", why.c_str());
+                else
+                    std::fprintf(stderr, "slenderengine: the startup reads are done: experts.bin mapped again (%.0f ms)\n",
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - end_t0).count());
+            }
+            bg_comp_deferred = true;
+            bg_comp_want_adapt_async = (o.adapt_async != 0);
+            o.adapt_async = 0;   // activated cleanly once background complement flips complement_ready() -> true
+            bg_comp_lend_from = lend_from;
+            bg_comp_stage_pairs = std::move(stage_pairs);
+            bg_comp_rank_all = rank_all;
+        } else {
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);
         std::string whole_err;
@@ -13083,6 +13323,7 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+        }   // !bg_comp_enabled
     }
     if (o.resident_cpu_experts) update_pinned_share();
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
@@ -13090,7 +13331,7 @@ int main(int argc, char** argv) {
     // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while
     // it exists NTFS serves the unbuffered reads one at a time (drop_mapping).  STRATA_KEEP_MAPPING=1 keeps it (A/B).
     bool experts_mapping_dropped = false;
-    if (srcp == &src && src.unbuffered() && std::getenv("STRATA_KEEP_MAPPING") == nullptr) {
+    if (srcp == &src && !bg_comp_deferred && src.unbuffered() && std::getenv("STRATA_KEEP_MAPPING") == nullptr) {
         std::string why;
         const bool dropped = src.drop_mapping(why);
         experts_mapping_dropped = dropped;
@@ -13228,35 +13469,50 @@ int main(int argc, char** argv) {
 #endif
     }
 #endif
-    // ---- V1-Qwen4 Vision: stage mmproj once into pinned host RAM (0 MiB VRAM at rest; deferred create()).
+    // ---- V1-Qwen4 Vision: validate mmproj metadata (~1 ms); defer 866 MiB host weight staging when SLENDER_LAZY_VISION=1.
 #if defined(STRATA_HAVE_VISION)
     std::unique_ptr<strata::vision::CudaEncoder> vision_enc;
     if (!o.mmproj_path.empty()) {
-        strata::vision::Mmproj mp;
         std::string verr;
-        if (!mp.open(o.mmproj_path, verr, "qwen3vl_merger")) {
-            std::fprintf(stderr, "slenderengine vision: cannot open mmproj %s: %s\n", o.mmproj_path.c_str(), verr.c_str());
-            return 2;
-        }
-        if (mp.hp().proj != (int) g.n_embd) {
-            std::fprintf(stderr, "slenderengine vision: mmproj projection width (%d) differs from model n_embd (%lld)\n",
-                         mp.hp().proj, (long long) g.n_embd);
-            return 2;
-        }
         auto enc = std::make_unique<strata::vision::CudaEncoder>();
-        if (!enc->stage(mp, true, verr)) {
-            std::fprintf(stderr, "slenderengine vision: staging mmproj failed: %s\n", verr.c_str());
-            return 2;
+        if (strata::vision::lazy_vision_enabled()) {
+            int vdev = 0;
+            (void) cudaGetDevice(&vdev);
+            if (!enc->prepare_lazy(o.mmproj_path, "qwen3vl_merger", (int) g.n_embd, true, vdev, verr)) {
+                std::fprintf(stderr, "slenderengine vision: cannot prepare mmproj %s: %s\n",
+                             o.mmproj_path.c_str(), verr.c_str());
+                return 2;
+            }
+            std::fprintf(stderr,
+                         "slenderengine vision: projector validated from %s (%.1f MiB deferred staging, 0 MiB VRAM at rest, "
+                         "patch=%d, merge=%dx%d, proj=%d)\n",
+                         o.mmproj_path.c_str(), (double) enc->weights_bytes() / 1048576.0,
+                         enc->hp().patch, enc->hp().merge, enc->hp().merge, enc->hp().proj);
+        } else {
+            strata::vision::Mmproj mp;
+            if (!mp.open(o.mmproj_path, verr, "qwen3vl_merger")) {
+                std::fprintf(stderr, "slenderengine vision: cannot open mmproj %s: %s\n", o.mmproj_path.c_str(), verr.c_str());
+                return 2;
+            }
+            if (mp.hp().proj != (int) g.n_embd) {
+                std::fprintf(stderr, "slenderengine vision: mmproj projection width (%d) differs from model n_embd (%lld)\n",
+                             mp.hp().proj, (long long) g.n_embd);
+                return 2;
+            }
+            if (!enc->stage(mp, true, verr)) {
+                std::fprintf(stderr, "slenderengine vision: staging mmproj failed: %s\n", verr.c_str());
+                return 2;
+            }
+            const int vp = mp.hp().patch;
+            const int vm = mp.hp().merge;
+            const int vproj = mp.hp().proj;
+            mp.release();
+            std::fprintf(stderr,
+                         "slenderengine vision: projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
+                         "merge=%dx%d, proj=%d)\n",
+                         o.mmproj_path.c_str(), (double) enc->weights_bytes() / 1048576.0,
+                         enc->is_pinned() ? "pinned" : "pageable", vp, vm, vm, vproj);
         }
-        const int vp = mp.hp().patch;
-        const int vm = mp.hp().merge;
-        const int vproj = mp.hp().proj;
-        mp.release();
-        std::fprintf(stderr,
-                     "slenderengine vision: projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
-                     "merge=%dx%d, proj=%d)\n",
-                     o.mmproj_path.c_str(), (double) enc->weights_bytes() / 1048576.0,
-                     enc->is_pinned() ? "pinned" : "pageable", vp, vm, vm, vproj);
         vision_enc = std::move(enc);
     }
 #else
@@ -13456,8 +13712,12 @@ int main(int argc, char** argv) {
         }
 
 #if defined(STRATA_HAVE_VISION)
-        if (!vision_enc || !vision_enc->staged()) {
+        if (!vision_enc || !vision_enc->available()) {
             ve = "raw image input requires --mmproj <path> (or sibling mmproj-F16.gguf / mmproj-BF16.gguf)";
+            return false;
+        }
+        if (!vision_enc->ensure_staged(ve)) {
+            ve = "vision projector staging failed: " + ve;
             return false;
         }
         const size_t K = media_paths.size();
@@ -16919,6 +17179,7 @@ int main(int argc, char** argv) {
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
+            if (srcp == &src && (src.bg_complement_running() || src.bg_complement_staged())) return true;   // keep VRAM residency stable until bg complement commits
             const bool cold_burst = adapt_sample_cold_burst();
             // Clamp win_tok_ema scaling so wide speculative windows (e.g. DFlash2 --spec 4/8) do not starve adaptation.
             const float eff_tok = (std::min)(win_tok_ema, cold_burst ? 2.5f : 3.125f);
@@ -17337,15 +17598,15 @@ int main(int argc, char** argv) {
         const bool a_arena = srcp == &arena_src;
         // as the blocking tier's exchange buffers; the arena has none, so its rounds are as large as the blocking tier's
         const uint64_t a_host_ram = strata::platform::total_physical_memory();
-        const bool a_no_bounce = !a_arena && src.complement_ready() && src.complement_pinned() &&
-                                 src.complement_full() && src.pinned_bytes() >= src.resident_bytes();
-        const int64_t a_exch_cap = (a_host_ram > 0 && a_host_ram < (24ull << 30))
+        bool a_no_bounce = !a_arena && src.complement_ready() && src.complement_pinned() &&
+                           src.complement_full() && src.pinned_bytes() >= src.resident_bytes();
+        int64_t a_exch_cap = (a_host_ram > 0 && a_host_ram < (24ull << 30))
+                                 ? int64_t{32}
+                                 : (a_host_ram > 0 && a_host_ram <= (36ull << 30) && !a_no_bounce)
                                        ? int64_t{32}
-                                       : (a_host_ram > 0 && a_host_ram <= (36ull << 30) && !a_no_bounce)
-                                             ? int64_t{32}
-                                             : int64_t{96};
-        const int64_t a_cap = a_arena ? (int64_t) o.adapt_swaps : (std::min)((int64_t) o.adapt_swaps, a_exch_cap);
-        const int64_t a_need_exch = a_no_bounce ? a_cap : 2 * a_cap;
+                                       : int64_t{96};
+        int64_t a_cap = a_arena ? (int64_t) o.adapt_swaps : (std::min)((int64_t) o.adapt_swaps, a_exch_cap);
+        int64_t a_need_exch = a_no_bounce ? a_cap : 2 * a_cap;
         const auto a_env = [](const char* name, int def) {
             const char* v = std::getenv(name);
             return v != nullptr && *v != 0 ? std::atoi(v) : def;
@@ -18146,7 +18407,7 @@ int main(int argc, char** argv) {
                 }
             std::string vision_info;
 #if defined(STRATA_HAVE_VISION)
-            if (vision_enc && vision_enc->staged()) {
+            if (vision_enc && vision_enc->available()) {
                 vision_info = " vision=inproc image_token_id=248056";
             }
 #endif
@@ -18244,6 +18505,104 @@ int main(int argc, char** argv) {
         print_auto_summary();
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::fflush(stdout);
+#if defined(STRATA_HAVE_VISION)
+        if (vision_enc && !vision_enc->staged()) vision_enc->start_stage_async();
+#endif
+        bool bg_comp_pending = false;
+        if (bg_comp_deferred) {
+            std::string berr;
+            if (src.start_cache_complement_async(xcache, berr, o.resident_pin, bg_comp_stage_pairs, bg_comp_lend_from,
+                                                 o.resident_headroom, o.resident_budget, &bg_comp_rank_all,
+                                                 o.resident_soft)) {
+                bg_comp_pending = true;
+            } else {
+                std::fprintf(stderr, "slenderengine: WARNING: background resident complement could not start (%s); "
+                                     "continuing with mapped file tier\n", berr.c_str());
+                if (bg_comp_want_adapt_async) adapt_async_off("background resident complement could not start");
+            }
+        }
+        auto maybe_activate_bg_complement = [&]() {
+            // Phase 2 (main thread ONLY, at the idle between-requests safe-point when GPU 0 is completely idle):
+            if (!bg_comp_pending || !src.bg_complement_done()) return;
+            bg_comp_pending = false;
+            std::string cerr;
+            if (!src.commit_bg_complement(cerr)) {
+                const std::string berr = !cerr.empty() ? cerr : src.bg_complement_error();
+                if (!berr.empty())
+                    std::fprintf(stderr, "slenderengine: WARNING: background resident complement unavailable (%s); "
+                                         "continuing with mapped file tier\n", berr.c_str());
+                if (bg_comp_want_adapt_async) adapt_async_off("background resident complement unavailable");
+                return;
+            }
+            if (srcp == &src && !experts_mapping_dropped && src.unbuffered() && std::getenv("STRATA_KEEP_MAPPING") == nullptr) {
+                std::string why;
+                const bool dropped = src.drop_mapping(why);
+                experts_mapping_dropped = dropped;
+                std::fprintf(stderr, "slenderengine: the mapped view of the experts %s (%s)\n",
+                             dropped ? "is closed" : "stays open", why.c_str());
+            }
+            update_pinned_share();
+            if (drive.d.lookahead != nullptr && src.complement_full() && !fs_ahead && !la_stats && !at_shadow &&
+                [] { const char* v = std::getenv("STRATA_LOOKAHEAD"); return v == nullptr || v[0] == '\0'; }()) {
+                drive.d.lookahead = nullptr;
+                lookahead.stop();
+                std::fprintf(stderr, "slenderengine: routing-aware prefetch off (all non-GPU experts are resident in RAM)\n");
+            }
+            const bool comp_no_bounce = src.complement_pinned() && src.complement_full() &&
+                                        src.pinned_bytes() >= src.resident_bytes();
+            const int64_t exch_cap = (a_host_ram > 0 && a_host_ram < (24ull << 30))
+                                         ? int64_t{32}
+                                         : (a_host_ram > 0 && a_host_ram <= (36ull << 30) && !comp_no_bounce)
+                                               ? int64_t{32}
+                                               : int64_t{96};
+            const int64_t exch_n = (std::min)((int64_t) o.adapt_swaps, exch_cap);
+            const int64_t async_n = comp_no_bounce ? exch_n : 2 * exch_n;
+            const int64_t async_bounce = comp_no_bounce ? 0 : exch_n;
+            std::string xerr;
+            if (bg_comp_want_adapt_async) {
+                if (!src.reserve_exchanges(async_n, xerr, async_bounce)) {
+                    adapt_async_off(xerr.c_str());
+                    bg_comp_want_adapt_async = false;
+                } else if (!src.exchange_pinned()) {
+                    adapt_async_off("the exchange buffers could not be page-locked");
+                    bg_comp_want_adapt_async = false;
+                }
+            }
+            if (o.adapt_every > 0 && o.adapt_swaps > 0 && src.exchange_capacity() < exch_n)
+                (void) src.reserve_exchanges(exch_n, xerr);
+            if (bg_comp_want_adapt_async && !ajob && !drive.d.usage.empty() && src.exchange_capacity() >= async_n) {
+                o.adapt_async = 1;
+                a_no_bounce = comp_no_bounce;
+                a_exch_cap = exch_cap;
+                a_cap = exch_n;
+                a_need_exch = async_n;
+                if (ahomes.empty()) {
+                    ahomes.push_back({&xcache, adapt_stream, adapt_ev, 0, false});
+                    for (auto& st : stages) ahomes.push_back({&st->cache, st->adapt_stream, st->adapt_ev, st->dev, false});
+                }
+                a_back_due.assign(ahomes.size(), 0);
+                a_in_due.assign(ahomes.size(), 0);
+                a_ram_due.assign(ahomes.size(), 0);
+                a_gap_seq.assign(ahomes.size(), 0);
+                a_ram_mark.assign(ahomes.size(), 0);
+                ajob = std::make_unique<JobThread>();
+                std::fprintf(stderr, "slenderengine serve: adaptive tier asynchronous enabled (--adapt-async 1): up to %lld swaps per round, a round every %d windows\n",
+                             (long long) a_cap, o.adapt_every);
+            }
+            if (srcp == &src && src.lookahead_device_aliases() && !pipe) {
+                const int64_t total_ex = g.n_layers * g.n_expert;
+                std::vector<uint64_t> dyn_ptrs((size_t) total_ex, 0);
+                bool any_ptr = false;
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    for (int64_t e = 0; e < g.n_expert; ++e) {
+                        const uint64_t u = (uint64_t) (uintptr_t) src.device_alias(l, e);
+                        dyn_ptrs[(size_t) (l * g.n_expert + e)] = u;
+                        if (u != 0) any_ptr = true;
+                    }
+                }
+                if (any_ptr) ver.set_host_expert_ptrs(dyn_ptrs.data(), total_ex, /*dynamic=*/true);
+            }
+        };
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
@@ -19749,6 +20108,7 @@ int main(int argc, char** argv) {
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
             if (line == "QUIT") break;
+            if (!batch_on()) maybe_activate_bg_complement();
             // the watchdog watches a request from here until this iteration ends, whichever way it ends
             struct BusyScope {
                 BusyScope() {
@@ -21414,6 +21774,7 @@ int main(int argc, char** argv) {
                     return v == nullptr || std::atoi(v) != 0;
                 }();
                 if (prefill_warm_on && !p.lent.empty() && !drive.d.usage.empty() &&
+                    !(srcp == &src && (src.bg_complement_running() || src.bg_complement_staged())) &&
                     o.adapt_every > 0 && o.adapt_every < 10000 && o.adapt_swaps > 0 && !p.cache->sealed()) {
                     const auto& pcounts = !p.sp->last_prompt_counts().empty() ? p.sp->last_prompt_counts() : sp.last_prompt_counts();
                     if (pcounts.size() == (size_t) (g.n_layers * g.n_expert)) {
@@ -24838,7 +25199,11 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+        src.cancel_cache_complement();   // cancel & join any in-flight background complement cleanly
         save_profile("exit");   // #477: QUIT, or the server closed stdin
+#if defined(STRATA_HAVE_VISION)
+        vision_enc.reset();     // cancel & join any in-flight background vision staging cleanly
+#endif
 #if defined(STRATA_GPU_METAL)
         // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS
         // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here

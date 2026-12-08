@@ -63,6 +63,20 @@ public:
     /// automatically to pageable RAM if pinning fails). Occupies 0 bytes of VRAM.
     bool stage(const Mmproj& mp, bool prefer_pinned, std::string& err);
 
+    /// Fast metadata-only preparation (~1 ms): validates the mmproj GGUF header, projector kind, embedding width
+    /// (`expected_n_embd > 0`), and required tensor directory without allocating or packing host weights yet.
+    /// Call `start_stage_async()` (e.g. right after READY) and/or `ensure_staged(err)` before first encode.
+    bool prepare_lazy(const std::string& path, const char* expected_projector, int expected_n_embd,
+                      bool prefer_pinned, int device, std::string& err);
+
+    /// Starts staging a lazily prepared mmproj on a background thread into page-aligned pageable host RAM
+    /// (zero CUDA calls on the background thread; idempotent, non-blocking). Cleanly cancelled and joined in `~CudaEncoder()`.
+    void start_stage_async();
+
+    /// Ensures host weights are staged (waits for background staging if running, or stages synchronously if not
+    /// started yet). Returns true iff weights are ready in host RAM.
+    bool ensure_staged(std::string& err);
+
     /// Creates CUDA stream(s), events, and (unless `external_cublas_handle` is provided) a cuBLAS handle on the
     /// current CUDA device. Pass `cublasHandle_t` as `void*` to reuse an existing handle (~130 MiB VRAM saved).
     /// Pass `cudaStream_t` as `void*` for `external_stream` to run compute on an existing stream (optional).
@@ -74,6 +88,8 @@ public:
 
     // ---- Queries & Memory Planning ----
     bool staged() const;
+    /// True if weights are already staged OR validly prepared for lazy/background staging.
+    bool available() const;
     bool attached() const;
     bool is_pinned() const;
     ProjectorKind kind() const;
@@ -149,6 +165,9 @@ public:
 private:
     std::unique_ptr<Impl> impl_;
 };
+
+/// Returns true when lazy/background mmproj staging is enabled (SLENDER_LAZY_VISION, default 1; 0 opts out).
+bool lazy_vision_enabled();
 
 /// Launches one empty kernel on the current device to verify binary compute capability compatibility.
 bool probe_device(std::string& err);

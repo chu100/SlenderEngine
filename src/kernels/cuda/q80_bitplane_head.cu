@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -2167,7 +2168,16 @@ void pack_inplace_nb(uint8_t* base, int n_out, cudaStream_t s) {
     uint8_t* lo_base = base + std::size_t(n_out) * std::size_t(NB) * 26u;
     float2* d_rho = rho_cache().acquire(base, NB * 32, n_out);
 
-    if (w_bytes <= kMaxStageBytes) {
+    const bool can_full_d2d = [&]() {
+        if (w_bytes <= kMaxStageBytes) return true;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return free_b > w_bytes + (std::size_t(256u) << 20);
+    }();
+    if (can_full_d2d) {
         CudaBuf tmp;
         if (cudaMalloc(&tmp.ptr, w_bytes) == cudaSuccess) {
             check_cuda_err(cudaMemcpyAsync(tmp.ptr, base, w_bytes, cudaMemcpyDeviceToDevice, s),
@@ -2182,19 +2192,21 @@ void pack_inplace_nb(uint8_t* base, int n_out, cudaStream_t s) {
         (void) cudaGetLastError();
     }
 
-    std::vector<uint8_t> h_src(w_bytes);
-    check_cuda_err(cudaMemcpyAsync(h_src.data(), base, w_bytes, cudaMemcpyDeviceToHost, s),
+    struct FreeDeleter { void operator()(uint8_t* p) const noexcept { std::free(p); } };
+    std::unique_ptr<uint8_t[], FreeDeleter> h_src(static_cast<uint8_t*>(std::malloc(w_bytes)));
+    if (!h_src) throw std::bad_alloc();
+    check_cuda_err(cudaMemcpyAsync(h_src.get(), base, w_bytes, cudaMemcpyDeviceToHost, s),
                    "q80_bp_pack_inplace D2H");
     check_cuda_err(cudaStreamSynchronize(s), "q80_bp_pack_inplace D2H sync");
 
     CudaBuf chunk;
     const int chunk_tiles = static_cast<int>(alloc_staging_tiles(chunk, kTileBytes, n_tiles, "q80_bp_pack_inplace"));
     for (int tile0 = 0; tile0 < n_tiles; tile0 += chunk_tiles) {
-        const int cnt_tiles = std::min(chunk_tiles, n_tiles - tile0);
+        const int cnt_tiles = (std::min)(chunk_tiles, n_tiles - tile0);
         const int row0 = tile0 * 16;
-        const int cnt_rows = std::min(cnt_tiles * 16, n_out - row0);
+        const int cnt_rows = (std::min)(cnt_tiles * 16, n_out - row0);
         const std::size_t copy_bytes = std::size_t(cnt_rows) * kRowBytes;
-        check_cuda_err(cudaMemcpyAsync(chunk.ptr, h_src.data() + std::size_t(row0) * kRowBytes,
+        check_cuda_err(cudaMemcpyAsync(chunk.ptr, h_src.get() + std::size_t(row0) * kRowBytes,
                                        copy_bytes, cudaMemcpyHostToDevice, s),
                        "q80_bp_pack_inplace H2D chunk");
         const unsigned grid = static_cast<unsigned>((cnt_tiles + 7) / 8);

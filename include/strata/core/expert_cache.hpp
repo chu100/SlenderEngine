@@ -225,6 +225,8 @@ public:
 
     /// Slots filled so far, for the startup report.
     int64_t fills() const { return fills_; }
+    /// Account for slots populated directly via external asynchronous H2D streams (parallel startup pre-fill).
+    void note_external_fills(int64_t n) { fills_ += n; }
 
     /// STRATA_EXPERT_NIBBLE=1 (strata/core/expert_nibble.hpp): called once the startup fill has written every slot
     /// (some of them as 4-bit codes, not GGUF blocks) and checked them.  From then on no slot may be written through

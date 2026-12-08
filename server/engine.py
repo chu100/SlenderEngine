@@ -152,6 +152,14 @@ def _attach_windows_job(pid: int) -> int | None:
         return None
 
 
+def _load_meta_and_formatter(
+    mpath: Any, pack_dir: Any = None, *, load_formatter: bool = True,
+) -> tuple[dict[str, Any], ChatFormatter | None]:
+    meta = dict(peek_model_meta(mpath))
+    fmt = ChatFormatter.from_model(mpath, pack_dir=pack_dir, arch=meta.get("arch", "")) if load_formatter else None
+    return meta, fmt
+
+
 class AsyncEngineSupervisor:
     """Manages one engine subprocess lifecycle, wire demux, batch slots, cancellation, and live metrics."""
 
@@ -261,15 +269,10 @@ class AsyncEngineSupervisor:
                 build_cfg["park"] = self.parker.mode
             argv, backend = (list(argv_override), backend_override or "slenderengine") if argv_override is not None else build_engine_argv(build_cfg, self.bin_dir)
             self.backend = backend
+            self.model_meta = {}
             mpath = cfg.get("model")
-            meta = await asyncio.to_thread(peek_model_meta, mpath) if (mpath and os.path.exists(str(mpath))) else {}
-            self.model_meta = dict(meta)
-            if formatter_override is not None:
-                self.formatter = formatter_override
-            elif mpath and os.path.exists(str(mpath)):
-                self.formatter = await asyncio.to_thread(ChatFormatter.from_model, mpath, pack_dir=cfg.get("pack"), arch=meta.get("arch", ""))
-            if self.formatter is not None and self.formatter.arch and not self.model_meta.get("arch"):
-                self.model_meta["arch"] = self.formatter.arch
+            has_model = bool(mpath and os.path.exists(str(mpath)))
+            load_formatter = formatter_override is None and has_model
 
             self.console.print_engine_launch(argv, cfg, self.model_meta, preset_name=preset_id)
             self._ready_fut = asyncio.get_running_loop().create_future()
@@ -298,21 +301,59 @@ class AsyncEngineSupervisor:
                 kw.update(start_new_session=True, preexec_fn=_linux_pdeathsig)
             elif os.name != "nt":
                 kw["start_new_session"] = True
+
+            ready_task: asyncio.Task[int] | None = None
+            meta_fmt_task: asyncio.Task[tuple[dict[str, Any], ChatFormatter | None]] | None = None
             try:
+                if has_model:
+                    meta_fmt_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            _load_meta_and_formatter, mpath, cfg.get("pack"), load_formatter=load_formatter,
+                        )
+                    )
                 self._proc = await asyncio.create_subprocess_exec(*argv, **kw)
                 if os.name == "nt" and self._proc.pid:
                     self._win_job = _attach_windows_job(self._proc.pid)
                 self._tasks = [asyncio.create_task(self._stdout_loop()), asyncio.create_task(self._stderr_loop())]
-                ctx = await asyncio.wait_for(self._ready_fut, timeout=self.startup_timeout)
-            except Exception as exc:
-                self.state, self.error = "error", str(exc)
-                tail = [ln for ln in list(self.stderr_lines)[-5:] if ln.strip()]
-                err_msg = str(exc)
-                if tail and tail[-1] not in err_msg:
-                    err_msg = f"{err_msg} | {' | '.join(tail[-3:])}"
-                self.console.print_engine_event("error", f"engine failed to start: {err_msg}")
+                ready_task = asyncio.create_task(asyncio.wait_for(self._ready_fut, timeout=self.startup_timeout))
+                if meta_fmt_task is not None:
+                    ctx, (meta, loaded_fmt) = await asyncio.gather(ready_task, meta_fmt_task)
+                else:
+                    ctx = await ready_task
+                    meta, loaded_fmt = {}, None
+            except BaseException as exc:
+                for t in (ready_task, meta_fmt_task):
+                    if t is not None:
+                        if not t.done():
+                            t.cancel()
+                        try:
+                            await t
+                        except BaseException:
+                            pass
+                if self._ready_fut is not None:
+                    if not self._ready_fut.done():
+                        self._ready_fut.cancel()
+                    elif not self._ready_fut.cancelled():
+                        self._ready_fut.exception()
+                if isinstance(exc, Exception):
+                    self.state, self.error = "error", str(exc)
+                    tail = [ln for ln in list(self.stderr_lines)[-5:] if ln.strip()]
+                    err_msg = str(exc)
+                    if tail and tail[-1] not in err_msg:
+                        err_msg = f"{err_msg} | {' | '.join(tail[-3:])}"
+                    self.console.print_engine_event("error", f"engine failed to start: {err_msg}")
+                else:
+                    self.state = "unloaded"
                 await self._terminate_proc()
                 raise
+
+            self.model_meta = dict(meta)
+            if formatter_override is not None:
+                self.formatter = formatter_override
+            elif loaded_fmt is not None:
+                self.formatter = loaded_fmt
+            if self.formatter is not None and self.formatter.arch and not self.model_meta.get("arch"):
+                self.model_meta["arch"] = self.formatter.arch
 
             self.max_context = ctx
             self.batch_slots = max(1, int(self.engine_info.get("batch_slots") or cfg.get("batch") or 1))
@@ -562,9 +603,12 @@ class AsyncEngineSupervisor:
             slot, st = _parse_bdone(parts)
             if req := self._slot_reqs.pop(slot, None):
                 st.update(prompt_tokens=len(req.prompt_ids), prompt_ms=req.prompt_ms, cached_tokens=req.reused_tokens)
+                req.decode_ms = st["decode_ms"]
                 req.finished = True
+                ev = EngineEvent("done", finish_reason=st["finish_reason"], stats=st)
+                req.last_ev = ev
                 req.done_event.set()
-                req.queue.put_nowait(EngineEvent("done", finish_reason=st["finish_reason"], stats=st))
+                req.queue.put_nowait(ev)
         elif cmd == "VRAM":
             info: dict[str, Any] = {"raw": line}
             for t in parts[1:]:
@@ -948,6 +992,8 @@ class AsyncEngineSupervisor:
                     yield ev
 
             await self._drain(req)
+            if not final_stats and req.last_ev and req.last_ev.kind == "done" and req.last_ev.stats:
+                final_stats = dict(req.last_ev.stats)
             if not use_batch:
                 await self._maybe_park_after_done_locked(prompt_ids, gen_ids, final_reason, restored_id)
             yield EngineEvent("done", finish_reason=final_reason, stats={

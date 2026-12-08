@@ -17,49 +17,77 @@
 #include <chrono>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace strata::core {
 
-// STRATA_HEAD_FAST_LOAD=1 (fork, opt-in): --prefill-head-alias reloads the head at every request, so the upload goes
-// through two pinned 16 MiB buffers that 4 threads fill from the mapping (parallel page faults) while the other
-// buffer crosses PCIe, instead of one pageable cudaMemcpy.
+// STRATA_HEAD_FAST_LOAD=1 (default ON; 0 reverts to pageable cudaMemcpy): upload the output head through two
+// pinned 16 MiB buffers filled by 4 threads (parallel page faults / Windows unbuffered direct reads) overlapped
+// with async H2D PCIe transfers instead of one single-threaded pageable cudaMemcpy.
 namespace {
 bool head_fast_load() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_HEAD_FAST_LOAD"); return v && std::atoi(v) != 0; }();
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HEAD_FAST_LOAD");
+        return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
+    }();
     return on;
 }
 
 constexpr size_t kChunk = (size_t) 16 << 20;
 constexpr int kThreads = 4;
+std::mutex upload_mu;
 void* buf[2] = {};   // ponytail: kept for the process (32 MiB pinned), freed by the driver at exit
 cudaEvent_t done[2] = {};
 cudaStream_t st = nullptr;
-cudaError_t ensure_buffers() {
+int st_dev = -1;
+
+// Must be called with upload_mu held.
+cudaError_t ensure_buffers_locked() {
+    int cur_dev = 0;
+    if (cudaError_t e = cudaGetDevice(&cur_dev); e != cudaSuccess) return e;
+    if (st != nullptr && st_dev != cur_dev) {
+        const int prev_dev = st_dev;
+        if (prev_dev >= 0 && cudaSetDevice(prev_dev) == cudaSuccess) {
+            (void) cudaStreamSynchronize(st);
+            (void) cudaStreamDestroy(st);
+            for (int b = 0; b < 2; ++b) {
+                if (done[b] != nullptr) { (void) cudaEventDestroy(done[b]); done[b] = nullptr; }
+            }
+        } else {
+            for (int b = 0; b < 2; ++b) done[b] = nullptr;
+        }
+        st = nullptr;
+        st_dev = -1;
+        if (cudaError_t e = cudaSetDevice(cur_dev); e != cudaSuccess) return e;
+    }
     if (st != nullptr) return cudaSuccess;
     for (int b = 0; b < 2; ++b) {
         if (buf[b] == nullptr)
-            if (cudaError_t e = cudaHostAlloc(&buf[b], kChunk, cudaHostAllocDefault); e != cudaSuccess) return e;
+            if (cudaError_t e = cudaHostAlloc(&buf[b], kChunk, cudaHostAllocPortable); e != cudaSuccess) return e;
         if (done[b] == nullptr)
             if (cudaError_t e = cudaEventCreateWithFlags(&done[b], cudaEventDisableTiming); e != cudaSuccess) return e;
     }
-    return cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+    if (cudaError_t e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking); e != cudaSuccess) return e;
+    st_dev = cur_dev;
+    return cudaSuccess;
 }
 
 cudaError_t upload_pinned(void* dst, const uint8_t* src, uint64_t bytes) {
-    if (cudaError_t e = ensure_buffers(); e != cudaSuccess) return e;
+    std::lock_guard<std::mutex> lk(upload_mu);
+    if (cudaError_t e = ensure_buffers_locked(); e != cudaSuccess) return e;
     for (uint64_t at = 0, i = 0; at < bytes; at += kChunk, ++i) {
         const int b = (int) (i & 1);
-        const size_t n = (size_t) std::min<uint64_t>(kChunk, bytes - at);
+        const size_t n = (size_t) (std::min<uint64_t>)(kChunk, bytes - at);
         cudaEventSynchronize(done[b]);   // the buffer's last copy has left it
         std::vector<std::thread> ts;
         const size_t part = (n + kThreads - 1) / kThreads;
         for (int t = 0; t < kThreads; ++t) {
             const size_t o = (size_t) t * part;
             if (o >= n) break;
-            ts.emplace_back([=] { std::memcpy((uint8_t*) buf[b] + o, src + at + o, std::min(part, n - o)); });
+            ts.emplace_back([=] { std::memcpy((uint8_t*) buf[b] + o, src + at + o, (std::min)(part, n - o)); });
         }
         for (auto& t : ts) t.join();
         if (cudaError_t e = cudaMemcpyAsync((uint8_t*) dst + at, buf[b], n, cudaMemcpyHostToDevice, st); e != cudaSuccess) return e;
@@ -74,8 +102,9 @@ cudaError_t upload_pinned(void* dst, const uint8_t* src, uint64_t bytes) {
 // in RAM (by page faults from disk the upload took 340-380 ms) and the reload does not fill the standby list.
 // False: not done (the caller copies from the mapping).
 bool upload_direct(void* dst, const std::string& path, uint64_t off, uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(upload_mu);
     constexpr uint64_t kSector = 4096;
-    if (ensure_buffers() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (ensure_buffers_locked() != cudaSuccess) { (void) cudaGetLastError(); return false; }
     HANDLE h[kThreads];
     int opened = 0;
     for (; opened < kThreads; ++opened) {
@@ -88,7 +117,7 @@ bool upload_direct(void* dst, const std::string& path, uint64_t off, uint64_t by
     const uint64_t a_end = (end + kSector - 1) & ~(kSector - 1);
     for (uint64_t c0 = off & ~(kSector - 1), i = 0; ok && c0 < end; c0 += kChunk, ++i) {
         const int b = (int) (i & 1);
-        const uint64_t c1 = std::min<uint64_t>(c0 + kChunk, a_end);
+        const uint64_t c1 = (std::min<uint64_t>)(c0 + kChunk, a_end);
         const uint64_t part = ((c1 - c0) / kThreads + kSector - 1) & ~(kSector - 1);
         if (cudaEventSynchronize(done[b]) != cudaSuccess) { ok = false; break; }   // the buffer's last copy has left it
         std::atomic<bool> good{true};
@@ -96,7 +125,7 @@ bool upload_direct(void* dst, const std::string& path, uint64_t off, uint64_t by
         for (int t = 0; t < kThreads; ++t) {
             const uint64_t s = c0 + (uint64_t) t * part;
             if (s >= c1) break;
-            const uint64_t n = std::min<uint64_t>(part, c1 - s);
+            const uint64_t n = (std::min<uint64_t>)(part, c1 - s);
             ts.emplace_back([&, t, s, n] {
                 OVERLAPPED ov = {};
                 ov.Offset = (DWORD) (s & 0xffffffffu);
@@ -104,13 +133,13 @@ bool upload_direct(void* dst, const std::string& path, uint64_t off, uint64_t by
                 DWORD got = 0;
                 // a read that reaches the end of the file returns fewer bytes: enough when they cover the tensor
                 if (!ReadFile(h[t], (uint8_t*) buf[b] + (s - c0), (DWORD) n, &got, &ov) ||
-                    s + got < std::min<uint64_t>(s + n, end))
+                    s + got < (std::min<uint64_t>)(s + n, end))
                     good = false;
             });
         }
         for (auto& t : ts) t.join();
         if (!good) { ok = false; break; }
-        const uint64_t s = std::max<uint64_t>(c0, off), e = std::min<uint64_t>(c1, end);   // the tensor's part
+        const uint64_t s = (std::max<uint64_t>)(c0, off), e = (std::min<uint64_t>)(c1, end);   // the tensor's part
         if (cudaMemcpyAsync((uint8_t*) dst + (s - off), (uint8_t*) buf[b] + (s - c0), e - s, cudaMemcpyHostToDevice, st) != cudaSuccess ||
             cudaEventRecord(done[b], st) != cudaSuccess)
             ok = false;

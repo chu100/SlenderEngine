@@ -9621,10 +9621,16 @@ std::string build_images(const std::string& path, std::vector<int32_t>& ids, int
         if (!ve.empty()) return ve;
     } else {
 #if defined(STRATA_Q36_HAVE_VISION)
-        if (eng == nullptr || !eng->vision_enc || !eng->vision_enc->staged()) {
+        if (eng == nullptr || !eng->vision_enc || !eng->vision_enc->available()) {
             return "raw image input requires --mmproj <path> (or sibling mmproj-F16.gguf / mmproj-BF16.gguf)";
         }
         strata::vision::CudaEncoder& enc = *eng->vision_enc;
+        {
+            std::string serr;
+            if (!enc.ensure_staged(serr)) {
+                return "vision projector staging failed: " + serr;
+            }
+        }
         const size_t K = media_paths.size();
         strata::vision::Geometry vg;
         vg.patch = enc.hp().patch;
@@ -10054,31 +10060,45 @@ int qwen_open(QwenOpts& o, Model& m, Engine& E) {
         const std::string found = strata::vision::resolve_mmproj_path(
             o.mmproj_path, search_dirs, strata::vision::ProjectorKind::Qwen3VL, (int) m.g.n_embd, &diag);
         if (!found.empty()) {
-            strata::vision::Mmproj mp;
             std::string verr;
-            if (!mp.open(found, verr, "qwen3vl_merger")) {
-                std::fprintf(stderr, "slenderengine vision: cannot open mmproj %s: %s\n", found.c_str(), verr.c_str());
-                return kOpenError;
-            }
-            if (mp.hp().proj != (int) m.g.n_embd) {
-                std::fprintf(stderr, "slenderengine vision: mmproj projection width (%d) differs from model n_embd (%lld)\n",
-                             mp.hp().proj, (long long) m.g.n_embd);
-                return kOpenError;
-            }
             auto enc = std::make_unique<strata::vision::CudaEncoder>();
-            if (!enc->stage(mp, true, verr)) {
-                std::fprintf(stderr, "slenderengine vision: staging mmproj failed: %s\n", verr.c_str());
-                return kOpenError;
+            if (strata::vision::lazy_vision_enabled()) {
+                int vdev = 0;
+                (void) cudaGetDevice(&vdev);
+                if (!enc->prepare_lazy(found, "qwen3vl_merger", (int) m.g.n_embd, true, vdev, verr)) {
+                    std::fprintf(stderr, "slenderengine vision: cannot prepare mmproj %s: %s\n", found.c_str(), verr.c_str());
+                    return kOpenError;
+                }
+                std::fprintf(stderr,
+                             "slenderengine vision: projector validated from %s (%.1f MiB deferred staging, 0 MiB VRAM at rest, "
+                             "patch=%d, merge=%dx%d, proj=%d)\n",
+                             found.c_str(), (double) enc->weights_bytes() / 1048576.0,
+                             enc->hp().patch, enc->hp().merge, enc->hp().merge, enc->hp().proj);
+            } else {
+                strata::vision::Mmproj mp;
+                if (!mp.open(found, verr, "qwen3vl_merger")) {
+                    std::fprintf(stderr, "slenderengine vision: cannot open mmproj %s: %s\n", found.c_str(), verr.c_str());
+                    return kOpenError;
+                }
+                if (mp.hp().proj != (int) m.g.n_embd) {
+                    std::fprintf(stderr, "slenderengine vision: mmproj projection width (%d) differs from model n_embd (%lld)\n",
+                                 mp.hp().proj, (long long) m.g.n_embd);
+                    return kOpenError;
+                }
+                if (!enc->stage(mp, true, verr)) {
+                    std::fprintf(stderr, "slenderengine vision: staging mmproj failed: %s\n", verr.c_str());
+                    return kOpenError;
+                }
+                const int vp = mp.hp().patch;
+                const int vm = mp.hp().merge;
+                const int vproj = mp.hp().proj;
+                mp.release();
+                std::fprintf(stderr,
+                             "slenderengine vision: projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
+                             "merge=%dx%d, proj=%d)\n",
+                             found.c_str(), (double) enc->weights_bytes() / 1048576.0,
+                             enc->is_pinned() ? "pinned" : "pageable", vp, vm, vm, vproj);
             }
-            const int vp = mp.hp().patch;
-            const int vm = mp.hp().merge;
-            const int vproj = mp.hp().proj;
-            mp.release();
-            std::fprintf(stderr,
-                         "slenderengine vision: projector staged from %s (%.1f MiB %s host RAM, 0 MiB VRAM at rest, patch=%d, "
-                         "merge=%dx%d, proj=%d)\n",
-                         found.c_str(), (double) enc->weights_bytes() / 1048576.0,
-                         enc->is_pinned() ? "pinned" : "pageable", vp, vm, vm, vproj);
             E.vision_enc = std::move(enc);
             E.vision_max_tokens = o.vision_max_tokens;
             o.vision = true;
@@ -10176,6 +10196,9 @@ int qwen_open(QwenOpts& o, Model& m, Engine& E) {
     E.bmtp = (o.batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (o.batch_mtp && !E.bmtp) std::fprintf(stderr, "slenderengine: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (o.warm) E.warmup();
+#if defined(STRATA_Q36_HAVE_VISION)
+    if (o.serve_mode && E.vision_enc && !E.vision_enc->staged()) E.vision_enc->start_stage_async();
+#endif
     return kOpenOk;
 }
 

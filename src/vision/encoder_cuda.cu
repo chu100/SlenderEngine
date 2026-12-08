@@ -11,11 +11,23 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
+#if defined(_WIN32)
+#  include <malloc.h>
+#endif
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+#  include <immintrin.h>
+#endif
 
 namespace strata::vision {
 
@@ -84,33 +96,154 @@ inline uint16_t f32_to_bf16_rn(float f) {
     return (uint16_t) (u >> 16);
 }
 
-void copy_tensor_to_f32(float* dst, const TensorRef& t) {
-    const int64_t n = t.elems();
-    if (t.type == 0) {
-        std::memcpy(dst, t.data, (size_t) n * sizeof(float));
-    } else if (t.type == 1) {
-        const uint16_t* s = (const uint16_t*) t.data;
-        for (int64_t i = 0; i < n; ++i) dst[i] = fp16_to_f32(s[i]);
-    } else if (t.type == 30) {
-        const uint16_t* s = (const uint16_t*) t.data;
-        for (int64_t i = 0; i < n; ++i) dst[i] = bf16_to_f32(s[i]);
+const uint16_t* fp16_to_bf16_lut() {
+    static const std::vector<uint16_t> lut = [] {
+        std::vector<uint16_t> t(65536);
+        for (uint32_t i = 0; i < 65536u; ++i) t[i] = f32_to_bf16_rn(fp16_to_f32((uint16_t) i));
+        return t;
+    }();
+    return lut.data();
+}
+
+void copy_f16_to_f32_range(float* dst, const uint16_t* src, size_t n) {
+    size_t i = 0;
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+    for (; i + 8 <= n; i += 8) {
+        const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h));
     }
+#endif
+    for (; i < n; ++i) dst[i] = fp16_to_f32(src[i]);
+}
+
+void copy_f16_to_bf16_range(uint16_t* dst, const uint16_t* src, size_t n) {
+    size_t i = 0;
+#if (defined(__F16C__) && defined(__AVX2__)) || (defined(_MSC_VER) && defined(__AVX2__))
+    const __m256i mask_abs = _mm256_set1_epi32(0x7FFFFFFF);
+    const __m256i exp_inf = _mm256_set1_epi32(0x7F800000);
+    const __m256i bias = _mm256_set1_epi32(0x00007FFF);
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m256i qnan_bit = _mm256_set1_epi32(0x0040);
+    const __m256i zero = _mm256_setzero_si256();
+    for (; i + 8 <= n; i += 8) {
+        const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        const __m256i u = _mm256_castps_si256(_mm256_cvtph_ps(h));
+        const __m256i is_nan = _mm256_cmpgt_epi32(_mm256_and_si256(u, mask_abs), exp_inf);
+        const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), one);
+        const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(u, _mm256_add_epi32(bias, lsb)), 16);
+        const __m256i nan_val = _mm256_or_si256(_mm256_srli_epi32(u, 16), qnan_bit);
+        const __m256i res32 = _mm256_blendv_epi8(rounded, nan_val, is_nan);
+        __m256i packed = _mm256_packus_epi32(res32, zero);
+        packed = _mm256_permute4x64_epi64(packed, 0xD8);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm256_castsi256_si128(packed));
+    }
+#elif defined(__F16C__)
+    alignas(32) float tmp[8];
+    for (; i + 8 <= n; i += 8) {
+        const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        _mm256_store_ps(tmp, _mm256_cvtph_ps(h));
+        for (int k = 0; k < 8; ++k) dst[i + (size_t) k] = f32_to_bf16_rn(tmp[k]);
+    }
+#else
+    const uint16_t* lut = fp16_to_bf16_lut();
+    for (; i < n; ++i) dst[i] = lut[src[i]];
+    return;
+#endif
+    for (; i < n; ++i) dst[i] = f32_to_bf16_rn(fp16_to_f32(src[i]));
+}
+
+void copy_f32_to_bf16_range(uint16_t* dst, const float* src, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = f32_to_bf16_rn(src[i]);
+}
+
+void copy_tensor_to_f32_slice(float* dst, const TensorRef& t, size_t start, size_t count) {
+    if (t.type == 0) {
+        std::memcpy(dst + start, reinterpret_cast<const float*>(t.data) + start, count * sizeof(float));
+    } else if (t.type == 1) {
+        copy_f16_to_f32_range(dst + start, reinterpret_cast<const uint16_t*>(t.data) + start, count);
+    } else if (t.type == 30) {
+        const uint16_t* s = reinterpret_cast<const uint16_t*>(t.data) + start;
+        for (size_t i = 0; i < count; ++i) dst[start + i] = bf16_to_f32(s[i]);
+    }
+}
+
+void copy_tensor_to_bf16_slice(uint16_t* dst, const TensorRef& t, size_t start, size_t count) {
+    if (t.type == 30) {
+        std::memcpy(dst + start, reinterpret_cast<const uint16_t*>(t.data) + start, count * sizeof(uint16_t));
+    } else if (t.type == 1) {
+        copy_f16_to_bf16_range(dst + start, reinterpret_cast<const uint16_t*>(t.data) + start, count);
+    } else if (t.type == 0) {
+        copy_f32_to_bf16_range(dst + start, reinterpret_cast<const float*>(t.data) + start, count);
+    }
+}
+
+void copy_tensor_to_f32(float* dst, const TensorRef& t) {
+    const size_t n = (size_t) t.elems();
+    copy_tensor_to_f32_slice(dst, t, 0, n);
 }
 
 void copy_tensor_to_bf16(uint16_t* dst, const TensorRef& t) {
-    const int64_t n = t.elems();
-    if (t.type == 30) {
-        std::memcpy(dst, t.data, (size_t) n * sizeof(uint16_t));
-    } else if (t.type == 1) {
-        const uint16_t* s = (const uint16_t*) t.data;
-        for (int64_t i = 0; i < n; ++i) dst[i] = f32_to_bf16_rn(fp16_to_f32(s[i]));
-    } else if (t.type == 0) {
-        const float* s = (const float*) t.data;
-        for (int64_t i = 0; i < n; ++i) dst[i] = f32_to_bf16_rn(s[i]);
+    const size_t n = (size_t) t.elems();
+    constexpr size_t kMtMinElems = 524288u;   // >= 1 MiB output
+    if (n < kMtMinElems) {
+        copy_tensor_to_bf16_slice(dst, t, 0, n);
+        return;
     }
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t nt = (std::min<size_t>)(8u, (std::max<size_t>)(2u, hw > 0 ? (size_t) hw : 4u));
+    std::vector<std::thread> pool;
+    pool.reserve(nt - 1);
+    for (size_t tid = 1; tid < nt; ++tid) {
+        const size_t s = n * tid / nt;
+        const size_t e = n * (tid + 1) / nt;
+        pool.emplace_back([dst, &t, s, e]() { copy_tensor_to_bf16_slice(dst, t, s, e - s); });
+    }
+    copy_tensor_to_bf16_slice(dst, t, 0, n / nt);
+    for (auto& th : pool) th.join();
+}
+
+struct PackTask {
+    uint8_t* dst = nullptr;
+    const TensorRef* t = nullptr;
+    size_t start = 0;
+    size_t count = 0;
+    bool to_bf16 = false;
+};
+
+bool run_pack_tasks(const std::vector<PackTask>& tasks, const std::atomic<bool>& cancel) {
+    if (tasks.empty()) return true;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t max_t = (std::min<size_t>)(8u, (std::max<size_t>)(2u, hw > 0 ? (size_t) hw : 4u));
+    const size_t nt = (std::min)(max_t, tasks.size());
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+        for (;;) {
+            if (cancel.load(std::memory_order_relaxed)) return;
+            const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= tasks.size()) return;
+            const PackTask& pt = tasks[idx];
+            if (pt.to_bf16) copy_tensor_to_bf16_slice(reinterpret_cast<uint16_t*>(pt.dst), *pt.t, pt.start, pt.count);
+            else copy_tensor_to_f32_slice(reinterpret_cast<float*>(pt.dst), *pt.t, pt.start, pt.count);
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(nt - 1);
+    for (size_t i = 1; i < nt; ++i) pool.emplace_back(worker);
+    worker();
+    for (auto& th : pool) th.join();
+    return !cancel.load(std::memory_order_relaxed);
 }
 
 }  // namespace
+
+bool lazy_vision_enabled() {
+    const char* v = std::getenv("SLENDER_LAZY_VISION");
+    if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_LAZY_VISION");
+    if (v == nullptr || v[0] == '\0') return true;
+    return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+           std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0 &&
+           std::strcmp(v, "OFF") != 0;
+}
 
 bool probe_device(std::string& err) {
     probe_kernel<<<1, 1>>>(nullptr);
@@ -205,7 +338,21 @@ struct CudaEncoder::Impl {
 
     // Staged host weight image (0 MiB VRAM at rest!)
     uint8_t* image = nullptr;
-    bool image_pinned = false;
+    std::atomic<bool> image_pinned{false};
+    std::atomic<bool> staged_atomic{false};
+    std::atomic<bool> cancel_stage{false};
+    bool lazy_prepared = false;
+    std::string lazy_path;
+    std::string lazy_expected_proj;
+    bool lazy_prefer_pinned = true;
+    int lazy_device = -1;
+    std::mutex stage_mu;
+    std::condition_variable stage_cv;
+    std::thread stage_thread;
+    bool stage_started = false;
+    bool stage_done = false;
+    bool stage_ok = false;
+    std::string stage_err;
     size_t wbytes = 0;
     size_t o_layers = 0;
     size_t layer_sz = 0;
@@ -252,6 +399,8 @@ struct CudaEncoder::Impl {
     void fail(const std::string& s) { err = s; }
 
     ~Impl() {
+        cancel_stage.store(true, std::memory_order_release);
+        if (stage_thread.joinable()) stage_thread.join();
         const strata::core::OnDevice od(device);
         detach();
         if (own_arena) {
@@ -268,15 +417,20 @@ struct CudaEncoder::Impl {
     }
 
     void release_image() {
+        staged_atomic.store(false, std::memory_order_release);
         if (!image) return;
-        if (image_pinned) {
+        if (image_pinned.load(std::memory_order_acquire)) {
             const strata::core::OnDevice od(image_device >= 0 ? image_device : device);
             cudaFreeHost(image);
         } else {
+#if defined(_WIN32)
+            _aligned_free(image);
+#else
             std::free(image);
+#endif
         }
         image = nullptr;
-        image_pinned = false;
+        image_pinned.store(false, std::memory_order_release);
         image_device = -1;
     }
 
@@ -290,7 +444,7 @@ struct CudaEncoder::Impl {
                 image_device = -1;
             }
             if (cudaHostAlloc((void**) &image, bytes, cudaHostAllocDefault) == cudaSuccess) {
-                image_pinned = true;
+                image_pinned.store(true, std::memory_order_release);
                 return true;
             }
             // Automatic fallback to pageable RAM when pinned quota / RAM is constrained.
@@ -298,8 +452,17 @@ struct CudaEncoder::Impl {
             image = nullptr;
             image_device = -1;
         }
-        image = (uint8_t*) std::malloc(bytes);
-        image_pinned = false;
+        // Page-aligned pageable host RAM (zero CUDA calls — safe on background thread concurrent with GPU decode).
+        constexpr size_t kPage = 4096;
+        const size_t alloc_bytes = bytes > 0 ? ((bytes + kPage - 1) / kPage * kPage) : kPage;
+#if defined(_WIN32)
+        image = (uint8_t*) _aligned_malloc(alloc_bytes, kPage);
+#else
+        void* aligned = nullptr;
+        if (posix_memalign(&aligned, kPage, alloc_bytes) == 0) image = (uint8_t*) aligned;
+        else image = nullptr;
+#endif
+        image_pinned.store(false, std::memory_order_release);
         image_device = -1;
         if (!image) {
             e = "out of host memory staging vision weights";
@@ -493,12 +656,17 @@ struct CudaEncoder::Impl {
         return true;
     }
 
-    bool stage(const Mmproj& m, bool prefer_pinned, std::string& e) {
+    bool validate_and_layout(const Mmproj& m, int expected_n_embd, std::string& e) {
         const Hparams& h = m.hp();
         kind = m.kind();
         hp = h;
         if (kind == ProjectorKind::Unknown) {
             e = "unsupported vision projector";
+            return false;
+        }
+        if (expected_n_embd > 0 && h.proj != expected_n_embd) {
+            e = "mmproj projection width (" + std::to_string(h.proj) + ") differs from model n_embd (" +
+                std::to_string(expected_n_embd) + ")";
             return false;
         }
         E = 1152;
@@ -517,105 +685,255 @@ struct CudaEncoder::Impl {
                 e = "invalid Gemma 4 vision hyper-parameters";
                 return false;
             }
+            const TensorRef* pt = m.find("v.position_embd.weight");
+            tables = (pt && pt->ne.size() == 3 && pt->ne[0] == E && pt->ne[2] == 2) ? (int) pt->ne[1] : 0;
+            if (tables < 1) {
+                e = "Gemma 4 v.position_embd.weight does not have shape [E, tables, 2]";
+                return false;
+            }
             fp16_w_max_elems = (std::max)((size_t) (2 * F) * (size_t) E, (size_t) h.proj * (size_t) E);
         } else {
             fp16_w_max_elems = (std::max)((size_t) (4 * E) * (size_t) (4 * E), (size_t) h.proj * (size_t) (4 * E));
         }
-        {
-            const char* env = std::getenv("STRATA_VISION_FP16");
-            if (env != nullptr && env[0] != '\0') {
-                use_fp16_gemm = (std::atoi(env) != 0);
-            } else {
-                int dev = device >= 0 ? device : 0, major = 8;
-                if (device < 0) (void) cudaGetDevice(&dev);
-                if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
-                    use_fp16_gemm = (strata::cc_major_of(major) < 8);
-                } else {
-                    (void) cudaGetLastError();
-                    use_fp16_gemm = false;
-                }
-            }
-        }
-        if (kind == ProjectorKind::Gemma4V) {
-            return stage_gemma4(m, prefer_pinned, e);
-        }
-        return stage_qwen(m, prefer_pinned, e);
-    }
-
-    bool stage_qwen(const Mmproj& m, bool prefer_pinned, std::string& e) {
-        const Hparams& h = m.hp();
         layers = h.layers;
         proj = h.proj;
         eps = h.eps;
-        std_half_norm = (std::fabs(h.mean[0] - 0.5f) < 1e-6f && std::fabs(h.mean[1] - 0.5f) < 1e-6f &&
-                         std::fabs(h.mean[2] - 0.5f) < 1e-6f && std::fabs(h.std[0] - 0.5f) < 1e-6f &&
-                         std::fabs(h.std[1] - 0.5f) < 1e-6f && std::fabs(h.std[2] - 0.5f) < 1e-6f);
-
-        size_t cur = 0;
-        auto take = [&](size_t bytes) {
-            const size_t o = cur;
-            cur += align_up(bytes);
-            return o;
-        };
-        // Static (non-layer) weights first, followed by `layers` contiguous identical `layer_sz` blocks.
-        o_wpatch16 = take((size_t) E * (size_t) PV * 2);
-        o_wpatch = take((size_t) E * (size_t) PV * 4);
-        o_wpatch2 = take((size_t) E * (size_t) (2 * PV) * 4);
-        o_bpatch = take((size_t) E * 4);
-        o_pos = take((size_t) E * 2304 * 4);
-        o_postw = take((size_t) E * 4);
-        o_postb = take((size_t) E * 4);
-        o_bm0 = take((size_t) (4 * E) * 4);
-        o_bm2 = take((size_t) proj * 4);
-        o_wm0 = take((size_t) (4 * E) * (size_t) (4 * E) * 2);
-        o_wm2 = take((size_t) (4 * E) * (size_t) proj * 2);
-
-        o_layers = cur;
-        LO.assign((size_t) layers, {});
-        for (LayerOff& y : LO) {
-            y.ln1w = take((size_t) E * 4);
-            y.ln1b = take((size_t) E * 4);
-            y.ln2w = take((size_t) E * 4);
-            y.ln2b = take((size_t) E * 4);
-            y.bqkv = take((size_t) (3 * E) * 4);
-            y.bo = take((size_t) E * 4);
-            y.bup = take((size_t) F * 4);
-            y.bdown = take((size_t) E * 4);
-            y.wqkv = take((size_t) (3 * E) * (size_t) E * 2);
-            y.wo = take((size_t) E * (size_t) E * 2);
-            y.wup = take((size_t) F * (size_t) E * 2);
-            y.wdown = take((size_t) E * (size_t) F * 2);
+        if (kind == ProjectorKind::Gemma4V) {
+            theta = h.rope_theta;
+            size_t cur = 0;
+            auto take = [&](size_t bytes) {
+                const size_t o = cur;
+                cur += align_up(bytes);
+                return o;
+            };
+            o_wpatch16 = take((size_t) E * (size_t) PV * 2);
+            o_pos = take((size_t) 2 * (size_t) tables * (size_t) E * 4);
+            o_stdb = take((size_t) E * 4);
+            o_stds = take((size_t) E * 4);
+            o_wm2 = take((size_t) E * (size_t) proj * 2);
+            o_layers = cur;
+            LO.assign((size_t) layers, {});
+            for (LayerOff& y : LO) {
+                y.ln1w = take((size_t) E * 4);
+                y.apost = take((size_t) E * 4);
+                y.ln2w = take((size_t) E * 4);
+                y.fpost = take((size_t) E * 4);
+                y.qn = take((size_t) D * 4);
+                y.kn = take((size_t) D * 4);
+                y.wqkv = take((size_t) (3 * E) * (size_t) E * 2);
+                y.wo = take((size_t) E * (size_t) E * 2);
+                y.wup = take((size_t) (2 * F) * (size_t) E * 2);
+                y.wdown = take((size_t) E * (size_t) F * 2);
+            }
+            layer_sz = (cur - o_layers) / (size_t) layers;
+            wbytes = cur;
+        } else {
+            std_half_norm = (std::fabs(h.mean[0] - 0.5f) < 1e-6f && std::fabs(h.mean[1] - 0.5f) < 1e-6f &&
+                             std::fabs(h.mean[2] - 0.5f) < 1e-6f && std::fabs(h.std[0] - 0.5f) < 1e-6f &&
+                             std::fabs(h.std[1] - 0.5f) < 1e-6f && std::fabs(h.std[2] - 0.5f) < 1e-6f);
+            size_t cur = 0;
+            auto take = [&](size_t bytes) {
+                const size_t o = cur;
+                cur += align_up(bytes);
+                return o;
+            };
+            o_wpatch16 = take((size_t) E * (size_t) PV * 2);
+            o_wpatch = take((size_t) E * (size_t) PV * 4);
+            o_wpatch2 = take((size_t) E * (size_t) (2 * PV) * 4);
+            o_bpatch = take((size_t) E * 4);
+            o_pos = take((size_t) E * 2304 * 4);
+            o_postw = take((size_t) E * 4);
+            o_postb = take((size_t) E * 4);
+            o_bm0 = take((size_t) (4 * E) * 4);
+            o_bm2 = take((size_t) proj * 4);
+            o_wm0 = take((size_t) (4 * E) * (size_t) (4 * E) * 2);
+            o_wm2 = take((size_t) (4 * E) * (size_t) proj * 2);
+            o_layers = cur;
+            LO.assign((size_t) layers, {});
+            for (LayerOff& y : LO) {
+                y.ln1w = take((size_t) E * 4);
+                y.ln1b = take((size_t) E * 4);
+                y.ln2w = take((size_t) E * 4);
+                y.ln2b = take((size_t) E * 4);
+                y.bqkv = take((size_t) (3 * E) * 4);
+                y.bo = take((size_t) E * 4);
+                y.bup = take((size_t) F * 4);
+                y.bdown = take((size_t) E * 4);
+                y.wqkv = take((size_t) (3 * E) * (size_t) E * 2);
+                y.wo = take((size_t) E * (size_t) E * 2);
+                y.wup = take((size_t) F * (size_t) E * 2);
+                y.wdown = take((size_t) E * (size_t) F * 2);
+            }
+            layer_sz = (cur - o_layers) / (size_t) layers;
+            wbytes = cur;
         }
-        layer_sz = (cur - o_layers) / (size_t) layers;
-        wbytes = cur;
+        return true;
+    }
 
+    void compute_use_fp16_gemm(int dev_hint) {
+        const char* env = std::getenv("STRATA_VISION_FP16");
+        if (env != nullptr && env[0] != '\0') {
+            use_fp16_gemm = (std::atoi(env) != 0);
+            return;
+        }
+        int dev = dev_hint >= 0 ? dev_hint : (device >= 0 ? device : 0);
+        int major = 8;
+        if (dev_hint < 0 && device < 0) (void) cudaGetDevice(&dev);
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            use_fp16_gemm = (strata::cc_major_of(major) < 8);
+        } else {
+            (void) cudaGetLastError();
+            use_fp16_gemm = false;
+        }
+    }
+
+    bool prepare_lazy(const std::string& path, const char* expected_projector, int expected_n_embd,
+                      bool prefer_pinned, int dev, std::string& e) {
+        Mmproj mp;
+        if (!mp.open(path, e, expected_projector)) return false;
+        if (!validate_and_layout(mp, expected_n_embd, e)) return false;
+        // Validate required key tensors exist in the GGUF header (0-byte payload read) so bad mmproj files fail fast.
+        if (kind == ProjectorKind::Gemma4V) {
+            if (!mp.need_float("v.patch_embd.weight", (int64_t) E * PV, e) ||
+                !mp.need_float("mm.input_projection.weight", (int64_t) E * proj, e) ||
+                !mp.need_float("v.blk.0.attn_q.weight", (int64_t) E * E, e))
+                return false;
+        } else {
+            if (!mp.need_float("v.patch_embd.weight", (int64_t) E * PV, e) ||
+                !mp.need_float("v.patch_embd.weight.1", (int64_t) E * PV, e) ||
+                !mp.need_float("mm.0.weight", (int64_t) 4 * E * 4 * E, e) ||
+                !mp.need_float("mm.2.weight", (int64_t) 4 * E * proj, e) ||
+                !mp.need_float("v.blk.0.attn_qkv.weight", (int64_t) 3 * E * E, e))
+                return false;
+        }
+        mp.release();
+        // Compute FP16 GEMM decision on main thread so background staging makes ZERO CUDA calls and never mutates layout.
+        compute_use_fp16_gemm(dev);
+        lazy_path = path;
+        lazy_expected_proj = (expected_projector != nullptr) ? expected_projector : "";
+        lazy_prefer_pinned = prefer_pinned;
+        lazy_device = dev;
+        lazy_prepared = true;
+        return true;
+    }
+
+    void run_lazy_stage_locked_body() {
+        // ZERO CUDA calls on the background staging thread: allocate page-aligned pageable host RAM
+        // (prefer_pinned = false) so staging never contends on the CUDA driver lock with active decode/verify.
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string er;
+        bool ok = false;
+        if (!cancel_stage.load(std::memory_order_relaxed)) {
+            Mmproj mp;
+            const char* exp = lazy_expected_proj.empty() ? nullptr : lazy_expected_proj.c_str();
+            if (mp.open(lazy_path, er, exp)) {
+                ok = stage(mp, /*prefer_pinned=*/false, er);
+                mp.release();
+            }
+        } else {
+            er = "vision staging cancelled";
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ok) {
+            std::fprintf(stderr,
+                         "slenderengine vision: projector staged in background from %s (%.1f MiB %s host RAM, %.0f ms)\n",
+                         lazy_path.c_str(), (double) wbytes / 1048576.0,
+                         image_pinned.load(std::memory_order_acquire) ? "pinned" : "pageable", ms);
+            std::fflush(stderr);
+        } else if (!cancel_stage.load(std::memory_order_relaxed)) {
+            std::fprintf(stderr, "slenderengine vision: background staging failed (%s): %s\n", lazy_path.c_str(), er.c_str());
+            std::fflush(stderr);
+        }
+        {
+            std::lock_guard<std::mutex> lk(stage_mu);
+            stage_ok = ok;
+            stage_err = er;
+            stage_done = true;
+        }
+        stage_cv.notify_all();
+    }
+
+    void start_stage_async() {
+        if (staged_atomic.load(std::memory_order_acquire) || !lazy_prepared) return;
+        std::lock_guard<std::mutex> lk(stage_mu);
+        if (stage_started || stage_done || image != nullptr) return;
+        stage_started = true;
+        stage_thread = std::thread([this]() { run_lazy_stage_locked_body(); });
+    }
+
+    bool ensure_staged(std::string& e) {
+        if (staged_atomic.load(std::memory_order_acquire)) return true;
+        if (!lazy_prepared) {
+            e = "the vision encoder weights are not staged";
+            return false;
+        }
+        bool run_inline = false;
+        {
+            std::unique_lock<std::mutex> lk(stage_mu);
+            if (!stage_started && !stage_done) {
+                stage_started = true;
+                run_inline = true;
+            } else {
+                stage_cv.wait(lk, [this]() { return stage_done; });
+            }
+        }
+        if (run_inline) run_lazy_stage_locked_body();
+        {
+            std::lock_guard<std::mutex> lk(stage_mu);
+            if (stage_ok && image != nullptr) return true;
+            e = stage_err.empty() ? "vision staging failed" : stage_err;
+            return false;
+        }
+    }
+
+    bool stage(const Mmproj& m, bool prefer_pinned, std::string& e) {
+        if (!lazy_prepared) {
+            if (!validate_and_layout(m, 0, e)) return false;
+            compute_use_fp16_gemm(-1);
+        }
+        const bool ok = (kind == ProjectorKind::Gemma4V)
+                            ? stage_gemma4(m, prefer_pinned, e)
+                            : stage_qwen(m, prefer_pinned, e);
+        if (ok) staged_atomic.store(true, std::memory_order_release);
+        return ok;
+    }
+
+    bool stage_qwen(const Mmproj& m, bool prefer_pinned, std::string& e) {
         if (!alloc_host_image(wbytes, prefer_pinned, e)) return false;
-        std::memset(image, 0, wbytes);
 
         std::string er;
         bool ok = true;
-        auto f32 = [&](size_t off, const std::string& name, int64_t count) {
+        std::vector<PackTask> tasks;
+        tasks.reserve((size_t) layers * 16 + 32);
+        constexpr size_t kChunkElems = 524288u;   // ~1 MiB BF16 / 2 MiB FP32 per task
+
+        auto zero_pad = [&](size_t off, size_t payload_bytes) {
+            const size_t pad = align_up(payload_bytes) - payload_bytes;
+            if (pad > 0) std::memset(image + off + payload_bytes, 0, pad);
+        };
+        auto enqueue = [&](size_t off, const std::string& name, int64_t count, bool to_bf16) {
             if (!ok) return;
             const TensorRef* t = m.need_float(name, count, er);
             if (!t) {
                 ok = false;
                 return;
             }
-            copy_tensor_to_f32((float*) (image + off), *t);
-        };
-        auto b16 = [&](size_t off, const std::string& name, int64_t count) {
-            if (!ok) return;
-            const TensorRef* t = m.need_float(name, count, er);
-            if (!t) {
-                ok = false;
-                return;
+            const size_t elem_sz = to_bf16 ? 2u : 4u;
+            zero_pad(off, (size_t) count * elem_sz);
+            const size_t total = (size_t) count;
+            for (size_t s = 0; s < total; s += kChunkElems) {
+                tasks.push_back({image + off, t, s, (std::min)(kChunkElems, total - s), to_bf16});
             }
-            copy_tensor_to_bf16((uint16_t*) (image + off), *t);
         };
+        auto f32 = [&](size_t off, const std::string& name, int64_t count) { enqueue(off, name, count, false); };
+        auto b16 = [&](size_t off, const std::string& name, int64_t count) { enqueue(off, name, count, true); };
 
         const TensorRef* w0 = m.need_float("v.patch_embd.weight", (int64_t) E * PV, er);
         const TensorRef* w1 = ok ? m.need_float("v.patch_embd.weight.1", (int64_t) E * PV, er) : nullptr;
         if (w0 && w1) {
+            zero_pad(o_wpatch16, (size_t) E * (size_t) PV * 2);
+            zero_pad(o_wpatch, (size_t) E * (size_t) PV * 4);
+            zero_pad(o_wpatch2, (size_t) E * (size_t) (2 * PV) * 4);
             std::vector<float> tmp0((size_t) E * (size_t) PV);
             std::vector<float> tmp1((size_t) E * (size_t) PV);
             copy_tensor_to_f32(tmp0.data(), *w0);
@@ -664,6 +982,10 @@ struct CudaEncoder::Impl {
             b16(y.wup, p + "ffn_up.weight", (int64_t) F * E);
             b16(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
         }
+        if (ok && !run_pack_tasks(tasks, cancel_stage)) {
+            ok = false;
+            er = "vision staging cancelled";
+        }
         if (!ok) {
             e = er;
             release_image();
@@ -673,69 +995,35 @@ struct CudaEncoder::Impl {
     }
 
     bool stage_gemma4(const Mmproj& m, bool prefer_pinned, std::string& e) {
-        const Hparams& h = m.hp();
-        const TensorRef* pt = m.find("v.position_embd.weight");
-        tables = (pt && pt->ne.size() == 3 && pt->ne[0] == E && pt->ne[2] == 2) ? (int) pt->ne[1] : 0;
-        if (tables < 1) {
-            e = "Gemma 4 v.position_embd.weight does not have shape [E, tables, 2]";
-            return false;
-        }
-        layers = h.layers;
-        proj = h.proj;
-        eps = h.eps;
-        theta = h.rope_theta;
-
-        size_t cur = 0;
-        auto take = [&](size_t bytes) {
-            const size_t o = cur;
-            cur += align_up(bytes);
-            return o;
-        };
-        o_wpatch16 = take((size_t) E * (size_t) PV * 2);
-        o_pos = take((size_t) 2 * (size_t) tables * (size_t) E * 4);
-        o_stdb = take((size_t) E * 4);
-        o_stds = take((size_t) E * 4);
-        o_wm2 = take((size_t) E * (size_t) proj * 2);
-
-        o_layers = cur;
-        LO.assign((size_t) layers, {});
-        for (LayerOff& y : LO) {
-            y.ln1w = take((size_t) E * 4);
-            y.apost = take((size_t) E * 4);
-            y.ln2w = take((size_t) E * 4);
-            y.fpost = take((size_t) E * 4);
-            y.qn = take((size_t) D * 4);
-            y.kn = take((size_t) D * 4);
-            y.wqkv = take((size_t) (3 * E) * (size_t) E * 2);
-            y.wo = take((size_t) E * (size_t) E * 2);
-            y.wup = take((size_t) (2 * F) * (size_t) E * 2);
-            y.wdown = take((size_t) E * (size_t) F * 2);
-        }
-        layer_sz = (cur - o_layers) / (size_t) layers;
-        wbytes = cur;
-
         if (!alloc_host_image(wbytes, prefer_pinned, e)) return false;
-        std::memset(image, 0, wbytes);
 
         std::string er;
         bool ok = true;
-        auto f32 = [&](size_t off, const std::string& name, int64_t count) {
-            if (!ok) return;
-            const TensorRef* t = m.need_float(name, count, er);
-            if (!t) {
-                ok = false;
-                return;
-            }
-            copy_tensor_to_f32((float*) (image + off), *t);
+        std::vector<PackTask> tasks;
+        tasks.reserve((size_t) layers * 16 + 16);
+        constexpr size_t kChunkElems = 524288u;
+
+        auto zero_pad = [&](size_t off, size_t payload_bytes) {
+            const size_t pad = align_up(payload_bytes) - payload_bytes;
+            if (pad > 0) std::memset(image + off + payload_bytes, 0, pad);
         };
-        auto b16 = [&](size_t off, const std::string& name, int64_t count) {
+        auto enqueue = [&](size_t off, const std::string& name, int64_t count, bool to_bf16, bool pad_tail = true) {
             if (!ok) return;
             const TensorRef* t = m.need_float(name, count, er);
             if (!t) {
                 ok = false;
                 return;
             }
-            copy_tensor_to_bf16((uint16_t*) (image + off), *t);
+            const size_t elem_sz = to_bf16 ? 2u : 4u;
+            if (pad_tail) zero_pad(off, (size_t) count * elem_sz);
+            const size_t total = (size_t) count;
+            for (size_t s = 0; s < total; s += kChunkElems) {
+                tasks.push_back({image + off, t, s, (std::min)(kChunkElems, total - s), to_bf16});
+            }
+        };
+        auto f32 = [&](size_t off, const std::string& name, int64_t count) { enqueue(off, name, count, false, true); };
+        auto b16 = [&](size_t off, const std::string& name, int64_t count, bool pad_tail = true) {
+            enqueue(off, name, count, true, pad_tail);
         };
 
         b16(o_wpatch16, "v.patch_embd.weight", (int64_t) E * PV);
@@ -754,13 +1042,19 @@ struct CudaEncoder::Impl {
             f32(y.qn, p + "attn_q_norm.weight", D);
             f32(y.kn, p + "attn_k_norm.weight", D);
             static const char* const qkv[3] = {"attn_q", "attn_k", "attn_v"};
+            zero_pad(y.wqkv, (size_t) (3 * E) * (size_t) E * 2);
             for (int i = 0; i < 3; ++i) {
-                b16(y.wqkv + (size_t) i * (size_t) E * (size_t) E * 2, p + qkv[i] + ".weight", (int64_t) E * E);
+                b16(y.wqkv + (size_t) i * (size_t) E * (size_t) E * 2, p + qkv[i] + ".weight", (int64_t) E * E, false);
             }
             b16(y.wo, p + "attn_out.weight", (int64_t) E * E);
-            b16(y.wup, p + "ffn_gate.weight", (int64_t) F * E);
-            b16(y.wup + (size_t) F * (size_t) E * 2, p + "ffn_up.weight", (int64_t) F * E);
+            zero_pad(y.wup, (size_t) (2 * F) * (size_t) E * 2);
+            b16(y.wup, p + "ffn_gate.weight", (int64_t) F * E, false);
+            b16(y.wup + (size_t) F * (size_t) E * 2, p + "ffn_up.weight", (int64_t) F * E, false);
             b16(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
+        }
+        if (ok && !run_pack_tasks(tasks, cancel_stage)) {
+            ok = false;
+            er = "vision staging cancelled";
         }
         if (!ok) {
             e = er;
@@ -771,6 +1065,7 @@ struct CudaEncoder::Impl {
     }
 
     bool attach(void* base, size_t bytes, int max_tokens_req, std::string& e, ExecMode req_mode) {
+        if (!ensure_staged(e)) return false;
         if (!image) {
             e = "the vision encoder weights are not staged";
             return false;
@@ -1449,6 +1744,15 @@ bool CudaEncoder::stage(const Mmproj& mp, bool prefer_pinned, std::string& err) 
     return impl_->stage(mp, prefer_pinned, err);
 }
 
+bool CudaEncoder::prepare_lazy(const std::string& path, const char* expected_projector, int expected_n_embd,
+                               bool prefer_pinned, int device, std::string& err) {
+    return impl_->prepare_lazy(path, expected_projector, expected_n_embd, prefer_pinned, device, err);
+}
+
+void CudaEncoder::start_stage_async() { impl_->start_stage_async(); }
+
+bool CudaEncoder::ensure_staged(std::string& err) { return impl_->ensure_staged(err); }
+
 bool CudaEncoder::create(std::string& err, void* external_cublas_handle, void* external_stream) {
     return impl_->create(err, external_cublas_handle, external_stream);
 }
@@ -1460,9 +1764,10 @@ bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err, ExecM
     return false;
 }
 
-bool CudaEncoder::staged() const { return impl_->image != nullptr; }
+bool CudaEncoder::staged() const { return impl_->staged_atomic.load(std::memory_order_acquire); }
+bool CudaEncoder::available() const { return staged() || impl_->lazy_prepared; }
 bool CudaEncoder::attached() const { return impl_->arena != nullptr; }
-bool CudaEncoder::is_pinned() const { return impl_->image_pinned; }
+bool CudaEncoder::is_pinned() const { return staged() && impl_->image_pinned.load(std::memory_order_acquire); }
 ProjectorKind CudaEncoder::kind() const { return impl_->kind; }
 const Hparams& CudaEncoder::hp() const { return impl_->hp; }
 ExecMode CudaEncoder::attached_mode() const { return impl_->mode; }

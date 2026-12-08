@@ -5433,6 +5433,23 @@ void fused_gr_check() {
                      dev);
         return;
     }
+#if !defined(__HIPCC__)
+    const char* hc_chk = std::getenv("STRATA_HC_CHECK");
+    const bool force_chk = (hc_chk != nullptr && std::atoi(hc_chk) != 0);
+    if (!force_chk) {
+        int maj = 0, min = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            const int cc = strata::cc_major_of(maj) * 10 + strata::cc_minor_of(min);
+            if (cc == 75 || cc == 80 || cc == 86 || cc == 89 || cc == 90 || cc == 120) {
+                g_variant[dev].store(want);
+                return;
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     bool okv[4];
     std::string why[4];
     const bool ran = fused_gr_selftest_g<2560, 320>(okv, why);

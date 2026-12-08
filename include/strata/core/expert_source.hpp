@@ -1012,6 +1012,32 @@ public:
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
         const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr);
+    /// Background `--resident-experts` complement fill (Phase 1 — ZERO CUDA calls): snapshots GPU cache residency
+    /// synchronously (~0.1 ms), then allocates 4 KiB-aligned pageable host RAM and copies all complement expert blobs
+    /// on a background thread while the mmap/file fallback remains 100% active. Never calls CUDA APIs, never flips
+    /// `complement_ready()`, and never drops file page cache while foreground decode is active.
+    /// Call `commit_bg_complement()` on the main thread at an idle between-requests safe-point (Phase 2).
+    bool start_cache_complement_async(
+        const ExpertCache& cache, std::string& err, bool pin = true,
+        const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
+        uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool soft_fallback = false);
+    /// Phase 2 (main thread ONLY, at an idle between-requests safe-point while GPU 0 is completely idle):
+    /// joins the finished background copy, optionally registers the staged host buffer via `cudaHostRegister`
+    /// (falling back cleanly to pageable RAM if registration fails), publishes `complement_*` and flips
+    /// `complement_ready()` to true, then releases the mapped file page cache.
+    bool commit_bg_complement(std::string& err);
+    /// Waits for any in-flight background complement fill to finish without cancelling.
+    void wait_cache_complement_done();
+    /// Cancels any in-flight background complement fill immediately and joins its thread.
+    void cancel_cache_complement();
+    bool bg_complement_running() const { return bg_complement_running_.load(std::memory_order_acquire); }
+    bool bg_complement_done() const { return bg_complement_done_.load(std::memory_order_acquire); }
+    bool bg_complement_staged() const { return bg_complement_staged_.load(std::memory_order_acquire); }
+    std::string bg_complement_error() const {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        return bg_complement_err_;
+    }
     /// A layer split: the prompt path borrows the TAIL SLOTS of every stage's cache - CUDA0's own part
     /// first, then every stage in order.  Set these BEFORE `pin_cache_complement` to keep those slots' experts
     /// in the RAM copy too: each region lists its stage's (layer, expert) pairs, the highest cache slot first,
@@ -1025,20 +1051,20 @@ public:
 
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
-    uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
-    uint64_t resident_bytes() const { return complement_bytes_; }
-    bool complement_pinned() const { return complement_pinned_; }
-    bool complement_ready() const { return complement_ready_; }
+    uint64_t pinned_bytes() const { return (complement_ready() && complement_pinned_) ? complement_pin_limit_ : 0; }
+    uint64_t resident_bytes() const { return complement_ready() ? complement_bytes_ : 0; }
+    bool complement_pinned() const { return complement_ready() && complement_pinned_; }
+    bool complement_ready() const { return complement_ready_.load(std::memory_order_acquire); }
     /// Wave 2D: true when the pinned complement has a valid GPU device alias table usable for lookahead pre-copy
     /// (addresses may move on adaptive swaps, tracked via `take_alias_dirty`).
     bool lookahead_device_aliases() const {
-        return complement_ready_ && complement_pinned_ && complement_device_ != nullptr;
+        return complement_ready() && complement_pinned_ && complement_device_ != nullptr;
     }
     /// Wave 2D: drain flat `(layer * n_expert + expert)` indices whose `device_alias()` changed since the last call.
     void take_alias_dirty(std::vector<int32_t>& out);
-    uint64_t locked_bytes() const { return complement_locked_; }
+    uint64_t locked_bytes() const { return complement_ready() ? complement_locked_ : 0; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
-    int64_t resident_lent_slots() const { return complement_lent_slots_; }
+    int64_t resident_lent_slots() const { return complement_ready() ? complement_lent_slots_ : 0; }
 
     // ---- the resident RAM mode and the adaptive tier.  A swap puts `in` (held here) into a GPU slot and evicts
     // `out` (held only by that slot).  Before the slot is overwritten the caller copies it back into an exchange
@@ -1207,6 +1233,8 @@ public:
     /// Mapped reads: asks the OS for these pairs' blobs ahead (platform::advise_willneed).  False when unbuffered,
     /// when read-ahead is off, or before `open`.
     bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;
+    /// Primary storage location `(shard_index, file_offset)` of `(layer, expert)` for sequential I/O sorting.
+    std::pair<int32_t, uint64_t> blob_file_location(int64_t layer, int64_t expert) const;
 
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     /// With io prefetch in the experts.bin tier, the mapping itself (blob() may hand out a recycled staging buffer).
@@ -1248,10 +1276,10 @@ public:
     /// Not when the full non-GPU complement is already resident in RAM: warm() skips 100% of those blobs, so
     /// running the background router-lookahead GEMV every layer only burns CPU and DDR5 bandwidth for zero I/O.
     bool warms() const override {
-        if (complement_ready_ && complement_full_) return false;
+        if (complement_ready() && complement_full_) return false;
         return direct_.empty() ? !role_ptr_.empty() || io_pf_ : direct_ahead_;
     }
-    bool complement_full() const { return complement_ready_ && complement_full_; }
+    bool complement_full() const { return complement_ready() && complement_full_; }
     /// Windows, an unbuffered experts.bin (STRATA_DIRECT_AHEAD, default 2 threads, 0 off): `warm` reads the predicted blobs into
     /// the stage buffers on `threads` threads, so the layer that routes to them finds them there or on the way.  Only reads
     /// ahead: what `blob` returns is unchanged.
@@ -1612,7 +1640,48 @@ private:
     uint64_t tier_end_ = 0;                   ///< STRATA_TIER_LOW_MIB: the copy holds blobs below this offset (0: not started)
     std::vector<std::pair<size_t, uint64_t>> tier_released_;   ///< ...and the (index, offset) it released, to bring back
     std::chrono::steady_clock::time_point tier_last_release_{};
-    bool complement_ready_ = false;
+    struct ComplementSnapshot {
+        bool cache_open = false;
+        int64_t n_slots = 0;
+        std::vector<std::pair<int32_t, int32_t>> primary_gpu_pairs;
+        std::vector<int32_t> pair_slot;
+        std::vector<uint64_t> slot_bytes;
+    };
+    bool snapshot_cache_for_complement(const ExpertCache& cache, ComplementSnapshot& snap, std::string& err);
+    bool pin_cache_complement_from_snapshot(
+        const ComplementSnapshot& snap, std::string& err, bool pin,
+        const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
+        uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+        bool allow_cancel, bool bg_mode);
+    struct BgPendingComplement {
+        void* arena = nullptr;            ///< 4 KiB-aligned pageable buffer (_aligned_malloc / posix_memalign)
+        uint64_t bytes = 0;
+        std::vector<uint64_t> offsets;
+        bool want_pin = false;
+        bool full_complement = false;
+        bool through_padded = false;
+        int64_t lent_slots = 0;
+        int64_t lendable_all = 0;
+        int64_t lend_kept = 0;
+        bool lend_mode = false;
+        int64_t stage_lent = 0;
+        uint64_t stage_lent_bytes = 0;
+        uint64_t headroom_bytes = 0;
+        uint64_t budget_bytes = 0;
+        size_t additional_gpu_count = 0;
+        double copy_elapsed_s = 0.0;
+        bool valid = false;
+    };
+    void free_bg_pending();
+    std::atomic<bool> complement_ready_{false};
+    std::atomic<bool> stop_bg_complement_{false};
+    std::atomic<bool> bg_complement_running_{false};
+    std::atomic<bool> bg_complement_done_{false};
+    std::atomic<bool> bg_complement_staged_{false};
+    mutable std::mutex bg_mu_;
+    std::string bg_complement_err_;
+    BgPendingComplement bg_pending_;
+    std::thread bg_complement_thread_;
     bool complement_full_ = false;            ///< true when the RAM complement holds 100% of non-GPU experts (no file reads)
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;

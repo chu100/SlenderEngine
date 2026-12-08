@@ -593,6 +593,7 @@ std::unique_ptr<strata::runtime::ModelBackend> gemma4_open(const strata::runtime
         strata::models::gemma4::g4_has_vision_encoder(e)) {
         std::printf("INFO vision=inproc\n");
         std::fflush(stdout);
+        strata::models::gemma4::g4_start_vision_stage_async(e);
     }
     return std::make_unique<G4Backend>(e, c.ctx, c.draft_n, c.draft_pmin, std::move(eos_ids), std::move(cli_media));
 }

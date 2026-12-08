@@ -1385,13 +1385,43 @@ void Verifier::upload_host_expert_ptrs() {
 #if !defined(STRATA_GPU_METAL)
     if (device_ < 0) return;
     const OnDevice on_device(device_);
+    unsigned long long* const prev_ptrs = d_host_ptrs_;
+    const bool prev_dynamic = d_host_ptrs_dynamic_;
+    bool cs_synced = false;
+    auto sync_cs = [&]() {
+        if (!cs_synced && cs_) {
+            (void) cudaStreamSynchronize(cs_);
+            cs_synced = true;
+        }
+    };
+    auto invalidate_host_ptr_graphs = [&]() {
+        const bool cur_dynamic = (d_host_ptrs_ != nullptr) ? host_ptrs_dynamic_ : false;
+        d_host_ptrs_dynamic_ = cur_dynamic;
+        if (d_host_ptrs_ == prev_ptrs && cur_dynamic == prev_dynamic) return;
+        sync_cs();
+        for (int l = 0; l < 2; ++l) {
+            for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
+                if (exec_[l][t]) { cudaGraphExecDestroy(exec_[l][t]); exec_[l][t] = nullptr; }
+                launched_[l][t] = false;
+                if (exec_nr_[l][t]) { cudaGraphExecDestroy(exec_nr_[l][t]); exec_nr_[l][t] = nullptr; }
+                launched_nr_[l][t] = false;
+                if (exec_samp_[l][t]) { cudaGraphExecDestroy(exec_samp_[l][t]); exec_samp_[l][t] = nullptr; }
+                launched_samp_[l][t] = false;
+            }
+        }
+        for (auto& kv : exec_bm_)
+            if (kv.second) cudaGraphExecDestroy(kv.second);
+        exec_bm_.clear();
+    };
     if (host_expert_ptrs_h_.empty()) {
         if (d_host_ptrs_ != nullptr) {
+            sync_cs();
             cudaFree(d_host_ptrs_);
             d_host_ptrs_ = nullptr;
         }
         d_host_ptrs_count_ = 0;
         d_host_ptrs_cap_ = 0;
+        invalidate_host_ptr_graphs();
         return;
     }
     const int64_t count = (int64_t) host_expert_ptrs_h_.size();
@@ -1400,24 +1430,35 @@ void Verifier::upload_host_expert_ptrs() {
         unsigned long long* p = nullptr;
         if (cudaMalloc((void**) &p, bytes) != cudaSuccess) {
             (void) cudaGetLastError();
-            if (d_host_ptrs_ != nullptr) { cudaFree(d_host_ptrs_); d_host_ptrs_ = nullptr; }
+            if (d_host_ptrs_ != nullptr) {
+                sync_cs();
+                cudaFree(d_host_ptrs_);
+                d_host_ptrs_ = nullptr;
+            }
             d_host_ptrs_count_ = 0;
             d_host_ptrs_cap_ = 0;
+            invalidate_host_ptr_graphs();
             return;
         }
-        if (d_host_ptrs_ != nullptr) cudaFree(d_host_ptrs_);
+        if (d_host_ptrs_ != nullptr) {
+            sync_cs();
+            cudaFree(d_host_ptrs_);
+        }
         d_host_ptrs_ = p;
         d_host_ptrs_cap_ = count;
     }
     if (cudaMemcpy(d_host_ptrs_, host_expert_ptrs_h_.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
         (void) cudaGetLastError();
+        sync_cs();
         cudaFree(d_host_ptrs_);
         d_host_ptrs_ = nullptr;
         d_host_ptrs_count_ = 0;
         d_host_ptrs_cap_ = 0;
+        invalidate_host_ptr_graphs();
         return;
     }
     d_host_ptrs_count_ = count;
+    invalidate_host_ptr_graphs();
 #endif
 }
 
