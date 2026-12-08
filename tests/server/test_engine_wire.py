@@ -255,12 +255,13 @@ async def test_unload_and_restart_lifecycle():
 
 
 @pytest.mark.asyncio
-async def test_sfnx_load_sets_cuda_visible_devices_env(tmp_path: Path):
+async def test_sfnx_load_sets_cuda_visible_devices_env(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
     env_dump = tmp_path / "env.txt"
     probe_script = (
         "import os, sys, pathlib; "
         f"pathlib.Path({str(env_dump)!r}).write_text("
-        "f\"{os.environ.get('CUDA_VISIBLE_DEVICES','')}|{os.environ.get('CUDA_DEVICE_ORDER','')}\", encoding='utf-8'); "
+        "f\"{os.environ.get('CUDA_VISIBLE_DEVICES','')}|{os.environ.get('CUDA_DEVICE_ORDER','')}|{os.environ.get('HIP_VISIBLE_DEVICES','')}\", encoding='utf-8'); "
         "print('INFO engine=sfnx batch_slots=1', flush=True); "
         "print('READY 8192', flush=True); "
         "sys.stdin.read()"
@@ -272,7 +273,18 @@ async def test_sfnx_load_sets_cuda_visible_devices_env(tmp_path: Path):
         backend_override="sfnx",
     )
     assert eng.loaded and eng.backend == "sfnx"
-    assert env_dump.read_text(encoding="utf-8") == "1,2|PCI_BUS_ID"
+    assert env_dump.read_text(encoding="utf-8") == "1,2|PCI_BUS_ID|1,2"
+    await eng.shutdown()
+
+    # On ROCm (ROCM_PATH set), HIP_VISIBLE_DEVICES overrides any stale value
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("ROCM_PATH", "/opt/rocm")
+    await eng.load(
+        {"gpu": "2, 3"},
+        argv_override=[sys.executable, "-u", "-c", probe_script],
+        backend_override="sfnx",
+    )
+    assert env_dump.read_text(encoding="utf-8") == "2,3|PCI_BUS_ID|2,3"
     await eng.shutdown()
 
 

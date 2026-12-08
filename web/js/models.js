@@ -106,8 +106,39 @@ export function createModelManager({
     const badges = [];
     if (st.arch) badges.push(`<span class="badge">${esc(st.arch)}</span>`);
     if (st.quant) badges.push(`<span class="badge badge--accent">${esc(st.quant)}</span>`);
-    if (st.max_context) badges.push(`<span class="badge">${esc(fmtCtx(st.max_context))} ctx</span>`);
-    if (st.images || (st.capabilities && st.capabilities.vision)) badges.push(`<span class="badge badge--ok">Vision</span>`);
+    const ctxMax = (st.context && st.context.max) || st.max_context || 0;
+    const ctxNative = (st.context && st.context.native) || 0;
+    if (ctxMax) {
+      const ctxLabel =
+        ctxNative && ctxNative !== ctxMax
+          ? `${fmtCtx(ctxMax)} / ${fmtCtx(ctxNative)} ctx`
+          : `${fmtCtx(ctxMax)} ctx`;
+      badges.push(
+        `<span class="badge" title="${esc(
+          ctxNative && ctxNative !== ctxMax
+            ? `Active context ${fmt(ctxMax)} (native ${fmt(ctxNative)})`
+            : `Active context ${fmt(ctxMax)}`
+        )}">${esc(ctxLabel)}</span>`
+      );
+    }
+    const vis =
+      st.vision && typeof st.vision === "object"
+        ? st.vision
+        : {
+            enabled: !!(st.images || (st.capabilities && st.capabilities.vision)),
+            available: !!(st.images || (st.capabilities && st.capabilities.vision)),
+            inproc: !!st.vision_inproc,
+            error: null,
+          };
+    if (vis.error) {
+      badges.push(`<span class="badge" title="${esc(vis.error)}">Vision error</span>`);
+    } else if (vis.available) {
+      badges.push(
+        `<span class="badge badge--ok" title="${vis.inproc ? "In-process vision projector" : "Vision enabled"}">Vision</span>`
+      );
+    } else if (vis.enabled) {
+      badges.push(`<span class="badge">Vision unavailable</span>`);
+    }
     if (st.batch_slots > 1) badges.push(`<span class="badge">Batch ×${st.batch_slots}</span>`);
     const apName = resolvePresetName(st.active_preset || activePresetId);
     if (apName) badges.push(`<span class="badge badge--preset">${icon("bookmark", "ico--sm")}${esc(apName)}</span>`);
@@ -135,9 +166,10 @@ export function createModelManager({
       stateEl.innerHTML = `<span class="${dotCls}"></span><span>${esc(label)}</span>`;
     }
 
+    const errMsg = st.error || (vis.error ? `Vision: ${vis.error}` : "");
     if (errEl) {
-      errEl.hidden = !st.error;
-      if (st.error) errEl.textContent = st.error;
+      errEl.hidden = !errMsg;
+      if (errMsg) errEl.textContent = errMsg;
     }
 
     if (vramBox) {
@@ -200,6 +232,30 @@ export function createModelManager({
   }
 
   // ---------------------------------------------------------------- discovered models tab
+  function parseTp(v) {
+    if (typeof v === "string" && v.trim().toLowerCase() === "auto") return "auto";
+    const n = parseInt(v, 10);
+    return Number.isFinite(n) && n >= 1 ? n : 1;
+  }
+
+  function resolveDiscoveredMeta(m) {
+    const sib = m.siblings || {};
+    const shards = m.shard_count ?? m.shards ?? 1;
+    const nativeCtx = m.context_length ?? m.native_ctx ?? null;
+    const estVram = m.vram_est_gb ?? m.est_vram_gib ?? null;
+    const mmproj = m.mmproj || sib.mmproj || "";
+    const draft = m.draft || sib.draft || "";
+    const ple = m.ple || sib.ple || "";
+    const pack = m.pack || sib.pack || "";
+    const rawLoras = m.loras ?? sib.loras ?? m.lora ?? sib.lora ?? null;
+    const loras = Array.isArray(rawLoras)
+      ? rawLoras.filter(Boolean)
+      : rawLoras
+      ? [String(rawLoras)]
+      : [];
+    return { shards, nativeCtx, estVram, mmproj, draft, ple, pack, loras };
+  }
+
   function renderModelsList() {
     const list = $("mm-models-list");
     if (!list) return;
@@ -229,19 +285,25 @@ export function createModelManager({
     const st = getStatus();
     const currentPath = (st.launch_config && st.launch_config.model) || "";
     const rows = items.map((m) => {
-      const sib = m.siblings || {};
+      const dm = resolveDiscoveredMeta(m);
       const pills = [];
       if (m.quant) pills.push(`<span class="badge badge--accent">${esc(m.quant)}</span>`);
       if (m.arch) pills.push(`<span class="badge">${esc(m.arch)}</span>`);
       if (m.size_bytes) pills.push(`<span class="badge">${esc(fmtBytes(m.size_bytes))}</span>`);
-      if (m.shards > 1) pills.push(`<span class="badge">${m.shards} shards</span>`);
-      if (m.native_ctx) pills.push(`<span class="badge">${esc(fmtCtx(m.native_ctx))} native</span>`);
-      if (m.est_vram_gib) pills.push(`<span class="badge">~${fmt(m.est_vram_gib, 1)} GiB VRAM</span>`);
-      if (sib.mmproj) pills.push(`<span class="badge badge--ok" title="${esc(sib.mmproj)}">Vision mmproj</span>`);
-      if (sib.draft) pills.push(`<span class="badge badge--info" title="${esc(sib.draft)}">Draft/MTP</span>`);
-      if (sib.lora) pills.push(`<span class="badge badge--info" title="${esc(sib.lora)}">LoRA</span>`);
-      if (sib.ple) pills.push(`<span class="badge" title="${esc(sib.ple)}">PLE</span>`);
-      if (sib.pack) pills.push(`<span class="badge" title="${esc(sib.pack)}">Pack</span>`);
+      if (dm.shards > 1) pills.push(`<span class="badge">${dm.shards} shards</span>`);
+      if (dm.nativeCtx) pills.push(`<span class="badge">${esc(fmtCtx(dm.nativeCtx))} native</span>`);
+      if (dm.estVram) pills.push(`<span class="badge">~${fmt(dm.estVram, 1)} GiB VRAM</span>`);
+      if (dm.mmproj) pills.push(`<span class="badge badge--ok" title="${esc(dm.mmproj)}">Vision mmproj</span>`);
+      if (dm.draft) pills.push(`<span class="badge badge--info" title="${esc(dm.draft)}">Draft/MTP</span>`);
+      if (dm.loras.length) {
+        pills.push(
+          `<span class="badge badge--info" title="${esc(dm.loras.join(", "))}">${
+            dm.loras.length > 1 ? `LoRA ×${dm.loras.length}` : "LoRA"
+          }</span>`
+        );
+      }
+      if (dm.ple) pills.push(`<span class="badge" title="${esc(dm.ple)}">PLE</span>`);
+      if (dm.pack) pills.push(`<span class="badge" title="${esc(dm.pack)}">Pack</span>`);
 
       const isCurrent = currentPath && m.path && currentPath === m.path && st.state === "ready";
       return `<div class="model-row${isCurrent ? " is-current" : ""}">
@@ -288,21 +350,28 @@ export function createModelManager({
     if (actionBusy) return;
     actionBusy = true;
     renderModelsList();
-    const sib = m.siblings || {};
+    const dm = resolveDiscoveredMeta(m);
     const st = getStatus();
     const baseCfg = st.launch_config || {};
     const payload = {
       model: m.path,
-      pack: sib.pack || "",
-      ple: sib.ple || "",
-      mmproj: sib.mmproj || "",
-      no_mmproj: !sib.mmproj,
-      draft: sib.draft || "",
-      lora: sib.lora || "",
-      max_context: baseCfg.max_context || m.native_ctx || 32768,
+      mmproj: dm.mmproj || null,
+      no_mmproj: !dm.mmproj,
+      max_context: baseCfg.max_context || dm.nativeCtx || 32768,
       kv: baseCfg.kv || "fp16",
-      tp: baseCfg.tp || 1,
+      tp: parseTp(baseCfg.tp),
     };
+    if (dm.pack) payload.pack = dm.pack;
+    if (dm.ple) payload.ple = dm.ple;
+    if (dm.draft) payload.draft = dm.draft;
+    if (dm.loras.length === 1) payload.lora = dm.loras[0];
+    else if (dm.loras.length > 1) payload.lora = dm.loras;
+    if (baseCfg.tp_weights != null && String(baseCfg.tp_weights).trim() !== "") {
+      payload.tp_weights = baseCfg.tp_weights;
+    }
+    if (baseCfg.gpu != null && String(baseCfg.gpu).trim() !== "") {
+      payload.gpu = baseCfg.gpu;
+    }
     try {
       await loadEngine(payload);
       toast("Loading model", m.name || basename(m.path));
@@ -415,8 +484,8 @@ export function createModelManager({
     $("mm-pf-model").value = engine.model || "";
     $("mm-pf-ctx").value = engine.max_context || "";
     $("mm-pf-kv").value = engine.kv || "fp16";
-    $("mm-pf-tp").value = engine.tp || 1;
-    $("mm-pf-spec").value = engine.spec || 0;
+    $("mm-pf-tp").value = String(parseTp(engine.tp));
+    $("mm-pf-spec").value = Number(engine.spec) > 0 ? Math.trunc(Number(engine.spec)) : 0;
     $("mm-pf-mmproj").value = engine.mmproj || "";
     $("mm-pf-sys").value = sysPrompt;
     formBox._extraEngine = engine;
@@ -439,13 +508,14 @@ export function createModelManager({
       return;
     }
     const baseEngine = { ...(formBox._extraEngine || {}) };
+    const specVal = Number($("mm-pf-spec").value);
     const engine = {
       ...baseEngine,
       model: ($("mm-pf-model").value || "").trim(),
       max_context: parseInt($("mm-pf-ctx").value, 10) || baseEngine.max_context || 32768,
       kv: $("mm-pf-kv").value || "fp16",
-      tp: parseInt($("mm-pf-tp").value, 10) || 1,
-      spec: parseInt($("mm-pf-spec").value, 10) || 0,
+      tp: parseTp($("mm-pf-tp").value),
+      spec: specVal > 0 ? Math.trunc(specVal) : null,
       mmproj: ($("mm-pf-mmproj").value || "").trim(),
     };
     const payload = {

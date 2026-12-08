@@ -1216,14 +1216,14 @@ void usage() {
                  "slenderengine --families | --version | --help | --help-env\n"
                  "\n"
                  "  Note: --serve starts the headless stdin/stdout engine worker (READY / GEN protocol).\n"
-                 "        For the browser Web UI & OpenAI/Anthropic HTTP API (default port 8095), run:\n"
-                 "          python3 -m serve.server --engine slenderengine --config <server-config.json> --port 8095\n"
+                 "        For the browser Web UI & OpenAI/Anthropic HTTP API (default port 8080), run:\n"
+                 "          python -m server -m <model.gguf> --port 8080\n"
                  "\n"
                  "Core options:\n"
                  "  --model PATH, -m PATH  GGUF file (shard 1 for split models) or safetensors dir (alias: --native)\n"
                  "  --config FILE.json   flat JSON file of flags without leading '--' (CLI flags override JSON)\n"
                  "  --pack DIR           Qwen4 / Flash-Next pack directory built by tools/iq_pack.py (default pack/full)\n"
-                 "  --serve              run headless stdin/stdout engine worker (for serve/server.py)\n"
+                 "  --serve              run headless stdin/stdout engine worker (for python -m server)\n"
                  "  --tokens LIST        prompt as comma-separated token IDs (or use --bench-pp/--bench-tg or --serve)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
@@ -4049,10 +4049,27 @@ int main(int argc, char** argv) {
                                  tp_n, cands[0].c_str(), cands[1].c_str(), exe_dir.string().c_str());
                     return 2;
                 }
+                auto is_in_list = [](const char* arg, std::initializer_list<const char*> items) -> bool {
+                    for (const char* s : items) {
+                        if (std::strcmp(arg, s) == 0) return true;
+                    }
+                    return false;
+                };
+                auto starts_with = [](const char* arg, const char* prefix) -> bool {
+                    return std::strncmp(arg, prefix, std::strlen(prefix)) == 0;
+                };
                 std::vector<std::string> child_args;
+                std::vector<std::string> stripped_flags;
+                auto record_stripped = [&](const char* flag) {
+                    for (const auto& s : stripped_flags) {
+                        if (s == flag) return;
+                    }
+                    stripped_flags.emplace_back(flag);
+                };
                 child_args.push_back(target.string());
                 for (int i = 1; i < argc; ++i) {
-                    if (std::strcmp(argv[i], "--tp") == 0) {
+                    const char* a = argv[i];
+                    if (std::strcmp(a, "--tp") == 0) {
                         if (i + 1 < argc && argv[i + 1][0] != '\0') {
                             if (std::strcmp(argv[i + 1], "auto") == 0 || std::strcmp(argv[i + 1], "AUTO") == 0) {
                                 ++i;
@@ -4066,11 +4083,138 @@ int main(int argc, char** argv) {
                         }
                         continue;
                     }
-                    if (std::strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) {
-                        ++i;   // CUDA_VISIBLE_DEVICES already set above
+                    if (std::strcmp(a, "--gpu") == 0) {
+                        if (i + 1 < argc) ++i;   // CUDA_VISIBLE_DEVICES already set above
                         continue;
                     }
-                    child_args.emplace_back(argv[i]);
+                    // Exact whitelist accepted by src/split/tools/sfnx.cpp:parse_args()
+                    if (is_in_list(a, {"--serve", "--no-mmproj", "--no-vision"})) {
+                        child_args.emplace_back(a);
+                        continue;
+                    }
+                    if (std::strcmp(a, "--vision") == 0) {
+                        child_args.emplace_back(a);
+                        if (i + 1 < argc && argv[i + 1][0] != '-') {
+                            child_args.emplace_back(argv[++i]);
+                        }
+                        continue;
+                    }
+                    if (std::strcmp(a, "--lora-scaled") == 0) {
+                        child_args.emplace_back(a);
+                        if (i + 1 < argc) child_args.emplace_back(argv[++i]);
+                        if (i + 1 < argc) child_args.emplace_back(argv[++i]);
+                        continue;
+                    }
+                    if (is_in_list(a, {"--native", "--model", "-m", "--ple-gguf", "--mtp",
+                                       "--draft-vocab", "--mtp-draft-vocab", "--kv",
+                                       "--draft", "--draft-model", "--draft-pack", "--draft-conf",
+                                       "--max-context", "--ctx", "-c", "--spec", "--lookup",
+                                       "--conversation-cache-mib", "--batch", "--tp-weights",
+                                       "--lora", "--layer-split", "--rope-scale",
+                                       "--mmproj", "--vision-max-tokens"})) {
+                        child_args.emplace_back(a);
+                        if (i + 1 < argc) child_args.emplace_back(argv[++i]);
+                        continue;
+                    }
+                    // Strip single-GPU-only flags (and their values) not accepted by slenderengine-split-*
+                    record_stripped(a);
+                    if (std::strcmp(a, "--control-vector-layer-range") == 0) {
+                        if (i + 1 < argc) ++i;
+                        if (i + 1 < argc) ++i;
+                        continue;
+                    }
+                    if (is_in_list(a, {"--greedy", "--deterministic", "--verbose", "--kv-ram",
+                                       "--no-ple", "--ple-sync-submit", "--kv-grow", "--no-kv-grow",
+                                       "--shared-kv-pool", "--prompt-logprobs", "--stream-token",
+                                       "--check-logits", "--gr-fp32-activations", "--gr-native-mmvf",
+                                       "--native-bf16", "--native-bf16-extra", "--native-ple-key",
+                                       "--native-moe-combine", "--native-gdn", "--native-flash-attn-short",
+                                       "--native-qsa-indexer", "--native-qsa", "--native-rope",
+                                       "--native-ple-postops", "--native-router", "--cpu-oracle-q8-0",
+                                       "--no-capture", "--no-pool", "--sync-every-layer", "--stage-timing",
+                                       "--graph-only", "--gpu-only-full", "--no-host-worker",
+                                       "--no-ple-prefetch", "--coupled-draft", "--no-coupled-draft",
+                                       "--remote-expert-opt", "--no-split-rows", "--no-prefill-borrow",
+                                       "--vram-elastic", "--trim-stage-weights", "--batch-mtp",
+                                       "--stop-eos", "--ignore-eos", "--spec-split", "--no-spec-split",
+                                       "--split-skip-if-fits", "--session-save-reclaim",
+                                       "--prompt-cache-tail", "--prompt-cache-spread", "--prefill-head-alias",
+                                       "--no-lookup", "--expert-cache-cpu-order", "--expert-cache-per-layer",
+                                       "--no-hit-poke", "--gpu-stages", "--mmap-experts",
+                                       "--resident-cpu-experts", "--resident-experts", "--no-resident-experts",
+                                       "--stats", "--shared-late", "--keep-canonical", "--no-token-graph",
+                                       "--no-fused-gr", "--no-fast-attn", "--no-publish-kernel",
+                                       "--no-fused-gdn", "--no-fast-select", "--slru", "--no-slru",
+                                       "--no-graph", "--no-warmup", "--no-mtp", "--inkling-replay",
+                                       "--inkling-cpu", "--inkling-sparse-kv", "--inkling-no-flash-attn",
+                                       "--sparse-kv", "--fast", "--fast-experts", "--exact",
+                                       "--exact-dense", "--tier", "--no-tier", "--dev-router", "--kv-keys"})) {
+                        continue;
+                    }
+                    if (is_in_list(a, {"--pack", "--tokens", "--tokens-file", "--max-new", "--n",
+                                       "--bench-pp", "--bench-tg", "--rope-scaling", "--rope-freq-base",
+                                       "--rope-freq-scale", "--yarn-orig-ctx", "--yarn-ext-factor",
+                                       "--yarn-attn-factor", "--yarn-beta-fast", "--yarn-beta-slow",
+                                       "--seed", "--top-k", "--top-p", "--temperature",
+                                       "--dump-logits", "--logits-stride", "--dump-residual",
+                                       "--dump-mixed", "--dump-layers", "--dump-halves", "--dump-routing",
+                                       "--ple-io", "--ple-row-cache", "--ple-inflight", "--ple-delay-us",
+                                       "--kv-resident", "--gdn-state", "--shared-kv-pool-mib",
+                                       "--native-head-gguf", "--embd-gguf", "--native-dense-gguf",
+                                       "--pool-workers", "--pool-tasks", "--host-core", "--pool-cores",
+                                       "--aux-cpus", "--pool-affinity", "--expert-cache",
+                                       "--expert-cache-device1", "--expert-cache-device2",
+                                       "--expert-cache-device3", "--expert-cache-remote-placement",
+                                       "--vram-reserve-mib", "--vram-reserve-later-mib",
+                                       "--prefill", "--prefill-pipe", "--vram-segment-mib",
+                                       "--prefill-until", "--dump-final-r", "--slots", "--batch-groups",
+                                       "--spec-oracle", "--spec-corrupt", "--spec-follow",
+                                       "--window-hashes", "--mtp-window", "--pcie-frac", "--pcie-mode",
+                                       "--adapt-every", "--adapt-decay", "--adapt-min-gain",
+                                       "--adapt-async", "--adapt-swaps", "--spec-min-p",
+                                       "--split-device", "--image", "--emb", "--prompt-cache",
+                                       "--conversation-cache-slots", "--conversation-cache-min-free-mib",
+                                       "--conversation-cache-min-tokens", "--conversation-cache-park-gain",
+                                       "--session-min-free-mib", "--memory-limit-mib",
+                                       "--prompt-cache-every", "--prompt-cache-root", "--turn-token",
+                                       "--tail-role-token", "--short-read", "--pipeline-windows",
+                                       "--suffix-draft", "--mtp-max-t", "--lookup-max-t",
+                                       "--lookup-sizes", "--lookup-chain", "--lookup-chain-min",
+                                       "--mtp-hnorm", "--mtp-q4", "--draft-rule", "--draft-mtp-spec",
+                                       "--draft-mtp-min-p", "--draft-tap", "--draft-fallback",
+                                       "--draft-cap", "--control-vector", "--control-vector-scaled",
+                                       "--cvec-mode", "--cvec-dir", "--eos-ids", "--peer-device",
+                                       "--peer-reserve-mib", "--peer-slots", "--peer-adapt-swaps",
+                                       "--peer-prefill-rows", "--expert-profile", "--expert-profile-save",
+                                       "--expert-profile-save-every", "--ssd-stripe",
+                                       "--shared-expert-arena", "--ram-keep-gib", "--resident-budget-gib",
+                                       "--inkling-kv", "--inkling-acc", "--inkling-sparse-topk",
+                                       "--inkling-sparse-kv-fmt", "--inkling-sparse-hot-mib",
+                                       "--inkling-sparse-prefill-threshold", "--expert-vram",
+                                       "--vram-budget", "--expert-slots", "--hybrid-rows",
+                                       "--cpu-threads", "--gpu-exp-layers", "--host-cap",
+                                       "--reserve-mib", "--attn", "--tier-h", "--profile",
+                                       "--vision-budget", "--sparse-topk", "--gpu-layers",
+                                       "--drafter", "--draft-n", "--draft-pmin", "--dspark",
+                                       "--max-cols", "--chunk", "--force", "--dump-full-logits"}) ||
+                        starts_with(a, "--adapt-") || starts_with(a, "--pcie-") ||
+                        starts_with(a, "--shared-kv-pool-")) {
+                        if (i + 1 < argc) ++i;
+                        continue;
+                    }
+                    if (a[0] == '-' && i + 1 < argc && argv[i + 1][0] != '-') {
+                        ++i;
+                    }
+                }
+                if (!stripped_flags.empty()) {
+                    std::string joined;
+                    for (size_t k = 0; k < stripped_flags.size(); ++k) {
+                        if (k > 0) joined += ", ";
+                        joined += stripped_flags[k];
+                    }
+                    std::fprintf(stderr,
+                                 "slenderengine: --tp: stripped single-GPU flags not accepted by split engine: %s\n",
+                                 joined.c_str());
                 }
                 if (want_tp_auto && !has_tp_weights) {
                     child_args.emplace_back("--tp-weights");
@@ -4143,6 +4287,24 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < argc; ++i) {
                     if (i > 0 && (std::strcmp(argv[i], "--verbose") == 0 || std::strcmp(argv[i], "--kv-ram") == 0))
                         continue;
+                    if (i > 0 && std::strcmp(argv[i], "--tp") == 0) {
+                        if (i + 1 < argc && argv[i + 1][0] != '\0') {
+                            if (std::strcmp(argv[i + 1], "auto") == 0 || std::strcmp(argv[i + 1], "AUTO") == 0) {
+                                ++i;
+                            } else {
+                                bool all_dig = true;
+                                for (const char* q = argv[i + 1]; *q; ++q) {
+                                    if (*q < '0' || *q > '9') { all_dig = false; break; }
+                                }
+                                if (all_dig) ++i;
+                            }
+                        }
+                        continue;
+                    }
+                    if (i > 0 && std::strcmp(argv[i], "--tp-weights") == 0) {
+                        if (i + 1 < argc) ++i;
+                        continue;
+                    }
                     if (i > 0 && std::strcmp(argv[i], "-m") == 0) {
                         fwd_storage.emplace_back("--model");
                         continue;

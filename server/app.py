@@ -18,7 +18,7 @@ from starlette.staticfiles import StaticFiles
 from . import api_admin, api_anthropic, api_openai
 from .engine import AsyncEngineSupervisor
 from .media import MediaManager
-from .presets import PresetStore
+from .presets import ENGINE_KEYS, PresetStore
 
 _DEFAULT_WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 _DEFAULT_PRESETS_FILE = Path.home() / ".config" / "slenderengine" / "presets.json"
@@ -139,6 +139,19 @@ def create_app(config: ServerConfig | None = None) -> Starlette:
     return app
 
 
+def _parse_tp(value: str) -> str | int:
+    s = str(value).strip()
+    if s.lower() == "auto":
+        return "auto"
+    try:
+        n = int(s)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid --tp value: {value!r} (expected integer or 'auto')") from exc
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"invalid --tp value: {value!r} (must be >= 1 or 'auto')")
+    return n
+
+
 def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p = argparse.ArgumentParser(prog="python -m server", description="SlenderEngine async HTTP server")
     p.add_argument("--host", default="127.0.0.1")
@@ -163,13 +176,16 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p.add_argument("--spec", type=int, default=None)
     p.add_argument("--spec-min-p", type=float, default=None)
     p.add_argument("--draft", default=None)
+    p.add_argument("--draft-vocab", default=None)
     p.add_argument("--draft-fallback", default=None)
     p.add_argument("--lora", action="append", default=None)
     p.add_argument("--mmproj", default=None)
     p.add_argument("--no-mmproj", action="store_true")
     p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--batch-mtp", action="store_true")
     p.add_argument("--gpu", default=None)
-    p.add_argument("--tp", type=int, default=None)
+    p.add_argument("--tp", type=_parse_tp, default=None)
+    p.add_argument("--tp-weights", default=None)
     p.add_argument("--resident-experts", action="store_true")
     p.add_argument("--ram-keep-gib", type=float, default=None)
     p.add_argument("--expert-cache", default=None)
@@ -178,11 +194,8 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     args = p.parse_args(argv)
 
     eng: dict[str, Any] = {}
-    for k in ("model", "pack", "ple", "ple_io", "max_context", "kv", "kv_resident", "inkling_kv",
-              "mtp", "spec", "spec_min_p", "draft", "draft_fallback", "lora",
-              "mmproj", "no_mmproj", "batch", "gpu", "tp", "resident_experts", "ram_keep_gib",
-              "expert_cache", "expert_profile", "extra_args"):
-        v = getattr(args, k)
+    for k in ENGINE_KEYS:
+        v = getattr(args, k, None)
         if v is not None and v is not False:
             eng[k] = v
 

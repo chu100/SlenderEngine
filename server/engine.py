@@ -257,6 +257,13 @@ class AsyncEngineSupervisor:
                         env = dict(os.environ)
                         env["CUDA_VISIBLE_DEVICES"] = gpu_str
                         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                        if (
+                            not env.get("HIP_VISIBLE_DEVICES")
+                            or os.environ.get("ROCM_PATH")
+                            or os.environ.get("ROCM_HOME")
+                            or os.path.isdir("/opt/rocm")
+                        ):
+                            env["HIP_VISIBLE_DEVICES"] = gpu_str
                         kw["env"] = env
             if sys.platform.startswith("linux"):
                 kw.update(start_new_session=True, preexec_fn=_linux_pdeathsig)

@@ -291,6 +291,28 @@ int main() {
         std::string err;
         check(strata::runtime::load_config(cfg, args, err), "config accepts max-new, eos-ids, stop-eos, ignore-eos");
     }
+    {
+        const std::string cfg = write_temp("strata_tp_cfg.json",
+                                           R"({"tp": "auto", "tp-weights": "0.6,0.4"})");
+        std::vector<std::string> args;
+        std::string err;
+        check(strata::runtime::load_config(cfg, args, err), "config accepts tp and tp-weights");
+        std::string joined;
+        for (const auto& s : args) joined += s + " ";
+        check(joined.find("--tp auto") != std::string::npos, "config expands --tp auto");
+        check(joined.find("--tp-weights 0.6,0.4") != std::string::npos, "config expands --tp-weights");
+    }
+    {
+        const std::string cfg = write_temp("strata_tp_num_cfg.json",
+                                           R"({"tp": 2, "tp-weights": "auto"})");
+        std::vector<std::string> args;
+        std::string err;
+        check(strata::runtime::load_config(cfg, args, err), "config accepts numeric tp and auto tp-weights");
+        std::string joined;
+        for (const auto& s : args) joined += s + " ";
+        check(joined.find("--tp 2") != std::string::npos, "config expands numeric --tp 2");
+        check(joined.find("--tp-weights auto") != std::string::npos, "config expands --tp-weights auto");
+    }
 
     std::fprintf(stderr, "runtime cli: %d checks passed\n", checks);
     return 0;

@@ -151,7 +151,7 @@ inline constexpr EnvSpec kPublicEnvVars[] = {
     {"SLENDER_PF_BF16_SMALL",         "0",      "prefill", true,  "Opt-in gfx11 WMMA path for narrow BF16 prefill GEMMs (N<=512, K>=64; e.g. Strix Halo Qwen4)"},
     {"SLENDER_COALESCE_PREFILL",      "4",      "prefill", false, "Max concurrent text prompts coalesced via BCO/BCOK in one prefill pass when batch_slots > 1 (0/1 disables)"},
     {"SLENDER_NUMA_STAGE_ORDER",      "1",      "split",   false, "Order multi-GPU layer-split stages contiguously by NUMA socket to cap UPI crossings at 1 (0 opts out)"},
-    {"SLENDER_HIER_NUMA",             "1",      "split",   false, "3-card NUMA-aware socket-local hierarchical all-reduce in strata-split when 2 cards share a socket (0 opts out)"},
+    {"SLENDER_HIER_NUMA",             "1",      "split",   false, "3-card NUMA-aware socket-local hierarchical all-reduce in slenderengine-split when 2 cards share a socket (0 opts out)"},
     {"SLENDER_AUTO_RESIDENT_EXPERTS", "1",      "memory",  false, "Auto-enable --resident-experts (RAM complement mode) when full expert arena crowds host RAM or WDDM pin limit (0 opts out)"},
     {"SLENDER_OWNED_PRICE",           "exact",  "memory",  false, "Price owned prefill buffers by exact bytes_needed_owned (+64 MiB margin) instead of legacy heuristic (0/legacy reverts)"},
     {"SLENDER_PIN_BY_NEED",           "auto",   "memory",  false, "Prioritize pinning non-GPU-resident experts first in RAM arena (auto on WDDM when arena > RAM/2 with profile; 0 opts out)"},
@@ -164,21 +164,32 @@ inline constexpr EnvSpec kPublicEnvVars[] = {
     {"SLENDER_ADAPT_FETCH",           "auto",   "decode",  false, "Direct PCIe-share VRAM slot admission for hot misses (0 disables, 1/2 selects mode)"},
     {"SLENDER_ADAPT_OVERLAP",         "0",      "decode",  false, "Overlap blocking adaptive tier H2D swaps with the following decode window (single-GPU arena)"},
     {"SLENDER_EXPERT_LOOKAHEAD",      "0",      "decode",  false, "L->L+1 lookahead expert pre-copy on CUDA (0=off, 1=post-MoE pre-attn, 2=post-attn)"},
-    {"SLENDER_RING_X4",               "1",      "split",   false, "4-way ring-allreduce vectorization in multi-GPU strata-split (0 opts out)"},
-    {"SLENDER_TP4_HIER_AR",           "auto",   "split",   false, "4-card PIX-first hierarchical all-reduce in strata-split (0=flat, 1=2-phase -50% PXB, 2=3-phase -75% PXB, auto)"},
-    {"SLENDER_HEAD_SCREEN",           "1",      "split",   false, "2-bit proxy Q8S LM-head screener for T<=8 in Qwen4 strata-split (0 opts out)"},
-    {"SLENDER_DF2_SHARD_HEAD",        "1",      "split",   false, "Share sharded Q8S 2-bit screen + weights across GPUs for full-vocab DFlash2 in Qwen4 strata-split (0 opts out)"},
-    {"SLENDER_QSA_HSHARD",            "1",      "split",   false, "Head-sharded QSA attention across GPUs in strata-split (0 opts out)"},
-    {"SLENDER_DOWN_Q41",              "1",      "split",   true,  "Pack Q4_K down-proj weights as Q4_1 in strata-split (-16.7% VRAM vs Q5_1; 0 falls back to Q5_1)"},
+    {"SLENDER_EXPERT_LOOKAHEAD_CAP",  "4",      "decode",  false, "Maximum predicted L+1 experts pre-copied per step when SLENDER_EXPERT_LOOKAHEAD is enabled (1..8)"},
+    {"SLENDER_EXPERT_LOOKAHEAD_MIN_VOTES", "1", "decode",  false, "Minimum co-activation votes required for an L->L+1 lookahead expert pre-copy candidate"},
+    {"SLENDER_EXPERT_LOOKAHEAD_STATS","0",      "diag",    false, "Print L->L+1 expert lookahead hit/prefetch statistics on decode completion (1 enables)"},
+    {"SLENDER_LM_GPU_ROUTE",          "1",      "prefill", false, "GPU-side deterministic layer-major prefill routing and float4 direct scatter-add on CUDA (0 opts out)"},
+    {"SLENDER_LM_ISSUER",             "1",      "prefill", false, "Cross-layer background expert issuer with group-level event coalescing in layer-major prefill (0 opts out)"},
+    {"SLENDER_SM70_TABLE",            "auto",   "decode",  false, "Volta (sm_70) lookup-table decode kernels (auto ON on Volta V100 per device; 0 disables)"},
+    {"SLENDER_LOW_VRAM_PROFILE",      "auto",   "memory",  false, "Automatic low-VRAM profile for <=4.5 GiB total or <=3.0 GiB free VRAM GPUs (0 opts out)"},
+    {"SLENDER_PCIE_OVERLAP",          "1",      "decode",  false, "Overlap narrow-grid UVA PCIe expert staging on a side CUDA stream with VRAM-resident hits (0 opts out)"},
+    {"SLENDER_ZERO_DOORBELL",         "auto",   "decode",  false, "Zero-doorbell device-paged GPU routing for VRAM hits and UVA PCIe misses (auto when pcie_frac>=0.85 and T<=4; 0/1 overrides)"},
+    {"SLENDER_CACHE_RECENCY_FRAC",    "0.0",    "memory",  false, "Segmented SLRU recency tail fraction of VRAM expert cache in [0.0, 0.30] (e.g. 0.10; 0.0 disables)"},
+    {"SLENDER_GPU_HIT_PLAN",          "0",      "decode",  false, "GPU-side partial-hit planner launching VRAM-resident experts directly from d_res without waiting for host plan (1 enables)"},
+    {"SLENDER_RING_X4",               "1",      "split",   false, "4-way ring-allreduce vectorization in multi-GPU slenderengine-split (0 opts out)"},
+    {"SLENDER_TP4_HIER_AR",           "auto",   "split",   false, "4-card PIX-first hierarchical all-reduce in slenderengine-split (0=flat, 1=2-phase -50% PXB, 2=3-phase -75% PXB, auto)"},
+    {"SLENDER_HEAD_SCREEN",           "1",      "split",   false, "2-bit proxy Q8S LM-head screener for T<=8 in Qwen4 slenderengine-split (0 opts out)"},
+    {"SLENDER_DF2_SHARD_HEAD",        "1",      "split",   false, "Share sharded Q8S 2-bit screen + weights across GPUs for full-vocab DFlash2 in Qwen4 slenderengine-split (0 opts out)"},
+    {"SLENDER_QSA_HSHARD",            "1",      "split",   false, "Head-sharded QSA attention across GPUs in slenderengine-split (0 opts out)"},
+    {"SLENDER_DOWN_Q41",              "1",      "split",   true,  "Pack Q4_K down-proj weights as Q4_1 in slenderengine-split (-16.7% VRAM vs Q5_1; 0 falls back to Q5_1)"},
     {"SLENDER_TP_WEIGHTS",            "auto",   "split",   false, "Per-card tensor-parallel weight ratios for mismatched GPUs (auto or w0,w1,...)"},
 };
 
 inline void print_public_env_vars(std::FILE* out = stdout) {
     std::fprintf(out, "SlenderEngine canonical environment variables (legacy STRATA_* aliases also accepted):\n\n");
-    std::fprintf(out, "  %-30s  %-7s  %-8s  %-6s  %s\n", "VARIABLE", "DEFAULT", "SCOPE", "MODE", "DESCRIPTION");
-    std::fprintf(out, "  %-30s  %-7s  %-8s  %-6s  %s\n", "------------------------------", "-------", "--------", "------", "-----------");
+    std::fprintf(out, "  %-34s  %-7s  %-8s  %-6s  %s\n", "VARIABLE", "DEFAULT", "SCOPE", "MODE", "DESCRIPTION");
+    std::fprintf(out, "  %-34s  %-7s  %-8s  %-6s  %s\n", "----------------------------------", "-------", "--------", "------", "-----------");
     for (const EnvSpec& e : kPublicEnvVars) {
-        std::fprintf(out, "  %-30s  %-7s  %-8s  %-6s  %s\n",
+        std::fprintf(out, "  %-34s  %-7s  %-8s  %-6s  %s\n",
                      e.name, e.default_val, e.scope, e.lossy ? "approx" : "exact", e.desc);
     }
 }

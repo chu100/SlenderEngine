@@ -9,21 +9,29 @@ const ENGINE_KEYS = [
   "model",
   "pack",
   "ple",
+  "ple_io",
   "mmproj",
   "no_mmproj",
+  "mtp",
   "draft",
   "draft_vocab",
+  "draft_fallback",
   "spec",
+  "spec_min_p",
   "lora",
   "max_context",
   "kv",
   "kv_resident",
+  "inkling_kv",
   "batch",
   "batch_mtp",
   "resident_experts",
+  "ram_keep_gib",
   "expert_cache",
+  "expert_profile",
   "gpu",
   "tp",
+  "tp_weights",
   "extra_args",
 ];
 
@@ -31,12 +39,37 @@ function normStr(v) {
   return v == null ? "" : String(v).trim();
 }
 function normNum(v, fallback = "") {
-  if (v === "" || v == null) return fallback;
+  if (v === "" || v == null || typeof v === "boolean") return fallback;
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
 }
 function normBool(v) {
   return !!v;
+}
+function normTp(v) {
+  if (typeof v === "string" && v.trim().toLowerCase() === "auto") return "auto";
+  if (v === "" || v == null || typeof v === "boolean") return 1;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : 1;
+}
+function normLora(v) {
+  if (Array.isArray(v)) {
+    return v.map((x) => normStr(x)).filter(Boolean).join(", ");
+  }
+  return normStr(v);
+}
+function parseLoraPayload(v) {
+  const items = String(v || "")
+    .split(/[,\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (items.length === 0) return null;
+  if (items.length === 1) return items[0];
+  return items;
+}
+function normDraftFallback(v) {
+  if (typeof v === "boolean") return v ? "mtp" : "none";
+  return normStr(v);
 }
 
 function normalizeEngineConfig(raw = {}) {
@@ -44,21 +77,29 @@ function normalizeEngineConfig(raw = {}) {
     model: normStr(raw.model),
     pack: normStr(raw.pack),
     ple: normStr(raw.ple),
+    ple_io: normStr(raw.ple_io),
     mmproj: normStr(raw.mmproj),
     no_mmproj: normBool(raw.no_mmproj),
+    mtp: normStr(raw.mtp),
     draft: normStr(raw.draft),
     draft_vocab: normStr(raw.draft_vocab),
+    draft_fallback: normDraftFallback(raw.draft_fallback),
     spec: normNum(raw.spec, 0),
-    lora: normStr(raw.lora),
+    spec_min_p: normNum(raw.spec_min_p, ""),
+    lora: normLora(raw.lora),
     max_context: normNum(raw.max_context, 32768),
     kv: normStr(raw.kv) || "fp16",
-    kv_resident: normBool(raw.kv_resident),
+    kv_resident: normNum(raw.kv_resident, ""),
+    inkling_kv: normStr(raw.inkling_kv),
     batch: normNum(raw.batch, 1),
     batch_mtp: normBool(raw.batch_mtp),
-    resident_experts: normNum(raw.resident_experts, ""),
-    expert_cache: normNum(raw.expert_cache, ""),
+    resident_experts: normBool(raw.resident_experts),
+    ram_keep_gib: normNum(raw.ram_keep_gib, ""),
+    expert_cache: normStr(raw.expert_cache),
+    expert_profile: normStr(raw.expert_profile),
     gpu: normStr(raw.gpu),
-    tp: normNum(raw.tp, 1),
+    tp: normTp(raw.tp),
+    tp_weights: normStr(raw.tp_weights),
     extra_args: Array.isArray(raw.extra_args) ? raw.extra_args.join(" ") : normStr(raw.extra_args),
   };
 }
@@ -163,7 +204,8 @@ export function createSettingsDrawer({
   // ---------------------------------------------------------------- Tab 2: Engine & Hardware (Restart required)
   function syncEngineFromStatus(st, force = false) {
     const nextBase = normalizeEngineConfig(st.launch_config || {});
-    if (!nextBase.max_context && st.max_context) nextBase.max_context = st.max_context;
+    const stMaxCtx = (st.context && st.context.max) || st.max_context;
+    if (!nextBase.max_context && stMaxCtx) nextBase.max_context = stMaxCtx;
     serverEngineBaseline = nextBase;
     if (force || !engineDirty) {
       engineDraft = { ...serverEngineBaseline };
@@ -178,25 +220,33 @@ export function createSettingsDrawer({
     $("e-model").value = e.model;
     $("e-pack").value = e.pack;
     $("e-ple").value = e.ple;
+    $("e-ple-io").value = e.ple_io;
     $("e-mmproj").value = e.mmproj;
     setSwitch("e-no-mmproj", e.no_mmproj);
     $("e-mmproj").disabled = !!e.no_mmproj;
+    $("e-mtp").value = e.mtp;
     $("e-draft").value = e.draft;
     $("e-draft-vocab").value = e.draft_vocab;
+    $("e-draft-fallback").value = e.draft_fallback;
     $("e-spec").value = e.spec;
-    $("o-spec").textContent = e.spec > 0 ? String(e.spec) : "Off";
+    $("o-spec").textContent = e.spec > 0 ? String(e.spec) : "Auto";
+    $("e-spec-min-p").value = e.spec_min_p;
     $("e-lora").value = e.lora;
     $("e-ctx").value = e.max_context;
     markChoice("e-ctx-presets", e.max_context);
     markChoice("e-kv", e.kv);
-    setSwitch("e-kv-resident", e.kv_resident);
+    $("e-kv-resident").value = e.kv_resident;
+    $("e-inkling-kv").value = e.inkling_kv;
     $("e-batch").value = e.batch;
     $("o-batch").textContent = String(e.batch);
     setSwitch("e-batch-mtp", e.batch_mtp);
-    $("e-res-exp").value = e.resident_experts;
+    setSwitch("e-res-exp", e.resident_experts);
+    $("e-ram-keep-gib").value = e.ram_keep_gib;
     $("e-exp-cache").value = e.expert_cache;
+    $("e-expert-profile").value = e.expert_profile;
     $("e-gpu").value = e.gpu;
     markChoice("e-tp", e.tp);
+    $("e-tp-weights").value = e.tp_weights;
     $("e-extra").value = e.extra_args;
     updateDirtyBar();
   }
@@ -206,21 +256,29 @@ export function createSettingsDrawer({
       model: $("e-model").value,
       pack: $("e-pack").value,
       ple: $("e-ple").value,
+      ple_io: $("e-ple-io").value,
       mmproj: $("e-mmproj").value,
       no_mmproj: $("e-no-mmproj").getAttribute("aria-checked") === "true",
+      mtp: $("e-mtp").value,
       draft: $("e-draft").value,
       draft_vocab: $("e-draft-vocab").value,
+      draft_fallback: $("e-draft-fallback").value,
       spec: $("e-spec").value,
+      spec_min_p: $("e-spec-min-p").value,
       lora: $("e-lora").value,
       max_context: $("e-ctx").value,
       kv: engineDraft.kv,
-      kv_resident: $("e-kv-resident").getAttribute("aria-checked") === "true",
+      kv_resident: $("e-kv-resident").value,
+      inkling_kv: $("e-inkling-kv").value,
       batch: $("e-batch").value,
       batch_mtp: $("e-batch-mtp").getAttribute("aria-checked") === "true",
-      resident_experts: $("e-res-exp").value,
+      resident_experts: $("e-res-exp").getAttribute("aria-checked") === "true",
+      ram_keep_gib: $("e-ram-keep-gib").value,
       expert_cache: $("e-exp-cache").value,
+      expert_profile: $("e-expert-profile").value,
       gpu: $("e-gpu").value,
       tp: engineDraft.tp,
+      tp_weights: $("e-tp-weights").value,
       extra_args: $("e-extra").value,
     });
     computeDirty();
@@ -245,25 +303,39 @@ export function createSettingsDrawer({
     if (applyingEngine) return;
     applyingEngine = true;
     updateDirtyBar();
+    const specVal = Number(engineDraft.spec);
     const payload = {
       model: engineDraft.model,
       pack: engineDraft.pack || null,
       ple: engineDraft.ple || null,
+      ple_io: engineDraft.ple_io || null,
       mmproj: engineDraft.no_mmproj ? null : engineDraft.mmproj || null,
       no_mmproj: !!engineDraft.no_mmproj,
+      mtp: engineDraft.mtp || null,
       draft: engineDraft.draft || null,
       draft_vocab: engineDraft.draft_vocab || null,
-      spec: Number(engineDraft.spec) || 0,
-      lora: engineDraft.lora || null,
+      draft_fallback: engineDraft.draft_fallback || null,
+      spec: specVal > 0 ? Math.trunc(specVal) : null,
+      spec_min_p: engineDraft.spec_min_p === "" ? null : Number(engineDraft.spec_min_p),
+      lora: parseLoraPayload(engineDraft.lora),
       max_context: Number(engineDraft.max_context) || 32768,
       kv: engineDraft.kv || "fp16",
-      kv_resident: !!engineDraft.kv_resident,
+      kv_resident: engineDraft.kv_resident === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.kv_resident))),
+      inkling_kv: engineDraft.inkling_kv || null,
       batch: Number(engineDraft.batch) || 1,
       batch_mtp: !!engineDraft.batch_mtp,
-      resident_experts: engineDraft.resident_experts === "" ? null : Number(engineDraft.resident_experts),
-      expert_cache: engineDraft.expert_cache === "" ? null : Number(engineDraft.expert_cache),
+      resident_experts: !!engineDraft.resident_experts,
+      ram_keep_gib: engineDraft.ram_keep_gib === "" ? null : Number(engineDraft.ram_keep_gib),
+      expert_cache:
+        engineDraft.expert_cache === ""
+          ? null
+          : /^\d+$/.test(engineDraft.expert_cache)
+          ? Number(engineDraft.expert_cache)
+          : engineDraft.expert_cache,
+      expert_profile: engineDraft.expert_profile || null,
       gpu: engineDraft.gpu || null,
-      tp: Number(engineDraft.tp) || 1,
+      tp: normTp(engineDraft.tp),
+      tp_weights: engineDraft.tp_weights || null,
       extra_args: engineDraft.extra_args ? engineDraft.extra_args.split(/\s+/).filter(Boolean) : [],
     };
     try {
@@ -297,12 +369,37 @@ export function createSettingsDrawer({
     $("s-key").value = getApiKey();
 
     const st = getStatus();
+    const ctxMax = (st.context && st.context.max) || st.max_context || 0;
+    const ctxNative = (st.context && st.context.native) || 0;
+    const ctxText = ctxMax
+      ? ctxNative && ctxNative !== ctxMax
+        ? `${fmt(ctxMax)} tokens (native ${fmt(ctxNative)})`
+        : `${fmt(ctxMax)} tokens`
+      : "–";
+    const vis =
+      st.vision && typeof st.vision === "object"
+        ? st.vision
+        : {
+            enabled: !!(st.images || (st.capabilities && st.capabilities.vision)),
+            available: !!(st.images || (st.capabilities && st.capabilities.vision)),
+            inproc: !!st.vision_inproc,
+            error: null,
+          };
+    const visionText = vis.error
+      ? `Error: ${vis.error}`
+      : vis.available
+      ? vis.inproc
+        ? "In-process"
+        : "Enabled"
+      : vis.enabled
+      ? "Unavailable"
+      : "Disabled";
     const facts = [
       ["Model", st.model || "–"],
       ["State", st.state || (st.loaded ? "ready" : "unloaded")],
       ["Architecture", [st.arch, st.quant].filter(Boolean).join(" · ") || "–"],
-      ["Context", st.max_context ? `${fmt(st.max_context)} tokens` : "–"],
-      ["Vision", st.images || (st.capabilities && st.capabilities.vision) ? (st.vision_inproc ? "In-process" : "Enabled") : "Disabled"],
+      ["Context", ctxText],
+      ["Vision", visionText],
       ["Batch slots", st.batch_slots ? String(st.batch_slots) : "1"],
       ["Chats stored", `${getChatsCount()} (local IndexedDB)`],
     ];
@@ -395,15 +492,36 @@ export function createSettingsDrawer({
   $("s-save-preset-btn").onclick = () => onSaveIntoPreset();
 
   // Engine tab bindings
-  for (const id of ["e-model", "e-pack", "e-ple", "e-mmproj", "e-draft", "e-draft-vocab", "e-lora", "e-ctx", "e-res-exp", "e-exp-cache", "e-gpu", "e-extra"]) {
+  for (const id of [
+    "e-model",
+    "e-pack",
+    "e-ple",
+    "e-mmproj",
+    "e-mtp",
+    "e-draft",
+    "e-draft-vocab",
+    "e-spec-min-p",
+    "e-lora",
+    "e-ctx",
+    "e-kv-resident",
+    "e-ram-keep-gib",
+    "e-exp-cache",
+    "e-expert-profile",
+    "e-gpu",
+    "e-tp-weights",
+    "e-extra",
+  ]) {
     $(id).oninput = () => {
       if (id === "e-ctx") markChoice("e-ctx-presets", $("e-ctx").value);
       readEngineForm();
     };
   }
+  for (const id of ["e-ple-io", "e-inkling-kv", "e-draft-fallback"]) {
+    $(id).onchange = () => readEngineForm();
+  }
   $("e-spec").oninput = () => {
     const v = +$("e-spec").value;
-    $("o-spec").textContent = v > 0 ? String(v) : "Off";
+    $("o-spec").textContent = v > 0 ? String(v) : "Auto";
     readEngineForm();
   };
   $("e-batch").oninput = () => {
@@ -412,8 +530,8 @@ export function createSettingsDrawer({
   };
   for (const [id, after] of [
     ["e-no-mmproj", (on) => { $("e-mmproj").disabled = on; }],
-    ["e-kv-resident", null],
     ["e-batch-mtp", null],
+    ["e-res-exp", null],
   ]) {
     $(id).onclick = () => {
       const next = $(id).getAttribute("aria-checked") !== "true";
@@ -439,7 +557,7 @@ export function createSettingsDrawer({
   $("e-tp").addEventListener("click", (e) => {
     const b = e.target.closest("[data-v]");
     if (!b) return;
-    engineDraft.tp = +b.dataset.v;
+    engineDraft.tp = normTp(b.dataset.v);
     markChoice("e-tp", b.dataset.v);
     computeDirty();
   });

@@ -271,10 +271,12 @@
             <div class="field-grid-4">
               <label class="field"><span class="field__label">Context</span><input type="number" id="mm-pf-ctx" min="1024" step="1024" placeholder="32768"></label>
               <label class="field"><span class="field__label">KV cache</span>
-                <select id="mm-pf-kv"><option value="fp16">fp16</option><option value="int8">int8</option><option value="q8_0">q8_0</option></select>
+                <select id="mm-pf-kv"><option value="fp16">fp16</option><option value="int8">int8</option><option value="q8_0">q8_0</option><option value="q4_0">q4_0</option><option value="k8v4">k8v4</option></select>
               </label>
-              <label class="field"><span class="field__label">TP</span><input type="number" id="mm-pf-tp" min="1" max="8" value="1"></label>
-              <label class="field"><span class="field__label">Spec tokens</span><input type="number" id="mm-pf-spec" min="0" max="8" value="0"></label>
+              <label class="field"><span class="field__label">TP</span>
+                <select id="mm-pf-tp"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="auto">auto</option></select>
+              </label>
+              <label class="field"><span class="field__label">Spec tokens</span><input type="number" id="mm-pf-spec" min="0" max="8" value="0" placeholder="0 = Auto"></label>
             </div>
             <label class="field"><span class="field__label">Vision mmproj (optional)</span><input type="text" id="mm-pf-mmproj" placeholder="/path/to/mmproj.gguf"></label>
             <label class="field"><span class="field__label">System prompt</span><textarea id="mm-pf-sys" rows="3" placeholder="Optional system prompt for this preset"></textarea></label>
@@ -402,7 +404,17 @@
           <label class="field"><span class="field__label">Pack directory (<code>--pack</code>)</span><input type="text" id="e-pack" placeholder="Optional"></label>
           <label class="field"><span class="field__label">PLE GGUF (<code>--ple</code>)</span><input type="text" id="e-ple" placeholder="Optional"></label>
         </div>
-        <label class="field"><span class="field__label">LoRA adapter (<code>path:scale</code>)</span><input type="text" id="e-lora" placeholder="Optional, e.g. /path/lora.gguf:1.0"></label>
+        <div class="field-pair">
+          <label class="field"><span class="field__label">PLE I/O mode (<code>--ple-io</code>)</span>
+            <select id="e-ple-io">
+              <option value="">Auto (default)</option>
+              <option value="direct">direct</option>
+              <option value="mmap">mmap</option>
+              <option value="ram">ram</option>
+            </select>
+          </label>
+          <label class="field"><span class="field__label">LoRA adapter(s) (<code>path:scale</code>)</span><input type="text" id="e-lora" placeholder="Optional, comma-separated"></label>
+        </div>
       </div>
 
       <div class="eng-group">
@@ -430,26 +442,51 @@
         </div>
         <div class="field">
           <span class="field__label">KV cache dtype (<code>--kv</code>)</span>
-          <div class="seg" id="e-kv" role="radiogroup" aria-label="KV cache dtype">
+          <div class="seg seg--wrap" id="e-kv" role="radiogroup" aria-label="KV cache dtype">
             <button type="button" role="radio" data-v="fp16">fp16</button>
             <button type="button" role="radio" data-v="int8">int8</button>
             <button type="button" role="radio" data-v="q8_0">q8_0</button>
+            <button type="button" role="radio" data-v="q4_0">q4_0</button>
+            <button type="button" role="radio" data-v="k8v4">k8v4</button>
           </div>
         </div>
-        <div class="row-toggle">
-          <span><b>Pin KV cache in VRAM (<code>--kv-resident</code>)</b><small>Keep KV cache resident on GPU across requests.</small></span>
-          <button type="button" class="switch" id="e-kv-resident" role="switch" aria-checked="false" aria-label="KV resident"></button>
+        <div class="field-pair">
+          <label class="field">
+            <span class="field__label">Resident KV tokens (<code>--kv-resident</code>)</span>
+            <input type="number" id="e-kv-resident" min="0" step="1024" placeholder="Auto (0 = all VRAM)">
+            <span class="field__note">Tokens kept resident in VRAM; 0 pins all KV in VRAM, empty uses engine auto.</span>
+          </label>
+          <label class="field">
+            <span class="field__label">Inkling KV dtype (<code>--inkling-kv</code>)</span>
+            <select id="e-inkling-kv">
+              <option value="">Default</option>
+              <option value="q8_0">q8_0</option>
+              <option value="q4_0">q4_0</option>
+              <option value="f32">f32</option>
+            </select>
+          </label>
         </div>
       </div>
 
       <div class="eng-group">
         <h4>Speculative Decoding &amp; Batching</h4>
+        <label class="field"><span class="field__label">MTP path or draft count (<code>--mtp</code>)</span><input type="text" id="e-mtp" placeholder="Optional path or integer (e.g. 0..7)"></label>
         <div class="field-pair">
-          <label class="field"><span class="field__label">Draft / MTP model (<code>--draft</code>)</span><input type="text" id="e-draft" placeholder="Optional path"></label>
+          <label class="field"><span class="field__label">Draft model (<code>--draft</code>)</span><input type="text" id="e-draft" placeholder="Optional path or dflash2"></label>
           <label class="field"><span class="field__label">Draft vocab (<code>--draft-vocab</code>)</span><input type="text" id="e-draft-vocab" placeholder="Optional path"></label>
         </div>
+        <div class="field-pair">
+          <label class="field"><span class="field__label">Spec min-p (<code>--spec-min-p</code>)</span><input type="number" id="e-spec-min-p" min="0" max="1" step="0.01" placeholder="Default"></label>
+          <label class="field"><span class="field__label">Draft fallback (<code>--draft-fallback</code>)</span>
+            <select id="e-draft-fallback">
+              <option value="">Default</option>
+              <option value="none">none</option>
+              <option value="mtp">mtp</option>
+            </select>
+          </label>
+        </div>
         <label class="field field--slider">
-          <span class="field__label">Speculative depth (<code>--spec</code>) <output id="o-spec">Off</output></span>
+          <span class="field__label">Speculative depth (<code>--spec</code>) <output id="o-spec">Auto</output></span>
           <input type="range" id="e-spec" min="0" max="8" step="1" value="0">
         </label>
         <label class="field field--slider">
@@ -466,18 +503,28 @@
         <h4>GPU, MoE &amp; Advanced</h4>
         <div class="field">
           <span class="field__label">Tensor Parallelism (<code>--tp</code>)</span>
-          <div class="seg" id="e-tp" role="radiogroup" aria-label="Tensor parallelism">
+          <div class="seg seg--wrap" id="e-tp" role="radiogroup" aria-label="Tensor parallelism">
             <button type="button" role="radio" data-v="1">TP 1</button>
             <button type="button" role="radio" data-v="2">TP 2</button>
+            <button type="button" role="radio" data-v="3">TP 3</button>
             <button type="button" role="radio" data-v="4">TP 4</button>
+            <button type="button" role="radio" data-v="auto">Auto</button>
           </div>
         </div>
         <div class="field-pair">
+          <label class="field"><span class="field__label">TP weights (<code>--tp-weights</code>)</span><input type="text" id="e-tp-weights" placeholder="e.g. auto or 56,44"></label>
           <label class="field"><span class="field__label">GPU device(s) (<code>--gpu</code>)</span><input type="text" id="e-gpu" placeholder="e.g. 0 or 0,1"></label>
-          <label class="field"><span class="field__label">Resident experts</span><input type="number" id="e-res-exp" min="0" placeholder="Auto"></label>
+        </div>
+        <div class="row-toggle">
+          <span><b>Resident experts (<code>--resident-experts</code>)</b><small>Keep MoE experts resident in VRAM instead of streaming.</small></span>
+          <button type="button" class="switch" id="e-res-exp" role="switch" aria-checked="false" aria-label="Resident experts"></button>
         </div>
         <div class="field-pair">
-          <label class="field"><span class="field__label">Expert cache</span><input type="number" id="e-exp-cache" min="0" placeholder="Auto"></label>
+          <label class="field"><span class="field__label">Expert cache (<code>--expert-cache</code>)</span><input type="text" id="e-exp-cache" placeholder="auto or slot count"></label>
+          <label class="field"><span class="field__label">RAM reserve GiB (<code>--ram-keep-gib</code>)</span><input type="number" id="e-ram-keep-gib" min="0" step="0.5" placeholder="Default"></label>
+        </div>
+        <div class="field-pair">
+          <label class="field"><span class="field__label">Expert profile (<code>--expert-profile</code>)</span><input type="text" id="e-expert-profile" placeholder="Optional path"></label>
           <label class="field"><span class="field__label">Extra CLI args</span><input type="text" id="e-extra" placeholder="e.g. --flash-attn"></label>
         </div>
       </div>

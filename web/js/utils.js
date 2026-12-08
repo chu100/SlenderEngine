@@ -130,11 +130,22 @@ export function formatEngineSummary(engine = {}) {
   if (engine.quant) parts.push(engine.quant);
   if (engine.max_context) parts.push(fmtCtx(engine.max_context));
   if (engine.kv) parts.push(`KV ${engine.kv}`);
-  if (engine.tp && Number(engine.tp) > 1) parts.push(`TP${engine.tp}`);
-  else if (engine.tp === 1) parts.push("TP1");
+  const tpWeights =
+    engine.tp_weights != null && String(engine.tp_weights).trim() !== ""
+      ? String(engine.tp_weights).trim()
+      : "";
+  if (typeof engine.tp === "string" && engine.tp.trim().toLowerCase() === "auto") {
+    parts.push(tpWeights ? `TP auto (${tpWeights})` : "TP auto");
+  } else if (engine.tp != null && Number(engine.tp) > 1) {
+    parts.push(tpWeights ? `TP${Number(engine.tp)} (${tpWeights})` : `TP${Number(engine.tp)}`);
+  } else if (Number(engine.tp) === 1) {
+    parts.push("TP1");
+  }
   if (engine.spec && Number(engine.spec) > 0) parts.push(`Spec ${engine.spec}`);
   if (engine.mmproj && !engine.no_mmproj) parts.push("Vision");
-  if (engine.lora) parts.push("LoRA");
+  if (Array.isArray(engine.lora) ? engine.lora.length > 0 : !!engine.lora) {
+    parts.push(Array.isArray(engine.lora) && engine.lora.length > 1 ? `LoRA ×${engine.lora.length}` : "LoRA");
+  }
   if (engine.batch && Number(engine.batch) > 1) parts.push(`B${engine.batch}`);
   return parts.join(" · ");
 }

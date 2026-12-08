@@ -217,6 +217,101 @@ def test_expanded_engine_flags_whitelist_and_parse_args(tmp_path: Path):
     assert meta["quant"] == "NVFP4"
 
 
+def test_kv_resident_bool_guard_and_spec_zero_omitted():
+    # Legacy bool values (False / True) and string bools MUST NEVER emit --kv-resident
+    for bad in (False, True, "false", "True", ""):
+        argv, _ = build_engine_argv({"model": "/m/q.gguf", "kv_resident": bad})
+        assert "--kv-resident" not in argv, f"unexpected --kv-resident for {bad!r}: {argv}"
+
+    # Integer values (including 0 = all VRAM) MUST emit --kv-resident <N>
+    argv_zero, _ = build_engine_argv({"model": "/m/q.gguf", "kv_resident": 0})
+    assert "--kv-resident" in argv_zero
+    assert argv_zero[argv_zero.index("--kv-resident") + 1] == "0"
+
+    argv_pos, _ = build_engine_argv({"model": "/m/q.gguf", "kv_resident": 4096})
+    assert "--kv-resident" in argv_pos
+    assert argv_pos[argv_pos.index("--kv-resident") + 1] == "4096"
+
+    # --spec 0 / None / "" MUST be omitted so engine auto-spec stays enabled
+    for spec_off in (0, "0", None, "", -1, False):
+        argv_se, _ = build_engine_argv({"model": "/m/q.gguf", "spec": spec_off})
+        assert "--spec" not in argv_se, f"unexpected --spec for {spec_off!r}: {argv_se}"
+        argv_sp, _ = build_engine_argv({"model": "/m/q.gguf", "tp": 2, "spec": spec_off})
+        assert "--spec" not in argv_sp, f"unexpected --spec for sfnx {spec_off!r}: {argv_sp}"
+
+    # Positive --spec N MUST be emitted
+    argv_spec, _ = build_engine_argv({"model": "/m/q.gguf", "spec": 4})
+    assert "--spec" in argv_spec and argv_spec[argv_spec.index("--spec") + 1] == "4"
+    argv_spec_sp, _ = build_engine_argv({"model": "/m/q.gguf", "tp": 2, "spec": 3})
+    assert "--spec" in argv_spec_sp and argv_spec_sp[argv_spec_sp.index("--spec") + 1] == "3"
+
+
+def test_parse_args_tp_auto_weights_draft_vocab_batch_mtp():
+    cfg_auto = parse_args([
+        "--model", "/m/q.gguf",
+        "--tp", "auto",
+        "--tp-weights", "56,44",
+        "--draft-vocab", "/m/draft_vocab.bin",
+        "--batch", "4",
+        "--batch-mtp",
+        "--kv-resident", "0",
+    ])
+    eng = cfg_auto.initial_engine
+    assert eng["tp"] == "auto"
+    assert eng["tp_weights"] == "56,44"
+    assert eng["draft_vocab"] == "/m/draft_vocab.bin"
+    assert eng["batch"] == 4
+    assert eng["batch_mtp"] is True
+    assert eng["kv_resident"] == 0
+
+    cfg_tp3 = parse_args(["--model", "/m/q.gguf", "--tp", "3"])
+    assert cfg_tp3.initial_engine["tp"] == 3
+
+    for bad_tp in ("bogus", "0", "-2"):
+        with pytest.raises(SystemExit):
+            parse_args(["--tp", bad_tp])
+
+
+def test_split_tp3_and_mmproj_forwarded_to_sfnx(tmp_path: Path):
+    # tp == 3 resolves slenderengine-split-3 first, then strata-split-3
+    bin_a = tmp_path / "bin_a"
+    bin_a.mkdir()
+    se3 = bin_a / "slenderengine-split-3"
+    se3.write_text("#!/bin/sh\n", encoding="utf-8")
+    se3.chmod(0o755)
+    (bin_a / "slenderengine-split-qwen4-3").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    argv3, backend3 = build_engine_argv(
+        {"model": "/m/q.gguf", "tp": 3, "mmproj": "/m/mmproj.gguf"},
+        bin_dir=bin_a,
+    )
+    assert backend3 == "sfnx"
+    assert argv3[0] == str(se3)
+    assert "--mmproj" in argv3 and argv3[argv3.index("--mmproj") + 1] == "/m/mmproj.gguf"
+
+    bin_b = tmp_path / "bin_b"
+    bin_b.mkdir()
+    st3 = bin_b / "strata-split-3"
+    st3.write_text("#!/bin/sh\n", encoding="utf-8")
+    st3.chmod(0o755)
+    argv3_st, backend3_st = build_engine_argv(
+        {"model": "/m/q.gguf", "tp": 3, "no_mmproj": True, "mmproj": "/m/mmproj.gguf"},
+        bin_dir=bin_b,
+    )
+    assert backend3_st == "sfnx"
+    assert argv3_st[0] == str(st3)
+    assert "--no-mmproj" in argv3_st
+    assert "--mmproj" not in argv3_st
+
+    # tp == 2 and tp == 4 also forward --mmproj / --no-mmproj
+    for tp in (2, 4):
+        argv_vis, b_vis = build_engine_argv({"model": "/m/q.gguf", "tp": tp, "mmproj": "/m/v.gguf"})
+        assert b_vis == "sfnx"
+        assert "--mmproj" in argv_vis and argv_vis[argv_vis.index("--mmproj") + 1] == "/m/v.gguf"
+        argv_novis, _ = build_engine_argv({"model": "/m/q.gguf", "tp": tp, "no_mmproj": True})
+        assert "--no-mmproj" in argv_novis
+
+
 def test_media_exif_rgb_resize_ssrf_and_cleanup(tmp_path: Path):
     # Create 40x20 RGBA image with EXIF Orientation=6 (90 deg CW -> becomes 20x40 after transpose)
     im = Image.new("RGB", (40, 20), (255, 0, 0))

@@ -71,8 +71,10 @@ let status = {
   arch: "",
   quant: "",
   max_context: 0,
+  context: { native: 0, max: 0 },
   images: false,
   vision_inproc: false,
+  vision: { enabled: false, available: false, inproc: false, error: null },
   batch_slots: 1,
   reasoning_efforts: null,
   default_reasoning_effort: "high",
@@ -110,8 +112,27 @@ function persist(c) {
 }
 const projectOf = (c) => (c && c.projectId ? projects.find((p) => p.id === c.projectId) : null);
 
+function getVisionInfo(st = status) {
+  if (st && st.vision && typeof st.vision === "object") {
+    const enabled = !!st.vision.enabled;
+    const error = st.vision.error || null;
+    const available = st.vision.available !== undefined ? !!st.vision.available : enabled && !error;
+    return { enabled, available, inproc: !!st.vision.inproc, error };
+  }
+  const enabled = !!(st && (st.images || (st.capabilities && st.capabilities.vision)));
+  return { enabled, available: enabled, inproc: !!(st && st.vision_inproc), error: null };
+}
+
+function getMaxContext(st = status) {
+  return (st && st.context && st.context.max) || (st && st.max_context) || 0;
+}
+
+function getNativeContext(st = status) {
+  return (st && st.context && st.context.native) || 0;
+}
+
 function isVisionEnabled() {
-  return !!(status.images || (status.capabilities && status.capabilities.vision));
+  return getVisionInfo().available;
 }
 
 // ------------------------------------------------------------------ appearance
@@ -1446,7 +1467,8 @@ function renderDockStats() {
       ? `Last decode: ${fmt(tokS, 1)} tok/s (click to open Analytics)`
       : "Decode speed (click to open Analytics)";
 
-  const max = status.max_context;
+  const max = getMaxContext();
+  const native = getNativeContext();
   const baseUsed = ctxTokens(chat);
   const used = baseUsed + (isBusyHere ? liveGenTokens : 0);
   const pct = max && used ? Math.min(100, (used / max) * 100) : 0;
@@ -1455,16 +1477,19 @@ function renderDockStats() {
   ctxFill.style.strokeDashoffset = String(37.7 * (1 - pct / 100));
   ctxEl.classList.toggle("is-warn", pct >= settings.compactAt - 10 && pct < settings.compactAt);
   ctxEl.classList.toggle("is-full", pct >= settings.compactAt);
+  const nativeNote = native && native !== max ? ` (native ${fmt(native)})` : "";
   ctxEl.title = max
-    ? `Context: ~${fmt(used)} of ${fmt(max)} tokens (${fmt(pct, pct < 10 ? 1 : 0)}%) — click to compact`
+    ? `Context: ~${fmt(used)} of ${fmt(max)} tokens${nativeNote} (${fmt(pct, pct < 10 ? 1 : 0)}%) — click to compact`
     : "Context usage";
 }
 
 function openCtxMenu(anchor) {
   const used = ctxTokens(chat);
-  const max = status.max_context;
+  const max = getMaxContext();
+  const native = getNativeContext();
+  const nativeNote = native && native !== max ? ` (native ${fmt(native)})` : "";
   openMenu(anchor, [
-    { label: max ? `~${fmt(used)} of ${fmt(max)} tokens` : "Context" },
+    { label: max ? `~${fmt(used)} of ${fmt(max)} tokens${nativeNote}` : "Context" },
     {
       text: "Compact now",
       icon: "compress",
@@ -1504,7 +1529,7 @@ function transcript(c, from, to) {
 
 async function compact(c, why) {
   if (busy) return false;
-  const max = status.max_context || 32768;
+  const max = getMaxContext() || 32768;
   const msgs = c.messages;
   const from = c.summary ? c.summary.upTo : 0;
   const users = msgs.map((m, i) => (m.role === "user" && i >= from ? i : -1)).filter((i) => i >= 0);
@@ -1571,7 +1596,7 @@ async function compact(c, why) {
 }
 
 function needsCompaction(c, extraText) {
-  const max = status.max_context;
+  const max = getMaxContext();
   if (!settings.autoCompact || !max || c.messages.length < 2) return false;
   return ctxTokens(c) + estTokens(extraText) + 1024 > (settings.compactAt / 100) * max;
 }
@@ -1959,8 +1984,12 @@ $("stop-btn").onclick = stopGeneration;
 async function addFiles(files) {
   for (const f of files) {
     if (f.type.startsWith("image/")) {
-      if (!isVisionEnabled()) {
-        toast("Vision disabled — select an mmproj in Model Settings to enable images", "", {
+      const vis = getVisionInfo();
+      if (!vis.available) {
+        const msg = vis.error
+          ? `Vision unavailable: ${vis.error}`
+          : "Vision disabled — select an mmproj in Model Settings to enable images";
+        toast(msg, "", {
           kind: "error",
           ms: 7000,
           action: { label: "Engine Settings", run: () => settingsDrawer.open("engine", "e-mmproj") },

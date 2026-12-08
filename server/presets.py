@@ -339,22 +339,40 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
     raw_tp = cfg.get("tp")
     tp_auto = isinstance(raw_tp, str) and raw_tp.strip().lower() == "auto"
     tp = 1 if tp_auto else int(raw_tp or 1)
-    is_split = (not tp_auto) and tp in (2, 4)
+    is_split = (not tp_auto) and tp in (2, 3, 4)
     bdir = Path(bin_dir) if bin_dir else None
-    names = ([f"slenderengine-split-qwen4-{tp}", f"slenderengine-split-{tp}",
-              f"strata-split-qwen4-{tp}", f"strata-split-{tp}"] if is_split
-             else ["slenderengine", "strata", "strata-generate"])
+    if is_split:
+        if tp == 3:
+            names = ["slenderengine-split-3", "strata-split-3",
+                     "slenderengine-split-qwen4-3", "strata-split-qwen4-3"]
+        else:
+            names = [f"slenderengine-split-qwen4-{tp}", f"slenderengine-split-{tp}",
+                     f"strata-split-qwen4-{tp}", f"strata-split-{tp}"]
+    else:
+        names = ["slenderengine", "strata", "strata-generate"]
     argv = [_find_binary(names, bdir), "--serve"]
     if tp_auto:
         argv += ["--tp", "auto"]
     if cfg.get("tp_weights") is not None and str(cfg["tp_weights"]).strip() != "":
         argv += ["--tp-weights", str(cfg["tp_weights"]).strip()]
     for key, flag in (("model", "--model"), ("ple", "--ple-gguf"), ("max_context", "--max-context"),
-                      ("kv", "--kv"), ("mtp", "--mtp"), ("draft", "--draft"), ("spec", "--spec")):
+                      ("kv", "--kv"), ("mtp", "--mtp"), ("draft", "--draft")):
         if cfg.get(key) is not None and str(cfg[key]).strip() != "":
             argv += [flag, str(cfg[key]).strip()]
+    spec_val = cfg.get("spec")
+    if spec_val is not None and not isinstance(spec_val, bool) and str(spec_val).strip() != "":
+        try:
+            spec_n = int(spec_val)
+        except (TypeError, ValueError):
+            spec_n = 0
+        if spec_n > 0:
+            argv += ["--spec", str(spec_n)]
     if cfg.get("draft_vocab"):
         argv += ["--draft-vocab" if is_split else "--mtp-draft-vocab", str(cfg["draft_vocab"])]
+    if cfg.get("no_mmproj"):
+        argv.append("--no-mmproj")
+    elif cfg.get("mmproj"):
+        argv += ["--mmproj", str(cfg["mmproj"])]
     if cfg.get("batch") is not None and int(cfg["batch"]) > 1:
         argv += ["--batch", str(int(cfg["batch"]))]
     if not is_split:
@@ -367,8 +385,12 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
                     pack_val = sib_pack
         if pack_val is not None and str(pack_val).strip() != "":
             argv += ["--pack", str(pack_val)]
-        for key, flag in (("kv_resident", "--kv-resident"),
-                          ("inkling_kv", "--inkling-kv"),
+        kv_res = cfg.get("kv_resident")
+        if kv_res is not None and not isinstance(kv_res, bool):
+            kv_res_s = str(kv_res).strip()
+            if kv_res_s != "" and kv_res_s.lower() not in ("true", "false"):
+                argv += ["--kv-resident", kv_res_s]
+        for key, flag in (("inkling_kv", "--inkling-kv"),
                           ("ple_io", "--ple-io"),
                           ("expert_cache", "--expert-cache"),
                           ("expert_profile", "--expert-profile"),
@@ -383,10 +405,6 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
             argv += ["--draft-fallback", df_val]
         if cfg.get("resident_experts"):
             argv.append("--resident-experts")
-        if cfg.get("no_mmproj"):
-            argv.append("--no-mmproj")
-        elif cfg.get("mmproj"):
-            argv += ["--mmproj", str(cfg["mmproj"])]
         if cfg.get("batch_mtp"):
             argv.append("--batch-mtp")
     loras = cfg.get("lora")
