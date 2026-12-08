@@ -549,6 +549,11 @@
           <label class="field"><span class="field__label">SSD budget GiB (<code>--park-max-gb</code>)</span><input type="number" id="e-park-max-gb" min="0" step="1" placeholder="20"></label>
           <label class="field"><span class="field__label">Min park tokens (<code>--park-min-tokens</code>)</span><input type="number" id="e-park-min-tokens" min="1" step="256" placeholder="2048"></label>
         </div>
+        <label class="field">
+          <span class="field__label">SSD save stride tokens (<code>--park-save-stride</code>)</span>
+          <input type="number" id="e-park-save-stride" min="0" step="1024" placeholder="16384 (0 = evict + shutdown only)">
+          <span class="field__note">Saves on chat switch and clean unload/shutdown; periodic checkpoint every N new tokens (0 disables periodic saves).</span>
+        </label>
         <div class="field-pair">
           <label class="field"><span class="field__label">RAM cache MiB (<code>--conversation-cache-mib</code>)</span><input type="number" id="e-conv-cache-mib" min="0" step="512" placeholder="Engine auto"></label>
           <label class="field"><span class="field__label">RAM cache slots (<code>--conversation-cache-slots</code>)</span><input type="number" id="e-conv-cache-slots" min="0" step="1" placeholder="Default (4)"></label>

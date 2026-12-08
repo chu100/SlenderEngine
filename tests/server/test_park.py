@@ -38,9 +38,9 @@ def _build_test_tokenizer() -> Tokenizer:
 
 
 def test_park_modes_argv_and_cli_and_presets(tmp_path: Path):
-    # All 7 parking/cache keys are in ENGINE_KEYS
+    # All 8 parking/cache keys are in ENGINE_KEYS
     for k in (
-        "park", "park_dir", "park_max_gb", "park_min_tokens",
+        "park", "park_dir", "park_max_gb", "park_min_tokens", "park_save_stride",
         "conversation_cache_mib", "conversation_cache_slots", "prompt_cache",
     ):
         assert k in ENGINE_KEYS
@@ -96,6 +96,7 @@ def test_park_modes_argv_and_cli_and_presets(tmp_path: Path):
         "--park-dir", str(pdir),
         "--park-max-gb", "12.5",
         "--park-min-tokens", "1024",
+        "--park-save-stride", "8192",
         "--conversation-cache-mib", "2048",
         "--conversation-cache-slots", "5",
         "--prompt-cache", "4",
@@ -104,13 +105,23 @@ def test_park_modes_argv_and_cli_and_presets(tmp_path: Path):
     assert cfg.park_dir == str(pdir)
     assert cfg.park_max_gb == 12.5
     assert cfg.park_min_tokens == 1024
+    assert cfg.park_save_stride == 8192
+    assert cfg.initial_engine["park_save_stride"] == 8192
     assert cfg.initial_engine["conversation_cache_mib"] == 2048
     assert cfg.initial_engine["conversation_cache_slots"] == 5
     assert cfg.initial_engine["prompt_cache"] == 4
 
+    # --park-save-stride 0 (evict + shutdown only) is preserved explicitly as 0
+    cfg_zero = parse_args(["-m", "/m/q.gguf", "--park", "ssd", "--park-save-stride", "0"])
+    assert cfg_zero.park_save_stride == 0
+    assert cfg_zero.initial_engine["park_save_stride"] == 0
+
     store = PresetStore(tmp_path / "presets.json")
     saved = store.upsert({"id": "p1", "name": "SSD Park", "engine": cfg.initial_engine})
-    for k in ("park", "park_dir", "park_max_gb", "park_min_tokens", "conversation_cache_mib", "conversation_cache_slots", "prompt_cache"):
+    for k in (
+        "park", "park_dir", "park_max_gb", "park_min_tokens", "park_save_stride",
+        "conversation_cache_mib", "conversation_cache_slots", "prompt_cache",
+    ):
         assert saved["engine"][k] == cfg.initial_engine[k]
 
 
@@ -206,27 +217,32 @@ async def test_engine_ssd_park_switch_and_restart_e2e(tmp_path: Path):
         ],
     )
 
-    # 1. Conv A cold -> 0 cached, saved to SSD
+    # 1. Conv A cold -> 0 cached, stays hot in VRAM with 0 SSD writes (< save_stride)
     st_a1 = await run_gen(eng1, conv_a)
     assert st_a1["cached_tokens"] == 0
+    assert parker1.stats()["saves"] == 0
+    assert parker1.stats()["count"] == 0
+
+    # 2. Conv B cold -> evicting Conv A saves Conv A ONCE to SSD; Conv B stays hot in VRAM
+    st_b1 = await run_gen(eng1, conv_b)
+    assert st_b1["cached_tokens"] == 0
     assert parker1.stats()["saves"] == 1
     assert parker1.stats()["count"] == 1
 
-    # 2. Conv B cold -> 0 cached, saved to SSD (now 2 snapshots)
-    st_b1 = await run_gen(eng1, conv_b)
-    assert st_b1["cached_tokens"] == 0
-    assert parker1.stats()["saves"] == 2
-    assert parker1.stats()["count"] == 2
-
-    # 3. Switch back to Conv A follow-up -> RESTORE from SSD -> >=95% cache hit!
+    # 3. Switch back to Conv A follow-up -> evicts/saves Conv B + RESTORE Conv A -> >=95% cache hit!
     conv_a_turn2 = conv_a + [201, 202, 203, 301, 302, 303, 304, 305]
     st_a2 = await run_gen(eng1, conv_a_turn2)
     hit_ratio_switch = st_a2["cached_tokens"] / len(conv_a_turn2)
     assert hit_ratio_switch >= 0.95, f"expected >=95% hit on switch, got {hit_ratio_switch:.3f}"
+    assert parker1.stats()["saves"] == 2
+    assert parker1.stats()["count"] == 2
     assert parker1.stats()["restores"] == 1
     assert parker1.stats()["hits"] == 1
 
+    # Clean unload persists updated Conv A turn 2 ONCE to SSD (in place, count stays 2)
     await eng1.unload()
+    assert parker1.stats()["saves"] == 3
+    assert parker1.stats()["count"] == 2
     wire1 = log1.read_text(encoding="utf-8")
     assert "SAVE " in wire1 and "RESTORE " in wire1
 
@@ -252,6 +268,186 @@ async def test_engine_ssd_park_switch_and_restart_e2e(tmp_path: Path):
     await eng2.unload()
     wire2 = log2.read_text(encoding="utf-8")
     assert "RESTORE " in wire2
+
+
+@pytest.mark.asyncio
+async def test_ssd_wear_protection_zero_per_turn_writes_and_evict_and_shutdown(tmp_path: Path):
+    pdir = tmp_path / "park_wear"
+    log1 = tmp_path / "wear1.log"
+    cfg_engine = {
+        "model": "/m/qwen4.gguf", "kv": "int8", "park": "ssd",
+        "park_dir": str(pdir), "park_min_tokens": 512, "park_save_stride": 16384,
+    }
+
+    async def run_gen(eng: AsyncEngineSupervisor, prompt: list[int]) -> dict:
+        stats = {}
+        async for ev in eng.generate(prompt, max_tokens=16, eos_ids={2}):
+            if ev.kind == "done":
+                stats = ev.stats
+        return stats
+
+    parker1 = ConversationParker(mode="ssd", park_dir=pdir, max_gb=1.0, min_tokens=512)
+    assert parker1.stats()["save_stride"] == 16384
+    eng1 = AsyncEngineSupervisor(parker=parker1)
+    await eng1.load(
+        cfg_engine,
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve",
+            "--ctx=16384", "--reply-tokens=201,202,203", "--eos-id=2",
+            f"--log-file={log1}",
+        ],
+    )
+
+    # 1. Zero per-turn SSD writes during 5 consecutive turns in the same conversation (< save_stride)
+    conv_a = [10 + (i % 40) for i in range(1200)]
+    for turn in range(5):
+        st = await run_gen(eng1, conv_a)
+        if turn > 0:
+            assert st["cached_tokens"] >= len(conv_a) - 100
+        assert parker1.stats()["saves"] == 0, f"unexpected SSD write on hot turn {turn + 1}"
+        assert parker1.stats()["count"] == 0
+        conv_a = conv_a + [201, 202, 203] + [500 + turn] * 80
+    assert "SAVE " not in log1.read_text(encoding="utf-8")
+
+    # 2. Save-on-evict (chat switch): switching Conv A -> Conv B saves Conv A ONCE
+    conv_b = [70 + (i % 40) for i in range(1200)]
+    st_b = await run_gen(eng1, conv_b)
+    assert st_b["cached_tokens"] == 0
+    assert parker1.stats()["saves"] == 1
+    assert parker1.stats()["count"] == 1
+
+    # Continuing Conv B while hot in VRAM triggers zero additional writes
+    conv_b_turn2 = conv_b + [201, 202, 203] + [600] * 60
+    st_b2 = await run_gen(eng1, conv_b_turn2)
+    assert st_b2["cached_tokens"] >= len(conv_b)
+    assert parker1.stats()["saves"] == 1
+    assert parker1.stats()["count"] == 1
+
+    # Switching back to Conv A evicts/saves Conv B ONCE and restores Conv A cleanly
+    st_a_back = await run_gen(eng1, conv_a)
+    assert st_a_back["cached_tokens"] / len(conv_a) >= 0.90
+    assert parker1.stats()["saves"] == 2
+    assert parker1.stats()["count"] == 2
+    assert parker1.stats()["restores"] == 1
+    await eng1.unload()
+
+    # 3. Save-on-clean-unload / shutdown persists an unsaved active conversation ONCE so a fresh instance restores it
+    pdir_shut = tmp_path / "park_shutdown"
+    cfg_shut = {
+        "model": "/m/qwen4.gguf", "kv": "int8", "park": "ssd",
+        "park_dir": str(pdir_shut), "park_min_tokens": 512, "park_save_stride": 16384,
+    }
+    parker_s1 = ConversationParker(mode="ssd", park_dir=pdir_shut, max_gb=1.0, min_tokens=512)
+    eng_s1 = AsyncEngineSupervisor(parker=parker_s1)
+    await eng_s1.load(
+        cfg_shut,
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve",
+            "--ctx=8192", "--reply-tokens=201,202,203", "--eos-id=2",
+        ],
+    )
+    conv_c = [30 + (i % 40) for i in range(1200)]
+    await run_gen(eng_s1, conv_c)
+    conv_c_turn2 = conv_c + [201, 202, 203, 701, 702, 703]
+    await run_gen(eng_s1, conv_c_turn2)
+    assert parker_s1.stats()["saves"] == 0
+    assert parker_s1.stats()["count"] == 0
+
+    await eng_s1.shutdown()
+    assert parker_s1.stats()["saves"] == 1
+    assert parker_s1.stats()["count"] == 1
+
+    parker_s2 = ConversationParker(mode="ssd", park_dir=pdir_shut, max_gb=1.0, min_tokens=512)
+    assert parker_s2.stats()["count"] == 1
+    eng_s2 = AsyncEngineSupervisor(parker=parker_s2)
+    await eng_s2.load(
+        cfg_shut,
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve",
+            "--ctx=8192", "--reply-tokens=204,205", "--eos-id=2",
+        ],
+    )
+    conv_c_turn3 = conv_c_turn2 + [201, 202, 203, 801, 802, 803]
+    st_c3 = await run_gen(eng_s2, conv_c_turn3)
+    assert st_c3["cached_tokens"] / len(conv_c_turn3) >= 0.95
+    assert parker_s2.stats()["restores"] == 1
+    await eng_s2.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ssd_periodic_safety_checkpoint_and_zero_stride(tmp_path: Path):
+    async def run_gen(eng: AsyncEngineSupervisor, prompt: list[int]) -> dict:
+        stats = {}
+        async for ev in eng.generate(prompt, max_tokens=16, eos_ids={2}):
+            if ev.kind == "done":
+                stats = ev.stats
+        return stats
+
+    # A. Periodic safety checkpoint with save_stride=1000
+    pdir_p = tmp_path / "park_periodic"
+    parker_p = ConversationParker(mode="ssd", park_dir=pdir_p, max_gb=1.0, min_tokens=512, save_stride=1000)
+    eng_p = AsyncEngineSupervisor(parker=parker_p)
+    await eng_p.load(
+        {
+            "model": "/m/qwen4.gguf", "kv": "int8", "park": "ssd",
+            "park_dir": str(pdir_p), "park_min_tokens": 512, "park_save_stride": 1000,
+        },
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve",
+            "--ctx=8192", "--reply-tokens=201,202,203", "--eos-id=2",
+        ],
+    )
+    assert parker_p.stats()["save_stride"] == 1000
+
+    # Turn 1: 700 tokens (>= min_tokens=512, < save_stride=1000) -> 0 saves
+    conv = [15 + (i % 40) for i in range(700)]
+    await run_gen(eng_p, conv)
+    assert parker_p.stats()["saves"] == 0
+
+    # Turn 2: reaches 1100+ tokens (>= max(512, 1000)) -> 1st safety checkpoint
+    conv = conv + [201, 202, 203] + [301] * 400
+    await run_gen(eng_p, conv)
+    assert parker_p.stats()["saves"] == 1
+    assert parker_p.stats()["count"] == 1
+
+    # Turn 3: +400 tokens (< 1000 since last save) -> still 1 save
+    conv = conv + [201, 202, 203] + [302] * 400
+    await run_gen(eng_p, conv)
+    assert parker_p.stats()["saves"] == 1
+
+    # Turn 4: +700 more tokens (total delta >= 1000) -> 2nd safety checkpoint (updates in place)
+    conv = conv + [201, 202, 203] + [303] * 700
+    await run_gen(eng_p, conv)
+    assert parker_p.stats()["saves"] == 2
+    assert parker_p.stats()["count"] == 1
+    await eng_p.unload()
+
+    # B. save_stride=0 strictly never saves mid-session (only evict + shutdown)
+    pdir_z = tmp_path / "park_zero_stride"
+    parker_z = ConversationParker(mode="ssd", park_dir=pdir_z, max_gb=1.0, min_tokens=512, save_stride=0)
+    eng_z = AsyncEngineSupervisor(parker=parker_z)
+    await eng_z.load(
+        {
+            "model": "/m/qwen4.gguf", "kv": "int8", "park": "ssd",
+            "park_dir": str(pdir_z), "park_min_tokens": 512, "park_save_stride": 0,
+        },
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve",
+            "--ctx=16384", "--reply-tokens=201,202,203", "--eos-id=2",
+        ],
+    )
+    assert parker_z.stats()["save_stride"] == 0
+
+    conv_z = [25 + (i % 40) for i in range(1200)]
+    for step in range(3):
+        await run_gen(eng_z, conv_z)
+        assert parker_z.stats()["saves"] == 0, f"save_stride=0 must never save mid-session (step {step})"
+        conv_z = conv_z + [201, 202, 203] + [400 + step] * 1500
+
+    # Clean unload saves ONCE
+    await eng_z.unload()
+    assert parker_z.stats()["saves"] == 1
+    assert parker_z.stats()["count"] == 1
 
 
 @pytest.mark.asyncio
@@ -312,13 +508,15 @@ async def test_admin_park_endpoints_and_status_and_banner(tmp_path: Path):
         engine_override=eng, console_override=con,
     )
     con.print_startup_banner("127.0.0.1", 8080, cfg, 0, None, park_stats=parker.stats())
-    assert "Park" in stream.getvalue() and "ssd" in stream.getvalue()
+    banner_out = stream.getvalue()
+    assert "Park" in banner_out and "ssd" in banner_out and "stride 16,384t" in banner_out
 
     app = create_app(cfg)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         st = (await client.get("/v1/status")).json()
         assert st["park"]["mode"] == "ssd"
         assert st["park"]["count"] == 2
+        assert st["park"]["save_stride"] == 16384
 
         gp = (await client.get("/v1/park")).json()
         assert gp["count"] == 2
@@ -346,7 +544,7 @@ def test_webui_engine_keys_and_dom_parity():
     assert js_keys == ENGINE_KEYS, f"JS/Python ENGINE_KEYS mismatch: {set(js_keys) ^ set(ENGINE_KEYS)}"
 
     for dom_id in (
-        "e-park", "e-park-dir", "e-park-max-gb", "e-park-min-tokens",
+        "e-park", "e-park-dir", "e-park-max-gb", "e-park-min-tokens", "e-park-save-stride",
         "e-conv-cache-mib", "e-conv-cache-slots", "e-prompt-cache",
     ):
         assert f'id="{dom_id}"' in index_html, f"missing DOM id {dom_id} in web/index.html"

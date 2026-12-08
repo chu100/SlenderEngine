@@ -43,6 +43,7 @@ class ServerConfig:
     park_dir: str | None = None
     park_max_gb: float = 20.0
     park_min_tokens: int = 2048
+    park_save_stride: int = 16384
     # Test/embedding overrides:
     engine_override: AsyncEngineSupervisor | None = None
     console_override: ConsoleLog | None = None
@@ -101,12 +102,14 @@ def create_app(config: ServerConfig | None = None) -> Starlette:
         parker = engine.parker
         if parker is None:
             parker = ConversationParker(
-                mode=cfg.park, park_dir=cfg.park_dir, max_gb=cfg.park_max_gb, min_tokens=cfg.park_min_tokens, console=console,
+                mode=cfg.park, park_dir=cfg.park_dir, max_gb=cfg.park_max_gb,
+                min_tokens=cfg.park_min_tokens, save_stride=cfg.park_save_stride, console=console,
             )
             engine.parker = parker
     else:
         parker = ConversationParker(
-            mode=cfg.park, park_dir=cfg.park_dir, max_gb=cfg.park_max_gb, min_tokens=cfg.park_min_tokens, console=console,
+            mode=cfg.park, park_dir=cfg.park_dir, max_gb=cfg.park_max_gb,
+            min_tokens=cfg.park_min_tokens, save_stride=cfg.park_save_stride, console=console,
         )
         engine = AsyncEngineSupervisor(bin_dir=cfg.bin_dir, console=console, parker=parker)
     presets = PresetStore(cfg.presets_file)
@@ -247,6 +250,7 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p.add_argument("--park-dir", default=None, help="Directory for SSD conversation snapshots")
     p.add_argument("--park-max-gb", type=float, default=20.0, help="Max disk budget in GiB for SSD snapshots (default: 20.0)")
     p.add_argument("--park-min-tokens", type=int, default=2048, help="Min conversation tokens to park on SSD (default: 2048)")
+    p.add_argument("--park-save-stride", type=int, default=16384, help="Periodic SSD safety checkpoint stride in tokens (default: 16384; 0 = evict + shutdown only)")
     p.add_argument("--conversation-cache-mib", type=int, default=None, help="In-engine RAM conversation cache budget in MiB (0 = off)")
     p.add_argument("--conversation-cache-slots", type=int, default=None, help="Max in-engine RAM parked conversation slots")
     p.add_argument("--prompt-cache", type=int, default=None, help="In-engine prompt checkpoint count (0 = off)")
@@ -276,6 +280,7 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
         park_dir=args.park_dir,
         park_max_gb=args.park_max_gb,
         park_min_tokens=args.park_min_tokens,
+        park_save_stride=args.park_save_stride,
     )
 
 

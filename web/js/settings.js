@@ -36,6 +36,7 @@ const ENGINE_KEYS = [
   "park_dir",
   "park_max_gb",
   "park_min_tokens",
+  "park_save_stride",
   "conversation_cache_mib",
   "conversation_cache_slots",
   "prompt_cache",
@@ -111,6 +112,7 @@ function normalizeEngineConfig(raw = {}) {
     park_dir: normStr(raw.park_dir),
     park_max_gb: normNum(raw.park_max_gb, 20),
     park_min_tokens: normNum(raw.park_min_tokens, 2048),
+    park_save_stride: normNum(raw.park_save_stride, 16384),
     conversation_cache_mib: normNum(raw.conversation_cache_mib, ""),
     conversation_cache_slots: normNum(raw.conversation_cache_slots, ""),
     prompt_cache: normNum(raw.prompt_cache, ""),
@@ -265,6 +267,7 @@ export function createSettingsDrawer({
     $("e-park-dir").value = e.park_dir;
     $("e-park-max-gb").value = e.park_max_gb;
     $("e-park-min-tokens").value = e.park_min_tokens;
+    $("e-park-save-stride").value = e.park_save_stride;
     $("e-conv-cache-mib").value = e.conversation_cache_mib;
     $("e-conv-cache-slots").value = e.conversation_cache_slots;
     $("e-prompt-cache").value = e.prompt_cache;
@@ -304,6 +307,7 @@ export function createSettingsDrawer({
       park_dir: $("e-park-dir").value,
       park_max_gb: $("e-park-max-gb").value,
       park_min_tokens: $("e-park-min-tokens").value,
+      park_save_stride: $("e-park-save-stride").value,
       conversation_cache_mib: $("e-conv-cache-mib").value,
       conversation_cache_slots: $("e-conv-cache-slots").value,
       prompt_cache: $("e-prompt-cache").value,
@@ -368,6 +372,7 @@ export function createSettingsDrawer({
       park_dir: engineDraft.park_dir || null,
       park_max_gb: engineDraft.park_max_gb === "" ? null : Number(engineDraft.park_max_gb),
       park_min_tokens: engineDraft.park_min_tokens === "" ? null : Math.max(1, Math.trunc(Number(engineDraft.park_min_tokens))),
+      park_save_stride: engineDraft.park_save_stride === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.park_save_stride))),
       conversation_cache_mib: engineDraft.conversation_cache_mib === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.conversation_cache_mib))),
       conversation_cache_slots: engineDraft.conversation_cache_slots === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.conversation_cache_slots))),
       prompt_cache: engineDraft.prompt_cache === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.prompt_cache))),
@@ -547,6 +552,7 @@ export function createSettingsDrawer({
     "e-park-dir",
     "e-park-max-gb",
     "e-park-min-tokens",
+    "e-park-save-stride",
     "e-conv-cache-mib",
     "e-conv-cache-slots",
     "e-prompt-cache",

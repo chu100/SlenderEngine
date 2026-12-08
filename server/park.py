@@ -138,12 +138,14 @@ class ConversationParker:
         park_dir: str | Path | None = None,
         max_gb: float = 20.0,
         min_tokens: int = 2048,
+        save_stride: int = 16384,
         console: Any = None,
     ):
         self.mode: str = _normalize_mode(mode)
         self.park_dir: Path = _resolve_park_dir(park_dir)
         self.max_gb: float = max(0.0, float(max_gb))
         self.min_tokens: int = max(1, int(min_tokens))
+        self.save_stride: int = max(0, int(save_stride))
         self.console = console
         self._entries: dict[str, ParkEntry] = {}
         self.hits = 0
@@ -170,6 +172,7 @@ class ConversationParker:
         park_dir: str | Path | None = None,
         max_gb: float | None = None,
         min_tokens: int | None = None,
+        save_stride: int | None = None,
     ) -> None:
         if mode is not None and str(mode).strip():
             self.mode = _normalize_mode(mode)
@@ -177,6 +180,8 @@ class ConversationParker:
             self.max_gb = max(0.0, float(max_gb))
         if min_tokens is not None and str(min_tokens).strip() != "":
             self.min_tokens = max(1, int(min_tokens))
+        if save_stride is not None and str(save_stride).strip() != "":
+            self.save_stride = max(0, int(save_stride))
         if park_dir is not None and str(park_dir).strip():
             new_dir = _resolve_park_dir(park_dir)
             if new_dir != self.park_dir:
@@ -367,6 +372,7 @@ class ConversationParker:
             "max_bytes": self.max_bytes,
             "max_gb": self.max_gb,
             "min_tokens": self.min_tokens,
+            "save_stride": self.save_stride,
             "hits": self.hits,
             "saves": self.saves,
             "restores": self.restores,

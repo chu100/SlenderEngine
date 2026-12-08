@@ -36,7 +36,7 @@ ENGINE_KEYS = (
     "draft_fallback", "spec", "spec_min_p", "lora", "max_context", "kv", "kv_resident",
     "inkling_kv", "batch", "batch_mtp", "resident_experts", "ram_keep_gib",
     "expert_cache", "expert_profile", "gpu", "tp", "tp_weights",
-    "park", "park_dir", "park_max_gb", "park_min_tokens",
+    "park", "park_dir", "park_max_gb", "park_min_tokens", "park_save_stride",
     "conversation_cache_mib", "conversation_cache_slots", "prompt_cache",
     "extra_args",
 )

@@ -124,10 +124,11 @@ All engine pass-through flags below are accepted both on the `python -m server` 
 | `--ram-keep-gib N` | engine auto | Minimum host RAM headroom (GiB) kept free by `--resident-experts` (`--ram-keep-gib`). |
 | `--expert-cache SIZE` | engine auto | GPU VRAM expert cache sizing (`auto` or slot count passed as `--expert-cache`). |
 | `--expert-profile PATH` | engine auto | Expert routing profile (`STRP` `.bin`, e.g. `data/expert-profile-qwen4-40x256.bin`). |
-| `--park MODE` | `ram` | Conversation parking mode: `ram` (in-engine RAM cache), `ssd` (disk `.ses` snapshots via `SAVE`/`RESTORE`, passes `--conversation-cache-mib 0` so RAM stays free for `--resident-experts`), `both` (RAM + SSD persistence across restarts), or `off` (`--conversation-cache-mib 0 --prompt-cache 0`). |
+| `--park MODE` | `ram` | Conversation parking mode: `ram` (in-engine RAM cache), `ssd` (wear-protected disk `.ses` snapshots via `SAVE`/`RESTORE` on chat switch, clean unload/shutdown, and every `--park-save-stride` new tokens; passes `--conversation-cache-mib 0` so RAM stays free for `--resident-experts`), `both` (RAM + SSD persistence across restarts), or `off` (`--conversation-cache-mib 0 --prompt-cache 0`). |
 | `--park-dir DIR` | `~/.cache/slenderengine/park` | Directory storing SSD `.ses` snapshots and atomic `index.json`. |
 | `--park-max-gb N` | `20.0` | Disk budget in GiB for SSD snapshots (LRU eviction when exceeded). |
 | `--park-min-tokens N` | `2048` | Minimum conversation length (tokens) required before parking to SSD. |
+| `--park-save-stride N` | `16384` | Periodic SSD safety checkpoint stride in new tokens (`0` = evict + clean unload/shutdown only; avoids per-turn SSD writes while a conversation stays hot in VRAM). |
 | `--conversation-cache-mib N` | engine auto | In-engine RAM conversation cache budget in MiB (`0` disables RAM parking; forwarded to single-GPU and split engines). |
 | `--conversation-cache-slots N` | engine auto (`4`) | Max in-engine RAM parked conversation slots (single-GPU). |
 | `--prompt-cache N` | engine auto (`6`) | In-engine prompt checkpoint count (`0` disables prompt caching; single-GPU). |

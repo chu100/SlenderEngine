@@ -252,6 +252,7 @@ class AsyncEngineSupervisor:
                     park_dir=cfg.get("park_dir"),
                     max_gb=cfg.get("park_max_gb"),
                     min_tokens=cfg.get("park_min_tokens"),
+                    save_stride=cfg.get("park_save_stride"),
                 )
             self.stderr_lines.clear()
 
@@ -354,6 +355,30 @@ class AsyncEngineSupervisor:
         if self._proc is None:
             self.state = "unloaded"
             return
+        if (
+            self.state == "ready"
+            and self.parker is not None
+            and self.parker.ssd_enabled
+            and self._session_supported()
+            and len(self.live_tokens) >= self.parker.min_tokens
+            and (self._live_park_id is None or len(self.live_tokens) > self._live_saved_len)
+        ):
+            acquired = False
+            try:
+                await asyncio.wait_for(self._admit_lock.acquire(), timeout=5.0)
+                acquired = True
+                if (
+                    self.state == "ready"
+                    and self._session_supported()
+                    and len(self.live_tokens) >= self.parker.min_tokens
+                    and (self._live_park_id is None or len(self.live_tokens) > self._live_saved_len)
+                ):
+                    await self._save_live_to_park_locked()
+            except Exception as exc:
+                self.console.print_engine_event("park", f"unload save skipped: {exc}")
+            finally:
+                if acquired:
+                    self._admit_lock.release()
         self.state = "unloading"
         self.console.print_engine_event("engine", "unloading...")
         await self.cancel_all()
@@ -735,6 +760,8 @@ class AsyncEngineSupervisor:
                 res = await self._session_cmd_locked("RESTORE", best.path)
             except Exception as exc:
                 self.console.print_engine_event("park", f"restore error: {exc}")
+                if self.live_tokens and live_match < int(0.5 * len(self.live_tokens)):
+                    self._live_park_id, self._live_saved_len = None, 0
                 return None
             if res.get("ok"):
                 parker.mark_restored(best.id)
@@ -748,14 +775,16 @@ class AsyncEngineSupervisor:
                 return best.id
             if not res.get("skipped"):
                 self.console.print_engine_event("park", f"restore skipped: {res.get('error', 'unknown')}")
+            if self.live_tokens and live_match < int(0.5 * len(self.live_tokens)):
+                self._live_park_id, self._live_saved_len = None, 0
             return None
-        # No SSD match, but if an unrelated conversation is about to evict unsaved live VRAM state, save it first.
-        if (
-            len(self.live_tokens) >= parker.min_tokens
-            and live_match < int(0.5 * len(self.live_tokens))
-            and (self._live_park_id is None or len(self.live_tokens) > self._live_saved_len)
-        ):
-            await self._save_live_to_park_locked()
+        # No SSD match, but if an unrelated conversation is about to evict live VRAM state, save it first.
+        if self.live_tokens and live_match < int(0.5 * len(self.live_tokens)):
+            if len(self.live_tokens) >= parker.min_tokens and (
+                self._live_park_id is None or len(self.live_tokens) > self._live_saved_len
+            ):
+                await self._save_live_to_park_locked()
+            self._live_park_id, self._live_saved_len = None, 0
         return None
 
     async def _maybe_park_after_done_locked(
@@ -779,10 +808,14 @@ class AsyncEngineSupervisor:
         parker = self.parker
         if parker is None or not parker.ssd_enabled or not self._session_supported():
             return
-        save_stride = min(256, parker.min_tokens)
-        if len(self.live_tokens) >= parker.min_tokens and (
-            self._live_park_id is None or is_new_conv or (len(self.live_tokens) - self._live_saved_len) >= save_stride
-        ):
+        stride = parker.save_stride
+        if stride <= 0 or len(self.live_tokens) < parker.min_tokens:
+            return
+        if self._live_park_id is None:
+            should_save = len(self.live_tokens) >= max(parker.min_tokens, stride)
+        else:
+            should_save = (len(self.live_tokens) - self._live_saved_len) >= stride
+        if should_save:
             await self._save_live_to_park_locked(force_new=is_new_conv)
 
     def _coalesce_prefill_limit(self) -> int:

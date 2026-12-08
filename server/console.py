@@ -147,7 +147,9 @@ class ConsoleLog:
             pdir = str(pstats.get("dir") or getattr(config, "park_dir", None) or "")
             pmax = float(pstats.get("max_gb") if pstats.get("max_gb") is not None else getattr(config, "park_max_gb", 20.0))
             pcnt = int(pstats.get("count") or 0)
-            park_line = f"{pmode} ({pdir}, max {pmax:g} GiB, {pcnt} cached)"
+            pstride = int(pstats.get("save_stride") if pstats.get("save_stride") is not None else getattr(config, "park_save_stride", 16384))
+            stride_s = f"stride {pstride:,}t" if pstride > 0 else "evict+shutdown only"
+            park_line = f"{pmode} ({pdir}, max {pmax:g} GiB, {stride_s}, {pcnt} cached)"
         elif pmode == "off":
             park_line = self._s("off", _DIM)
         else:
