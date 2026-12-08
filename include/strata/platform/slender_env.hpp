@@ -153,7 +153,7 @@ inline constexpr EnvSpec kPublicEnvVars[] = {
     {"SLENDER_NUMA_STAGE_ORDER",      "1",      "split",   false, "Order multi-GPU layer-split stages contiguously by NUMA socket to cap UPI crossings at 1 (0 opts out)"},
     {"SLENDER_HIER_NUMA",             "1",      "split",   false, "3-card NUMA-aware socket-local hierarchical all-reduce in slenderengine-split when 2 cards share a socket (0 opts out)"},
     {"SLENDER_AUTO_RESIDENT_EXPERTS", "1",      "memory",  false, "Auto-enable --resident-experts (RAM complement mode) when full expert arena crowds host RAM or WDDM pin limit (0 opts out)"},
-    {"SLENDER_BG_COMPLEMENT",         "auto",   "memory",  false, "Fill --resident-experts host RAM complement in background after READY (auto: 1 in --serve, 0 in one-shot CLI)"},
+    {"SLENDER_BG_COMPLEMENT",         "0",      "memory",  false, "1 enables background host-RAM staging after READY; default 0 stages synchronously before READY for full Turn-1 speed and guaranteed resident complement"},
     {"SLENDER_LAZY_VISION",           "1",      "memory",  false, "Defer mmproj vision projector weight staging to background after READY / first image (0 stages synchronously at startup)"},
     {"SLENDER_PLE_PROBE",             "0",      "prefill", false, "Force synchronous PLE direct-read benchmark probe at startup even when SLENDER_PLE_AUTO_MMAP is off (1 enables)"},
     {"SLENDER_OWNED_PRICE",           "exact",  "memory",  false, "Price owned prefill buffers by exact bytes_needed_owned (+64 MiB margin) instead of legacy heuristic (0/legacy reverts)"},

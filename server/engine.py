@@ -505,7 +505,7 @@ class AsyncEngineSupervisor:
         self._tok_ts.clear()
         self.vision_error = None
         self.warming = False
-        self.engine_info, self._control_req = {}, None
+        self.engine_info, self.vram_info, self._control_req = {}, {}, None
         self.live_tokens, self._live_prompt_len = [], 0
         self._live_park_id, self._live_saved_len, self._park_unsupported_logged = None, 0, False
         self._slot_reqs.clear()
@@ -621,7 +621,7 @@ class AsyncEngineSupervisor:
             for src, dst in (("vram_free_mib", "free_mib"), ("vram_used_mib", "used_mib"), ("vram_total_mib", "total_mib")):
                 if src in self.engine_info:
                     self.vram_info[dst] = self.engine_info[src]
-            for k in ("expert_cache_mib", "arena_mib", "vram_elastic"):
+            for k in ("expert_cache_mib", "arena_mib", "resident_mib", "vram_elastic"):
                 if k in self.engine_info:
                     self.vram_info[k] = self.engine_info[k]
             if "warming" in self.engine_info:

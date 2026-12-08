@@ -75,10 +75,15 @@ def test_park_modes_argv_and_cli_and_presets(tmp_path: Path):
     assert "--conversation-cache-mib" not in argv_both
     assert "--prompt-cache" not in argv_both
 
-    # 4. off: passes --conversation-cache-mib 0 AND --prompt-cache 0 (single-GPU)
+    # 4. off: passes --conversation-cache-mib 0 WITHOUT forcing --prompt-cache 0 (keeps in-session prefix checkpoints)
     argv_off, _ = build_engine_argv({"model": "/m/q.gguf", "park": "off"})
     assert argv_off[argv_off.index("--conversation-cache-mib") + 1] == "0"
-    assert argv_off[argv_off.index("--prompt-cache") + 1] == "0"
+    assert "--prompt-cache" not in argv_off
+
+    # off with explicit prompt_cache: 0 still forwards --prompt-cache 0
+    argv_off_pc0, _ = build_engine_argv({"model": "/m/q.gguf", "park": "off", "prompt_cache": 0})
+    assert argv_off_pc0[argv_off_pc0.index("--conversation-cache-mib") + 1] == "0"
+    assert argv_off_pc0[argv_off_pc0.index("--prompt-cache") + 1] == "0"
 
     # sfnx (split): forwards ONLY --conversation-cache-mib, never --conversation-cache-slots, --conversation-cache-min-free-mib, or --prompt-cache
     argv_split_off, be_sp = build_engine_argv({

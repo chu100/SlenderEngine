@@ -516,12 +516,14 @@ async def test_load_concurrent_error_cleanup_terminates_proc_with_zero_leaks(tmp
 
 @pytest.mark.asyncio
 async def test_info_warming_state_and_status_endpoint(tmp_path: Path):
+    import io
     import httpx
     from server.app import ServerConfig, create_app
+    from server.console import ConsoleLog
 
     warm_sub = (
         "import sys\n"
-        "print('INFO context=8192 expert_cache_mib=6144 vram_free_mib=1536 vram_used_mib=10752 vram_total_mib=12288 arena_mib=6144 warming=1', flush=True)\n"
+        "print('INFO context=8192 expert_cache_mib=6144 vram_free_mib=1536 vram_used_mib=10752 vram_total_mib=12288 arena_mib=6144 resident_mib=0 warming=1', flush=True)\n"
         "print('READY 8192 stop', flush=True)\n"
         "for line in sys.stdin:\n"
         "    if line.strip() == 'QUIT':\n"
@@ -534,20 +536,37 @@ async def test_info_warming_state_and_status_endpoint(tmp_path: Path):
     assert eng.vram_info["total_mib"] == 12288
     assert eng.vram_info["free_mib"] == 1536
     assert eng.vram_info["arena_mib"] == 6144
+    assert eng.vram_info["resident_mib"] == 0
 
     app = create_app(ServerConfig(presets_file=str(tmp_path / "p.json"), web_dir=None, engine_override=eng))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         st1 = (await client.get("/v1/status")).json()
         assert st1["warming"] is True
+        assert st1["resident_mib"] == 0
         assert st1["vram"]["arena_mib"] == 6144
+        assert st1["vram"]["resident_mib"] == 0
         assert st1["vram"]["used_mib"] == 10752
         assert st1["vram"]["total_mib"] == 12288
 
-        # Simulate background complement completion INFO update
-        eng._dispatch("INFO warming=0 arena_mib=24576")
+        # Still warming if an unrelated INFO arrives without warming=0
+        eng._dispatch("INFO vram_free_mib=1500")
+        st_mid = (await client.get("/v1/status")).json()
+        assert st_mid["warming"] is True
+
+        # Simulate background complement completion INFO update with resident_mib
+        eng._dispatch("INFO warming=0 arena_mib=12800 resident_mib=12800")
         st2 = (await client.get("/v1/status")).json()
         assert st2["warming"] is False
-        assert st2["vram"]["arena_mib"] == 24576
+        assert st2["resident_mib"] == 12800
+        assert st2["vram"]["arena_mib"] == 12800
+        assert st2["vram"]["resident_mib"] == 12800
+
+    # Verify ConsoleLog forwards both resident complement ready and WARNING lines in normal mode
+    buf = io.StringIO()
+    clog = ConsoleLog("normal", stream=buf, color=False)
+    assert clog.forward_engine_line("slenderengine: resident complement ready (12.50 GiB RAM copy, 12.50 GiB pinned, 128 lend slots)") is True
+    assert clog.forward_engine_line("slenderengine: WARNING: background resident complement unavailable (oom); continuing with mapped file tier") is True
 
     await eng.unload()
     assert eng.warming is False
+    assert eng.vram_info == {}

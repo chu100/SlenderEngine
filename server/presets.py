@@ -396,9 +396,7 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
             argv += ["--conversation-cache-min-free-mib", str(int(conv_min_free_raw))]
         pc_raw = cfg.get("prompt_cache")
         has_pc = pc_raw is not None and not isinstance(pc_raw, bool) and str(pc_raw).strip() != ""
-        if park_mode == "off":
-            argv += ["--prompt-cache", "0"]
-        elif has_pc:
+        if has_pc:
             argv += ["--prompt-cache", str(int(pc_raw))]
         pack_val = cfg.get("pack")
         if not pack_val and cfg.get("model"):
