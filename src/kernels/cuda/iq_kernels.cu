@@ -6888,7 +6888,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                               float* __restrict__ out) {
     using F = Fmt<TD>;
-    static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14)), "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
+    static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14 || TD == 23)), "native_down_lds_kernel: NT = 512 is for K-quant, Q8_0, and IQ4_XS formats");
     static_assert(LNT >= 4 && LNT <= 8, "native_down_lds_kernel: LNT must be in 4..8");
     constexpr int kWarps = NT / 32;
     constexpr bool kStageSplit = (TD == 18 || TD == 21);
@@ -6919,7 +6919,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     // Bit-exact sub-warp paths only: row_dot_40_sub8 (IQ4_NL n_ff=640), row_dot_20_sub8 (NVFP4/Q2_0 n_ff=640),
     // row_dot_80_sub16 (Q8_0 n_ff=640), and 1-item-per-lane n_items==16 (IQ3_XXS/IQ3_S/IQ4_XS n_ff=512).
     const bool use_sub8 = NT == 256 && kCanSub8 && ((TD == 20 && n_items == 40) || ((TD == 40 || TD == 42) && n_items == 20));
-    const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 && ((TD == 8 && LNT <= 4 && n_items == 80) || n_items == 16);
+    const bool use_sub16 = (NT == 256 || (NT == 512 && TD == 23)) && kCanSub16 && !use_sub8 && ((TD == 8 && LNT <= 4 && n_items == 80) || n_items == 16);
     for (int c0 = e0; c0 < e1; c0 += LNT) {
         const int cn = min(LNT, e1 - c0);
         __syncthreads();
@@ -6970,11 +6970,13 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
             continue;
         }
         if constexpr (kCanSub16) if (use_sub16) {
-            // 16-lane sub-warp (2 rows/warp = 16 rows/pass x 4 passes = 64 rows), 100% active lanes + hoisted load!
-            const int sub_row = (tid >> 4);   // 0..15 within block
+            // 16-lane sub-warp (2 rows/warp = NT/16 rows/pass x LDS_RB/(NT/16) passes = 64 rows), 100% active lanes + hoisted load!
+            constexpr int kSub16Rows = NT / 16;
+            constexpr int kSub16Passes = LDS_RB / kSub16Rows;
+            const int sub_row = (tid >> 4);   // 0..kSub16Rows-1 within block
             const int t16 = tid & 15;         // 0..15 within sub-warp
-            for (int p = 0; p < 4; ++p) {
-                const int r = blockIdx.x * LDS_RB + p * 16 + sub_row;
+            for (int p = 0; p < kSub16Passes; ++p) {
+                const int r = blockIdx.x * LDS_RB + p * kSub16Rows + sub_row;
                 if (r >= nrow) break;
                 const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
                 auto pass16 = [&](auto ntc) {
@@ -7405,6 +7407,7 @@ static void launch_down_lds_lnt(const NativeExpertLayout& L, dim3 gl, size_t sh,
 #ifdef STRATA_Q6K_EXPERTS
             case 14: native_down_lds_kernel<14, 512, LNT><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
 #endif
+            case 23: native_down_lds_kernel<23, 512, LNT><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             default: break;
         }
     } else {
@@ -7865,11 +7868,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const bool lnt8 = (L.n_ff <= 2560) && (cap_entries > LDS_NT) && (cap_groups <= LDS_NT || cap_entries > 32);
         const size_t sh = (size_t) (lnt8 ? LDS_NT_WIDE : LDS_NT) * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
-        const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.d_type == 8 || L.d_type == 12 || L.d_type == 13
+        const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.d_type == 8 || L.d_type == 12 || L.d_type == 13 || L.d_type == 23
 #ifdef STRATA_Q6K_EXPERTS
                                                               || L.d_type == 14
 #endif
-                                                              );   // K-quant / Q8_0 down of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
+                                                              );   // K-quant / Q8_0 / IQ4_XS down of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
         if (lnt8) launch_down_lds_lnt<LDS_NT_WIDE>(L, gl, sh, nt512, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
         else      launch_down_lds_lnt<LDS_NT>(L, gl, sh, nt512, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
         check("native_expert_grouped/down");
