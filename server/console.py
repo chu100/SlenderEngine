@@ -1,0 +1,331 @@
+"""TTY-aware, NO_COLOR-aware, Windows-encoding-safe terminal logging for SlenderEngine server."""
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+from typing import Any, Literal, TextIO
+
+LogLevel = Literal["quiet", "normal", "verbose"]
+_VALID_LEVELS = frozenset({"quiet", "normal", "verbose"})
+
+_SIGNAL_RE = re.compile(
+    r"slenderengine:\s*auto:|weights|vram|resident|expert|dflash2?|mtp|lora|"
+    r"vision|mmproj|asymmetric\s+tp|tp\d*\s+p2p|graphs?\s+captured|ready|error|failed|warn",
+    re.IGNORECASE,
+)
+_ERR_RE = re.compile(r"\b(error|failed)\b", re.IGNORECASE)
+_WARN_RE = re.compile(r"\bwarn", re.IGNORECASE)
+
+_RESET = "\x1b[0m"
+_BOLD = "\x1b[1m"
+_DIM = "\x1b[2m"
+_RED = "\x1b[31m"
+_GREEN = "\x1b[32m"
+_YELLOW = "\x1b[33m"
+_BLUE = "\x1b[34m"
+_CYAN = "\x1b[36m"
+
+
+def resolve_log_level(explicit: str | None = None) -> LogLevel:
+    """Resolve log verbosity from explicit CLI flag, SLENDER_SERVER_LOG env var, or default 'normal'."""
+    for candidate in (explicit, os.environ.get("SLENDER_SERVER_LOG")):
+        if candidate:
+            low = str(candidate).strip().lower()
+            if low in _VALID_LEVELS:
+                return low  # type: ignore[return-value]
+    return "normal"
+
+
+def _fmt_lora(raw: Any) -> str:
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    out: list[str] = []
+    for it in items:
+        s = str(it).strip()
+        if not s:
+            continue
+        # Preserve optional :scale suffix while shortening directory path
+        if ":" in s and not s.endswith(":"):
+            head, tail = s.rsplit(":", 1)
+            try:
+                float(tail)
+                out.append(f"{Path(head).name}:{tail}")
+                continue
+            except ValueError:
+                pass
+        out.append(Path(s).name)
+    return ",".join(out)
+
+
+def _resolve_spec_label(status_dict: dict[str, Any]) -> str:
+    direct = status_dict.get("spec")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    lcfg = status_dict.get("launch_config") if isinstance(status_dict.get("launch_config"), dict) else {}
+    einfo = status_dict.get("engine_info") if isinstance(status_dict.get("engine_info"), dict) else {}
+    draft = lcfg.get("draft")
+    if draft:
+        ds = str(draft)
+        return "dflash2" if "dflash" in ds.lower() else Path(ds).stem
+    if lcfg.get("mtp"):
+        return "mtp"
+    spec_n = lcfg.get("spec") or einfo.get("spec") or (direct if isinstance(direct, int) else 0)
+    if isinstance(spec_n, (int, float)) and int(spec_n) > 0:
+        if int(einfo.get("mtp_max") or 0) > 0:
+            return "mtp"
+        return str(int(spec_n))
+    return ""
+
+
+class ConsoleLog:
+    """Crisp, encoding-safe terminal reporter for startup, engine lifecycle, and inference requests."""
+
+    def __init__(self, level: str | None = None, *, stream: TextIO | None = None, color: bool | None = None):
+        self.level: LogLevel = resolve_log_level(level)
+        self._stream: TextIO = stream if stream is not None else sys.stderr
+        if color is not None:
+            self._color = bool(color)
+        else:
+            try:
+                is_tty = bool(self._stream.isatty())
+            except Exception:
+                is_tty = False
+            self._color = is_tty and not os.environ.get("NO_COLOR")
+        enc = (getattr(self._stream, "encoding", None) or "").lower()
+        self._utf8 = (not enc) or ("utf" in enc)
+        self._dot = " \u00b7 " if self._utf8 else " / "
+        self._dash = "\u2014" if self._utf8 else "--"
+        self._rule = "\u2500" if self._utf8 else "-"
+
+    def _s(self, text: str, *codes: str) -> str:
+        return ("".join(codes) + text + _RESET) if (self._color and codes) else text
+
+    def _write(self, text: str) -> None:
+        line = text + "\n"
+        try:
+            self._stream.write(line)
+            self._stream.flush()
+        except UnicodeEncodeError:
+            enc = getattr(self._stream, "encoding", None) or "ascii"
+            safe = line.encode(enc, "replace").decode(enc, "replace")
+            try:
+                self._stream.write(safe)
+                self._stream.flush()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def print_startup_banner(
+        self, host: str, port: int, config: Any, presets_count: int, web_dir: str | None,
+    ) -> None:
+        if self.level == "quiet":
+            return
+        from . import __version__
+
+        base_url = f"http://{host}:{port}"
+        ui_ok = bool(web_dir and Path(web_dir).is_dir())
+        api_key = getattr(config, "api_key", None)
+        dirs = getattr(config, "model_dirs", None) or []
+        pf = getattr(config, "presets_file", "") or "(none)"
+        p_noun = "preset" if presets_count == 1 else "presets"
+        init_preset = getattr(config, "initial_preset", None)
+        init_eng = getattr(config, "initial_engine", None) or {}
+        if init_preset:
+            startup = f"preset '{init_preset}'"
+        elif init_eng.get("model"):
+            startup = f"model {Path(str(init_eng['model'])).name}"
+        else:
+            startup = f"No model loaded {self._dash} open Web UI to pick a model or preset"
+
+        rule = self._s(self._rule * 64, _DIM)
+        rows = [
+            ("Server", self._s(base_url, _BOLD, _CYAN)),
+            ("Web UI", self._s(f"{base_url}/", _CYAN) if ui_ok else self._s("disabled", _DIM)),
+            ("APIs", "/v1/chat/completions  /v1/messages  /v1/responses  /v1/status"),
+            ("Auth", self._s("Bearer / x-api-key required", _YELLOW) if api_key else self._s("open", _GREEN)),
+            ("Models", ", ".join(str(d) for d in dirs) if dirs else self._s("(none)", _DIM)),
+            ("Presets", f"{pf} ({presets_count} {p_noun})"),
+            ("Startup", startup),
+        ]
+        lines = [
+            self._s(f"SlenderEngine Server v{__version__}", _BOLD, _CYAN),
+            rule,
+            *[f"  {self._s(f'{k:<8}', _DIM)} {v}" for k, v in rows],
+            rule,
+        ]
+        self._write("\n".join(lines))
+
+    def print_engine_launch(
+        self, argv: list[str], cfg: dict[str, Any], meta: dict[str, Any] | None = None, preset_name: str | None = None,
+    ) -> None:
+        if self.level == "quiet":
+            return
+        meta = meta or {}
+        model_name = str(meta.get("name") or (Path(str(cfg["model"])).name if cfg.get("model") else "model"))
+        qual = [x for x in (str(meta.get("quant") or ""), str(meta.get("arch") or "")) if x]
+        qual_s = f" ({self._dot.join(qual)})" if qual else ""
+        binary = Path(argv[0]).name if argv else "slenderengine"
+
+        details: list[str] = []
+        if preset_name:
+            details.append(f"preset={preset_name}")
+        if cfg.get("max_context"):
+            details.append(f"ctx={int(cfg['max_context']):,}")
+        if cfg.get("kv"):
+            details.append(f"kv={cfg['kv']}")
+        if cfg.get("inkling_kv"):
+            details.append(f"inkling_kv={cfg['inkling_kv']}")
+        if cfg.get("kv_resident") is not None and not isinstance(cfg.get("kv_resident"), bool):
+            details.append(f"kv_resident={int(cfg['kv_resident']):,}")
+        if cfg.get("gpu") is not None:
+            details.append(f"gpu={cfg['gpu']}")
+        if cfg.get("tp") is not None:
+            details.append(f"tp={cfg['tp']}")
+        if cfg.get("tp_weights"):
+            details.append(f"tp_weights={cfg['tp_weights']}")
+        if cfg.get("draft"):
+            details.append(f"draft={Path(str(cfg['draft'])).name}")
+        if cfg.get("mtp"):
+            ms = str(cfg["mtp"])
+            details.append(f"mtp={Path(ms).name if ('/' in ms or chr(92) in ms) else ms}")
+        if cfg.get("spec"):
+            details.append(f"spec={cfg['spec']}")
+        if cfg.get("lora"):
+            if lora_s := _fmt_lora(cfg["lora"]):
+                details.append(f"lora={lora_s}")
+        if cfg.get("mmproj"):
+            details.append(f"mmproj={Path(str(cfg['mmproj'])).name}")
+        elif cfg.get("no_mmproj"):
+            details.append("mmproj=off")
+        if cfg.get("batch"):
+            details.append(f"batch={cfg['batch']}{'+mtp' if cfg.get('batch_mtp') else ''}")
+        if cfg.get("resident_experts"):
+            details.append("resident_experts")
+
+        self._write(f"{self._s('[engine]', _BOLD, _BLUE)} loading {self._s(model_name, _BOLD)}{qual_s} via {binary}")
+        if details:
+            self._write(f"         {self._s(' | '.join(details), _DIM)}")
+        if self.level == "verbose" and argv:
+            cmd = " ".join(shlex.quote(str(a)) for a in argv)
+            self._write(f"{self._s('[engine]', _DIM)} cmd: {self._s(cmd, _DIM)}")
+
+    def forward_engine_line(self, line: str) -> bool:
+        text = (line or "").strip()
+        if not text or self.level == "quiet":
+            return False
+        if self.level != "verbose" and not _SIGNAL_RE.search(text):
+            return False
+        if _ERR_RE.search(text):
+            styled = self._s(text, _RED)
+        elif _WARN_RE.search(text):
+            styled = self._s(text, _YELLOW)
+        else:
+            styled = self._s(text, _DIM)
+        self._write(f"{self._s('[engine]', _DIM)} {styled}")
+        return True
+
+    def print_engine_ready(self, status_dict: dict[str, Any], elapsed_s: float) -> None:
+        if self.level == "quiet":
+            return
+        model = str(status_dict.get("model") or "slenderengine")
+        qual = [x for x in (str(status_dict.get("quant") or ""), str(status_dict.get("arch") or "")) if x]
+        qual_s = f" ({self._dot.join(qual)})" if qual else ""
+        parts: list[str] = [f"{self._s(model, _BOLD)}{qual_s} in {float(elapsed_s):.1f}s"]
+        if max_ctx := int(status_dict.get("max_context") or 0):
+            parts.append(f"ctx {max_ctx:,}")
+        vram = status_dict.get("vram") if isinstance(status_dict.get("vram"), dict) else {}
+        used, total, free, arena = vram.get("used_mib"), vram.get("total_mib"), vram.get("free_mib"), vram.get("arena_mib")
+        if used is not None and total:
+            parts.append(f"VRAM {float(used) / 1024.0:.1f}/{float(total) / 1024.0:.1f} GiB")
+        elif arena is not None and free is not None:
+            parts.append(f"VRAM arena {float(arena) / 1024.0:.1f} GiB ({float(free) / 1024.0:.1f} GiB free)")
+        elif free is not None:
+            parts.append(f"VRAM {float(free) / 1024.0:.1f} GiB free")
+        vis = status_dict.get("vision") if isinstance(status_dict.get("vision"), dict) else {}
+        if status_dict.get("vision_inproc") or vis.get("inproc"):
+            parts.append("vision=inproc (0 MiB idle)")
+        elif status_dict.get("images") or vis.get("enabled"):
+            parts.append("vision=on")
+        if (bs := int(status_dict.get("batch_slots") or 1)) > 1:
+            parts.append(f"batch={bs}")
+        if spec_lbl := _resolve_spec_label(status_dict):
+            parts.append(f"spec={spec_lbl}")
+        self._write(f"{self._s('[ready]', _BOLD, _GREEN)} {' | '.join(parts)}")
+
+    def print_engine_event(self, tag: str, msg: str) -> None:
+        t = str(tag or "engine").strip().lower()
+        is_err = t in ("error", "err", "fatal")
+        if self.level == "quiet" and not is_err:
+            return
+        codes = (_BOLD, _RED) if is_err else ((_YELLOW,) if t in ("warn", "warning") else ((_CYAN,) if t == "preset" else (_BLUE,)))
+        self._write(f"{self._s(f'[{tag}]', *codes)} {msg}")
+
+    def print_request_done(
+        self,
+        method: str,
+        path: str,
+        status_code: int,
+        stream: bool = False,
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        prompt_ms: float = 0.0,
+        gen_tokens: int = 0,
+        decode_ms: float = 0.0,
+        finish_reason: str | None = None,
+        images: int = 0,
+        elapsed_s: float = 0.0,
+        error: str | None = None,
+    ) -> None:
+        try:
+            code = int(status_code or 0)
+        except Exception:
+            code = 0
+        if self.level == "quiet" and code < 500:
+            return
+        st_codes = (_RED,) if (code >= 500 or error) else ((_YELLOW,) if code >= 400 else (_GREEN,))
+        head = f"{method} {path} {self._s(str(code), *st_codes)}" + (" (stream)" if stream else "")
+        try:
+            el = max(0.0, float(elapsed_s or 0.0))
+        except Exception:
+            el = 0.0
+
+        if error or code >= 400:
+            parts = [head]
+            if error:
+                first_line = str(error).strip().splitlines()[0][:200] if str(error).strip() else ""
+                if first_line:
+                    parts.append(first_line)
+            if el >= 0.005:
+                parts.append(f"{el:.2f}s")
+            tag_codes = (_BOLD, _RED) if (code >= 500 or error) else (_YELLOW,)
+            self._write(f"{self._s('[req]', *tag_codes)} {' | '.join(parts)}")
+            return
+
+        pt = max(0, int(prompt_tokens or 0))
+        ct = max(0, int(cached_tokens or 0))
+        pms = max(0.0, float(prompt_ms or 0.0))
+        gt = max(0, int(gen_tokens or 0))
+        dms = max(0.0, float(decode_ms or 0.0))
+        imgs = max(0, int(images or 0))
+
+        p_seg = f"prompt {pt:,}t"
+        if ct > 0:
+            p_seg += f" ({ct:,} cached)"
+        eval_n = pt - ct if ct < pt else 0
+        if eval_n > 0 and pms > 0:
+            p_seg += f" @ {1000.0 * eval_n / pms:,.0f} tok/s"
+
+        g_seg = f"gen {gt:,}t"
+        if gt > 0 and dms > 0:
+            g_seg += f" @ {1000.0 * gt / dms:,.1f} tok/s"
+
+        parts = [head, p_seg, g_seg]
+        if imgs > 0:
+            parts.append(f"+{imgs} img")
+        if finish_reason:
+            parts.append(f"finish={finish_reason}")
+        parts.append(f"{el:.2f}s")
+        self._write(f"{self._s('[req]', _DIM)} {' | '.join(parts)}")

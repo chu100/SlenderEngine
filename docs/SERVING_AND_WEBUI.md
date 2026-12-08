@@ -91,6 +91,8 @@ All engine pass-through flags below are accepted both on the `python -m server` 
 | `--web-dir DIR` | `web/` | Directory of static Web UI assets mounted at `/`. |
 | `--api-key KEY` | *(off)* | Require `Authorization: Bearer <KEY>` or `x-api-key: <KEY>` on all `/v1/*` routes. |
 | `--allow-remote-images` | off | Allow fetching `http(s)://` image URLs (with SSRF protection; `data:` base64 and local uploads always work). |
+| `-q`, `--quiet` | off (`normal`) | Suppress startup banner, engine progress, and 2xx request summaries (errors only; also `SLENDER_SERVER_LOG=quiet`). |
+| `-v`, `--verbose` | off (`normal`) | Print full engine command line, all engine stderr lines live, and uvicorn HTTP access logs (`SLENDER_SERVER_LOG=verbose`). |
 | `--pack DIR` | auto sibling `pack*` | Native pack directory (`tools/iq_pack.py`). |
 | `--ple PATH` | *(none)* | Separate PLE / engram GGUF (`--ple-gguf`). |
 | `--ple-io MODE` | engine auto | PLE / engram I/O mode (`direct`, `mmap`, `ram`). |

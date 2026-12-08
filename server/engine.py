@@ -12,6 +12,7 @@ import signal
 import sys
 import time
 import uuid
+from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
 try:
@@ -20,6 +21,7 @@ except ImportError:  # pragma: no cover
     _anyio = None
 
 from .chat import ChatFormatter
+from .console import ConsoleLog
 from .presets import build_engine_argv, peek_model_meta
 
 
@@ -154,8 +156,9 @@ class AsyncEngineSupervisor:
 
     _TERM_STAGES: tuple[tuple[str, float], ...] = (("eof", 3.0), ("term", 2.0), ("kill", 2.0))
 
-    def __init__(self, *, bin_dir: str | None = None, startup_timeout: float = 300.0):
+    def __init__(self, *, bin_dir: str | None = None, startup_timeout: float = 300.0, console: ConsoleLog | None = None):
         self.bin_dir, self.startup_timeout = bin_dir, startup_timeout
+        self.console = console or ConsoleLog()
         self.state: EngineState = "unloaded"
         self.error: str | None = None
         self.vision_error: str | None = None
@@ -227,6 +230,7 @@ class AsyncEngineSupervisor:
         async with self._lifecycle_lock:
             if self._proc is not None:
                 await self._unload_locked()
+            t0 = time.monotonic()
             self.state, self.error, self.vision_error, self.load_progress = "loading", None, None, 0.0
             self.engine_info, self.vram_info, self.launch_config, self.active_preset = {}, {}, dict(cfg), preset_id
             self.stderr_lines.clear()
@@ -243,6 +247,7 @@ class AsyncEngineSupervisor:
             if self.formatter is not None and self.formatter.arch and not self.model_meta.get("arch"):
                 self.model_meta["arch"] = self.formatter.arch
 
+            self.console.print_engine_launch(argv, cfg, self.model_meta, preset_name=preset_id)
             self._ready_fut = asyncio.get_running_loop().create_future()
             kw: dict[str, Any] = {"stdin": asyncio.subprocess.PIPE, "stdout": asyncio.subprocess.PIPE,
                                   "stderr": asyncio.subprocess.PIPE, "limit": 4 * 1024 * 1024}
@@ -277,6 +282,11 @@ class AsyncEngineSupervisor:
                 ctx = await asyncio.wait_for(self._ready_fut, timeout=self.startup_timeout)
             except Exception as exc:
                 self.state, self.error = "error", str(exc)
+                tail = [ln for ln in list(self.stderr_lines)[-5:] if ln.strip()]
+                err_msg = str(exc)
+                if tail and tail[-1] not in err_msg:
+                    err_msg = f"{err_msg} | {' | '.join(tail[-3:])}"
+                self.console.print_engine_event("error", f"engine failed to start: {err_msg}")
                 await self._terminate_proc()
                 raise
 
@@ -288,6 +298,22 @@ class AsyncEngineSupervisor:
             self._slot_history = [[] for _ in range(self.batch_slots)]
             self._slot_last_used = [0.0] * self.batch_slots
             self.load_progress, self.state = 1.0, "ready"
+            self.console.print_engine_ready(
+                {
+                    "model": (self.model_meta or {}).get("name") or (Path(str(mpath)).stem if mpath else "slenderengine"),
+                    "quant": (self.model_meta or {}).get("quant", ""),
+                    "arch": (self.model_meta or {}).get("arch", ""),
+                    "max_context": self.max_context,
+                    "vram": dict(self.vram_info),
+                    "vision_inproc": self.vision_inproc,
+                    "images": self.has_images,
+                    "batch_slots": self.batch_slots,
+                    "launch_config": self.launch_config,
+                    "engine_info": self.engine_info,
+                    "active_preset": self.active_preset,
+                },
+                time.monotonic() - t0,
+            )
 
     async def unload(self) -> None:
         async with self._lifecycle_lock:
@@ -306,6 +332,7 @@ class AsyncEngineSupervisor:
             self.state = "unloaded"
             return
         self.state = "unloading"
+        self.console.print_engine_event("engine", "unloading...")
         await self.cancel_all()
         await self._terminate_proc()
         self.state, self.max_context, self.batch_slots, self.load_progress = "unloaded", 0, 1, 0.0
@@ -315,6 +342,7 @@ class AsyncEngineSupervisor:
         self._requests.clear()
         self._bco_waiters.clear()
         self._bco_pending.clear()
+        self.console.print_engine_event("engine", "unloaded (VRAM freed)")
 
     async def _terminate_proc(self) -> None:
         proc, self._proc = self._proc, None
@@ -381,6 +409,8 @@ class AsyncEngineSupervisor:
             self.stderr_lines.append(line)
             if self.state == "loading" and (m := _PROGRESS_RE.search(line)):
                 self.load_progress = max(self.load_progress, min(1.0, float(m.group(1)) / 100.0))
+            if self.state == "loading" or self.console.level == "verbose":
+                self.console.forward_engine_line(line)
 
     async def _stdout_loop(self) -> None:
         assert self._proc and self._proc.stdout
@@ -404,6 +434,7 @@ class AsyncEngineSupervisor:
                     req.queue.put_nowait(EngineEvent("error", error=msg))
             if self.state == "ready":
                 self.state, self.error = "error", msg
+                self.console.print_engine_event("error", msg)
 
     def _dispatch(self, line: str) -> None:
         parts = line.split()
@@ -414,8 +445,9 @@ class AsyncEngineSupervisor:
                     k, v = t.split("=", 1)
                     val: Any = int(v) if v.lstrip("-").isdigit() else v
                     self.engine_info[k] = val
-            if "vram_free_mib" in self.engine_info and "free_mib" not in self.vram_info:
-                self.vram_info["free_mib"] = self.engine_info["vram_free_mib"]
+            for src, dst in (("vram_free_mib", "free_mib"), ("vram_used_mib", "used_mib"), ("vram_total_mib", "total_mib")):
+                if src in self.engine_info and dst not in self.vram_info:
+                    self.vram_info[dst] = self.engine_info[src]
             for k in ("expert_cache_mib", "arena_mib", "vram_elastic"):
                 if k in self.engine_info:
                     self.vram_info[k] = self.engine_info[k]

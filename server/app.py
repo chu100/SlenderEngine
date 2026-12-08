@@ -16,6 +16,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from . import api_admin, api_anthropic, api_openai
+from .console import ConsoleLog, resolve_log_level
 from .engine import AsyncEngineSupervisor
 from .media import MediaManager
 from .presets import ENGINE_KEYS, PresetStore
@@ -36,13 +37,25 @@ class ServerConfig:
     initial_engine: dict[str, Any] = dataclasses.field(default_factory=dict)
     bin_dir: str | None = None
     web_dir: str | None = str(_DEFAULT_WEB_DIR)
+    log_level: str | None = None
     # Test/embedding overrides:
     engine_override: AsyncEngineSupervisor | None = None
+    console_override: ConsoleLog | None = None
     media_work_dir: str | None = None
 
 
+_PROTECTED_BARE_PATHS = frozenset({
+    "/models",
+    "/chat/completions",
+    "/completions",
+    "/responses",
+    "/messages",
+    "/messages/count_tokens",
+})
+
+
 class _BearerAuthMiddleware:
-    """Pure ASGI Bearer / x-api-key auth protecting `/v1/*` while leaving `/health` and static UI open."""
+    """Pure ASGI Bearer / x-api-key auth protecting `/v1/*` and bare API aliases while leaving `/health` and static UI open."""
 
     def __init__(self, app, api_key: str):
         self.app = app
@@ -54,7 +67,7 @@ class _BearerAuthMiddleware:
             return
         path = scope.get("path") or ""
         method = scope.get("method") or "GET"
-        if method == "OPTIONS" or not path.startswith("/v1/"):
+        if method == "OPTIONS" or not (path.startswith("/v1/") or path in _PROTECTED_BARE_PATHS):
             await self.app(scope, receive, send)
             return
 
@@ -75,16 +88,26 @@ class _BearerAuthMiddleware:
 
 def create_app(config: ServerConfig | None = None) -> Starlette:
     cfg = config or ServerConfig()
-    engine = cfg.engine_override or AsyncEngineSupervisor(bin_dir=cfg.bin_dir)
+    console = cfg.console_override or ConsoleLog(level=resolve_log_level(cfg.log_level))
+    if cfg.engine_override is not None:
+        engine = cfg.engine_override
+        if cfg.console_override is not None:
+            engine.console = console
+    else:
+        engine = AsyncEngineSupervisor(bin_dir=cfg.bin_dir, console=console)
     presets = PresetStore(cfg.presets_file)
     media = MediaManager(work_dir=cfg.media_work_dir, allow_remote_images=cfg.allow_remote_images)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette):
+        console.print_startup_banner(cfg.host, cfg.port, cfg, len(presets.list()), cfg.web_dir)
         if cfg.initial_preset:
             p = presets.get(cfg.initial_preset)
             if p is not None:
+                console.print_engine_event("preset", f"activating '{p.get('name') or cfg.initial_preset}'")
                 await engine.load(p.get("engine") or {}, preset_id=cfg.initial_preset)
+            else:
+                console.print_engine_event("error", f"initial preset not found: '{cfg.initial_preset}'")
         elif cfg.initial_engine.get("model"):
             await engine.load(cfg.initial_engine)
         try:
@@ -97,14 +120,22 @@ def create_app(config: ServerConfig | None = None) -> Starlette:
         Route("/metrics", api_admin.metrics, methods=["GET"]),
         Route("/props", api_admin.props, methods=["GET"]),
         Route("/slots", api_admin.slots, methods=["GET"]),
-        # OpenAI & Codex endpoints
+        # OpenAI & Codex endpoints (+ bare llama-server / OpenAI-compat aliases)
         Route("/v1/models", api_openai.list_models, methods=["GET"]),
+        Route("/models", api_openai.list_models, methods=["GET"]),
         Route("/v1/chat/completions", api_openai.chat_completions, methods=["POST"]),
+        Route("/chat/completions", api_openai.chat_completions, methods=["POST"]),
         Route("/v1/completions", api_openai.text_completions, methods=["POST"]),
+        Route("/completions", api_openai.text_completions, methods=["POST"]),
         Route("/v1/responses", api_openai.codex_responses, methods=["POST"]),
-        # Anthropic endpoints
+        Route("/responses", api_openai.codex_responses, methods=["POST"]),
+        # Anthropic endpoints (+ bare & /v1/v1 aliases)
         Route("/v1/messages", api_anthropic.messages_endpoint, methods=["POST"]),
+        Route("/messages", api_anthropic.messages_endpoint, methods=["POST"]),
+        Route("/v1/v1/messages", api_anthropic.messages_endpoint, methods=["POST"]),
         Route("/v1/messages/count_tokens", api_anthropic.count_tokens, methods=["POST"]),
+        Route("/messages/count_tokens", api_anthropic.count_tokens, methods=["POST"]),
+        Route("/v1/v1/messages/count_tokens", api_anthropic.count_tokens, methods=["POST"]),
         # Admin, telemetry, discovery, engine lifecycle, presets
         Route("/v1/status", api_admin.status, methods=["GET"]),
         Route("/v1/live", api_admin.live, methods=["GET"]),
@@ -132,6 +163,7 @@ def create_app(config: ServerConfig | None = None) -> Starlette:
 
     app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
     app.state.config = cfg
+    app.state.console = console
     app.state.engine = engine
     app.state.presets = presets
     app.state.media = media
@@ -164,6 +196,9 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p.add_argument("--allow-remote-images", action="store_true")
     p.add_argument("--bin-dir", default=None)
     p.add_argument("--web-dir", default=str(_DEFAULT_WEB_DIR))
+    log_grp = p.add_mutually_exclusive_group()
+    log_grp.add_argument("-q", "--quiet", action="store_true", help="Only print errors")
+    log_grp.add_argument("-v", "--verbose", action="store_true", help="Print full engine argv, all engine stderr, and HTTP access logs")
     # Pass-through engine defaults
     p.add_argument("--pack", default=None)
     p.add_argument("--ple", default=None)
@@ -199,6 +234,7 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
         if v is not None and v is not False:
             eng[k] = v
 
+    log_level = "quiet" if args.quiet else ("verbose" if args.verbose else None)
     return ServerConfig(
         host=args.host,
         port=args.port,
@@ -210,11 +246,20 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
         initial_engine=eng,
         bin_dir=args.bin_dir,
         web_dir=args.web_dir,
+        log_level=log_level,
     )
 
 
 def main(argv: list[str] | None = None) -> int:
     import uvicorn
     cfg = parse_args(argv)
-    uvicorn.run(create_app(cfg), host=cfg.host, port=cfg.port)
+    verbosity = resolve_log_level(cfg.log_level)
+    cfg.log_level = verbosity
+    uvicorn.run(
+        create_app(cfg),
+        host=cfg.host,
+        port=cfg.port,
+        log_level="warning" if verbosity != "verbose" else "info",
+        access_log=(verbosity == "verbose"),
+    )
     return 0

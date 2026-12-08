@@ -13,6 +13,15 @@ from .api_openai import active_model_id
 from .presets import discover_models
 
 
+def _log_event(request: Request, tag: str, msg: str) -> None:
+    con = getattr(request.app.state, "console", None)
+    if con is not None:
+        try:
+            con.print_engine_event(tag, msg)
+        except Exception:
+            pass
+
+
 async def _hardware_telemetry(cache: dict[str, Any]) -> dict[str, Any]:
     now = time.monotonic()
     if cache.get("data") is not None and now - float(cache.get("ts") or 0.0) < 2.0:
@@ -149,8 +158,12 @@ async def cancel_requests(request: Request) -> JSONResponse:
     except Exception:
         pass
     if rid:
-        return JSONResponse({"cancelled": 1 if await eng.cancel(str(rid)) else 0, "id": str(rid)})
-    return JSONResponse({"cancelled": await eng.cancel_all()})
+        n = 1 if await eng.cancel(str(rid)) else 0
+        _log_event(request, "cancel", f"request {rid} ({'cancelled' if n else 'not found'})")
+        return JSONResponse({"cancelled": n, "id": str(rid)})
+    n = await eng.cancel_all()
+    _log_event(request, "cancel", f"cancelled {n} active request(s)")
+    return JSONResponse({"cancelled": n})
 
 
 async def models_discover(request: Request) -> JSONResponse:
@@ -169,20 +182,27 @@ async def engine_load(request: Request) -> JSONResponse:
     except Exception as exc:
         return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
     cfg = body.get("engine") if isinstance(body.get("engine"), dict) else body
+    pid = body.get("preset_id")
+    target = str(cfg.get("model") or (f"preset '{pid}'" if pid else "engine"))
+    _log_event(request, "engine", f"API load requested ({target})")
     try:
-        await eng.load(cfg, preset_id=body.get("preset_id"))
+        await eng.load(cfg, preset_id=pid)
     except Exception as exc:
         return JSONResponse({"error": {"message": str(exc)}, "state": eng.state}, status_code=500)
     return await status(request)
 
 
 async def engine_unload(request: Request) -> JSONResponse:
-    await request.app.state.engine.unload()
+    eng = request.app.state.engine
+    if eng._proc is None:
+        _log_event(request, "engine", "unload requested (already unloaded)")
+    await eng.unload()
     return await status(request)
 
 
 async def engine_restart(request: Request) -> JSONResponse:
     eng = request.app.state.engine
+    _log_event(request, "engine", "restarting...")
     try:
         await eng.restart()
     except Exception as exc:
@@ -234,6 +254,7 @@ async def presets_activate(request: Request) -> JSONResponse:
     if preset is None:
         return JSONResponse({"error": {"message": f"Preset not found: {pid}"}}, status_code=404)
     eng = request.app.state.engine
+    _log_event(request, "preset", f"activating '{preset.get('name') or pid}'")
     try:
         await eng.load(preset.get("engine") or {}, preset_id=pid)
     except Exception as exc:

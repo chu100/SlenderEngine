@@ -417,3 +417,139 @@ async def test_status_vision_and_context_native_from_model_meta(tmp_path: Path):
         assert st_err["vision"]["error"] == "mmproj missing"
         assert st_err["vision"]["available"] is False
     await eng.unload()
+
+
+@pytest.mark.asyncio
+async def test_omitted_max_tokens_defaults_to_remaining_context(tmp_path: Path):
+    tok = _build_test_tokenizer()
+    fmt = ChatFormatter(tok)
+    eos_id = tok.ids["<|im_end|>"]
+    reply = _encode_reply(tok, "hello")
+    log_file = tmp_path / "max_tok.log"
+
+    eng = AsyncEngineSupervisor()
+    await eng.load(
+        {},
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve",
+            "--ctx=16384", f"--reply-tokens={reply}", f"--eos-id={eos_id}",
+            f"--log-file={log_file}",
+        ],
+        formatter_override=fmt,
+    )
+    app = create_app(ServerConfig(presets_file=str(tmp_path / "p_max.json"), web_dir=None, engine_override=eng))
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # 1. /v1/chat/completions with omitted max_tokens
+        r_chat = await client.post("/v1/chat/completions", json={
+            "stream": False, "messages": [{"role": "user", "content": "hello"}],
+        })
+        assert r_chat.status_code == 200
+        chat_pt = r_chat.json()["usage"]["prompt_tokens"]
+
+        # 2. /v1/responses with omitted max_output_tokens / max_tokens
+        r_resp = await client.post("/v1/responses", json={
+            "stream": False, "input": "hello",
+        })
+        assert r_resp.status_code == 200
+        resp_pt = r_resp.json()["usage"]["input_tokens"]
+
+        # 3. /v1/messages with omitted max_tokens
+        r_msg = await client.post("/v1/messages", json={
+            "stream": False, "messages": [{"role": "user", "content": "hello"}],
+        })
+        assert r_msg.status_code == 200
+        msg_pt = r_msg.json()["usage"]["input_tokens"]
+
+        # 4. /v1/completions with omitted max_tokens
+        r_cmp = await client.post("/v1/completions", json={
+            "stream": False, "prompt": "hello",
+        })
+        assert r_cmp.status_code == 200
+        cmp_pt = r_cmp.json()["usage"]["prompt_tokens"]
+
+        # 5. Explicit max_tokens exceeding context is clamped to remaining context
+        r_clamp = await client.post("/v1/chat/completions", json={
+            "stream": False, "max_tokens": 999999, "messages": [{"role": "user", "content": "hello"}],
+        })
+        assert r_clamp.status_code == 200
+
+        # 6. Explicit small max_tokens is respected verbatim
+        r_cap = await client.post("/v1/chat/completions", json={
+            "stream": False, "max_tokens": 42, "messages": [{"role": "user", "content": "hello"}],
+        })
+        assert r_cap.status_code == 200
+
+    await eng.unload()
+
+    gen_lines = [ln.split() for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.startswith("GEN ")]
+    assert len(gen_lines) == 6
+    sent_max = [int(parts[1]) for parts in gen_lines]
+    assert sent_max[0] == 16384 - chat_pt
+    assert sent_max[1] == 16384 - resp_pt
+    assert sent_max[2] == 16384 - msg_pt
+    assert sent_max[3] == 16384 - cmp_pt
+    assert sent_max[4] == 16384 - chat_pt
+    assert sent_max[5] == 42
+    # Never the old 1024 / 256 caps!
+    assert all(m not in (256, 1024) for m in sent_max[:5])
+
+
+@pytest.mark.asyncio
+async def test_bare_api_route_aliases_and_auth_protection(tmp_path: Path):
+    tok = _build_test_tokenizer()
+    fmt = ChatFormatter(tok)
+    eos_id = tok.ids["<|im_end|>"]
+    reply = _encode_reply(tok, "ok")
+
+    eng = AsyncEngineSupervisor()
+    await eng.load(
+        {},
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve",
+            "--ctx=4096", f"--reply-tokens={reply}", f"--eos-id={eos_id}",
+        ],
+        formatter_override=fmt,
+    )
+    eng.model_meta = {"name": "qwen4-test", "arch": "qwen4exp"}
+
+    # 1. Open mode: bare routes and /v1/v1 aliases work identically
+    app_open = create_app(ServerConfig(presets_file=str(tmp_path / "p_open.json"), web_dir=None, engine_override=eng))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_open), base_url="http://test") as client:
+        rm = await client.get("/models")
+        assert rm.status_code == 200
+        assert rm.json()["data"][0]["id"] == "qwen4-test"
+
+        assert (await client.post("/chat/completions", json={"stream": False, "messages": [{"role": "user", "content": "hi"}]})).status_code == 200
+        assert (await client.post("/completions", json={"stream": False, "prompt": "hi"})).status_code == 200
+        assert (await client.post("/responses", json={"stream": False, "input": "hi"})).status_code == 200
+        assert (await client.post("/messages", json={"stream": False, "messages": [{"role": "user", "content": "hi"}]})).status_code == 200
+        assert (await client.post("/v1/v1/messages", json={"stream": False, "messages": [{"role": "user", "content": "hi"}]})).status_code == 200
+        assert (await client.post("/messages/count_tokens", json={"messages": [{"role": "user", "content": "hi"}]})).status_code == 200
+        assert (await client.post("/v1/v1/messages/count_tokens", json={"messages": [{"role": "user", "content": "hi"}]})).status_code == 200
+
+    # 2. Protected mode: bare routes + /v1/v1 routes require api_key while /health stays open
+    app_auth = create_app(ServerConfig(
+        presets_file=str(tmp_path / "p_auth.json"), api_key="topsecret", web_dir=None, engine_override=eng,
+    ))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_auth), base_url="http://test") as client:
+        assert (await client.get("/health")).status_code == 200
+        assert (await client.get("/models")).status_code == 401
+        assert (await client.post("/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})).status_code == 401
+        assert (await client.post("/completions", json={"prompt": "hi"})).status_code == 401
+        assert (await client.post("/responses", json={"input": "hi"})).status_code == 401
+        assert (await client.post("/messages", json={"messages": [{"role": "user", "content": "hi"}]})).status_code == 401
+        assert (await client.post("/messages/count_tokens", json={"messages": [{"role": "user", "content": "hi"}]})).status_code == 401
+        assert (await client.post("/v1/v1/messages", json={"messages": [{"role": "user", "content": "hi"}]})).status_code == 401
+
+        r_ok = await client.get("/models", headers={"Authorization": "Bearer topsecret"})
+        assert r_ok.status_code == 200
+        assert r_ok.json()["data"][0]["id"] == "qwen4-test"
+        r_ok2 = await client.post(
+            "/messages/count_tokens",
+            headers={"x-api-key": "topsecret"},
+            json={"messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_ok2.status_code == 200
+
+    await eng.unload()

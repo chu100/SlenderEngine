@@ -45,6 +45,25 @@ def parse_stops(raw: Any) -> list[str]:
     return [str(s) for s in raw if isinstance(s, str) and s] if isinstance(raw, list) else []
 
 
+def resolve_max_tokens(requested: Any, preset_default: Any, max_context: int, prompt_len: int) -> int:
+    """Resolve generation token limit: default to remaining context window when omitted/<=0; clamp to remaining context."""
+    ctx = int(max_context or 0)
+    rem = max(1, (ctx or 32768) - int(prompt_len))
+    val: int | None = None
+    for cand in (requested, preset_default):
+        if cand is not None and not isinstance(cand, bool):
+            try:
+                n = int(cand)
+            except (TypeError, ValueError):
+                continue
+            if n > 0:
+                val = n
+                break
+    if val is None:
+        return rem
+    return max(1, min(val, max(1, ctx - int(prompt_len)))) if ctx > 0 else max(1, val)
+
+
 def map_finish(reason: str, has_tools: bool = False) -> str:
     return "tool_calls" if (has_tools and reason != "length") else ("length" if reason == "length" else "stop")
 
@@ -70,6 +89,16 @@ def inject_system_prompt(messages: list[dict[str, Any]], sys_prompt: str) -> lis
 def sse_bytes(payload: Any, event: str | None = None) -> bytes:
     body = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
     return f"{f'event: {event}' + chr(10) if event else ''}data: {body}\n\n".encode("utf-8")
+
+
+def log_request_done(request: Request, **kwargs: Any) -> None:
+    """Safely emit a single-line request completion summary without ever raising."""
+    con = getattr(request.app.state, "console", None)
+    if con is not None:
+        try:
+            con.print_request_done(**kwargs)
+        except Exception:
+            pass
 
 
 async def run_parsed_generation(
@@ -124,6 +153,7 @@ async def iter_parsed_stream(
     try:
         async for ev in gen:
             if await request.is_disconnected():
+                finish = "cancelled"
                 await engine.cancel(request_id)
                 break
             if ev.kind == "token" and ev.token_id is not None:
@@ -155,14 +185,20 @@ async def iter_parsed_stream(
 
 async def list_models(request: Request) -> JSONResponse:
     eng = request.app.state.engine
-    data = [{"id": active_model_id(eng), "object": "model", "created": int(time.time()),
-             "owned_by": "slenderengine", "max_context": eng.max_context, "arch": eng.model_meta.get("arch", "")}] if eng.loaded else []
+    data = [{
+        "id": active_model_id(eng), "object": "model", "created": int(time.time()),
+        "owned_by": "slenderengine", "max_context": eng.max_context,
+        "max_model_len": eng.max_context, "context_window": eng.max_context,
+        "context_length": eng.max_context, "arch": eng.model_meta.get("arch", ""),
+    }] if eng.loaded else []
     return JSONResponse({"object": "list", "data": data})
 
 
 async def chat_completions(request: Request) -> JSONResponse | StreamingResponse:
+    t0, rpath = time.monotonic(), request.url.path
     eng = request.app.state.engine
     if not eng.loaded or eng.formatter is None:
+        log_request_done(request, method="POST", path=rpath, status_code=503, error="No model loaded", elapsed_s=time.monotonic() - t0)
         return JSONResponse({"error": {"message": "No model loaded"}}, status_code=503)
     try:
         body = await request.json()
@@ -173,10 +209,13 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
         prompt_ids, imgs, pmeta = eng.formatter.format_prompt(inject_system_prompt(messages, preset_sys), tools=tools, **opts)
         prepared = await request.app.state.media.prepare(imgs)
     except Exception as exc:
+        log_request_done(request, method="POST", path=rpath, status_code=400, error=str(exc), elapsed_s=time.monotonic() - t0)
         return JSONResponse({"error": {"message": str(exc), "type": "invalid_request_error"}}, status_code=400)
 
+    n_imgs = len(imgs)
     sampling = merge_sampling(body, preset_smp)
-    max_tok = int(body.get("max_completion_tokens") or body.get("max_tokens") or preset_smp.get("max_tokens") or 1024)
+    req_max = body.get("max_completion_tokens") if body.get("max_completion_tokens") is not None else body.get("max_tokens")
+    max_tok = resolve_max_tokens(req_max, preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids))
     stops = parse_stops(body.get("stop"))
     cid, created, mid = f"chatcmpl-{uuid.uuid4().hex[:16]}", int(time.time()), active_model_id(eng)
     eos_ids = set(eng.formatter.eos_ids) | {int(x) for x in (body.get("stop_token_ids") or [])}
@@ -187,7 +226,19 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
                 eng, prompt_ids, pmeta, prepared, max_tokens=max_tok, sampling=sampling, stops=stops, eos_ids=eos_ids, request_id=cid,
             )
         except Exception as exc:
+            log_request_done(
+                request, method="POST", path=rpath, status_code=500, stream=False,
+                prompt_tokens=len(prompt_ids), images=n_imgs, elapsed_s=time.monotonic() - t0, error=str(exc),
+            )
             return JSONResponse({"error": {"message": str(exc)}}, status_code=500)
+        finish_lbl = map_finish(finish, bool(calls))
+        log_request_done(
+            request, method="POST", path=rpath, status_code=200, stream=False,
+            prompt_tokens=len(prompt_ids), cached_tokens=int(stats.get("cached_tokens") or 0),
+            prompt_ms=float(stats.get("prompt_ms") or 0.0), gen_tokens=comp,
+            decode_ms=float(stats.get("decode_ms") or 0.0), finish_reason=finish_lbl,
+            images=n_imgs, elapsed_s=time.monotonic() - t0,
+        )
         msg: dict[str, Any] = {"role": "assistant", "content": "".join(co) or None}
         if th:
             msg["reasoning_content"] = "".join(th)
@@ -195,7 +246,7 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             msg["tool_calls"] = [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": json.dumps(tc.arguments, ensure_ascii=False)}} for tc in calls]
         return JSONResponse({
             "id": cid, "object": "chat.completion", "created": created, "model": mid,
-            "choices": [{"index": 0, "message": msg, "finish_reason": map_finish(finish, bool(calls))}],
+            "choices": [{"index": 0, "message": msg, "finish_reason": finish_lbl}],
             "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": comp, "total_tokens": len(prompt_ids) + comp,
                       "prompt_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}},
             "timings": make_timings(stats, comp),
@@ -203,42 +254,64 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
 
     async def sse():
         tool_idx = 0
-        yield sse_bytes({"id": cid, "object": "chat.completion.chunk", "created": created, "model": mid,
-                         "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})
-        async for tag, item in iter_parsed_stream(request, eng, prompt_ids, pmeta, prepared,
-                                                  max_tokens=max_tok, sampling=sampling, stops=stops, eos_ids=eos_ids, request_id=cid):
-            if tag == "event":
-                pe: ParsedEvent = item
-                delta: dict[str, Any] = {}
-                if pe.kind == "thinking":
-                    delta["reasoning_content"] = pe.text
-                elif pe.kind == "content":
-                    delta["content"] = pe.text
-                elif pe.kind == "tool_call" and pe.tool_call:
-                    tc = pe.tool_call
-                    delta["tool_calls"] = [{"index": tool_idx, "id": tc.id, "type": "function",
-                                            "function": {"name": tc.name, "arguments": json.dumps(tc.arguments, ensure_ascii=False)}}]
-                    tool_idx += 1
-                if delta:
-                    yield sse_bytes({"id": cid, "object": "chat.completion.chunk", "created": created, "model": mid,
-                                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
-            else:
-                comp, finish, _, stats = item
-                yield sse_bytes({
-                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": mid,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": map_finish(finish, tool_idx > 0)}],
-                    "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": comp, "total_tokens": len(prompt_ids) + comp,
-                              "prompt_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}},
-                    "timings": make_timings(stats, comp),
-                })
-                yield sse_bytes("[DONE]")
+        comp, finish_lbl, stats, err_str, done_seen = 0, "stop", {}, None, False
+        try:
+            yield sse_bytes({"id": cid, "object": "chat.completion.chunk", "created": created, "model": mid,
+                             "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})
+            async for tag, item in iter_parsed_stream(request, eng, prompt_ids, pmeta, prepared,
+                                                      max_tokens=max_tok, sampling=sampling, stops=stops, eos_ids=eos_ids, request_id=cid):
+                if tag == "event":
+                    pe: ParsedEvent = item
+                    delta: dict[str, Any] = {}
+                    if pe.kind == "thinking":
+                        delta["reasoning_content"] = pe.text
+                    elif pe.kind == "content":
+                        delta["content"] = pe.text
+                    elif pe.kind == "tool_call" and pe.tool_call:
+                        tc = pe.tool_call
+                        delta["tool_calls"] = [{"index": tool_idx, "id": tc.id, "type": "function",
+                                                "function": {"name": tc.name, "arguments": json.dumps(tc.arguments, ensure_ascii=False)}}]
+                        tool_idx += 1
+                    if delta:
+                        yield sse_bytes({"id": cid, "object": "chat.completion.chunk", "created": created, "model": mid,
+                                         "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
+                else:
+                    comp, finish, _, stats = item
+                    done_seen = True
+                    finish_lbl = "cancelled" if finish == "cancelled" else map_finish(finish, tool_idx > 0)
+                    yield sse_bytes({
+                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": mid,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": map_finish(finish, tool_idx > 0)}],
+                        "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": comp, "total_tokens": len(prompt_ids) + comp,
+                                  "prompt_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}},
+                        "timings": make_timings(stats, comp),
+                    })
+                    yield sse_bytes("[DONE]")
+        except asyncio.CancelledError:
+            finish_lbl = "cancelled"
+            raise
+        except Exception as exc:
+            err_str = str(exc)
+            raise
+        finally:
+            if not done_seen and err_str is None:
+                finish_lbl = "cancelled"
+            log_request_done(
+                request, method="POST", path=rpath, status_code=500 if err_str else 200, stream=True,
+                prompt_tokens=len(prompt_ids), cached_tokens=int(stats.get("cached_tokens") or 0),
+                prompt_ms=float(stats.get("prompt_ms") or 0.0), gen_tokens=comp,
+                decode_ms=float(stats.get("decode_ms") or 0.0), finish_reason=finish_lbl,
+                images=n_imgs, elapsed_s=time.monotonic() - t0, error=err_str,
+            )
 
     return StreamingResponse(sse(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 async def text_completions(request: Request) -> JSONResponse | StreamingResponse:
+    t0, rpath = time.monotonic(), request.url.path
     eng = request.app.state.engine
     if not eng.loaded or eng.formatter is None:
+        log_request_done(request, method="POST", path=rpath, status_code=503, error="No model loaded", elapsed_s=time.monotonic() - t0)
         return JSONResponse({"error": {"message": "No model loaded"}}, status_code=503)
     try:
         body = await request.json()
@@ -250,15 +323,17 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
         else:
             raise ValueError("prompt must be a string or list of token IDs")
     except Exception as exc:
+        log_request_done(request, method="POST", path=rpath, status_code=400, error=str(exc), elapsed_s=time.monotonic() - t0)
         return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
 
     preset_smp, _ = active_preset_defaults(request)
-    sampling, max_tok = merge_sampling(body, preset_smp), int(body.get("max_tokens") or preset_smp.get("max_tokens") or 256)
+    sampling = merge_sampling(body, preset_smp)
+    max_tok = resolve_max_tokens(body.get("max_tokens"), preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids))
     hold, detok = StopHoldback(parse_stops(body.get("stop"))), Detokenizer(eng.formatter.tokenizer.token_bytes)
     cid, created, mid = f"cmpl-{uuid.uuid4().hex[:16]}", int(time.time()), active_model_id(eng)
 
     if not body.get("stream", False):
-        parts, comp, finish, stats = [], 0, "stop", {}
+        parts, comp, finish, stats, err_str = [], 0, "stop", {}, None
         gen = eng.generate(prompt_ids, max_tokens=max_tok, sampling=sampling, request_id=cid)
         try:
             async for ev in gen:
@@ -272,8 +347,18 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
                 elif ev.kind == "done":
                     finish, stats = ev.finish_reason, ev.stats
             parts.append(hold.flush() + detok.finish())
+        except Exception as exc:
+            err_str = str(exc)
+            raise
         finally:
             await gen.aclose()
+            log_request_done(
+                request, method="POST", path=rpath, status_code=500 if err_str else 200, stream=False,
+                prompt_tokens=len(prompt_ids), cached_tokens=int(stats.get("cached_tokens") or 0),
+                prompt_ms=float(stats.get("prompt_ms") or 0.0), gen_tokens=comp,
+                decode_ms=float(stats.get("decode_ms") or 0.0), finish_reason=map_finish(finish),
+                elapsed_s=time.monotonic() - t0, error=err_str,
+            )
         return JSONResponse({
             "id": cid, "object": "text_completion", "created": created, "model": mid,
             "choices": [{"index": 0, "text": "".join(parts), "finish_reason": map_finish(finish)}],
@@ -282,14 +367,16 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
         })
 
     async def sse():
-        finish = "stop"
+        comp, finish, stats, err_str, done_seen = 0, "stop", {}, None, False
         gen = eng.generate(prompt_ids, max_tokens=max_tok, sampling=sampling, request_id=cid)
         try:
             async for ev in gen:
                 if await request.is_disconnected():
+                    finish = "cancelled"
                     await eng.cancel(cid)
                     break
                 if ev.kind == "token" and ev.token_id is not None:
+                    comp += 1
                     txt, m = hold.feed(detok.feed(ev.token_id))
                     if txt:
                         yield sse_bytes({"id": cid, "object": "text_completion", "created": created, "model": mid,
@@ -298,7 +385,7 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
                         await eng.cancel(cid)
                         break
                 elif ev.kind == "done":
-                    finish = ev.finish_reason
+                    finish, stats, done_seen = ev.finish_reason, ev.stats, True
             if rem := hold.flush() + detok.finish():
                 yield sse_bytes({"id": cid, "object": "text_completion", "created": created, "model": mid,
                                  "choices": [{"index": 0, "text": rem, "finish_reason": None}]})
@@ -306,7 +393,11 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
                              "choices": [{"index": 0, "text": "", "finish_reason": map_finish(finish)}]})
             yield sse_bytes("[DONE]")
         except asyncio.CancelledError:
+            finish = "cancelled"
             await eng.cancel(cid)
+            raise
+        except Exception as exc:
+            err_str = str(exc)
             raise
         finally:
             try:
@@ -315,14 +406,26 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
                     await gen.aclose()
             except ImportError:
                 await gen.aclose()
+            if not done_seen and err_str is None and finish != "cancelled":
+                finish = "cancelled"
+            log_request_done(
+                request, method="POST", path=rpath, status_code=500 if err_str else 200, stream=True,
+                prompt_tokens=len(prompt_ids), cached_tokens=int(stats.get("cached_tokens") or 0),
+                prompt_ms=float(stats.get("prompt_ms") or 0.0), gen_tokens=comp,
+                decode_ms=float(stats.get("decode_ms") or 0.0),
+                finish_reason="cancelled" if finish == "cancelled" else map_finish(finish),
+                elapsed_s=time.monotonic() - t0, error=err_str,
+            )
 
     return StreamingResponse(sse(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 async def codex_responses(request: Request) -> JSONResponse | StreamingResponse:
     """Codex / OpenAI Responses API `POST /v1/responses`."""
+    t0, rpath = time.monotonic(), request.url.path
     eng = request.app.state.engine
     if not eng.loaded or eng.formatter is None:
+        log_request_done(request, method="POST", path=rpath, status_code=503, error="No model loaded", elapsed_s=time.monotonic() - t0)
         return JSONResponse({"error": {"message": "No model loaded"}}, status_code=503)
     try:
         body = await request.json()
@@ -331,10 +434,13 @@ async def codex_responses(request: Request) -> JSONResponse | StreamingResponse:
         prompt_ids, imgs, pmeta = eng.formatter.format_prompt(inject_system_prompt(messages, preset_sys), tools=tools, **opts)
         prepared = await request.app.state.media.prepare(imgs)
     except Exception as exc:
+        log_request_done(request, method="POST", path=rpath, status_code=400, error=str(exc), elapsed_s=time.monotonic() - t0)
         return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
 
+    n_imgs = len(imgs)
     sampling = merge_sampling(body, preset_smp)
-    max_tok = int(body.get("max_output_tokens") or body.get("max_tokens") or preset_smp.get("max_tokens") or 1024)
+    req_max = body.get("max_output_tokens") if body.get("max_output_tokens") is not None else body.get("max_tokens")
+    max_tok = resolve_max_tokens(req_max, preset_smp.get("max_tokens"), eng.max_context, len(prompt_ids))
     rid, mid, created = f"resp_{uuid.uuid4().hex[:16]}", active_model_id(eng), int(time.time())
 
     def build_output(th: str, co: str, calls: list[ToolCall]) -> list[dict[str, Any]]:
@@ -350,8 +456,22 @@ async def codex_responses(request: Request) -> JSONResponse | StreamingResponse:
         return items
 
     if not body.get("stream", False):
-        th, co, calls, comp, _, _, stats = await run_parsed_generation(
-            eng, prompt_ids, pmeta, prepared, max_tokens=max_tok, sampling=sampling, stops=[], eos_ids=None, request_id=rid,
+        try:
+            th, co, calls, comp, finish, _, stats = await run_parsed_generation(
+                eng, prompt_ids, pmeta, prepared, max_tokens=max_tok, sampling=sampling, stops=[], eos_ids=None, request_id=rid,
+            )
+        except Exception as exc:
+            log_request_done(
+                request, method="POST", path=rpath, status_code=500, stream=False,
+                prompt_tokens=len(prompt_ids), images=n_imgs, elapsed_s=time.monotonic() - t0, error=str(exc),
+            )
+            raise
+        log_request_done(
+            request, method="POST", path=rpath, status_code=200, stream=False,
+            prompt_tokens=len(prompt_ids), cached_tokens=int(stats.get("cached_tokens") or 0),
+            prompt_ms=float(stats.get("prompt_ms") or 0.0), gen_tokens=comp,
+            decode_ms=float(stats.get("decode_ms") or 0.0), finish_reason=map_finish(finish, bool(calls)),
+            images=n_imgs, elapsed_s=time.monotonic() - t0,
         )
         return JSONResponse({
             "id": rid, "object": "response", "created_at": created, "status": "completed", "model": mid,
@@ -362,32 +482,52 @@ async def codex_responses(request: Request) -> JSONResponse | StreamingResponse:
 
     async def sse():
         th_p, co_p, calls = [], [], []
+        comp, finish_lbl, stats, err_str, done_seen = 0, "stop", {}, None, False
         base = {"id": rid, "object": "response", "created_at": created, "model": mid, "status": "in_progress", "output": []}
-        yield sse_bytes({"type": "response.created", "response": base}, event="response.created")
-        yield sse_bytes({"type": "response.in_progress", "response": base}, event="response.in_progress")
-        async for tag, item in iter_parsed_stream(request, eng, prompt_ids, pmeta, prepared,
-                                                  max_tokens=max_tok, sampling=sampling, stops=[], eos_ids=None, request_id=rid):
-            if tag == "event":
-                pe: ParsedEvent = item
-                if pe.kind == "thinking":
-                    th_p.append(pe.text)
-                    yield sse_bytes({"type": "response.reasoning_summary_text.delta", "delta": pe.text}, event="response.reasoning_summary_text.delta")
-                elif pe.kind == "content":
-                    co_p.append(pe.text)
-                    yield sse_bytes({"type": "response.output_text.delta", "delta": pe.text}, event="response.output_text.delta")
-                elif pe.kind == "tool_call" and pe.tool_call:
-                    tc = pe.tool_call
-                    calls.append(tc)
-                    args_s = json.dumps(tc.arguments, ensure_ascii=False)
-                    it = {"type": "function_call", "id": tc.id, "call_id": tc.id, "name": tc.name, "arguments": ""}
-                    yield sse_bytes({"type": "response.output_item.added", "item": it}, event="response.output_item.added")
-                    yield sse_bytes({"type": "response.function_call_arguments.delta", "item_id": tc.id, "delta": args_s}, event="response.function_call_arguments.delta")
-                    yield sse_bytes({"type": "response.output_item.done", "item": {**it, "arguments": args_s, "status": "completed"}}, event="response.output_item.done")
-            else:
-                comp, _, _, stats = item
-                final = {**base, "status": "completed", "output": build_output("".join(th_p), "".join(co_p), calls),
-                         "usage": {"input_tokens": len(prompt_ids), "output_tokens": comp, "total_tokens": len(prompt_ids) + comp,
-                                   "input_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}}}
-                yield sse_bytes({"type": "response.completed", "response": final}, event="response.completed")
+        try:
+            yield sse_bytes({"type": "response.created", "response": base}, event="response.created")
+            yield sse_bytes({"type": "response.in_progress", "response": base}, event="response.in_progress")
+            async for tag, item in iter_parsed_stream(request, eng, prompt_ids, pmeta, prepared,
+                                                      max_tokens=max_tok, sampling=sampling, stops=[], eos_ids=None, request_id=rid):
+                if tag == "event":
+                    pe: ParsedEvent = item
+                    if pe.kind == "thinking":
+                        th_p.append(pe.text)
+                        yield sse_bytes({"type": "response.reasoning_summary_text.delta", "delta": pe.text}, event="response.reasoning_summary_text.delta")
+                    elif pe.kind == "content":
+                        co_p.append(pe.text)
+                        yield sse_bytes({"type": "response.output_text.delta", "delta": pe.text}, event="response.output_text.delta")
+                    elif pe.kind == "tool_call" and pe.tool_call:
+                        tc = pe.tool_call
+                        calls.append(tc)
+                        args_s = json.dumps(tc.arguments, ensure_ascii=False)
+                        it = {"type": "function_call", "id": tc.id, "call_id": tc.id, "name": tc.name, "arguments": ""}
+                        yield sse_bytes({"type": "response.output_item.added", "item": it}, event="response.output_item.added")
+                        yield sse_bytes({"type": "response.function_call_arguments.delta", "item_id": tc.id, "delta": args_s}, event="response.function_call_arguments.delta")
+                        yield sse_bytes({"type": "response.output_item.done", "item": {**it, "arguments": args_s, "status": "completed"}}, event="response.output_item.done")
+                else:
+                    comp, finish, _, stats = item
+                    done_seen = True
+                    finish_lbl = "cancelled" if finish == "cancelled" else map_finish(finish, bool(calls))
+                    final = {**base, "status": "completed", "output": build_output("".join(th_p), "".join(co_p), calls),
+                             "usage": {"input_tokens": len(prompt_ids), "output_tokens": comp, "total_tokens": len(prompt_ids) + comp,
+                                       "input_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}}}
+                    yield sse_bytes({"type": "response.completed", "response": final}, event="response.completed")
+        except asyncio.CancelledError:
+            finish_lbl = "cancelled"
+            raise
+        except Exception as exc:
+            err_str = str(exc)
+            raise
+        finally:
+            if not done_seen and err_str is None:
+                finish_lbl = "cancelled"
+            log_request_done(
+                request, method="POST", path=rpath, status_code=500 if err_str else 200, stream=True,
+                prompt_tokens=len(prompt_ids), cached_tokens=int(stats.get("cached_tokens") or 0),
+                prompt_ms=float(stats.get("prompt_ms") or 0.0), gen_tokens=comp,
+                decode_ms=float(stats.get("decode_ms") or 0.0), finish_reason=finish_lbl,
+                images=n_imgs, elapsed_s=time.monotonic() - t0, error=err_str,
+            )
 
     return StreamingResponse(sse(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
