@@ -63,10 +63,10 @@ __device__ __forceinline__ void q4k_groups(const char* wrow, int lane8, int n, c
             for (int w = 0; w < 8; ++w) {
                 const unsigned q = qw[w];
                 const int al = a0[w], ah = a1[w];
-                dl = __dp4a((int) (q & 0x0F0F0F0Fu), al, dl);
-                dh = __dp4a((int) ((q >> 4) & 0x0F0F0F0Fu), ah, dh);
-                sl = __dp4a(0x01010101, al, sl);
-                sh = __dp4a(0x01010101, ah, sh);
+                dl = fnx_dp4a((int) (q & 0x0F0F0F0Fu), al, dl);
+                dh = fnx_dp4a((int) ((q >> 4) & 0x0F0F0F0Fu), ah, dh);
+                sl = fnx_dp4a(0x01010101, al, sl);
+                sh = fnx_dp4a(0x01010101, ah, sh);
             }
             const float d8l = __low2float(yb[0].ds), d8h = __low2float(yb[1].ds);
             tmp[j] += d * (d8l * (sc0 * (float) dl) + d8h * (sc1 * (float) dh)) - dmin * (d8l * (m0 * (float) sl) + d8h * (m1 * (float) sh));

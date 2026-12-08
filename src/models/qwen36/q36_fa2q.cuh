@@ -42,6 +42,7 @@ __global__ void __launch_bounds__(256, 2) k_fa2q_prompt(const __half* __restrict
                                                         const __half* __restrict__ v16, int T, int H, int ld_cells, int pos0,
                                                         float scale, float* __restrict__ out, int c_lo = 0, int c_hi = 0x7fffffff,
                                                         int flags = 3, float* __restrict__ sml = nullptr) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     using namespace nvcuda;
     using namespace fa2q;
     extern __shared__ __align__(16) unsigned char fa2q_sm[];
@@ -192,4 +193,8 @@ __global__ void __launch_bounds__(256, 2) k_fa2q_prompt(const __half* __restrict
             sml[2 * ri + 1] = sL[tid];
         }
     }
+#else
+    (void) q16; (void) k16; (void) v16; (void) T; (void) H; (void) ld_cells; (void) pos0;
+    (void) scale; (void) out; (void) c_lo; (void) c_hi; (void) flags; (void) sml;
+#endif
 }

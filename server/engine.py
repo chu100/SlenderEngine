@@ -56,6 +56,8 @@ class _InFlight:
     queue: asyncio.Queue[EngineEvent]
     slot: int | None = None
     in_batch_decode: bool = False
+    is_text_only: bool = True
+    bco_sent: bool = False
     finished: bool = False
     cancel_sent: bool = False
     reused_tokens: int = 0
@@ -177,6 +179,8 @@ class AsyncEngineSupervisor:
         self._control_req: _InFlight | None = None
         self._slot_reqs: dict[int, _InFlight] = {}
         self._requests: dict[str, _InFlight] = {}
+        self._bco_waiters: collections.deque[_InFlight] = collections.deque()
+        self._bco_pending: dict[int, list[int]] = {}
         self._slot_busy, self._slot_history, self._slot_last_used = [False], [[]], [0.0]
         self.stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
         self.recent_requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=50)
@@ -291,6 +295,8 @@ class AsyncEngineSupervisor:
         self.engine_info, self._control_req = {}, None
         self._slot_reqs.clear()
         self._requests.clear()
+        self._bco_waiters.clear()
+        self._bco_pending.clear()
 
     async def _terminate_proc(self) -> None:
         proc, self._proc = self._proc, None
@@ -403,6 +409,12 @@ class AsyncEngineSupervisor:
                 req.queue.put_nowait(ev)
             else:
                 req.reused_tokens, req.last_ev = st["cached_tokens"], ev
+        elif cmd == "BCOK" and len(parts) >= 3:
+            slot_id, n_tok = int(parts[1]), int(parts[2])
+            ids = self._bco_pending.pop(slot_id, None)
+            if ids is not None and 0 <= slot_id < len(self._slot_history):
+                self._slot_history[slot_id] = ids[: max(0, n_tok)]
+                self._slot_last_used[slot_id] = time.monotonic()
         elif cmd == "BADM" and len(parts) >= 3:
             req, self._control_req = self._control_req, None
             if req:
@@ -491,6 +503,23 @@ class AsyncEngineSupervisor:
         except Exception:
             return dict(self.vram_info)
 
+    def _coalesce_prefill_limit(self) -> int:
+        if self.batch_slots <= 1 or self.backend != "slenderengine":
+            return 0
+        raw = os.environ.get("SLENDER_COALESCE_PREFILL")
+        if raw is None or raw == "":
+            raw = os.environ.get("STRATA_COALESCE_PREFILL")
+        if raw is None or raw == "":
+            limit = 4
+        else:
+            try:
+                limit = int(raw)
+            except ValueError:
+                limit = 4
+        if limit <= 1:
+            return 0
+        return min(limit, self.batch_slots)
+
     async def generate(self, prompt_ids: list[int], *, max_tokens: int = 512, sampling: dict[str, Any] | None = None,
                        media_spec: str | None = None, img_keys: list[str] | None = None,
                        eos_ids: list[int] | set[int] | None = None, request_id: str | None = None) -> AsyncIterator[EngineEvent]:
@@ -501,8 +530,10 @@ class AsyncEngineSupervisor:
         rid = request_id or f"req_{uuid.uuid4().hex[:12]}"
         use_batch = self.batch_slots > 1
         slot = await self._acquire_slot(prompt_ids) if use_batch else None
-        req = _InFlight(rid, list(prompt_ids), asyncio.Queue(), slot=slot)
+        req = _InFlight(rid, list(prompt_ids), asyncio.Queue(), slot=slot, is_text_only=(media_spec is None))
         self._requests[rid] = req
+        if use_batch and media_spec is None and len(prompt_ids) >= 3:
+            self._bco_waiters.append(req)
 
         params = {**(sampling or {}), **({"img_keys": img_keys} if media_spec and img_keys else {})}
         cmd = ("BGENI" if media_spec else "BGEN") if use_batch else ("GENI" if media_spec else "GEN")
@@ -526,6 +557,38 @@ class AsyncEngineSupervisor:
         try:
             await self._admit_lock.acquire()
             admit_held = True
+            try:
+                self._bco_waiters.remove(req)
+            except ValueError:
+                pass
+            co_limit = self._coalesce_prefill_limit()
+            if use_batch and co_limit > 1 and media_spec is None and len(prompt_ids) >= 2:
+                # Yield one event-loop turn (0ms) so sibling concurrent generate() calls can claim free slots
+                # and register in _bco_waiters before we emit BCO + BGEN in one pass.
+                await asyncio.sleep(0)
+                co_reqs: list[_InFlight] = []
+                remaining: collections.deque[_InFlight] = collections.deque()
+                while self._bco_waiters:
+                    w = self._bco_waiters.popleft()
+                    if w is req or w.finished or w.cancel_sent:
+                        continue
+                    if (
+                        len(co_reqs) < co_limit - 1
+                        and w.is_text_only
+                        and not w.bco_sent
+                        and w.slot is not None
+                        and w.slot != slot
+                        and len(w.prompt_ids) >= 3
+                    ):
+                        w.bco_sent = True
+                        co_reqs.append(w)
+                    else:
+                        remaining.append(w)
+                self._bco_waiters = remaining
+                for w in co_reqs:
+                    assert w.slot is not None
+                    self._bco_pending[w.slot] = list(w.prompt_ids)
+                    await self._send_line(f"BCO {w.slot} {','.join(map(str, w.prompt_ids))}")
             self._control_req = req
             await self._send_line(wire)
 
@@ -579,6 +642,10 @@ class AsyncEngineSupervisor:
                 await self._drain(req)
             raise
         finally:
+            try:
+                self._bco_waiters.remove(req)
+            except ValueError:
+                pass
             if admit_held:
                 self._admit_lock.release()
             self._requests.pop(rid, None)

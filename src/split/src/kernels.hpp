@@ -14,6 +14,22 @@
 
 namespace fnx {
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__device__ __forceinline__ int fnx_dp4a(const int a, const int b, const int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+    int r = c;
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;"
+        : "+r"(r) : "r"(a), "r"(b));
+    return r;
+#else
+    return __dp4a(a, b, c);
+#endif
+}
+#endif
+
 // one matrix (or one expert's matrix) applied to up to MAXT activation rows
 struct Job {
     int w;              // matrix index: an expert, or 0
@@ -378,6 +394,12 @@ struct Ring {
     int pix_peer = -1;   // NCARD == 4 2x2 PIX topology: same-switch PIX partner
     int pxb_peer = -1;   // NCARD == 4 2x2 PIX topology: cross-switch PXB partner
     int hier_mode = 0;   // 0: flat all-to-all; 1: 2-phase PIX-first (-50% PXB); 2: 3-phase PIX-RS/PXB-exch/PIX-AG (-75% PXB)
+    // NCARD == 3 NUMA-aware socket-local hierarchical reduction (e.g. V100 [S1] + 2x P100 [S2], zero CUDA peer calls):
+    //   hier3_role: 0 = flat, 1 = remote_root (singleton socket), 2 = local_leader (pair socket), 3 = local_leaf (pair socket)
+    int hier3_role = 0;
+    int hier3_peer = -1;
+    void* s2_local = nullptr;   // Node-B local mapped host buffer: [2 sets][2 slots][MAXT * NP] u64 (leaf<->leader)
+    void* upi_xchg = nullptr;   // Node-A local mapped host buffer: [2 sets][2 slots][MAXT * NP] u64 (root<->leader)
     unsigned* err;       // bit 1: a peer's value never came; bit 2: a NaN or inf (on the fp16 ring: a value past its
                          // range); bit 4: an hc read's grid barrier timed out; bit 16: a NaN or inf among the head's
                          // logits (the window's argmax)

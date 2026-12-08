@@ -521,8 +521,8 @@ gemv_q8_multi_kernel(const uint8_t* __restrict__ w_q8, const Q8_1Blk* __restrict
                 if (active) {
                     const int x0 = __ldg(reinterpret_cast<const int*>(xb->qs + sub * 8));
                     const int x1 = __ldg(reinterpret_cast<const int*>(xb->qs + sub * 8 + 4));
-                    int dp = __dp4a(w0, x0, 0);
-                    dp = __dp4a(w1, x1, dp);
+                    int dp = MCPM5_DP4A(w0, x0, 0);
+                    dp = MCPM5_DP4A(w1, x1, dp);
                     acc[c] = fmaf(static_cast<float>(dp), __fmul_rn(dw, dx), acc[c]);
                 }
             }
@@ -1342,10 +1342,10 @@ moe_gu_swiglu_q8_grouped_kernel(const uint8_t* const* __restrict__ gate_ptrs,
                     dx = __shfl_sync(0xFFFFFFFFu, dx, bcast_src);
                     const int x0 = *reinterpret_cast<const int*>(xb->qs + sub * 8);
                     const int x1 = *reinterpret_cast<const int*>(xb->qs + sub * 8 + 4);
-                    int dpg = __dp4a(wg0, x0, 0);
-                    dpg = __dp4a(wg1, x1, dpg);
-                    int dpu = __dp4a(wu0, x0, 0);
-                    dpu = __dp4a(wu1, x1, dpu);
+                    int dpg = MCPM5_DP4A(wg0, x0, 0);
+                    dpg = MCPM5_DP4A(wg1, x1, dpg);
+                    int dpu = MCPM5_DP4A(wu0, x0, 0);
+                    dpu = MCPM5_DP4A(wu1, x1, dpu);
                     sg[c] = fmaf(static_cast<float>(dpg), __fmul_rn(dw_g, dx), sg[c]);
                     su[c] = fmaf(static_cast<float>(dpu), __fmul_rn(dw_u, dx), su[c]);
                 }
@@ -1437,8 +1437,8 @@ moe_down_q8_grouped_kernel(const uint8_t* const* __restrict__ dn_ptrs,
                     dx = __shfl_sync(0xFFFFFFFFu, dx, bcast_src);
                     const int x0 = *reinterpret_cast<const int*>(xb->qs + sub * 8);
                     const int x1 = *reinterpret_cast<const int*>(xb->qs + sub * 8 + 4);
-                    int dp = __dp4a(w0, x0, 0);
-                    dp = __dp4a(w1, x1, dp);
+                    int dp = MCPM5_DP4A(w0, x0, 0);
+                    dp = MCPM5_DP4A(w1, x1, dp);
                     acc[c] = fmaf(static_cast<float>(dp), __fmul_rn(dw, dx), acc[c]);
                 }
             }

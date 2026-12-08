@@ -66,14 +66,14 @@ __device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
 }
 
 // 8 int8 weights (uint2) . 8 int8 activations (two ints)
-__device__ __forceinline__ int dot8i(const uint2 w, const int2 x) { return __dp4a((int) w.y, x.y, __dp4a((int) w.x, x.x, 0)); }
+__device__ __forceinline__ int dot8i(const uint2 w, const int2 x) { return fnx_dp4a((int) w.y, x.y, fnx_dp4a((int) w.x, x.x, 0)); }
 
 // 16 int8 weights (uint4) . 16 int8 activations (int4)
 __device__ __forceinline__ int dot16i(const uint4 w, const int4 x) {
-    int s = __dp4a((int) w.x, x.x, 0);
-    s = __dp4a((int) w.y, x.y, s);
-    s = __dp4a((int) w.z, x.z, s);
-    return __dp4a((int) w.w, x.w, s);
+    int s = fnx_dp4a((int) w.x, x.x, 0);
+    s = fnx_dp4a((int) w.y, x.y, s);
+    s = fnx_dp4a((int) w.z, x.z, s);
+    return fnx_dp4a((int) w.w, x.w, s);
 }
 
 // one warp quantizes one 32-value block: lane i's value v -> q[i], the block's scale -> *d (lane 0)
@@ -103,7 +103,11 @@ __device__ __forceinline__ void grid_sync(unsigned* bar, unsigned* err, unsigned
                 atomicOr(err, 4u);
                 break;
             }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
             if (++spin > 64) __nanosleep(32);
+#else
+            ++spin;
+#endif
         }
         __threadfence();
     }
@@ -351,14 +355,14 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
 #pragma unroll
         for (int cc = 0; cc < HC; ++cc) {
             const uint4 w0 = wq[cc][0], w1 = wq[cc][1];
-            int sacc = __dp4a((int) w0.x, x0.x, 0);
-            sacc = __dp4a((int) w0.y, x0.y, sacc);
-            sacc = __dp4a((int) w0.z, x0.z, sacc);
-            sacc = __dp4a((int) w0.w, x0.w, sacc);
-            sacc = __dp4a((int) w1.x, x1.x, sacc);
-            sacc = __dp4a((int) w1.y, x1.y, sacc);
-            sacc = __dp4a((int) w1.z, x1.z, sacc);
-            sacc = __dp4a((int) w1.w, x1.w, sacc);
+            int sacc = fnx_dp4a((int) w0.x, x0.x, 0);
+            sacc = fnx_dp4a((int) w0.y, x0.y, sacc);
+            sacc = fnx_dp4a((int) w0.z, x0.z, sacc);
+            sacc = fnx_dp4a((int) w0.w, x0.w, sacc);
+            sacc = fnx_dp4a((int) w1.x, x1.x, sacc);
+            sacc = fnx_dp4a((int) w1.y, x1.y, sacc);
+            sacc = fnx_dp4a((int) w1.z, x1.z, sacc);
+            sacc = fnx_dp4a((int) w1.w, x1.w, sacc);
             acc[cc] = wsc[cc] * dl * (float) sacc;
         }
 #pragma unroll
@@ -775,7 +779,9 @@ __device__ __forceinline__ float hc_sp_take(const unsigned long long* p, unsigne
             if (err) atomicOr(err, 1u);
             return 0.0f;
         }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
         __nanosleep(32);
+#endif
     }
 }
 

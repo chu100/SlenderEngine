@@ -7,6 +7,7 @@
 #include "peer_probe.hpp"
 #include "split_lora.hpp"
 #include "strata/kernels/lora.hpp"
+#include "strata/platform/gpu_numa.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -795,8 +796,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ctl = dalloc<int>(2);
         b->ring.card = c;
         // sized for fp32 words (two per pair); fp16 pairs use the first half of each slot row's room
-        b->ring.in = hxalloc<unsigned long long>(ring_in_words(MAXT));
-        b->ring.ag = hxalloc<unsigned long long>(ring_ag_words(MAXT));
+        const int card_numa = strata::platform::gpu_numa_node(c);
+        b->ring.in = hxalloc<unsigned long long>(ring_in_words(MAXT), card_numa);
+        b->ring.ag = hxalloc<unsigned long long>(ring_ag_words(MAXT), card_numa);
         b->ring.f32 = ring_f32();
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
@@ -875,6 +877,39 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         std::fprintf(stderr, "slenderengine: 2x2 PIX topology detected (pairs (%d,%d) and (%d,%d)): TP4_HIER_AR=%d (%s)\n",
                      0, pix_peer_[0], pxb_peer_[0], pix_peer_[pxb_peer_[0]], hmode,
                      hmode == 0 ? "flat all-to-all" : (hmode == 1 ? "2-phase PIX-first -50% PXB" : "3-phase PIX-RS/PXB-exch/PIX-AG -75% PXB"));
+    }
+#endif
+#if FNX_NCARD == 3 && !FNX_HIP
+    if (!peer_on && !cb_[0]->ring.f32 && env_int("FNX_HIER_NUMA", 1) != 0) {
+        int nd[3] = {
+            strata::platform::gpu_numa_node(0),
+            strata::platform::gpu_numa_node(1),
+            strata::platform::gpu_numa_node(2),
+        };
+        if (nd[0] >= 0 && nd[1] >= 0 && nd[2] >= 0) {
+            int root = -1, leader = -1, leaf = -1;
+            if (nd[1] == nd[2] && nd[0] != nd[1])      { root = 0; leader = 1; leaf = 2; }
+            else if (nd[0] == nd[2] && nd[1] != nd[0]) { root = 1; leader = 0; leaf = 2; }
+            else if (nd[0] == nd[1] && nd[2] != nd[0]) { root = 2; leader = 0; leaf = 1; }
+            if (root >= 0) {
+                const size_t hier_words = (size_t) 2 * 2 * (size_t) MAXT * (size_t) (N / 2);
+                unsigned long long* s2_buf = hxalloc<unsigned long long>(hier_words, nd[leader]);
+                unsigned long long* upi_buf = hxalloc<unsigned long long>(hier_words, nd[root]);
+                cb_[root]->ring.hier3_role = 1;
+                cb_[root]->ring.hier3_peer = leader;
+                cb_[leader]->ring.hier3_role = 2;
+                cb_[leader]->ring.hier3_peer = leaf;
+                cb_[leaf]->ring.hier3_role = 3;
+                cb_[leaf]->ring.hier3_peer = leader;
+                for (int c = 0; c < 3; ++c) {
+                    cb_[c]->ring.s2_local = s2_buf;
+                    cb_[c]->ring.upi_xchg = upi_buf;
+                }
+                std::fprintf(stderr, "slenderengine: 3-card asymmetric NUMA topology detected (root=GPU%d [node %d], "
+                                     "pair=GPU%d+GPU%d [node %d]): socket-local hier3 all-reduce ON (SLENDER_HIER_NUMA=0 disables)\n",
+                             root, nd[root], leader, leaf, nd[leader]);
+            }
+        }
     }
 #endif
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)

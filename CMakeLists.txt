@@ -441,6 +441,18 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(split_rules_test PRIVATE include)
   add_test(NAME split_rules_test COMMAND split_rules_test)
 
+  # GPU PCI-to-NUMA sysfs discovery helpers: header-only, no GPU
+  add_executable(gpu_numa_test tests/platform/gpu_numa_test.cpp)
+  target_include_directories(gpu_numa_test PRIVATE include)
+  target_compile_features(gpu_numa_test PRIVATE cxx_std_17)
+  add_test(NAME gpu_numa_test COMMAND gpu_numa_test)
+
+  # Per-device PF_WMMA & BCO DFlash2 tap admission policy: header-only, no GPU
+  add_executable(bco_pf_wmma_policy_test tests/prefill/bco_pf_wmma_policy_test.cpp)
+  target_include_directories(bco_pf_wmma_policy_test PRIVATE include)
+  target_compile_features(bco_pf_wmma_policy_test PRIVATE cxx_std_17)
+  add_test(NAME bco_pf_wmma_policy_test COMMAND bco_pf_wmma_policy_test)
+
   # #3797: the out-of-memory report at start (per card free/total, the largest other programs): the text is a pure
   # function; the driver query (NVML, loaded at run time) is only checked to be safe to call. No GPU needed.
   add_executable(gpu_report_test tests/program/gpu_report_test.cpp)

@@ -1252,6 +1252,56 @@ __global__ void k_ring_a2a(Ring r, float* x, int T, const unsigned* tagp, int ca
     }
 }
 
+// 3-card NUMA-aware socket-local hierarchical all-reduce (NCARD == 3, zero CUDA peer API calls, 0 spills):
+//   - Phase 1: Socket-2 local reduce (local_leaf -> local_leader in Node-B RAM) while remote_root writes to Node-A RAM.
+//   - Phase 2: 1 UPI round-trip (local_leader <-> remote_root in Node-A RAM) + local Socket-2 broadcast in Node-B RAM.
+// All 3 cards observe bit-identical FP16-rounded final sums.
+__global__ void __launch_bounds__(256) k_ring_hier3(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t slot = (size_t) MAXT * NP;
+    const size_t set_off = (size_t) (tag & 1u) * 2 * slot;
+    unsigned long long* s2_in = (unsigned long long*) r.s2_local + set_off;
+    unsigned long long* s2_out = s2_in + slot;
+    unsigned long long* upi_r2l = (unsigned long long*) r.upi_xchg + set_off;
+    unsigned long long* upi_l2r = upi_r2l + slot;
+    const int role = r.hier3_role;
+    for (int e = tid; e < T * NP; e += n) {
+        if (*(volatile const unsigned*) r.err & 1u) return;
+        const int t = e / NP, p = e % NP;
+        const float2 v = ring_x2(x, m, T, t, p);
+        if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);
+        const __half2 h = __floats2half2_rn(v.x, v.y);
+        const unsigned long long word =
+            (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);
+        float2 out_v;
+        if (role == 1) {
+            *(volatile unsigned long long*) (upi_r2l + e) = word;
+            const float2 s2 = rtake(upi_l2r + e, tag, r.err);
+            const float2 sum = add2(__half22float2(h), s2);
+            out_v = __half22float2(__floats2half2_rn(sum.x, sum.y));
+        } else if (role == 2) {
+            const float2 leaf = rtake(s2_in + e, tag, r.err);
+            const float2 s2 = add2(__half22float2(h), leaf);
+            if (!(fabsf(s2.x) <= RING_MAX && fabsf(s2.y) <= RING_MAX)) atomicOr(r.err, 2u);
+            const __half2 h_s2 = __floats2half2_rn(s2.x, s2.y);
+            *(volatile unsigned long long*) (upi_l2r + e) =
+                (unsigned long long) *reinterpret_cast<const unsigned*>(&h_s2) | ((unsigned long long) tag << 32);
+            const float2 root = rtake(upi_r2l + e, tag, r.err);
+            const float2 sum = add2(root, __half22float2(h_s2));
+            const __half2 h_fin = __floats2half2_rn(sum.x, sum.y);
+            *(volatile unsigned long long*) (s2_out + e) =
+                (unsigned long long) *reinterpret_cast<const unsigned*>(&h_fin) | ((unsigned long long) tag << 32);
+            out_v = __half22float2(h_fin);
+        } else {
+            *(volatile unsigned long long*) (s2_in + e) = word;
+            out_v = rtake(s2_out + e, tag, r.err);
+        }
+        x[2 * e] = out_v.x;
+        x[2 * e + 1] = out_v.y;
+    }
+}
+
 __device__ __forceinline__ float2 rtake_peer(const unsigned long long* p, unsigned tag, unsigned* err) {
     const long long t0 = clock64();
     unsigned long long w;
@@ -2744,6 +2794,13 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         k_ring_a2a_push<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
         ck_launch("ring_sum (one hop, peer push)");
         return;
+    }
+    if constexpr (NCARD == 3) {
+        if (r.hier3_role != 0 && r.s2_local != nullptr && r.upi_xchg != nullptr && T <= MAXT && !r.f32) {
+            k_ring_hier3<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+            ck_launch("ring_sum (hier3 NUMA)");
+            return;
+        }
     }
     if (r.onehop && T <= MAXT) {
         k_ring_a2a<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);

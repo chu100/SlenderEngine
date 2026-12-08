@@ -36,6 +36,7 @@
 #include <thread>
 #include "strata/core/emulate.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -825,7 +826,7 @@ __global__ void k_attn_part_q8(const float* q, const int8_t* kc, const int8_t* v
             const float dk = __half2float(ks[cell * nb + kb]);
             float a;
             if (DOT8) {
-                a = (float) __dp4a(kq.y, q1, __dp4a(kq.x, q0, 0)) * dq * dk;
+                a = (float) STRATA_DP4A(kq.y, q1, STRATA_DP4A(kq.x, q0, 0)) * dq * dk;
             } else {
                 a = 0.f;
                 for (int i = 0; i < 4; ++i) {
@@ -927,7 +928,7 @@ __global__ void __launch_bounds__(256) k_attn_part_q8g(const float* q, const int
                 const float dk = __half2float(ks[cell * nb + kb]);
                 float a8[G];
 #pragma unroll
-                for (int g = 0; g < G; ++g) a8[g] = (float) __dp4a(kq.y, q1[g], __dp4a(kq.x, q0[g], 0)) * dq[g] * dk;
+                for (int g = 0; g < G; ++g) a8[g] = (float) STRATA_DP4A(kq.y, q1[g], STRATA_DP4A(kq.x, q0[g], 0)) * dq[g] * dk;
                 float a4[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -958,7 +959,7 @@ __global__ void __launch_bounds__(256) k_attn_part_q8g(const float* q, const int
             for (int g = 0; g < G; ++g) {
                 float a;
                 if (DOT8) {
-                    a = (float) __dp4a(kq.y, q1[g], __dp4a(kq.x, q0[g], 0)) * dq[g] * dk;
+                    a = (float) STRATA_DP4A(kq.y, q1[g], STRATA_DP4A(kq.x, q0[g], 0)) * dq[g] * dk;
                 } else {
                     a = 0.f;
                     for (int i = 0; i < 4; ++i) {
@@ -1081,11 +1082,11 @@ __global__ void __launch_bounds__(256) k_attn_part_q8g(const float* q, const int
                 float sacc = 0.f;
                 for (int b = 0; b < 8; ++b) {
                     const int4 x = qw[b * 2], y = qw[b * 2 + 1];
-                    int dot = __dp4a(kr[b * 8], x.x, 0);
-                    dot = __dp4a(kr[b * 8 + 1], x.y, dot); dot = __dp4a(kr[b * 8 + 2], x.z, dot);
-                    dot = __dp4a(kr[b * 8 + 3], x.w, dot); dot = __dp4a(kr[b * 8 + 4], y.x, dot);
-                    dot = __dp4a(kr[b * 8 + 5], y.y, dot); dot = __dp4a(kr[b * 8 + 6], y.z, dot);
-                    dot = __dp4a(kr[b * 8 + 7], y.w, dot);
+                    int dot = STRATA_DP4A(kr[b * 8], x.x, 0);
+                    dot = STRATA_DP4A(kr[b * 8 + 1], x.y, dot); dot = STRATA_DP4A(kr[b * 8 + 2], x.z, dot);
+                    dot = STRATA_DP4A(kr[b * 8 + 3], x.w, dot); dot = STRATA_DP4A(kr[b * 8 + 4], y.x, dot);
+                    dot = STRATA_DP4A(kr[b * 8 + 5], y.y, dot); dot = STRATA_DP4A(kr[b * 8 + 6], y.z, dot);
+                    dot = STRATA_DP4A(kr[b * 8 + 7], y.w, dot);
                     sacc += (float) dot * qd[r][b] * kd[b];
                 }
                 a = sacc * scale;
@@ -2027,6 +2028,7 @@ __global__ void __launch_bounds__(256) k_fa2_prompt(const __half* __restrict__ q
                                                     const __half* __restrict__ v16, int T, int H, int ld_cells, int pos0,
                                                     float scale, float* __restrict__ out, const int8_t* __restrict__ k8 = nullptr,
                                                     const int8_t* __restrict__ v8 = nullptr, int qb = 32) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     using namespace nvcuda;
     using namespace fa2;
     // Q8: the layer's scales follow its HKV x ld_cells x HD values
@@ -2152,6 +2154,10 @@ __global__ void __launch_bounds__(256) k_fa2_prompt(const __half* __restrict__ q
         }
         __syncwarp();
     }
+#else
+    (void) q16; (void) k16; (void) v16; (void) T; (void) H; (void) ld_cells; (void) pos0;
+    (void) scale; (void) out; (void) k8; (void) v8; (void) qb;
+#endif
 }
 #endif
 #if !defined(STRATA_USE_HIP)
@@ -2189,6 +2195,7 @@ __global__ void __launch_bounds__(256) k_fa2p_prompt(const __half* __restrict__ 
                                                      const __half* __restrict__ v16, int T, int H, int ld_cells, int pos0,
                                                      float scale, float* __restrict__ out, int c_lo = 0, int c_hi = 0x7fffffff,
                                                      int flags = 3, float* __restrict__ sml = nullptr) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     using namespace nvcuda;
     using namespace fa2p;
     extern __shared__ __align__(16) unsigned char fa2p_sm[];
@@ -2335,6 +2342,10 @@ __global__ void __launch_bounds__(256) k_fa2p_prompt(const __half* __restrict__ 
             sml[2 * ri + 1] = sL[tid];
         }
     }
+#else
+    (void) q16; (void) k16; (void) v16; (void) T; (void) H; (void) ld_cells; (void) pos0;
+    (void) scale; (void) out; (void) c_lo; (void) c_hi; (void) flags; (void) sml;
+#endif
 }
 #endif
 __global__ void k_attn_softmax16(const float* S, __half* S16, int ld, int T, int P, int pos0, float scale) {

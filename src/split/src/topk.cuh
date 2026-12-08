@@ -49,10 +49,13 @@ __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__ 
             const unsigned bin = in ? (k >> shift) & 255u : 256u;
 #if FNX_HIP
             const unsigned peers = (unsigned) __match_any_sync(0xffffffffull, bin);   // HIP wants a 64-bit mask (wave32: the high half is empty)
+            if (in && lane == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+            if (in) atomicAdd(&hist[bin], 1u);
 #else
             const unsigned peers = __match_any_sync(0xffffffffu, bin);
-#endif
             if (in && lane == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+#endif
         }
         __syncthreads();
         if (tid == 0) {

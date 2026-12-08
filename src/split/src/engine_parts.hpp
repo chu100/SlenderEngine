@@ -22,6 +22,7 @@
 #include "engine_impl.hpp"
 #endif
 #include "owned.hpp"
+#include "strata/platform/gpu_numa.hpp"
 
 namespace fnx {
 
@@ -69,13 +70,24 @@ template <typename T> T* dalloc(size_t n) {
     return (T*) p;
 }
 
-// n page-locked values every card can reach, released by ~Engine
-template <typename T> T* halloc(size_t n) {
+// n page-locked values every card can reach, released by ~Engine (optional NUMA node pinning when numa_node >= 0)
+template <typename T> T* halloc(size_t n, int numa_node = -1) {
     void* p = nullptr;
-    const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable);
+    const size_t bytes = n * sizeof(T);
+    if (numa_node >= 0) {
+        const cudaError_t e = strata::platform::numa_alloc_pinned(&p, bytes, numa_node, cudaHostRegisterPortable);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            throw std::runtime_error("numa_alloc_pinned of " + std::to_string(bytes >> 20) + " MiB: " + cudaGetErrorString(e) + " (" +
+                                     std::to_string(host_available_mib()) + " MiB available)");
+        }
+        own([p, bytes] { strata::platform::numa_free_pinned(p, bytes); });
+        return (T*) p;
+    }
+    const cudaError_t e = cudaHostAlloc(&p, bytes, cudaHostAllocPortable);
     if (e != cudaSuccess) {
         cudaGetLastError();
-        throw std::runtime_error("cudaHostAlloc of " + std::to_string((n * sizeof(T)) >> 20) + " MiB: " + cudaGetErrorString(e) + " (" +
+        throw std::runtime_error("cudaHostAlloc of " + std::to_string(bytes >> 20) + " MiB: " + cudaGetErrorString(e) + " (" +
                                  std::to_string(host_available_mib()) + " MiB available)");
     }
     own_pinned(p);
@@ -83,16 +95,29 @@ template <typename T> T* halloc(size_t n) {
 }
 
 // FNX_HOSTRING: n zeroed values in page-locked, mapped, portable host memory that every card loads from and stores to
-// (the exchange buffers between the cards); released by ~Engine
-template <typename T> T* hxalloc(size_t n) {
+// (the exchange buffers between the cards); released by ~Engine (optional NUMA node pinning when numa_node >= 0)
+template <typename T> T* hxalloc(size_t n, int numa_node = -1) {
     void* p = nullptr;
-    const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
+    const size_t bytes = n * sizeof(T);
+    if (numa_node >= 0) {
+        const cudaError_t e =
+            strata::platform::numa_alloc_pinned(&p, bytes, numa_node, cudaHostRegisterPortable | cudaHostRegisterMapped);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            throw std::runtime_error("numa_alloc_pinned (exchange buffer) of " + std::to_string(bytes >> 20) + " MiB: " +
+                                     cudaGetErrorString(e) + " (" + std::to_string(host_available_mib()) + " MiB available)");
+        }
+        std::memset(p, 0, bytes);
+        own([p, bytes] { strata::platform::numa_free_pinned(p, bytes); });
+        return (T*) p;
+    }
+    const cudaError_t e = cudaHostAlloc(&p, bytes, cudaHostAllocPortable | cudaHostAllocMapped);
     if (e != cudaSuccess) {
         cudaGetLastError();
-        throw std::runtime_error("cudaHostAlloc (exchange buffer) of " + std::to_string((n * sizeof(T)) >> 20) + " MiB: " +
+        throw std::runtime_error("cudaHostAlloc (exchange buffer) of " + std::to_string(bytes >> 20) + " MiB: " +
                                  cudaGetErrorString(e) + " (" + std::to_string(host_available_mib()) + " MiB available)");
     }
-    std::memset(p, 0, n * sizeof(T));
+    std::memset(p, 0, bytes);
     own_pinned(p);
     return (T*) p;
 }

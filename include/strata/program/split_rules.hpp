@@ -235,4 +235,69 @@ inline bool rebalance_last_stage(std::vector<int64_t>& cuts, int64_t n_layers, b
     return true;
 }
 
+/// One GPU stage with its discovered NUMA node (-1 if unknown / single-NUMA).
+struct StageNode {
+    int dev = 0;
+    int numa_node = -1;
+};
+
+/// Count cross-NUMA socket transitions along an ordered stage chain (consecutive stages with valid >= 0 differing nodes).
+inline int count_numa_hops(const std::vector<StageNode>& ordered) {
+    int hops = 0;
+    int prev = -1;
+    for (const StageNode& st : ordered) {
+        if (st.numa_node < 0) continue;
+        if (prev >= 0 && st.numa_node != prev) ++hops;
+        prev = st.numa_node;
+    }
+    return hops;
+}
+
+/// Reorder stages[1..] so GPUs on the same NUMA socket are contiguous while keeping stages[0] (the primary GPU) fixed
+/// at index 0. Starting from stages[0].numa_node, emits all remaining GPUs on that socket first (preserving relative
+/// order), then each subsequent distinct NUMA node's GPUs contiguously (in order of first appearance), and any unknown
+/// (-1) nodes last. Guarantees at most (K - 1) cross-socket UPI crossings for K distinct NUMA nodes (<= 1 crossing on
+/// dual-socket rigs such as V100 [S1] + 2x P100 [S2]). Preserves input order when fewer than 2 valid NUMA nodes exist.
+inline std::vector<StageNode> order_stages_by_numa(const std::vector<StageNode>& stages) {
+    if (stages.size() <= 2) return stages;
+    std::vector<int> valid_nodes;
+    for (const StageNode& st : stages) {
+        if (st.numa_node < 0) continue;
+        if (std::find(valid_nodes.begin(), valid_nodes.end(), st.numa_node) == valid_nodes.end()) {
+            valid_nodes.push_back(st.numa_node);
+        }
+    }
+    if (valid_nodes.size() < 2) return stages;
+
+    std::vector<StageNode> out;
+    out.reserve(stages.size());
+    std::vector<char> used(stages.size(), 0);
+    out.push_back(stages[0]);
+    used[0] = 1;
+
+    // Group order: primary's NUMA node first (if valid), then other valid nodes in order of first appearance.
+    std::vector<int> group_order;
+    if (stages[0].numa_node >= 0) group_order.push_back(stages[0].numa_node);
+    for (const int n : valid_nodes) {
+        if (std::find(group_order.begin(), group_order.end(), n) == group_order.end()) {
+            group_order.push_back(n);
+        }
+    }
+    for (const int node : group_order) {
+        for (size_t i = 1; i < stages.size(); ++i) {
+            if (!used[i] && stages[i].numa_node == node) {
+                out.push_back(stages[i]);
+                used[i] = 1;
+            }
+        }
+    }
+    for (size_t i = 1; i < stages.size(); ++i) {
+        if (!used[i]) {
+            out.push_back(stages[i]);
+            used[i] = 1;
+        }
+    }
+    return out;
+}
+
 }  // namespace strata::program::split_rules

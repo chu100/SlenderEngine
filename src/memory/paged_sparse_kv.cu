@@ -332,7 +332,7 @@ __global__ void k_box_extend(int8_t* lo, int8_t* hi, const float* k, int n_token
 __device__ __forceinline__ void dev_backoff() {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_PLATFORM_NVIDIA__)
     __builtin_amdgcn_s_sleep(2);
-#else
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     __nanosleep(64);
 #endif
 }

@@ -16,6 +16,7 @@
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
 #include "strata/platform/memory.hpp"
+#include "strata/platform/gpu_numa.hpp"
 #include "strata/platform/io_priority.hpp"
 #include "strata/platform/fork_defaults.hpp"
 #include "strata/core/adapt_async_default.hpp"
@@ -4983,11 +4984,13 @@ int main(int argc, char** argv) {
             int lo_m = 0, lo_n = 0;
             uint64_t main_vram = 0;
             bool ok = false;
+            bool any_sm70 = false;
             if (single_gpu_nv) {
                 const int d = (primary_device >= 0 && primary_device < nd) ? primary_device : 0;
                 ok = cudaDeviceGetAttribute(&lo_m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
                      cudaDeviceGetAttribute(&lo_n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess;
                 if (ok) {
+                    any_sm70 = (strata::cc_major_of(lo_m) == 7 && strata::cc_minor_of(lo_n) == 0);
                     cudaDeviceProp mp{};
                     if (cudaGetDeviceProperties(&mp, d) == cudaSuccess) main_vram = (uint64_t) mp.totalGlobalMem;
                     else (void) cudaGetLastError();
@@ -4998,6 +5001,7 @@ int main(int argc, char** argv) {
                     if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
                         cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess) {
                         if (!ok || m < lo_m || (m == lo_m && n < lo_n)) { lo_m = m; lo_n = n; ok = true; }
+                        if (strata::cc_major_of(m) == 7 && strata::cc_minor_of(n) == 0) any_sm70 = true;
                     }
                 }
             }
@@ -5005,6 +5009,20 @@ int main(int argc, char** argv) {
                 strata::core::apply_nv_defaults(lo_m, lo_n, main_vram);
                 strata::core::apply_spec_adapt_default(lo_m, lo_n);
                 strata::core::apply_nv_kq_default(lo_m, lo_n);
+                // Mixed Volta (sm_70) + Pascal (sm_60) rigs (e.g. V100 + 2x P100): lo_m/lo_n applied sm_60-safe
+                // process defaults, while STRATA_SM70_TABLE and STRATA_PF_WMMA are strictly per-device guarded so
+                // sm_60 stages ignore them and sm_70 V100 stages keep full Volta speed.
+                const int lo_em = strata::cc_major_of(lo_m), lo_en = strata::cc_minor_of(lo_n);
+                const char* sm70_off = std::getenv("STRATA_SM70_PERF");
+                const char* nv_off = std::getenv("STRATA_NV_DEFAULTS");
+                if (any_sm70 && !(lo_em == 7 && lo_en == 0) &&
+                    !(sm70_off != nullptr && sm70_off[0] == '0') &&
+                    !(nv_off != nullptr && nv_off[0] == '0')) {
+                    if (slender::env_get("SM70_TABLE") == nullptr) set_env_if_unset("STRATA_SM70_TABLE", "1");
+                    if (!strata::qwen_defaults_026() && slender::env_get("PF_WMMA") == nullptr) {
+                        set_env_if_unset("STRATA_PF_WMMA", "1");
+                    }
+                }
             }
         }
         (void) cudaGetLastError();
@@ -5296,6 +5314,30 @@ int main(int argc, char** argv) {
                 if (moved) {
                     std::fprintf(stderr, "slenderengine: --layer-split auto: placed largest/fastest GPU CUDA%d at last stage (LM head + drafter)\n",
                                  split_devs.back());
+                }
+            }
+        }
+        // NUMA-contiguous stage ordering (SLENDER_NUMA_STAGE_ORDER, default 1): group same-socket GPUs contiguously
+        // so activation handoff crosses Intel UPI at most once per layer pass (e.g. V100 [S1] -> P100_0 [S2] -> P100_1 [S2]).
+        {
+            const char* nso_env = slender::env_get("NUMA_STAGE_ORDER");
+            const bool numa_stage_order = (nso_env == nullptr || slender::env_truthy(nso_env));
+            if (ok && split_auto && o.split_device.empty() && split_devs.size() >= 2 && numa_stage_order) {
+                std::vector<strata::program::split_rules::StageNode> cur_nodes;
+                cur_nodes.reserve(1 + split_devs.size());
+                cur_nodes.push_back({0, strata::platform::gpu_numa_node(0)});
+                for (const int d : split_devs) cur_nodes.push_back({d, strata::platform::gpu_numa_node(d)});
+                const auto ordered = strata::program::split_rules::order_stages_by_numa(cur_nodes);
+                bool changed = false;
+                for (size_t idx = 0; idx < split_devs.size(); ++idx) {
+                    if (ordered[idx + 1].dev != split_devs[idx]) changed = true;
+                    split_devs[idx] = ordered[idx + 1].dev;
+                }
+                if (changed) {
+                    const int before_hops = strata::program::split_rules::count_numa_hops(cur_nodes);
+                    const int after_hops = strata::program::split_rules::count_numa_hops(ordered);
+                    std::fprintf(stderr, "slenderengine: --layer-split auto: NUMA-contiguous stage order reduced UPI crossings %d -> %d "
+                                         "(SLENDER_NUMA_STAGE_ORDER=0 disables)\n", before_hops, after_hops);
                 }
             }
         }
@@ -7678,11 +7720,29 @@ int main(int argc, char** argv) {
         return mtp_first_default_on();
     }();
     // DFlash2 on a layer split: its card is the LAST stage's by default (the head rows, the embedding path and the Main role are there; only the
-    // earlier stages' taps cross, a few KB a window), or the FIRST stage's with STRATA_DF2_STAGE=first (a measurement seam, not a default).
+    // earlier stages' taps cross, a few KB a window), or the FIRST stage's with STRATA_DF2_STAGE=first (or automatically on mixed-CC rigs when
+    // stage 0 has a newer compute capability than last_st, e.g. sm_70 V100 stage 0 + sm_60 P100 last_st).
     const bool df2_first = [&] {
         if (!multi_gpu || stages.empty() || o.draft != "dflash2" || o.draft_auto) return false;
         const char* e = std::getenv("STRATA_DF2_STAGE");
-        return e != nullptr && std::string(e) == "first";
+        if (e != nullptr && e[0] != '\0') return std::string(e) == "first";
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        int m0 = 0, n0 = 0, ml = 0, nl = 0;
+        if (cudaDeviceGetAttribute(&m0, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
+            cudaDeviceGetAttribute(&n0, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess &&
+            cudaDeviceGetAttribute(&ml, cudaDevAttrComputeCapabilityMajor, stages.back()->dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&nl, cudaDevAttrComputeCapabilityMinor, stages.back()->dev) == cudaSuccess) {
+            const int cc0 = strata::cc_major_of(m0) * 10 + strata::cc_minor_of(n0);
+            const int ccl = strata::cc_major_of(ml) * 10 + strata::cc_minor_of(nl);
+            if (cc0 > ccl) {
+                std::fprintf(stderr, "slenderengine: layer split: auto-pinning DFlash2 to CUDA0 (sm_%d > last stage CUDA%d sm_%d; "
+                                     "STRATA_DF2_STAGE=last overrides)\n", cc0, stages.back()->dev, ccl);
+                return true;
+            }
+        }
+        (void) cudaGetLastError();
+#endif
+        return false;
     }();
 
     std::vector<std::pair<int32_t, int32_t>> profile;
@@ -7923,14 +7983,28 @@ int main(int argc, char** argv) {
                 bw_gbps = std::max(10.0, (double) sms * (double) khz / 1e6 * (820.0 / (84.0 * 2.617)));
             }
             // STRATA_SPLIT_SPEED_SCALE="1,0.55": each stage's speed times this factor (a test seam: an unequal pair, e.g. the
-            // 4060 Ti + 3060 of #2644, on two equal cards); unset = nothing changes.
+            // 4060 Ti + 3060 of #2644, on two equal cards); unset = auto CC compute weight (sm_60 P100 x1.25 layer_ms).
+            bool speed_scaled = false;
             if (const char* sc = std::getenv("STRATA_SPLIT_SPEED_SCALE"); sc != nullptr && *sc) {
                 const char* p = sc;
                 for (int k = 0; k < i && p != nullptr; ++k) { p = std::strchr(p, ','); if (p) ++p; }
                 const double f = p != nullptr ? std::atof(p) : 0.0;
-                if (f > 0.0) bw_gbps = std::max(1.0, bw_gbps * f);
+                if (f > 0.0) { bw_gbps = (std::max)(1.0, bw_gbps * f); speed_scaled = true; }
             }
-            layer_ms[(size_t) i] = 0.33 * 820.0 / bw_gbps;
+            double cc_weight = 1.0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            if (!speed_scaled) {
+                int mj = 0, mn = 0;
+                if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+                    const int cc = strata::cc_major_of(mj) * 10 + strata::cc_minor_of(mn);
+                    if (cc == 60) cc_weight = 1.25;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#endif
+            layer_ms[(size_t) i] = 0.33 * 820.0 / bw_gbps * cc_weight;
             std::fprintf(stderr, "slenderengine: layer split auto: CUDA%d VRAM BW %.0f GB/s -> %.2f ms per layer, "
                                  "%.2f GiB free before its session carve\n", dev, bw_gbps, layer_ms[(size_t) i],
                          (double) cap[(size_t) i] / 1073741824.0);
@@ -14716,10 +14790,13 @@ int main(int argc, char** argv) {
                                                         std::min<int>(o.batch, strata::kernels::kVerifyMaxT));
             const size_t hb = (size_t) hrows * (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
             std::vector<float*> hand((size_t) n_stages - 1, nullptr);
-            for (float*& h : hand) {
+            for (size_t i = 0; i < hand.size(); ++i) {
+                const int dst_dev = split_same ? 0 : stages[i]->dev;
+                const int dst_numa = strata::platform::gpu_numa_node(dst_dev);
                 float* hh = nullptr;
-                if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                    cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+                if (strata::platform::numa_alloc_pinned((void**) &hh, hb, dst_numa,
+                                                        cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &hand[i], hh, 0) != cudaSuccess) {
                     std::fprintf(stderr, "slenderengine serve: the layer-split hand-off allocation failed\n");
                     return 1;
                 }
@@ -14743,7 +14820,10 @@ int main(int argc, char** argv) {
             std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr), hflag_d((size_t) n_stages - 1, nullptr);
             if (overlap)
                 for (size_t i = 0; i < hflag_h.size(); ++i) {
-                    if (cudaHostAlloc((void**) &hflag_h[i], 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                    const int dst_dev = split_same ? 0 : stages[i]->dev;
+                    const int dst_numa = strata::platform::gpu_numa_node(dst_dev);
+                    if (strata::platform::numa_alloc_pinned((void**) &hflag_h[i], 64, dst_numa,
+                                                            cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess ||
                         cudaHostGetDevicePointer((void**) &hflag_d[i], hflag_h[i], 0) != cudaSuccess) {
                         std::fprintf(stderr, "slenderengine serve: the layer-split hand-off flag allocation failed\n");
                         return 1;
@@ -14863,10 +14943,13 @@ int main(int argc, char** argv) {
             const size_t hb = (size_t) strata::kernels::kVerifyNarrowT *
                               (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
             std::vector<float*> hand_b((size_t) n_stages - 1, nullptr);   // the odd windows' hand-off per boundary
-            for (float*& h : hand_b) {
+            for (size_t i = 0; i < hand_b.size(); ++i) {
+                const int dst_dev = split_same ? 0 : stages[i]->dev;
+                const int dst_numa = strata::platform::gpu_numa_node(dst_dev);
                 float* hh = nullptr;
-                if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                    cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+                if (strata::platform::numa_alloc_pinned((void**) &hh, hb, dst_numa,
+                                                        cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &hand_b[i], hh, 0) != cudaSuccess) {
                     std::fprintf(stderr, "slenderengine serve: --pipeline-windows: the second hand-off allocation failed\n");
                     return 1;
                 }
@@ -21603,7 +21686,10 @@ int main(int argc, char** argv) {
                         segs.push_back(sg);
                         used.push_back(&c);
                     }
-                    if (segs.size() < 2) return sp.run(lead.tokens, lead.n, lead.pos0, ce);
+                    if (segs.size() < 2) {
+                        if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+                        return sp.run(lead.tokens, lead.n, lead.pos0, ce);
+                    }
                     for (const CoReq* c : used) {
                         park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -21617,10 +21703,14 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "slenderengine batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
                                  used.size(), (long long) lead.n);
                     std::fflush(stderr);
+                    // Clear any --prefill-pipe force_chunk before run_multi() so lm_prepare() does not decline BCO co-read;
+                    // only apply force_chunk on single-prompt fallback sp.run().
+                    sp.force_chunk(0, false, false);
                     if (!sp.run_multi(segs, ce)) {
                         if (ce.rfind("prefill: multi-prompt read declined", 0) == 0) {   // nothing was read: the usual run
                             std::fprintf(stderr, "slenderengine batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
                             ce.clear();
+                            if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                             return sp.run(lead.tokens, lead.n, lead.pos0, ce);
                         }
                         return false;
@@ -21645,7 +21735,6 @@ int main(int argc, char** argv) {
                         if (!res_sync(false, e)) return false;
                         cudaStreamSynchronize(ver.stream());
                     }
-                    if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
 #if defined(STRATA_HAVE_DFLASH2)
@@ -21689,6 +21778,7 @@ int main(int argc, char** argv) {
                         co_tried = true;
                         run_ok = co_run(q, r, e);
                     } else {
+                        if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                         run_ok = sp.run(ids.data() + q, r - q, q, e);
                     }
 #if defined(STRATA_HAVE_DFLASH2)

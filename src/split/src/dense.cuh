@@ -90,10 +90,10 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
 #pragma unroll
                     for (int tt = 0; tt < TC; ++tt) {
                         if (t0 + tt >= T) break;
-                        int s = __dp4a(w[r].x, a[tt][0], 0);
-                        s = __dp4a(w[r].y, a[tt][1], s);
-                        s = __dp4a(w[r].z, a[tt][2], s);
-                        s = __dp4a(w[r].w, a[tt][3], s);
+                        int s = fnx_dp4a(w[r].x, a[tt][0], 0);
+                        s = fnx_dp4a(w[r].y, a[tt][1], s);
+                        s = fnx_dp4a(w[r].z, a[tt][2], s);
+                        s = fnx_dp4a(w[r].w, a[tt][3], s);
                         acc[r][t0 + tt] = fmaf(dw[r] * da[tt], (float) s, acc[r][t0 + tt]);
                     }
                 }
@@ -130,10 +130,10 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
             const float dw = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
 #pragma unroll
             for (int t = 0; t < T; ++t) {
-                int s = __dp4a(w.x, a[t][0], 0);
-                s = __dp4a(w.y, a[t][1], s);
-                s = __dp4a(w.z, a[t][2], s);
-                s = __dp4a(w.w, a[t][3], s);
+                int s = fnx_dp4a(w.x, a[t][0], 0);
+                s = fnx_dp4a(w.y, a[t][1], s);
+                s = fnx_dp4a(w.z, a[t][2], s);
+                s = fnx_dp4a(w.w, a[t][3], s);
                 acc[r][t] = fmaf(dw * da[t], (float) s, acc[r][t]);
             }
         }
@@ -208,10 +208,10 @@ template <int T> __device__ __noinline__ void shexp_down_128(const ShexpDown& s,
         for (int t = 0; t < T; ++t) {
             const int4 a = *reinterpret_cast<const int4*>(tq + t * 128 + sub_lane * 16);
             const float da = td[t * 4 + b];
-            int dp = __dp4a(w.x, a.x, 0);
-            dp = __dp4a(w.y, a.y, dp);
-            dp = __dp4a(w.z, a.z, dp);
-            dp = __dp4a(w.w, a.w, dp);
+            int dp = fnx_dp4a(w.x, a.x, 0);
+            dp = fnx_dp4a(w.y, a.y, dp);
+            dp = fnx_dp4a(w.z, a.z, dp);
+            dp = fnx_dp4a(w.w, a.w, dp);
             float v = (dw * da) * (float) dp;
             v += __shfl_xor_sync(0xffffffffu, v, 4);
             v += __shfl_xor_sync(0xffffffffu, v, 2);

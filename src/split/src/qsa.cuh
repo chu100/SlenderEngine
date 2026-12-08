@@ -372,6 +372,7 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ q, 
 constexpr int QSC_ROWS = 16, QSC_KEYS = 64, QSC_LD = QSA_DIM + 8, QSC_SLD = 16 + 4;
 __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
                                                       float* __restrict__ scores, int max_pools, const int* pos0p, int T) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     using namespace nvcuda;
     const int t0 = blockIdx.y * QSC_ROWS, j0 = blockIdx.x * QSC_KEYS, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int tl = min(T, t0 + QSC_ROWS) - 1;   // the block's last row sees the most blocks
@@ -419,6 +420,9 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ 
         }
         __syncwarp();
     }
+#else
+    (void) q; (void) pooled; (void) g; (void) scores; (void) max_pools; (void) pos0p; (void) T;
+#endif
 }
 
 // row t's attended positions on this card (block j owned by card kv_card(j)), as local indices kv_local_block(j) * 4 + p % 4, ascending,
@@ -449,10 +453,13 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
             const unsigned bin = in ? (k >> shift) & 255u : 256u;
 #if FNX_HIP
             const unsigned peers = (unsigned) __match_any_sync(0xffffffffull, bin);   // HIP wants a 64-bit mask (wave32: the high half is empty)
+            if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+            if (in) atomicAdd(&hist[bin], 1u);
 #else
             const unsigned peers = __match_any_sync(0xffffffffu, bin);
-#endif
             if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+#endif
         }
         __syncthreads();
         if (tid < 32) {   // the highest bin b > 0 where the count from 255 down reaches want, else 0; acc: the count above b

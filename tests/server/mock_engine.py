@@ -81,6 +81,8 @@ def main() -> int:
 
     # Active batch slots: slot -> {"pos": int, "max_new": int, "produced": int}
     slots: dict[int, dict] = {}
+    slot_cache: dict[int, list[int]] = {}
+    co_pending: list[tuple[int, list[int]]] = []
     last_prompt: list[int] = []
 
     def parse_req(line: str):
@@ -169,6 +171,14 @@ def main() -> int:
         if line.startswith("VRAM"):
             say("VRAM used_mib=1024 free_mib=7168 total_mib=8192")
             continue
+        if line.startswith("BCO "):
+            bparts = line.split()
+            if len(bparts) >= 3:
+                c_slot = int(bparts[1])
+                c_ids = [int(x) for x in bparts[2].split(",") if x]
+                if len(c_ids) >= 3:
+                    co_pending.append((c_slot, c_ids))
+            continue
 
         parsed, err = parse_req(line)
         if err:
@@ -179,11 +189,22 @@ def main() -> int:
         stop_flag.clear()
         bstop_set.discard(slot)
 
-        # Compute simulated prefix reuse
+        # Process any pending BCO co-reads before this BGEN finishes prefill
+        if cmd in ("BGEN", "BGENI") and co_pending:
+            for c_slot, c_ids in co_pending:
+                if c_slot != slot and c_slot not in slots:
+                    slot_cache[c_slot] = list(c_ids[:-1])
+                    say(f"BCOK {c_slot} {len(c_ids) - 1}")
+            co_pending.clear()
+
+        # Compute simulated prefix reuse (per-slot cache for BGEN/BGENI when present, else last_prompt)
+        prev_ids = slot_cache.get(slot, last_prompt) if cmd in ("BGEN", "BGENI") else last_prompt
         reuse = 0
-        while reuse < len(last_prompt) and reuse < len(ids) and last_prompt[reuse] == ids[reuse]:
+        while reuse < len(prev_ids) and reuse < len(ids) and prev_ids[reuse] == ids[reuse]:
             reuse += 1
         last_prompt = list(ids)
+        if cmd in ("BGEN", "BGENI"):
+            slot_cache[slot] = list(ids)
         if reuse > 0:
             say(f"RESUME {reuse}")
         say(f"PP {len(ids) - reuse} {len(ids) - reuse} 5 1000.0")

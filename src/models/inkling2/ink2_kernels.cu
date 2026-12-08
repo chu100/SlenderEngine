@@ -4303,7 +4303,9 @@ __global__ void cpu_moe_doorbell_kernel(CpuMoeIo* io, const float* __restrict__ 
         *(volatile unsigned*) &io->req_seq = seq;
         for (;;) {
             if (cm_seq_load(&io->done_seq) == seq) break;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
             __nanosleep(64);
+#endif
         }
         __threadfence_system();
     }

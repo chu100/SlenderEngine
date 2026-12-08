@@ -143,6 +143,38 @@ int main() {
         CHECK(!floors_exceed_minimum(share_floors({0, 0}, L)));
         CHECK(!below_floors({}, 48, {}));
     }
+    // NUMA-contiguous stage ordering (V100 [S1] + 2x P100 [S2], dual-socket 4-GPU, single-socket/unknown)
+    {
+        // Worst-case interleaved PCI order: P100_0 [S2] -> V100 [S1] -> P100_1 [S2] (2 UPI crossings)
+        // Must reorder to P100_0 [S2] -> P100_1 [S2] -> V100 [S1] (1 UPI crossing, primary fixed at 0)
+        const std::vector<StageNode> bad3 = {{0, 1}, {1, 0}, {2, 1}};
+        CHECK(count_numa_hops(bad3) == 2);
+        const auto good3 = order_stages_by_numa(bad3);
+        CHECK(good3.size() == 3);
+        CHECK(good3[0].dev == 0 && good3[1].dev == 2 && good3[2].dev == 1);
+        CHECK(count_numa_hops(good3) == 1);
+
+        // Already contiguous V100 [S1] -> P100_0 [S2] -> P100_1 [S2]: unchanged (1 UPI crossing)
+        const std::vector<StageNode> v100_first = {{0, 0}, {1, 1}, {2, 1}};
+        const auto res_vf = order_stages_by_numa(v100_first);
+        CHECK(res_vf[0].dev == 0 && res_vf[1].dev == 1 && res_vf[2].dev == 2);
+        CHECK(count_numa_hops(res_vf) == 1);
+
+        // 4-GPU alternating dual-socket: [0:N0, 1:N1, 2:N0, 3:N1] (3 hops) -> [0:N0, 2:N0, 1:N1, 3:N1] (1 hop)
+        const std::vector<StageNode> alt4 = {{0, 0}, {1, 1}, {2, 0}, {3, 1}};
+        CHECK(count_numa_hops(alt4) == 3);
+        const auto ord4 = order_stages_by_numa(alt4);
+        CHECK(ord4[0].dev == 0 && ord4[1].dev == 2 && ord4[2].dev == 1 && ord4[3].dev == 3);
+        CHECK(count_numa_hops(ord4) == 1);
+
+        // Single-socket or unknown (-1) preserves exact order
+        const std::vector<StageNode> single = {{0, 0}, {1, 0}, {2, 0}};
+        const auto os = order_stages_by_numa(single);
+        CHECK(os[0].dev == 0 && os[1].dev == 1 && os[2].dev == 2);
+        const std::vector<StageNode> unk = {{0, -1}, {1, -1}, {2, -1}};
+        const auto ou = order_stages_by_numa(unk);
+        CHECK(ou[0].dev == 0 && ou[1].dev == 1 && ou[2].dev == 2);
+    }
     if (failed == 0) std::printf("split_rules_test: ok\n");
     return failed ? 1 : 0;
 }
