@@ -133,9 +133,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         }
     } else if (mj == 7 && mn == 5) {
         // Turing (sm_75: RTX 20 series / T4 / GTX 16xx):
-        // 16 verified 0-ULP / bitwise / portable Turing speed switches (no sm_80+-only GDN_TC, all <= 64 KiB SMEM).
+        // 18 verified 0-ULP / bitwise / portable Turing speed switches (no sm_80+-only GDN_TC/HC_UPMIX,
+        // keeps Turing's custom iq_kernels mode 4 + sm75_down_em by omitting STRATA_EXP_MODE, all <= 64 KiB SMEM)
+        // + PREFILL_EQUAL & ADAPT_FETCH=2 (<= 13 GiB VRAM, e.g. 8-11 GB RTX 2060-2080 Ti) when !defaults026.
         if (off("STRATA_SM75_PERF")) return t;
         t = {
+            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
             {"STRATA_SIDE_MIXER", "2"},
             {"STRATA_ATTN_DAILY", "1"},
             {"STRATA_GR_UP75", "1"},
@@ -152,8 +155,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_DEQUANT_SIDE", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_LFUSE", "1"},
+            {"STRATA_Q80_ROWS1", "1"},
         };
-        if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
+        if (!defaults026) {
+            t.push_back({"STRATA_PREFILL_EQUAL", "1"});
+            if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
+        }
     } else if (mj == 7 && mn == 0) {
         // Volta (sm_70: Tesla V100 16/32 GB, Titan V):
         // 19 verified bitwise / exact / portable Volta speed switches + PF_WMMA (FP16->FP32 Tensor Core grouped MoE

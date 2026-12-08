@@ -136,10 +136,12 @@ int main() {
         CHECK(nv_default_env(mj, mn, false).empty());
         unset("STRATA_NV_DEFAULTS");
     }
-    // Turing (sm_75): 16 verified 0-ULP / bitwise / portable speed switches (no sm_80+-only GDN_TC)
+    // Turing (sm_75): 18 verified 0-ULP / bitwise / portable speed switches + PREFILL_EQUAL (!defaults026),
+    // no sm_80+-only GDN_TC / HC_UPMIX and no STRATA_EXP_MODE (keeps Turing mode 4 + sm75_down_em)
     {
         const auto t = nv_default_env(7, 5, false);
-        CHECK(t.size() == 16);
+        CHECK(t.size() == 19);
+        CHECK(find(t, "STRATA_CPU_IQ_ALL_EXACT1") && *find(t, "STRATA_CPU_IQ_ALL_EXACT1") == "1");
         CHECK(find(t, "STRATA_SIDE_MIXER") && *find(t, "STRATA_SIDE_MIXER") == "2");
         CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
         CHECK(find(t, "STRATA_GR_UP75") && *find(t, "STRATA_GR_UP75") == "1");
@@ -156,7 +158,15 @@ int main() {
         CHECK(find(t, "STRATA_DEQUANT_SIDE") && *find(t, "STRATA_DEQUANT_SIDE") == "1");
         CHECK(find(t, "STRATA_PLE_COPY_STREAM") && *find(t, "STRATA_PLE_COPY_STREAM") == "1");
         CHECK(find(t, "STRATA_LFUSE") && *find(t, "STRATA_LFUSE") == "1");
-        CHECK(!find(t, "STRATA_GDN_TC"));
+        CHECK(find(t, "STRATA_Q80_ROWS1") && *find(t, "STRATA_Q80_ROWS1") == "1");
+        CHECK(find(t, "STRATA_PREFILL_EQUAL") && *find(t, "STRATA_PREFILL_EQUAL") == "1");
+        CHECK(!find(t, "STRATA_GDN_TC") && !find(t, "STRATA_HC_UPMIX") && !find(t, "STRATA_EXP_MODE"));
+        const auto t026 = nv_default_env(7, 5, true);
+        CHECK(t026.size() == 18 && !find(t026, "STRATA_PREFILL_EQUAL"));
+        const auto t11 = nv_default_env(7, 5, false, 11ull << 30);
+        CHECK(t11.size() == 20 && find(t11, "STRATA_ADAPT_FETCH") && *find(t11, "STRATA_ADAPT_FETCH") == "2");
+        const auto t16 = nv_default_env(7, 5, false, 16ull << 30);
+        CHECK(t16.size() == 19 && !find(t16, "STRATA_ADAPT_FETCH"));
         put("STRATA_SM75_PERF", "0");
         CHECK(nv_default_env(7, 5, false).empty());
         unset("STRATA_SM75_PERF");

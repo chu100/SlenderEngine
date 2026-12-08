@@ -214,43 +214,137 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const void* __restr
     if (warp == 0) cache_plan(gu, nj, layer, ec, list);
 }
 
+// Branchless 6-bit scale and min extraction for Q4_K sub-block pair (2*jg, 2*jg+1) from the 16-byte header.
+__device__ __forceinline__ void dn_q4k_scale_min_pair(const uint4& hdr, int jg, float& sc0, float& m0, float& sc1, float& m1) {
+    const int sh = (jg & 1) * 16;
+    const uint32_t s0 = (hdr.y >> sh) & 0xFFFFu;
+    const uint32_t s2 = (hdr.z >> sh) & 0xFFFFu;
+    const uint32_t s4 = (hdr.w >> sh) & 0xFFFFu;
+    const uint32_t sc_pair = (jg < 2) ? (s0 & 0x3F3Fu) : ((s4 & 0x0F0Fu) | ((s0 & 0xC0C0u) >> 2));
+    const uint32_t m_pair  = (jg < 2) ? (s2 & 0x3F3Fu) : (((s4 >> 4) & 0x0F0Fu) | ((s2 & 0xC0C0u) >> 2));
+    sc0 = (float) (sc_pair & 0xFFu);
+    sc1 = (float) (sc_pair >> 8);
+    m0  = (float) (m_pair & 0xFFu);
+    m1  = (float) (m_pair >> 8);
+}
+
 // rows of one job: tmp[j] = W row . y[ys[j]] for j < n <= TT, G lanes per row
 template <ggml_type type, int G, int TT>
 __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, int n, const block_q8_1* y, const int* ys,
                                          int y_stride, float* tmp) {
-    constexpr int qk = ggml_cuda_type_traits<type>::qk, qi = ggml_cuda_type_traits<type>::qi, vdr = vdr_of<type>();
-    constexpr int per_block = qi / vdr;
-    static_assert(G >= per_block && G % per_block == 0, "G must cover a block");
-    constexpr int bpi = G / per_block;
-    const int gl = threadIdx.x % G, bpr = ncols / qk;
-    if (live) {
-        if constexpr (type == GGML_TYPE_Q8_0) {
-            // Hoist block_q8_0 weight loads (scale + 2x int32 packed int8) once across all j < n rows of the job (0-ULP bit-exact).
-#pragma unroll 2
-            for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
-                const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
-                const block_q8_0* bx = reinterpret_cast<const block_q8_0*>(wr) + kbx;
-                const float dx = __half2float(bx->d);
-                const int v0 = get_int_b2(bx->qs, kqs + 0);
-                const int v1 = get_int_b2(bx->qs, kqs + 1);
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        // Weight-hoisted coalesced Q4_K / Q5_K path: 8 lanes per 256-weight super-block (144 B Q4_K / 176 B Q5_K;
+        // each lane loads 16 B = uint4 of qs -> one coalesced 128-byte LDG.E.128 per row), unpacking scales/mins
+        // and high bits once and reusing weights across all j < n tokens in registers.
+        constexpr bool IS_Q5 = (type == GGML_TYPE_Q5_K);
+        constexpr int per_blk = 8;
+        constexpr size_t blk_bytes = IS_Q5 ? 176u : 144u;
+        constexpr size_t qs_off = IS_Q5 ? 48u : 16u;
+        static_assert(G >= per_blk && G % per_blk == 0, "G must cover a Q4_K/Q5_K block (8 lanes)");
+        constexpr int bpi = G / per_blk;
+        const int gl = threadIdx.x % G, bpr = ncols / QK_K;
+        const int sub = gl % per_blk;       // 0..7
+        const int jg = sub >> 1;            // 0..3 (32-byte qs chunk: sub-blocks 2*jg, 2*jg+1)
+        const int q_half = sub & 1;         // 0 or 1 (16-byte half of the 32-byte chunk)
+        const int q8_off = q_half * 4;      // 4 int32s (16 int8s) per half
+        if (live) {
+            for (int kbx = gl / per_blk; kbx < bpr; kbx += bpi) {
+                const char* blk = wr + (size_t) kbx * blk_bytes;
+                const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
+                const uint4 qv  = __ldg(reinterpret_cast<const uint4*>(blk + qs_off + sub * 16));
+                const float d    = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xFFFFu)));
+                const float dmin = __half2float(__ushort_as_half((uint16_t) (hdr.x >> 16)));
+                float sc0, m0, sc1, m1;
+                dn_q4k_scale_min_pair(hdr, jg, sc0, m0, sc1, m1);
+                const float d_sc0 = d * sc0, d_sc1 = d * sc1;
+                const float dm_m0 = dmin * m0, dm_m1 = dmin * m1;
+                uint32_t u0_lo = qv.x & 0x0F0F0F0Fu, u0_hi = (qv.x >> 4) & 0x0F0F0F0Fu;
+                uint32_t u1_lo = qv.y & 0x0F0F0F0Fu, u1_hi = (qv.y >> 4) & 0x0F0F0F0Fu;
+                uint32_t u2_lo = qv.z & 0x0F0F0F0Fu, u2_hi = (qv.z >> 4) & 0x0F0F0F0Fu;
+                uint32_t u3_lo = qv.w & 0x0F0F0F0Fu, u3_hi = (qv.w >> 4) & 0x0F0F0F0Fu;
+                if constexpr (IS_Q5) {
+                    const uint4 hv = __ldg(reinterpret_cast<const uint4*>(blk + 16 + q_half * 16));
+                    const int sh_lo = 2 * jg, sh_hi = 2 * jg + 1;
+                    u0_lo |= ((hv.x >> sh_lo) & 0x01010101u) << 4;
+                    u0_hi |= ((hv.x >> sh_hi) & 0x01010101u) << 4;
+                    u1_lo |= ((hv.y >> sh_lo) & 0x01010101u) << 4;
+                    u1_hi |= ((hv.y >> sh_hi) & 0x01010101u) << 4;
+                    u2_lo |= ((hv.z >> sh_lo) & 0x01010101u) << 4;
+                    u2_hi |= ((hv.z >> sh_hi) & 0x01010101u) << 4;
+                    u3_lo |= ((hv.w >> sh_lo) & 0x01010101u) << 4;
+                    u3_hi |= ((hv.w >> sh_hi) & 0x01010101u) << 4;
+                }
+                const int q0_lo = (int) u0_lo, q0_hi = (int) u0_hi;
+                const int q1_lo = (int) u1_lo, q1_hi = (int) u1_hi;
+                const int q2_lo = (int) u2_lo, q2_hi = (int) u2_hi;
+                const int q3_lo = (int) u3_lo, q3_hi = (int) u3_hi;
+                const int kby = kbx * 8 + jg * 2;
 #pragma unroll
-                for (int j = 0; j < TT; ++j)
-                    if (j < n) {
-                        const block_q8_1* by = y + (size_t) ys[j] * y_stride + kby;
-                        const int u0 = get_int_b4(by->qs, kqs + 0);
-                        const int u1 = get_int_b4(by->qs, kqs + 1);
-                        int sumi = ggml_cuda_dp4a(v0, u0, 0);
-                        sumi = ggml_cuda_dp4a(v1, u1, sumi);
-                        tmp[j] += (float) sumi * (dx * __low2float(by->ds));
-                    }
+                for (int j = 0; j < TT; ++j) {
+                    if (j >= n) break;
+                    const block_q8_1* yb = y + (size_t) ys[j] * y_stride + kby;
+                    const int* a0 = reinterpret_cast<const int*>(yb[0].qs) + q8_off;
+                    const int* a1 = reinterpret_cast<const int*>(yb[1].qs) + q8_off;
+                    const int al0 = a0[0], al1 = a0[1], al2 = a0[2], al3 = a0[3];
+                    const int ah0 = a1[0], ah1 = a1[1], ah2 = a1[2], ah3 = a1[3];
+                    int dl = ggml_cuda_dp4a(q0_lo, al0, 0);
+                    dl = ggml_cuda_dp4a(q1_lo, al1, dl);
+                    dl = ggml_cuda_dp4a(q2_lo, al2, dl);
+                    dl = ggml_cuda_dp4a(q3_lo, al3, dl);
+                    int dh = ggml_cuda_dp4a(q0_hi, ah0, 0);
+                    dh = ggml_cuda_dp4a(q1_hi, ah1, dh);
+                    dh = ggml_cuda_dp4a(q2_hi, ah2, dh);
+                    dh = ggml_cuda_dp4a(q3_hi, ah3, dh);
+                    int sl = ggml_cuda_dp4a(0x01010101, al0, 0);
+                    sl = ggml_cuda_dp4a(0x01010101, al1, sl);
+                    sl = ggml_cuda_dp4a(0x01010101, al2, sl);
+                    sl = ggml_cuda_dp4a(0x01010101, al3, sl);
+                    int sh = ggml_cuda_dp4a(0x01010101, ah0, 0);
+                    sh = ggml_cuda_dp4a(0x01010101, ah1, sh);
+                    sh = ggml_cuda_dp4a(0x01010101, ah2, sh);
+                    sh = ggml_cuda_dp4a(0x01010101, ah3, sh);
+                    const float d8l = __low2float(yb[0].ds);
+                    const float d8h = __low2float(yb[1].ds);
+                    tmp[j] += d8l * (d_sc0 * (float) dl - dm_m0 * (float) sl)
+                            + d8h * (d_sc1 * (float) dh - dm_m1 * (float) sh);
+                }
             }
-        } else {
-#pragma unroll 8
-            for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
-                const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
+        }
+    } else {
+        constexpr int qk = ggml_cuda_type_traits<type>::qk, qi = ggml_cuda_type_traits<type>::qi, vdr = vdr_of<type>();
+        constexpr int per_block = qi / vdr;
+        static_assert(G >= per_block && G % per_block == 0, "G must cover a block");
+        constexpr int bpi = G / per_block;
+        const int gl = threadIdx.x % G, bpr = ncols / qk;
+        if (live) {
+            if constexpr (type == GGML_TYPE_Q8_0) {
+                // Hoist block_q8_0 weight loads (scale + 2x int32 packed int8) once across all j < n rows of the job (0-ULP bit-exact).
+#pragma unroll 2
+                for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
+                    const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
+                    const block_q8_0* bx = reinterpret_cast<const block_q8_0*>(wr) + kbx;
+                    const float dx = __half2float(bx->d);
+                    const int v0 = get_int_b2(bx->qs, kqs + 0);
+                    const int v1 = get_int_b2(bx->qs, kqs + 1);
 #pragma unroll
-                for (int j = 0; j < TT; ++j)
-                    if (j < n) tmp[j] += vdot<type>(wr, y + (size_t) ys[j] * y_stride + kby, kbx, kqs);
+                    for (int j = 0; j < TT; ++j)
+                        if (j < n) {
+                            const block_q8_1* by = y + (size_t) ys[j] * y_stride + kby;
+                            const int u0 = get_int_b4(by->qs, kqs + 0);
+                            const int u1 = get_int_b4(by->qs, kqs + 1);
+                            int sumi = ggml_cuda_dp4a(v0, u0, 0);
+                            sumi = ggml_cuda_dp4a(v1, u1, sumi);
+                            tmp[j] += (float) sumi * (dx * __low2float(by->ds));
+                        }
+                }
+            } else {
+#pragma unroll 8
+                for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
+                    const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
+#pragma unroll
+                    for (int j = 0; j < TT; ++j)
+                        if (j < n) tmp[j] += vdot<type>(wr, y + (size_t) ys[j] * y_stride + kby, kbx, kqs);
+                }
             }
         }
     }
@@ -501,6 +595,10 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
 }
 
 template <ggml_type type> constexpr int per_block_of() { return ggml_cuda_type_traits<type>::qi / vdr_of<type>(); }
+template <ggml_type type> constexpr int down_q256_g() {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) return 8;
+    else return per_block_of<type>();
+}
 template <ggml_type type> constexpr bool unit_ok(int U) { return U % ggml_cuda_type_traits<type>::qk == 0; }
 
 // lanes per row: enough to keep every block of a row busy (as mmvq picks them)
@@ -662,7 +760,7 @@ void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njo
             const int rpb = DN_THREADS / (w.ncols / DN_U);
             k_moe_down_big<TA><<<dim3((w.nrows + rpb - 1) / rpb, njobs_cap), DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*) in, out);
         } else {
-            constexpr int qk = ggml_cuda_type_traits<TA>::qk, G = per_block_of<TA>();
+            constexpr int qk = ggml_cuda_type_traits<TA>::qk, G = down_q256_g<TA>();
             if (w.ncols % qk != 0 || w.ncols / DN_U > DN_MAXB)
                 throw std::runtime_error("moe_down: 256-block shape does not fit");
             const dim3 grid((w.nrows + DN_THREADS / G - 1) / (DN_THREADS / G), njobs_cap);
@@ -823,7 +921,7 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
                 k_moe_down<TA, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
             }
         } else {
-            constexpr int qk = ggml_cuda_type_traits<TA>::qk, G = per_block_of<TA>();
+            constexpr int qk = ggml_cuda_type_traits<TA>::qk, G = down_q256_g<TA>();
             if (w.ncols % qk != 0 || w.ncols / DN_U > DN_MAXB)
                 throw std::runtime_error("moe_down: 256-block shape does not fit");
             const dim3 grid((w.nrows + DN_THREADS / G - 1) / (DN_THREADS / G), njobs_max);

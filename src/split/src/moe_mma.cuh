@@ -220,40 +220,81 @@ template <> struct MmTile<GGML_TYPE_Q5_1> {
     }
 };
 template <> struct MmTile<GGML_TYPE_Q8_0> {
-    uint16_t v[17];
-    bool live, item;
+    uint32_t raw[9];
+    int r_lim;
+    // Warp-cooperative coalesced Q8_0 fetch: each warp loads its 16 rows x 68 B (17 uint32_t) as 8 coalesced
+    // 64-byte half-warp loads (2 rows x 16 uint32_t per instruction) + 1 half-warp load for word 16, eliminating
+    // the 272 uncoalesced 2-byte loads/warp while keeping bit-exact FP16 dequantization and zero spills.
     __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
-        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
-        item = u * 32 < kc;
-        live = item && row < nrows;
-        if (live) {
-            const uint16_t* b = reinterpret_cast<const uint16_t*>((const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * 34);
+        static_assert(MM_THREADS == 128 && MM_PASS == 64 && MM_KC == 64, "Q8_0 warp-cooperative tile layout");
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const int h = lane >> 4, l = lane & 15;
+        const int row_base = row0 + warp * 16;
+        r_lim = nrows - row_base;
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(we) + (size_t) (k0 / 32) * 34;
+        const bool fast = (kc == 64) && ((((uintptr_t) base | row_a) & 3u) == 0u);
+        if (fast) {
 #pragma unroll
-            for (int l = 0; l < 17; ++l) v[l] = b[l];
+            for (int k = 0; k < 8; ++k) {
+                const int rl = 2 * k + h;
+                raw[k] = rl < r_lim
+                             ? __ldg(reinterpret_cast<const uint32_t*>(base + (size_t) (row_base + rl) * row_a) + l)
+                             : 0u;
+            }
+            raw[8] = (lane < 16 && lane < r_lim)
+                         ? __ldg(reinterpret_cast<const uint32_t*>(base + (size_t) (row_base + lane) * row_a) + 16)
+                         : 0u;
+        } else {
+            const int nbytes = (kc / 32) * 34;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int rl = 2 * k + h;
+                uint32_t v = 0u;
+                if (rl < r_lim && l * 4 < nbytes) {
+                    const uint8_t* bp = base + (size_t) (row_base + rl) * row_a + l * 4;
+                    v = (uint32_t) *reinterpret_cast<const uint16_t*>(bp);
+                    if (l * 4 + 2 < nbytes) v |= (uint32_t) *reinterpret_cast<const uint16_t*>(bp + 2) << 16;
+                }
+                raw[k] = v;
+            }
+            uint32_t v8 = 0u;
+            if (lane < 16 && lane < r_lim && 64 < nbytes) {
+                const uint8_t* bp = base + (size_t) (row_base + lane) * row_a + 64;
+                v8 = (uint32_t) *reinterpret_cast<const uint16_t*>(bp)
+                   | ((uint32_t) *reinterpret_cast<const uint16_t*>(bp + 2) << 16);
+            }
+            raw[8] = v8;
         }
     }
     // the signed quants offset by 128 (bytes 0..255), so the f16 is 1152 + q: minus 1152, times d
     __device__ __forceinline__ void put(int, int kc, __half* sw) const {
-        if (!item) return;
-        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
-        __half2 y[16];
-        if (live) {
-            const __half2 d = __half2half2(__ushort_as_half(v[0]));
-            const __half2 k = __half2half2(__ushort_as_half(0x6480));   // 1152
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const int h = lane >> 4, l = lane & 15;
+        const __half2 k1152 = __half2half2(__ushort_as_half(0x6480));   // 1152
+        const bool active_col = l * 4 < kc;
 #pragma unroll
-            for (int w = 0; w < 8; ++w) {
-                const uint32_t a = ((uint32_t) v[1 + 2 * w] | ((uint32_t) v[2 + 2 * w] << 16)) ^ 0x80808080u;
+        for (int k = 0; k < 8; ++k) {
+            const int rl = 2 * k + h;
+            const uint32_t w_cur = raw[k];
+            const uint32_t w_next = __shfl_sync(0xffffffffu, w_cur, (lane + 1) & 31);
+            const uint32_t w_last = __shfl_sync(0xffffffffu, raw[8], rl);
+            const uint32_t w_d0 = __shfl_sync(0xffffffffu, w_cur, h * 16);
+            const uint32_t w_d1 = __shfl_sync(0xffffffffu, w_cur, h * 16 + 8);
+            if (!active_col) continue;
+            __half2 y[2];
+            if (rl < r_lim) {
+                const uint32_t q4 = (l < 8) ? ((w_cur >> 16) | (w_next << 16)) : ((l < 15) ? w_next : w_last);
+                const uint16_t d_u16 = (l < 8) ? (uint16_t) (w_d0 & 0xFFFFu) : (uint16_t) (w_d1 >> 16);
+                const __half2 d = __half2half2(__ushort_as_half(d_u16));
                 __half2 x0, x1;
-                mm_bytes_h2(a, k, x0, x1);
-                y[2 * w] = __hmul2(x0, d);
-                y[2 * w + 1] = __hmul2(x1, d);
+                mm_bytes_h2(q4 ^ 0x80808080u, k1152, x0, x1);
+                y[0] = __hmul2(x0, d);
+                y[1] = __hmul2(x1, d);
+            } else {
+                y[0] = y[1] = __float2half2_rn(0.f);
             }
-        } else {
-#pragma unroll
-            for (int l = 0; l < 16; ++l) y[l] = __float2half2_rn(0.f);
+            *reinterpret_cast<uint2*>(sw + (warp * 16 + rl) * MM_LD + l * 4) = *reinterpret_cast<const uint2*>(y);
         }
-        mm_store8(sw + r * MM_LD + u * 32, y);
-        mm_store8(sw + r * MM_LD + u * 32 + 16, y + 8);
     }
 };
 
