@@ -9,6 +9,7 @@
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/thread_name.hpp"
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/coproc_client.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -7190,7 +7191,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (e >= 0 && e < d.n_expert) {
                     seen[(size_t) e] = (int16_t) q;
                     if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                        !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
+                        !(d.peer != nullptr && d.peer->has(d.layers, e)) &&
+                        !(d.coproc != nullptr && d.coproc->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
                 }
             } else {
                 next_of[tail_of[q]] = (int16_t) i;
@@ -7231,6 +7233,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[distinct[q]];
                 if (e < 0 || e >= d.n_expert || minr[q] < tail_low) continue;
                 if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // resident
+                if (d.coproc != nullptr && d.coproc->has(d.layers, e)) continue;   // resident on co-processor GPU
                 if (minr[q] < tail_rank && d.src->in_ram_tier(d.layers, e)) continue;   // STRATA_ROUTE_TAIL_SKIP_FILE: in RAM, so kept
                 // BND-2 STRATA_ROUTE_TAIL_SKIP_FILE_LAYERS=a-b[,c-d] (opt-in): the file skip's lower rank only in these layers;
                 // the other layers keep the STRATA_ROUTE_TAIL_SKIP rank (protected layers).  Unset: every layer.
@@ -7378,6 +7381,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
                     kd = 2;                        // multi-GPU: the second GPU computes it
+                } else if (d.coproc != nullptr && d.coproc->has(d.layers, e)) {
+                    kd = kKindCoproc;              // heterogeneous co-processor GPU computes it over SHM
                 } else if (helper_holds(e)) {
                     // left to the helper: kind -1 until RemoteExperts::begin() claims the row (see above)
                 } else if (d.fs != nullptr && d.fs->take(d.layers, e, ptr)) {
@@ -7562,7 +7567,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int32_t e = ids[i];
             kind[i] = (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0
-                    : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
+                    : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2
+                    : (e >= 0 && e < d.n_expert && d.coproc != nullptr && d.coproc->has(d.layers, e)) ? kKindCoproc : -1;
         }
     }
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
@@ -7571,6 +7577,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             std::fprintf(stderr, "slenderengine: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts could not be launched";
+            d.fail_layer = d.layers;
+            return;
+        }
+    }
+    if (d.coproc != nullptr) {               // heterogeneous co-processor: launch before CPU work for 3-way overlap
+        std::string cerr;
+        if (!d.coproc->launch(d.layers, x_f, ids, n_tok, k, kind, h_dim, cerr)) {
+            std::fprintf(stderr, "slenderengine: %s (layer %lld)\n", cerr.c_str(), (long long) d.layers);
+            d.failed = true;
+            d.fail = "the co-processor GPU's experts could not be launched";
             d.fail_layer = d.layers;
             return;
         }
@@ -7755,9 +7771,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (kind[i] == 0) ++d.cache_hits;
                 else ++d.offload_entries;                       // #588: PCIe or another GPU
                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
+                if (kind[i] == kKindCoproc && d.coproc != nullptr) ++d.coproc_entries;
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
+                // coproc: finish() overwrites every kind == kKindCoproc row after the CPU loop;
                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
                 if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
+                      (kind[i] == kKindCoproc && d.coproc != nullptr) ||
                       (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
                     std::memset(row, 0, (size_t) h_dim * sizeof(float));
                 continue;
@@ -7937,6 +7956,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (!d.remote[r]->finish(out, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+    }
+    if (d.coproc != nullptr) {               // heterogeneous co-processor: collect rows into mapped host `out`
+        std::string cerr;
+        if (!d.coproc->finish(out, h_dim, cerr)) {
+            std::fprintf(stderr, "slenderengine: %s (layer %lld)\n", cerr.c_str(), (long long) d.layers);
+            d.failed = true;
+            d.fail = "the co-processor GPU's experts failed";
+            d.fail_layer = d.layers;
+            return;
+        }
     }
     if (d.peer != nullptr) {                 // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;

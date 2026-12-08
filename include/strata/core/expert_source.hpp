@@ -52,6 +52,7 @@ struct ExpertLayout;
 namespace strata::core {
 
 class PeerExperts;   // multi-GPU: the second GPU's expert tier (peer_experts.hpp)
+class CoprocClient;  // heterogeneous cold-expert co-processor over lock-free SHM (coproc_client.hpp)
 class RemoteExperts;
 struct LoadStats;
 
@@ -859,6 +860,9 @@ struct ExpertDispatch {
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).
     PeerExperts* peer = nullptr;
     int64_t peer_entries = 0;      ///< routed entries the peer served in verify windows
+    /// Heterogeneous co-processor (e.g. CUDA primary + HIP sidecar over SHM, kind 3).
+    CoprocClient* coproc = nullptr;
+    int64_t coproc_entries = 0;    ///< routed entries the co-processor served in verify windows
     /// Set when `dispatch` could not produce an answer.  The loop itself has no error channel, so this is
     /// where a source failure surfaces: the driver checks it after `session_loop` returns rather than the
     /// engine computing from a half-filled `parts`.

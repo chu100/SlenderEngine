@@ -51,6 +51,7 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/p2p.hpp"
+#include "strata/core/coproc_client.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/layout.hpp"
@@ -937,6 +938,9 @@ struct Options {
     /// the prompt path's rows per layer the peer computes: -1 = half of chunk x top-k, 0 = the prompt path stays on
     /// the primary
     int64_t peer_prefill_rows = -1;
+    /// Heterogeneous cold-expert GPU co-processor over lock-free POSIX SHM (e.g. CUDA primary + HIP sidecar).
+    /// Empty (default) = off (zero overhead). Set via --coproc-shm <name>, --coproc-hip, or SLENDER_COPROC_SHM.
+    std::string coproc_shm;
     /// The PLE gather's prefetch, as an A/B arm.  The gather measured 2.10-2.61 ms/token because its sixteen
     /// row reads are sixteen SEPARATE page faults into a 26.8 GB mapping; see `ple_prefetch_enable`.
     bool no_ple_prefetch = false;
@@ -1470,6 +1474,10 @@ void usage() {
                  "  --peer-adapt-swaps N  peer cache swaps per adaptation step (default: --adapt-swaps)\n"
                  "  --peer-prefill-rows N  prompt rows per layer the peer computes (default half of chunk x top-k;\n"
                  "                       0 = the prompt path stays on the primary)\n"
+                 "  --coproc-shm NAME    connect to a heterogeneous cold-expert GPU co-processor worker over POSIX\n"
+                 "                       shared memory (e.g. slenderengine-coproc-hip on a secondary AMD GPU).\n"
+                 "                       Off by default (zero overhead). Also settable via SLENDER_COPROC_SHM.\n"
+                 "  --coproc-hip         shorthand for --coproc-shm slender_coproc (or SLENDER_COPROC_SHM)\n"
                  "  --expert-cache-per-layer  R4.2g: give each layer its OWN slots instead of letting the first\n"
                  "                       position take all of them.  The default policy fills in arrival order\n"
                  "                       from one shared counter, so 256 slots went to ~26 layers of position 0\n"
@@ -3335,6 +3343,7 @@ std::string nibble_refusal(const Options& o) {
     }
     if (std::string e = nib::env_conflicts(); !e.empty()) return e;
     if (o.peer_device >= 1) return "--peer-device (its cache holds GGUF blobs)";
+    if (!o.coproc_shm.empty()) return "--coproc-shm (co-processor holds GGUF blobs)";
     for (size_t r = 0; r < o.expert_cache_remote.size(); ++r)
         if (o.expert_cache_remote[r] > 0 || o.expert_cache_remote_auto[r])
             return "remote expert caches (--expert-cache-device1..3 hold GGUF blobs)";
@@ -4251,7 +4260,7 @@ int main(int argc, char** argv) {
                                        "--draft-cap", "--control-vector", "--control-vector-scaled",
                                        "--cvec-mode", "--cvec-dir", "--eos-ids", "--peer-device",
                                        "--peer-reserve-mib", "--peer-slots", "--peer-adapt-swaps",
-                                       "--peer-prefill-rows", "--expert-profile", "--expert-profile-save",
+                                       "--peer-prefill-rows", "--coproc-shm", "--expert-profile", "--expert-profile-save",
                                        "--expert-profile-save-every", "--ssd-stripe",
                                        "--shared-expert-arena", "--ram-keep-gib", "--resident-budget-gib",
                                        "--inkling-kv", "--inkling-acc", "--inkling-sparse-topk",
@@ -4896,6 +4905,10 @@ int main(int argc, char** argv) {
         else if (a == "--peer-slots") o.peer_slots = std::atoll(next("--peer-slots"));
         else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = std::atoi(next("--peer-adapt-swaps"));
         else if (a == "--peer-prefill-rows") o.peer_prefill_rows = std::atoll(next("--peer-prefill-rows"));
+        else if (a == "--coproc-shm") o.coproc_shm = next("--coproc-shm");
+        else if (a == "--coproc-hip") {
+            if (o.coproc_shm.empty()) o.coproc_shm = "slender_coproc";
+        }
         else if (a == "--no-hit-poke") o.no_hit_poke = true;
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--expert-profile-save") o.expert_profile_save = next("--expert-profile-save");
@@ -4978,6 +4991,10 @@ int main(int argc, char** argv) {
         const char* hv = std::getenv("STRATA_RESIDENT_HEADROOM_GIB");
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
+    }
+    if (o.coproc_shm.empty()) {
+        if (const char* v = std::getenv("SLENDER_COPROC_SHM"); v != nullptr && v[0] != '\0')
+            o.coproc_shm = v;
     }
     // Resolve native-pack detection + auto --expert-cache / --prefill auto BEFORE arch-specific prefill ceiling
     // raises (gfx1151 / NVIDIA sm_80+ / gfx12), auto_profile_elig, suffix_draft, and adapt_warm_every so zero-config
@@ -11807,6 +11824,10 @@ int main(int argc, char** argv) {
     // ---- Multi-GPU: the second GPU's expert tier, filled with the ranked pairs the primary does not hold
     strata::core::PeerExperts peer;
     if (o.peer_device >= 1) {
+        if (!o.coproc_shm.empty()) {
+            std::fprintf(stderr, "slenderengine: --coproc-shm cannot be combined with --peer-device\n");
+            return 2;
+        }
         if (profile.empty() || srcp == nullptr || o.expert_cache <= 0) {
             std::fprintf(stderr, "slenderengine: --peer-device needs --expert-profile and the expert cache\n");
             return 1;
@@ -11821,6 +11842,30 @@ int main(int argc, char** argv) {
                              "%lld that is %lld of %lld on the GPUs\n", o.peer_device, (long long) peer.resident(), peer.gib(),
                      std::chrono::duration<double>(Clock::now() - tp0).count(), (long long) xcache.slots(),
                      (long long) (peer.resident() + xcache.slots()), (long long) (g.n_layers * g.n_expert));
+    }
+
+    // ---- Heterogeneous Cold-Expert GPU Co-Processor (e.g. CUDA primary + HIP sidecar over POSIX SHM)
+    strata::core::CoprocClient coproc;
+    if (!o.coproc_shm.empty()) {
+        if (srcp == nullptr) {
+            std::fprintf(stderr, "slenderengine: --coproc-shm requires a native expert source\n");
+            return 1;
+        }
+        const auto tc0 = Clock::now();
+        if (!coproc.open(o.coproc_shm, profile, xcache, g.n_layers, g.n_expert, g.n_embd, g.n_ff,
+                         o.native_preset, o.pack, 180000, err)) {
+            std::fprintf(stderr, "slenderengine: %s\n", err.c_str());
+            return 1;
+        }
+        const int64_t total_ex = g.n_layers * g.n_expert;
+        const int64_t primary_res = xcache.valid() ? xcache.resident() : 0;
+        const int64_t combined = primary_res + coproc.resident();
+        std::fprintf(stderr,
+                     "slenderengine: coproc: %s holds %lld cold experts (%.2f GiB, ready in %.1f s) -> combined "
+                     "%lld/%lld experts (%.1f%%) in VRAM!\n",
+                     coproc.device_name().c_str(), (long long) coproc.resident(), coproc.gib(),
+                     std::chrono::duration<double>(Clock::now() - tc0).count(), (long long) combined,
+                     (long long) total_ex, total_ex > 0 ? 100.0 * (double) combined / (double) total_ex : 0.0);
     }
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "slenderengine: %s\n", err.c_str()); return 1; }
@@ -11838,6 +11883,7 @@ int main(int argc, char** argv) {
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
     drive.d.peer = peer.valid() ? &peer : nullptr;
+    drive.d.coproc = coproc.valid() ? &coproc : nullptr;
     drive.d.hit_cpu_order = o.expert_cache_cpu_order;
     drive.d.split_rows = !o.no_split_rows;
     drive.d.pool = &pool;
@@ -15566,7 +15612,7 @@ int main(int argc, char** argv) {
         // complements (`lookahead_device_aliases()`, patched stream-ordered in `pre_launch_` for non-pipelined windows).
         const bool la_dyn_ptrs_main = (srcp == &src && src.lookahead_device_aliases() && !pipe);
         std::vector<uint64_t> q9_host_ptrs_main;
-        if (srcp != nullptr && (srcp->stable_device_aliases() || la_dyn_ptrs_main)) {
+        if (srcp != nullptr && !coproc.valid() && (srcp->stable_device_aliases() || la_dyn_ptrs_main)) {
             const int64_t total_ex = g.n_layers * g.n_expert;
             q9_host_ptrs_main.resize((size_t) total_ex, 0);
             bool any_ptr = false;
@@ -17439,6 +17485,7 @@ int main(int argc, char** argv) {
                         const int32_t rk = profile_rank[base + (size_t) e];
                         if (r[e] < 0) {
                             if (u[e] >= cand_floor && !(peer.valid() && peer.has(l, e)) &&
+                                !(coproc.valid() && coproc.has(l, e)) &&
                                 !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) &&
                                 !fetch_skips(l, e) && !lay.is_cold(l, e))
                                 cand.push_back({u[e], rk, l, e});
@@ -17489,7 +17536,7 @@ int main(int argc, char** argv) {
                     cfg.min_gain_tail = 1.0f;
                     cfg.write_through = drive.d.slru_write_through;
                     cfg.skip_cand = [&](int32_t l, int32_t e) {
-                        return (peer.valid() && peer.has(l, e)) ||
+                        return (peer.valid() && peer.has(l, e)) || (coproc.valid() && coproc.has(l, e)) ||
                                (remote_opt && remote_opt->owns(l, e)) || helper_holds(l, e) ||
                                fetch_skips(l, e) || lay.is_cold(l, e);
                     };
@@ -17548,7 +17595,7 @@ int main(int argc, char** argv) {
                     cfg.min_gain_tail = 1.0f;
                     cfg.write_through = drive.d.slru_write_through;
                     cfg.skip_cand = [&](int32_t l, int32_t e) {
-                        return (peer.valid() && peer.has(l, e)) ||
+                        return (peer.valid() && peer.has(l, e)) || (coproc.valid() && coproc.has(l, e)) ||
                                (remote_opt && remote_opt->owns(l, e)) || helper_holds(l, e) ||
                                fetch_skips(l, e) || lay.is_cold(l, e);
                     };
@@ -27242,6 +27289,17 @@ int main(int argc, char** argv) {
                             (long long) (src.file_reads() - files0),
                             src.file_reads() > files0 ? 100.0 * (double) src.warmed_hits() / (double) (src.file_reads() - files0) : 0.0,
                             rounds > 0 ? drive.d.lookahead->busy_ms() / rounds : 0.0, (long long) drive.d.lookahead->skipped());
+        }
+        if (rounds > 0 && coproc.valid()) {
+            const int64_t primary_misses = drive.d.offload_entries + drive.d.cache_refused + drive.d.tail_skipped;
+            const int64_t total_routed = drive.d.cache_hits + primary_misses;
+            std::printf("%-24s %s: %lld slots (%.2f GiB), %lld entries (%.1f%% of routed, %.1f%% of primary misses), "
+                        "%lld distinct experts, %.3f ms/round wait (%.1f ms total)\n",
+                        "coproc gpu", coproc.device_name().c_str(), (long long) coproc.resident(), coproc.gib(),
+                        (long long) coproc.entries(),
+                        total_routed > 0 ? 100.0 * (double) coproc.entries() / (double) total_routed : 0.0,
+                        primary_misses > 0 ? 100.0 * (double) coproc.entries() / (double) primary_misses : 0.0,
+                        (long long) coproc.experts(), coproc.ms_wait / (double) rounds, coproc.ms_wait);
         }
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",

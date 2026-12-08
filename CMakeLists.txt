@@ -831,10 +831,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
+    src/core/coproc_client.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp
     src/core/shared_kv_pool.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(strata_engine PUBLIC rt)
+  endif()
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
     target_include_directories(host_graph_launch_test PRIVATE include)
@@ -1053,6 +1057,27 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       $<TARGET_FILE:strata>
       $<TARGET_FILE_DIR:strata>/strata$<TARGET_FILE_SUFFIX:strata>
     COMMENT "Copying slenderengine binary to backwards-compatible strata alias")
+  if(STRATA_ENABLE_HIP)
+    # Heterogeneous cold-expert GPU co-processor worker (e.g. AMD RX 6600 sidecar paired with a primary CUDA GPU).
+    # Links only strata_engine + HIP runtime (zero hipBLASLt dependency).
+    add_executable(slenderengine-coproc-hip src/program/coproc_hip_main.cpp)
+    strata_utf8_manifest(slenderengine-coproc-hip)
+    target_include_directories(slenderengine-coproc-hip PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(slenderengine-coproc-hip PRIVATE strata_engine ${_strata_gpu_runtime_target})
+    if(UNIX AND NOT APPLE)
+      target_link_libraries(slenderengine-coproc-hip PRIVATE rt)
+    endif()
+  endif()
+  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/coproc_shm_test.cpp")
+    add_executable(coproc_shm_test tests/core/coproc_shm_test.cpp src/core/coproc_client.cpp)
+    target_include_directories(coproc_shm_test PRIVATE include)
+    target_link_libraries(coproc_shm_test PRIVATE Threads::Threads)
+    if(UNIX AND NOT APPLE)
+      target_link_libraries(coproc_shm_test PRIVATE rt)
+    endif()
+    add_test(NAME coproc_shm_test COMMAND coproc_shm_test)
+    set_tests_properties(coproc_shm_test PROPERTIES TIMEOUT 30)
+  endif()
   if(WIN32 AND STRATA_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the
