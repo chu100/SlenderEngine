@@ -140,6 +140,7 @@ __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask
             __builtin_memcpy(&bits, &value, sizeof(bits));
             int out = 0;
             bool handled = true;
+            asm volatile("" : "+v"(bits));
             if (lane_mask == 1) {
                 out = __builtin_amdgcn_mov_dpp(bits, 0x0b1, 0xf, 0xf, true);  // quad_perm:[1,0,3,2]
             } else if (lane_mask == 2) {
@@ -154,6 +155,7 @@ __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask
                 handled = false;
             }
             if (handled) {
+                asm volatile("" : "+v"(out));
                 T res{};
                 __builtin_memcpy(&res, &out, sizeof(res));
                 return res;

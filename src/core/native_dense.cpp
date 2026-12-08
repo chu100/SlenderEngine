@@ -70,13 +70,20 @@ bool hc_q8_env() {
                 return true;
             }
         }
+        const char* d103 = std::getenv("STRATA_GFX103_DEFAULTS");
+        const bool g103_allow = !(d103 != nullptr && d103[0] == '0');
         const char* d = std::getenv("STRATA_GFX12_DEFAULTS");
-        if (d != nullptr && d[0] == '0') return false;
+        const bool g12_allow = !(d != nullptr && d[0] == '0');
         int dev = 0;
         cudaDeviceProp p;
-        const bool g12 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                         strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+        const bool got_prop = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
         (void) cudaGetLastError();
+        if (!got_prop) return false;
+        if (g103_allow && std::strncmp(p.gcnArchName, "gfx103", 6) == 0) {
+            std::fprintf(stderr, "slenderengine: gfx103 (RDNA2): 8-bit hyper-connection weights are on (frees ~335 MiB VRAM for expert cache & accelerates decode); STRATA_HC_Q8=0 keeps the bf16 read\n");
+            return true;
+        }
+        const bool g12 = g12_allow && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
         if (g12) std::fprintf(stderr, "slenderengine: gfx12 (RDNA4): the hyper-connection projections are read as Q8_0 (quantized at load, "
                                       "decode faster, answers differ slightly); STRATA_HC_Q8=0 keeps the bf16 read\n");
         return g12;

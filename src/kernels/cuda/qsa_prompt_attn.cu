@@ -9,6 +9,9 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_qsa_attn.hpp"
+#endif
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -3813,9 +3816,13 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
     const int g = prompt_attn_group_size(s);
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && g != 0 &&
-        cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
-        return g == 12 ? launch_wmma<12>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16)
-                       : launch_wmma<8>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
+        cap > 0 && ids && steps && pools.page_table) {
+        if (hip_qsa_prompt_attn_launch(q, pools, ids, steps, cap, s, nullptr, n_q, stream, qf, o16, ld16))
+            return true;
+        if (hip_wmma_usable(n_q, cap))
+            return g == 12 ? launch_wmma<12>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16)
+                           : launch_wmma<8>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
+    }
 #elif !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     const int g = prompt_attn_group_size(s);
@@ -3841,13 +3848,17 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 #if defined(STRATA_HIP_GFX906)
     return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
 #elif defined(__HIPCC__)
-    // the tensor-core kernels are compiled out on AMD (its major version is not a CUDA sm); RDNA4 has its own int8-KV
-    // matrix-core kernel, opt-in (STRATA_HIP_WMMA=1); everything else keeps the old kernel
+    // Native RDNA wave32 int8-KV prompt attention (sdot4+fdot2 on RDNA2, WMMA iu8+f16 on RDNA3/4;
+    // SLENDER_HIP_NATIVE_QSA=0 opts out to existing WMMA / FP32 decode fallback).
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && g != 0 &&
-        cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
-        return g == 12 ? launch_wmma<12>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream)
-                       : launch_wmma<8>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
+        cap > 0 && ids && steps && pools.page_table) {
+        if (hip_qsa_prompt_attn_launch(q, pools, ids, steps, cap, s, attn, n_q, stream))
+            return true;
+        if (hip_wmma_usable(n_q, cap))
+            return g == 12 ? launch_wmma<12>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream)
+                           : launch_wmma<8>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
+    }
     return false;
 #else
     bool volta = false, turing = false, t75 = false;

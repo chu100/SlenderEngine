@@ -9,6 +9,9 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_hc_q8.hpp"
+#endif
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -4962,6 +4965,14 @@ static bool fused_gr_read_multi_slice_g(const FusedGrArgs* a, int n_tok, float* 
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
     if (is_q8_read) {   // inject: Q8_0 copy, or the BF16 rows
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        {
+            bool hip_wrote_q8 = false;
+            if (hip_hc_q8_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, hip_wrote_q8)) {
+                return hip_wrote_q8;
+            }
+        }
+#endif
 #if !defined(__HIPCC__)
         if constexpr (N == 2048 && LR == 256) {
             if (use_hc_v2) {

@@ -2,6 +2,9 @@
 #include "strata/core/emulate.hpp"
 #include "strata/platform/slender_env.hpp"
 #include "strata/prefill/gemm.hpp"
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/hip_dense_gemm.hpp"
+#endif
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/fp8_block_gemm.hpp"
 #include "strata/kernels/q8_tc_gemm.hpp"
@@ -1229,6 +1232,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #endif
 #if defined(__HIPCC__)
+    // Native RDNA wave32 BF16 -> FP32 dense prefill GEMM + skinny N=1..8 DPP GEMV (opt-out: SLENDER_HIP_NATIVE_GEMM=0).
+#if !defined(STRATA_HIP_GFX906)
+    if (strata::kernels::hip_dense_gemm_bf16(X, W, Y, T, N, K, ldx, ldy, beta, stream_)) return;
+#endif
     // a padded X (STRATA_PF_PAD, ldx > K) keeps the native call: the widening copies contiguous rows
     if (ldx == 0 && rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, true)) return;
 #endif
@@ -1387,6 +1394,10 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     }
 #endif
 #if defined(__HIPCC__)
+    // Native RDNA wave32 FP16 -> FP32 dense prefill GEMM using v_dot2_f32_f16 / WMMA (opt-out: SLENDER_HIP_NATIVE_GEMM=0).
+#if !defined(STRATA_HIP_GFX906)
+    if (strata::kernels::hip_dense_gemm_f16(X, W, Y, T, N, K, 0, ldy, beta, stream_)) return;
+#endif
     if (rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, false)) return;
 #endif
 #if !defined(__HIPCC__)
