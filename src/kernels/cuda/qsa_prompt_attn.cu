@@ -15,6 +15,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_nvfp4.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -106,13 +107,15 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 // KV_MODE 4 (Q4_0 K and V, `--kv q4_0`): mode 1 with a scale per 32 values - each q4_0 block's codes enter as exact
 // int8 (code - 8) and its fp16 scale is applied in FP32, as mode 1's are; the caller rotates q and un-rotates the
 // output (kv_q4.hpp).
+// KV_MODE 5 (NVFP4 K and V, `--kv nvfp4`): 2 * E2M1 in {-12..12} is 0-ULP exact in int8_t with scale 0.5 * ue4m3(d[b])
+// per 16-element micro-block (NG = 16, KPG = 1, GPW = 4, JPG = 2); unrotated (unlocks fused gated prefill).
 template <int KV_MODE, bool PF = false>
 struct Smem {
     using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
-    using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4, int8_t, __half>::type;
+    using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4 || KV_MODE == 5, int8_t, __half>::type;
     static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
-    static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4) ? HD + 16 : HD + 8;
-    static constexpr int NG = KV_MODE == 4 ? HD / QK4_0 : 4;      // scale groups per row (q4_0: 8 of 32, else 4 of 64)
+    static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4 || KV_MODE == 5) ? HD + 16 : HD + 8;
+    static constexpr int NG = KV_MODE == 5 ? HD / QK_NVFP4 : (KV_MODE == 4 ? HD / QK4_0 : 4);
     __half qh[16][QS];
     __half ql[16][QS];
     // int8 K/V (mode 1): K is read only by the scores and V only by p.v, so they share one buffer - V is stored over K
@@ -234,7 +237,41 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
-        if constexpr (KV_MODE == 4) {
+        if constexpr (KV_MODE == 5) {
+            // NVFP4 K and V: one (K or V, cell, 16-elem micro-block) per item.
+            // 2 * E2M1 in {-12..12} enters SMEM as exact int8_t; scale 0.5 * ue4m3(d[b]) goes to ks/vs.
+            constexpr int BLKS = HD / QK_NVFP4;
+            for (int i = t; i < 2 * CH * BLKS; i += THREADS) {
+                const int kv = i / (CH * BLKS), rem = i % (CH * BLKS), c = rem / BLKS, b = rem % BLKS;
+                const long long r = S.row[c];
+                uint4 unpacked = make_uint4(0, 0, 0, 0);
+                float d = 0.0f;
+                if (r >= 0) {
+                    const Nvfp4KvRow* row_ptr = reinterpret_cast<const Nvfp4KvRow*>(
+                        (kv == 0 ? p.k_nvfp4 : p.v_nvfp4) + r * (long long) sizeof(Nvfp4KvRow));
+                    d = 0.5f * nvfp4_ue4m3_to_f32(__ldg(&row_ptr->d[b]));
+                    const uint2 q8 = __ldg(reinterpret_cast<const uint2*>(row_ptr->qs + b * 8));
+                    uint32_t out_w[4];
+                    const uint32_t words[2] = {q8.x, q8.y};
+#pragma unroll
+                    for (int wi = 0; wi < 2; ++wi) {
+                        const uint32_t w = words[wi];
+                        out_w[2 * wi] = (uint32_t) (uint8_t) nvfp4_e2m1_x2_i8(w & 15u)
+                                      | ((uint32_t) (uint8_t) nvfp4_e2m1_x2_i8((w >> 4) & 15u) << 8)
+                                      | ((uint32_t) (uint8_t) nvfp4_e2m1_x2_i8((w >> 8) & 15u) << 16)
+                                      | ((uint32_t) (uint8_t) nvfp4_e2m1_x2_i8((w >> 12) & 15u) << 24);
+                        out_w[2 * wi + 1] = (uint32_t) (uint8_t) nvfp4_e2m1_x2_i8((w >> 16) & 15u)
+                                          | ((uint32_t) (uint8_t) nvfp4_e2m1_x2_i8((w >> 20) & 15u) << 8)
+                                          | ((uint32_t) (uint8_t) nvfp4_e2m1_x2_i8((w >> 24) & 15u) << 16)
+                                          | ((uint32_t) (uint8_t) nvfp4_e2m1_x2_i8((w >> 28) & 15u) << 24);
+                    }
+                    unpacked = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+                }
+                int8_t* dst = kv == 0 ? &S.kv.k[c][b * QK_NVFP4] : &S.kv.v[c][b * QK_NVFP4];
+                *reinterpret_cast<uint4*>(dst) = unpacked;
+                (kv == 0 ? S.ks : S.vs)[c][b] = d;
+            }
+        } else if constexpr (KV_MODE == 4) {
             // q4_0 K and V: one (K or V, cell, block) per item - the block's 16 code bytes (2-byte aligned: eight
             // 16-bit loads) become 32 exact int8 codes (element j in the low nibble of byte j, j + 16 in the high
             // one), its fp16 scale goes to ks/vs
@@ -465,7 +502,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     const int j = gi * JPG + jj;
                     const int d = warp * 64 + j * 8 + gid;
                     uint32_t b[2];
-                    if constexpr (KV_MODE == 1 || KV_MODE == 4) {
+                    if constexpr (KV_MODE == 1 || KV_MODE == 4 || KV_MODE == 5) {
                         const uint32_t x0 = (uint8_t) S.kv.v[cA][d] | ((uint32_t) (uint8_t) S.kv.v[cA + 1][d] << 8);
                         const uint32_t x1 = (uint8_t) S.kv.v[cB][d] | ((uint32_t) (uint8_t) S.kv.v[cB + 1][d] << 8);
                         b[0] = i8x2_to_h2(x0);
@@ -3648,6 +3685,14 @@ bool prompt_attn_batch_g(const float* q, const QsaAttnPools& pools, const int32_
     if constexpr (GATE) {
         if (volta) return false;
     }
+    if (pools.k_nvfp4 != nullptr) {   // NVFP4 K and V (--kv nvfp4): mode 5. STRATA_PROMPT_ATTN_NVFP4=0: old kernel (A/B)
+        static const bool nvfp4_off = [] {
+            const char* v = std::getenv("STRATA_PROMPT_ATTN_NVFP4");
+            return v != nullptr && v[0] == '0';
+        }();
+        if (nvfp4_off || volta || pools.v_nvfp4 == nullptr) return false;
+        return launch<G, 5, false, GATE>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
+    }
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)
         static const bool q4_off = [] {
             const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4");
@@ -3766,7 +3811,7 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
     const int g = prompt_attn_group_size(s);
     if (s.head_dim != HD || g == 0 || cap <= 0 || !ids || !steps || !pools.page_table ||
         pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
-        pools.k_q4 != nullptr || pools.v_q4 != nullptr)
+        pools.k_q4 != nullptr || pools.v_q4 != nullptr || pools.k_nvfp4 != nullptr || pools.v_nvfp4 != nullptr)
         return false;
     static int cc[64] = {}, sms[64] = {};
     int dev = 0;
@@ -3815,7 +3860,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     const int g = prompt_attn_group_size(s);
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && g != 0 &&
+        pools.k_q4 == nullptr && pools.v_q4 == nullptr && pools.k_nvfp4 == nullptr && pools.v_nvfp4 == nullptr && s.head_dim == HD && g != 0 &&
         cap > 0 && ids && steps && pools.page_table) {
         if (hip_qsa_prompt_attn_launch(q, pools, ids, steps, cap, s, nullptr, n_q, stream, qf, o16, ld16))
             return true;
@@ -3851,7 +3896,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     // Native RDNA wave32 int8-KV prompt attention (sdot4+fdot2 on RDNA2, WMMA iu8+f16 on RDNA3/4;
     // SLENDER_HIP_NATIVE_QSA=0 opts out to existing WMMA / FP32 decode fallback).
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && g != 0 &&
+        pools.k_q4 == nullptr && pools.v_q4 == nullptr && pools.k_nvfp4 == nullptr && pools.v_nvfp4 == nullptr && s.head_dim == HD && g != 0 &&
         cap > 0 && ids && steps && pools.page_table) {
         if (hip_qsa_prompt_attn_launch(q, pools, ids, steps, cap, s, attn, n_q, stream))
             return true;

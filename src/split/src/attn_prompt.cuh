@@ -69,7 +69,9 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
             r[i] = make_uint4(0, 0, 0, 0);
             if (pp < nr) {
                 const int pos = list ? list[c + pp] : c + pp;
-                if (g.q8) {   // 8 int8 values and their group's scale, as 8 halves
+                if (g.q8 == KV_NVFP4) {
+                    r[i] = fnx_kv4_load8_h(reinterpret_cast<const uint8_t*>(base) + kv4_row(g, pos, kvh), d8 * 8);
+                } else if (g.q8 == KV_Q8) {   // 8 int8 values and their group's scale, as 8 halves
                     const size_t at = kvq_row(g, pos) + (size_t) kvh * HD + d8 * 8;
                     const uint2 q = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(base) + at);
                     const float d = __half2float(base[kvq_scale(g, pos) + ((size_t) kvh * HD + d8 * 8) / KV8_GROUP]);

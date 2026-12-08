@@ -84,6 +84,7 @@ namespace strata::core { void session_set_skip_single_token_scratch(bool skip); 
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_nvfp4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
@@ -1260,6 +1261,8 @@ void usage() {
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --kv nvfp4           native NVFP4 (E2M1 + UE4M3 per-16 scales, unrotated): 576 B/cell\n"
+                 "                       (same VRAM as q4_0, no Hadamard rotation, fused gated prefill)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 4096; auto 32768 on\n"
                  "                       12-16 GB / 16384 on 8 GB at long context; accepts k/K/m/M) and the whole K/V\n"
                  "                       in pinned RAM; the freed VRAM goes to expert slots. 0 forces all-VRAM.\n"
@@ -5816,13 +5819,15 @@ int main(int argc, char** argv) {
     }
     if (o.kv == "f16") o.kv = "fp16";
     if (o.kv == "q4") o.kv = "q4_0";
+    if (o.kv == "fp4") o.kv = "nvfp4";
     if (o.kv == "q8_0" || o.kv == "q8" || o.kv == "i8") o.kv = "int8";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "slenderengine: --kv must be fp16, int8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "nvfp4") {
+        std::fprintf(stderr, "slenderengine: --kv must be fp16, int8, q4_0, k8v4 or nvfp4\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_nvfp4(o.kv == "nvfp4");   // native unrotated NVFP4 (E2M1 + UE4M3 micro-scales)
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
@@ -8468,8 +8473,9 @@ int main(int argc, char** argv) {
                 if (r < pages) mode = 1;
             }
             const bool q4 = strata::core::qsa_kv_q4();
+            const bool nvfp4 = strata::core::qsa_kv_nvfp4();
             const bool hyb = strata::core::qsa_kv_hybrid();
-            const bool i8 = strata::core::qsa_kv_int8() && !q4;
+            const bool i8 = strata::core::qsa_kv_int8() && !q4 && !nvfp4;
             std::vector<strata::core::QsaState> qs((size_t) g.n_qsa_layers());
             for (int64_t j = 0; j < g.n_qsa_layers(); ++j) {
                 qs[(size_t) j].max_cells = o.max_context;
@@ -8477,6 +8483,7 @@ int main(int argc, char** argv) {
                 qs[(size_t) j].n_pages = pages;
                 qs[(size_t) j].kv_int8 = i8;
                 qs[(size_t) j].kv_q4 = q4;
+                qs[(size_t) j].kv_nvfp4 = nvfp4;
                 qs[(size_t) j].kv_hybrid = hyb;
             }
             strata::core::SessionState ss{};
@@ -9007,6 +9014,7 @@ int main(int argc, char** argv) {
             }
             strata::core::qsa_set_kv_int8(true);
             strata::core::qsa_set_kv_q4(false);
+            strata::core::qsa_set_kv_nvfp4(false);
             strata::core::qsa_set_kv_hybrid(false);
             strata::core::SharedKvPoolConfig pcfg;
             pcfg.geometry = g;
@@ -16909,7 +16917,7 @@ int main(int argc, char** argv) {
                     const uint64_t scale_bytes = rows * (uint64_t) (qs.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
                     for (int64_t j = 0; j < ss.qsa_alloc && why.empty(); ++j) {
                         const strata::core::QsaState& st = ss.qsa_states[(size_t) (ss.qsa_ord0 + j)];
-                        if (st.kv_mode != 1 || !st.kv_int8 || st.kv_hybrid || st.kv_q4 || st.host.k_q == nullptr ||
+                        if (st.kv_mode != 1 || !st.kv_int8 || st.kv_hybrid || st.kv_q4 || st.kv_nvfp4 || st.host.k_q == nullptr ||
                             st.host_h == nullptr || st.host_d == nullptr) {
                             why = "every QSA layer's K/V streamed (--kv-resident) in int8 (--kv int8)";
                             break;
@@ -24974,7 +24982,10 @@ int main(int argc, char** argv) {
                 auto kv_arrays = [&](const strata::core::QsaState& st) {
                     const bool h = st.kv_mode != 0;
                     std::vector<std::pair<const void*, int64_t>> a;
-                    if (st.kv_q4) {
+                    if (st.kv_nvfp4) {
+                        const int64_t fp4b = (int64_t) strata::kernels::kv_nvfp4_bytes_per_head((int) qs.head_dim);
+                        a = {{h ? st.host.k_nvfp4 : st.k_nvfp4, fp4b}, {h ? st.host.v_nvfp4 : st.v_nvfp4, fp4b}};
+                    } else if (st.kv_q4) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
                         a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
                     } else if (st.kv_hybrid) {

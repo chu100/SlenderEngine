@@ -575,7 +575,13 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
 #pragma unroll
         for (int pp = 0; pp < ATT_CH; ++pp) {
             const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
-            if (g.q8) {
+            if (g.q8 == KV_NVFP4) {
+                const size_t off = kv4_row(g, pos, kvh);
+                kk[pp][i] = pp < np ? fnx_kv4_load1(reinterpret_cast<const uint8_t*>(kc) + off, i) : 0.f;
+                vr[pp] = pp < np ? fnx_kv4_load1(reinterpret_cast<const uint8_t*>(vc) + off, i) : 0.f;
+                continue;
+            }
+            if (g.q8 == KV_Q8) {
                 const size_t r = kvq_row(g, pos) + (size_t) kvh * HD + i, sc = kvq_scale(g, pos) + ((size_t) kvh * HD + i) / KV8_GROUP;
                 kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
                 vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
@@ -2551,7 +2557,7 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
     // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP and <sm_80 keep the f16 kernel
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
     const bool i8 = i8_env >= 0 ? i8_env != 0 : attn_i8_default();
-    if (i8 && g.q8) {
+    if (i8 && g.q8 == KV_Q8) {
         int dev = 0;
         cudaGetDevice(&dev);
         if (card_cap(dev).has_imma_s8()) {
@@ -2581,7 +2587,7 @@ void attn_prompt_local(const float* qg, const uint16_t* kc, const uint16_t* vc, 
 #if !FNX_HIP
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
     const bool i8 = i8_env >= 0 ? i8_env != 0 : attn_i8_default();
-    if (i8 && g.q8) {
+    if (i8 && g.q8 == KV_Q8) {
         int dev = 0;
         cudaGetDevice(&dev);
         if (card_cap(dev).has_imma_s8()) {
@@ -2886,7 +2892,19 @@ __global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* 
     const int t = blockIdx.y, p = *pos0p + t, j = p / 4;
     if (!g.hshard && kv_card(j) != card) return;
     const int r = g.hshard ? p : (kv_local_block(j) * 4 + p % 4);
-    if (g.q8) {
+    if (g.q8 == KV_NVFP4) {
+        static_assert(HD == 256, "k_kv_append nvfp4 assumes HD == 256");
+        const int i = threadIdx.x;
+        uint8_t *k4 = reinterpret_cast<uint8_t*>(kc), *v4 = reinterpret_cast<uint8_t*>(vc);
+#pragma unroll
+        for (int kh = 0; kh < NKVH; ++kh) {
+            const size_t off = kv4_row(g, r, kh);
+            fnx_kv4_store_256(k4 + off, i, k[((size_t) t * NKVH + kh) * HD + i]);
+            fnx_kv4_store_256(v4 + off, i, v[((size_t) t * NKVH + kh) * HD + i]);
+        }
+        return;
+    }
+    if (g.q8 == KV_Q8) {
         // a warp's 32 elements are one group: d = max |x| / 127, q = round(x / d) (llama.cpp's q8_0)
         static_assert(KV8_GROUP == 32, "a group per warp");
         int8_t *kq = reinterpret_cast<int8_t*>(kc), *vq = reinterpret_cast<int8_t*>(vc);
@@ -2935,7 +2953,11 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append(float* qg, float* k, co
     if (!g.hshard && kv_card(j) != card) return;
     const int r = g.hshard ? p : (kv_local_block(j) * 4 + p % 4);
     __half* cache = is_k ? kc : vc;
-    if (g.q8) {
+    if (g.q8 == KV_NVFP4) {
+        fnx_kv4_store_256(reinterpret_cast<uint8_t*>(cache) + kv4_row(g, r, kh), i, x);
+        return;
+    }
+    if (g.q8 == KV_Q8) {
         static_assert(KV8_GROUP == 32 && HD % 32 == 0, "a group per warp");
         const float d = wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
         reinterpret_cast<int8_t*>(cache)[kvq_row(g, r) + e] = (int8_t) roundf(x * id);
@@ -3086,14 +3108,20 @@ void probe_score(const int* topi, const int* guess, int T, const int* slot_of, u
     k_probe_score<<<1, 128, 0, (cudaStream_t) st>>>(topi, guess, T, slot_of, cnt);
     ck_launch("probe_score");
 }
-// int8 K/V is prod's and the default; FNX_KV8=0: f16
-bool kv_q8() {
-    static const bool q8 = [] {
+// int8 K/V is prod's and the default; FNX_KV_FMT=nvfp4|int8|f16 (FNX_KV8=0: f16)
+KvFmt kv_fmt() {
+    static const KvFmt fmt = [] {
+        if (const char* f = env_raw("FNX_KV_FMT"); f != nullptr && f[0] != '\0') {
+            if (!std::strcmp(f, "nvfp4") || !std::strcmp(f, "fp4")) return KV_NVFP4;
+            if (!std::strcmp(f, "int8") || !std::strcmp(f, "q8") || !std::strcmp(f, "q8_0")) return KV_Q8;
+            if (!std::strcmp(f, "f16") || !std::strcmp(f, "fp16")) return KV_F16;
+            throw std::runtime_error(std::string("FNX_KV_FMT: int8, f16, or nvfp4, not '") + f + "'");
+        }
         const char* s = env_raw("FNX_KV8");
         if (s && std::strcmp(s, "0") && std::strcmp(s, "1")) throw std::runtime_error(std::string("FNX_KV8: 0 or 1, not '") + s + "'");
-        return !s || !std::strcmp(s, "1");
+        return (!s || !std::strcmp(s, "1")) ? KV_Q8 : KV_F16;
     }();
-    return q8;
+    return fmt;
 }
 bool qsa_hshard() {
     static const bool on = [] {

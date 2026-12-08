@@ -19,6 +19,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_nvfp4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -3027,14 +3028,19 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
         // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
-        if (!no_batch_kv && st_.kv_q4)
+        if (!no_batch_kv && st_.kv_nvfp4)
+            kv_append_nvfp4_steps(st_.k_nvfp4, st_.v_nvfp4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
+        else if (!no_batch_kv && st_.kv_q4)
             kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
         else if (!no_batch_kv && st_.kv_int8)
             kv_append_q8_steps(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step, 4, kcur_, vcur_,
                                (int) (NKV * HD), T, s, cs, &st_.host);
         else
             for (int t = 0; t < T; ++t) {
-                if (st_.kv_q4)
+                if (st_.kv_nvfp4)
+                    kv_append_nvfp4_step(st_.k_nvfp4, st_.v_nvfp4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
+                                         vcur_ + t * NKV * HD, s, cs, &st_.host);
+                else if (st_.kv_q4)
                     kv_append_q4_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
                                       vcur_ + t * NKV * HD, s, cs, &st_.host);
                 else if (st_.kv_int8)
@@ -5065,14 +5071,15 @@ bool MtpDrafter::batch_front_kv(int B, MtpDrafter* const* slot_ptrs, const float
             }
         }
         bool all_rot = true, any_rot = false;
-        bool all_q4 = true, all_q8 = true, all_f16 = true;
+        bool all_nvfp4 = true, all_q4 = true, all_q8 = true, all_f16 = true;
         for (int t = 0; t < B; ++t) {
             const QsaState& sx = slot_ptrs[t]->st_;
             all_rot = all_rot && sx.kv_rot;
             any_rot = any_rot || sx.kv_rot;
-            all_q4 = all_q4 && sx.kv_q4;
-            all_q8 = all_q8 && (!sx.kv_q4 && sx.kv_int8);
-            all_f16 = all_f16 && (!sx.kv_q4 && !sx.kv_int8);
+            all_nvfp4 = all_nvfp4 && sx.kv_nvfp4;
+            all_q4 = all_q4 && !sx.kv_nvfp4 && sx.kv_q4;
+            all_q8 = all_q8 && (!sx.kv_nvfp4 && !sx.kv_q4 && sx.kv_int8);
+            all_f16 = all_f16 && (!sx.kv_nvfp4 && !sx.kv_q4 && !sx.kv_int8);
         }
         if (all_rot) {
             fwht256_inplace_cuda(ba_.kcur, (int64_t) B * NKV, cs_);
@@ -5085,7 +5092,17 @@ bool MtpDrafter::batch_front_kv(int B, MtpDrafter* const* slot_ptrs, const float
                 }
             }
         }
-        if (all_q4) {
+        if (all_nvfp4) {
+            KvAppendNvfp4BatchArgs na;
+            na.n = B;
+            for (int t = 0; t < B; ++t) {
+                const QsaState& sx = slot_ptrs[t]->st_;
+                na.k_nvfp4[t] = sx.k_nvfp4; na.v_nvfp4[t] = sx.v_nvfp4;
+                na.page_table[t] = sx.page_table;
+                na.host_k_nvfp4[t] = sx.host.k_nvfp4; na.host_v_nvfp4[t] = sx.host.v_nvfp4;
+            }
+            kv_append_nvfp4_batch(na, ba_.step, 4, ba_.kcur, ba_.vcur, s, 2, cs_);
+        } else if (all_q4) {
             KvAppendQ4BatchArgs qa;
             qa.n = B;
             for (int t = 0; t < B; ++t) {
@@ -5120,7 +5137,10 @@ bool MtpDrafter::batch_front_kv(int B, MtpDrafter* const* slot_ptrs, const float
         } else {
             for (int t = 0; t < B; ++t) {
                 QsaState& sx = slot_ptrs[t]->st_;
-                if (sx.kv_q4)
+                if (sx.kv_nvfp4)
+                    kv_append_nvfp4_step(sx.k_nvfp4, sx.v_nvfp4, sx.page_table, ba_.step + t * 4,
+                                         ba_.kcur + t * NKV * HD, ba_.vcur + t * NKV * HD, s, cs_, &sx.host);
+                else if (sx.kv_q4)
                     kv_append_q4_step(sx.k_q4, sx.v_q4, sx.page_table, ba_.step + t * 4,
                                       ba_.kcur + t * NKV * HD, ba_.vcur + t * NKV * HD, s, cs_, &sx.host);
                 else if (sx.kv_int8)

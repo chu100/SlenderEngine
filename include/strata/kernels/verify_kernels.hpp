@@ -115,6 +115,16 @@ struct KvAppendQ4BatchArgs {
 };
 void kv_append_q4_batch(const KvAppendQ4BatchArgs& args, const int32_t* step, int step_stride,
                         const float* kcur, const float* vcur, const QsaShapes& s, int planes, void* stream);
+struct KvAppendNvfp4BatchArgs {
+    uint8_t* k_nvfp4[kGdnMaxGroups] = {};
+    uint8_t* v_nvfp4[kGdnMaxGroups] = {};
+    const int32_t* page_table[kGdnMaxGroups] = {};
+    uint8_t* host_k_nvfp4[kGdnMaxGroups] = {};
+    uint8_t* host_v_nvfp4[kGdnMaxGroups] = {};
+    int n = 0;
+};
+void kv_append_nvfp4_batch(const KvAppendNvfp4BatchArgs& args, const int32_t* step, int step_stride,
+                           const float* kcur, const float* vcur, const QsaShapes& s, int planes, void* stream);
 struct KvAppendF16BatchArgs {
     uint16_t* k_pool[kGdnMaxGroups] = {};
     uint16_t* v_pool[kGdnMaxGroups] = {};

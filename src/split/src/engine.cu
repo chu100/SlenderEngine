@@ -40,15 +40,17 @@ namespace fnx {
 namespace {
 
 inline int eng_kvp_rows(int c) { return qsa_kv_hshard() ? KVP_POS : kvp_rows(c); }
-inline size_t eng_kvp_rows_halves(int c, bool q8) {
-    if (!qsa_kv_hshard()) return kvp_rows_halves(c, q8);
+inline size_t eng_kvp_rows_halves(int c, KvFmt fmt) {
+    if (!qsa_kv_hshard()) return kvp_rows_halves(c, fmt);
     const size_t rows = (size_t) KVP_POS;
-    return q8 ? rows * HD / 2 + rows * HD / KV8_GROUP : rows * HD;
+    if (fmt == KV_NVFP4) return rows * KV4_ROW_HALVES;
+    if (fmt == KV_Q8) return rows * HD / 2 + rows * HD / KV8_GROUP;
+    return rows * HD;
 }
-inline size_t eng_kvp_slot(int c, bool q8) { return 2 * eng_kvp_rows_halves(c, q8) + (size_t) KVP_BLOCKS * 128; }
-inline size_t eng_kvp_page(int c, bool q8) { return KVP_SLOTS * eng_kvp_slot(c, q8); }
-inline size_t eng_kvp_slot(int c) { return eng_kvp_slot(c, kv_q8()); }
-inline size_t eng_kvp_page(int c) { return eng_kvp_page(c, kv_q8()); }
+inline size_t eng_kvp_slot(int c, KvFmt fmt) { return 2 * eng_kvp_rows_halves(c, fmt) + (size_t) KVP_BLOCKS * 128; }
+inline size_t eng_kvp_page(int c, KvFmt fmt) { return KVP_SLOTS * eng_kvp_slot(c, fmt); }
+inline size_t eng_kvp_slot(int c) { return eng_kvp_slot(c, kv_fmt()); }
+inline size_t eng_kvp_page(int c) { return eng_kvp_page(c, kv_fmt()); }
 
 #if !FNX_27B && (FNX_NCARD == 2 || FNX_NCARD == 4)
 constexpr int ATT_SPLITS_1KV = 16;
@@ -136,7 +138,11 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append_1kv(float* qg, float* k
         x = v[(size_t) t * HD + i];
     }
     __half* cache = is_k ? kc : vc;
-    if (g.q8) {
+    if (g.q8 == KV_NVFP4) {
+        fnx_kv4_store_256(reinterpret_cast<uint8_t*>(cache) + kv4_row_1h(g, p), i, x);
+        return;
+    }
+    if (g.q8 == KV_Q8) {
         const float d = e1kv_wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
         reinterpret_cast<int8_t*>(cache)[kvq_row_1h(g, p) + i] = (int8_t) roundf(x * id);
         if ((i & 31) == 0) cache[kvq_scale_1h(g, p) + i / KV8_GROUP] = __float2half_rn(d);
@@ -201,7 +207,13 @@ __global__ void __launch_bounds__(HD) k_attn_part_1kv(const float* qg, const __h
 #pragma unroll
                 for (int pp = 0; pp < ATT_CH_1KV; ++pp) {
                     const int pos = pp < np_max ? (c0 + pp) : 0;
-                    if (g0.q8) {
+                    if (g0.q8 == KV_NVFP4) {
+                        const size_t off = kv4_row_1h(g0, pos);
+                        kk[pp][i] = pp < np_max ? fnx_kv4_load1(reinterpret_cast<const uint8_t*>(kc) + off, i) : 0.f;
+                        vr[pp] = pp < np_max ? fnx_kv4_load1(reinterpret_cast<const uint8_t*>(vc) + off, i) : 0.f;
+                        continue;
+                    }
+                    if (g0.q8 == KV_Q8) {
                         const size_t r = kvq_row_1h(g0, pos) + i, sc = kvq_scale_1h(g0, pos) + i / KV8_GROUP;
                         kk[pp][i] = pp < np_max ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
                         vr[pp] = pp < np_max ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
@@ -285,7 +297,13 @@ __global__ void __launch_bounds__(HD) k_attn_part_1kv(const float* qg, const __h
 #pragma unroll
             for (int pp = 0; pp < ATT_CH_1KV; ++pp) {
                 const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
-                if (gr.q8) {
+                if (gr.q8 == KV_NVFP4) {
+                    const size_t off = kv4_row_1h(gr, pos);
+                    kk[pp][i] = pp < np ? fnx_kv4_load1(reinterpret_cast<const uint8_t*>(kc) + off, i) : 0.f;
+                    vr[pp] = pp < np ? fnx_kv4_load1(reinterpret_cast<const uint8_t*>(vc) + off, i) : 0.f;
+                    continue;
+                }
+                if (gr.q8 == KV_Q8) {
                     const size_t r = kvq_row_1h(gr, pos) + i, sc = kvq_scale_1h(gr, pos) + i / KV8_GROUP;
                     kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
                     vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
@@ -484,9 +502,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // of the cards': every card has the same pages)
     int ctx_pages = max_ctx / KVP_POS + 2;
     const bool kv_exact = env_int("FNX_KV_EXACT", FNX_QWEN4 ? 1 : 0) != 0;
-    if (kv_q8() && !kv_exact) {
+    if (kv_fmt() != KV_F16 && !kv_exact) {
         double ratio = 1e9;
-        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) eng_kvp_page(cc, false) / eng_kvp_page(cc, true));
+        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) eng_kvp_page(cc, KV_F16) / eng_kvp_page(cc, kv_fmt()));
         ctx_pages = (int) (ctx_pages * ratio);
     }
     int n_pages = ctx_pages + extra_pages;
@@ -1029,9 +1047,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->pg.pt = b->pt;
         b->pg.page = eng_kvp_page(c);
         b->pg.rows = eng_kvp_rows(c);
-        b->pg.q8 = kv_q8();
+        b->pg.q8 = (int) kv_fmt();
         b->pg.hshard = qsa_hshard_eff() ? 1 : 0;
-        const size_t kv_halves = eng_kvp_rows_halves(c, kv_q8());
+        const size_t kv_halves = eng_kvp_rows_halves(c, kv_fmt());
         for (int l = 0, slot = 0; l < NL; ++l)
             if (is_attn(l)) {
                 b->kc[l] = b->pool + (size_t) slot * eng_kvp_slot(c);
@@ -2612,10 +2630,10 @@ void Engine::mtp_attach(const Mtp& mtp) {
         b.mtp_h2 = dalloc<float>((size_t) MAXT * D);
         b.mtp_R = dalloc<float>((size_t) MAXT * D);
         b.mtp_kc = b.pool + (size_t) (KVP_SLOTS - 1) * eng_kvp_slot(c);   // the draft layer: the pool's last slot
-        b.mtp_vc = b.mtp_kc + eng_kvp_rows_halves(c, kv_q8());
+        b.mtp_vc = b.mtp_kc + eng_kvp_rows_halves(c, kv_fmt());
         b.lanes[0].mtp_ring = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);   // lanes after 0 carry theirs in their blocks
         b.mtp_qsa_ring = b.lanes[(size_t) cur_].mtp_ring;
-        b.mtp_qsa_pooled = b.mtp_kc + 2 * eng_kvp_rows_halves(c, kv_q8());
+        b.mtp_qsa_pooled = b.mtp_kc + 2 * eng_kvp_rows_halves(c, kv_fmt());
         b.mtp_logits = dalloc<float>((size_t) MAXT * std::max(1, mc.dv1 - mc.dv0));
         b.mtp_bv = dalloc<float>(MAXT);
         b.mtp_bi = dalloc<int>(MAXT);

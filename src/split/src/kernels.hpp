@@ -3,6 +3,9 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include <cuda_fp16.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -182,26 +185,32 @@ constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = NL / 4 + 1;   // slots
 static_assert(KVP_BLOCKS % NCARD == 0, "a page holds whole rounds of the cards");
 constexpr float RING_MAX = 65504.0f;   // fp16's largest finite value: past it a sum between cards is out of range
 constexpr int KV8_GROUP = 32;
-bool kv_q8();
+constexpr int KV4_ROW_BYTES = 144;            // 128 B qs (256 E2M1 nibbles, adjacent pairs) + 16 B UE4M3 scales
+constexpr int KV4_ROW_HALVES = KV4_ROW_BYTES / 2;   // 72 uint16_t halves per head-row
+enum KvFmt : int { KV_F16 = 0, KV_Q8 = 1, KV_NVFP4 = 2 };
+KvFmt kv_fmt();
+inline bool kv_q8() { return kv_fmt() == KV_Q8; }
 // FNX_QSA_HSHARD=1 (default on Qwen4 TP4): shard QSA/attention query heads across cards (w.nq heads per card)
 // and replicate all KV positions locally, cutting wq weight reads 4x and removing all cross-card attention merges.
 bool qsa_hshard();
 inline int kvp_rows(int, bool hshard) { return hshard ? KVP_POS : KVP_BLOCKS / NCARD * 4; }
 inline int kvp_rows(int card) { return kvp_rows(card, qsa_hshard()); }
-// halves of one layer's K (or V) rows in a page, with their scales when int8
-inline size_t kvp_rows_halves(int card, bool q8) {
+// halves of one layer's K (or V) rows in a page, with their scales when int8 or 144 B/head-row when nvfp4
+inline size_t kvp_rows_halves(int card, KvFmt fmt) {
     const size_t rows = (size_t) kvp_rows(card);
-    return q8 ? rows * NKVH * HD / 2 + rows * NKVH * HD / KV8_GROUP : rows * NKVH * HD;
+    if (fmt == KV_NVFP4) return rows * NKVH * KV4_ROW_HALVES;
+    if (fmt == KV_Q8) return rows * NKVH * HD / 2 + rows * NKVH * HD / KV8_GROUP;
+    return rows * NKVH * HD;
 }
-inline size_t kvp_slot(int card, bool q8) { return 2 * kvp_rows_halves(card, q8) + (size_t) KVP_BLOCKS * 128; }   // halves
-inline size_t kvp_page(int card, bool q8) { return KVP_SLOTS * kvp_slot(card, q8); }                            // halves
-inline size_t kvp_slot(int card) { return kvp_slot(card, kv_q8()); }
-inline size_t kvp_page(int card) { return kvp_page(card, kv_q8()); }
+inline size_t kvp_slot(int card, KvFmt fmt) { return 2 * kvp_rows_halves(card, fmt) + (size_t) KVP_BLOCKS * 128; }   // halves
+inline size_t kvp_page(int card, KvFmt fmt) { return KVP_SLOTS * kvp_slot(card, fmt); }                            // halves
+inline size_t kvp_slot(int card) { return kvp_slot(card, kv_fmt()); }
+inline size_t kvp_page(int card) { return kvp_page(card, kv_fmt()); }
 struct KvPages {
     const int* pt = nullptr;   // device: logical page -> physical page
     size_t page = 0;           // halves per page (kvp_page of the card)
     int rows = 0;              // local rows per page (kvp_rows of the card)
-    int q8 = 0;                // the rows are int8 (kv_q8)
+    int q8 = 0;                // KvFmt: 0 = f16, 1 = int8, 2 = nvfp4
     int hshard = 0;            // 1: replicated KV (every position on every card), Q heads sharded by card
 };
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -215,6 +224,89 @@ __device__ __forceinline__ size_t kvq_row(const KvPages& g, int r) {
 }
 __device__ __forceinline__ size_t kvq_scale(const KvPages& g, int r) {
     return (size_t) g.pt[r / g.rows] * g.page + (size_t) g.rows * NKVH * HD / 2 + (size_t) (r % g.rows) * NKVH * HD / KV8_GROUP;
+}
+// nvfp4 rows: byte offset of local row r, KV head kvh (or single KV head in 1h layout)
+__device__ __forceinline__ size_t kv4_row(const KvPages& g, int r, int kvh) {
+    return (size_t) g.pt[r / g.rows] * g.page * 2 + ((size_t) (r % g.rows) * NKVH + (size_t) kvh) * KV4_ROW_BYTES;
+}
+__device__ __forceinline__ size_t kv4_row_1h(const KvPages& g, int r) {
+    return (size_t) g.pt[r / g.rows] * g.page * 2 + (size_t) (r % g.rows) * KV4_ROW_BYTES;
+}
+__device__ __forceinline__ int8_t fnx_e2m1_x2_i8(uint32_t nib) {
+    const int mag = (int) ((0xC8643210u >> ((nib & 7u) << 2)) & 0xFu);
+    return (int8_t) ((nib & 8u) ? -mag : mag);
+}
+__device__ __forceinline__ float fnx_ue4m3_to_f32(uint8_t x) {
+    if (x == 0 || x == 0x7Fu) return 0.f;
+    const uint32_t e = (x >> 3) & 0xFu, m = x & 0x7u;
+    if (e == 0) return (float) m * 0.001953125f;
+    return __uint_as_float(((e + 120u) << 23) | (m << 20));
+}
+__device__ __forceinline__ uint8_t fnx_f32_to_ue4m3(float x) {
+    if (!(x > 0.f)) return 0;
+    if (x >= 448.f) return 0x7Eu;
+    const uint32_t bits = __float_as_uint(x);
+    const int exp_unbiased = (int) ((bits >> 23) & 0xFFu) - 127;
+    if (exp_unbiased < -10) return 0;
+    if (exp_unbiased < -6) {
+        const uint32_t mant_full = (bits & 0x7FFFFFu) | 0x800000u;
+        const uint32_t sh = (uint32_t) (14 - exp_unbiased);
+        uint32_t q = mant_full >> sh;
+        const uint32_t rem = mant_full & ((1u << sh) - 1u);
+        const uint32_t half = 1u << (sh - 1u);
+        if (rem > half || (rem == half && (q & 1u))) ++q;
+        return q == 0u ? 0 : (q >= 8u ? 0x08u : (uint8_t) q);
+    }
+    const uint32_t mant = bits & 0x7FFFFFu;
+    uint32_t e = (uint32_t) (exp_unbiased + 7);
+    const uint32_t rem = mant & 0xFFFFFu;
+    uint32_t m3 = mant >> 20;
+    if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u))) {
+        ++m3;
+        if (m3 == 8u) { m3 = 0u; ++e; }
+    }
+    if (e > 15u || (e == 15u && m3 >= 7u)) return 0x7Eu;
+    return (uint8_t) ((e << 3) | m3);
+}
+__device__ __forceinline__ uint32_t fnx_f32_to_e2m1(float v) {
+    const uint32_t sgn = (v < 0.f) ? 8u : 0u;
+    const float a = fabsf(v);
+    uint32_t c;
+    if (a <= 0.25f) c = 0u;
+    else if (a < 0.75f) c = 1u;
+    else if (a <= 1.25f) c = 2u;
+    else if (a < 1.75f) c = 3u;
+    else if (a <= 2.5f) c = 4u;
+    else if (a < 3.5f) c = 5u;
+    else if (a <= 5.0f) c = 6u;
+    else c = 7u;
+    return sgn | c;
+}
+__device__ __forceinline__ void fnx_kv4_store_256(uint8_t* row_dst, int i, float x) {
+    float amax = fabsf(x);
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const uint8_t sb = fnx_f32_to_ue4m3(amax * (1.f / 6.f));
+    const float sc = fnx_ue4m3_to_f32(sb);
+    const float inv = sc > 0.f ? (1.f / sc) : 0.f;
+    const uint32_t q = fnx_f32_to_e2m1(x * inv);
+    const uint32_t q_hi = __shfl_xor_sync(0xffffffffu, q, 1);
+    if ((i & 1) == 0) row_dst[i >> 1] = (uint8_t) (q | (q_hi << 4));
+    if ((i & 15) == 0) row_dst[128 + (i >> 4)] = sb;
+}
+__device__ __forceinline__ float fnx_kv4_load1(const uint8_t* row_src, int i) {
+    const uint8_t b = row_src[i >> 1];
+    const uint32_t nib = (i & 1) ? (uint32_t) (b >> 4) : (uint32_t) (b & 0x0Fu);
+    return (float) fnx_e2m1_x2_i8(nib) * (0.5f * fnx_ue4m3_to_f32(row_src[128 + (i >> 4)]));
+}
+__device__ __forceinline__ uint4 fnx_kv4_load8_h(const uint8_t* row_src, int d0) {
+    const uint32_t w = *reinterpret_cast<const uint32_t*>(row_src + (d0 >> 1));
+    const float sc = 0.5f * fnx_ue4m3_to_f32(row_src[128 + (d0 >> 4)]);
+    __align__(16) __half h[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        h[k] = __float2half_rn((float) fnx_e2m1_x2_i8((w >> (4 * k)) & 15u) * sc);
+    return *reinterpret_cast<const uint4*>(h);
 }
 __device__ __forceinline__ size_t kvp_block(const KvPages& g, int b) {
     return (size_t) g.pt[b / KVP_BLOCKS] * g.page + (size_t) (b % KVP_BLOCKS) * 128;

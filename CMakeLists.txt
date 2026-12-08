@@ -597,6 +597,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
+                          src/kernels/cuda/kv_nvfp4.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/lora.cu
@@ -2025,6 +2026,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_q4_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_q4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_q4_parity COMMAND kv_q4_parity)
+  # Native NVFP4 KV (E2M1 + UE4M3 micro-scales, unrotated) parity vs CPU references (GPU, synthetic, no model).
+  add_executable(kv_nvfp4_parity src/kernels/kv_nvfp4_parity.cpp)
+  target_include_directories(kv_nvfp4_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(kv_nvfp4_parity PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME kv_nvfp4_parity COMMAND kv_nvfp4_parity)
   # the verify window's one-launch forms (hyper-connection write, PLE post-ops with the commit's
   # history snapshots) vs the per-token launches they replace, bitwise (GPU, synthetic, no model)
   add_executable(verify_batch_parity src/kernels/verify_batch_parity.cpp)

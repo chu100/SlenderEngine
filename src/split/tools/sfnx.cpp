@@ -138,17 +138,28 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--kv") {
             const std::string kv = val();
             if (kv == "int8" || kv == "q8" || kv == "q8_0") {
+                fnx::fnx_setenv("SLENDER_KV_FMT", "int8", 1);
+                fnx::fnx_setenv("FNX_KV_FMT", "int8", 1);
                 fnx::fnx_setenv("SLENDER_KV8", "1", 1);
                 fnx::fnx_setenv("SLENDER_KV_Q8", "1", 1);
                 fnx::fnx_setenv("FNX_KV8", "1", 1);
                 fnx::fnx_setenv("FNX_KV_Q8", "1", 1);
             } else if (kv == "f16" || kv == "fp16") {
+                fnx::fnx_setenv("SLENDER_KV_FMT", "f16", 1);
+                fnx::fnx_setenv("FNX_KV_FMT", "f16", 1);
+                fnx::fnx_setenv("SLENDER_KV8", "0", 1);
+                fnx::fnx_setenv("SLENDER_KV_Q8", "0", 1);
+                fnx::fnx_setenv("FNX_KV8", "0", 1);
+                fnx::fnx_setenv("FNX_KV_Q8", "0", 1);
+            } else if (kv == "nvfp4" || kv == "fp4") {
+                fnx::fnx_setenv("SLENDER_KV_FMT", "nvfp4", 1);
+                fnx::fnx_setenv("FNX_KV_FMT", "nvfp4", 1);
                 fnx::fnx_setenv("SLENDER_KV8", "0", 1);
                 fnx::fnx_setenv("SLENDER_KV_Q8", "0", 1);
                 fnx::fnx_setenv("FNX_KV8", "0", 1);
                 fnx::fnx_setenv("FNX_KV_Q8", "0", 1);
             } else {
-                throw std::runtime_error("--kv takes int8 or f16, got '" + kv + "'");
+                throw std::runtime_error("--kv takes int8, f16, or nvfp4, got '" + kv + "'");
             }
         }
         else if (k == "--draft") { a.draft = val(); draft_set = true; }
@@ -1610,7 +1621,8 @@ int main(int argc, char** argv) {
 #if FNX_27B
                      "f16", e->free_pages() * fnx::S27_PP, vfree.c_str());
 #else
-                     fnx::kv_q8() ? "int8" : "f16", e->free_pages() * fnx::KVP_POS, vfree.c_str());
+                     fnx::kv_fmt() == fnx::KV_NVFP4 ? "nvfp4" : (fnx::kv_fmt() == fnx::KV_Q8 ? "int8" : "f16"),
+                     e->free_pages() * fnx::KVP_POS, vfree.c_str());
 #endif
         if (fnx::NCARD > 3)
             std::fprintf(stderr, "slenderengine: %d cards builds and passes the CPU checks but has not been validated on hardware "

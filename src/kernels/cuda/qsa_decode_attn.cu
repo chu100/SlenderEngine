@@ -5,6 +5,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_nvfp4.hpp"
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
@@ -86,10 +87,20 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
         for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] >> 4) - 8) * d;
     }
 }
+__device__ __forceinline__ void load8_nvfp4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+    const Nvfp4KvRow* r = reinterpret_cast<const Nvfp4KvRow*>(
+        (value ? p.v_nvfp4 : p.k_nvfp4) + row * (long long) sizeof(Nvfp4KvRow));
+    const uint32_t w = *reinterpret_cast<const uint32_t*>(r->qs + (d0 >> 1));
+    const float sc = 0.5f * nvfp4_ue4m3_to_f32(r->d[d0 >> 4]);
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        out[k] = (float) nvfp4_e2m1_x2_i8((w >> (4 * k)) & 15u) * sc;
+}
 template <int KV_MODE>
 __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     if constexpr (KV_MODE == 0) load8_f16(p, value, row, d0, out);
     else if constexpr (KV_MODE == 1) load8_q8(p, value, row, d0, out);
+    else if constexpr (KV_MODE == 4) load8_nvfp4(p, value, row, d0, out);
     else if constexpr (KV_MODE == 3) {
         // hybrid K8V4: both sides are defined - K unrotated INT8, V rotated Q4_0 - so a value=true call
         // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
@@ -285,6 +296,11 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         } else if constexpr (KV_MODE == 1) {
             const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
             v = (float) p.v_q[srow[c] * HD + t] * sc;
+        } else if constexpr (KV_MODE == 4) {   // native NVFP4 (kv_nvfp4.hpp, unrotated)
+            const Nvfp4KvRow* r = reinterpret_cast<const Nvfp4KvRow*>(p.v_nvfp4 + srow[c] * (long long) sizeof(Nvfp4KvRow));
+            const uint8_t byte = r->qs[t >> 1];
+            const uint32_t nib = (t & 1) ? (uint32_t) (byte >> 4) : (uint32_t) (byte & 0x0Fu);
+            v = (float) nvfp4_e2m1_x2_i8(nib) * (0.5f * nvfp4_ue4m3_to_f32(r->d[t >> 4]));
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
@@ -558,6 +574,11 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     } else if constexpr (KV_MODE == 1) {
         const float sc = __half2float(__ushort_as_half(p.v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
         return (float) p.v_q[row * HD + d] * sc;
+    } else if constexpr (KV_MODE == 4) {   // native NVFP4 (kv_nvfp4.hpp, unrotated)
+        const Nvfp4KvRow* r = reinterpret_cast<const Nvfp4KvRow*>(p.v_nvfp4 + row * (long long) sizeof(Nvfp4KvRow));
+        const uint8_t byte = r->qs[d >> 1];
+        const uint32_t nib = (d & 1) ? (uint32_t) (byte >> 4) : (uint32_t) (byte & 0x0Fu);
+        return (float) nvfp4_e2m1_x2_i8(nib) * (0.5f * nvfp4_ue4m3_to_f32(r->d[d >> 4]));
     } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
         constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
         const int b = d / QK4_0;
@@ -1045,7 +1066,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_shared_kernel(
     static_assert(G == 8 || G == 12, "G must be 8 or 12");
     static_assert(NQ >= 2 && NQ <= 8, "NQ must be 2..8");
     static_assert(NQ <= 6 || (CH_SZ == 32 && G <= 8), "NQ 7..8 requires CH_SZ == 32 and G <= 8");
-    static_assert(KV_MODE == 0 || KV_MODE == 1, "shared-KV kernel supports fp16 (0) and int8 (1)");
+    static_assert(KV_MODE == 0 || KV_MODE == 1 || KV_MODE == 4, "shared-KV kernel supports fp16 (0), int8 (1), and nvfp4 (4)");
 
     constexpr int kSmemUFloats = (G * HD > CH_SZ * NQ * G) ? (G * HD) : (CH_SZ * NQ * G);
     __shared__ __align__(16) float smem_u_raw[kSmemUFloats];
@@ -1744,9 +1765,9 @@ bool lane_cell_attn() {
     return on;
 }
 
-// 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V
+// 0 fp16, 1 int8, 2 q4_0, 3 int8 K with q4_0 V, 4 nvfp4
 int attn_kv_mode(const QsaAttnPools& p) {
-    return p.k_q4 != nullptr ? 2 : (p.k_q != nullptr && p.v_q4 != nullptr ? 3 : (p.k_q != nullptr ? 1 : 0));
+    return p.k_nvfp4 != nullptr ? 4 : (p.k_q4 != nullptr ? 2 : (p.k_q != nullptr && p.v_q4 != nullptr ? 3 : (p.k_q != nullptr ? 1 : 0)));
 }
 
 // STRATA_ATTN_MERGE_V2: 1 merges with attn_merge_v2_kernel, 0 with attn_merge_kernel.  Unset it follows
@@ -1886,14 +1907,20 @@ void launch_shared_g(const float* q, const QsaAttnPools& pools, const int32_t* i
                      int n_chunks, int ch_sz, int kv_mode, int64_t n_q, float scale, dim3 grid, long long stride,
                      const int32_t* phys_slots, cudaStream_t st) {
     if (ch_sz == 32) {
-        if (kv_mode == 1)
+        if (kv_mode == 4)
+            launch_shared_nq<G, 4, 32>(q, pools, ids, steps, cap, s, part_acc, part_m, part_l, n_chunks, n_q, scale,
+                                       grid, stride, phys_slots, st);
+        else if (kv_mode == 1)
             launch_shared_nq<G, 1, 32>(q, pools, ids, steps, cap, s, part_acc, part_m, part_l, n_chunks, n_q, scale,
                                        grid, stride, phys_slots, st);
         else
             launch_shared_nq<G, 0, 32>(q, pools, ids, steps, cap, s, part_acc, part_m, part_l, n_chunks, n_q, scale,
                                        grid, stride, phys_slots, st);
     } else {
-        if (kv_mode == 1)
+        if (kv_mode == 4)
+            launch_shared_nq<G, 4, CHUNK>(q, pools, ids, steps, cap, s, part_acc, part_m, part_l, n_chunks, n_q, scale,
+                                          grid, stride, phys_slots, st);
+        else if (kv_mode == 1)
             launch_shared_nq<G, 1, CHUNK>(q, pools, ids, steps, cap, s, part_acc, part_m, part_l, n_chunks, n_q, scale,
                                           grid, stride, phys_slots, st);
         else
@@ -1912,8 +1939,7 @@ template <int G>
 void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                          int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, cudaStream_t st, int kernel,
                          int ch_sz = CHUNK, const int32_t* phys_slots = nullptr) {
-    const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
-                        : (pools.k_q != nullptr ? 1 : 0));
+    const int kv_mode = attn_kv_mode(pools);
     const int n_chunks = (int) ((cap + ch_sz - 1) / ch_sz);
     // per query: [acc: n_chunks*n_head*HD][m: n_chunks*n_head][l: n_chunks*n_head], all offsets from one stride
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -1943,7 +1969,8 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
 #endif
 #define STRATA_ATTN_LC(M) attn_chunk_kernel<G, M, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, phys_slots)
     if (lane_cell) {
-        if (kv_mode == 3) STRATA_ATTN_LC(3);
+        if (kv_mode == 4) STRATA_ATTN_LC(4);
+        else if (kv_mode == 3) STRATA_ATTN_LC(3);
         else if (kv_mode == 2) STRATA_ATTN_LC(2);
         else if (kv_mode == 1) STRATA_ATTN_LC(1);
         else STRATA_ATTN_LC(0);
@@ -1987,6 +2014,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, phys_slots)
         if (ch_sz == 32) {
             if (use_fp16_pv) STRATA_ATTN_SM80(1, 32, true);
+            else if (kv_mode == 4) STRATA_ATTN_SM80(4, 32, false);
             else if (kv_mode == 3) STRATA_ATTN_SM80(3, 32, false);
             else if (kv_mode == 2) STRATA_ATTN_SM80(2, 32, false);
             else if (kv_mode == 1) STRATA_ATTN_SM80(1, 32, false);
@@ -2000,7 +2028,11 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                                                              scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, phys_slots);
     else
 #endif
-    if (kv_mode == 3)
+    if (kv_mode == 4)
+        STRATA_ATTN_CHUNK_SEL(G, 4, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+                                                                   (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                                   n_chunks, (int) cap, stride, phys_slots);
+    else if (kv_mode == 3)
         STRATA_ATTN_CHUNK_SEL(G, 3, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                    (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                    n_chunks, (int) cap, stride, phys_slots);
@@ -2043,12 +2075,14 @@ void launch_slots_g(const float* q, const QsaAttnSlotPools& pools, const int32_t
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
 #define STRATA_ATTN_SLOTS(M, LC) attn_chunk_slots_kernel<G, M, LC><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (lane_cell) {
-        if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true);
+        if (kv_mode == 4) STRATA_ATTN_SLOTS(4, true);
+        else if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true);
         else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, true);
         else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, true);
         else STRATA_ATTN_SLOTS(0, true);
     } else {
-        if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false);
+        if (kv_mode == 4) STRATA_ATTN_SLOTS(4, false);
+        else if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false);
         else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, false);
         else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, false);
         else STRATA_ATTN_SLOTS(0, false);
@@ -2071,7 +2105,8 @@ void launch_rows_g(const float* q, const QsaAttnPoolsRows& rows, const int32_t* 
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
 #define STRATA_ATTN_ROWS(M) attn_chunk_rows_kernel<G, M><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
-    if (kv_mode == 3) STRATA_ATTN_ROWS(3);
+    if (kv_mode == 4) STRATA_ATTN_ROWS(4);
+    else if (kv_mode == 3) STRATA_ATTN_ROWS(3);
     else if (kv_mode == 2) STRATA_ATTN_ROWS(2);
     else if (kv_mode == 1) STRATA_ATTN_ROWS(1);
     else STRATA_ATTN_ROWS(0);
@@ -2099,6 +2134,7 @@ void launch_step_g(const float* q, const QsaAttnPools& pools, const int32_t* ids
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0, phys_slots)
         if (ch_sz == 32) {
             if (use_fp16_pv) STRATA_ATTN_STEP_SM80(1, 32, true);
+            else if (kv_mode == 4) STRATA_ATTN_STEP_SM80(4, 32, false);
             else if (kv_mode == 3) STRATA_ATTN_STEP_SM80(3, 32, false);
             else if (kv_mode == 2) STRATA_ATTN_STEP_SM80(2, 32, false);
             else if (kv_mode == 1) STRATA_ATTN_STEP_SM80(1, 32, false);
@@ -2112,7 +2148,10 @@ void launch_step_g(const float* q, const QsaAttnPools& pools, const int32_t* ids
                                                              scale, part_acc, part_m, part_l, n_chunks, 0, 0, phys_slots);
     else
 #endif
-    if (kv_mode == 3)
+    if (kv_mode == 4)
+        STRATA_ATTN_CHUNK(G, 4)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+                                                          scale, part_acc, part_m, part_l, n_chunks, 0, 0, phys_slots);
+    else if (kv_mode == 3)
         STRATA_ATTN_CHUNK(G, 3)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                           scale, part_acc, part_m, part_l, n_chunks, 0, 0, phys_slots);
     else if (kv_mode == 2)
@@ -2181,7 +2220,8 @@ bool qsa_decode_attn_batch_shared(const float* q, const QsaAttnPools& pools, con
     if (phys_slots == nullptr && (!ids || !pools.page_table)) return false;
 
     const int kv_mode = attn_kv_mode(pools);
-    if (kv_mode != 1 && kv_mode != 0) return false;
+    if (kv_mode != 4 && kv_mode != 1 && kv_mode != 0) return false;
+    if (kv_mode == 4 && (!pools.k_nvfp4 || !pools.v_nvfp4)) return false;
     if (kv_mode == 1 && (!pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale)) return false;
     if (kv_mode == 0 && (!pools.k_pool || !pools.v_pool)) return false;
     if (kv_mode == 1 && fp16_pv_on()) return false;
@@ -2280,8 +2320,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         std::fprintf(stderr, "qsa_decode_attn_batch_rows: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
-    const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
-                        : (pools.k_q != nullptr ? 1 : 0));
+    const int kv_mode = attn_kv_mode(pools);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
     cudaStream_t st = (cudaStream_t) stream;
     // The plain kernel is what qsa_decode_attn_batch runs unless one of its variants is on (lane-cell scoring, the
@@ -2334,11 +2373,14 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         std::fprintf(stderr, "qsa_decode_attn: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
-    const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
-                        : (pools.k_q != nullptr ? 1 : 0));
-    if (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
-                     : (kv_mode == 2 ? (!pools.v_q4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
-                                                                     : (!pools.k_pool || !pools.v_pool)))) {
+    const int kv_mode = attn_kv_mode(pools);
+    const bool incomplete =
+        kv_mode == 4 ? (!pools.k_nvfp4 || !pools.v_nvfp4)
+      : kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
+      : kv_mode == 2 ? (!pools.v_q4)
+      : kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
+                     : (!pools.k_pool || !pools.v_pool);
+    if (incomplete) {
         std::fprintf(stderr, "qsa_decode_attn: incomplete KV pools\n");
         std::exit(1);
     }

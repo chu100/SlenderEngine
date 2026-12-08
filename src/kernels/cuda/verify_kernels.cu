@@ -15,6 +15,10 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/gfx_arch.hpp"   // #3264: the gfx12 test of the multi-block head ops
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_nvfp4.hpp"
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include <cuda_fp8.h>
+#endif
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
@@ -205,6 +209,74 @@ __global__ void kv_append_q4_batch_kernel(KvAppendQ4BatchArgs args, const int32_
     if (page >= 0) vk_q4_store(is_v ? args.v_q4[j] : args.k_q4[j], (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
     if (args.host_k_q4[j] != nullptr)
         vk_q4_store(is_v ? args.host_v_q4[j] : args.host_k_q4[j], ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+}
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || \
+     defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+#define STRATA_VK_HAS_SM120A_FP4 1
+#else
+#define STRATA_VK_HAS_SM120A_FP4 0
+#endif
+
+__device__ __forceinline__ uint8_t vk_f32_to_ue4m3(float x) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    if (!(x > 0.0f)) return 0;
+    if (x >= 448.0f) return 0x7Eu;
+    const __nv_fp8_storage_t s = __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
+    const uint8_t r = (uint8_t) (s & 0x7Fu);
+    return r == 0x7Fu ? 0x7Eu : r;
+#else
+    return nvfp4_f32_to_ue4m3_sw(x);
+#endif
+}
+
+__device__ __forceinline__ void vk_nvfp4_store_pair(uint8_t* pool, long long row, int half_dim, int row_bytes, int t,
+                                                    uint8_t byte, uint8_t sb) {
+    if (t >= half_dim) return;
+    uint8_t* dst = pool + row * (long long) row_bytes;
+    dst[t] = byte;
+    if ((t & 7) == 0) dst[half_dim + (t >> 3)] = sb;
+}
+
+__global__ void kv_append_nvfp4_batch_kernel(KvAppendNvfp4BatchArgs args, const int32_t* __restrict__ step,
+                                             int step_stride, int planes, const float* __restrict__ kcur,
+                                             const float* __restrict__ vcur, int kv_heads, int head_dim, int page_size) {
+    const int j = (int) (blockIdx.z / (unsigned) planes);
+    if (j >= args.n) return;
+    const bool is_v = planes > 1 && ((blockIdx.z % (unsigned) planes) == 1u);
+    const long long pos = (long long) __ldg(step + (long long) j * step_stride + kStepPos);
+    const int h = (int) blockIdx.x, t = (int) threadIdx.x;
+    const int half_dim = head_dim >> 1;
+    const int row_bytes = (head_dim / QK_NVFP4) * 9;
+    const float* src = (is_v ? vcur : kcur) + ((long long) j * kv_heads + h) * head_dim;
+    float x0 = 0.0f, x1 = 0.0f;
+    if (t < half_dim) {
+        x0 = src[2 * t];
+        x1 = src[2 * t + 1];
+    }
+    float amax = fmaxf(fabsf(x0), fabsf(x1));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const uint8_t sb = vk_f32_to_ue4m3(amax * (1.0f / 6.0f));
+    const float sc = nvfp4_ue4m3_to_f32(sb);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+#if STRATA_VK_HAS_SM120A_FP4
+    unsigned short c;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u16.u8 %0, q; }"
+        : "=h"(c) : "f"(x0 * inv), "f"(x1 * inv));
+    const uint8_t byte = (uint8_t) (c & 0xFFu);
+#else
+    const uint8_t byte = (uint8_t) (nvfp4_f32_to_e2m1_scalar(x0 * inv) | (nvfp4_f32_to_e2m1_scalar(x1 * inv) << 4));
+#endif
+    const long long page = (long long) args.page_table[j][pos / page_size];
+    if (page >= 0)
+        vk_nvfp4_store_pair(is_v ? args.v_nvfp4[j] : args.k_nvfp4[j],
+                            (page * kv_heads + h) * page_size + (pos % page_size), half_dim, row_bytes, t, byte, sb);
+    if (args.host_k_nvfp4[j] != nullptr)
+        vk_nvfp4_store_pair(is_v ? args.host_v_nvfp4[j] : args.host_k_nvfp4[j],
+                            ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size),
+                            half_dim, row_bytes, t, byte, sb);
 }
 
 __global__ void kv_append_f16_batch_kernel(KvAppendF16BatchArgs args, const int32_t* __restrict__ step, int step_stride,
@@ -1786,6 +1858,20 @@ void kv_append_q4_batch(const KvAppendQ4BatchArgs& args, const int32_t* step, in
     kv_append_q4_batch_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
         args, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
     check("kv_append_q4_batch");
+}
+
+void kv_append_nvfp4_batch(const KvAppendNvfp4BatchArgs& args, const int32_t* step, int step_stride,
+                           const float* kcur, const float* vcur, const QsaShapes& s, int planes, void* stream) {
+    if (args.n < 1 || args.n > kGdnMaxGroups || (planes != 1 && planes != 2) ||
+        s.head_dim <= 0 || (s.head_dim % 32) != 0 || s.n_head_kv <= 0 || s.page_size <= 0) {
+        std::fprintf(stderr, "kv_append_nvfp4_batch: invalid arguments\n");
+        std::exit(1);
+    }
+    const int threads = (s.head_dim / 2 < 32) ? 32 : (int) (s.head_dim / 2);
+    const dim3 grid((unsigned) s.n_head_kv, 1u, (unsigned) (args.n * planes));
+    kv_append_nvfp4_batch_kernel<<<grid, (unsigned) threads, 0, (cudaStream_t) stream>>>(
+        args, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    check("kv_append_nvfp4_batch");
 }
 
 void kv_append_f16_batch(const KvAppendF16BatchArgs& args, const int32_t* step, int step_stride,

@@ -118,7 +118,13 @@ __device__ __forceinline__ size_t pf_kvq_scale_1h(const KvPages& g, int r) {
 
 __global__ void __launch_bounds__(HD) k_kv_append_1kv(const float* k, const float* v, __half* kc, __half* vc, KvPages g, const int* pos0p) {
     const int t = blockIdx.y, r = *pos0p + t, e = threadIdx.x;
-    if (g.q8) {
+    if (g.q8 == KV_NVFP4) {
+        const size_t off = kv4_row_1h(g, r);
+        fnx_kv4_store_256(reinterpret_cast<uint8_t*>(kc) + off, e, k[(size_t) t * HD + e]);
+        fnx_kv4_store_256(reinterpret_cast<uint8_t*>(vc) + off, e, v[(size_t) t * HD + e]);
+        return;
+    }
+    if (g.q8 == KV_Q8) {
         int8_t *kq = reinterpret_cast<int8_t*>(kc), *vq = reinterpret_cast<int8_t*>(vc);
         const size_t at = pf_kvq_row_1h(g, r), sc = pf_kvq_scale_1h(g, r);
         const float x[2] = {k[(size_t) t * HD + e], v[(size_t) t * HD + e]};
@@ -181,7 +187,9 @@ __global__ void __launch_bounds__(AP_THREADS_1KV) k_pf_attn_1kv(const float* __r
                 r[i] = make_uint4(0, 0, 0, 0);
                 if (pp < nr) {
                     const int pos = list ? list[c + pp] : c + pp;
-                    if (g.q8) {
+                    if (g.q8 == KV_NVFP4) {
+                        r[i] = fnx_kv4_load8_h(reinterpret_cast<const uint8_t*>(base) + kv4_row_1h(g, pos), d8 * 8);
+                    } else if (g.q8 == KV_Q8) {
                         const size_t at = pf_kvq_row_1h(g, pos) + (size_t) d8 * 8;
                         const uint2 q = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(base) + at);
                         const float d = __half2float(base[pf_kvq_scale_1h(g, pos) + (d8 * 8) / KV8_GROUP]);

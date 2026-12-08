@@ -99,6 +99,7 @@ std::string kv_name_for(const std::string& kv) {
     if (kv == "q4_0" || kv == "q4") return "q4_0";
     if (kv == "q4_k" || kv == "q4k") return "q4_k";
     if (kv == "k8v4") return "k8v4";
+    if (kv == "nvfp4" || kv == "fp4") return "nvfp4";
     if (kv == "fp8" || kv == "e4m3") return "fp8";
     return kv;   // not a spelling this table owns: the family's parser names its own refusal
 }
