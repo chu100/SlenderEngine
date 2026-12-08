@@ -3573,7 +3573,12 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     if (const strata::MetaValue* a = m.file->meta().get("general.architecture"); a && a->s == "inkling2") {
         (void) t0;
         (void) want_mtp;
+#ifdef STRATA_HAVE_CUDA_FAMILIES
         return strata::models::load_inkling2(m, err);
+#else
+        err = "inkling2 is not in this build (CUDA only)";
+        return false;
+#endif
     }
     const strata::GgufModel& gm = *m.file;
     if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;

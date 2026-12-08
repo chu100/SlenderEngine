@@ -724,13 +724,16 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
 // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
 // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
-constexpr int TK_T = 1024;
-constexpr int TK_PER = 33;
+#ifndef STRATA_TK_T
+#define STRATA_TK_T 1024   // gfx1151 (Strix Halo) refuses a 1,024-thread dispatch at 158 VGPRs: CMake sets 512 there
+#endif
+constexpr int TK_T = STRATA_TK_T;
+constexpr int TK_PER = 33 * 1024 / TK_T;   // the same reach (4 * 1024 * 33 cells) at any block size
 #if defined(__HIPCC__)
 // AMD (RDNA, wave32): a 1,024-thread block may use 192 VGPRs per lane, so the keys of 66 blocks per thread fit - contexts
 // up to 4 * 1024 * 66 = 270,336 cells (the 262,144 --max-context) keep the register kernel. NVIDIA's 64 registers per
 // thread at 1,024 threads allow only TK_PER.
-constexpr int TK_PER_MAX = 66;
+constexpr int TK_PER_MAX = 66 * 1024 / TK_T;
 #else
 constexpr int TK_PER_MAX = TK_PER;
 #endif

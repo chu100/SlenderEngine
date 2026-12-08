@@ -224,6 +224,21 @@ int main() {
         cudaFree(Wd.dev);
         cudaFree(Wi.dev);
     }
+    // ---- the same kernel as a narrow BF16 GEMM (ni 0; STRATA_PF_BF16_SMALL): contiguous rows, K 2048
+    for (int64_t T : {64, 100, 513, 4237, 8191}) {
+        for (int64_t N : {1, 4, 32, 128, 129, 256, 512}) {
+            const int64_t K = 2048;
+            Mat X = make(T, K, K, true, rng, 1.0f), W = make(N, K, K, true, rng, 0.05f);
+            ck(cudaMemset(dy, 0xff, (size_t) T * N * 4), "poison");
+            if (strata_pf_hcdown_bf16(X.dev, K, W.dev, W.dev, N, 0, dy, dy, T, K, nullptr)) {
+                any_ran = true;
+                fetch(T, N);
+                report("bf16 narrow", T, N, K, check_out(y, T, N, X, W, 0, N, K, 0));
+            } else std::printf("bf16 narrow T %lld N %lld: not run\n", (long long) T, (long long) N);
+            cudaFree(X.dev);
+            cudaFree(W.dev);
+        }
+    }
     if (!any_ran) {
         std::printf("SKIP: no gfx11 WMMA device\n");
         return 77;

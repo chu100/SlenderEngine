@@ -178,7 +178,7 @@ constexpr int GU_EPI_BYTES = 8 * GU_EPI_PLANE * 4, D_EPI_BYTES = 8 * 256 * 4;
 /// Gate/up epilogue (every wave; `lds` at least GU_EPI_BYTES, free): per token tile, each wave's 16 x 16
 /// accumulators as plane [token][row] (waves 0-3 the gate rows, 4-7 the up rows), then a thread per (token, half of
 /// the 64 features): SwiGLU, H as int8 per 32 features with its scale and the codes' sum (native_w11_kernel's H).
-template <int BN>
+template <int BN, int HLD = H_LD>   // HLD: bytes per H row
 __device__ __forceinline__ void gu_epilogue(const v8f (&acc)[BN / 16], uint8_t* lds, int tid, int live_tiles, int nrows, int row0,
                                             int fb, uint8_t* __restrict__ out) {
     const int wave = tid >> 5, lane = tid & 31, sub_lane = lane & 15, half_id = lane >> 4;
@@ -204,7 +204,7 @@ __device__ __forceinline__ void gu_epilogue(const v8f (&acc)[BN / 16], uint8_t* 
                     am = fmaxf(am, fabsf(hv[f]));
                 }
                 const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-                uint8_t* o = out + (size_t) (row0 + r) * H_LD + (size_t) fb * AB;
+                uint8_t* o = out + (size_t) (row0 + r) * HLD + (size_t) fb * AB;
                 uint32_t wd[8] = {};
                 int csum = 0;
 #pragma unroll
@@ -225,8 +225,8 @@ __device__ __forceinline__ void gu_epilogue(const v8f (&acc)[BN / 16], uint8_t* 
 }
 
 /// Down epilogue (`lds` at least D_EPI_BYTES, free): each wave's 16 x 16 tile through LDS ([token][row]), then 16
-/// consecutive FP32 rows per routed row into dm [routed row][2560].
-template <int BN>
+/// consecutive FP32 rows per routed row into dm [routed row][NEMBD].
+template <int BN, int NEMBD = 2560>
 __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t* lds, int tid, int live_tiles, int nrows, int row0,
                                               int fb, float* __restrict__ dm) {
     const int wave = tid >> 5, lane = tid & 31, sub_lane = lane & 15, half_id = lane >> 4;
@@ -241,7 +241,7 @@ __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
             const int flat = q * 32 + lane, t = j * 16 + (flat >> 4);
-            if (t < nrows) dm[(size_t) (row0 + t) * 2560 + r0 + (flat & 15)] = tile[flat];
+            if (t < nrows) dm[(size_t) (row0 + t) * NEMBD + r0 + (flat & 15)] = tile[flat];
         }
         __builtin_amdgcn_wave_barrier();
     }

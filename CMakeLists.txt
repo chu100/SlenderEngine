@@ -1072,6 +1072,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(strata PRIVATE strata_vision)
     target_compile_definitions(strata PRIVATE STRATA_HAVE_VISION=1)
   endif()
+  # Gemma 4 is CUDA-only (cuda_fp8.h); a HIP build runs without it.
+  if(NOT STRATA_ENABLE_HIP)
   # MM2b-3 / G1a-G1b-2: the Gemma 4 26B-A4B backend - the same family's engine path, in its own module (src/models/gemma4/),
   # registered through src/models/backends.cpp like every other family.  `strata --model <gemma4.gguf>` reaches it.
   # g4_test_parity is gate E1 (the global layers' proportional RoPE, and then the forward's own parity lanes): it needs no
@@ -1128,6 +1130,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(g4_host_cap_test tests/models/g4_host_cap_test.cpp src/models/gemma4/g4_profile.cpp)
   target_include_directories(g4_host_cap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   add_test(NAME g4_host_cap_test COMMAND g4_host_cap_test)
+  endif()  # NOT STRATA_ENABLE_HIP (gemma4)
   # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/models/qwen36/, a
   # library that `strata` switches to for a qwen35moe model (the family switch at the top of its main) and that
   # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
@@ -1167,6 +1170,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata_memory PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_memory PUBLIC strata_warnings ${_strata_gpu_runtime_target})
+  # Inkling 2 and MiniCPM5 are CUDA-only (PTX, cuda_bf16/fp8.h, cudaFuncGetAttributes); a HIP build runs without them.
+  if(NOT STRATA_ENABLE_HIP)
   # MR-5: the Inkling 2 backend - the loader, its host forward and the runtime contract over it.  MR-7a adds the CUDA
   # path beside the host one: ink2_kernels.cu holds the kernels, inkling2_gpu.cu the device model that drives them.
   # MR-7c P8 Step 3: 2-term NVFP4 grouped MoE prefill (Blackwell sm_120a mxf4nvf4 + Ada sm_89 mma.f16 fallback).
@@ -1267,13 +1272,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   target_link_libraries(strata_minicpm5 PUBLIC strata_runtime strata_artifact strata_memory strata_kernels
                                                strata_prefill strata_inkling2 strata_warnings ${_strata_gpu_runtime_target})
+  endif()  # NOT STRATA_ENABLE_HIP (inkling2, minicpm5)
   # Q36-T TP2: the fused SwiGLU + q8_1 kernel reproduces kernels built with --use_fast_math, so it is built the same way
-  set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+  set_source_files_properties(src/models/qwen36/q36_swq.cu PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_ENABLE_HIP}>,-ffast-math,--use_fast_math>")
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_strata_gpu_include_directories})
   # MM2b-3 (G1a): src/models/backends.cpp names every family, so the manifest's library links each family's module.
-  target_link_libraries(strata_qwen35 PRIVATE strata_runtime strata_memory strata_inkling2 strata_minicpm5 strata_gemma4
+  target_link_libraries(strata_qwen35 PRIVATE strata_runtime strata_memory
                                   strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+  if(NOT STRATA_ENABLE_HIP)
+    target_link_libraries(strata_qwen35 PRIVATE strata_inkling2 strata_minicpm5 strata_gemma4)
+    target_compile_definitions(strata_qwen35 PRIVATE STRATA_HAVE_CUDA_FAMILIES=1)
+  endif()
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND TARGET strata_vision)
     target_link_libraries(strata_qwen35 PRIVATE strata_vision)
     target_compile_definitions(strata_qwen35 PRIVATE STRATA_Q36_HAVE_VISION=1)
@@ -2878,6 +2888,11 @@ if(STRATA_NATIVE_EXPERTS)
     add_test(NAME hip_prefill_fused_iq_f16 COMMAND hip_prefill_fused_iq)
     set_tests_properties(hip_prefill_fused_iq_f16 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT "STRATA_PF_F16=1;STRATA_PF_F16_KQ=1")
     list(APPEND _strata_hip_tests hip_prefill_fused_iq)
+    # Qwen4-35B-A3B's Q8_0 / Q8_0 experts (2048 x 512) on native_f16_kernel (gfx1151; elsewhere the pair is not covered: not registered)
+    if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx1151")
+      add_test(NAME hip_prefill_fused_iq_qwen4_q8 COMMAND hip_prefill_fused_iq --geom=2048x512 "--only=Q8_0 / Q8_0")
+      set_tests_properties(hip_prefill_fused_iq_qwen4_q8 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT "STRATA_PF_F16=1")
+    endif()
 
     # Numerical diagnostic: synthetic layouts by default, optional first-expert IQ3_XXS/IQ4_NL check with a pack.
     add_executable(hip_prefill_mmq_parity tests/hip/prefill_mmq_parity.cpp)

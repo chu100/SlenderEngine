@@ -1187,6 +1187,14 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
 #ifdef STRATA_USE_HIP
+    // opt-in STRATA_PF_BF16_SMALL=1 (gfx11): the prompt's narrow BF16 products (router, gates: N 1..512) on the matrix
+    // cores, through the hyper-connection down kernel with no inject half.  The library kernels take about 1.2 ms each
+    // for these on a Strix Halo.  FP32 accumulation in another k order: rounding-level.
+    static const bool small_on = [] { const char* v = std::getenv("STRATA_PF_BF16_SMALL"); return v && v[0] == '1'; }();
+    if (small_on && !f16_io_ && !x_f16 && beta == 0.0f && ldy == N && N <= 512 &&
+        strata_pf_hcdown_bf16(X, ldx ? ldx : K, W, W, N, 0, Y, Y, T, K, stream_)) {
+        return;
+    }
     // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();

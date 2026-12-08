@@ -2865,15 +2865,18 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 // native_w11_kernel's (F16 products instead of int8 dots with float scales).
 // gfx1151, IQ3_S / IQ4_NL, 16384 tokens x top 10 over 512 experts, one 128-expert launch (ms, native_w11_kernel ->
 // this): gate/up 11.65 -> 9.87, down 6.11 -> 4.71; weights decoded to F16 in LDS (18 KB a block) were 9.83 and 5.71.
-template <int WT, bool GU, int BN>
+// Q8_0 gate/up (Qwen4-35B-A3B's 2048 x 512 experts, gfx1151): N_EMBD / N_FF give K, the work items and the row
+// strides; a stage is two 32-value blocks of the row, as in the Q8_0 down.
+template <int WT, bool GU, int BN, int N_EMBD = 2560, int N_FF = 640>
 __global__ void __launch_bounds__(f16::THREADS)
 native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
                   const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
 #if STRATA_F16_DEVICE
     // (moe_fused_iq.cu has its own THREADS and AB: the f16 names are qualified where they collide)
     using namespace f16;
-    constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;  // 64-value stages along K
-    constexpr int NFB = GU ? GU_NFB : D_NFB;
+    constexpr int NS = (GU ? N_EMBD : N_FF) / 64;         // 64-value stages along K
+    constexpr int NFB = GU ? N_FF / 64 : N_EMBD / ROWS;
+    constexpr int ACT_LD = NS * f16::AB, HLD = N_FF / 64 * f16::AB;   // bytes per input row and per H row
     constexpr int RW = raw_words(WT);
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
@@ -2916,13 +2919,14 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     const uint8_t* wrow = GU ? blob + (ur >= 64 ? geo.up_off : 0) + (size_t) (fb * 64 + (ur & 63)) * geo.gu_row
                              : blob + geo.down_off + (size_t) (fb * ROWS + ur) * geo.d_row;
     const auto unit = [&](int s) -> const uint8_t* {
+        if (WT == T_Q8_0) return wrow + (2 * s + uj) * BS;   // 32-value blocks, gate/up and down alike
         if (GU) return wrow + (s >> 2) * BS;
-        return (WT == T_IQ4_NL || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
+        return WT == T_IQ4_NL ? wrow + (2 * s + uj) * BS : wrow + s * BS;
     };
     const auto sub = [&](int s) { return GU ? 2 * (s & 3) + uj : uj; };
     uint32_t raw[RW];
     ActStage<BN> as;
-    as.init(act, GU ? GU_ACT_LD : H_LD, srow, tid);
+    as.init(act, ACT_LD, srow, tid);
     const auto fetch_stage = [&](int s) {
         load_unit<WT>(unit(s), sub(s), raw);
         as.fetch(s);
@@ -2977,8 +2981,8 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         compute_stage();
         __syncthreads();
     }
-    if constexpr (GU) gu_epilogue<BN>(acc, lds, tid, live_tiles, nrows, row0, fb, out);
-    else down_epilogue<BN>(acc, lds, tid, live_tiles, nrows, row0, fb, dm);
+    if constexpr (GU) gu_epilogue<BN, HLD>(acc, lds, tid, live_tiles, nrows, row0, fb, out);
+    else down_epilogue<BN, N_EMBD>(acc, lds, tid, live_tiles, nrows, row0, fb, dm);
 #else
     (void) b; (void) geo; (void) tb; (void) act; (void) src; (void) out; (void) dm;
     __builtin_trap();
@@ -3504,6 +3508,12 @@ bool d_covered_on(int t, const DevInfo& d) {
 bool geom_ok(int n_embd, int n_ff) {
     return (n_embd == 2560 && n_ff == 640) || (n_embd == 2048 && n_ff == 512);
 }
+#if defined(__HIPCC__)
+// STRATA_PF_F16=1 on gfx1151 (the one gfx11 part this was run on): Qwen4-35B-A3B's Q8_0 / Q8_0 experts on native_f16_kernel
+bool q8_f16_2048(int n_embd, int n_ff, const DevInfo& d) {
+    return d.ok && d.g1151 && n_embd == 2048 && n_ff == 512 && f16::requested();
+}
+#endif
 bool is_kq_or_q8(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || t == T_Q8_0 || t == T_Q5_0 || t == T_Q5_1; }
 #if !defined(__HIPCC__)
 bool is_kqd_2048_pair(int gu_type, int d_type) {
@@ -3527,6 +3537,7 @@ bool wide_fast_path(const NativeGeom& g, const DevInfo& d) {
 bool gu_covered_on(int t, int n_embd, int n_ff, const DevInfo& d) {
     if (!geom_ok(n_embd, n_ff)) return false;
 #if defined(__HIPCC__)
+    if (t == T_Q8_0) return q8_f16_2048(n_embd, n_ff, d);
     return d.ok && gu_covered(t);
 #else
     if (n_embd == 2048 && n_ff == 512) {
@@ -3927,6 +3938,7 @@ bool native_supported(int gu_type, int d_type, int n_embd, int n_ff) {
     if (gu_type == T_Q2_0 && d_type != T_Q2_0) return false;   // the opt-in takes the Q2_0 / Q2_0 pair only for (2560, 640)
     return requested();
 #else
+    if (gu_type == T_Q8_0) return d_type == T_Q8_0 && requested();   // (gu_covered_on: STRATA_PF_F16=1, 2048 x 512)
     if (env < 0 && gu_type != T_IQ3_S && gu_type != T_IQ3_XXS && !(gu_type == T_Q2_0 && strata::core::kGfx12PromptDefaultsOn) &&
         !(gfx12_iq2s_default() && (gu_type == T_IQ2_S || gu_type == T_IQ4_XS))) return false;
     if (env < 0) return d.w12;
@@ -3988,6 +4000,23 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     if (f16_wide) native_f16_kernel<T, GU, 2 * kTileRows><<<grid_f, f16::THREADS, 0, s>>>(b, g, tb, ACT, src, OUT, DM); \
     else native_f16_kernel<T, GU, kTileRows><<<grid_f, f16::THREADS, 0, s>>>(b, g, tb, ACT, src, OUT, DM); \
 } while (0)
+        if (g.gu_type == T_Q8_0) {   // Q8_0 / Q8_0 at 2048 x 512 only (native_supported)
+            if (g.n_embd != 2048 || g.n_ff != 512 || g.d_type != T_Q8_0) {
+                std::fprintf(stderr, "prefill fused experts (native): Q8_0 gate/up takes the 2048x512 Q8_0 / Q8_0 pair only\n");
+                std::exit(1);
+            }
+            const unsigned g8_gu = (unsigned) std::max<int64_t>(1, tiles * (512 / 64));
+            const unsigned g8_d = (unsigned) std::max<int64_t>(1, tiles * (2048 / f16::ROWS));
+            if (f16_wide) {
+                native_f16_kernel<T_Q8_0, true, 2 * kTileRows, 2048, 512><<<g8_gu, f16::THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr);
+                native_f16_kernel<T_Q8_0, false, 2 * kTileRows, 2048, 512><<<g8_d, f16::THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            } else {
+                native_f16_kernel<T_Q8_0, true, kTileRows, 2048, 512><<<g8_gu, f16::THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr);
+                native_f16_kernel<T_Q8_0, false, kTileRows, 2048, 512><<<g8_d, f16::THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            }
+            ck(cudaGetLastError(), "experts_native (Q8_0, 2048x512)");
+            return;
+        }
         if (f16 && f16kq::covers(g.gu_type)) f16kq::gate_up(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, xa8, src, ha8, s);
         else if (f16 && f16_gu(g.gu_type)) {
 #define STRATA_F16_GU(T) STRATA_F16_LAUNCH(T, true, f16::GU_NFB, xa8, ha8, nullptr)

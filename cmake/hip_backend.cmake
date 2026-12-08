@@ -105,6 +105,10 @@ endif()
 if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_WMMA_GFX11=1)
 endif()
+# gfx1151 (Strix Halo) rejects a 1,024-thread dispatch of the QSA top-k register kernel (158 VGPRs): 512 threads there
+if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx1151")
+  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_TK_T=512)
+endif()
 target_link_libraries(strata_hip_runtime INTERFACE hip::host)
 # The shim renames the CUDA runtime to HIP, force-included into every host and device source. On Windows the host
 # compiler is ROCm's clang++ too (tools/hip/build_windows.bat: CMake refuses to mix cl.exe with Clang HIP), which takes
