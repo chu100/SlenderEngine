@@ -91,3 +91,10 @@ private:
 
 }  // namespace df2
 }  // namespace fnx
+
+#include "fnx_ns.hpp"
+#if FNX_IS_NAMESPACED
+namespace FNX_NS {
+namespace df2 = ::fnx::df2;
+}
+#endif

@@ -11,7 +11,8 @@
 #include <string>
 #include <vector>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 struct PfRingOp {
     enum Kind {

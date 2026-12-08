@@ -42,7 +42,8 @@
 #include <tuple>
 #include <vector>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 extern void attn_1kv(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, float* out,
                      const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells);

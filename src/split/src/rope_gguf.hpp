@@ -9,7 +9,8 @@
 
 #include "gguf.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 struct ModelRope {
     double yarn_factor = 0;   // the model's own YaRN factor, 0 for none

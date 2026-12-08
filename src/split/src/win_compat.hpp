@@ -29,7 +29,8 @@
 #  include <unistd.h>
 #endif
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 inline int fnx_setenv(const char* name, const char* value, int overwrite) {
     if (!name || !value) return -1;

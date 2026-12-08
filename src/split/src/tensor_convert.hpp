@@ -17,7 +17,8 @@
 
 #include "gguf.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 namespace conv {
 
 inline float h2f(uint16_t h) {

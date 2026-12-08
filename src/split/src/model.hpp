@@ -11,7 +11,8 @@
 #include "card_cap.hpp"
 #include "gguf.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 // the cards every layer is split across: 3 (the box), or 2, 4, 6 or 8 (make FNX_NCARD=n; card_split.hpp says why
 // those). The splits by card (key and value heads, FF width) follow one rule (card_split.hpp), checked there against
@@ -29,6 +30,9 @@ constexpr int NCARD = FNX_NCARD;
 #ifndef FNX_QWEN4
 #define FNX_QWEN4 0
 #endif
+}  // namespace fnx
+
+namespace FNX_SHARED_NS {
 #if FNX_27B
 constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 64, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
@@ -37,7 +41,6 @@ constexpr int NQH = 24, NKVH = 4, HD = 256, NROT = 64; // attention
 constexpr int FFD = 17408;                             // the dense FFN's width
 // a card's dense FF slice: whole 32-value blocks, the first cards one block wider (544 blocks: 182 / 181 / 181)
 constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
-constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
 constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh)
 #elif FNX_QWEN4
 constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
@@ -62,12 +65,48 @@ constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 128;
 #else
 constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
 #endif
+}  // namespace FNX_SHARED_NS
 
+namespace FNX_NS {
+#if FNX_USE_SHARED_KERNELS
+using FNX_SHARED_NS::N;
+using FNX_SHARED_NS::HC;
+using FNX_SHARED_NS::D;
+using FNX_SHARED_NS::LR;
+using FNX_SHARED_NS::NL;
+using FNX_SHARED_NS::NEXP;
+using FNX_SHARED_NS::TOPK;
+using FNX_SHARED_NS::FF;
+using FNX_SHARED_NS::FF_SH;
+using FNX_SHARED_NS::NKH;
+using FNX_SHARED_NS::NVH;
+using FNX_SHARED_NS::HS;
+using FNX_SHARED_NS::NQH;
+using FNX_SHARED_NS::NKVH;
+using FNX_SHARED_NS::HD;
+using FNX_SHARED_NS::NROT;
+using FNX_SHARED_NS::MAXT;
+using FNX_SHARED_NS::QSA_KEY;
+using FNX_SHARED_NS::QSA_HEADS;
+using FNX_SHARED_NS::QSA_TOP_K;
+using FNX_SHARED_NS::PLE_LAYER;
+using FNX_SHARED_NS::PLE_ORDERS;
+using FNX_SHARED_NS::PLE_HEADS;
+using FNX_SHARED_NS::PLE_DIM;
+#if FNX_27B
+using FNX_SHARED_NS::FFD;
+using FNX_SHARED_NS::ffd_lo;
+using FNX_SHARED_NS::S27_PP;
+#endif
+#endif
+#if FNX_27B
+constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
+#endif
 }  // namespace fnx
 
 #include "card_split.hpp"
 
-namespace fnx {
+namespace FNX_NS {
 
 static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
 // the widest FF slice a card gets under asymmetric TP weights: up to 75% of FF rounded to 32-value blocks
@@ -86,6 +125,9 @@ bool qsa_kv_hshard();
 // True whenever attention Q heads are sharded across cards (TP2/TP4 KV+Q sharding or opt-in FNX_QSA_HSHARD=1).
 bool qsa_hshard_eff();
 
+}  // namespace FNX_NS
+
+namespace FNX_SHARED_NS {
 // Q8_0 split for kernels that read 8 values at a time: int8 values [rows][n], f16 scale bits [rows][n / 32]
 struct Q8S {
     int8_t* q = nullptr;
@@ -133,6 +175,15 @@ struct ExpertCache {
     int arena_full = 0;                  // every expert in a slot at the start (no FNX_EXPERT_RAM_GIB): nothing lent, nothing out
     int* lent = nullptr;                 // [EC_POOLS]
 };
+}  // namespace FNX_SHARED_NS
+
+namespace FNX_NS {
+#if FNX_USE_SHARED_KERNELS
+using FNX_SHARED_NS::Q8S;
+using FNX_SHARED_NS::DW;
+using FNX_SHARED_NS::EC_POOLS;
+using FNX_SHARED_NS::ExpertCache;
+#endif
 
 struct LayerW {
     // copied

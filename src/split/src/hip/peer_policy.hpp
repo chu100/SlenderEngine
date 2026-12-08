@@ -12,7 +12,8 @@
 #include <functional>
 #include <string>
 
-namespace fnx {
+#include "../fnx_ns.hpp"
+namespace FNX_NS {
 
 // The default when FNX_PEER is unset: off until the screens (RESULTS-HIP.md) say the peer push beats the host exchange on the 8-user round and the 103K prompt.
 constexpr bool PEER_DEFAULT_ON = true;

@@ -14,7 +14,8 @@
 
 #include "card_cap.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 // the counts the shapes allow: the query heads (NQH) split evenly, so do the value heads (NVH), every card gets at
 // least one 32-value FF block, and every card is a CUDA peer of every other (the prompt path's attention exchange

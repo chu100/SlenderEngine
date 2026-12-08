@@ -16,7 +16,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 namespace {
 
 constexpr uint64_t kFnvOffset = 14695981039346656037ull;

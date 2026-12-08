@@ -12,7 +12,8 @@
 #define FNX_HD inline
 #endif
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 // rotary positions: the base, and the image path's table. tab null: a row's rotary position is its cell. Else int32
 // [cells][3] (t, h, w) per cell, and pair i of a rotation takes stream i % 3 (interleaved M-RoPE, sections 11/11/10:

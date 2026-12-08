@@ -13,7 +13,8 @@
 
 #include "rccl_dl.hpp"
 
-namespace fnx {
+#include "../fnx_ns.hpp"
+namespace FNX_NS {
 
 struct RcclState {
     RcclApi api;

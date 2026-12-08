@@ -97,6 +97,11 @@ namespace strata::core { void session_set_skip_single_token_scratch(bool skip); 
 #include "strata/core/dflash2.hpp"
 #include "strata/core/draft_cap.hpp"
 #endif
+#if defined(STRATA_HAS_EMBEDDED_SPLIT_QWEN4_2) || defined(STRATA_HAS_EMBEDDED_SPLIT_QWEN4_4) || \
+    defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_2) || defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_3) || \
+    defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_4)
+#include "strata/split/split_entry.hpp"
+#endif
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kva.hpp"
 #include "strata/prefill/kva_floor.hpp"
@@ -3735,14 +3740,21 @@ int main(int argc, char** argv) {
     if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
 #endif
-    // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
-    // default lazy loading, a kernel first used mid-prompt (MMQ for IQ3_XXS at 64K+ on a 12 GB card) found no VRAM
-    // left for its code and the engine ended ("out of memory: cudaFuncSetAttribute").  Costs ~30 MB of VRAM.
+    // Unified binary with embedded multi-GPU TP split engines holds fatbins for single-GPU + Qwen4 TP2/TP4 +
+    // Flash-Next TP2 (~273 MB). Default to CUDA_MODULE_LOADING=LAZY so each GPU only loads the kernels of the
+    // active engine path (~25 MiB vs ~412 MiB/card with EAGER); explicit user env always wins.
     if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
-#if defined(_WIN32)
-        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+#if defined(STRATA_HAS_EMBEDDED_SPLIT_QWEN4_2) || defined(STRATA_HAS_EMBEDDED_SPLIT_QWEN4_4) || \
+    defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_2) || defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_3) || \
+    defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_4)
+        const char* mod_loading = "LAZY";
 #else
-        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+        const char* mod_loading = "EAGER";
+#endif
+#if defined(_WIN32)
+        _putenv_s("CUDA_MODULE_LOADING", mod_loading);
+#else
+        setenv("CUDA_MODULE_LOADING", mod_loading, 0);
 #endif
     }
     // Expand `--config <strata.json>` FIRST (config flags spliced in FRONT of CLI args so CLI wins),
@@ -3935,6 +3947,43 @@ int main(int argc, char** argv) {
                 } catch (const std::exception&) {
                 }
             }
+            using SplitMainFn = int (*)(int, char**);
+            auto resolve_embedded_split = [](bool flash_next, int n, const char** out_name) -> SplitMainFn {
+                if (flash_next) {
+#if defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_2)
+                    if (n == 2) { if (out_name) *out_name = "embedded:fnx-2"; return &strata_split_fnx_2_main; }
+#endif
+#if defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_3)
+                    if (n == 3) { if (out_name) *out_name = "embedded:fnx-3"; return &strata_split_fnx_3_main; }
+#endif
+#if defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_4)
+                    if (n == 4) { if (out_name) *out_name = "embedded:fnx-4"; return &strata_split_fnx_4_main; }
+#endif
+                } else {
+#if defined(STRATA_HAS_EMBEDDED_SPLIT_QWEN4_2)
+                    if (n == 2) { if (out_name) *out_name = "embedded:qwen4-2"; return &strata_split_qwen4_2_main; }
+#endif
+#if defined(STRATA_HAS_EMBEDDED_SPLIT_QWEN4_4)
+                    if (n == 4) { if (out_name) *out_name = "embedded:qwen4-4"; return &strata_split_qwen4_4_main; }
+#endif
+#if defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_2)
+                    if (n == 2) { if (out_name) *out_name = "embedded:fnx-2"; return &strata_split_fnx_2_main; }
+#endif
+#if defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_3)
+                    if (n == 3) { if (out_name) *out_name = "embedded:fnx-3"; return &strata_split_fnx_3_main; }
+#endif
+#if defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_4)
+                    if (n == 4) { if (out_name) *out_name = "embedded:fnx-4"; return &strata_split_fnx_4_main; }
+#endif
+                }
+                (void) flash_next;
+                (void) n;
+                (void) out_name;
+                return nullptr;
+            };
+            const char* embedded_name = nullptr;
+            const SplitMainFn embedded_fn = resolve_embedded_split(prefer_flash_next, tp_n, &embedded_name);
+
             std::filesystem::path exe_dir;
 #if defined(_WIN32)
             char self_buf[MAX_PATH] = {};
@@ -3976,23 +4025,25 @@ int main(int argc, char** argv) {
                 };
             }
             std::filesystem::path target;
-            std::error_code ec;
-            std::vector<std::filesystem::path> search_dirs = {exe_dir};
-            if (!exe_dir.empty()) {
-                search_dirs.push_back(exe_dir / "src" / "split");
-                if (exe_dir.has_parent_path() && !exe_dir.filename().empty()) {
-                    search_dirs.push_back(exe_dir.parent_path() / "src" / "split" / exe_dir.filename());
-                }
-            }
-            for (const std::string& name : cands) {
-                for (const auto& dir : search_dirs) {
-                    const std::filesystem::path p = dir / name;
-                    if (std::filesystem::is_regular_file(p, ec)) {
-                        target = p;
-                        break;
+            if (embedded_fn == nullptr) {
+                std::error_code ec;
+                std::vector<std::filesystem::path> search_dirs = {exe_dir};
+                if (!exe_dir.empty()) {
+                    search_dirs.push_back(exe_dir / "src" / "split");
+                    if (exe_dir.has_parent_path() && !exe_dir.filename().empty()) {
+                        search_dirs.push_back(exe_dir.parent_path() / "src" / "split" / exe_dir.filename());
                     }
                 }
-                if (!target.empty()) break;
+                for (const std::string& name : cands) {
+                    for (const auto& dir : search_dirs) {
+                        const std::filesystem::path p = dir / name;
+                        if (std::filesystem::is_regular_file(p, ec)) {
+                            target = p;
+                            break;
+                        }
+                    }
+                    if (!target.empty()) break;
+                }
             }
 
             bool exec_tp = !want_tp_auto;
@@ -4002,7 +4053,7 @@ int main(int argc, char** argv) {
                     exec_tp = false;
                 } else {
                     strata::program::multi_gpu::RouteInput rin;
-                    rin.has_split_binary = !target.empty();
+                    rin.has_split_binary = (embedded_fn != nullptr) || !target.empty();
                     rin.routed_quant_supported = routed_quant_ok;
                     rin.supported_ncards = prefer_flash_next ? std::vector<int>{2, 3, 4} : std::vector<int>{2, 4};
                     rin.sharded_bytes = est_sharded_bytes;
@@ -4056,10 +4107,10 @@ int main(int argc, char** argv) {
             }
 
             if (exec_tp) {
-                if (target.empty()) {
+                if (embedded_fn == nullptr && target.empty()) {
                     std::fprintf(stderr,
-                                 "slenderengine: --tp %d requested, but no sibling %s or %s was found in %s\n",
-                                 tp_n, cands[0].c_str(), cands[1].c_str(), exe_dir.string().c_str());
+                                 "slenderengine: --tp %d requested, but neither embedded split TP%d nor sibling %s / %s was found in %s\n",
+                                 tp_n, tp_n, cands[0].c_str(), cands[1].c_str(), exe_dir.string().c_str());
                     return 2;
                 }
                 auto is_in_list = [](const char* arg, std::initializer_list<const char*> items) -> bool {
@@ -4079,7 +4130,9 @@ int main(int argc, char** argv) {
                     }
                     stripped_flags.emplace_back(flag);
                 };
-                child_args.push_back(target.string());
+                child_args.push_back(embedded_fn != nullptr
+                                         ? (argc > 0 && argv[0] != nullptr ? std::string(argv[0]) : std::string("slenderengine"))
+                                         : target.string());
                 for (int i = 1; i < argc; ++i) {
                     const char* a = argv[i];
                     if (std::strcmp(a, "--tp") == 0) {
@@ -4235,6 +4288,16 @@ int main(int argc, char** argv) {
                 }
                 std::fflush(stdout);
                 std::fflush(stderr);
+                if (embedded_fn != nullptr) {
+                    std::vector<char*> inproc_argv;
+                    inproc_argv.reserve(child_args.size() + 1);
+                    for (auto& s : child_args) inproc_argv.push_back(s.data());
+                    inproc_argv.push_back(nullptr);
+                    std::fprintf(stderr, "slenderengine: --tp %d: dispatching in-process (%s)\n", tp_n,
+                                 embedded_name ? embedded_name : "embedded");
+                    std::fflush(stderr);
+                    return embedded_fn((int) child_args.size(), inproc_argv.data());
+                }
 #if defined(_WIN32)
                 // Windows _spawnv joins argv without quoting spaces; quote each arg per CommandLineToArgvW rules.
                 auto quote_win32_arg = [](const std::string& s) -> std::string {

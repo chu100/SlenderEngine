@@ -340,13 +340,36 @@ def test_split_windows_exe_resolution(tmp_path: Path, monkeypatch):
     assert kind4 == "sfnx"
     assert argv4[0] == str(exe4)
 
-    # Fallback when binary is absent still preserves .exe suffix on Windows
+    # Fallback when binary is absent still preserves .exe suffix on Windows (unified slenderengine.exe --tp 2)
     empty_bin = tmp_path / "empty"
     empty_bin.mkdir()
     monkeypatch.setattr(presets_mod.shutil, "which", lambda _: None)
+    monkeypatch.setattr(presets_mod, "_default_bin_dirs", lambda: [])
     argv_fb, kind_fb = build_engine_argv({"model": r"C:\models\Qwen4.gguf", "tp": 2}, bin_dir=empty_bin)
     assert kind_fb == "sfnx"
-    assert argv_fb[0].endswith("slenderengine-split-qwen4-2.exe")
+    assert argv_fb[0].endswith("slenderengine.exe")
+    assert "--tp" in argv_fb and argv_fb[argv_fb.index("--tp") + 1] == "2"
+
+    # When unified slenderengine.exe is present alongside split binaries, prefer unified --tp 2 / --tp 4
+    unified_exe = win_bin / "slenderengine.exe"
+    unified_exe.write_bytes(b"MZ")
+    argv_u2, kind_u2 = build_engine_argv(
+        {"model": r"C:\models\Qwen4.gguf", "tp": 2, "tp_weights": "56,44", "gpu": "0,1"},
+        bin_dir=win_bin,
+    )
+    assert kind_u2 == "sfnx"
+    assert argv_u2[0] == str(unified_exe)
+    assert argv_u2[argv_u2.index("--tp") + 1] == "2"
+    assert argv_u2[argv_u2.index("--tp-weights") + 1] == "56,44"
+    assert argv_u2[argv_u2.index("--gpu") + 1] == "0,1"
+
+    argv_u4, kind_u4 = build_engine_argv(
+        {"model": r"C:\models\Qwen4.gguf", "tp": 4},
+        bin_dir=win_bin,
+    )
+    assert kind_u4 == "sfnx"
+    assert argv_u4[0] == str(unified_exe)
+    assert argv_u4[argv_u4.index("--tp") + 1] == "4"
 
 
 def test_media_exif_rgb_resize_ssrf_and_cleanup(tmp_path: Path):

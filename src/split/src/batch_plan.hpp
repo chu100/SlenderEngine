@@ -10,7 +10,8 @@
 #include <stdexcept>
 #include <vector>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 // a batched window's cost (Q4, lab, 2026-10-25, bdecode with fixed drafts over 1-5 lanes of code1 and edit1): a window
 // of one row costs about round_ms; each row more, whichever lane it is, row_lo up to the knee'th row of the window and

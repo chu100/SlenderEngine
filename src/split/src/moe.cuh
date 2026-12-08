@@ -428,7 +428,8 @@ __global__ void k_moe_h(const float* __restrict__ gu, int ffs, int npairs) {
 // extra launch costs more than it saves: 5 rows 30.7 -> 31.7)
 template <ggml_type TA, bool PRE>
 __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                        const float* __restrict__ gu, float* __restrict__ out) {
+                                                        const float* __restrict__ gu, float* __restrict__ out,
+                                                        const block_q8_1* __restrict__ hq_in = nullptr) {
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ Job jb;
@@ -442,7 +443,8 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
         static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
         for (int q = threadIdx.x; q < n * nb * 9; q += DN_THREADS) {
             const int jb9 = q / 9, j = jb9 / nb, b = jb9 % nb;
-            reinterpret_cast<int*>(&hq[j][b])[q % 9] = reinterpret_cast<const int*>(&g_moe_hq[jb.y[j]][b])[q % 9];
+            const block_q8_1* src = hq_in ? (hq_in + (size_t) jb.y[j] * nb + b) : &g_moe_hq[jb.y[j]][b];
+            reinterpret_cast<int*>(&hq[j][b])[q % 9] = reinterpret_cast<const int*>(src)[q % 9];
         }
     } else {
         const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -687,9 +689,10 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_q256(MoeW w, const Job*
     const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
     if constexpr (PRE) {
         static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
+        const block_q8_1* hq_in = reinterpret_cast<const block_q8_1*>(gu);
         for (int q = threadIdx.x; q < n * nb * 9; q += DN_THREADS) {
             const int jb9 = q / 9, j = jb9 / nb, b = jb9 % nb;
-            reinterpret_cast<int*>(&hq[j][b])[q % 9] = reinterpret_cast<const int*>(&g_moe_hq[jb.y[j]][b])[q % 9];
+            reinterpret_cast<int*>(&hq[j][b])[q % 9] = reinterpret_cast<const int*>(hq_in + (size_t) jb.y[j] * nb + b)[q % 9];
         }
     } else {
         const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -847,11 +850,13 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __
             }
         }
         __syncthreads();
+        const int nb_hq = ffs / 32;
+        block_q8_1* hq_out = reinterpret_cast<block_q8_1*>(out);
         for (int j = warp; j < jb.n; j += Q8S_THREADS / 32) {
             const float xi = h_sh[j][lane];
             const float amax = wmax(fabsf(xi)), sm = wsum(xi);
             const float d = amax / 127.0f;
-            block_q8_1& h = g_moe_hq[jb.out[j]][b];
+            block_q8_1& h = hq_out[(size_t) jb.out[j] * nb_hq + b];
             h.qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
             if (lane == 0) h.ds = make_half2(__float2half(d), __float2half(sm));
         }
@@ -912,7 +917,7 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
             const size_t smem = (nb == 4) ? 0u : (sizeof(float) * T * DN_THREADS);
             if (pre_hq) {
                 if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
-                k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
+                k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, (const block_q8_1*) in);
             } else if (T >= 8) {
                 if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
                 k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);

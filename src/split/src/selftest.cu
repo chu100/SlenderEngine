@@ -23,7 +23,8 @@
 #include "model.hpp"
 #include "selftest.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 namespace {
 
 struct Rng {

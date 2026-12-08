@@ -730,6 +730,7 @@ template <int T> void hc_v2_launch(const HcArgs& a, cudaStream_t st, bool one, i
 // each rank reduces and holds only its owned slice (N instead of 4 * N on 4 cards -> up to 4x fewer bytes).
 // Works identically over P2P device mailboxes (HIP fine-grained peer push) and mapped page-locked host
 // mailboxes (non-P2P host-staged fallback): zero peer-enable API calls here.
+#if !defined(FNX_SHARED_TU) || !FNX_SHARED_TU
 __host__ __device__ constexpr bool hc_sp_stream_sharded() { return (HC % NCARD) == 0; }
 
 __host__ __device__ constexpr int hc_sp_col_lo(int card, int total_cols) {
@@ -912,5 +913,6 @@ inline void hc_sp_write_shard(float* R_shard, const float* bo, const float* inj,
     if (tot <= 0) return;
     k_hc_sp_write_shard<<<std::min(64, (tot + 255) / 256), 256, 0, st>>>(R_shard, bo, inj, T, clo, len);
 }
+#endif
 
 }  // namespace

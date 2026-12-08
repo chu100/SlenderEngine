@@ -15,7 +15,8 @@
 #include "kernels.hpp"
 #include "model.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 // the engine has no room for what a call asks (K/V pool pages, the context): thrown before the call changes anything,
 // so the engine holds what it held before it (in a prompt read, the rows read so far) and can go on with other work.

@@ -126,11 +126,13 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_q4k(MoeW w, const Job* _
         }
         __syncthreads();
         const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const int nb_hq = ffs / 32;
+        block_q8_1* hq_out = reinterpret_cast<block_q8_1*>(out);
         for (int j = warp; j < jb.n; j += Q4K_THREADS / 32) {
             const float xi = h_sh[j][lane];
             const float amax = wmax(fabsf(xi)), sm = wsum(xi);
             const float d = amax / 127.0f;
-            block_q8_1& h = g_moe_hq[jb.out[j]][b];
+            block_q8_1& h = hq_out[(size_t) jb.out[j] * nb_hq + b];
             h.qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
             if (lane == 0) h.ds = make_half2(__float2half(d), __float2half(sm));
         }

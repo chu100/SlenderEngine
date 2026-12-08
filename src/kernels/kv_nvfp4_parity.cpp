@@ -287,11 +287,25 @@ void run_attn_suite(const k::QsaShapes& s, const char* label, std::mt19937& rng)
             ++g_fail;
         }
     } else {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
         std::fprintf(stderr, "FAIL [%s]: qsa_decode_attn_batch_shared returned false on CUDA\n", label);
         ++g_fail;
+#endif
     }
 
-    // 6. qsa_prompt_attn_batch (ungated) & qsa_prompt_attn_batch_gated across Phase 2 fast paths (fp4 / fp8 / imma / auto)
+    // 6. qsa_prompt_attn_batch (ungated) & qsa_prompt_attn_batch_gated across Phase 2 fast paths (CUDA sm_80+; HIP uses universal FP32 NVFP4 kernels)
+    float d_pa = 0.0f, d_pag = 0.0f;
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+    {
+        const bool pa_ok = k::qsa_prompt_attn_batch(d_q, pools, d_ids, d_steps, cap, s, d_out, nq, nullptr);
+        const bool pag_ok = k::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, cap, s, d_qf, d_o16,
+                                                           (int64_t) H * D, nq, nullptr);
+        if (pa_ok || pag_ok) {
+            std::fprintf(stderr, "FAIL [%s]: expected HIP prompt_attn_batch(_gated) to refuse CUDA-only NVFP4 TC path\n", label);
+            ++g_fail;
+        }
+    }
+#else
     int dev_id = 0;
     cudaDeviceProp prop{};
     ck(cudaGetDevice(&dev_id), "cudaGetDevice");
@@ -304,7 +318,6 @@ void run_attn_suite(const k::QsaShapes& s, const char* label, std::mt19937& rng)
         {2, "imma", 80},
         {0, "auto", 80},
     };
-    float d_pa = 0.0f, d_pag = 0.0f;
     for (const auto& ps : paths) {
         if (cc < ps.min_cc) continue;
         k::qsa_prompt_attn_nvfp4_set_path(ps.id);
@@ -368,6 +381,7 @@ void run_attn_suite(const k::QsaShapes& s, const char* label, std::mt19937& rng)
         }
     }
     k::qsa_prompt_attn_nvfp4_set_path(0);
+#endif
 
     std::printf("  [%s] step=%g batch=%g rows=%g shared=%g prompt(auto)=%g prompt_gated(auto)=%g\n",
                 label, d_step, d_batch, d_rows, d_shared, d_pa, d_pag);

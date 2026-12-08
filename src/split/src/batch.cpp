@@ -7,7 +7,8 @@
 #include <stdexcept>
 #include <string>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 namespace {
 constexpr double DECAY = 0.99;   // the acceptance statistics follow the text (Session::generate's is 0.97)

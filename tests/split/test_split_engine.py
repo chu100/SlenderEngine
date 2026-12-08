@@ -120,14 +120,16 @@ class Qwen4Split(unittest.TestCase):
             self.assertEqual(argv1[0], str(d / f"slenderengine{suf}"))
             self.assertIn("--mtp-draft-vocab", argv1)
 
+            # Unified slenderengine binary present -> prefers unified `slenderengine --serve --tp N`
             argv2, kind2 = build_engine_argv(
                 {"model": "/m/qwen4.gguf", "ple": str(ple), "tp": 2, "batch": 4, "draft_vocab": "en",
                  "max_context": 32768, "lora": ["/m/a.lora.gguf:0.8", "/m/b.lora.gguf"]},
                 bin_dir=d,
             )
             self.assertEqual(kind2, "sfnx")
-            self.assertEqual(argv2[0], str(d / f"slenderengine-split-qwen4-2{suf}"))
+            self.assertEqual(argv2[0], str(d / f"slenderengine{suf}"))
             self.assertIn("--serve", argv2)
+            self.assertEqual(argv2[argv2.index("--tp") + 1], "2")
             self.assertEqual(argv2[argv2.index("--ple-gguf") + 1], str(ple))
             self.assertEqual(argv2[argv2.index("--draft-vocab") + 1], "en")
             self.assertEqual(argv2[argv2.index("--batch") + 1], "4")
@@ -138,8 +140,25 @@ class Qwen4Split(unittest.TestCase):
 
             argv4, kind4 = build_engine_argv({"model": "/m/qwen4.gguf", "tp": 4, "lora": "/m/c.lora.gguf"}, bin_dir=d)
             self.assertEqual(kind4, "sfnx")
-            self.assertEqual(argv4[0], str(d / f"strata-split-qwen4-4{suf}"))
+            self.assertEqual(argv4[0], str(d / f"slenderengine{suf}"))
+            self.assertEqual(argv4[argv4.index("--tp") + 1], "4")
             self.assertEqual(argv4[argv4.index("--lora") + 1], "/m/c.lora.gguf")
+
+            # Legacy standalone split-only dir (no unified slenderengine) -> falls back to standalone split binaries
+            d_legacy = d / "legacy_split"
+            d_legacy.mkdir()
+            (d_legacy / f"slenderengine-split-qwen4-2{suf}").write_bytes(b"")
+            (d_legacy / f"strata-split-qwen4-4{suf}").write_bytes(b"")
+
+            argv2_leg, kind2_leg = build_engine_argv({"model": "/m/qwen4.gguf", "tp": 2}, bin_dir=d_legacy)
+            self.assertEqual(kind2_leg, "sfnx")
+            self.assertEqual(argv2_leg[0], str(d_legacy / f"slenderengine-split-qwen4-2{suf}"))
+            self.assertNotIn("--tp", argv2_leg)
+
+            argv4_leg, kind4_leg = build_engine_argv({"model": "/m/qwen4.gguf", "tp": 4}, bin_dir=d_legacy)
+            self.assertEqual(kind4_leg, "sfnx")
+            self.assertEqual(argv4_leg[0], str(d_legacy / f"strata-split-qwen4-4{suf}"))
+            self.assertNotIn("--tp", argv4_leg)
 
     def test_cuda_peer_module_lives_outside_src_split_and_links_only_to_qwen4(self):
         hdr = ROOT / "include" / "strata" / "kernels" / "split_cuda_peer.hpp"

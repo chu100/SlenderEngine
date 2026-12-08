@@ -43,6 +43,7 @@
 #include <thread>
 #include <vector>
 
+#include "../src/fnx_ns.hpp"
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
@@ -58,6 +59,9 @@
 #endif
 
 namespace {
+#if FNX_IS_NAMESPACED
+namespace fnx = ::FNX_NS;
+#endif
 
 using sfnx::Input;
 using sfnx::MAX_SLOTS;
@@ -1505,7 +1509,14 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
 
 }  // namespace
 
+#if defined(FNX_ENTRY_FN)
+int FNX_ENTRY_FN(int argc, char** argv) {
+#if FNX_IS_NAMESPACED
+    namespace fnx = ::FNX_NS;
+#endif
+#else
 int main(int argc, char** argv) {
+#endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Args a;
     try {

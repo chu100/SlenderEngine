@@ -326,24 +326,41 @@ def _exe_suffix() -> str:
     return ".exe" if os.name == "nt" else ""
 
 
-def _find_binary(names: list[str], bin_dir: Path | None) -> str:
+def _find_in_dirs(names: list[str], dirs: list[Path], *, search_path: bool = False) -> str | None:
     suf = _exe_suffix()
+    for name in names:
+        fn = name + suf if suf and not name.endswith(suf) else name
+        for d in dirs:
+            if (d / fn).is_file():
+                return str(d / fn)
+        if search_path:
+            hit = shutil.which(fn) or shutil.which(name)
+            if hit:
+                return hit
+    return None
+
+
+def _default_bin_dirs() -> list[Path]:
     root = Path(__file__).resolve().parent.parent
-    dirs = ([bin_dir] if bin_dir else []) + [
+    return [
         root / "build",
         root / "build" / "Release",
         root / "build" / "src" / "split",
         root / "build" / "src" / "split" / "Release",
         root / "bin",
     ]
-    for name in names:
-        fn = name + suf if suf and not name.endswith(suf) else name
-        for d in dirs:
-            if (d / fn).is_file():
-                return str(d / fn)
-        hit = shutil.which(fn) or shutil.which(name)
-        if hit:
-            return hit
+
+
+def _find_existing_binary(names: list[str], bin_dir: Path | None) -> str | None:
+    dirs = ([bin_dir] if bin_dir else []) + _default_bin_dirs()
+    return _find_in_dirs(names, dirs, search_path=True)
+
+
+def _find_binary(names: list[str], bin_dir: Path | None) -> str:
+    hit = _find_existing_binary(names, bin_dir)
+    if hit:
+        return hit
+    suf = _exe_suffix()
     fn0 = names[0] + suf if suf and not names[0].endswith(suf) else names[0]
     return str((bin_dir / fn0) if bin_dir else fn0)
 
@@ -355,18 +372,52 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
     tp = 1 if tp_auto else int(raw_tp or 1)
     is_split = (not tp_auto) and tp in (2, 3, 4)
     bdir = Path(bin_dir) if bin_dir else None
+    unified_names = ["slenderengine", "strata", "strata-generate"]
+    use_unified_tp = False
     if is_split:
         if tp == 3:
-            names = ["slenderengine-split-3", "strata-split-3",
-                     "slenderengine-split-qwen4-3", "strata-split-qwen4-3"]
+            split_names = ["slenderengine-split-3", "strata-split-3",
+                           "slenderengine-split-qwen4-3", "strata-split-qwen4-3"]
+            legacy_hit = _find_existing_binary(split_names, bdir)
+            if legacy_hit:
+                exe_path = legacy_hit
+            else:
+                exe_path = _find_binary(unified_names, bdir)
+                use_unified_tp = True
         else:
-            names = [f"slenderengine-split-qwen4-{tp}", f"slenderengine-split-{tp}",
-                     f"strata-split-qwen4-{tp}", f"strata-split-{tp}"]
+            split_names = [f"slenderengine-split-qwen4-{tp}", f"slenderengine-split-{tp}",
+                           f"strata-split-qwen4-{tp}", f"strata-split-{tp}"]
+            # Prefer unified `slenderengine[.exe] --tp N` (in-process embedded TP2/TP4).
+            # Fall back to legacy standalone `slenderengine-split-*` ONLY if unified binary is absent
+            # (or if explicit --bin-dir contains only standalone split binaries).
+            unified_hit = _find_in_dirs(unified_names, [bdir], search_path=False) if bdir else None
+            legacy_in_bdir = _find_in_dirs(split_names, [bdir], search_path=False) if (bdir and not unified_hit) else None
+            if unified_hit:
+                exe_path = unified_hit
+                use_unified_tp = True
+            elif legacy_in_bdir:
+                exe_path = legacy_in_bdir
+            else:
+                unified_hit = _find_in_dirs(unified_names, _default_bin_dirs(), search_path=True)
+                if unified_hit:
+                    exe_path = unified_hit
+                    use_unified_tp = True
+                else:
+                    legacy_hit = _find_in_dirs(split_names, _default_bin_dirs(), search_path=True)
+                    if legacy_hit:
+                        exe_path = legacy_hit
+                    else:
+                        exe_path = _find_binary(unified_names, bdir)
+                        use_unified_tp = True
     else:
-        names = ["slenderengine", "strata", "strata-generate"]
-    argv = [_find_binary(names, bdir), "--serve"]
+        exe_path = _find_binary(unified_names, bdir)
+    argv = [exe_path, "--serve"]
     if tp_auto:
         argv += ["--tp", "auto"]
+    elif use_unified_tp:
+        argv += ["--tp", str(tp)]
+    if use_unified_tp and cfg.get("gpu") is not None and str(cfg["gpu"]).strip() != "":
+        argv += ["--gpu", str(cfg["gpu"]).strip()]
     if cfg.get("tp_weights") is not None and str(cfg["tp_weights"]).strip() != "":
         argv += ["--tp-weights", str(cfg["tp_weights"]).strip()]
     for key, flag in (("model", "--model"), ("ple", "--ple-gguf"), ("max_context", "--max-context"),

@@ -14,7 +14,8 @@
 #include <string>
 #include <vector>
 
-namespace fnx {
+#include "../fnx_ns.hpp"
+namespace FNX_NS {
 
 constexpr const char* SPLIT_REPORT_URL = "https://github.com/Niko1221/Strata/issues/new?template=amd_split_report.yml";
 

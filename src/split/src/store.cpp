@@ -4,7 +4,8 @@
 // The lab's shared model memory is CUDA's virtual memory API with POSIX file descriptors; HIP and Windows builds have
 // no holder process (the launcher never uses one: the engine loads its own weights), so these refuse.
 #include <stdexcept>
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 static void no_store() { throw std::runtime_error("store: the shared model memory (holder / worker) is not built on this platform"); }
 void Store::reserve(int, size_t) { no_store(); }
 void* Store::take(int, size_t) { no_store(); return nullptr; }
@@ -24,7 +25,7 @@ const void* Store::move(const void* p) const { if (p) no_store(); return p; }
 
 #include "model.hpp"
 
-namespace fnx {
+namespace FNX_NS {
 
 namespace {
 

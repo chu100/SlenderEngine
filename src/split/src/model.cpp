@@ -30,7 +30,8 @@
 #include <stdexcept>
 #include <thread>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 bool qsa_kv_hshard() {
     static const bool on = [] {

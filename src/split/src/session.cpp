@@ -11,7 +11,8 @@
 #include <stdexcept>
 #include <string>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 namespace {
 constexpr int LOOKUP_N = 3;   // n-gram length of the lookup drafts

@@ -186,16 +186,8 @@ if(STRATA_ENABLE_HIP)
   include(cmake/hip_backend.cmake)
 endif()
 # The test suite and the micro benchmarks live in tests/ and bench/micro/, which the published source leaves out.
-set(_strata_tests_default OFF)
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/bench/micro)
-  set(_strata_tests_default ON)
-endif()
-if(NOT STRATA_CPU_X86)
-  # arm64 Linux (DGX Spark): much of the suite drives the x86 CPU kernels, which this build does not have.  A default, not a
-  # prohibition: -DSTRATA_BUILD_TESTS=ON still builds what builds (classifying the tests by capability is a follow-up).
-  set(_strata_tests_default OFF)
-endif()
-option(STRATA_BUILD_TESTS "Build the test suite" ${_strata_tests_default})
+# Default OFF so plain `cmake --build` builds the engine cleanly and fast; pass -DSTRATA_BUILD_TESTS=ON for ctest/CI.
+option(STRATA_BUILD_TESTS "Build C++ unit/parity test executables (enable with -DSTRATA_BUILD_TESTS=ON for ctest)" OFF)
 option(STRATA_BUILD_CONVERSATION_TESTS "Build standalone conversation cache tests" OFF)
 option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
 # #2027: defined here, before the GPU section reads it to register the native-expert tests (it was defined at the
@@ -603,6 +595,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/lora.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
+                          src/kernels/cuda/qsa_prompt_attn_fp16.cu
+                          src/kernels/cuda/qsa_prompt_attn_i8.cu
                           src/kernels/cuda/fused_gdn.cu
                           src/kernels/cuda/dequant_bf16.cu
                           src/kernels/cuda/q8_tc_gemm.cu
@@ -613,6 +607,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/q80_screen.cu
                           src/kernels/cuda/iq_kernels.cu
+                          src/kernels/cuda/iq_kernels_gu.cu
+                          src/kernels/cuda/iq_kernels_misc.cu
                           src/kernels/cuda/p2p_allreduce.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
@@ -3375,9 +3371,13 @@ if(STRATA_HIP_GFX906)
   target_link_libraries(gfx906_qsa_query_swizzle_probe PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 endif()
 
-# ---- slenderengine-split: the opt-in engine that splits every layer across 2-4 NVIDIA cards (src/split, from sFNX, MIT, John Fink) ----
-# OFF by default, Linux/Windows CUDA or Linux HIP, no other target depends on it; see src/split/CMakeLists.txt and docs/SPLIT_ENGINE.md.
-option(STRATA_BUILD_SPLIT "Build slenderengine-split: sFNX's split-every-layer engine, host-memory exchange (Linux/Windows CUDA or Linux HIP gfx1201, 2-4 cards)" OFF)
+# ---- embedded multi-GPU TP split engine (src/split, from sFNX, MIT, John Fink) ----
+# Default ON on CUDA (Linux & Windows) so a single unified `slenderengine` binary ships with --tp 1 / 2 / 4 / auto built in.
+set(_strata_split_default OFF)
+if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND NOT APPLE)
+  set(_strata_split_default ON)
+endif()
+option(STRATA_BUILD_SPLIT "Build embedded multi-GPU TP split engine directly into slenderengine (Linux/Windows CUDA or Linux HIP gfx11/12, 2-4 cards)" ${_strata_split_default})
 if(STRATA_BUILD_SPLIT)
   add_subdirectory(src/split)
 endif()

@@ -11,7 +11,8 @@
 
 #include "tensor_convert.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 TypeInfo type_info(uint32_t t) {
     switch (t) {

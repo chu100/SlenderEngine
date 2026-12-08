@@ -15,7 +15,8 @@
 
 #include "card_check.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 // PEER_PROBE_BYTES stored from one card into another, the median time until the receiver saw every word. Under
 // PEER_SLOW_GBS a link works but far below what one should: the rates measured on prod's V100s and a tester's RTX

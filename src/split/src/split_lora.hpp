@@ -26,7 +26,8 @@
 #include "model.hpp"
 #include "strata/core/lora.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 struct CardLora {
     int dev = -1;

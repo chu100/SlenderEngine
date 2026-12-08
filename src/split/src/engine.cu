@@ -35,7 +35,8 @@
 #include "strata/kernels/q80_screen.hpp"
 #endif
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 namespace {
 
@@ -2265,7 +2266,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 
 }  // namespace fnx
 
-namespace fnx {
+namespace FNX_NS {
 
 #if FNX_DF2
 #if FNX_QWEN4 && defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP

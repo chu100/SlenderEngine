@@ -10,7 +10,8 @@
 #include "batch_plan.hpp"
 #include "session.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 // a lane decoding in batched windows
 struct BatchLane {

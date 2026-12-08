@@ -17,7 +17,8 @@
 
 #include "peer_policy.hpp"
 
-namespace fnx {
+#include "../fnx_ns.hpp"
+namespace FNX_NS {
 
 namespace peer_detail {
 __global__ void k_fill(unsigned* p, size_t n, unsigned seed) {   // remote stores into the peer's buffer

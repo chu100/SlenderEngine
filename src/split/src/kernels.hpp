@@ -15,7 +15,8 @@
 #include "model.hpp"
 #include "rope.hpp"  // Rope, rope_pos, rope_unit_freq
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ __forceinline__ int fnx_dp4a(const int a, const int b, const int c) {
@@ -33,6 +34,9 @@ __device__ __forceinline__ int fnx_dp4a(const int a, const int b, const int c) {
 }
 #endif
 
+}  // namespace FNX_NS
+
+namespace FNX_SHARED_NS {
 // one matrix (or one expert's matrix) applied to up to MAXT activation rows
 struct Job {
     int w;              // matrix index: an expert, or 0
@@ -55,9 +59,6 @@ struct BigJob {
     int out[PF_JOB];
 };
 
-constexpr size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
-
-void quantize_q8_1(const float* x, void* q, int n, int rows, void* st);
 // registers the split twin of a q8_1 activation buffer [q8, q8 + bytes): row r of n columns has its values at
 // tq + r n and its scales at td + r n / 32. Writers into the buffer fill the twin too; the dense kernel reads it
 void q8_twin(const void* q8, size_t bytes, int8_t* tq, float* td);
@@ -92,6 +93,103 @@ void hc_read(float* R, const float* bo_prev, const float* inj_prev, const float*
 // of the wrap (FNX_HC_BAR_WRAP)
 void hc_preset_barrier(float* scratch, unsigned barriers_left);
 
+size_t gdn_scratch_floats(int nv);
+void gdn_core(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
+              const float* nw, float* S, void* yq, const int* ctl, float* scratch, float* snap, float* hsnap, int nk, int nv,
+              const int* vmap, int T, float eps, void* st, float* y32 = nullptr);
+void gdn_core_recover(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
+                      const float* nw, float* S, void* yq, const int* ctl, float* scratch,
+                      float* rec_corr, float* rec_k_norm, float* rec_decay, float* hsnap,
+                      int nk, int nv, const int* vmap, int T, float eps, void* st, float* y32 = nullptr);
+void gdn_recover_ssm_commit_all(float* const* S_arr, const float* corr_all, const float* k_norm_all, const float* decay_all,
+                                const int* vmap, int nk, int nv, int n_rec, int n_commit, void* st);
+struct GdnLanes {
+    float* const* S = nullptr;
+    float* const* hist = nullptr;
+    const int* const* ctl = nullptr;
+    const int* row0 = nullptr;
+    float* snap = nullptr;
+    float* hsnap = nullptr;
+};
+void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
+                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st, float* y32 = nullptr);
+void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
+                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32 = nullptr);
+void gdn_tc_set_default(bool on);
+void attn_i8_set_default(bool on);
+bool attn_i8_default();
+void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
+                const float* nw, float* S, const int* ctl, int ng, int nk, int nv, const int* vmap, int C, float eps, float* xc,
+                float* sq, float* y32, float* chw, void* st);
+size_t gdn_prompt_work_floats(int C, int nv);
+
+void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
+                  int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
+                  int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, const uint16_t* W_bf16 = nullptr);
+void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
+                 const Q8S* sh_down = nullptr, int sh_ffs = 0, const float* sh_gu = nullptr, float* sh_out = nullptr,
+                 bool fuse_act = false);
+void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st);
+void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st);
+void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st);
+void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st);
+void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
+void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st);
+void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st,
+              bool pre_hq = false);
+void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
+void q8s_gemv_segs(const Q8S* w, const int* rows, float* const* out, const int* out_stride, int n, int cols, const void* y, int T,
+                   void* st);
+void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, const float* W, const float* x, float* yf, int rf, int T,
+                  void* st);
+}  // namespace FNX_SHARED_NS
+
+namespace FNX_NS {
+#if FNX_USE_SHARED_KERNELS
+using FNX_SHARED_NS::Job;
+using FNX_SHARED_NS::PF_JOB;
+using FNX_SHARED_NS::BigJob;
+using FNX_SHARED_NS::q8_twin;
+using FNX_SHARED_NS::q8_untwin;
+using FNX_SHARED_NS::mmvq;
+using FNX_SHARED_NS::q8s_gemv;
+using FNX_SHARED_NS::gemv_f32;
+using FNX_SHARED_NS::hc_scratch_floats;
+using FNX_SHARED_NS::hc_blocks;
+using FNX_SHARED_NS::hc_prepare;
+using FNX_SHARED_NS::hc1_rows;
+using FNX_SHARED_NS::hc_read;
+using FNX_SHARED_NS::hc_preset_barrier;
+using FNX_SHARED_NS::gdn_scratch_floats;
+using FNX_SHARED_NS::gdn_core;
+using FNX_SHARED_NS::gdn_core_recover;
+using FNX_SHARED_NS::gdn_recover_ssm_commit_all;
+using FNX_SHARED_NS::GdnLanes;
+using FNX_SHARED_NS::gdn_core_lanes;
+using FNX_SHARED_NS::gdn_core_segs;
+using FNX_SHARED_NS::gdn_tc_set_default;
+using FNX_SHARED_NS::attn_i8_set_default;
+using FNX_SHARED_NS::attn_i8_default;
+using FNX_SHARED_NS::gdn_prompt;
+using FNX_SHARED_NS::gdn_prompt_work_floats;
+using FNX_SHARED_NS::router_route;
+using FNX_SHARED_NS::moe_gate_up;
+using FNX_SHARED_NS::moe_gate_up_jobs;
+using FNX_SHARED_NS::moe_gate_up_big;
+using FNX_SHARED_NS::moe_down_big;
+using FNX_SHARED_NS::moe_gate_up_mma;
+using FNX_SHARED_NS::swiglu_h16;
+using FNX_SHARED_NS::moe_down_mma;
+using FNX_SHARED_NS::moe_down;
+using FNX_SHARED_NS::swiglu_stacked_q8_1;
+using FNX_SHARED_NS::q8s_gemv_segs;
+using FNX_SHARED_NS::q8s_gemv_f32;
+#endif
+
+constexpr size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
+
+void quantize_q8_1(const float* x, void* q, int n, int rows, void* st);
+
 // MoE routing: logits [T][NEXP] -> softmax, top-10, weights renormalized; jobs for the gate/up launch (rows = tokens,
 // outputs = pairs t*TOPK+k) and for the down launch (rows = outputs = pairs), counts in njobs[0..1]
 void route(const float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_down, int* njobs, void* st);
@@ -107,54 +205,7 @@ void gdn_gates(const float* alpha, const float* beta_raw, const float* dt_bias, 
                int nv, int T, void* st);
 void gdn_step(float* S, const float* conv, const float* g, const float* beta, float* o, int nk, int nv, int ch, int T, void* st);
 void gdn_out_norm(const float* o, const float* z, const float* w, float* y, int nv, int T, float eps, void* st);
-// the whole core in one launch: qkvz rows [q|k|v|z], ab rows [alpha|beta]; hist [2][3][ch] by window parity (ctl[1]);
-// writes the gated, normed output as q8_1 rows of nv*HS. scratch: gdn_scratch_floats(nv) floats, zeroed once (the
-// per-head counters in it are left at zero). For cutting a window back: snap [MAXT - 1][nv][HS][HS] gets the state
-// after each row but the last, hsnap [MAXT][3][ch] the history left by keeping only the first n rows (at n - 1)
-size_t gdn_scratch_floats(int nv);
-void gdn_core(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
-              const float* nw, float* S, void* yq, const int* ctl, float* scratch, float* snap, float* hsnap, int nk, int nv,
-              const int* vmap, int T, float eps, void* st, float* y32 = nullptr);
-// RecoverSSM Stage 1A: runs gdn_core over T >= 2 rows without writing full-matrix snap (leaving S untouched) and captures tiny
-// (corr, k_norm, decay) vectors for deferred zero-barrier commit via gdn_recover_ssm_commit_all.
-void gdn_core_recover(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
-                      const float* nw, float* S, void* yq, const int* ctl, float* scratch,
-                      float* rec_corr, float* rec_k_norm, float* rec_decay, float* hsnap,
-                      int nk, int nv, const int* vmap, int T, float eps, void* st, float* y32 = nullptr);
-// Single-launch batched commit folding `n_commit` accepted steps across all `n_rec` recurrent layers into S_arr[0..n_rec-1].
-void gdn_recover_ssm_commit_all(float* const* S_arr, const float* corr_all, const float* k_norm_all, const float* decay_all,
-                                const int* vmap, int nk, int nv, int n_rec, int n_commit, void* st);
-// a batched window's T rows, one row each from a lane of its own: device arrays of row r's lane's state, conv history
-// (this layer's) and ctl. With row0: segments of several rows of one lane, indexed by segment, segment s's rows from
-// window row row0[s] (device), its snapshots (snap and hsnap as gdn_core's, this layer's) from that row on
-struct GdnLanes {
-    float* const* S = nullptr;
-    float* const* hist = nullptr;
-    const int* const* ctl = nullptr;
-    const int* row0 = nullptr;
-    float* snap = nullptr;
-    float* hsnap = nullptr;
-};
-// gdn_core over those rows at once (qkvz, ab and yq rows by window row; no cut-back snapshots: one row per lane)
-void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st, float* y32 = nullptr);
-// gdn_core over nseg segments of T rows each (gl with row0, snap and hsnap): each segment's rows chain through its lane's
-// state as a window of T rows on that lane alone, its snapshots written for a cut-back
-void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32 = nullptr);
-// the same over a prompt chunk of C rows (y32 only, no snapshots): ctl is the chunk's (position, tag) list, its ng groups
-// of MAXT rows from ctl[2]; xc (C rows of ch), sq (C x nv x 4) and chw (gdn_prompt_work_floats: the sub-chunk path's
-// state-free parts, FNX_PF_GDN_CHUNK) are scratch
-// the file's routed-expert quantization decides the prompt GDN scan: the tensor-core scan is OFF for the IQ3_S-type sets (their suite lost 3 agent tasks with it, UD-Q4 did not) and ON
-// for the others; FNX_PFX_GDN_TC=0/1 overrides. Set once by Model::Model.
-void gdn_tc_set_default(bool on);
-// the same for the int8 prompt attention (FNX_PFX_ATTN_I8): ON for the IQ3_S-type files (their suite shows no loss), OFF for the others (UD-Q4_K_XL lost agent-A8 and A10 with it, 11-03); the variable overrides. Defined in kernels part 4, read by the attention part.
-void attn_i8_set_default(bool on);
-bool attn_i8_default();
-void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
-                const float* nw, float* S, const int* ctl, int ng, int nk, int nv, const int* vmap, int C, float eps, float* xc,
-                float* sq, float* y32, float* chw, void* st);
-size_t gdn_prompt_work_floats(int C, int nv);
+// (gdn_core*, gdn_prompt*, gdn_tc_set_default, attn_i8_* declared in FNX_SHARED_NS above)
 
 
 // attention: per-head RMS norms and NEOX rotary on the first NROT dims, then causal attention over [0, pos+t]
@@ -406,31 +457,7 @@ int kv_rows_per_card(int n_ctx);
 void ple_post(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
               const float* convw, float* hist, float* hsnap, int T, float eps, void* st, float* scratch);   // scratch: 2 T D floats, apart from key
 
-// the routed experts. router + route: logits rows of NEXP + 1 = W [NEXP + 1][N] . x (the router's rows, then the shared
-// expert's gate), top-10 per token by logit, weights the selected softmax renormalized; jobs: the distinct experts,
-// njobs[0] of them (njobs[1] is the block counter, left at zero). Output rows: pair t*TOPK+k (the shared expert's go to
-// T*TOPK+t). With an ExpertCache (model.hpp) the same last block also plans the layer's slots (the jobs' experts not
-// in a slot take one, CLOCK, the layer's tables updated) and writes list (1 + MAXT * TOPK ints: how many took a slot,
-// then their ids) for moe_cache's copy.
-// sh_gu (rows sh_rows < 4096): the shared expert's gate|up over the q8_1 rows sh_y into sh_out, in the same launch
-void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
-                  int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
-                  int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, const uint16_t* W_bf16 = nullptr);
-// gu rows of 2*ffs: [gate | up] (A: per-expert stacked rows, stride sa). sh_down (Q4_K experts only): the shared
-// expert's swiglu of sh_gu ([T][2 * sh_ffs]) and down (N rows) into sh_out (row stride N), in the same launch
-void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
-                 const Q8S* sh_down = nullptr, int sh_ffs = 0, const float* sh_gu = nullptr, float* sh_out = nullptr,
-                 bool fuse_act = false);
-// the same for jobs of up to MAXT rows each, njobs_cap of them at most (the prompt path's)
-void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st);
-// the same with BigJobs (njobs_cap of them at most)
-void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st);
-void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st);
-// the routed experts on the tensor cores (moe_mma.cuh): gate|up from f16 activation rows [token][N]; down from h16, the
-// f16 swiglu rows [pair][ff] that swiglu_h16 writes from gate|up's output
-void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st);
-void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
-void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st);
+// (router_route, moe_gate_up*, moe_down*, swiglu_h16, swiglu_stacked_q8_1 declared in FNX_SHARED_NS above)
 // a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed copied in from RAM to
 // their new slots by a grid of the SMs (wide 16-byte reads; the MoE kernels' own reads over the link are latency-bound).
 // With jobs, the plan runs here first, a launch of its own (when router_route did not plan)
@@ -442,11 +469,6 @@ void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
 // FNX_ARENA: the arena pool's first `to` slots lent where `from` were (from < to: slots [from, to) lent, their experts
 // pointed back at RAM; from > to: slots [to, from) given back empty); the pool's lent count and hand follow
 void arena_slots(const ExpertCache& ec, int from, int to, void* st);
-// part rows of N from silu(gate) * up of the gu rows
-void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st,
-              bool pre_hq = false);
-// T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as q8_1 rows of ffs (the shared expert)
-void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
 // T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as fp32 rows of ffs (shared expert down LoRA)
 void swiglu_stacked_f32(const float* gu, float* out_h, int ffs, int T, void* st);
 // Re-route top-TOPK experts from logits [T][NEXP + 1] (after router LoRA) and rebuild Job lists (leaves njobs[1] = 0).
@@ -527,14 +549,7 @@ void add_streams(const float* h, const float* e, float* R, int T, void* st);
 
 // pull [p, p + bytes) into L2
 void l2_prefetch(const void* p, size_t bytes, void* st);
-// n (1..3) Q8_0 matrices of `cols` columns over the same q8_1 rows y in one launch: matrix s, rows[s] rows, into
-// out[s] (row stride out_stride[s]); each output as q8s_gemv of that matrix alone gives it
-void q8s_gemv_segs(const Q8S* w, const int* rows, float* const* out, const int* out_stride, int n, int cols, const void* y, int T,
-                   void* st);
-// q8s_gemv(w, rows, cols, y, out, rows) and gemv_f32(W, x, yf, rf <= 160, N) in one launch, the same values; rows
-// 4096..8191 only (q8s_gemv_segs: 8192 rows and more in all)
-void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, const float* W, const float* x, float* yf, int rf, int T,
-                  void* st);
+// (q8s_gemv_segs, q8s_gemv_f32 declared in FNX_SHARED_NS above)
 
 // device-to-device copies in one launch: jobs (device memory) of 16-byte aligned pointers and lengths
 struct CopyJob {

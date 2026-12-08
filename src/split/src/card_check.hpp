@@ -8,7 +8,8 @@
 #include <stdexcept>
 #include <string>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 // The kernels are compiled for one compute capability (make ARCH=...). On any other card the driver compiles their
 // PTX at load without a word, a different program from the one the checks ran, so a card must be the build's arch

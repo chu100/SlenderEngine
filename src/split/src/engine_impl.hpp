@@ -11,7 +11,8 @@
 #include "model.hpp"
 #include "owned.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 // a lane's state on one card: its page table, recurrent states and histories, QSA raw-key rings; the engine's
 // current-lane pointers in CardBuf are a copy of the lane's (Engine::use_lane)

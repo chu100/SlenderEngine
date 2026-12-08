@@ -24,7 +24,8 @@
 #include "owned.hpp"
 #include "strata/platform/gpu_numa.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 // From each model's header, with these meanings:
 //   ROW_W                       floats in a window row's residual (and the draft layer's source row)

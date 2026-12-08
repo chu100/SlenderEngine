@@ -9,7 +9,8 @@
 #include <functional>
 #include <vector>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 void own(std::function<void()> release);
 // the releases, for ~Engine to run once no other thread can register (the cards are idle)

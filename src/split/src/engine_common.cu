@@ -20,7 +20,8 @@
 #include <stdexcept>
 #include <thread>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));

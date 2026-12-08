@@ -10,7 +10,8 @@
 #include <stdexcept>
 #include <string>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 // s as a whole number in base 10: an optional sign, digits, nothing else, within long long
 inline bool parse_whole(const char* s, long long& x) {

@@ -1,24 +1,29 @@
-# slenderengine-split: the opt-in engine that splits EVERY layer of Qwen3.8-Flash-Next across 2-4 NVIDIA or AMD cards (sFNX, MIT,
-# Copyright (c) 2026 John Fink, https://github.com/johnfink8/sfnx; third_party/sfnx/NOTICE.md).  Its own executable, one per card
-# count and architecture, driven by serve/server.py through the same line protocol as `strata --serve`.  OFF by default
-# (-DSTRATA_BUILD_SPLIT=ON), Linux + CUDA (sm_86) or Linux + HIP (-DSTRATA_ENABLE_HIP=ON, gfx1201: R9700, RX 9070), and nothing else
-# in the tree depends on it. The HIP build compiles the same sources as HIP (FNX_HIP=1): gfx12 WMMA for the expert prompt kernel
-# and the attention tiles (src/hip/mma.h, moe_mma.cuh), the driver's stream memory operations through hipStreamWrite/WaitValue32
-# (src/hip/cuda.h), the rest through the tree's hip_compat shim plus src/hip/fnx_hip.h.
+# slenderengine-split: the multi-GPU engine that splits EVERY layer of Qwen4-35B-A3B and Qwen3.8-Flash-Next across 2-4 NVIDIA or AMD cards
+# (sFNX, MIT, Copyright (c) 2026 John Fink, https://github.com/johnfink8/sfnx; third_party/sfnx/NOTICE.md).
+# Embedded directly into the single unified `slenderengine` binary by default on CUDA (Linux & Windows) so `--tp 2`, `--tp 4`, and `--tp auto`
+# dispatch in-process with zero separate `-split-*` executables required. Optional standalone `slenderengine-split-*` targets remain available
+# on demand (EXCLUDE_FROM_ALL unless -DSTRATA_BUILD_SPLIT_STANDALONE=ON).
 #
-# No card ever writes into another card's memory: the buffers the cards exchange sums through live in page-locked host
-# memory (src/engine.cu, src/prefill.cu), so no peer access is enabled, and tests/split/test_split_no_peer.py fails the
+# NCARD-independent kernel partitions (FNX_KPART 1, 2, 3, 4, 6, 7, 8 + moe_mma.cu) are compiled ONCE per model family into
+# `strata_split_qwen4_shared` / `strata_split_fnx_shared`, cutting per-card kernel TUs from 10 to 2 (`p0`, `p5`).
+#
+# No card ever writes into another card's memory in the Flash-Next split: the buffers the cards exchange sums through live in page-locked host
+# memory (src/engine.cu, src/prefill.cu), so no peer access is enabled, and tests/split/test_split_engine.py fails the
 # build's tests if a peer API call appears in this directory.
 #
-#   STRATA_SPLIT_CARDS   card counts to build, e.g. "2;3" (default "2": 3 and 4 cards have not been run with the host exchange)
-#   STRATA_SPLIT_ARCH    the one compute capability the kernels are built for (default: the first number in CMAKE_CUDA_ARCHITECTURES, else 86);
-#                        the engine refuses a card of any other architecture
+#   STRATA_SPLIT_CARDS             Flash-Next card counts to build, e.g. "2" or "2;3"
+#   STRATA_SPLIT_QWEN4_CARDS       Qwen4 card counts to build, default "2;4"
+#   STRATA_SPLIT_ARCHS             compute capabilities (default: CMAKE_CUDA_ARCHITECTURES)
+#   STRATA_BUILD_SPLIT_EMBEDDED    embed split TP engines directly into `slenderengine` (default ON)
+#   STRATA_BUILD_SPLIT_STANDALONE  also build standalone `slenderengine-split-*` executables in default build (default OFF)
 set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts slenderengine-split is built for (2, 3, 4)")
 set(STRATA_SPLIT_ARCH "" CACHE STRING "single compute capability slenderengine-split is built for (legacy override, e.g. 86)")
 set(STRATA_SPLIT_ARCHS "" CACHE STRING "compute capabilities slenderengine-split is built for (e.g. 86;89;120)")
 set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
-option(STRATA_SPLIT_QWEN4 "Build slenderengine-split-qwen4-N targets for Qwen4-35B-A3B" ON)
-set(STRATA_SPLIT_QWEN4_CARDS "2;4" CACHE STRING "card counts slenderengine-split-qwen4 is built for (2, 4)")
+option(STRATA_SPLIT_QWEN4 "Build Qwen4-35B-A3B split TP2/TP4 support" ON)
+set(STRATA_SPLIT_QWEN4_CARDS "2;4" CACHE STRING "card counts Qwen4 split is built for (2, 4)")
+option(STRATA_BUILD_SPLIT_EMBEDDED "Embed multi-GPU split TP engines directly into slenderengine" ON)
+option(STRATA_BUILD_SPLIT_STANDALONE "Build legacy standalone slenderengine-split-* executables in default target" OFF)
 
 set(_fnx_hip OFF)
 if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT WIN32 AND NOT APPLE)
@@ -39,21 +44,17 @@ function(_fnx_apply_win32_flags target)
       $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj -Xcompiler=/utf-8 -Xcompiler=/Zc:__cplusplus>)
   endif()
 endfunction()
+
 set(_sp_ggml_dir "${STRATA_GGML_DIR}")
 if((NOT _sp_ggml_dir OR NOT EXISTS "${_sp_ggml_dir}/ggml/src/ggml-cuda/vecdotq.cuh") AND DEFINED strata_llamacpp_SOURCE_DIR AND EXISTS "${strata_llamacpp_SOURCE_DIR}/ggml/src/ggml-cuda/vecdotq.cuh")
   set(_sp_ggml_dir "${strata_llamacpp_SOURCE_DIR}")
 endif()
 if(NOT _sp_ggml_dir OR NOT EXISTS "${_sp_ggml_dir}/ggml/src/ggml-cuda/vecdotq.cuh")
-  message(WARNING "STRATA_BUILD_SPLIT: -DSTRATA_GGML_DIR=<llama.cpp checkout> is needed (its ggml-cuda headers); slenderengine-split skipped")
+  message(WARNING "STRATA_BUILD_SPLIT: -DSTRATA_GGML_DIR=<llama.cpp checkout> or strata_llamacpp is needed (its ggml-cuda headers); split TP skipped")
   return()
 endif()
+
 if(_fnx_hip)
-  # one binary per card count with a code object for each listed architecture: gfx1201 (R9700, RX 9070; run), gfx1200 (RX 9060; same ISA, not run), and RDNA3
-  # gfx11-generic = gfx1100 gfx1101 gfx1102 gfx1103 in one code object (RX 7000 and the 780M iGPU; the gfx11 WMMA path, hip/mma.h FNX_WMMA_GFX11; the self-test passes on a 780M,
-  # no multi-card PC has run it). Only gfx1201 is automatic
-  # (strata_control/split_engine.py AUTO_SPLIT_AMD_ARCHS); on another card the engine runs src/selftest.cu before it loads the model
-  # STRATA_SPLIT_HIP_ARCHS names the split engine's code objects when they are not the tree's CMAKE_HIP_ARCHITECTURES (whose list the HIP backend checks for the main
-  # engine and does not know gfx11-generic); empty: the tree's list
   set(STRATA_SPLIT_HIP_ARCHS "" CACHE STRING "code objects of slenderengine-split-N (gfx1201;gfx1200;gfx11-generic), empty: CMAKE_HIP_ARCHITECTURES")
   if(STRATA_SPLIT_HIP_ARCHS)
     set(_fnx_hip_archs ${STRATA_SPLIT_HIP_ARCHS})
@@ -71,7 +72,7 @@ if(_fnx_hip)
     message(WARNING "STRATA_BUILD_SPLIT (HIP): the split engine builds for ${_fnx_hip_ok} only (got ${_fnx_hip_archs}), skipped")
     return()
   endif()
-  set(STRATA_SPLIT_ARCH 1201)   # (FNX_ARCH is only compared with 80 and 70: any HIP value takes the WMMA paths)
+  set(STRATA_SPLIT_ARCH 1201)
 else()
   # Multi-arch CUDA fatbin support: STRATA_SPLIT_ARCHS defaults to STRATA_SPLIT_ARCH if set, else CMAKE_CUDA_ARCHITECTURES
   if(STRATA_SPLIT_ARCHS)
@@ -82,6 +83,9 @@ else()
     set(_fnx_cuda_archs_raw ${CMAKE_CUDA_ARCHITECTURES})
   else()
     set(_fnx_cuda_archs_raw 86)
+  endif()
+  if(_fnx_cuda_archs_raw STREQUAL "native" AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
+    set(_fnx_cuda_archs_raw ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
   endif()
   set(_fnx_arch_nums "")
   set(_fnx_cuda_archs_real "")
@@ -109,10 +113,13 @@ else()
 endif()
 
 set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
-set(_sp_engine
-    ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/split_lora.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu
+# Engine sources excluding moe_mma.cu (moe_mma.cu is NCARD-independent and compiled once into *_shared)
+set(_sp_engine_core
+    ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/split_lora.cpp ${_sp}/src/store.cpp ${_sp}/src/engine.cu
     ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
+set(_sp_engine ${_sp_engine_core} ${_sp}/src/moe_mma.cu)
 if(_fnx_hip)
+  list(APPEND _sp_engine_core ${_sp}/src/selftest.cu)
   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
 endif()
 if(_fnx_hip)
@@ -125,23 +132,43 @@ set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/
 if(_fnx_hip)
   set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/selftest.cu PROPERTIES LANGUAGE HIP)
 endif()
-# kernels.cu is compiled in nine parts (FNX_KPART), each with its share of the launchers, so the build runs in parallel
+
+# kernels.cu is compiled in twelve parts (FNX_KPART 0..11; MoE part 2 split across 2/9/10/11 for 4x faster parallel nvcc):
+#   - Shared NCARD-independent parts (1, 2, 3, 4, 6, 7, 8, 9, 10, 11) + moe_mma.cu -> compiled ONCE per model family
+#   - NCARD-dependent parts (0, 5) -> compiled per card count (only 2 kernel TUs per NCARD!)
 set(_sp_kparts "")
-foreach(_p RANGE 0 8)
+set(_sp_kparts_shared "")
+set(_sp_kparts_ncard "")
+foreach(_p RANGE 0 11)
   set(_f ${CMAKE_CURRENT_BINARY_DIR}/kernels_p${_p}.cu)
   file(GENERATE OUTPUT ${_f} CONTENT "#define FNX_KPART ${_p}\n#include \"${_sp}/src/kernels.cu\"\n")
   if(_fnx_hip)
     set_source_files_properties(${_f} PROPERTIES LANGUAGE HIP GENERATED TRUE)
   endif()
   list(APPEND _sp_kparts ${_f})
+  if(_p EQUAL 0 OR _p EQUAL 5)
+    list(APPEND _sp_kparts_ncard ${_f})
+  else()
+    list(APPEND _sp_kparts_shared ${_f})
+  endif()
 endforeach()
 
-# DFlash2 on the split (src/split/src/df2_bridge.*): the main tree's drafter (src/core/dflash2.cpp, bind() compiled out: it copies head rows between cards with
-# the peer API, which this engine never calls) and its kernels, in a library of their own; the fnx sources see only df2_bridge.hpp. CUDA builds of the split
-# must be configured with -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared (the engine links the shared runtime so the no-peer check can read its symbols)
+set(_sp_standalone_excl "")
+if(NOT STRATA_BUILD_SPLIT_STANDALONE)
+  set(_sp_standalone_excl EXCLUDE_FROM_ALL)
+endif()
+
+# DFlash2 bridge for the split engine:
+#  - strata_split_df2_bridge: df2_bridge.cpp ONLY (linked by embedded split libs inside `strata`, which already links dflash2.cpp via strata_engine)
+#  - strata_split_df2: dflash2.cpp (STRATA_DF2_NO_BIND=1) + df2_bridge.cpp (linked ONLY by optional standalone slenderengine-split-* executables)
 set(_sp_df2 OFF)
 if(TARGET strata_kernels AND TARGET strata_core)
-  add_library(strata_split_df2 STATIC ${CMAKE_SOURCE_DIR}/src/core/dflash2.cpp ${_sp}/src/df2_bridge.cpp)
+  add_library(strata_split_df2_bridge STATIC ${_sp}/src/df2_bridge.cpp)
+  target_include_directories(strata_split_df2_bridge PRIVATE ${_sp}/src)
+  target_link_libraries(strata_split_df2_bridge PUBLIC strata_kernels strata_core ${_strata_gpu_runtime_target})
+  _fnx_apply_win32_flags(strata_split_df2_bridge)
+
+  add_library(strata_split_df2 STATIC ${_sp_standalone_excl} ${CMAKE_SOURCE_DIR}/src/core/dflash2.cpp ${_sp}/src/df2_bridge.cpp)
   target_compile_definitions(strata_split_df2 PRIVATE STRATA_DF2_NO_BIND=1)
   target_include_directories(strata_split_df2 PRIVATE ${_sp}/src)
   target_link_libraries(strata_split_df2 PUBLIC strata_kernels strata_core ${_strata_gpu_runtime_target})
@@ -149,10 +176,9 @@ if(TARGET strata_kernels AND TARGET strata_core)
   set(_sp_df2 ON)
 endif()
 
-# Standalone CUDA LoRA kernel library for split targets that do not link strata_kernels via strata_split_df2
-# (e.g., split_fnx_run or builds without strata_core/strata_kernels). Zero peer calls.
+# Standalone CUDA LoRA kernel library for split targets that do not link strata_kernels (e.g., split_fnx_run)
 if(NOT _fnx_hip)
-  add_library(strata_split_lora STATIC ${CMAKE_SOURCE_DIR}/src/kernels/cuda/lora.cu)
+  add_library(strata_split_lora STATIC EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/src/kernels/cuda/lora.cu)
   target_include_directories(strata_split_lora PUBLIC ${CMAKE_SOURCE_DIR}/include)
   target_compile_definitions(strata_split_lora PUBLIC STRATA_HAVE_LORA=1)
   set_target_properties(strata_split_lora PROPERTIES
@@ -165,23 +191,92 @@ if(NOT _fnx_hip)
   _fnx_apply_win32_flags(strata_split_lora)
 endif()
 
+find_package(Threads REQUIRED)
+if(NOT _fnx_hip)
+  find_package(CUDAToolkit REQUIRED)
+endif()
+
+# ---- Flash-Next split shared NCARD-independent kernel library (compiled ONCE for all Flash-Next card counts) ----
+set(_sp_fnx_embed OFF)
+if(STRATA_BUILD_SPLIT_EMBEDDED AND TARGET strata)
+  set(_sp_fnx_embed ON)
+  target_include_directories(strata PRIVATE ${_sp}/include)
+endif()
+
+add_library(strata_split_fnx_shared STATIC ${_sp_kparts_shared} ${_sp}/src/moe_mma.cu)
+if(_fnx_hip)
+  target_include_directories(strata_split_fnx_shared PRIVATE ${_sp}/src/hip ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools
+                             ${_sp_ggml_dir}/ggml/src/ggml-cuda ${_sp_ggml_dir}/ggml/src ${_sp_ggml_dir}/ggml/include)
+  target_compile_definitions(strata_split_fnx_shared PRIVATE FNX_NCARD=2 FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_HIP=1 GGML_USE_HIP=1
+                             FNX_DIR="${_sp}" FNX_NS=fnx_fnx_sh FNX_SHARED_NS=fnx_fnx_sh FNX_IS_NAMESPACED=1 FNX_USE_SHARED_KERNELS=0 FNX_SHARED_TU=1)
+  target_compile_options(strata_split_fnx_shared PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_sp}/src/hip/fnx_hip.h>")
+  target_link_libraries(strata_split_fnx_shared PRIVATE strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS})
+  set_target_properties(strata_split_fnx_shared PROPERTIES CXX_STANDARD 17 HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${_fnx_hip_archs}")
+else()
+  target_include_directories(strata_split_fnx_shared PRIVATE ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools
+                             ${_sp_ggml_dir}/ggml/src/ggml-cuda ${_sp_ggml_dir}/ggml/src ${_sp_ggml_dir}/ggml/include)
+  target_compile_definitions(strata_split_fnx_shared PRIVATE FNX_NCARD=2 FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_ARCH_LIST="${_fnx_arch_list}" FNX_27B=0 FNX_HOSTRING=1
+                             FNX_PF_JOB=${STRATA_SPLIT_PF_JOB} FNX_DIR="${_sp}" FNX_NS=fnx_fnx_sh FNX_SHARED_NS=fnx_fnx_sh FNX_IS_NAMESPACED=1
+                             FNX_USE_SHARED_KERNELS=0 FNX_SHARED_TU=1)
+  target_compile_options(strata_split_fnx_shared PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+  _fnx_apply_win32_flags(strata_split_fnx_shared)
+  set_target_properties(strata_split_fnx_shared PROPERTIES CUDA_ARCHITECTURES "${_fnx_cuda_archs_real}" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
+  target_link_libraries(strata_split_fnx_shared PRIVATE ${_strata_gpu_runtime_target})
+endif()
+
 foreach(_n ${STRATA_SPLIT_CARDS})
   if(NOT _n MATCHES "^[234]$")
     message(FATAL_ERROR "STRATA_SPLIT_CARDS: 2, 3 or 4, not ${_n}")
   endif()
+
+  # Embedded library linked directly into unified `slenderengine` binary
+  if(_sp_fnx_embed)
+    set(_lib strata_split_fnx_${_n}_lib)
+    add_library(${_lib} STATIC ${_sp_engine_core} ${_sp_kparts_ncard})
+    if(_fnx_hip)
+      target_include_directories(${_lib} PRIVATE ${_sp}/src/hip ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools
+                                 ${_sp_ggml_dir}/ggml/src/ggml-cuda ${_sp_ggml_dir}/ggml/src ${_sp_ggml_dir}/ggml/include)
+      target_compile_definitions(${_lib} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_HIP=1 GGML_USE_HIP=1
+                                 FNX_DIR="${_sp}" FNX_NS=fnx_fnx_${_n} FNX_SHARED_NS=fnx_fnx_sh FNX_IS_NAMESPACED=1 FNX_USE_SHARED_KERNELS=1
+                                 FNX_ENTRY_FN=strata_split_fnx_${_n}_main)
+      target_compile_options(${_lib} PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_sp}/src/hip/fnx_hip.h>")
+      target_link_libraries(${_lib} PUBLIC strata_split_fnx_shared strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS} Threads::Threads)
+      set_target_properties(${_lib} PROPERTIES CXX_STANDARD 17 HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${_fnx_hip_archs}")
+    else()
+      target_include_directories(${_lib} PRIVATE ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools
+                                 ${_sp_ggml_dir}/ggml/src/ggml-cuda ${_sp_ggml_dir}/ggml/src ${_sp_ggml_dir}/ggml/include)
+      target_compile_definitions(${_lib} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_ARCH_LIST="${_fnx_arch_list}" FNX_27B=0 FNX_HOSTRING=1
+                                 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB} FNX_DIR="${_sp}" STRATA_HAVE_LORA=1
+                                 FNX_NS=fnx_fnx_${_n} FNX_SHARED_NS=fnx_fnx_sh FNX_IS_NAMESPACED=1 FNX_USE_SHARED_KERNELS=1
+                                 FNX_ENTRY_FN=strata_split_fnx_${_n}_main)
+      target_compile_options(${_lib} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+      _fnx_apply_win32_flags(${_lib})
+      set_target_properties(${_lib} PROPERTIES CUDA_ARCHITECTURES "${_fnx_cuda_archs_real}" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
+      target_link_libraries(${_lib} PUBLIC strata_split_fnx_shared CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
+    endif()
+    if(_sp_df2)
+      target_compile_definitions(${_lib} PRIVATE FNX_DF2=1)
+      target_link_libraries(${_lib} PUBLIC strata_split_df2_bridge)
+    endif()
+    if(NOT _fnx_hip AND TARGET strata_vision)
+      target_compile_definitions(${_lib} PRIVATE FNX_VISION=1)
+      target_link_libraries(${_lib} PUBLIC strata_vision)
+    endif()
+    target_link_libraries(strata PRIVATE ${_lib})
+    target_compile_definitions(strata PRIVATE STRATA_HAS_EMBEDDED_SPLIT_FNX_${_n}=1)
+  endif()
+
+  # Optional standalone executable (EXCLUDE_FROM_ALL by default; enable via -DSTRATA_BUILD_SPLIT_STANDALONE=ON)
   set(_t slenderengine-split-${_n})
-  add_executable(${_t} ${_sp_engine} ${_sp_kparts})
+  add_executable(${_t} ${_sp_standalone_excl} ${_sp_engine_core} ${_sp_kparts_ncard})
   if(_fnx_hip)
-    # HIP: src/hip first (cuda.h, mma.h stand-ins), the force-included fnx_hip.h after the tree's cuda_runtime.h shim
     target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools ${_sp_ggml_dir}/ggml/src/ggml-cuda
                                ${_sp_ggml_dir}/ggml/src ${_sp_ggml_dir}/ggml/include)
     target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_HIP=1 GGML_USE_HIP=1
-                               FNX_DIR="${_sp}")
+                               FNX_DIR="${_sp}" FNX_NS=fnx_fnx_${_n} FNX_SHARED_NS=fnx_fnx_sh FNX_IS_NAMESPACED=1 FNX_USE_SHARED_KERNELS=1)
     target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_sp}/src/hip/fnx_hip.h>")
-    target_link_libraries(${_t} PRIVATE strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS})
+    target_link_libraries(${_t} PRIVATE strata_split_fnx_shared strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS} Threads::Threads)
     set_target_properties(${_t} PROPERTIES CXX_STANDARD 17 HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${_fnx_hip_archs}")
-    find_package(Threads REQUIRED)
-    target_link_libraries(${_t} PRIVATE Threads::Threads)
     if(_sp_df2)
       target_compile_definitions(${_t} PRIVATE FNX_DF2=1)
       target_link_libraries(${_t} PRIVATE strata_split_df2)
@@ -191,7 +286,7 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   target_include_directories(${_t} PRIVATE ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools ${_sp_ggml_dir}/ggml/src/ggml-cuda ${_sp_ggml_dir}/ggml/src
                              ${_sp_ggml_dir}/ggml/include)
   target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_ARCH_LIST="${_fnx_arch_list}" FNX_27B=0 FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
-                             FNX_DIR="${_sp}" STRATA_HAVE_LORA=1)
+                             FNX_DIR="${_sp}" STRATA_HAVE_LORA=1 FNX_NS=fnx_fnx_${_n} FNX_SHARED_NS=fnx_fnx_sh FNX_IS_NAMESPACED=1 FNX_USE_SHARED_KERNELS=1)
   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   _fnx_apply_win32_flags(${_t})
   if(COMMAND strata_utf8_manifest)
@@ -199,9 +294,7 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   endif()
   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${_fnx_cuda_archs_real}" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
                         CXX_STANDARD 17 RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-  find_package(Threads REQUIRED)
-  find_package(CUDAToolkit REQUIRED)
-  target_link_libraries(${_t} PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
+  target_link_libraries(${_t} PRIVATE strata_split_fnx_shared CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
   if(_sp_df2)
     target_compile_definitions(${_t} PRIVATE FNX_DF2=1)
     target_link_libraries(${_t} PRIVATE strata_split_df2)
@@ -213,45 +306,87 @@ foreach(_n ${STRATA_SPLIT_CARDS})
     target_compile_definitions(${_t} PRIVATE FNX_VISION=1)
     target_link_libraries(${_t} PRIVATE strata_vision)
   endif()
-  # libcudart shared: every runtime call the binary can make is then visible to `nm -D --undefined-only` (the no-peer test reads it)
   set_target_properties(${_t} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endforeach()
 
-# Qwen4-35B-A3B split targets (slenderengine-split-qwen4-2, slenderengine-split-qwen4-4): CUDA PLX P2P peer push lives in
-# src/kernels/cuda/split_cuda_peer.cu (linked ONLY here, never into Flash-Next slenderengine-split-*), with automatic
-# fallback to FNX_HOSTRING when peer access is unavailable or FNX_PEER=0 / STRATA_NO_P2P=1.
+# Qwen4-35B-A3B split targets (embedded into unified `slenderengine` + optional standalone slenderengine-split-qwen4-2/4):
+# CUDA PLX P2P peer push lives in src/kernels/cuda/split_cuda_peer.cu (linked ONLY here, never into Flash-Next),
+# with automatic fallback to FNX_HOSTRING when peer access is unavailable or FNX_PEER=0 / STRATA_NO_P2P=1.
 if(STRATA_SPLIT_QWEN4 AND NOT _fnx_hip)
-  find_package(Threads REQUIRED)
-  find_package(CUDAToolkit REQUIRED)
   add_library(strata_split_cuda_peer STATIC ${CMAKE_SOURCE_DIR}/src/kernels/cuda/split_cuda_peer.cu)
   target_include_directories(strata_split_cuda_peer PUBLIC ${CMAKE_SOURCE_DIR}/include)
   set_target_properties(strata_split_cuda_peer PROPERTIES
                         CUDA_ARCHITECTURES "${_fnx_cuda_archs_real}"
                         CUDA_STANDARD 17
                         CUDA_STANDARD_REQUIRED ON
-                        CXX_STANDARD 17
-                        CUDA_RUNTIME_LIBRARY Shared)
+                        CXX_STANDARD 17)
   target_compile_options(strata_split_cuda_peer PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   _fnx_apply_win32_flags(strata_split_cuda_peer)
 
-  set(_sp_qwen4_kparts "")
-  foreach(_p RANGE 0 8)
+  set(_sp_qwen4_kparts_shared "")
+  set(_sp_qwen4_kparts_ncard "")
+  foreach(_p RANGE 0 11)
     set(_fq ${CMAKE_CURRENT_BINARY_DIR}/kernels_qwen4_p${_p}.cu)
     file(GENERATE OUTPUT ${_fq} CONTENT "#define FNX_KPART ${_p}\n#include \"${_sp}/src/kernels.cu\"\n")
-    list(APPEND _sp_qwen4_kparts ${_fq})
+    if(_p EQUAL 0 OR _p EQUAL 5)
+      list(APPEND _sp_qwen4_kparts_ncard ${_fq})
+    else()
+      list(APPEND _sp_qwen4_kparts_shared ${_fq})
+    endif()
   endforeach()
+
+  # Shared NCARD-independent Qwen4 kernel library: 8 heavy CUDA TUs (p1, p2, p3, p4, p6, p7, p8 + moe_mma.cu) compiled ONCE for TP2 + TP4!
+  add_library(strata_split_qwen4_shared STATIC ${_sp_qwen4_kparts_shared} ${_sp}/src/moe_mma.cu)
+  target_include_directories(strata_split_qwen4_shared PRIVATE ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools
+                             ${_sp_ggml_dir}/ggml/src/ggml-cuda ${_sp_ggml_dir}/ggml/src ${_sp_ggml_dir}/ggml/include)
+  target_compile_definitions(strata_split_qwen4_shared PRIVATE FNX_NCARD=2 FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_ARCH_LIST="${_fnx_arch_list}" FNX_27B=0
+                             FNX_QWEN4=1 FNX_HOSTRING=1 FNX_CUDA_PEER=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB} FNX_DIR="${_sp}"
+                             FNX_NS=fnx_q4_sh FNX_SHARED_NS=fnx_q4_sh FNX_IS_NAMESPACED=1 FNX_USE_SHARED_KERNELS=0 FNX_SHARED_TU=1)
+  target_compile_options(strata_split_qwen4_shared PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+  _fnx_apply_win32_flags(strata_split_qwen4_shared)
+  set_target_properties(strata_split_qwen4_shared PROPERTIES CUDA_ARCHITECTURES "${_fnx_cuda_archs_real}" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
+  target_link_libraries(strata_split_qwen4_shared PRIVATE ${_strata_gpu_runtime_target})
 
   foreach(_n ${STRATA_SPLIT_QWEN4_CARDS})
     if(NOT _n MATCHES "^[248]$")
       message(FATAL_ERROR "STRATA_SPLIT_QWEN4_CARDS: 2, 4 or 8, not ${_n}")
     endif()
+
+    # Embedded Qwen4 split library linked directly into unified `slenderengine` binary
+    if(_sp_fnx_embed)
+      set(_qlib strata_split_qwen4_${_n}_lib)
+      add_library(${_qlib} STATIC ${_sp_engine_core} ${_sp_qwen4_kparts_ncard})
+      target_include_directories(${_qlib} PRIVATE ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools
+                                 ${_sp_ggml_dir}/ggml/src/ggml-cuda ${_sp_ggml_dir}/ggml/src ${_sp_ggml_dir}/ggml/include)
+      target_compile_definitions(${_qlib} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_ARCH_LIST="${_fnx_arch_list}" FNX_27B=0 FNX_QWEN4=1
+                                 FNX_HOSTRING=1 FNX_CUDA_PEER=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB} FNX_DIR="${_sp}" STRATA_HAVE_LORA=1
+                                 FNX_NS=fnx_q4_${_n} FNX_SHARED_NS=fnx_q4_sh FNX_IS_NAMESPACED=1 FNX_USE_SHARED_KERNELS=1
+                                 FNX_ENTRY_FN=strata_split_qwen4_${_n}_main)
+      target_compile_options(${_qlib} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+      _fnx_apply_win32_flags(${_qlib})
+      set_target_properties(${_qlib} PROPERTIES CUDA_ARCHITECTURES "${_fnx_cuda_archs_real}" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
+      target_link_libraries(${_qlib} PUBLIC strata_split_qwen4_shared strata_split_cuda_peer CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
+      if(_sp_df2)
+        target_compile_definitions(${_qlib} PRIVATE FNX_DF2=1)
+        target_link_libraries(${_qlib} PUBLIC strata_split_df2_bridge)
+      endif()
+      if(TARGET strata_vision)
+        target_compile_definitions(${_qlib} PRIVATE FNX_VISION=1)
+        target_link_libraries(${_qlib} PUBLIC strata_vision)
+      endif()
+      target_link_libraries(strata PRIVATE ${_qlib})
+      target_compile_definitions(strata PRIVATE STRATA_HAS_EMBEDDED_SPLIT_QWEN4_${_n}=1)
+    endif()
+
+    # Optional standalone executable (EXCLUDE_FROM_ALL by default; enable via -DSTRATA_BUILD_SPLIT_STANDALONE=ON)
     set(_tq slenderengine-split-qwen4-${_n})
-    add_executable(${_tq} ${_sp_engine} ${_sp_qwen4_kparts})
+    add_executable(${_tq} ${_sp_standalone_excl} ${_sp_engine_core} ${_sp_qwen4_kparts_ncard})
     target_include_directories(${_tq} PRIVATE ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools
                                ${_sp_ggml_dir}/ggml/src/ggml-cuda ${_sp_ggml_dir}/ggml/src
                                ${_sp_ggml_dir}/ggml/include)
     target_compile_definitions(${_tq} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_ARCH_LIST="${_fnx_arch_list}" FNX_27B=0 FNX_QWEN4=1
-                               FNX_HOSTRING=1 FNX_CUDA_PEER=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB} FNX_DIR="${_sp}" STRATA_HAVE_LORA=1)
+                               FNX_HOSTRING=1 FNX_CUDA_PEER=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB} FNX_DIR="${_sp}" STRATA_HAVE_LORA=1
+                               FNX_NS=fnx_q4_${_n} FNX_SHARED_NS=fnx_q4_sh FNX_IS_NAMESPACED=1 FNX_USE_SHARED_KERNELS=1)
     target_compile_options(${_tq} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
     _fnx_apply_win32_flags(${_tq})
     if(COMMAND strata_utf8_manifest)
@@ -260,7 +395,7 @@ if(STRATA_SPLIT_QWEN4 AND NOT _fnx_hip)
     set_target_properties(${_tq} PROPERTIES CUDA_ARCHITECTURES "${_fnx_cuda_archs_real}" CUDA_STANDARD 17
                           CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17 CUDA_RUNTIME_LIBRARY Shared
                           RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-    target_link_libraries(${_tq} PRIVATE strata_split_cuda_peer CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
+    target_link_libraries(${_tq} PRIVATE strata_split_qwen4_shared strata_split_cuda_peer CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
     if(_sp_df2)
       target_compile_definitions(${_tq} PRIVATE FNX_DF2=1)
       target_link_libraries(${_tq} PRIVATE strata_split_df2)
@@ -288,7 +423,6 @@ if(STRATA_BUILD_TESTS)
     target_compile_features(split_${_tt} PRIVATE cxx_std_17)
     _fnx_apply_win32_flags(split_${_tt})
     set_target_properties(split_${_tt} PROPERTIES CUDA_ARCHITECTURES OFF)
-    find_package(Threads REQUIRED)
     target_link_libraries(split_${_tt} PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     add_test(NAME split_${_tt} COMMAND split_${_tt})
   endforeach()
@@ -321,17 +455,17 @@ if(STRATA_BUILD_TESTS)
   endif()
   # fnx_run: sFNX's Linux lab test driver (uses dladdr, /proc/self/maps, popen; skipped on Windows)
   if(NOT WIN32)
-    set(_sp_run_src ${_sp_engine})
+    set(_sp_run_src ${_sp_engine_core})
     list(REMOVE_ITEM _sp_run_src ${_sp}/tools/sfnx.cpp)
-    add_executable(split_fnx_run ${_sp_run_src} ${_sp}/tools/fnx_run.cpp ${_sp_kparts})
+    add_executable(split_fnx_run ${_sp_run_src} ${_sp}/tools/fnx_run.cpp ${_sp_kparts_ncard})
     set_source_files_properties(${_sp}/tools/fnx_run.cpp PROPERTIES LANGUAGE CUDA)
     target_include_directories(split_fnx_run PRIVATE ${CMAKE_SOURCE_DIR}/include ${_sp}/src ${_sp}/tools ${_sp_ggml_dir}/ggml/src/ggml-cuda ${_sp_ggml_dir}/ggml/src
                                ${_sp_ggml_dir}/ggml/include)
-    target_compile_definitions(split_fnx_run PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_ARCH_LIST="${_fnx_arch_list}" FNX_27B=0 FNX_HOSTRING=1 FNX_DIR="${_sp}" STRATA_HAVE_LORA=1)
+    target_compile_definitions(split_fnx_run PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_ARCH_LIST="${_fnx_arch_list}" FNX_27B=0 FNX_HOSTRING=1 FNX_DIR="${_sp}" STRATA_HAVE_LORA=1
+                               FNX_SHARED_NS=fnx_fnx_sh FNX_IS_NAMESPACED=0 FNX_USE_SHARED_KERNELS=1)
     target_compile_options(split_fnx_run PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
     set_target_properties(split_fnx_run PROPERTIES CUDA_ARCHITECTURES "${_fnx_cuda_archs_real}" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
-    find_package(CUDAToolkit REQUIRED)
-    target_link_libraries(split_fnx_run PRIVATE strata_split_lora CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
+    target_link_libraries(split_fnx_run PRIVATE strata_split_fnx_shared strata_split_lora CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
     set_target_properties(split_fnx_run PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   endif()
 endif()

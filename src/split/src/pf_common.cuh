@@ -30,7 +30,8 @@
 #define FNX_ZERO_DEV(p, bytes) cudaMemset((p), 0, (bytes))
 #endif
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 inline void ckc(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("prefill: ") + what + ": " + cudaGetErrorString(e));

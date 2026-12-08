@@ -2,7 +2,8 @@
 #pragma once
 #include <string>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 // runs the tests on device dev: "" when they all passed (covered: what ran, for the pass line), else the first failure in a few words
 std::string selftest_card(int dev, std::string& covered);
 }  // namespace fnx

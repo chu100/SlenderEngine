@@ -17,7 +17,8 @@
 #define FNX_CARD_CAP_GPU 0
 #endif
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 struct CardCap {
     int dev = 0;

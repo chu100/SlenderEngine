@@ -12,7 +12,8 @@
 
 #include "engine.hpp"
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 struct Sampling {
     float temperature = 0.f;   // 0: greedy

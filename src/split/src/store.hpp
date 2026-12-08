@@ -10,7 +10,8 @@
 #include <cstdint>
 #include <vector>
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 struct Store {
     struct Chunk {

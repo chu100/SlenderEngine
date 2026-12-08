@@ -45,7 +45,8 @@
 #error "kernels.cu: compile with -DFNX_KPART=0..8 (one object per part)"
 #endif
 
-namespace fnx {
+#include "fnx_ns.hpp"
+namespace FNX_NS {
 
 namespace {
 
@@ -93,7 +94,9 @@ __device__ float block_max(float v, float* sh) {
 
 // ---------------------------------------------------------------- q8_1 quantization (ggml's rounding)
 }  // namespace
-// the split twins of q8_1 activation buffers: one registry for the engine (part 0 holds it)
+}  // namespace FNX_NS
+namespace FNX_SHARED_NS {
+// the split twins of q8_1 activation buffers: one registry for the engine (part 1 holds it so shared KPARTs share it)
 struct Q8Twin {
     const char* q8;
     size_t bytes;
@@ -101,6 +104,12 @@ struct Q8Twin {
     float* td;
 };
 std::vector<Q8Twin>& q8_twins();
+}  // namespace FNX_SHARED_NS
+namespace FNX_NS {
+#if FNX_USE_SHARED_KERNELS
+using FNX_SHARED_NS::Q8Twin;
+using FNX_SHARED_NS::q8_twins;
+#endif
 namespace {
 // the twin of the q8_1 rows starting at y (rows of n columns), or nulls
 void twin_of(const void* y, int n, int8_t*& tq, float*& td) {
@@ -117,6 +126,7 @@ void twin_of(const void* y, int n, int8_t*& tq, float*& td) {
         }
 }
 
+#if FNX_KPART == 0
 __global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, float* td) {
     const int row = blockIdx.y, b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b >= n / 32) return;
@@ -132,6 +142,7 @@ __global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, flo
         if (lane == 0) td[(size_t) row * (n / 32) + b] = __half2float(__float2half(d));
     }
 }
+#endif
 
 // ---------------------------------------------------------------- jobs of quantized matrix x vectors
 template <ggml_type type> __device__ __forceinline__ float vdot(const void* v, const block_q8_1* y, int kbx, int iqs) {
@@ -218,9 +229,15 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_mmvq(const char* __restrict__ 
     }
 }
 
+#if FNX_KPART == 0 || FNX_KPART == 2 || FNX_KPART == 6 || FNX_KPART == 7 || FNX_KPART == 8 || FNX_KPART == 9 || FNX_KPART == 10 || FNX_KPART == 11
 #include "dense.cuh"
+#endif
+#if FNX_KPART == 0 || FNX_KPART == 2 || FNX_KPART == 8 || FNX_KPART == 9 || FNX_KPART == 10 || FNX_KPART == 11
 #include "moe.cuh"
+#endif
+#if FNX_KPART == 2 || FNX_KPART == 9 || FNX_KPART == 10
 #include "moe_q4k.cuh"
+#endif
 
 // ---------------------------------------------------------------- f32 matrix x vectors (router, alpha / beta, gates)
 // y[t][row] = W[row] . x[t]: a warp per row (WPR = 1) or a block per row (WPR = 4 warps, the columns split), n = N
@@ -303,6 +320,7 @@ __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const f
     }
 }
 
+#if FNX_KPART == 7
 // a Q8_0 matrix (q8s) and a small f32 one (gemv_f32's block-per-row case) in one launch instead of two streams: the
 // f32 rows' blocks first (short; they start at once), then the q8s blocks
 template <int T, int R, bool SPLIT>
@@ -312,11 +330,15 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_q8s_ab(const Q8Segs g, int rows
     if ((int) blockIdx.x < rf) gemv4_block<T>(W, x, yf, rf, blockIdx.x);
     else q8s_block<T, R, SPLIT, false>(g, rows, cols, y, tq, td, blockIdx.x - rf);
 }
+#endif
 
 // ---------------------------------------------------------------- hyper-connection read
+#if FNX_KPART == 0 || FNX_KPART == 3
 #include "hc.cuh"
+#endif
 
 // ---------------------------------------------------------------- MoE routing, swiglu, combine
+#if FNX_KPART == 0
 __global__ void k_topk(const float* logits, int* topi, float* topw) {
     __shared__ float p[NEXP];
     __shared__ float sh[32];
@@ -486,12 +508,16 @@ __global__ void k_gdn_out_norm(const float* o, const float* z, const float* w, f
     y[at] = v * rsqrtf(ms + eps) * w[i] * sigm(z[at]);
 #endif
 }
+#endif
 
+#if FNX_KPART == 4
 #include "gdn_core.cuh"
 #include "gdn_prompt.cuh"
 #include "gdn_tc_prompt.cuh"
+#endif
 
 // ---------------------------------------------------------------- attention
+#if FNX_KPART == 0 || FNX_KPART == 5
 // per (t, head): RMS norm with the weight, then NEOX rotary on dims [0, NROT): pairs (i, i + NROT/2)
 __device__ void norm_rope(float* x, const float* w, int pos, float eps, const Rope& base, float* sh) {
     const int i = threadIdx.x;   // HD threads
@@ -511,7 +537,11 @@ __device__ void norm_rope(float* x, const float* w, int pos, float eps, const Ro
         x[i + NROT / 2] = x0 * sn + x1 * cs;
     }
 }
+constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_OWN = NQH / NCARD;
+constexpr int ATT_ROWS = 64;   // rows the attention's scratch and merge ring hold (a prompt group; windows use MAXT)
+#endif
 
+#if FNX_KPART == 5
 __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* kn, int nq, int nkv, const int* pos0p, float eps, Rope base) {
     const int t = blockIdx.y, h = blockIdx.x, pos0 = *pos0p;
     __shared__ float sh[32];
@@ -525,8 +555,6 @@ __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* k
 // [0, pos0 + t] (len: the context over ATT_SPLITS, rounded up to ATT_CH) in chunks of ATT_CH, for the local q heads
 // of that KV head, with an online softmax; it writes each head's running max, sum and HD accumulators. The combine
 // (block per local head and row) weighs the splits by exp(max_s - max), divides, and applies sigmoid(gate).
-constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_OWN = NQH / NCARD;
-constexpr int ATT_ROWS = 64;   // rows the attention's scratch and merge ring hold (a prompt group; windows use MAXT)
 struct AttPart {
     float m, z;
 };
@@ -741,7 +769,9 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
     }
 }
+#endif
 
+#if FNX_KPART == 0 || FNX_KPART == 5
 #if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
 // System-scoped coherent peer mailbox load/store helpers for CUDA PLX P2P (sm_70+ / sm_86 / sm_89 / sm_120):
 // bypasses L1 cache and maintains strict cross-device visibility.
@@ -857,7 +887,11 @@ inline int peer_hotspin_iters() {
     }();
     return n;
 }
+#endif
+#endif
 
+#if FNX_KPART == 5
+#if defined(FNX_CUDA_PEER) && FNX_CUDA_PEER && !FNX_HIP
 // One-hop attention merge v2 (CUDA PLX P2P): packs all ATT_OWN heads of row `t` into ONE block (<<<T, HD>>>),
 // pushing raw FP32 uint4 chunks at 100% thread utilization (on TP4 ATT_OWN=4: 4*64=256 threads = HD!) with
 // parallel per-peer __threadfence_system() + st.release.sys doorbells and round-robin hot-spin bitmask wait.
@@ -1053,6 +1087,9 @@ __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const floa
 
 #include "attn_prompt.cuh"
 #include "attn_prompt_i8.cuh"
+#endif
+
+#if FNX_KPART == 0
 #include "topk.cuh"
 
 // ---------------------------------------------------------------- PLE block
@@ -2076,11 +2113,22 @@ __global__ void k_argmax_fin(unsigned long long* keys, int T, int v0, float* bv,
     bi[t] = (int) ~(unsigned) k + v0;
     keys[t] = 0ull;
 }
+#endif
 
 }  // namespace
 
 // ================================================================ launch wrappers
 #if FNX_KPART == 0
+void quantize_q8_1(const float* x, void* q, int n, int rows, void* st) {
+    int8_t* tq;
+    float* td;
+    twin_of(q, n, tq, td);
+    k_quantize<<<dim3((n / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) st>>>(x, (block_q8_1*) q, n, tq, td);
+    ck_launch("quantize_q8_1");
+}
+
+#endif
+#if FNX_KPART == 1
 std::vector<Q8Twin>& q8_twins() {
     static std::vector<Q8Twin> v;
     return v;
@@ -2092,17 +2140,6 @@ void q8_untwin(const void* q8) {
     if (it == v.end()) throw std::runtime_error("q8_untwin: a buffer with no twin");
     v.erase(it);
 }
-
-void quantize_q8_1(const float* x, void* q, int n, int rows, void* st) {
-    int8_t* tq;
-    float* td;
-    twin_of(q, n, tq, td);
-    k_quantize<<<dim3((n / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) st>>>(x, (block_q8_1*) q, n, tq, td);
-    ck_launch("quantize_q8_1");
-}
-
-#endif
-#if FNX_KPART == 1
 namespace {
 template <ggml_type type>
 void mmvq_t(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int njobs_max, const void* y, float* out,
@@ -2870,7 +2907,7 @@ void copy_many(const CopyJob* jobs, int n, void* st) {
 }  // namespace fnx
 
 #if FNX_KPART == 0
-namespace fnx {
+namespace FNX_NS {
 namespace {
 __global__ void k_hc_write(float* R, const float* bo, const float* inj) {
     const int t = blockIdx.y, e = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2885,7 +2922,7 @@ void hc_write(float* R, const float* bo, const float* inj, int T, void* st) {
 }
 }  // namespace fnx
 
-namespace fnx {
+namespace FNX_NS {
 namespace {
 // row t (block y) of the window, if its position's block is this card's: both KV heads to the local index
 __global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* vc, KvPages g, int card, const int* pos0p) {
@@ -3152,7 +3189,7 @@ void attn_prep_append(float* qg, float* k, const float* v, const float* q_norm, 
 
 #if FNX_KPART == 4
 
-namespace fnx {
+namespace FNX_NS {
 static std::atomic<bool> g_gdn_tc_default{true};
 void gdn_tc_set_default(bool on) { g_gdn_tc_default = on; }
 static std::atomic<bool> g_attn_i8_default{false};
@@ -3396,7 +3433,7 @@ size_t gdn_prompt_work_floats(int C, int nv) { return (size_t) ((C + GCH - 1) / 
 }  // namespace fnx
 #endif
 
-namespace fnx {
+namespace FNX_NS {
 #if FNX_KPART == 8
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec, int layer, int* list, const Q8S* sh_gu, int sh_rows, const void* sh_y,
@@ -3445,7 +3482,12 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
 }
 
 #endif
-#if FNX_KPART == 2
+#if FNX_KPART == 2 || FNX_KPART == 9 || FNX_KPART == 11
+void moe_gate_up_plain(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st);
+void moe_gate_up_iq_sd(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
+                       const Q8S* sh_down, int sh_ffs, const float* sh_gu, float* sh_out, bool fuse_act);
+#endif
+#if FNX_KPART == 9
 namespace {
 void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* in, void* out,
             void* st, int tt = 0, bool pre_hq = false) {
@@ -3490,10 +3532,56 @@ __global__ void k_swiglu_stacked(const float* gu, block_q8_1* hq, int ffs, int8_
 }
 }  // namespace
 
+void moe_gate_up_plain(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st) {
+    moe_mm(false, A, sa, jobs, njobs, njobs_max, xq, gu, st);
+}
+void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st) {
+    moe_mm(false, A, sa, jobs, njobs, njobs_cap, xq, gu, st, MAXT);
+}
+void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st, bool pre_hq) {
+    moe_mm(true, A, sa, jobs, njobs, njobs_max, gu, part, st, 0, pre_hq);
+}
+void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
+    int8_t* tq;
+    float* td;
+    twin_of(hq, ffs, tq, td);
+    k_swiglu_stacked<<<dim3((ffs / 32 + 7) / 8, T), 256, 0, (cudaStream_t) st>>>(gu, (block_q8_1*) hq, ffs, tq, td);
+    ck_launch("swiglu_stacked_q8_1");
+}
+#endif
+#if FNX_KPART == 11
+void moe_gate_up_iq_sd(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
+                       const Q8S* sh_down, int sh_ffs, const float* sh_gu, float* sh_out, bool fuse_act) {
+    ShexpDown sd{};
+    if (sh_down) {
+        if (sh_ffs < 32 || sh_ffs > SH_MAXF || sh_ffs % 32) throw std::runtime_error("moe_gate_up: the shared expert's FF slice");
+        for (int k = 0; k < Q8S_SEGS; ++k) sd.w.q[k] = sh_down->q, sd.w.d[k] = sh_down->d, sd.w.out[k] = sh_out, sd.w.end[k] = N, sd.w.stride[k] = N;
+        sd.rows = N, sd.ffs = sh_ffs, sd.gu = sh_gu;
+    }
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    const int T = njobs_max / TOPK;
+    cudaStream_t s = (cudaStream_t) st;
+    const block_q8_1* y = (const block_q8_1*) xq;
+    switch (A.type) {
+        case T_IQ4_NL: gu_sd_launch<GGML_TYPE_IQ4_NL>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
+        case T_IQ4_XS: gu_sd_launch<GGML_TYPE_IQ4_XS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
+        case T_IQ3_S: gu_sd_launch<GGML_TYPE_IQ3_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
+        case T_IQ3_XXS: gu_sd_launch<GGML_TYPE_IQ3_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
+        case T_IQ2_S: gu_sd_launch<GGML_TYPE_IQ2_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
+        default: throw std::runtime_error("moe_gate_up: the shared expert rides in the launch of expert type " + std::to_string(A.type) + " only for the types moe_mm handles");
+    }
+    ck_launch(fuse_act ? "moe_gate_up (fused swiglu+q8_1)" : "moe_gate_up (with the shared expert)");
+}
+#endif
+#if FNX_KPART == 2
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
                  const Q8S* sh_down, int sh_ffs, const float* sh_gu, float* sh_out, bool fuse_act) {
     if (!sh_down && !fuse_act) {
-        moe_mm(false, A, sa, jobs, njobs, njobs_max, xq, gu, st);
+        moe_gate_up_plain(A, sa, jobs, njobs, njobs_max, xq, gu, st);
+        return;
+    }
+    if (A.type == T_IQ4_NL || A.type == T_IQ4_XS || A.type == T_IQ3_S || A.type == T_IQ3_XXS || A.type == T_IQ2_S) {
+        moe_gate_up_iq_sd(A, sa, jobs, njobs, njobs_max, xq, gu, st, sh_down, sh_ffs, sh_gu, sh_out, fuse_act);
         return;
     }
     ShexpDown sd{};
@@ -3513,15 +3601,12 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
         case T_Q5_1: gu_sd_launch<GGML_TYPE_Q5_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
         case T_Q4_0: gu_sd_launch<GGML_TYPE_Q4_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
         case T_Q8_0: gu_sd_launch<GGML_TYPE_Q8_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_IQ4_NL: gu_sd_launch<GGML_TYPE_IQ4_NL>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_IQ4_XS: gu_sd_launch<GGML_TYPE_IQ4_XS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_IQ3_S: gu_sd_launch<GGML_TYPE_IQ3_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_IQ3_XXS: gu_sd_launch<GGML_TYPE_IQ3_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
-        case T_IQ2_S: gu_sd_launch<GGML_TYPE_IQ2_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, fuse_act); break;
         default: throw std::runtime_error("moe_gate_up: the shared expert rides in the launch of expert type " + std::to_string(A.type) + " only for the types moe_mm handles");
     }
     ck_launch(fuse_act ? "moe_gate_up (fused swiglu+q8_1)" : "moe_gate_up (with the shared expert)");
 }
+#endif
+#if FNX_KPART == 10
 namespace {
 void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* in, void* out,
                 void* st) {
@@ -3558,24 +3643,10 @@ void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njob
 void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st) {
     moe_mm_big(true, A, sa, jobs, njobs, njobs_cap, gu, part, st);
 }
-
-void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st) {
-    moe_mm(false, A, sa, jobs, njobs, njobs_cap, xq, gu, st, MAXT);
-}
-void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st, bool pre_hq) {
-    moe_mm(true, A, sa, jobs, njobs, njobs_max, gu, part, st, 0, pre_hq);
-}
-void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
-    int8_t* tq;
-    float* td;
-    twin_of(hq, ffs, tq, td);
-    k_swiglu_stacked<<<dim3((ffs / 32 + 7) / 8, T), 256, 0, (cudaStream_t) st>>>(gu, (block_q8_1*) hq, ffs, tq, td);
-    ck_launch("swiglu_stacked_q8_1");
-}
 #endif
 }  // namespace fnx
 
-namespace fnx {
+namespace FNX_NS {
 #if FNX_KPART == 6
 namespace {
 template <int R, bool SPLIT, bool SEG>
@@ -3736,7 +3807,7 @@ void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, c
 }  // namespace fnx
 
 #if FNX_KPART == 0
-namespace fnx {
+namespace FNX_NS {
 namespace {
 // one load per 32-byte sector (L2 fills sectors, not whole lines)
 __global__ void k_l2_prefetch(const char* p, size_t sectors, unsigned* sink) {
@@ -3762,7 +3833,7 @@ void l2_prefetch(const void* p, size_t bytes, void* st) {
 }
 }  // namespace fnx
 
-namespace fnx {
+namespace FNX_NS {
 namespace {
 // y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w, a block per row
 __global__ void k_rms_norm_rows(const float* x, const float* w, float* y, int n, float eps) {
