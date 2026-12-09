@@ -55,7 +55,7 @@ bool p2p_copies_data(int device) {
     std::vector<float> h(kN), back(kN);
     for (size_t i = 0; i < kN; ++i) h[i] = 1.0f + (float) ((i * 2654435761u) % 4093u);
     float* d[2] = {nullptr, nullptr};
-    const int dev[2] = {0, device};
+    const int dev[2] = {primary_device(), device};
     bool ok = true, tested = true;
     for (int k = 0; k < 2 && tested; ++k) {
         On on(dev[k]);
@@ -128,9 +128,10 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     close();
     int count = 0;
     if (!ck(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err)) return false;
-    if (device < 1 || device >= count) {
-        err = "peer experts: CUDA device " + std::to_string(device) + " is not visible (" + std::to_string(count) +
-              " devices; set CUDA_VISIBLE_DEVICES)";
+    if (device < 0 || device >= count || device == primary_device()) {
+        err = "peer experts: CUDA device " + std::to_string(device) + " is not a valid secondary visible device (" +
+              std::to_string(count) + " devices; primary is " + std::to_string(primary_device()) +
+              "; set CUDA_VISIBLE_DEVICES)";
         return false;
     }
     const auto& lay = strata::kernels::cpu::expert_layout();
@@ -157,8 +158,8 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
                 std::fprintf(stderr, "slenderengine: peer GPU %d: peer access is enabled but a test copy between the two GPUs arrived wrong "
                                      "(a host bridge between them, no real P2P): the prompt path takes the host route instead "
                                      "(STRATA_PEER_NO_P2P=1 does that by hand)\n", device);
-                { On q0(0); cudaDeviceDisablePeerAccess(device); cudaGetLastError(); }
-                { On q1(device); cudaDeviceDisablePeerAccess(0); cudaGetLastError(); }
+                { On q0(primary_device()); cudaDeviceDisablePeerAccess(device); cudaGetLastError(); }
+                { On q1(device); cudaDeviceDisablePeerAccess(primary_device()); cudaGetLastError(); }
                 p2p_ = false;
             }
         }

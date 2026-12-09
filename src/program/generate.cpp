@@ -934,12 +934,17 @@ struct Options {
     /// there, `peer_slots` caps its size (0 = as many as fit), `peer_adapt_swaps` per adaptive round
     /// (-1 = adapt_swaps).
     int peer_device = -1;
+    bool peer_device_given = false;
     int peer_reserve_mib = 600;
     int64_t peer_slots = 0;
     int peer_adapt_swaps = -1;
     /// the prompt path's rows per layer the peer computes: -1 = half of chunk x top-k, 0 = the prompt path stays on
     /// the primary
     int64_t peer_prefill_rows = -1;
+    bool peer_prefill_rows_given = false;
+    /// --prefill-gpu N: physical GPU index (matching --gpu / nvidia-smi, or visible index if --gpu omitted) that
+    /// owns 100% of prefill; secondary GPU(s) act as decode-only VRAM expert-cache peers (-1 = off).
+    int prefill_gpu = -1;
     /// Heterogeneous cold-expert GPU co-processor over lock-free POSIX SHM (e.g. CUDA primary + HIP sidecar).
     /// Empty (default) = off (zero overhead). Set via --coproc-shm <name>, --coproc-hip, or SLENDER_COPROC_SHM.
     std::string coproc_shm;
@@ -1240,6 +1245,10 @@ void usage() {
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
                  "                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine\n"
+                 "  --prefill-gpu N      physical GPU index (matching --gpu / nvidia-smi, or visible index if --gpu\n"
+                 "                       is omitted) that owns 100%% of prefill; secondary GPU(s) act as decode-only\n"
+                 "                       VRAM expert-cache peers (--peer-device with --peer-prefill-rows 0 for 2 GPUs,\n"
+                 "                       --expert-cache-device1..3 auto for 3-4 GPUs). Not with --tp or --layer-split\n"
                  "  --tp [N|auto]        tensor-parallel multi-GPU split across N cards (or 'auto' to pick\n"
                  "                       Weighted TP vs Smart Layer-Split from GPU BW/VRAM/CC)\n"
                  "  --tp-weights SPEC    per-card TP ratios for mismatched GPUs: auto or w0,w1,... (SLENDER_TP_WEIGHTS)\n"
@@ -3363,7 +3372,7 @@ std::string nibble_refusal(const Options& o) {
                    std::to_string(p.minor) + ": the 4-bit slots are for compute capability 6.0 (GP100) only";
     }
     if (std::string e = nib::env_conflicts(); !e.empty()) return e;
-    if (o.peer_device >= 1) return "--peer-device (its cache holds GGUF blobs)";
+    if (o.peer_device >= 0) return "--peer-device (its cache holds GGUF blobs)";
     if (!o.coproc_shm.empty()) return "--coproc-shm (co-processor holds GGUF blobs)";
     for (size_t r = 0; r < o.expert_cache_remote.size(); ++r)
         if (o.expert_cache_remote[r] > 0 || o.expert_cache_remote_auto[r])
@@ -3819,23 +3828,170 @@ int main(int argc, char** argv) {
     // --gpu LIST pins the visible GPUs (nvidia-smi/PCI order) from the command line (or --config) instead of the
     // caller's environment: CUDA_VISIBLE_DEVICES is read at the first CUDA call, so this has to happen here, before
     // anything else.  Take the last --gpu so CLI overrides --config.  Consumed again by the option loop below.
+    // --prefill-gpu N validates N against --gpu (or existing CUDA/HIP_VISIBLE_DEVICES) and reorders the visible list
+    // so physical GPU N lands at visible ordinal 0 (100% prefill + primary compute) before any CUDA/HIP call.
+    int early_prefill_gpu = -1;
+    bool early_prefill_gpu_pinned_zero = false;
+    std::vector<std::string> early_gpu_labels;
     {
         const char* gpu_arg = nullptr;
-        for (int i = 1; i + 1 < argc; ++i) {
-            if (std::string(argv[i]) == "--gpu") { gpu_arg = argv[i + 1]; ++i; }
+        const char* prefill_gpu_raw = nullptr;
+        bool prefill_gpu_seen = false;
+        bool prefill_gpu_missing = false;
+        bool early_help = false;
+        bool early_has_tp = false;
+        bool early_has_layer_split = false;
+        bool early_has_split_device = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0 ||
+                std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0 ||
+                std::strcmp(argv[i], "--families") == 0 || std::strcmp(argv[i], "--help-env") == 0) {
+                early_help = true;
+            } else if (std::strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) {
+                gpu_arg = argv[++i];
+            } else if (std::strcmp(argv[i], "--prefill-gpu") == 0) {
+                prefill_gpu_seen = true;
+                if (i + 1 < argc) {
+                    prefill_gpu_raw = argv[++i];
+                    prefill_gpu_missing = false;
+                } else {
+                    prefill_gpu_raw = nullptr;
+                    prefill_gpu_missing = true;
+                }
+            } else if (std::strcmp(argv[i], "--tp") == 0) {
+                early_has_tp = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-') ++i;
+            } else if (std::strcmp(argv[i], "--layer-split") == 0) {
+                early_has_layer_split = true;
+                if (i + 1 < argc) ++i;
+            } else if (std::strcmp(argv[i], "--split-device") == 0) {
+                early_has_split_device = true;
+                if (i + 1 < argc) ++i;
+            }
+        }
+        auto trim_ws = [](std::string s) -> std::string {
+            while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+            while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+            return s;
+        };
+        auto parse_nonneg_int = [&](const std::string& raw, int& out) -> bool {
+            const std::string s = trim_ws(raw);
+            if (s.empty()) return false;
+            int v = -1;
+            const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
+            if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || v < 0) return false;
+            out = v;
+            return true;
+        };
+        auto split_csv = [&](const char* raw, std::vector<std::string>& items) -> bool {
+            items.clear();
+            if (raw == nullptr) return false;
+            const std::string s(raw);
+            size_t pos = 0;
+            while (pos <= s.size()) {
+                const size_t comma = s.find(',', pos);
+                const std::string tok = trim_ws(comma == std::string::npos ? s.substr(pos) : s.substr(pos, comma - pos));
+                if (tok.empty()) return false;
+                items.push_back(tok);
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            return !items.empty();
+        };
+        auto join_csv = [](const std::vector<std::string>& items) -> std::string {
+            std::string out;
+            for (size_t k = 0; k < items.size(); ++k) {
+                if (k > 0) out.push_back(',');
+                out += items[k];
+            }
+            return out;
+        };
+        const char* envname = "CUDA_VISIBLE_DEVICES";
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+        envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
+#endif
+        if (prefill_gpu_seen && !early_help) {
+            if (prefill_gpu_missing || prefill_gpu_raw == nullptr) {
+                std::fprintf(stderr, "slenderengine: --prefill-gpu needs a non-negative integer GPU index\n");
+                return 2;
+            }
+            if (!parse_nonneg_int(prefill_gpu_raw, early_prefill_gpu)) {
+                std::fprintf(stderr, "slenderengine: invalid --prefill-gpu value '%s' (expected a non-negative integer GPU index)\n",
+                             prefill_gpu_raw);
+                return 2;
+            }
+            if (early_has_tp) {
+                std::fprintf(stderr,
+                             "slenderengine: --prefill-gpu %d cannot be combined with --tp "
+                             "(tensor parallelism runs prefill across all GPUs; omit --tp to run 100%% of prefill on GPU %d "
+                             "with decode-only VRAM expert-cache peers)\n",
+                             early_prefill_gpu, early_prefill_gpu);
+                return 2;
+            }
+            if (early_has_layer_split || early_has_split_device) {
+                const char* bad_flag = early_has_layer_split ? "--layer-split" : "--split-device";
+                std::fprintf(stderr,
+                             "slenderengine: --prefill-gpu %d cannot be combined with %s "
+                             "(layer-split runs prefill across every stage; omit %s to run 100%% of prefill on GPU %d "
+                             "with decode-only VRAM expert-cache peers)\n",
+                             early_prefill_gpu, bad_flag, bad_flag, early_prefill_gpu);
+                return 2;
+            }
         }
         if (gpu_arg != nullptr) {
             // Strip optional whitespace around commas (e.g. --gpu "0, 1, 2, 3") so CUDA/HIP_VISIBLE_DEVICES parses cleanly.
             std::string gpu_clean;
             for (const char* p = gpu_arg; *p != '\0'; ++p)
                 if (*p != ' ' && *p != '\t') gpu_clean.push_back(*p);
-            const char* gpu_val = gpu_clean.c_str();
+            std::string gpu_eff = gpu_clean;
+            if (early_prefill_gpu >= 0 && !early_help) {
+                std::vector<std::string> raw_items;
+                if (!split_csv(gpu_arg, raw_items)) {
+                    std::fprintf(stderr, "slenderengine: invalid --gpu list '%s'\n", gpu_arg);
+                    return 2;
+                }
+                std::vector<int> gpu_ids;
+                std::vector<std::string> gpu_strs;
+                for (const std::string& item : raw_items) {
+                    int gid = -1;
+                    if (!parse_nonneg_int(item, gid)) {
+                        std::fprintf(stderr, "slenderengine: invalid GPU index '%s' in --gpu %s (expected non-negative integers)\n",
+                                     item.c_str(), gpu_arg);
+                        return 2;
+                    }
+                    if (std::find(gpu_ids.begin(), gpu_ids.end(), gid) == gpu_ids.end()) {
+                        gpu_ids.push_back(gid);
+                        gpu_strs.push_back(std::to_string(gid));
+                    }
+                }
+                auto it = std::find(gpu_ids.begin(), gpu_ids.end(), early_prefill_gpu);
+                if (it == gpu_ids.end()) {
+                    std::fprintf(stderr,
+                                 "slenderengine: --prefill-gpu %d is not in --gpu %s "
+                                 "(include %d in --gpu or choose one of: %s)\n",
+                                 early_prefill_gpu, gpu_arg, early_prefill_gpu, join_csv(gpu_strs).c_str());
+                    return 2;
+                }
+                if (gpu_ids.size() > 4) {
+                    std::fprintf(stderr,
+                                 "slenderengine: --prefill-gpu supports at most 4 GPUs "
+                                 "(1 primary prefill GPU + up to 3 decode-only expert-cache GPUs; got %zu in --gpu %s)\n",
+                                 gpu_ids.size(), gpu_arg);
+                    return 2;
+                }
+                std::vector<std::string> ordered;
+                ordered.reserve(gpu_ids.size());
+                ordered.push_back(std::to_string(early_prefill_gpu));
+                for (const int gid : gpu_ids) {
+                    if (gid != early_prefill_gpu) ordered.push_back(std::to_string(gid));
+                }
+                early_gpu_labels = ordered;
+                gpu_eff = join_csv(ordered);
+                early_prefill_gpu_pinned_zero = true;
+            }
+            const char* gpu_val = gpu_eff.c_str();
             // The caller's own environment is overridden, so say so (a stale CUDA_VISIBLE_DEVICES from a launcher
             // would otherwise silently lose to the flag).
-            const char* envname = "CUDA_VISIBLE_DEVICES";
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-            envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
-#endif
             const char* prev = std::getenv(envname);
             if (prev && prev[0] && std::string(prev) != gpu_val)
                 std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", gpu_val, envname, prev);
@@ -3847,6 +4003,43 @@ int main(int argc, char** argv) {
             setenv(envname, gpu_val, 1);
 #endif
         } else {
+            const char* prev = std::getenv(envname);
+            if (early_prefill_gpu >= 0 && !early_help && prev != nullptr && prev[0] != '\0') {
+                std::vector<std::string> env_items;
+                if (!split_csv(prev, env_items)) {
+                    std::fprintf(stderr, "slenderengine: cannot parse %s=%s for --prefill-gpu %d\n",
+                                 envname, prev, early_prefill_gpu);
+                    return 2;
+                }
+                if ((size_t) early_prefill_gpu >= env_items.size()) {
+                    std::fprintf(stderr,
+                                 "slenderengine: --prefill-gpu %d is out of range for %s=%s "
+                                 "(%zu visible GPU(s); valid visible indices: 0..%zu)\n",
+                                 early_prefill_gpu, envname, prev, env_items.size(), env_items.size() - 1);
+                    return 2;
+                }
+                if (env_items.size() > 4) {
+                    std::fprintf(stderr,
+                                 "slenderengine: --prefill-gpu supports at most 4 GPUs "
+                                 "(1 primary prefill GPU + up to 3 decode-only expert-cache GPUs; got %zu in %s=%s)\n",
+                                 env_items.size(), envname, prev);
+                    return 2;
+                }
+                std::vector<std::string> ordered;
+                ordered.reserve(env_items.size());
+                ordered.push_back(env_items[(size_t) early_prefill_gpu]);
+                for (size_t idx = 0; idx < env_items.size(); ++idx) {
+                    if ((int) idx != early_prefill_gpu) ordered.push_back(env_items[idx]);
+                }
+                early_gpu_labels = ordered;
+                const std::string reordered = join_csv(ordered);
+                early_prefill_gpu_pinned_zero = true;
+#if defined(_WIN32)
+                _putenv_s(envname, reordered.c_str());
+#else
+                setenv(envname, reordered.c_str(), 1);
+#endif
+            }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             const char* cvd = std::getenv("CUDA_VISIBLE_DEVICES");
             const char* cdo = std::getenv("CUDA_DEVICE_ORDER");
@@ -4436,7 +4629,7 @@ int main(int argc, char** argv) {
                         }
                         continue;
                     }
-                    if (i > 0 && std::strcmp(argv[i], "--tp-weights") == 0) {
+                    if (i > 0 && (std::strcmp(argv[i], "--tp-weights") == 0 || std::strcmp(argv[i], "--prefill-gpu") == 0)) {
                         if (i + 1 < argc) ++i;
                         continue;
                     }
@@ -4921,11 +5114,22 @@ int main(int argc, char** argv) {
         else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(next("--adapt-swaps"));
         else if (a == "--expert-cache-cpu-order") o.expert_cache_cpu_order = true;
         else if (a == "--expert-cache-per-layer") o.expert_cache_per_layer = true;
-        else if (a == "--peer-device") o.peer_device = std::atoi(next("--peer-device"));
+        else if (a == "--peer-device") { o.peer_device = std::atoi(next("--peer-device")); o.peer_device_given = true; }
         else if (a == "--peer-reserve-mib") o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
         else if (a == "--peer-slots") o.peer_slots = std::atoll(next("--peer-slots"));
         else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = std::atoi(next("--peer-adapt-swaps"));
-        else if (a == "--peer-prefill-rows") o.peer_prefill_rows = std::atoll(next("--peer-prefill-rows"));
+        else if (a == "--peer-prefill-rows") { o.peer_prefill_rows = std::atoll(next("--peer-prefill-rows")); o.peer_prefill_rows_given = true; }
+        else if (a == "--prefill-gpu") {
+            const char* pg = next("--prefill-gpu");
+            int val = -1;
+            const size_t len = std::strlen(pg);
+            const auto res = std::from_chars(pg, pg + len, val);
+            if (len == 0 || res.ec != std::errc{} || res.ptr != pg + len || val < 0) {
+                std::fprintf(stderr, "slenderengine: invalid --prefill-gpu value '%s' (expected a non-negative integer GPU index)\n", pg);
+                return 2;
+            }
+            o.prefill_gpu = val;
+        }
         else if (a == "--coproc-shm") o.coproc_shm = next("--coproc-shm");
         else if (a == "--coproc-hip") {
             if (o.coproc_shm.empty()) o.coproc_shm = "slender_coproc";
@@ -5137,12 +5341,123 @@ int main(int argc, char** argv) {
     // behavior; the helper caches and the peer tier follow it, a layer split still assumes device 0 (see below).
     // Resolved BEFORE apply_nv_defaults / apply_spec_adapt_default / apply_nv_kq_default so single-GPU runs in a
     // heterogeneous multi-GPU box query only primary_device instead of every unused card.
-    const int primary_device = [] {
+    const int primary_device = [&] {
+        if (o.prefill_gpu >= 0 && !early_prefill_gpu_pinned_zero) {
+            return o.prefill_gpu;
+        }
         const char* v = std::getenv("STRATA_PRIMARY_DEVICE");
         const int n = v != nullptr ? std::atoi(v) : 0;
         return n > 0 ? n : 0;
     }();
     strata::core::set_primary_device(primary_device);
+    if (o.prefill_gpu >= 0) {
+        if (!o.layer_split.empty() || !o.split_device.empty()) {
+            const char* bad_flag = !o.layer_split.empty() ? "--layer-split" : "--split-device";
+            std::fprintf(stderr,
+                         "slenderengine: --prefill-gpu %d cannot be combined with %s "
+                         "(layer-split runs prefill across every stage; omit %s to run 100%% of prefill on GPU %d "
+                         "with decode-only VRAM expert-cache peers)\n",
+                         o.prefill_gpu, bad_flag, bad_flag, o.prefill_gpu);
+            return 2;
+        }
+        int n_vis_pg = 1;
+        if (cudaGetDeviceCount(&n_vis_pg) != cudaSuccess || n_vis_pg < 1) {
+            (void) cudaGetLastError();
+            n_vis_pg = 1;
+        }
+        if (!early_prefill_gpu_pinned_zero) {
+            if (o.prefill_gpu >= n_vis_pg) {
+                std::fprintf(stderr,
+                             "slenderengine: --prefill-gpu %d is out of range (%d visible GPU(s); valid indices: 0..%d)\n",
+                             o.prefill_gpu, n_vis_pg, (std::max)(0, n_vis_pg - 1));
+                return 2;
+            }
+            if (n_vis_pg > 4) {
+                std::fprintf(stderr,
+                             "slenderengine: --prefill-gpu supports at most 4 GPUs "
+                             "(1 primary prefill GPU + up to 3 decode-only expert-cache GPUs; %d GPUs visible — pass --gpu LIST to select up to 4 GPUs)\n",
+                             n_vis_pg);
+                return 2;
+            }
+        }
+        std::vector<int> sec_devs;
+        for (int d = 0; d < n_vis_pg; ++d) {
+            if (d != primary_device) sec_devs.push_back(d);
+        }
+        auto dev_label = [&](int d) -> std::string {
+            if (d >= 0 && (size_t) d < early_gpu_labels.size()) return early_gpu_labels[(size_t) d];
+            return std::to_string(d);
+        };
+        const std::string primary_lbl = dev_label(primary_device);
+        const bool any_remote_given =
+            o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
+        if (sec_devs.empty()) {
+            std::fprintf(stderr,
+                         "slenderengine: --prefill-gpu %s: GPU %s owns 100%% of prefill (single GPU visible; no secondary peer GPUs)\n",
+                         primary_lbl.c_str(), primary_lbl.c_str());
+        } else if (sec_devs.size() == 1) {
+            const int sec_vis = sec_devs[0];
+            const std::string sec_lbl = dev_label(sec_vis);
+            if (any_remote_given) {
+                std::fprintf(stderr,
+                             "slenderengine: --prefill-gpu %s: GPU %s owns 100%% of prefill; GPU %s acts as decode-only VRAM expert-cache peer (--expert-cache-device1)\n",
+                             primary_lbl.c_str(), primary_lbl.c_str(), sec_lbl.c_str());
+            } else {
+                if (!o.peer_device_given) {
+                    o.peer_device = sec_vis;
+                } else if (o.peer_device == primary_device || o.peer_device < 0 || o.peer_device >= n_vis_pg) {
+                    std::fprintf(stderr,
+                                 "slenderengine: --peer-device %d is invalid alongside --prefill-gpu %s (primary visible device is %d; %d visible)\n",
+                                 o.peer_device, primary_lbl.c_str(), primary_device, n_vis_pg);
+                    return 2;
+                }
+                if (!o.peer_prefill_rows_given) {
+                    o.peer_prefill_rows = 0;
+                }
+                if (o.peer_prefill_rows == 0) {
+                    std::fprintf(stderr,
+                                 "slenderengine: --prefill-gpu %s: GPU %s owns 100%% of prefill; GPU %s acts as decode-only VRAM expert-cache peer (--peer-device %d --peer-prefill-rows 0)\n",
+                                 primary_lbl.c_str(), primary_lbl.c_str(), dev_label(o.peer_device).c_str(), o.peer_device);
+                } else {
+                    std::fprintf(stderr,
+                                 "slenderengine: --prefill-gpu %s: GPU %s is primary prefill GPU; GPU %s wired as VRAM expert-cache peer (--peer-device %d --peer-prefill-rows %lld)\n",
+                                 primary_lbl.c_str(), primary_lbl.c_str(), dev_label(o.peer_device).c_str(), o.peer_device,
+                                 (long long) o.peer_prefill_rows);
+                }
+            }
+        } else {
+            if (o.peer_device_given) {
+                if (o.peer_device == primary_device || o.peer_device < 0 || o.peer_device >= n_vis_pg) {
+                    std::fprintf(stderr,
+                                 "slenderengine: --peer-device %d is invalid alongside --prefill-gpu %s (primary visible device is %d; %d visible)\n",
+                                 o.peer_device, primary_lbl.c_str(), primary_device, n_vis_pg);
+                    return 2;
+                }
+                if (!o.peer_prefill_rows_given) {
+                    o.peer_prefill_rows = 0;
+                }
+                std::fprintf(stderr,
+                             "slenderengine: --prefill-gpu %s: GPU %s owns 100%% of prefill; GPU %s acts as decode-only VRAM expert-cache peer (--peer-device %d --peer-prefill-rows %lld)\n",
+                             primary_lbl.c_str(), primary_lbl.c_str(), dev_label(o.peer_device).c_str(), o.peer_device,
+                             (long long) o.peer_prefill_rows);
+            } else {
+                const size_t n_sec = (std::min<size_t>)(sec_devs.size(), 3);
+                std::string sec_joined;
+                for (size_t r = 0; r < n_sec; ++r) {
+                    if (o.expert_cache_remote[r] == 0) {
+                        o.expert_cache_remote_auto[r] = true;
+                        o.expert_cache_remote[r] = (std::numeric_limits<int>::max)();
+                    }
+                    if (r > 0) sec_joined.push_back(',');
+                    sec_joined += dev_label(sec_devs[r]);
+                }
+                std::fprintf(stderr,
+                             "slenderengine: --prefill-gpu %s: GPU %s owns 100%% of prefill; GPUs %s act as decode-only VRAM expert-cache peers (--expert-cache-device1..%zu auto)\n",
+                             primary_lbl.c_str(), primary_lbl.c_str(), sec_joined.c_str(), n_sec);
+            }
+        }
+    }
+    const bool peer_enabled = o.peer_device >= 0 && o.peer_device != primary_device;
     if (!o.deterministic) {
         if (const char* d = std::getenv("STRATA_DETERMINISTIC"); d != nullptr && d[0] != '\0' && std::atoi(d) != 0)
             o.deterministic = true;
@@ -5501,7 +5816,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    strata::core::set_peer_portable(o.peer_device >= 1);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    strata::core::set_peer_portable(peer_enabled);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     {   // the RAM guard (parking, session save/restore): --memory-limit-mib, else STRATA_MEMORY_LIMIT_MIB, else none
         int64_t mib = o.memory_limit_mib;
         if (mib < 0) {
@@ -5731,9 +6046,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "slenderengine: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts\n");
         return 2;
     }
-    // Multi-GPU layer split defaults to `--expert-cache auto` unless the user explicitly passed `--expert-cache 0`,
-    // so `--layer-split auto --spec 4 --prefill 2048` works out of the box without manual `--expert-cache -1`.
-    if (multi_gpu && !o.expert_cache_given && o.expert_cache == 0 && !o.cpu_oracle_q8_0 && !o.no_pool) {
+    const bool remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
+                               o.expert_cache_remote[2] > 0;
+    // Multi-GPU layer split / peer / remote expert-cache tiers default to `--expert-cache auto` unless the user
+    // explicitly passed `--expert-cache 0`, so `--layer-split auto` and `--prefill-gpu N` work out of the box.
+    if ((multi_gpu || peer_enabled || remote_caches) && !o.expert_cache_given && o.expert_cache == 0 && !o.cpu_oracle_q8_0 && !o.no_pool) {
         o.expert_cache = -1;
     }
     // Plug-and-play: --resident-experts implies --mmap-experts (unless --shared-expert-arena is set), auto cache,
@@ -5752,8 +6069,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "slenderengine: --resident-cpu-experts requires --mmap-experts and either a static --expert-profile or an auto-synthesized profile (--expert-cache != 0, --spec >= 2)\n");
         return 2;
     }
-    const bool remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
-                               o.expert_cache_remote[2] > 0;
     // A layer split keeps the resident RAM mode: every stage's GPU cache is left out of the RAM copy, and an adaptive
     // swap copies an evicted expert back from the card that owns its layer (resident_stage_swaps).
     // The helper-GPU caches are allowed beside the resident RAM mode too: their experts are left out of the RAM copy
@@ -6315,7 +6630,7 @@ int main(int argc, char** argv) {
     }
     // the peer tier is the second card's only user: a layer split or a remote expert cache would put a second engine
     // part (and a second copy of the same experts) on it
-    if (o.peer_device >= 1 && (!o.layer_split.empty() || o.expert_cache_remote[0] > 0)) {
+    if (peer_enabled && (!o.layer_split.empty() || o.expert_cache_remote[0] > 0)) {
         std::fprintf(stderr, "slenderengine: --peer-device cannot be combined with %s\n",
                      !o.layer_split.empty() ? "--layer-split (use one or the other)"
                                             : "--expert-cache-device1..3 (the peer tier already caches experts there)");
@@ -6502,18 +6817,19 @@ int main(int argc, char** argv) {
     // device, so this single call is where the primary is picked.
     if (primary_device != 0) {
         int n_vis = 0;
+        const char* psrc = (o.prefill_gpu >= 0 && !early_prefill_gpu_pinned_zero) ? "--prefill-gpu" : "STRATA_PRIMARY_DEVICE";
         if (cudaGetDeviceCount(&n_vis) != cudaSuccess || primary_device >= n_vis) {
             cudaGetLastError();
-            std::fprintf(stderr, "slenderengine: STRATA_PRIMARY_DEVICE=%d: no such visible device (%d visible)\n",
-                         primary_device, n_vis);
+            std::fprintf(stderr, "slenderengine: %s=%d: no such visible device (%d visible)\n",
+                         psrc, primary_device, n_vis);
             return 2;
         }
         if (cudaSetDevice(primary_device) != cudaSuccess) {
-            std::fprintf(stderr, "slenderengine: STRATA_PRIMARY_DEVICE=%d: cudaSetDevice failed: %s\n",
-                         primary_device, cudaGetErrorString(cudaGetLastError()));
+            std::fprintf(stderr, "slenderengine: %s=%d: cudaSetDevice failed: %s\n",
+                         psrc, primary_device, cudaGetErrorString(cudaGetLastError()));
             return 1;
         }
-        std::fprintf(stderr, "slenderengine: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
+        std::fprintf(stderr, "slenderengine: primary device from %s: CUDA%d\n", psrc, primary_device);
     }
     // ---- STRATA_EXPERT_NIBBLE=1 keeps the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as 4-bit codes in their VRAM
     // slots (strata/core/expert_nibble.hpp).  Unset or 0: nothing here runs, no table is set, and every slot size below is
@@ -7927,7 +8243,7 @@ int main(int argc, char** argv) {
                               ? "DFlash2 drafts from the finished window's taps on every stage, so the next window's drafts cannot exist while this one still runs (the speculative window the MTP's chain makes has no DFlash2 counterpart; see RESULTS-DF2MGPU.md)"
                         : o.mtp.empty() || o.spec < 2 ? "it needs the MTP drafter (--mtp, --spec)"
                         : batch_blocks_pw ? "not with --batch slots (STRATA_PW_WITH_BATCH=1 keeps it for the solo path)"
-                        : o.peer_device >= 1 ? "not with --peer-device"
+                        : peer_enabled ? "not with --peer-device"
                         : helpers ? "not with the helper caches (--expert-cache-device1..3, --remote-expert-opt)"
                         : nullptr;
         if (off != nullptr) {
@@ -8169,7 +8485,7 @@ int main(int argc, char** argv) {
         // STRATA_PEER_HOT_AT (default 8700, ~ the primary's slots) ranks, every pair with floor((r+1)f) > floor(rf)
         // moves to just after that point: the primary fills past them, the peer (which takes what the primary does
         // not hold, in order) gets them first.
-        if (o.peer_device >= 1) {   // default 0.45 (measured: 0.3-0.6 all better than 0; 0 = off, e.g. for the gate)
+        if (peer_enabled) {   // default 0.45 (measured: 0.3-0.6 all better than 0; 0 = off, e.g. for the gate)
             const char* ph = std::getenv("STRATA_PEER_HOT");
             const double f = ph ? std::atof(ph) : 0.45;
             const char* pa = std::getenv("STRATA_PEER_HOT_AT");
@@ -8196,7 +8512,7 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "slenderengine: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
-    } else if (o.expert_cache != 0 && o.spec >= 2 && !o.cpu_oracle_q8_0 && !o.no_pool) {
+    } else if (o.expert_cache != 0 && (o.spec >= 2 || peer_enabled || remote_caches) && !o.cpu_oracle_q8_0 && !o.no_pool) {
         profile.reserve((size_t) g.n_layers * (size_t) g.n_expert);
         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e)
             for (int32_t l = 0; l < (int32_t) g.n_layers; ++l)
@@ -10247,14 +10563,14 @@ int main(int argc, char** argv) {
         const bool pn_explicit_off = pn_env != nullptr && pn_env[0] == '0';
         const bool pn_explicit_on  = pn_env != nullptr && pn_env[0] != '\0' && pn_env[0] != '0';
         const bool pn_wddm_auto = !pn_explicit_off && !pn_explicit_on && under_wddm() && !profile.empty() &&
-                                  !multi_gpu && o.peer_device < 1 &&
+                                  !multi_gpu && !peer_enabled &&
                                   std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                                [](int n) { return n > 0; }) &&
                                   strata::platform::total_physical_memory() > 0 &&
                                   strata::kernels::cpu::expert_layout().total > strata::platform::total_physical_memory() / 2;
         if (pn_explicit_on || pn_wddm_auto) {
             const char* off_why = profile.empty() ? "it needs --expert-profile (the ranking)"
-                                : multi_gpu || o.peer_device >= 1 ? "not with a layer split or a peer GPU"
+                                : multi_gpu || peer_enabled ? "not with a layer split or a peer GPU"
                                 : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                               [](int n) { return n > 0; }) ? "not with helper caches on other GPUs"
                                 : nullptr;
@@ -11888,7 +12204,7 @@ int main(int argc, char** argv) {
 
     // ---- Multi-GPU: the second GPU's expert tier, filled with the ranked pairs the primary does not hold
     strata::core::PeerExperts peer;
-    if (o.peer_device >= 1) {
+    if (peer_enabled) {
         if (!o.coproc_shm.empty()) {
             std::fprintf(stderr, "slenderengine: --coproc-shm cannot be combined with --peer-device\n");
             return 2;
@@ -20717,7 +21033,7 @@ int main(int argc, char** argv) {
                 if (!save) kv_lend_to(src.kv_lend_blocks(), true);   // DEC-KV-TAIL: a restore may write any cell
                 if (path.empty()) { refuse("missing path"); continue; }
                 if (!stages.empty() || multi_gpu) { refuse("session files do not support --layer-split"); continue; }
-                if (o.peer_device >= 1) { refuse("session files do not support --peer-device"); continue; }
+                if (peer_enabled) { refuse("session files do not support --peer-device"); continue; }
                 if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
                 if (!ver.wait_commit(err)) {

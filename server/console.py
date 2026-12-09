@@ -198,6 +198,8 @@ class ConsoleLog:
             details.append(f"kv_resident={int(cfg['kv_resident']):,}")
         if cfg.get("gpu") is not None:
             details.append(f"gpu={cfg['gpu']}")
+        if cfg.get("prefill_gpu") is not None:
+            details.append(f"prefill_gpu={cfg['prefill_gpu']}")
         if cfg.get("tp") is not None:
             details.append(f"tp={cfg['tp']}")
         if cfg.get("tp_weights"):

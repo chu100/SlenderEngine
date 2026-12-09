@@ -30,6 +30,8 @@ const ENGINE_KEYS = [
   "expert_cache",
   "expert_profile",
   "gpu",
+  "prefill_gpu",
+  "peer_prefill_rows",
   "tp",
   "tp_weights",
   "park",
@@ -107,6 +109,8 @@ function normalizeEngineConfig(raw = {}) {
     expert_cache: normStr(raw.expert_cache),
     expert_profile: normStr(raw.expert_profile),
     gpu: normStr(raw.gpu),
+    prefill_gpu: normNum(raw.prefill_gpu, ""),
+    peer_prefill_rows: normNum(raw.peer_prefill_rows, ""),
     tp: normTp(raw.tp),
     tp_weights: normStr(raw.tp_weights),
     park: ["ram", "ssd", "both", "off"].includes(normStr(raw.park).toLowerCase()) ? normStr(raw.park).toLowerCase() : "ram",
@@ -315,6 +319,8 @@ export function createSettingsDrawer({
     setValIfIdle("e-exp-cache", e.expert_cache);
     setValIfIdle("e-expert-profile", e.expert_profile);
     setValIfIdle("e-gpu", e.gpu);
+    setValIfIdle("e-prefill-gpu", e.prefill_gpu);
+    setValIfIdle("e-peer-prefill-rows", e.peer_prefill_rows);
     markChoice("e-tp", e.tp);
     setValIfIdle("e-tp-weights", e.tp_weights);
     markChoice("e-park", e.park);
@@ -356,6 +362,8 @@ export function createSettingsDrawer({
       expert_cache: $("e-exp-cache").value,
       expert_profile: $("e-expert-profile").value,
       gpu: $("e-gpu").value,
+      prefill_gpu: $("e-prefill-gpu").value,
+      peer_prefill_rows: $("e-peer-prefill-rows").value,
       tp: engineDraft.tp,
       tp_weights: $("e-tp-weights").value,
       park: engineDraft.park,
@@ -422,6 +430,8 @@ export function createSettingsDrawer({
           : engineDraft.expert_cache,
       expert_profile: engineDraft.expert_profile || null,
       gpu: engineDraft.gpu || null,
+      prefill_gpu: engineDraft.prefill_gpu === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.prefill_gpu))),
+      peer_prefill_rows: engineDraft.peer_prefill_rows === "" ? null : Math.trunc(Number(engineDraft.peer_prefill_rows)),
       tp: normTp(engineDraft.tp),
       tp_weights: engineDraft.tp_weights || null,
       park: engineDraft.park || "ram",
@@ -641,6 +651,8 @@ export function createSettingsDrawer({
     "e-exp-cache",
     "e-expert-profile",
     "e-gpu",
+    "e-prefill-gpu",
+    "e-peer-prefill-rows",
     "e-tp-weights",
     "e-park-dir",
     "e-park-max-gb",

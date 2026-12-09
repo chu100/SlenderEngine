@@ -35,7 +35,7 @@ ENGINE_KEYS = (
     "model", "pack", "ple", "ple_io", "mmproj", "no_mmproj", "mtp", "draft", "draft_vocab",
     "draft_fallback", "spec", "spec_min_p", "lora", "max_context", "kv", "kv_resident",
     "inkling_kv", "batch", "batch_mtp", "resident_experts", "ram_keep_gib",
-    "expert_cache", "expert_profile", "gpu", "tp", "tp_weights",
+    "expert_cache", "expert_profile", "gpu", "prefill_gpu", "peer_prefill_rows", "tp", "tp_weights",
     "park", "park_dir", "park_max_gb", "park_min_tokens", "park_save_stride",
     "conversation_cache_mib", "conversation_cache_slots", "conversation_cache_min_free_mib", "prompt_cache",
     "extra_args",
@@ -365,8 +365,125 @@ def _find_binary(names: list[str], bin_dir: Path | None) -> str:
     return str((bin_dir / fn0) if bin_dir else fn0)
 
 
+_NONNEG_INT_RE = re.compile(r"^[0-9]+$")
+
+
+def _extract_extra_args(extra: Any) -> list[str]:
+    if isinstance(extra, str) and extra.strip():
+        return shlex.split(extra)
+    if isinstance(extra, (list, tuple)):
+        return [str(a) for a in extra if str(a).strip()]
+    return []
+
+
+def _has_cli_flag(args: list[str], *names: str) -> bool:
+    for a in args:
+        if a in names:
+            return True
+        for n in names:
+            if a.startswith(n + "="):
+                return True
+    return False
+
+
+def _parse_gpu_list(raw_gpu: Any) -> list[int]:
+    if raw_gpu is None:
+        return []
+    if isinstance(raw_gpu, bool):
+        raise ValueError(f"invalid --gpu value: {raw_gpu!r}")
+    if isinstance(raw_gpu, int):
+        if raw_gpu < 0:
+            raise ValueError(f"invalid --gpu value: {raw_gpu!r} (expected non-negative integer GPU indices)")
+        return [raw_gpu]
+    if isinstance(raw_gpu, (list, tuple)):
+        raw_parts = [str(x).strip() for x in raw_gpu]
+    else:
+        s = str(raw_gpu).strip()
+        if not s:
+            return []
+        raw_parts = [p.strip() for p in s.split(",")]
+    out: list[int] = []
+    for tok in raw_parts:
+        if not tok or not _NONNEG_INT_RE.fullmatch(tok):
+            raise ValueError(f"invalid GPU index {tok!r} in --gpu {raw_gpu!r} (expected comma-separated non-negative integers)")
+        gid = int(tok)
+        if gid not in out:
+            out.append(gid)
+    return out
+
+
+def plan_prefill_gpu(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate and resolve `--prefill-gpu <N>` against `--gpu`, `--tp`, and `extra_args`.
+
+    Returns None when `prefill_gpu` is unset; otherwise returns a dict with:
+      - prefill_gpu: int
+      - ordered_gpus: list[int] (prefill_gpu first, empty if --gpu omitted)
+      - gpu_csv: str | None
+      - secondary_gpus: list[int]
+    """
+    raw_pg = cfg.get("prefill_gpu")
+    if raw_pg is None or (isinstance(raw_pg, str) and raw_pg.strip() == ""):
+        return None
+    if isinstance(raw_pg, bool):
+        raise ValueError(f"invalid --prefill-gpu value: {raw_pg!r} (expected non-negative integer GPU index)")
+    s_pg = str(raw_pg).strip()
+    if not _NONNEG_INT_RE.fullmatch(s_pg):
+        raise ValueError(f"invalid --prefill-gpu value: {raw_pg!r} (expected non-negative integer GPU index)")
+    prefill_gpu = int(s_pg)
+
+    extra_list = _extract_extra_args(cfg.get("extra_args"))
+    raw_tp = cfg.get("tp")
+    tp_auto = isinstance(raw_tp, str) and raw_tp.strip().lower() == "auto"
+    tp_conflict = tp_auto or _has_cli_flag(extra_list, "--tp")
+    if not tp_conflict and raw_tp is not None and str(raw_tp).strip() != "":
+        if isinstance(raw_tp, bool):
+            tp_conflict = bool(raw_tp)
+        else:
+            try:
+                tp_conflict = int(raw_tp) >= 2
+            except (TypeError, ValueError):
+                tp_conflict = True
+    if tp_conflict:
+        raise ValueError(
+            f"--prefill-gpu {prefill_gpu} cannot be combined with --tp "
+            f"(tensor parallelism runs prefill across all GPUs; omit --tp to run 100% of prefill on GPU {prefill_gpu} "
+            f"with decode-only VRAM expert-cache peers)"
+        )
+    if _has_cli_flag(extra_list, "--layer-split", "--split-device"):
+        raise ValueError(
+            f"--prefill-gpu {prefill_gpu} cannot be combined with --layer-split "
+            f"(layer-split runs prefill across every stage; omit --layer-split to run 100% of prefill on GPU {prefill_gpu} "
+            f"with decode-only VRAM expert-cache peers)"
+        )
+
+    gpu_ids = _parse_gpu_list(cfg.get("gpu"))
+    ordered_gpus: list[int] = []
+    if gpu_ids:
+        if prefill_gpu not in gpu_ids:
+            avail = ",".join(str(g) for g in gpu_ids)
+            raise ValueError(
+                f"--prefill-gpu {prefill_gpu} is not in --gpu {avail} "
+                f"(include {prefill_gpu} in --gpu or choose one of: {avail})"
+            )
+        if len(gpu_ids) > 4:
+            raise ValueError(
+                f"--prefill-gpu supports at most 4 GPUs "
+                f"(1 primary prefill GPU + up to 3 decode-only expert-cache GPUs; got {len(gpu_ids)} in --gpu)"
+            )
+        ordered_gpus = [prefill_gpu] + [g for g in gpu_ids if g != prefill_gpu]
+
+    return {
+        "prefill_gpu": prefill_gpu,
+        "ordered_gpus": ordered_gpus,
+        "gpu_csv": ",".join(str(g) for g in ordered_gpus) if ordered_gpus else None,
+        "secondary_gpus": ordered_gpus[1:] if len(ordered_gpus) > 1 else [],
+    }
+
+
 def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) -> tuple[list[str], str]:
     """Build clean engine argv and return (argv, backend_kind) where backend_kind is 'slenderengine' or 'sfnx'."""
+    pg_plan = plan_prefill_gpu(cfg)
+    extra_list = _extract_extra_args(cfg.get("extra_args"))
     raw_tp = cfg.get("tp")
     tp_auto = isinstance(raw_tp, str) and raw_tp.strip().lower() == "auto"
     tp = 1 if tp_auto else int(raw_tp or 1)
@@ -479,10 +596,42 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
                           ("expert_cache", "--expert-cache"),
                           ("expert_profile", "--expert-profile"),
                           ("ram_keep_gib", "--ram-keep-gib"),
-                          ("spec_min_p", "--spec-min-p"),
-                          ("gpu", "--gpu")):
+                          ("spec_min_p", "--spec-min-p")):
             if cfg.get(key) is not None and str(cfg[key]).strip() != "":
                 argv += [flag, str(cfg[key]).strip()]
+        if pg_plan is not None:
+            if pg_plan["gpu_csv"] is not None:
+                argv += ["--gpu", pg_plan["gpu_csv"]]
+            argv += ["--prefill-gpu", str(pg_plan["prefill_gpu"])]
+        elif cfg.get("gpu") is not None:
+            raw_gpu = cfg["gpu"]
+            gpu_s = ",".join(str(x).strip() for x in raw_gpu if str(x).strip()) if isinstance(raw_gpu, (list, tuple)) else str(raw_gpu).strip()
+            if gpu_s != "":
+                argv += ["--gpu", gpu_s]
+
+        ppr_raw = cfg.get("peer_prefill_rows")
+        has_cfg_ppr = ppr_raw is not None and not isinstance(ppr_raw, bool) and str(ppr_raw).strip() != ""
+        has_extra_ppr = _has_cli_flag(extra_list, "--peer-prefill-rows")
+        if has_cfg_ppr and not has_extra_ppr:
+            argv += ["--peer-prefill-rows", str(int(ppr_raw))]
+
+        if pg_plan is not None:
+            n_gpus = len(pg_plan["ordered_gpus"])
+            has_peer_dev = _has_cli_flag(extra_list, "--peer-device")
+            has_remote_ec = _has_cli_flag(extra_list, "--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3")
+            if n_gpus == 2:
+                if not has_peer_dev and not has_remote_ec:
+                    argv += ["--peer-device", "1"]
+                    if not has_cfg_ppr and not has_extra_ppr:
+                        argv += ["--peer-prefill-rows", "0"]
+                elif has_peer_dev and not has_cfg_ppr and not has_extra_ppr:
+                    argv += ["--peer-prefill-rows", "0"]
+            elif n_gpus in (3, 4):
+                if not has_peer_dev and not has_remote_ec:
+                    for r in range(1, n_gpus):
+                        argv += [f"--expert-cache-device{r}", "auto"]
+                elif has_peer_dev and not has_cfg_ppr and not has_extra_ppr:
+                    argv += ["--peer-prefill-rows", "0"]
         df = cfg.get("draft_fallback")
         if df is not None and str(df).strip() != "":
             df_val = ("mtp" if df else "none") if isinstance(df, bool) else str(df).strip()
@@ -495,9 +644,6 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
     for item in ([loras] if isinstance(loras, str) else (loras or [])):
         if item and str(item).strip():
             argv += ["--lora", str(item).strip()]
-    extra = cfg.get("extra_args")
-    if isinstance(extra, str) and extra.strip():
-        argv.extend(shlex.split(extra))
-    elif isinstance(extra, list):
-        argv.extend(str(a) for a in extra if str(a).strip())
+    if extra_list:
+        argv.extend(extra_list)
     return argv, ("sfnx" if is_split else "slenderengine")

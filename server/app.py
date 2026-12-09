@@ -20,7 +20,7 @@ from .console import ConsoleLog, resolve_log_level
 from .engine import AsyncEngineSupervisor
 from .media import MediaManager
 from .park import ConversationParker, VALID_PARK_MODES
-from .presets import ENGINE_KEYS, PresetStore
+from .presets import ENGINE_KEYS, PresetStore, plan_prefill_gpu
 
 _DEFAULT_WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 _DEFAULT_PRESETS_FILE = Path.home() / ".config" / "slenderengine" / "presets.json"
@@ -205,6 +205,15 @@ def _parse_tp(value: str) -> str | int:
     return n
 
 
+def _parse_prefill_gpu(value: str) -> int:
+    s = str(value).strip()
+    if not s or not s.isascii() or not s.isdigit():
+        raise argparse.ArgumentTypeError(
+            f"invalid --prefill-gpu value: {value!r} (expected non-negative integer GPU index)"
+        )
+    return int(s)
+
+
 def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p = argparse.ArgumentParser(prog="python -m server", description="SlenderEngine async HTTP server")
     p.add_argument("--host", default="127.0.0.1")
@@ -239,9 +248,21 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     p.add_argument("--no-mmproj", action="store_true")
     p.add_argument("--batch", type=int, default=None)
     p.add_argument("--batch-mtp", action="store_true")
-    p.add_argument("--gpu", default=None)
-    p.add_argument("--tp", type=_parse_tp, default=None)
-    p.add_argument("--tp-weights", default=None)
+    p.add_argument("--gpu", default=None, help="Comma-separated physical GPU indices (nvidia-smi/PCI order), e.g. 0,1")
+    p.add_argument(
+        "--prefill-gpu",
+        type=_parse_prefill_gpu,
+        default=None,
+        help="Physical GPU index (matching --gpu / nvidia-smi, or visible index if --gpu is omitted) that owns 100%% of prefill; secondary GPU(s) act as decode-only VRAM expert-cache peers (not with --tp or --layer-split)",
+    )
+    p.add_argument(
+        "--peer-prefill-rows",
+        type=int,
+        default=None,
+        help="Prompt rows per layer computed on --peer-device (0 = 100%% prefill on primary GPU)",
+    )
+    p.add_argument("--tp", type=_parse_tp, default=None, help="Tensor-parallel GPU count (2..4) or 'auto'")
+    p.add_argument("--tp-weights", default=None, help="Per-card TP ratios for mismatched GPUs: auto or w0,w1,...")
     p.add_argument("--resident-experts", action="store_true")
     p.add_argument("--ram-keep-gib", type=float, default=None)
     p.add_argument("--expert-cache", default=None)
@@ -263,6 +284,10 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
         v = getattr(args, k, None)
         if v is not None and v is not False:
             eng[k] = v
+    try:
+        plan_prefill_gpu(eng)
+    except ValueError as exc:
+        p.error(str(exc))
 
     log_level = "quiet" if args.quiet else ("verbose" if args.verbose else None)
     return ServerConfig(

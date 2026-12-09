@@ -526,6 +526,10 @@
           <label class="field"><span class="field__label">TP weights (<code>--tp-weights</code>)</span><input type="text" id="e-tp-weights" placeholder="e.g. auto or 56,44"></label>
           <label class="field"><span class="field__label">GPU device(s) (<code>--gpu</code>)</span><input type="text" id="e-gpu" placeholder="e.g. 0 or 0,1"></label>
         </div>
+        <div class="field-pair">
+          <label class="field"><span class="field__label">Prefill GPU (<code>--prefill-gpu</code>)</span><input type="number" id="e-prefill-gpu" min="0" step="1" placeholder="e.g. 0"></label>
+          <label class="field"><span class="field__label">Peer prefill rows (<code>--peer-prefill-rows</code>)</span><input type="number" id="e-peer-prefill-rows" min="0" step="1" placeholder="0 = primary only"></label>
+        </div>
         <div class="row-toggle">
           <span><b>Resident experts (<code>--resident-experts</code>)</b><small>Keep MoE experts resident in VRAM instead of streaming.</small></span>
           <button type="button" class="switch" id="e-res-exp" role="switch" aria-checked="false" aria-label="Resident experts"></button>

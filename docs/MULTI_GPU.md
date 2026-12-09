@@ -8,7 +8,7 @@ This page documents multi-GPU **pipeline layer-split** execution (`--layer-split
 > - **Current multi-GPU benchmarks:** Legacy Strata 0.1.x Flash-Next tables have been removed from this page. See [BENCHMARKS.md](BENCHMARKS.md) for verified 2× TP2, 4× TP4, and 4× PP4 Qwen4 measurements.
 > - **Environment variables:** Canonical prefix is `SLENDER_*` (run `slenderengine --help-env`); legacy `STRATA_*` names remain accepted transparently as aliases.
 
-> **On this page:** [Using it](#using-it) · [Mismatched GPUs, `--tp auto`, `--kv nvfp4` & Multi-GPU LoRA](#mismatched-gpus---tp-auto---kv-nvfp4--multi-gpu-lora) · [Cross-NUMA & Mixed V100 + P100](#cross-numa--mixed-v100--p100) · [Main, Helper, Off](#main-helper-off) · [How the split works](#how-the-split-works) ·
+> **On this page:** [Using it](#using-it) · [Mismatched GPUs, `--tp auto`, `--kv nvfp4` & Multi-GPU LoRA](#mismatched-gpus---tp-auto---kv-nvfp4--multi-gpu-lora) · [Prefill-Pinned Mismatched Rigs (`--prefill-gpu`)](#prefill-pinned-mismatched-rigs---prefill-gpu) · [Cross-NUMA & Mixed V100 + P100](#cross-numa--mixed-v100--p100) · [Main, Helper, Off](#main-helper-off) · [How the split works](#how-the-split-works) ·
 > [Tuning options](#tuning-options) · [Pipeline windows](#pipeline-windows) · [Two models on two cards](#two-models-on-two-cards) ·
 > [DeepSeek](#deepseek-v41-flash) · [Small cards](#small-cards-what-a-split-gives-up-when-it-is-short-of-memory) · [Limits](#limits)
 
@@ -45,6 +45,35 @@ SlenderEngine natively supports **mismatched multi-GPU rigs** across different V
 - **Native `--kv nvfp4` (alias `--kv fp4`) & mixed `gate != up` GGUFs:** Pass `--kv nvfp4` to cut KV VRAM **`-45%` vs `int8`** with better KL than `int8` (`9.42e-3` vs `1.16e-2`), zero Hadamard rotation, and fused sigmoid gate ON — fitting **TP4 1M context in `2.23 GiB/card`** (`-5.50 GiB` total) and **TP2 256K in `0.95 GiB/card`**. Standard `llama.cpp` mixed `gate != up` GGUFs (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `IQ3_M`, including `nokeepai/Qwen4-35B-A3B-Unbound-GGUF`) also work out of the box in TP2/TP4 and `--tp auto`.
 - **Multi-GPU LoRA Phase 2b (zero extra cross-card comm):** Pass `--lora FILE[:SCALE]` or `--lora-scaled FILE SCALE` (repeatable) on both layer-split and TP2/TP4 (`slenderengine --tp 2 --lora adapter.gguf:1.0 ...`). Dense projections + 3D MoE `ffn_down_exps` + host `token_embd` are TP-sharded per card with **0% overhead when unused**, exact **TP1 = TP2 = TP4** parity, and full **DFlash2** compatibility (see [SPLIT_ENGINE.md](SPLIT_ENGINE.md)).
 - **Wave 3C split optimizations (default-ON where helpful):** `SLENDER_HEAD_SCREEN=1` + `SLENDER_DF2_SHARD_HEAD=1` share one per-card sharded 2-bit `Q8S` screen across target LM head and CUDA-graph-captured DFlash2 (freeing ~600 MiB on Card 0); `SLENDER_TP4_HIER_AR=auto|0|1|2` offers opt-in 2-phase (`1`, -50% PXB) and 3-phase (`2`, -75% PXB) PIX-first 4-card all-reduce (`auto` selects flat when flat wins decode).
+
+## Prefill-Pinned Mismatched Rigs (`--prefill-gpu`)
+
+When pairing a fast compute card with an older or slower high-VRAM card (for example **`RTX 5060 Ti 16 GB + Tesla V100 16 GB`** or **`RTX 5060 Ti 16 GB + RTX 3060 12 GB`**), running symmetric TP or a layer split forces the slower GPU to hold up prompt prefill. Pass `--prefill-gpu <N>` (where `<N>` is the physical `nvidia-smi` / `--gpu` index of the fast GPU, or visible index if `--gpu` is omitted) to keep **100% of prompt prefill** on GPU `<N>` while using the secondary card(s) strictly as decode-only VRAM expert-cache tiers:
+
+```bash
+# Example 1: GPU 0 = RTX 5060 Ti 16 GB (fast prefill), GPU 1 = V100 16 GB or RTX 3060 12 GB (decode-only VRAM peer)
+slenderengine --gpu 0,1 --prefill-gpu 0 \
+  -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -c 131k
+
+# Example 2: fast card is GPU 1 (e.g. GPU 0 = V100/RTX 3060, GPU 1 = RTX 5060 Ti) — --gpu is reordered to 1,0 automatically
+slenderengine --gpu 0,1 --prefill-gpu 1 \
+  -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -c 131k
+
+# Example 3: Python HTTP server + Web UI (forwards reordered --gpu, --peer-device 1, and --peer-prefill-rows 0)
+python -m server --gpu 0,1 --prefill-gpu 0 \
+  -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --max-context 131072 --port 8080
+
+# Example 4: 3–4 mismatched GPUs (GPU 0 owns 100% of prefill; GPUs 1,2 act as decode-only --expert-cache-device1..2 auto)
+slenderengine --gpu 0,1,2 --prefill-gpu 0 \
+  -m models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -c 131k
+```
+
+**How `--prefill-gpu <N>` works:**
+
+- **Validation & automatic ordering:** `<N>` must be a non-negative integer present in `--gpu` (if `--gpu` is set). The engine reorders `CUDA_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES` (with `CUDA_DEVICE_ORDER=PCI_BUS_ID`) before runtime init so GPU `<N>` becomes primary device 0.
+- **2 GPUs:** Automatically wires the secondary GPU as `--peer-device` with `--peer-prefill-rows 0` (unless you explicitly pass `--peer-prefill-rows <R>`), so the second GPU contributes its full VRAM as an adaptive P2P expert-cache tier during decode without ever running prompt prefill rows.
+- **3–4 GPUs:** Automatically wires secondary GPUs as decode-only expert-cache tiers (`--expert-cache-device1..3 auto`).
+- **Incompatible with `--tp` and `--layer-split`:** Tensor parallelism and pipeline layer-split run prefill across every participating GPU. Omit `--tp` and `--layer-split` when using `--prefill-gpu` (combining them fails fast with an actionable error).
 
 ## Cross-NUMA & Mixed V100 + P100
 
