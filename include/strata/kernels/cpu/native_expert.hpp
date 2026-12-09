@@ -13,11 +13,12 @@
 
 namespace strata::kernels::cpu {
 
-/// Bytes of the largest quantized activation any native layer uses (up to 2816 values as Q8_K: 3212 B, plus an
-/// optional second activation format such as Q8_0: 2992 B when gate and up have different vec_dot_types, 64B aligned).
-inline constexpr size_t kNativeActBytes = 8192;
-/// Bytes of the largest quantized down activation (704 values as Q8_1: 22 x 36 = 792 <= 1024; 640 as Q8_K: 876).
-inline constexpr size_t kNativeHBytes = 1024;
+/// Bytes of the largest quantized or raw FP32 activation any native layer uses (up to 4096 FP32 values for
+/// EXL3: 16384 B; up to 2816 values as Q8_K + Q8_0 dual buffers: ~6272 B, 64B aligned).
+inline constexpr size_t kNativeActBytes = 16384;
+/// Bytes of the largest quantized or raw FP32 down activation (up to kNativeFFMax = 1024 FP32 values for
+/// EXL3: 4096 B; 704 values as Q8_1: 792 B; 640 as Q8_K: 876 B, 64B aligned).
+inline constexpr size_t kNativeHBytes = 4096;
 /// Largest expert intermediate width supported by `ExpertPool::run_split_multi_native` (Qwen4: 640, Gemma 4: 704).
 inline constexpr int kNativeFFMax = 1024;
 

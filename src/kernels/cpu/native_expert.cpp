@@ -13,6 +13,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
+#include "strata/kernels/cpu/exl3_cpu.hpp"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -251,6 +252,49 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
 }
 
 bool native_fmt(int gate_type, int up_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
+    // Native EXL3 trellis experts (self-contained Exl3ExpertHeader + FP16 suh/svh + trellises, raw FP32 activations).
+    const bool exl3_g = strata::kernels::is_exl3_type(gate_type);
+    const bool exl3_u = strata::kernels::is_exl3_type(up_type);
+    const bool exl3_d = strata::kernels::is_exl3_type(d_type);
+    if (exl3_g || exl3_u || exl3_d) {
+        if (!(exl3_g && exl3_u && exl3_d)) {
+            err = "native experts: EXL3 expert cannot mix EXL3 and non-EXL3 projections";
+            return false;
+        }
+        const int bg = strata::kernels::exl3_bpw_x2(gate_type);
+        const int bu = strata::kernels::exl3_bpw_x2(up_type);
+        const int bd = strata::kernels::exl3_bpw_x2(d_type);
+        const size_t total = strata::kernels::exl3_expert_blob_bytes(n_embd, n_ff, bg, bu, bd);
+        if (total == 0) {
+            err = "native experts: invalid EXL3 expert geometry";
+            return false;
+        }
+        const size_t act_bytes = static_cast<size_t>(n_embd) * sizeof(float);
+        const size_t h_bytes = static_cast<size_t>(n_ff) * sizeof(float);
+        if (act_bytes > kNativeActBytes || h_bytes > kNativeHBytes || n_ff > kNativeFFMax) {
+            err = "native experts: EXL3 activation or intermediate width larger than the pool's buffers";
+            return false;
+        }
+        const strata::kernels::Exl3BlobOffsets lay =
+            strata::kernels::exl3_expert_blob_offsets(n_embd, n_ff, bg, bu, bd);
+        f = NativeFmt{};
+        f.gu_type = gate_type;
+        f.up_type = up_type;
+        f.d_type = d_type;
+        f.gu_act = (int) GGML_TYPE_F32;
+        f.up_act = (int) GGML_TYPE_F32;
+        f.d_act = (int) GGML_TYPE_F32;
+        f.n_embd = n_embd;
+        f.n_ff = n_ff;
+        f.up_off = lay.up_off;
+        f.down_off = lay.down_off;
+        f.bytes = lay.total_bytes;
+        f.act_bytes = act_bytes;
+        f.up_act_bytes = act_bytes;
+        f.up_act_off = 0;
+        f.h_bytes = h_bytes;
+        return true;
+    }
     init_once();
     // The trellis types (Gyro, ggml types 144-146) are not in a ggml built from upstream (and an upstream ggml indexes its
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
@@ -418,6 +462,11 @@ void act_dump_record(int layer, int kind, const float* v, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    if (strata::kernels::is_exl3_type(f.gu_type)) {
+        if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
+        std::memcpy(dst, x, static_cast<size_t>(f.n_embd) * sizeof(float));
+        return;
+    }
     if (f.had_gu) {   // Hadamard-folded gate/up: quantize H (s * x), never x itself (hadamard.hpp)
         thread_local std::vector<float> tmp;
         tmp.assign(x, x + f.n_embd);
@@ -437,6 +486,11 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    if (strata::kernels::is_exl3_type(f.d_type)) {
+        if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
+        std::memcpy(dst, h, static_cast<size_t>(f.n_ff) * sizeof(float));
+        return;
+    }
     if (f.had_d) {
         thread_local std::vector<float> tmp;
         tmp.assign(h, h + f.n_ff);
@@ -450,6 +504,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 }
 
 int native_gu_mt_min(int gu_type) {
+    if (strata::kernels::is_exl3_type(gu_type)) return 1;
     // #152: from how many tokens the multi-token kernels run (ggml's vec_dot below that).  The default 2 is the
     // measured-fastest rule, but a token's expert rows then round differently alone than in a group, so greedy output
     // can depend on how many drafts a verify window held.  STRATA_IQ_MT_MIN=1 (opt-in, 0.1.30) uses the multi-token
@@ -480,6 +535,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (strata::kernels::is_exl3_type(f.gu_type)) {
+        exl3_expert_gu_rows(blob, act, nt, static_cast<int>(f.n_embd), static_cast<int>(f.n_ff), ff, r0, r1, f.act);
+        return;
+    }
     if (f.mixed_gu()) {
         // Mixed gate_type != up_type: compute gate and up separately using each type's own single-matrix row
         // dispatcher and activation format (up's activation sits at act[t] + f.up_act_off when vec_dot_types differ),
@@ -799,6 +858,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 template <NativeArithmetic Arithmetic>
 void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (strata::kernels::is_exl3_type(f.d_type)) {
+        exl3_expert_down_rows(blob, hq, nt, static_cast<int>(f.n_embd), static_cast<int>(f.n_ff), out, r0, r1);
+        return;
+    }
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
