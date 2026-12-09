@@ -1343,7 +1343,7 @@ void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
 // A read-ahead worker: takes a predicted (layer, expert), skips it when its pages are cached or it is already
 // staged, and otherwise reads the whole blob into a staging buffer (copy_from_files preads what is not cached).
 void FileExpertSource::io_worker() {
-    strata::platform::name_this_thread("strata-io");
+    strata::platform::name_this_thread("slender-io");
     for (;;) {
         int32_t layer, expert;
         bool ahead = true;   // a prediction (marked for the used / unused count), not a layer's own demand read
@@ -2752,7 +2752,7 @@ void FileExpertSource::KeptReaders::wait() {
 }
 
 void FileExpertSource::KeptReaders::loop(int idx) {
-    strata::platform::name_this_thread("strata-cold-read", idx);
+    strata::platform::name_this_thread("slender-cold", idx);
     static const int base_cpu = [] { const char* v = std::getenv("STRATA_COLD_READER_CPU"); return v != nullptr ? std::atoi(v) : -1; }();
     if (base_cpu >= 0) (void) strata::kernels::cpu::pin_current_thread(base_cpu + idx);
     // STRATA_COLD_READER_CPUS=a,b,c,d: the readers' logical processors one by one, instead of base + idx
@@ -3693,7 +3693,7 @@ void FileExpertSource::direct_ahead_stop() {
 }
 
 void FileExpertSource::direct_ahead_run() {
-    strata::platform::name_this_thread("strata-read-ahead");
+    strata::platform::name_this_thread("slender-ra");
     constexpr size_t kBatch = 16;   // as fill_many's overlapped batches
     std::vector<AheadItem> items;
     std::vector<Fill> todo;
@@ -3878,7 +3878,7 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     src_ = src;
     x_.assign((size_t) (8 * n_embd), 0.f);
     thread_ = std::thread([this] {
-        strata::platform::name_this_thread("strata-lookahead");
+        strata::platform::name_this_thread("slender-la");
         strata::aux_cpus::pin_current_thread();
         run();
     });
@@ -6455,7 +6455,7 @@ bool FileExpertSource::ram_queued(int64_t layer, int64_t expert) const {
 }
 
 void FileExpertSource::ram_worker() {
-    strata::platform::name_this_thread("strata-ram");
+    strata::platform::name_this_thread("slender-ram");
     for (;;) {
         RamJob* job = nullptr;
         {
@@ -9466,7 +9466,7 @@ ForesightSwap::~ForesightSwap() {
 }
 
 void ForesightSwap::fill_loop() {
-    strata::platform::name_this_thread("strata-fill");
+    strata::platform::name_this_thread("slender-fill");
     int cur_dev = -1;
     for (;;) {
         int64_t idx;

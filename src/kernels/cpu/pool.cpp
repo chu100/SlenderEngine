@@ -1174,7 +1174,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
         threads_.emplace_back([this, i, core] {
-            strata::platform::name_this_thread("strata-pool", i);
+            strata::platform::name_this_thread("slender-pool", i);
             strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
 #if defined(_WIN32)
             (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);

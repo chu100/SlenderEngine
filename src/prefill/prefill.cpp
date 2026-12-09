@@ -704,7 +704,7 @@ struct HandWorker {
     std::thread th;
     HandWorker() {
         th = std::thread([this] {
-            strata::platform::name_this_thread("strata-hand");
+            strata::platform::name_this_thread("slender-hand");
             strata::aux_cpus::pin_current_thread();
             for (;;) {
                 std::packaged_task<bool()> job;
@@ -972,7 +972,7 @@ struct Stager {
             threads.emplace_back([this] {
                 // --aux-cpus: the copy threads go to the spare CPUs with the other helpers; STRATA_AUX_STAGER=0 leaves them where
                 // they were created (a small spare set would then hold all of them: it limits the copy rate of a long read)
-                strata::platform::name_this_thread("strata-stage");
+                strata::platform::name_this_thread("slender-stage");
                 static const bool keep = [] { const char* v = std::getenv("STRATA_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
                 if (keep) strata::aux_cpus::note_owned_thread();
                 else strata::aux_cpus::pin_current_thread();
@@ -4783,7 +4783,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         int64_t iss_waits = 0, iss_dedup = 0;
         if (threaded_issue) {
             issuer = std::thread([&] {
-                strata::platform::name_this_thread("strata-issue");
+                strata::platform::name_this_thread("slender-issue");
                 strata::aux_cpus::pin_current_thread();
                 const core::OnDevice od(m.device);
                 if (rs_on) {
@@ -10444,7 +10444,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 lm_iss_ctx.last_waited_rec = -1;
                 const int lm_dedupe_group = (std::min)(lm_stage_n, (std::max)(lm_stage_n / 2, (int) MMQ_GROUP));
                 lm_issuer = std::thread([&, sc_sparse_copied, lm_dedupe_group] {
-                    strata::platform::name_this_thread("strata-lm-issue");
+                    strata::platform::name_this_thread("slender-lm");
                     strata::aux_cpus::pin_current_thread();
                     const core::OnDevice od(m.device);
                     int64_t last_rec = -1;
