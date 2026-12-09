@@ -27,6 +27,7 @@
 // order, so `rope_parity` can hold every variant to a bit-exact float64 transcription of the same spec.
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/core/rope_table_skip.hpp"
 
 #include <cuda_runtime.h>
 
@@ -94,10 +95,11 @@ namespace {
 //
 // A row is head_dim floats (256 here) and there are batch x heads of them, so one thread per row is a
 // handful of threads for a token and removes the ordering question entirely rather than synchronising it.
+template <bool USE_TAB>
 __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict__ out, long long rows,
                                  int head_dim, int n_rot, const float* __restrict__ cos_tab,
                                  const float* __restrict__ sin_tab, const int* __restrict__ pos,
-                                 const int32_t* __restrict__ mtab) {
+                                 const int32_t* __restrict__ mtab, strata::core::RopeSkipDeviceArgs rskip) {
     const long long r = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
     const int half = n_rot / 2;
@@ -106,9 +108,17 @@ __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict_
 
     for (int d = n_rot; d < head_dim; ++d) orow[d] = xr[d];      // the PARTIAL rotation's untouched tail
     for (int i = 0; i < half; ++i) {
-        const size_t toff = (size_t) mrope_pos(mtab, pos[r], i) * half;   // the image path's per-pair position
+        const int p = mrope_pos(mtab, pos[r], i);   // the image path's per-pair position
+        float c, s;
+        if constexpr (USE_TAB) {
+            const size_t toff = (size_t) p * half;
+            c = cos_tab[toff + i];
+            s = sin_tab[toff + i];
+        } else {
+            strata::core::rope_skip_cs(rskip, p, i, n_rot, c, s);
+        }
         // THE PAIRING AND THE SIGNS COME FROM `rope_neox_pair`, shared with the indexer's pooling kernel.
-        rope_neox_pair(xr[i], xr[half + i], cos_tab[toff + i], sin_tab[toff + i], orow[i], orow[half + i]);
+        rope_neox_pair(xr[i], xr[half + i], c, s, orow[i], orow[half + i]);
     }
 }
 
@@ -123,8 +133,14 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
     }
     const int threads = 128;
     const unsigned grid = (unsigned) ((rows + threads - 1) / threads);
-    rope_neox_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, out, rows, head_dim, n_rot, cos_tab,
-                                                                 sin_tab, pos, mrope_table());
+    const strata::core::RopeSkipDeviceArgs rskip = strata::core::make_rope_skip_device_args(n_rot, rope_scaling());
+    if (cos_tab != nullptr && sin_tab != nullptr) {
+        rope_neox_kernel<true><<<grid, threads, 0, (cudaStream_t) stream>>>(x, out, rows, head_dim, n_rot, cos_tab,
+                                                                            sin_tab, pos, mrope_table(), rskip);
+    } else {
+        rope_neox_kernel<false><<<grid, threads, 0, (cudaStream_t) stream>>>(x, out, rows, head_dim, n_rot, cos_tab,
+                                                                             sin_tab, pos, mrope_table(), rskip);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "rope_neox_apply launch: %s\n", cudaGetErrorString(e));

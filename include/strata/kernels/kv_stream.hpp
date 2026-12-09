@@ -98,6 +98,22 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream, bool mtp_share);
 
+inline constexpr int kKvResolveMaxGroups = 8;
+/// Batched resolve of up to `kKvResolveMaxGroups` distinct streamed slots in one resolve + one copy launch.
+/// Every group MUST target a physically distinct KvStreamMap so CTAs never race on one map.
+struct KvResolveGroups {
+    KvStreamMap map[kKvResolveMaxGroups];
+    QsaAttnPools slots[kKvResolveMaxGroups];
+    KvHostPools host[kKvResolveMaxGroups];
+    int fmt[kKvResolveMaxGroups] = {};
+    int first[kKvResolveMaxGroups] = {};
+    int ntok[kKvResolveMaxGroups] = {};
+    bool mtp_share[kKvResolveMaxGroups] = {};
+    int ng = 0;
+};
+void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
+                              const QsaShapes& s, void* stream);
+
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);
 

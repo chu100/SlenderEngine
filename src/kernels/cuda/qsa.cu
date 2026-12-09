@@ -47,6 +47,7 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/core/rope_table_skip.hpp"
 
 #include <cuda_runtime.h>
 
@@ -152,12 +153,14 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
 /// `pos`, which forced `pos` to be a host scalar, which meant a captured graph would replay the first token's
 /// position forever.  Doing it here reads the position from `pos_dev` like every other kernel, so the grid and
 /// the arguments are the same for every token and the graph replays correctly.
+template <bool USE_TAB>
 __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                                           int pos_base, const float* __restrict__ w_k_norm, float eps,
                                           float* __restrict__ tail, float* __restrict__ dead,
                                           float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                                           int idx_dim, int r, int n_rot, const float* __restrict__ cos_tab,
-                                          const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab) {
+                                          const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab,
+                                          strata::core::RopeSkipDeviceArgs rskip) {
     extern __shared__ double s_mean[];   // idx_dim doubles
     const int d = threadIdx.x;
     const int pos = (int) __ldg(pos_dev);
@@ -194,7 +197,10 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
         // correction exactly like every other pooled row and like the native kernel's spare (the unrotated
         // dims pass through, as in the rotation of the completed blocks below).  Skipping the rotation here,
         // as this kernel once did, left `dead` and `pooled[0]` the only unscaled keys of a scaled cache.
-        if (d < n_rot) y *= cos_tab[d % (n_rot / 2)];
+        if (d < n_rot) {
+            if constexpr (USE_TAB) y *= cos_tab[d % (n_rot / 2)];
+            else y *= (float) rskip.mscale;
+        }
         dead[d] = y;
         pooled[d] = y;
     }
@@ -235,10 +241,18 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     const int half = n_rot / 2;
     if (d < half) {
         float* row = pooled + (size_t) b * idx_dim;
-        const size_t toff = (size_t) mrope_pos(mtab, pos_base + b * r, d) * half;
+        const int rp = mrope_pos(mtab, pos_base + b * r, d);
+        float c, s;
+        if constexpr (USE_TAB) {
+            const size_t toff = (size_t) rp * half;
+            c = cos_tab[toff + d];
+            s = sin_tab[toff + d];
+        } else {
+            strata::core::rope_skip_cs(rskip, rp, d, n_rot, c, s);
+        }
         // THE SAME `rope_neox_pair` THE STANDALONE ROPE KERNEL USES.  A second transcription of the pairing is
         // what this project keeps finding written down wrong.
-        rope_neox_pair(row[d], row[half + d], cos_tab[toff + d], sin_tab[toff + d], row[d], row[half + d]);
+        rope_neox_pair(row[d], row[half + d], c, s, row[d], row[half + d]);
     }
 }
 
@@ -731,9 +745,16 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     // **ONE LAUNCH, NO HOST BRANCH ON THE POSITION.**  The completion rotation is inside the kernel now.  The
     // arguments here are identical for every token, which is the property a CUDA graph needs: this function can
     // be captured and replayed, and the position arrives through `pos_dev` like every other kernel's data.
-    indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(
-        raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
-        (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
+    const strata::core::RopeSkipDeviceArgs rskip = strata::core::make_rope_skip_device_args((int) s.n_rot, rope_scaling());
+    if (cos_tab != nullptr && sin_tab != nullptr) {
+        indexer_key_append_kernel<true><<<1, threads, smem, (cudaStream_t) stream>>>(
+            raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
+            (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table(), rskip);
+    } else {
+        indexer_key_append_kernel<false><<<1, threads, smem, (cudaStream_t) stream>>>(
+            raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
+            (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table(), rskip);
+    }
     check_launch("indexer_key_append");
     if (stream == nullptr) check_sync("indexer_key_append");
 }

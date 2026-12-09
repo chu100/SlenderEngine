@@ -268,9 +268,10 @@ struct QsaState {
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
     int32_t* idx_block_pos = nullptr;
 
-    float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
+    float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64 (null when rope_skipped)
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
     bool rope_on_host = false;       ///< true when cos_tab/sin_tab sit in UVA-mapped pinned host memory (-64 MiB VRAM at 262K)
+    bool rope_skipped = false;       ///< true when cos_tab/sin_tab allocation was skipped (SLENDER_ROPE_TABLE_SKIP)
     float* sin_tab = nullptr;
 
     /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
@@ -338,11 +339,20 @@ uint64_t qsa_kv_host_reserved_bytes();
 /// Ensure lazy/chunked streamed host KV buffers are committed and pinned up to at least `need_cells` tokens.
 /// O(1) fast-path when already covered; no-op when lazy host KV is inactive.
 bool qsa_kv_host_ensure(int64_t need_cells);
+/// Shrink lazy/chunked streamed host KV back down to `keep_cells` (clamped to the initial 16K-token baseline chunk)
+/// by unregistering tail slices and atomically replacing them with fresh MAP_FIXED anonymous pages on Linux
+/// (or MEM_DECOMMIT on Windows) so fixed CUDA/HIP graph addresses remain valid while freeing pinned RAM/KFD mappings.
+/// Must be called when no GPU work is accessing tail slices; returns bytes released.
+uint64_t qsa_kv_host_shrink(int64_t keep_cells);
+uint64_t qsa_kv_host_shrink_state(const QsaState& st, int64_t keep_cells);
 /// Store QSA `idx_pooled` in FP16 (2 B/elem instead of 4 B/elem, saving 160 MiB VRAM at 262K).
 void qsa_set_idx_fp16(bool enabled);
 bool qsa_idx_fp16();
 /// Control whether QSA RoPE cos/sin tables may be placed in UVA-mapped pinned host memory (low-VRAM <= 6 GiB cards).
 void qsa_set_rope_on_host(bool enabled);
+/// Control whether QSA RoPE cos/sin table allocation is skipped (0-ULP exact under native RoPE/indexer; saves 64-256 MiB).
+void qsa_set_rope_table_skip(bool enabled);
+bool qsa_rope_table_skip();
 /// Queue 6 Item 6.14: Unified Shared Paged INT8 KV Pool (`kv_mode == 3`, strictly `--kv int8` floor).
 /// Set before `qsa_state_bytes` / `qsa_state_init` to omit per-session contiguous KV arrays and bind to `pool`.
 /// Pass nullptr to restore standard per-session KV allocation (`kv_mode` 0/1/2).

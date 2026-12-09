@@ -1,6 +1,7 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#include "strata/core/rope_table_skip.hpp"
 #include "strata/platform/slender_env.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -596,26 +597,35 @@ struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>   
 namespace {
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
-uint64_t g_kv_host_bytes = 0;
+std::atomic<uint64_t> g_kv_host_bytes{0};
 bool g_idx_fp16 = false;
 int g_rope_on_host_override = -1;   // -1 = auto (<= 6 GiB VRAM, or <= 12.5 GiB at >= 131072 cells), 0 = VRAM, 1 = host-offload when >= 64K
+int g_rope_table_skip_override = -1; // -1 = auto (resolve_rope_table_skip), 0 = allocate table, 1 = skip table
 // Queue 6 Item 6.14: Unified Shared Paged INT8 KV Pool (kv_mode == 3, strictly --kv int8 floor).
 SharedKvPool* g_shared_kv_pool = nullptr;
 
 // Lazy/chunked host KV allocation: reserves contiguous UVA virtual address space for all `pages`
-// of each K/V array (64 KiB aligned), and commits + pins (`cudaHostRegister`) in 16K-token chunks
-// on demand as `pos` advances so `--max-context 262144` does not pin 2.58 GiB upfront.
+// of each K/V array (64 KiB aligned), commits + pins (`cudaHostRegister`) in 16K-token chunks
+// on demand as `pos` advances, and shrinks tail chunks via unregister + MAP_FIXED (Linux/ROCm KFD)
+// or MEM_DECOMMIT (Windows) when conversations reset so `--max-context 262144` does not hold 2.58 GiB pinned.
 struct LazyHostKv {
     uint8_t* base = nullptr;
     uint64_t total_reserved = 0;
     int64_t total_pages = 0;
+    int64_t init_pages = 0;
     int64_t committed_pages = 0;
     int64_t page_size = 4;
+    struct Slice {
+        uint64_t off = 0;       // byte offset relative to `base`
+        uint64_t rel_start = 0; // byte offset relative to `base + arr.off`
+        uint64_t rel_end = 0;   // byte offset relative to `base + arr.off`
+        int64_t end_pages = 0;  // page coverage at the time this slice was registered
+    };
     struct Arr {
         uint64_t off = 0;
         uint64_t per_page = 0;
         uint64_t reg_end = 0;   // byte offset relative to `base + off` already committed & registered
-        std::vector<uint64_t> reg_offs;   // byte offsets relative to `base` of each registered slice
+        std::vector<Slice> slices;
     };
     std::vector<Arr> arrs;
 };
@@ -624,21 +634,33 @@ std::vector<std::unique_ptr<LazyHostKv>> g_lazy_host_kv;
 std::atomic<int64_t> g_lazy_host_min_cells{(std::numeric_limits<int64_t>::max)()};
 
 bool lazy_host_kv_enabled() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
     return false;
 #else
-    if (const char* v = std::getenv("STRATA_LAZY_HOST_KV"); v != nullptr && v[0] == '0') return false;
-    if (const char* l = std::getenv("STRATA_KV_LEND"); l != nullptr && l[0] == '1') return false;
+    if (const char* v = slender::env_get("LAZY_HOST_KV"); v != nullptr && v[0] == '0') return false;
+    if (const char* l = slender::env_get("KV_LEND"); l != nullptr && l[0] == '1') return false;
     return true;
 #endif
 }
 
-bool lazy_host_kv_grow_one(LazyHostKv& lk, int64_t target_pages) {
-    if (target_pages > lk.total_pages) target_pages = lk.total_pages;
-    if (target_pages <= lk.committed_pages) return true;
+bool kv_host_shrink_enabled() {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = slender::env_get("KV_HOST_SHRINK");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
+bool lazy_host_kv_grow_step(LazyHostKv& lk, int64_t step_pages) {
+    if (step_pages > lk.total_pages) step_pages = lk.total_pages;
+    if (step_pages <= lk.committed_pages) return true;
     constexpr uint64_t kPageAlign = 4096ull;
     for (auto& a : lk.arrs) {
-        const uint64_t want_bytes = (uint64_t) target_pages * a.per_page;
+        const uint64_t want_bytes = (uint64_t) step_pages * a.per_page;
         const uint64_t aligned_end = (want_bytes + kPageAlign - 1ull) & ~(kPageAlign - 1ull);
         if (aligned_end <= a.reg_end) continue;
         const uint64_t slice_off = a.off + a.reg_end;
@@ -658,24 +680,83 @@ bool lazy_host_kv_grow_one(LazyHostKv& lk, int64_t target_pages) {
             (void) cudaHostUnregister(ptr);
             return false;
         }
-        a.reg_offs.push_back(slice_off);
+        a.slices.push_back({slice_off, a.reg_end, aligned_end, step_pages});
         a.reg_end = aligned_end;
-        g_kv_host_bytes += (uint64_t) len;
+        g_kv_host_bytes.fetch_add((uint64_t) len, std::memory_order_relaxed);
     }
-    lk.committed_pages = target_pages;
+    lk.committed_pages = step_pages;
     return true;
+}
+
+bool lazy_host_kv_grow_one(LazyHostKv& lk, int64_t target_pages) {
+    if (target_pages > lk.total_pages) target_pages = lk.total_pages;
+    if (target_pages <= lk.committed_pages) return true;
+    constexpr int64_t kChunkCells = 16384;
+    const int64_t chunk_pages = (std::max)(int64_t{1}, kChunkCells / (std::max)(lk.page_size, int64_t{1}));
+    while (lk.committed_pages < target_pages) {
+        const int64_t next_step = (std::min)(target_pages, lk.committed_pages + chunk_pages);
+        if (!lazy_host_kv_grow_step(lk, next_step)) return false;
+    }
+    return true;
+}
+
+uint64_t lazy_host_kv_shrink_one(LazyHostKv& lk, int64_t keep_pages) {
+    if (lk.base == nullptr) return 0;
+    const int64_t floor_pages = (std::max)(keep_pages, lk.init_pages);
+    if (floor_pages >= lk.committed_pages) return 0;
+    constexpr uint64_t kPageAlign = 4096ull;
+    uint64_t freed = 0;
+    int64_t new_committed = lk.committed_pages;
+    for (auto& a : lk.arrs) {
+        const uint64_t keep_bytes = ((uint64_t) floor_pages * a.per_page + kPageAlign - 1ull) & ~(kPageAlign - 1ull);
+        while (!a.slices.empty() && a.slices.back().rel_start >= keep_bytes) {
+            const LazyHostKv::Slice sl = a.slices.back();
+            uint8_t* ptr = lk.base + sl.off;
+            const size_t len = (size_t) (sl.rel_end - sl.rel_start);
+            // Unregister from CUDA / ROCm KFD IOMMU/HMM page tables BEFORE releasing backing pages.
+            (void) cudaHostUnregister(ptr);
+#ifdef _WIN32
+            (void) VirtualFree(ptr, len, MEM_DECOMMIT);
+#else
+            // Atomically replace the VMA in-place at the exact same virtual address with fresh anonymous
+            // MAP_NORESERVE pages: preserves the contiguous VA reservation for captured CUDA/HIP graphs while
+            // clearing physical RSS and any residual KFD/driver VMA flags so later re-growth pins cleanly.
+            void* remapped = mmap(ptr, len, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+            if (remapped == MAP_FAILED) {
+                (void) madvise(ptr, len, MADV_DONTNEED);
+            }
+#endif
+            a.slices.pop_back();
+            a.reg_end = sl.rel_start;
+            uint64_t cur = g_kv_host_bytes.load(std::memory_order_relaxed);
+            while (true) {
+                const uint64_t next = cur >= (uint64_t) len ? (cur - (uint64_t) len) : 0ull;
+                if (g_kv_host_bytes.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+            }
+            freed += (uint64_t) len;
+        }
+        const int64_t cov = a.slices.empty() ? 0 : a.slices.back().end_pages;
+        if (cov < new_committed) new_committed = cov;
+    }
+    (void) cudaGetLastError();
+    lk.committed_pages = new_committed;
+    return freed;
 }
 
 void lazy_host_kv_release_one(LazyHostKv& lk) {
     if (lk.base == nullptr) return;
     for (auto& a : lk.arrs) {
-        for (uint64_t off : a.reg_offs) {
-            (void) cudaHostUnregister(lk.base + off);
+        for (const auto& sl : a.slices) {
+            (void) cudaHostUnregister(lk.base + sl.off);
         }
-        a.reg_offs.clear();
+        a.slices.clear();
         if (a.reg_end > 0) {
-            if (g_kv_host_bytes >= a.reg_end) g_kv_host_bytes -= a.reg_end;
-            else g_kv_host_bytes = 0;
+            uint64_t cur = g_kv_host_bytes.load(std::memory_order_relaxed);
+            while (true) {
+                const uint64_t next = cur >= a.reg_end ? (cur - a.reg_end) : 0ull;
+                if (g_kv_host_bytes.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+            }
             a.reg_end = 0;
         }
     }
@@ -909,7 +990,7 @@ int64_t qsa_kv_resident_min() {
     return v;
 }
 uint64_t qsa_kv_host_bytes() {
-    uint64_t total = g_kv_host_bytes;
+    uint64_t total = g_kv_host_bytes.load(std::memory_order_relaxed);
     if (g_shared_kv_pool != nullptr) total += g_shared_kv_pool->host_overflow_bytes();
     return total;
 }
@@ -943,7 +1024,7 @@ bool qsa_kv_host_ensure(int64_t need_cells) {
             const int64_t target = (std::min)(lk->total_pages, rounded);
             if (!lazy_host_kv_grow_one(*lk, target)) {
                 std::fprintf(stderr, "slenderengine: lazy host KV failed to commit/pin up to %lld tokens (%.2f GiB pinned so far)\n",
-                             (long long) (target * lk->page_size), (double) g_kv_host_bytes / 1073741824.0);
+                             (long long) (target * lk->page_size), (double) g_kv_host_bytes.load(std::memory_order_relaxed) / 1073741824.0);
                 return false;
             }
         }
@@ -970,7 +1051,7 @@ bool qsa_kv_host_ensure_state(const QsaState& st, int64_t need_cells) {
     const int64_t target = (std::min)(lk.total_pages, rounded);
     if (!lazy_host_kv_grow_one(lk, target)) {
         std::fprintf(stderr, "slenderengine: lazy host KV failed to commit/pin up to %lld tokens (%.2f GiB pinned so far)\n",
-                     (long long) (target * lk.page_size), (double) g_kv_host_bytes / 1073741824.0);
+                     (long long) (target * lk.page_size), (double) g_kv_host_bytes.load(std::memory_order_relaxed) / 1073741824.0);
         return false;
     }
     int64_t new_min = (std::numeric_limits<int64_t>::max)();
@@ -983,9 +1064,55 @@ bool qsa_kv_host_ensure_state(const QsaState& st, int64_t need_cells) {
     return true;
 }
 
+uint64_t qsa_kv_host_shrink(int64_t keep_cells) {
+    if (!kv_host_shrink_enabled()) return 0;
+    std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
+    if (g_lazy_host_kv.empty()) return 0;
+    uint64_t total_freed = 0;
+    int64_t new_min = (std::numeric_limits<int64_t>::max)();
+    for (auto& lk : g_lazy_host_kv) {
+        if (lk == nullptr) continue;
+        const int64_t keep_pages = keep_cells > 0 ? ((keep_cells + lk->page_size - 1) / lk->page_size) : 0;
+        total_freed += lazy_host_kv_shrink_one(*lk, keep_pages);
+        const int64_t cov = lk->committed_pages * lk->page_size;
+        if (cov < new_min) new_min = cov;
+    }
+    g_lazy_host_min_cells.store(new_min, std::memory_order_release);
+    return total_freed;
+}
+
+uint64_t qsa_kv_host_shrink_state(const QsaState& st, int64_t keep_cells) {
+    if (st.kv_mode != 1 || st.kv_host_lazy < 0 || !kv_host_shrink_enabled()) return 0;
+    std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
+    const size_t idx = (size_t) st.kv_host_lazy;
+    if (idx >= g_lazy_host_kv.size() || g_lazy_host_kv[idx] == nullptr) return 0;
+    LazyHostKv& lk = *g_lazy_host_kv[idx];
+    const int64_t keep_pages = keep_cells > 0 ? ((keep_cells + lk.page_size - 1) / lk.page_size) : 0;
+    const uint64_t freed = lazy_host_kv_shrink_one(lk, keep_pages);
+    if (freed > 0) {
+        int64_t new_min = (std::numeric_limits<int64_t>::max)();
+        for (const auto& e : g_lazy_host_kv) {
+            if (e == nullptr) continue;
+            const int64_t cov = e->committed_pages * e->page_size;
+            if (cov < new_min) new_min = cov;
+        }
+        g_lazy_host_min_cells.store(new_min, std::memory_order_release);
+    }
+    return freed;
+}
+
 void qsa_set_idx_fp16(bool enabled) { g_idx_fp16 = enabled; }
 bool qsa_idx_fp16() { return g_idx_fp16; }
 void qsa_set_rope_on_host(bool enabled) { g_rope_on_host_override = enabled ? 1 : 0; }
+void qsa_set_rope_table_skip(bool enabled) { g_rope_table_skip_override = enabled ? 1 : 0; }
+bool qsa_rope_table_skip() {
+    if (rope_table_explicitly_requested()) return false;
+    if (const char* v = slender::env_get("ROPE_TABLE_SKIP"); v != nullptr && v[0] != '\0')
+        return std::atoi(v) != 0;
+    if (g_rope_table_skip_override >= 0) return g_rope_table_skip_override != 0;
+    return resolve_rope_table_skip(strata::kernels::native_rope_enabled(),
+                                   strata::kernels::native_qsa_indexer_enabled());
+}
 
 static bool qsa_rope_on_host(int64_t max_cells) {
 #if !defined(STRATA_GPU_METAL)
@@ -1089,7 +1216,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += (uint64_t) s.idx_dim * 4;                                             // dead
     n += (uint64_t) p.pooled_rows * s.idx_dim * (g_idx_fp16 ? 2ull : 4ull);    // pooled
     n += 16;                                                                   // block_pos
-    if (with_rope && !qsa_rope_on_host(max_cells))
+    if (with_rope && !qsa_rope_table_skip() && !qsa_rope_on_host(max_cells))
         n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;                     // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
@@ -1221,10 +1348,16 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                 : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
     st.idx_block_pos = c.take<int32_t>(1);
     st.rope_on_host = false;
+    st.rope_skipped = false;
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
         st.rope_on_host = share_rope->rope_on_host;
+        st.rope_skipped = share_rope->rope_skipped;
+    } else if (qsa_rope_table_skip()) {
+        st.cos_tab = nullptr;
+        st.sin_tab = nullptr;
+        st.rope_skipped = true;
     } else if (qsa_rope_on_host(max_cells)) {
         const size_t rbytes = (size_t) max_cells * (size_t) (s.n_rot / 2) * sizeof(float);
         void* dc = nullptr;
@@ -1293,6 +1426,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             if (rsv != nullptr) {
                 lk->base = (uint8_t*) rsv;
                 const int64_t init_pages = (std::min)(pages, (kLazyInitCells + s.page_size - 1) / s.page_size);
+                lk->init_pages = init_pages;
                 if (lazy_host_kv_grow_one(*lk, init_pages)) {
                     uint8_t* b = lk->base;
                     st.host_h = b;
@@ -1348,10 +1482,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 if (p.mode == 1) std::fprintf(stderr, "slenderengine: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
                                      "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
                                      "or run without --kv-resident\n", (double) bytes / 1073741824.0,
-                                     (double) g_kv_host_bytes / 1073741824.0);
+                                     (double) g_kv_host_bytes.load(std::memory_order_relaxed) / 1073741824.0);
                 return 0;
             }
-            g_kv_host_bytes += bytes;
+            g_kv_host_bytes.fetch_add(bytes, std::memory_order_relaxed);
             st.host_h = h;
             st.host_d = d;
             Cursor hc{d};
@@ -1380,7 +1514,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
     // The process's rope scaling (none by default) is INSIDE the table - the rotation kernels cannot tell.
-    if (share_rope == nullptr) {
+    if (share_rope == nullptr && !st.rope_skipped) {
         if (st.rope_on_host) {
             strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
                                               st.cos_tab, st.sin_tab);
@@ -1455,6 +1589,29 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * (st.idx_fp16 ? 2u : 4u), cs);
+    // Shrink lazy host KV tail chunks past the 16K-token baseline when resetting a conversation (outside graph capture).
+    if (st.kv_mode == 1 && st.kv_host_lazy >= 0 && kv_host_shrink_enabled()) {
+        bool need_shrink = false;
+        {
+            std::lock_guard<std::mutex> lk_guard(g_lazy_host_mu);
+            const size_t idx = (size_t) st.kv_host_lazy;
+            if (idx < g_lazy_host_kv.size() && g_lazy_host_kv[idx] != nullptr) {
+                need_shrink = g_lazy_host_kv[idx]->committed_pages > g_lazy_host_kv[idx]->init_pages;
+            }
+        }
+        if (need_shrink) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            const bool capturing = cudaStreamIsCapturing(cs, &cap_st) == cudaSuccess &&
+                                   cap_st != cudaStreamCaptureStatusNone;
+            if (!capturing) {
+                if (cudaStreamSynchronize(cs) == cudaSuccess) {
+                    (void) qsa_kv_host_shrink_state(st, 0);
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+    }
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

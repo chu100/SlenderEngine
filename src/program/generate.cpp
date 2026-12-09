@@ -54,6 +54,7 @@
 #include "strata/core/coproc_client.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/rope_table_skip.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
 namespace strata::core { void session_set_skip_single_token_scratch(bool skip); }
@@ -5640,17 +5641,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "slenderengine: QSA idx_pooled FP16 ON (-50%% indexer VRAM, -160 MiB at 262K; "
                                  "STRATA_IDX_FP16=0 opts out)\n");
         }
-#if defined(STRATA_USE_HIP)
-        if (rope_on_host && o.max_context >= 16384) {
-            std::fprintf(stderr, "slenderengine: QSA RoPE table on pinned host RAM ON (-64 MiB VRAM at 262K, "
-                                 "0-ULP identical; STRATA_ROPE_ON_HOST=0 opts out)\n");
-        }
-#elif !defined(STRATA_GPU_METAL)
-        if (rope_on_host && o.max_context >= 65536) {
-            std::fprintf(stderr, "slenderengine: QSA RoPE table on pinned host RAM ON (-64 MiB VRAM at 262K, "
-                                 "0-ULP identical; STRATA_ROPE_ON_HOST=0 opts out)\n");
-        }
-#endif
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     const bool no_remote_ec = o.expert_cache_remote[0] <= 0 && o.expert_cache_remote[1] <= 0 &&
@@ -6429,6 +6419,39 @@ int main(int argc, char** argv) {
         }
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
+    }
+    // Wave E2 Batch 2B (SLENDER_ROPE_TABLE_SKIP=auto|1|0): omit the unused 64-256 MiB QSA RoPE cos/sin table
+    // when native RoPE & native QSA indexer are active and STRATA_ROPE_TABLE!=1 (0-ULP exact across CUDA & HIP).
+    {
+        const bool skip_rope_tab = strata::core::resolve_rope_table_skip(o.native_rope, o.native_qsa_indexer);
+        strata::core::qsa_set_rope_table_skip(skip_rope_tab);
+        if (skip_rope_tab) {
+            if (slender::env_verbose() && o.max_context >= 16384) {
+                const double saved_mib = (double) o.max_context * 64.0 * 4.0 / (1024.0 * 1024.0);
+                std::fprintf(stderr, "slenderengine: QSA RoPE table skipped (-%.1f MiB VRAM at %lld ctx, "
+                                     "0-ULP exact; SLENDER_ROPE_TABLE_SKIP=0 restores)\n",
+                             saved_mib, (long long) o.max_context);
+            }
+        } else {
+            const char* rope_env = slender::env_get("ROPE_ON_HOST");
+            const bool rope_forced_on = (rope_env != nullptr && rope_env[0] != '\0' && std::atoi(rope_env) != 0);
+#if defined(STRATA_USE_HIP)
+            if ((rope_forced_on || (init_vram_total > 0 && init_vram_total <= (uint64_t) (10.5 * 1073741824.0))) &&
+                o.max_context >= 16384) {
+                std::fprintf(stderr, "slenderengine: QSA RoPE table on pinned host RAM ON (-64 MiB VRAM at 262K, "
+                                     "0-ULP identical; SLENDER_ROPE_ON_HOST=0 opts out)\n");
+            }
+#elif !defined(STRATA_GPU_METAL)
+            if ((rope_forced_on || low_vram_profile ||
+                 (init_vram_total > 0 && init_vram_total <= (6ull << 30)) ||
+                 (o.max_context >= 131072 && init_vram_total > 0 &&
+                  init_vram_total <= (uint64_t) (12.5 * 1073741824.0))) &&
+                o.max_context >= 65536) {
+                std::fprintf(stderr, "slenderengine: QSA RoPE table on pinned host RAM ON (-64 MiB VRAM at 262K, "
+                                     "0-ULP identical; SLENDER_ROPE_ON_HOST=0 opts out)\n");
+            }
+#endif
+        }
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "slenderengine: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");

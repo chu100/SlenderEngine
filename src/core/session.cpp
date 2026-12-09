@@ -106,7 +106,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             return 0;
         }
         shared_rope = &share_rope_from->qsa_states[share_rope_from->qsa_primary()];
-        if (shared_rope->cos_tab == nullptr || shared_rope->sin_tab == nullptr) return 0;
+        if (!shared_rope->rope_skipped && (shared_rope->cos_tab == nullptr || shared_rope->sin_tab == nullptr)) return 0;
     }
 
     s.max_cells = max_cells;
