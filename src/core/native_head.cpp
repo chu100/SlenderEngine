@@ -5,6 +5,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q80_bitplane_head.hpp"
+#include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -163,6 +164,7 @@ void NativeHead::unload() {
         room_bp_host_ = nullptr;
         room_bp_pinned_ = false;
     }
+    if (vhead_bp_) { strata::kernels::vhead_bitplane_destroy(vhead_bp_); vhead_bp_ = nullptr; }
     if (bp_hi_) cudaFree(bp_hi_);
     if (bp_scratch_) cudaFree(bp_scratch_);
     if (bp_xq_) cudaFree(bp_xq_);
@@ -353,6 +355,54 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 }
             }
         }
+        // Wave E2: 4-bit nibble-packed Q4_K (12) / Q5_K (13) / Q6_K (14) 2-stage exact bit-plane LM head on CUDA sm_80+.
+        // Keeps q80_bitplane_head above intact for Q8_0 (8), and keeps weights_ intact as standard GGUF blocks.
+        {
+            const char* vh_env = std::getenv("STRATA_VHEAD_BITPLANE");
+            const bool vh_explicit = (vh_env != nullptr && vh_env[0] != '\0');
+            if ((type_ == 12 || type_ == 13 || type_ == 14) && host_ == nullptr &&
+                !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) &&
+                strata::kernels::vhead_bitplane_enabled() && n_in_ >= 256 && (n_in_ & 255) == 0) {
+                const size_t vh_b = strata::kernels::vhead_bitplane_estimate_bytes(type_, n_in_, n_out_);
+                const int max_cols = (std::max)(strata::kernels::kQ80BpMaxCols, strata::kernels::kVheadBpMaxT);
+                const size_t xq_b = strata::kernels::native_q8_1_bytes(n_in_, max_cols);
+                const uint64_t need = (uint64_t) vh_b + (uint64_t) xq_b;
+                size_t free_b = 0, total_b = 0;
+                const bool have_free = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+                const bool vram_ok = vh_explicit ? ((uint64_t) free_b > need + ((uint64_t) 512 << 20))
+                                                 : ((uint64_t) total_b >= ((uint64_t) 22 << 30) &&
+                                                    (uint64_t) free_b > need + ((uint64_t) 1024 << 20));
+                if (have_free && vh_b > 0 && vram_ok) {
+                    void* xq = nullptr;
+                    if (cudaMalloc(&xq, xq_b) == cudaSuccess) {
+                        auto* vh = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
+                        if (vh != nullptr) {
+                            vhead_bp_ = vh;
+                            bp_xq_ = xq;
+                            bp_vram_bytes_ = (uint64_t) strata::kernels::vhead_bitplane_bytes(vh) + (uint64_t) xq_b;
+                            const char* tname = type_ == 12 ? "Q4_K" : type_ == 13 ? "Q5_K" : "Q6_K";
+                            std::fprintf(stderr,
+                                         "slenderengine: native head: 4-bit exact bit-plane LM head ready "
+                                         "(%s, N=%d, V=%d, +%.1f MiB VRAM; STRATA_VHEAD_BITPLANE=0 disables)\n",
+                                         tname, n_in_, n_out_, (double) bp_vram_bytes_ / 1048576.0);
+                        } else {
+                            (void) cudaGetLastError();
+                            cudaFree(xq);
+                        }
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                    if (vh_env != nullptr && vh_env[0] == '1') {
+                        std::fprintf(stderr,
+                                     "slenderengine: native head: STRATA_VHEAD_BITPLANE=1 skipped "
+                                     "(%.0f MiB free, needs %.0f MiB + 512 MiB headroom)\n",
+                                     have_free ? (double) free_b / 1048576.0 : 0.0, (double) need / 1048576.0);
+                    }
+                }
+            }
+        }
 #endif
         return true;
     } catch (const std::exception& error) {
@@ -364,6 +414,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 bool NativeHead::to_host(std::string& err) {
     if (weights_ == nullptr || host_ != nullptr || bp_inplace_ || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked in place: those stay in VRAM)
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
+    if (vhead_bp_) { strata::kernels::vhead_bitplane_destroy(vhead_bp_); vhead_bp_ = nullptr; }
     if (bp_hi_) { cudaFree(bp_hi_); bp_hi_ = nullptr; }
     if (bp_scratch_) { cudaFree(bp_scratch_); bp_scratch_ = nullptr; }
     if (bp_xq_) { cudaFree(bp_xq_); bp_xq_ = nullptr; }
@@ -617,7 +668,10 @@ bool NativeHead::run_argmax_bitplane(const float* mixed, int ncols, int32_t* out
         err = "native head bitplane: called while head is lent to a prompt (STRATA_DF2_ROOM_HEAD)";
         return false;
     }
-    if (!strata::kernels::q80_bp_supported(n_in_, ncols)) {
+    const bool ok_shape = (vhead_bp_ != nullptr)
+                              ? (n_in_ >= 256 && (n_in_ & 255) == 0 && ncols >= 1 && ncols <= strata::kernels::kVheadBpMaxT)
+                              : strata::kernels::q80_bp_supported(n_in_, ncols);
+    if (!ok_shape) {
         err = "native head bitplane: unsupported ncols or n_in";
         return false;
     }
@@ -639,6 +693,18 @@ bool NativeHead::run_argmax_bitplane_q8_1(const void* x_q8_1, int ncols, int32_t
     if (room_lent_) {
         err = "native head bitplane: called while head is lent to a prompt (STRATA_DF2_ROOM_HEAD)";
         return false;
+    }
+    if (vhead_bp_ != nullptr) {
+        if (n_in_ < 256 || (n_in_ & 255) != 0 || ncols < 1 || ncols > strata::kernels::kVheadBpMaxT) {
+            err = "native head bitplane: unsupported ncols or n_in";
+            return false;
+        }
+        if (!strata::kernels::vhead_bitplane_argmax(vhead_bp_, x_q8_1, ncols, out_ids, stream,
+                                                    nullptr, 0, out_logits)) {
+            err = "native head bitplane launch: vhead_bitplane_argmax failed";
+            return false;
+        }
+        return true;
     }
     if (!strata::kernels::q80_bp_supported(n_in_, ncols)) {
         err = "native head bitplane: unsupported ncols or n_in";

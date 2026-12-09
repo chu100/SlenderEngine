@@ -491,7 +491,11 @@ inline float iq4xs_hsum8(__m256 x) {
             case 1: row_dot<1>(row, nb, y, res); break;                                                                  \
             case 2: row_dot<2>(row, nb, y, res); break;                                                                  \
             case 3: row_dot<3>(row, nb, y, res); break;                                                                  \
-            default: row_dot<4>(row, nb, y, res); break;                                                                 \
+            case 4: row_dot<4>(row, nb, y, res); break;                                                                  \
+            case 5: row_dot<5>(row, nb, y, res); break;                                                                  \
+            case 6: row_dot<6>(row, nb, y, res); break;                                                                  \
+            case 7: row_dot<7>(row, nb, y, res); break;                                                                  \
+            default: row_dot<8>(row, nb, y, res); break;                                                                 \
         }                                                                                                                \
     }                                                                                                                    \
                                                                                                                          \
@@ -503,14 +507,18 @@ inline float iq4xs_hsum8(__m256 x) {
             case 2: gu_rows_k<2>(blob, gu_row, up_off, nb, act, ff, r0, r1); return;                                     \
             case 3: gu_rows_k<3>(blob, gu_row, up_off, nb, act, ff, r0, r1); return;                                     \
             case 4: gu_rows_k<4>(blob, gu_row, up_off, nb, act, ff, r0, r1); return;                                     \
+            case 5: gu_rows_k<5>(blob, gu_row, up_off, nb, act, ff, r0, r1); return;                                     \
+            case 6: gu_rows_k<6>(blob, gu_row, up_off, nb, act, ff, r0, r1); return;                                     \
+            case 7: gu_rows_k<7>(blob, gu_row, up_off, nb, act, ff, r0, r1); return;                                     \
+            case 8: gu_rows_k<8>(blob, gu_row, up_off, nb, act, ff, r0, r1); return;                                     \
             default: break;                                                                                              \
         }                                                                                                                \
         for (int r = r0; r < r1; ++r) {                                                                                  \
-            for (int t0 = 0; t0 < nt; t0 += 4) {                                                                         \
-                const int k = nt - t0 < 4 ? nt - t0 : 4;                                                                 \
-                const block_q8_K* y[4];                                                                                  \
+            for (int t0 = 0; t0 < nt; t0 += 8) {                                                                         \
+                const int k = nt - t0 < 8 ? nt - t0 : 8;                                                                 \
+                const block_q8_K* y[8];                                                                                  \
                 for (int t = 0; t < k; ++t) y[t] = (const block_q8_K*) act[t0 + t];                                      \
-                float g[4], u[4];                                                                                        \
+                float g[8], u[8];                                                                                        \
                 row_dot_tile(blob + (size_t) r * gu_row, nb, y, k, g);                                                   \
                 row_dot_tile(blob + up_off + (size_t) r * gu_row, nb, y, k, u);                                          \
                 for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];                     \
@@ -526,14 +534,18 @@ inline float iq4xs_hsum8(__m256 x) {
             case 2: dot_rows_k<2>(w, row_bytes, nb, act, out, r0, r1); return;                                           \
             case 3: dot_rows_k<3>(w, row_bytes, nb, act, out, r0, r1); return;                                           \
             case 4: dot_rows_k<4>(w, row_bytes, nb, act, out, r0, r1); return;                                           \
+            case 5: dot_rows_k<5>(w, row_bytes, nb, act, out, r0, r1); return;                                           \
+            case 6: dot_rows_k<6>(w, row_bytes, nb, act, out, r0, r1); return;                                           \
+            case 7: dot_rows_k<7>(w, row_bytes, nb, act, out, r0, r1); return;                                           \
+            case 8: dot_rows_k<8>(w, row_bytes, nb, act, out, r0, r1); return;                                           \
             default: break;                                                                                              \
         }                                                                                                                \
         for (int r = r0; r < r1; ++r) {                                                                                  \
-            for (int t0 = 0; t0 < nt; t0 += 4) {                                                                         \
-                const int k = nt - t0 < 4 ? nt - t0 : 4;                                                                 \
-                const block_q8_K* y[4];                                                                                  \
+            for (int t0 = 0; t0 < nt; t0 += 8) {                                                                         \
+                const int k = nt - t0 < 8 ? nt - t0 : 8;                                                                 \
+                const block_q8_K* y[8];                                                                                  \
                 for (int t = 0; t < k; ++t) y[t] = (const block_q8_K*) act[t0 + t];                                      \
-                float s[4];                                                                                              \
+                float s[8];                                                                                              \
                 row_dot_tile(w + (size_t) r * row_bytes, nb, y, k, s);                                                   \
                 for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];                                                       \
             }                                                                                                            \

@@ -613,6 +613,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/vhead_bitplane.cu)
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/hip/moe_decode_kq_hip.hip
@@ -788,6 +791,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/native_qsa_indexer.cu
       src/kernels/cuda/native_qsa_score.cu
       src/kernels/cuda/q80_bitplane_head.cu
+      src/kernels/cuda/vhead_bitplane.cu
       src/kernels/cuda/q80_screen.cu
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   elseif(STRATA_ENABLE_HIP)

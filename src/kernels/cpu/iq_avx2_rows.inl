@@ -165,7 +165,7 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
         __m128i st = _mm_set1_epi64x((long long) u64(blk + 66));
         st = _mm_unpacklo_epi8(_mm_and_si128(st, m4), _mm_and_si128(_mm_srli_epi16(st, 4), m4));
         const __m128i scales = _mm_add_epi8(_mm_slli_epi16(st, 1), m1);
-        constexpr int CH = GGML ? 4 : 2;   // (EX: four independent integer chains a token)
+        constexpr int CH = NT <= 2 ? (GGML ? 4 : 2) : 1;   // (EX: four independent integer chains for NT<=2; 1 at NT>=3 avoids spills, exact same mod-2^32 int32 sum)
         __m256i acc[NT][CH];
         for (int t = 0; t < NT; ++t)
             for (int c = 0; c < CH; ++c) acc[t][c] = _mm256_setzero_si256();
@@ -191,19 +191,26 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
                 const __m256i sc = _mm256_cvtepi8_epi16(
                     _mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc_shuffle + H)));
                 const int off = 128 * jj + 32 * h;
+                const int slot = CH == 1 ? 0 : (h % CH);
                 for (int t = 0; t < NT; ++t) {
                     const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
                     const __m256i ys = _mm256_sign_epi8(yv, sgn);
-                    acc[t][h % CH] = madd_add(acc[t][h % CH], _mm256_maddubs_epi16(g, ys), sc);
+                    acc[t][slot] = madd_add(acc[t][slot], _mm256_maddubs_epi16(g, ys), sc);
                 }
             }
         }
         for (int t = 0; t < NT; ++t) {
             const float d = h2f(u16(blk)) * (GGML ? y[t][i].d : 0.125f);
             const float scale = GGML ? d : d * y[t][i].d;
-            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(scale),
-                _mm256_cvtepi32_ps(CH == 4 ? _mm256_add_epi32(_mm256_add_epi32(acc[t][0], acc[t][1]), _mm256_add_epi32(acc[t][2], acc[t][3]))
-                                                       : _mm256_add_epi32(acc[t][0], acc[t][1])), accf[t]);
+            __m256i sum;
+            if constexpr (CH == 4) {
+                sum = _mm256_add_epi32(_mm256_add_epi32(acc[t][0], acc[t][1]), _mm256_add_epi32(acc[t][2], acc[t][3]));
+            } else if constexpr (CH == 2) {
+                sum = _mm256_add_epi32(acc[t][0], acc[t][1]);
+            } else {
+                sum = acc[t][0];
+            }
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(scale), _mm256_cvtepi32_ps(sum), accf[t]);
         }
     }
     for (int t = 0; t < NT; ++t) res[t] = GGML ? 0.125f * ggml_hsum8(accf[t]) : hsum8(accf[t]);
@@ -565,18 +572,18 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
             return;
         }
     }
-    switch (nt) {
-        case 1: dot_rows<TY, 1, EX>(w, row_bytes, n, act, out, r0, r1); break;
-        case 2: dot_rows<TY, 2, EX>(w, row_bytes, n, act, out, r0, r1); break;
-        case 3: dot_rows<TY, 3, EX>(w, row_bytes, n, act, out, r0, r1); break;
-        case 4: dot_rows<TY, 4, EX>(w, row_bytes, n, act, out, r0, r1); break;
-        case 5: if constexpr (EX) { dot_rows<TY, 5, EX>(w, row_bytes, n, act, out, r0, r1); break; }   // (the DeepSeek lane's verify
-        [[fallthrough]];                                                                              //  rounds: one decode of 5 or 6)
-        case 6: if constexpr (EX) { dot_rows<TY, 6, EX>(w, row_bytes, n, act, out, r0, r1); break; }
-        [[fallthrough]];
-        default: for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int k = nt - t0 < 4 ? nt - t0 : 4;
-            dot_rows_nt<TY, EX>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
+    // Eight tokens per tile decode each weight block once for T=5..8 instead of twice (0-ULP bit-exact).
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
+        switch (k) {
+            case 1: dot_rows<TY, 1, EX>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 2: dot_rows<TY, 2, EX>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 3: dot_rows<TY, 3, EX>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 4: dot_rows<TY, 4, EX>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 5: dot_rows<TY, 5, EX>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 6: dot_rows<TY, 6, EX>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 7: dot_rows<TY, 7, EX>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            default: dot_rows<TY, 8, EX>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
         }
     }
 }
@@ -654,7 +661,11 @@ STRATA_ROWS_FN inline void iq4nl_row_tile(const uint8_t* row, int nb, size_t row
         case 1: iq4nl_row_dot<1>(row, nb, row_bytes, y, res); break;
         case 2: iq4nl_row_dot<2>(row, nb, row_bytes, y, res); break;
         case 3: iq4nl_row_dot<3>(row, nb, row_bytes, y, res); break;
-        default: iq4nl_row_dot<4>(row, nb, row_bytes, y, res); break;
+        case 4: iq4nl_row_dot<4>(row, nb, row_bytes, y, res); break;
+        case 5: iq4nl_row_dot<5>(row, nb, row_bytes, y, res); break;
+        case 6: iq4nl_row_dot<6>(row, nb, row_bytes, y, res); break;
+        case 7: iq4nl_row_dot<7>(row, nb, row_bytes, y, res); break;
+        default: iq4nl_row_dot<8>(row, nb, row_bytes, y, res); break;
     }
 }
 
@@ -665,11 +676,11 @@ STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const vo
     if (pf_on && r0 + 1 < r1) prefetch_row_lines(w + (size_t) (r0 + 1) * row_bytes, row_bytes);
     for (int r = r0; r < r1; ++r) {
         if (pf_on && r + 2 < r1) prefetch_row_lines(w + (size_t) (r + 2) * row_bytes, row_bytes);
-        for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int k = nt - t0 < 4 ? nt - t0 : 4;
-            const block_q8_0* y[4];
+        for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
+            const block_q8_0* y[8];
             for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
-            float s[4];
+            float s[8];
             iq4nl_row_tile(w + (size_t) r * row_bytes, nb, row_bytes, y, k, s);
             for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];
         }
@@ -689,11 +700,11 @@ STRATA_ROWS_FN void iq4nl_gu_nt(const uint8_t* blob, size_t gu_row, size_t up_of
             prefetch_row_lines(blob + (size_t) (r + 2) * gu_row, gu_row);
             prefetch_row_lines(blob + up_off + (size_t) (r + 2) * gu_row, gu_row);
         }
-        for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int k = nt - t0 < 4 ? nt - t0 : 4;
-            const block_q8_0* y[4];
+        for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
+            const block_q8_0* y[8];
             for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) act[t0 + t];
-            float g[4], u[4];
+            float g[8], u[8];
             iq4nl_row_tile(blob + (size_t) r * gu_row, nb, gu_row, y, k, g);
             iq4nl_row_tile(blob + up_off + (size_t) r * gu_row, nb, gu_row, y, k, u);
             for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];

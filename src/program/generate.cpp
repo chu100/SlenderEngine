@@ -4854,11 +4854,11 @@ int main(int argc, char** argv) {
             o.prefill_given = true;
             const std::string v = next("--prefill");
             o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
-            // #282: auto:N (N = 16384 or 32768) or STRATA_PREFILL_AUTO_MAX lets auto take chunks above 8192
+            // #282: auto:N (N = 16384, 32768, or 65280) or STRATA_PREFILL_AUTO_MAX lets auto take chunks above 8192
             const char* env_max = std::getenv("STRATA_PREFILL_AUTO_MAX");
             const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5)
                                      : (o.prefill_auto && env_max != nullptr ? std::atoll(env_max) : 8192);
-            o.prefill_auto_max = want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
+            o.prefill_auto_max = want_max >= 65280 ? 65280 : want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
             o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
             {   // #1630: Windows HIP, RX 7900 XTX: a first long prompt at 8192-token chunks charged ~70 GB of commit and
                 // killed the engine; 7500 and below were flat.  A bare auto stops at 6144; a chunk the user names stays.
@@ -5251,7 +5251,7 @@ int main(int argc, char** argv) {
             o.prefill_auto_picked = true;
             const char* env_max = std::getenv("STRATA_PREFILL_AUTO_MAX");
             const long long want_max = env_max != nullptr ? std::atoll(env_max) : 8192;
-            o.prefill_auto_max = want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
+            o.prefill_auto_max = want_max >= 65280 ? 65280 : want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
             o.prefill_chunk = o.prefill_auto_max;
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
             constexpr bool win_hip = true;
@@ -13156,7 +13156,30 @@ int main(int argc, char** argv) {
     // context, but a bare `auto` always reaches 8192.  32768 and 16384 stay opt-in (#282): a 32K prompt with
     // IQ2_XS (RTX 5090, 64K context) read at 5,624 tok/s in 8192-token chunks and 6,465 in one 32768 chunk (40K
     // -> 18K experts streamed; an NVFP4 pack at 262K: 3,535 -> 5,201).
-    int64_t auto_ceiling = std::min<int64_t>(o.prefill_auto_max, o.max_context);
+    int64_t auto_ceiling = (std::min<int64_t>)(o.prefill_auto_max, o.max_context);
+    // Streaming-aware 65280 (<= kMaxChunk) auto chunk cap: when experts stream from RAM on a single card, every chunk
+    // re-streams the RAM-resident experts, so lifting the auto ceiling from 32768 to 65280 (for blobs > 1.5 MiB) cuts
+    // RAM expert streaming passes in half on 64K-128K prompts (the #2090 RAM guard and VRAM loan fit scan still cap
+    // back down cleanly whenever RAM or VRAM is tighter). Packs whose experts all sit in VRAM keep <= 32768.
+    if (o.prefill_auto_bare && o.prefill_auto_cap == 0 && !multi_gpu && !peer.valid() && o.prefill_gfx12_16k &&
+        !strata::qwen_defaults_026()) {
+        const char* chunk_env = std::getenv(std::strcmp(o.prefill_raise_who, "NVIDIA") == 0 ? "STRATA_NV_CHUNK"
+                                                                                            : "STRATA_GFX12_CHUNK");
+        const auto& lay_cap = strata::kernels::cpu::expert_layout();
+        const uint64_t cached_cap = (uint64_t) (std::max)(int64_t{0}, (int64_t) xcache.bytes());
+        const bool experts_stream_ram = (srcp != nullptr) && (lay_cap.total > cached_cap);
+        if (chunk_env == nullptr && experts_stream_ram && lay_cap.max_blob > (3u << 19) && o.max_context > 32768) {
+            constexpr int64_t kStreamAutoMax = 65280;
+            o.prefill_auto_max = kStreamAutoMax;
+            o.prefill_chunk = kStreamAutoMax;
+            auto_ceiling = (std::min<int64_t>)(kStreamAutoMax, o.max_context);
+            std::fprintf(stderr,
+                         "slenderengine: %s: experts stream from RAM (%llu MiB cached / %llu MiB total): "
+                         "--prefill auto ceiling lifted to %lld tokens\n",
+                         o.prefill_raise_who, (unsigned long long) (cached_cap >> 20),
+                         (unsigned long long) (lay_cap.total >> 20), (long long) auto_ceiling);
+        }
+    }
     // 0.1.44: a layer split reads a prompt as a pipeline of chunks (the later card reads chunk c while the first reads c+1), so a
     // 32K prompt in two 16384 chunks fills and drains the pipe for most of its time.  8192 chunks, same tokens: 2x R9700
     // pp32k +14%, 4x +19%, pp64k +4% / +16%.  STRATA_SPLIT_CHUNK16K=1 keeps the gfx12 16384 ceiling on a split.
@@ -13194,7 +13217,7 @@ int main(int argc, char** argv) {
             pin_mib = raw_pin >> 20;
         }
         if (avail_mib > 0 && avail_mib < pin_mib + extra_mib + 6144 && !(force16 != nullptr && std::strcmp(force16, "1") == 0)) {
-            const int64_t next = strata::core::gfx12_chunk_step_down(cand);
+            const int64_t next = cand > 32768 ? int64_t{32768} : strata::core::gfx12_chunk_step_down(cand);
             auto_ceiling = std::min<int64_t>(auto_ceiling, next);
             o.prefill_auto_max = std::min<int64_t>(o.prefill_auto_max, next);
             o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, next);
@@ -13230,7 +13253,7 @@ int main(int argc, char** argv) {
         // 0.1.39's list with its ring (also the size up to which a prompt keeps that ring under #583)
         auto old_rule = [&]() -> int64_t {
             strata::prefill::Prefill::set_ring_budget(0, 0);
-            static constexpr int64_t kAutoChunks[] = {32768, 16384, 8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
+            static constexpr int64_t kAutoChunks[] = {65280, 32768, 16384, 8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
             for (const int64_t c : kAutoChunks) {
                 if (c > auto_ceiling && c > 256) continue;
                 if (o.prefill_auto_cap > 0 && c > o.prefill_auto_cap) continue;   // #1630
@@ -15038,7 +15061,7 @@ int main(int argc, char** argv) {
             // 0.1.39's list with its ring: the chunk it would pick, and the size up to which a prompt keeps that ring
             auto old_pick = [&](const PfPart* only) -> int64_t {
                 strata::prefill::Prefill::set_ring_budget(0, 0);
-                static constexpr int64_t kAutoChunks[] = {32768, 16384, 8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
+                static constexpr int64_t kAutoChunks[] = {65280, 32768, 16384, 8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
                 for (const int64_t c : kAutoChunks) {
                     if (c > auto_ceiling && c > 256) continue;   // #282, as plan_lend
                     if (o.prefill_auto_cap > 0 && c > o.prefill_auto_cap) continue;   // #1630
@@ -26193,6 +26216,8 @@ int main(int argc, char** argv) {
     if (o.prefill_chunk > 0 && n_prompt > 1) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
+        bool owned_free_skip = false;
+        bool owned_ring16_fast_path = false;
         if (!o.no_prefill_borrow && !host_res.empty() && d_res != nullptr) {
             int64_t chunk = o.prefill_chunk;
             const int64_t chunk_in = chunk;
@@ -26247,6 +26272,78 @@ int main(int argc, char** argv) {
             } else if (chunk != o.prefill_chunk) {
                 k = 0;                                 // a fixed chunk that does not fit: its own buffers, as before
             }
+            if (k > 0) {
+                static const bool no_free_skip = [] {
+                    const char* e = std::getenv("STRATA_PREFILL_NO_FREE_SKIP");
+                    return e != nullptr && e[0] == '1';
+                }();
+                if (!no_free_skip && !o.kv_grow) {
+                    size_t fb = 0, tb = 0;
+                    const bool have_mem = (cudaMemGetInfo(&fb, &tb) == cudaSuccess);
+                    if (!have_mem) (void) cudaGetLastError();
+                    const uint64_t own_need =
+                        strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr);
+                    if (have_mem && fb > own_need + (4ull << 30)) {
+                        k = 0;
+                        owned_free_skip = true;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    } else if (have_mem && !multi_gpu && !peer.valid() && !host_res.empty()) {
+                        // When 100% of the model's experts are already resident in VRAM, an owned prompt pass streams
+                        // ZERO experts over PCIe: a 16-slot ring (STAGE_GRP, keeping fused_layout active) saves ~1 GiB
+                        // vs the 512-slot DMA ring, and prefill.reset() frees all owned buffers right after the prompt
+                        // before verify capture. Fit the largest clean owned chunk under 768 MiB headroom to avoid
+                        // borrowing cache slots and paying ~315 ms of PCIe refill + host DMA staging.
+                        bool all_res = true;
+                        for (int32_t sl : host_res) {
+                            if (sl < 0) { all_res = false; break; }
+                        }
+                        if (all_res) {
+                            constexpr uint64_t kOwnedHeadroom = 768ull << 20;
+                            strata::prefill::Prefill::set_ring_override(16);
+                            int64_t picked = 0;
+                            auto try_chunk = [&](int64_t cand) -> bool {
+                                if (cand <= 0) return false;
+                                const uint64_t need =
+                                    strata::prefill::Prefill::bytes_needed_owned(g, ss, cand, srcp != nullptr);
+                                if (fb > need + kOwnedHeadroom) {
+                                    picked = cand;
+                                    return true;
+                                }
+                                return false;
+                            };
+                            if (!try_chunk(o.prefill_chunk) && o.prefill_auto) {
+                                const int64_t min_c = (std::min<int64_t>)(n_batched, 4096);
+                                for (int64_t nchunks = 2; nchunks <= 16; ++nchunks) {
+                                    int64_t cand = (n_batched + nchunks - 1) / nchunks;
+                                    cand = ((cand + 127) / 128) * 128;
+                                    if (cand > n_batched) cand = n_batched;
+                                    if (cand < min_c) break;
+                                    if (try_chunk(cand)) break;
+                                }
+                            }
+                            if (picked > 0) {
+                                if (picked != o.prefill_chunk) {
+                                    std::fprintf(stderr,
+                                                 "slenderengine: all experts resident (%.2f GiB free): owned chunk %lld -> %lld tokens "
+                                                 "(ring=16, 0 borrowed slots, 0 refill)\n",
+                                                 (double) fb / 1073741824.0, (long long) o.prefill_chunk, (long long) picked);
+                                    o.prefill_chunk = picked;
+                                } else {
+                                    std::fprintf(stderr,
+                                                 "slenderengine: all experts resident (%.2f GiB free): owned chunk %lld tokens "
+                                                 "(ring=16, 0 borrowed slots, 0 refill)\n",
+                                                 (double) fb / 1073741824.0, (long long) picked);
+                                }
+                                k = 0;
+                                owned_ring16_fast_path = true;
+                            } else {
+                                strata::prefill::Prefill::set_ring_override(0);
+                            }
+                        }
+#endif
+                    }
+                }
+            }
             if (k > 0 && nib::any_on()) {   // STRATA_EXPERT_NIBBLE: the lent slots would be refilled with GGUF blobs
                 std::fprintf(stderr, "slenderengine: STRATA_EXPERT_NIBBLE refuses the start: the prompt path would borrow %lld "
                                      "cache slots (--no-prefill-borrow keeps its own buffers)\n", (long long) k);
@@ -26281,7 +26378,8 @@ int main(int argc, char** argv) {
         // (prefill never reads output.weight), then release prefill buffers and reload output.weight into VRAM
         // before Verifier::init & df2.bind so decode keeps output.weight in VRAM with zero PCIe spill.
         bool head_unloaded_for_prefill = false;
-        if (low_vram_profile && borrow == nullptr && native_head.loaded() && !native_head.on_host() && o.mtp.empty()) {
+        if (low_vram_profile && borrow == nullptr && !owned_free_skip && !owned_ring16_fast_path &&
+            native_head.loaded() && !native_head.on_host() && o.mtp.empty()) {
             const uint64_t hb = native_head.weight_bytes();
             native_head.unload();
             head_unloaded_for_prefill = true;
@@ -26474,6 +26572,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "slenderengine: prompt MMQ read %lld of the %lld resident experts in their slots "
                                  "(STRATA_MMQ_DIRECT)\n", (long long) ps.experts_direct, (long long) ps.experts_resident);
         prefill.reset();
+        if (owned_ring16_fast_path) strata::prefill::Prefill::set_ring_override(0);
         if (head_unloaded_for_prefill) {
             const auto th_rel = Clock::now();
             if (!native_head.load(o.native_shards, g.n_embd, g.n_vocab, err)) {

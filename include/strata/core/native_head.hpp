@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+namespace strata::kernels { struct BitplaneHeadHandle; }
+
 namespace strata::core {
 
 /// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
@@ -26,12 +28,14 @@ public:
     bool to_host(std::string& err);
     bool on_host() const { return host_ != nullptr; }
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
-    /// Item D2: 2-stage mathematically 0-ULP exact bit-plane Q8_0 LM head (N=2048 or N=2560, CUDA sm_80+).
-    /// Gated by STRATA_Q80_BP_HEAD (default 1 on CUDA sm_80+ when type_ == Q8_0 and n_in in {2048, 2560}).
-    /// By default keeps `weights_` intact as standard GGUF Q8_0 so verify.cpp / mtp.cpp / dflash2.cpp continue
-    /// working unmodified, allocating only the 26 B/block hi_plane when >= 512 MiB VRAM headroom is free.
-    bool bitplane_ready() const { return bp_hi_ != nullptr || bp_inplace_; }
+    /// Item D2 + Wave E2: 2-stage mathematically 0-ULP exact bit-plane LM head:
+    ///   - Q8_0 (type_ == 8): 4+2+2 progressive bit-plane (q80_bitplane_head, N=2048 or N=2560, sm_75+).
+    ///   - Q4_K (12), Q5_K (13), Q6_K (14): 4-bit nibble-packed bit-plane (vhead_bitplane, N%256==0, sm_80+).
+    /// By default keeps `weights_` intact as standard GGUF blocks so verify.cpp / mtp.cpp / dflash2.cpp continue
+    /// working unmodified, allocating the compact bit-plane sidecar only when sufficient VRAM headroom is free.
+    bool bitplane_ready() const { return bp_hi_ != nullptr || bp_inplace_ || vhead_bp_ != nullptr; }
     bool bitplane_inplace() const { return bp_inplace_; }
+    strata::kernels::BitplaneHeadHandle* vhead_bitplane() const { return vhead_bp_; }
     uint64_t bitplane_vram_bytes() const { return bp_vram_bytes_; }
     /// Zero-extra-VRAM mode: frees any separate hi_plane and repacks `weights_` IN PLACE (34 B/block, 0 extra VRAM).
     /// Call only after raw-Q8_0 gather callers (MtpDrafter::bind / Dflash2Drafter::bind) have finished and when
@@ -70,7 +74,8 @@ private:
     void* scratch_ = nullptr;
     void* bp_hi_ = nullptr;        // Item D2: 26 B/block hi_plane (weights_ stays intact GGUF Q8_0)
     void* bp_scratch_ = nullptr;   // Item D2: Stage-1/2 argmax scratch
-    void* bp_xq_ = nullptr;        // Item D2: Q8_1 activation scratch for ncols up to kQ80BpMaxCols
+    void* bp_xq_ = nullptr;        // Item D2 / Wave E2: Q8_1 activation scratch for ncols up to max bit-plane cols
+    strata::kernels::BitplaneHeadHandle* vhead_bp_ = nullptr; // Wave E2: 4-bit nibble-packed Q4_K/Q5_K/Q6_K bit-plane head
     uint64_t bp_vram_bytes_ = 0;
     bool bp_inplace_ = false;      // true when weights_ itself is repacked in-place as bit-planes
     uint64_t bytes_ = 0;
