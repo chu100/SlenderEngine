@@ -87,4 +87,67 @@ void exl3_reconstruct_down_f16(const void* blob,
                                uint16_t* W_down_out,
                                void* stream);
 
+// ---------------------------------------------------------------------------
+// Fused Direct EXL3 Tensor-Core Grouped Prefill (CUDA sm_80+)
+// ---------------------------------------------------------------------------
+/// Routed rows per work-item tile (matches strata::prefill::fused::kTileRows).
+constexpr int kExl3PrefillTileRows = 64;
+/// Maximum experts per grouped prefill launch (fits comfortably in CUDA's 4 KiB parameter space).
+constexpr int kExl3PrefillMaxBatch = 256;
+
+/// Batch of experts [e0, e1) in table index order; blob[e - e0] points to the expert's EXL3 blob
+/// on device (nullptr skips that expert).
+struct Exl3PrefillBatch {
+    int e0 = 0;
+    int e1 = 0;
+    const uint8_t* blob[kExl3PrefillMaxBatch] = {};
+};
+static_assert(sizeof(Exl3PrefillBatch) <= 3800, "Exl3PrefillBatch must fit inside CUDA kernel params");
+
+/// True on CUDA sm_80+ when n_embd and n_ff are positive multiples of 128. False on HIP / pre-sm_80.
+bool exl3_prefill_fused_supported(int64_t n_embd, int64_t n_ff) noexcept;
+
+/// True when exl3_prefill_fused_supported(n_embd, n_ff) and SLENDER_EXL3_FUSED_PF != 0 (default 1).
+bool exl3_prefill_fused_enabled(int64_t n_embd, int64_t n_ff) noexcept;
+
+/// Scratch bytes needed by exl3_prefill_group / exl3_prefill_group_bounds for `n_rows` over `n_expert`.
+size_t exl3_prefill_group_bytes(int64_t n_rows, int n_expert) noexcept;
+
+/// GPU-side grouping of routed expert `ids` [n_rows = tokens * k] into 64-row tile tables in `scratch`,
+/// writing `slot[i]` (sorted row of pair i) and `src[row]` (token index i / k). Zero host sync.
+void exl3_prefill_group(const int32_t* ids,
+                        int64_t n_rows,
+                        int k,
+                        int n_expert,
+                        void* scratch,
+                        int32_t* slot,
+                        int32_t* src,
+                        void* stream);
+
+/// Build 64-row tile tables in `scratch` from pre-sorted `bounds` [n_expert + 1] on device.
+void exl3_prefill_group_bounds(const int32_t* bounds,
+                               int n_expert,
+                               void* scratch,
+                               void* stream);
+
+/// Fused grouped EXL3 prefill forward pass for batch `b` ([b.e0, b.e1) of `n_expert` experts):
+///   Kernel 1: reads FP16 `x_f16` (via `src[row]` when src != nullptr, else contiguous `x_f16[row]`),
+///             computes Gate + Up + act (0 = SwiGLU, 1 = GeGLU) directly from EXL3 trellises with
+///             FP16-operand / FP32-accumulate Tensor Core MMA, writes FP16 `h_f16` [n_rows, n_ff].
+///   Kernel 2: reads FP16 `h_f16`, computes Down directly from EXL3 trellises, writes FP32 `dm_f32`
+///             [n_rows, n_embd].
+/// Zero FP16 weight writeback, zero FP32 gate/up writeback, supports mixed bpw & all codebooks.
+void exl3_prefill_experts(const Exl3PrefillBatch& b,
+                          int n_expert,
+                          int64_t n_rows,
+                          int64_t n_embd,
+                          int64_t n_ff,
+                          int act,
+                          const void* scratch,
+                          const uint16_t* x_f16,
+                          const int32_t* src,
+                          uint16_t* h_f16,
+                          float* dm_f32,
+                          void* stream);
+
 }  // namespace strata::kernels

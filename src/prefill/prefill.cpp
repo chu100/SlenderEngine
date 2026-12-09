@@ -1989,6 +1989,18 @@ bool wmma_layer_fits(int gt, int dt, int64_t n_embd, int64_t n_ff, size_t tail_o
     };
     return ok(gt, n_embd) && ok(dt, n_ff);
 }
+bool layer_all_exl3(const strata::kernels::cpu::ExpertLayout& lay, int64_t l) {
+    if (!lay.native || l < 0 || (size_t) l >= lay.fmt.size()) return false;
+    const int nt = lay.num_tiers(l);
+    for (int ti = 0; ti < nt; ++ti) {
+        const auto& tf = lay.tier_format(l, ti);
+        if (!strata::kernels::is_exl3_type(tf.gu_type) ||
+            !strata::kernels::is_exl3_type(tf.eff_up_type()) ||
+            !strata::kernels::is_exl3_type(tf.d_type))
+            return false;
+    }
+    return true;
+}
 const MmqPlan& mmq_plan(int device = -1) {
     struct CachedPlan {
         MmqPlan plan;
@@ -5816,7 +5828,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     const bool nvfp4_tc_l = false;
 #endif
-                    const bool fused_l = allow_fused && !moe_lora_l && ((use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat || nvfp4_tc_l);
+                    const bool exl3_fused_l = allow_fused && !moe_lora_l && stream_all && no_peer && lay.native &&
+                                              !had_gu && !had_d && layer_all_exl3(lay, l) &&
+                                              strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
+                                              m.mixed_h != nullptr && m.GU != nullptr && m.Hh != nullptr && m.Dm != nullptr &&
+                                              m.gu_bytes >= strata::kernels::exl3_prefill_group_bytes(T * K, (int) m.g->n_expert);
+                    const bool fused_l = allow_fused && !moe_lora_l && ((use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat || nvfp4_tc_l || exl3_fused_l);
                     // Only the router needs to finish before readback. Queue the shared expert afterwards on the
                     // host-grouped path (both staged and stream_all) so it overlaps CPU grouping and streaming DMA
                     // (shared_expert only reads constant mixed_h/mixed_bf and writes dedicated sgate/sup/sh_h/shared/sg
@@ -5861,11 +5878,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (static bool said = false; !said) {
                             said = true;
                             std::fprintf(stderr, "slenderengine: prompt experts on the %s\n",
-                                         nvfp4_tc_l ? "NVFP4 Tensor Core grouped kernel (STRATA_PF_NVFP4_TC=1)"
-                                                    : "fused int8 kernels (STRATA_PF_FUSED=1, #136)");
+                                         exl3_fused_l ? "EXL3 Tensor-Core fused grouped kernel (SLENDER_EXL3_FUSED_PF=1)"
+                                         : nvfp4_tc_l ? "NVFP4 Tensor Core grouped kernel (STRATA_PF_NVFP4_TC=1)"
+                                                      : "fused int8 kernels (STRATA_PF_FUSED=1, #136)");
                         }
                         pt.mark(kPfGather, cs);
                         // the layer's input to int8 once per token; the rows of each expert from the router's ids
+                        if (exl3_fused_l) {
+                            strata::kernels::exl3_prefill_group(m.ids, T * K, (int) K, (int) m.g->n_expert,
+                                                                m.GU, m.slot_dev, m.src_dev, m.cs);
+                        } else
 #if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                         if (nvfp4_tc_l) {
                             nvfp4_tc::prepare_act(m.mixed, (int) T, (int) N, m.Xq, m.cs);
@@ -5921,6 +5943,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 wait_copied(k - 1, (k - 1) % (size_t) m.ring);
                             }
                             pt.mark(kPfGemmGU, cs);
+                            if (exl3_fused_l) {
+                                strata::kernels::Exl3PrefillBatch eb;
+                                eb.e0 = b.e0;
+                                eb.e1 = b.e1;
+                                const int eb_n = b.e1 - b.e0;
+                                std::memcpy(eb.blob, blob, (size_t) eb_n * sizeof(const uint8_t*));
+                                strata::kernels::exl3_prefill_experts(
+                                    eb, (int) m.g->n_expert, T * K, N, FF, 0,
+                                    m.GU, m.mixed_h, m.src_dev, m.Hh, m.Dm, m.cs);
+                            } else
 #if defined(STRATA_ENABLE_CUDA) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                             if (nvfp4_tc_l) {
                                 nvfp4_tc::ExpertBatch nb;
@@ -6424,12 +6456,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                !nib_l.on &&
 #endif
                                                layer_fused_native_ok(lay, l, (int) N, (int) FF);
+                        const size_t exl3_grp_b = (strata::kernels::exl3_prefill_group_bytes(
+                            rows_local, (int) (std::max)((size_t) 1, order.size())) + 255u) & ~size_t(255u);
+                        const size_t exl3_bnd_b = ((order.size() + 1u) * sizeof(int32_t) + 255u) & ~size_t(255u);
+                        const bool exl3_staged = !moe_lora_l && !stream_all && lay.native && !fused_l && !fz_staged &&
+                                                 !had_gu && !had_d && on_peer.empty() && !m.pp && rows_cpu == 0 &&
+                                                 layer_all_exl3(lay, l) &&
+                                                 strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
+                                                 order.size() <= (size_t) strata::kernels::kExl3PrefillMaxBatch &&
+                                                 m.mixed_h != nullptr && m.GU != nullptr && m.Hh != nullptr && m.Dm != nullptr &&
+                                                 m.gu_bytes >= exl3_grp_b + exl3_bnd_b;
                         // the routed experts' input: `mixed`, or (APR) its rotated copy, which the peer / the layer
                         // split's helper also take (one rotation for both cards; `mixed` itself feeds the shared expert)
                         const float* xsrc = m.mixed;
                         if (fz_staged) {
                             fz_staged_l = true;
                             fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                        } else if (exl3_staged) {
+                            fz_staged_l = true;
                         }
                         if (use_mmq || fz_staged) {
                             // step 2b: the layer's activations as q8_1 rows in expert order, straight from `mixed` (APR:
@@ -6555,7 +6599,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     wl.rows = T * K; wl.n = (int) n; wl.xq = m.Xq; wl.gu = m.GU; wl.hq = m.Hq; wl.dm = m.Dm;
                                 }
                             }
-                        } else {
+                        } else if (!exl3_staged) {
                             gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
                             // APR: Hadamard-folded gate/up take H (s * x); Xs is this layer's private gathered copy
                             // (rotated in fp16 storage, fp32 arithmetic: see the down projection's note below)
@@ -6904,7 +6948,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // then STAGE_GRP slots, two groups, and it stages no further ahead than the open group allows,
                         // so a group's staged slots stay unread-over until its flush (one wait on the last copy, one
                         // event releasing them all, as in the streamed walk).
-                        const bool group_resident = group_env && !stream_all && (use_mmq || fz_staged) && lay.native &&
+                        const bool group_resident = group_env && !stream_all && (use_mmq || fz_staged || exl3_staged) && lay.native &&
                                                     MMQ_GROUP <= mmq::kGatherGroupMax;
                         const bool gg_now = group_gather || group_resident;
                         const int stage_n = group_resident ? STAGE_GRP : STAGE;
@@ -7063,10 +7107,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 : "the MMQ group buffers are not the blob's [gate | up] and down");
 #endif
                             pt.mark(kPfDequant, cs);
-                            if (fz_staged) {   // P4-SMALL: batch experts in place (VRAM slot or staging ring slot) on fused int8 kernels
+                            if (fz_staged || exl3_staged) {   // P4-SMALL / P2A: batch experts in place (VRAM slot or staging ring slot)
                                 fz_b.blob[j - fz_j0] = blob_dev;
                                 if (slot >= 0) { gg_ents[gg_nslots] = cur_entry; gg_slots[gg_nslots++] = slot; }
-                                if (j + 1 - fz_j0 < (size_t) fused::kMaxBatch && gg_nslots < MMQ_GROUP && j + 1 < order.size()) return true;
+                                const size_t max_b = exl3_staged ? (size_t) strata::kernels::kExl3PrefillMaxBatch : (size_t) fused::kMaxBatch;
+                                if (j + 1 - fz_j0 < max_b && gg_nslots < MMQ_GROUP && j + 1 < order.size()) return true;
                                 if (gg_nslots > 0) {   // copies on m.copy land in order: waiting on the last covers the batch
                                     pt.mark(kPfWaitCopy, cs);
                                     wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1]);
@@ -7074,7 +7119,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 fz_b.e0 = (int) fz_j0;
                                 fz_b.e1 = (int) (j + 1);
                                 pt.mark(kPfGemmGU, cs);
-                                if (lay.has_cold(l)) {
+                                if (exl3_staged) {
+                                    strata::kernels::Exl3PrefillBatch eb;
+                                    eb.e0 = fz_b.e0;
+                                    eb.e1 = fz_b.e1;
+                                    std::memcpy(eb.blob, fz_b.blob, (size_t) (eb.e1 - eb.e0) * sizeof(const uint8_t*));
+                                    strata::kernels::exl3_prefill_experts(
+                                        eb, (int) order.size(), rows_local, N, FF, 0,
+                                        m.GU, m.mixed_h, m.src_dev, m.Hh, m.Dm, m.cs);
+                                } else if (lay.has_cold(l)) {
                                     const int nt = lay.num_tiers(l);
                                     for (int ti = 0; ti < nt; ++ti) {
                                         const auto& tf = lay.tier_format(l, ti);
@@ -7499,8 +7552,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else if (!stream_all) {
                             size_t staged = 0;
                             size_t pending = 0;
-                            // P4-SMALL: build layer tables from routed experts' row bounds once; each batch reads its tiles from them
+                            // P4-SMALL / P2A: build layer tables from routed experts' row bounds once; each batch reads its tiles from them
                             if (fz_staged && !order.empty()) fused::group_bounds(m.bounds_dev, (int) order.size(), m.GU, m.cs);
+                            if (exl3_staged && !order.empty()) {
+                                const size_t n_ord = order.size();
+                                m.bounds_host.resize(n_ord + 1);
+                                for (size_t bi = 0; bi < n_ord; ++bi) m.bounds_host[bi] = m.off[(size_t) order[bi]];
+                                m.bounds_host[n_ord] = (int32_t) rows_local;
+                                int32_t* exl3_bnd_dev = reinterpret_cast<int32_t*>(
+                                    reinterpret_cast<uint8_t*>(m.GU) + exl3_grp_b);
+                                if (m.up_ring.h2d(exl3_bnd_dev, m.bounds_host.data(), (n_ord + 1) * sizeof(int32_t), m.cs) != cudaSuccess) {
+                                    err = "prefill: EXL3 staged bounds upload failed";
+                                    return false;
+                                }
+                                strata::kernels::exl3_prefill_group_bounds(exl3_bnd_dev, (int) n_ord, m.GU, m.cs);
+                            }
                             const bool stream_ahead = stream_ahead_enabled();
                             const size_t lookahead = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : STAGE - 1;
                             const size_t max_pending = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP) : (size_t) STAGE;
@@ -9660,8 +9726,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
         const bool fp16_l = !mmq_plan(m.device).layer[(size_t) l];
         const bool lm_fused = !moe_lora_l && lm_layer_fused(l, Sn);
+        const bool lm_exl3_fused = !moe_lora_l && !lm_fused && m.group_cap == 0 && lay.native &&
+                                   layer_all_exl3(lay, l) &&
+                                   strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
+                                   lb.mixed_h != nullptr && m.GU != nullptr && m.Hh != nullptr && m.Dm != nullptr &&
+                                   m.gu_bytes >= strata::kernels::exl3_prefill_group_bytes(G, MMQ_GROUP);
+        const bool lm_fused_any = lm_fused || lm_exl3_fused;
         const bool wmma_only = l < (int64_t) mmq_plan(m.device).wmma_only.size() && mmq_plan(m.device).wmma_only[(size_t) l];
-        const bool wmma_l = !fp16_l && !lm_fused && pf_wmma_on(m.device) && lay.native &&
+        const bool wmma_l = !fp16_l && !lm_fused_any && pf_wmma_on(m.device) && lay.native &&
                             wmma_layer_fits(mmq_gt, mmq_dt, N, FF, lay.fmt[(size_t) l].tail_off);
         if (!fp16_l && wmma_only && !wmma_l) {
             err = "prefill (layer-major): a layer in the MMQ grouping needs the WMMA tiles, which this read cannot take";
@@ -9669,9 +9741,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         int64_t gp_max_ents = MMQ_GROUP;
         int gp_max_stream = MMQ_GROUP;
-        if (lm_fused) {
-            const int64_t cap_e = (std::min)((int64_t) fused::kMaxBatch, (int64_t) NE);
-            gp_max_ents = (m.gu_bytes >= fused::group_bytes(G, (int) cap_e)) ? cap_e : (int64_t) MMQ_GROUP;
+        if (lm_fused_any) {
+            const int64_t cap_e = (std::min)(
+                lm_exl3_fused ? (int64_t) strata::kernels::kExl3PrefillMaxBatch : (int64_t) fused::kMaxBatch,
+                (int64_t) NE);
+            const size_t need_gb = lm_exl3_fused
+                                       ? strata::kernels::exl3_prefill_group_bytes(G, (int) cap_e)
+                                       : fused::group_bytes(G, (int) cap_e);
+            gp_max_ents = (m.gu_bytes >= need_gb) ? cap_e : (int64_t) MMQ_GROUP;
             gp_max_stream = (std::min)(lm_stage_n, (std::max)(lm_stage_n / 2, MMQ_GROUP));
         }
         struct Grp { size_t j0, j1; int32_t r0, nr, maxr; int64_t b_at, u_at, uo_at, nu; };
@@ -9685,7 +9762,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const size_t j_end = j < n_gpu_ents ? n_gpu_ents : ents.size();   // a group is the GPU's or the CPU's
             while (j < j_end && (j >= n_gpu_ents || (int64_t) (j - gp.j0) < gp_max_ents) && nr + ents[j].nr <= G) {
                 const bool is_str = (j < n_gpu_ents) && !resident(ents[j].e);
-                if (lm_fused && is_str && nstream >= gp_max_stream && j > gp.j0) break;
+                if (lm_fused_any && is_str && nstream >= gp_max_stream && j > gp.j0) break;
                 nr += ents[j].nr;
                 maxr = (std::max)(maxr, ents[j].nr);
                 if (is_str) ++nstream;
@@ -9905,8 +9982,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         // a layer MMQ does not take runs run_impl's FP16 path (port, 2026-10-24): each expert dequantized to FP16 once
         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path
-        const size_t mmq_gub = (fp16_l || lm_fused) ? 0 : mmq::matrix_bytes(mmq_gt, FF2, N);
-        const size_t mmq_db = (fp16_l || lm_fused) ? 0 : mmq::matrix_bytes(mmq_dt, N, FF);
+        const size_t mmq_gub = (fp16_l || lm_fused_any) ? 0 : mmq::matrix_bytes(mmq_gt, FF2, N);
+        const size_t mmq_db = (fp16_l || lm_fused_any) ? 0 : mmq::matrix_bytes(mmq_dt, N, FF);
 #if defined(STRATA_HAVE_LORA)
         if (moe_lora_l && n_gpu_ents > 0) {
             if (m.pf_lora_eids_cap < n_gpu_ents) {
@@ -9940,10 +10017,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 pt.mark(kPfGather, cs);
                 fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
             }
-        } else if ((fp16_l || wmma_l) && n_gpu_ents > 0 && lb.mixed_h == nullptr) {
+        } else if ((fp16_l || wmma_l || lm_exl3_fused) && n_gpu_ents > 0 && lb.mixed_h == nullptr) {
             err = "prefill (layer-major): missing FP16 mixed activations for layer " + std::to_string(l);
             return false;
-        } else if (!lm_fused && !fp16_l && !wmma_l && n_gpu_ents > 0 && lb.mixed == nullptr) {
+        } else if (!lm_fused_any && !fp16_l && !wmma_l && n_gpu_ents > 0 && lb.mixed == nullptr) {
             err = "prefill (layer-major): missing mixed activations for MMQ layer " + std::to_string(l);
             return false;
         }
@@ -10005,12 +10082,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 pt.mark(kPfGemmGU, cs);
                 if (!fz_bounds_built) {
-                    fused::group_bounds(d_bounds + gp.b_at, ngx, m.GU, cs);
+                    if (lm_exl3_fused)
+                        strata::kernels::exl3_prefill_group_bounds(d_bounds + gp.b_at, ngx, m.GU, cs);
+                    else
+                        fused::group_bounds(d_bounds + gp.b_at, ngx, m.GU, cs);
                     fz_bounds_built = true;
                 }
                 fz_b.e0 = fz_sub_e0;
                 fz_b.e1 = sub_e1;
-                if (lay.has_cold(l)) {
+                if (lm_exl3_fused) {
+                    strata::kernels::Exl3PrefillBatch eb;
+                    eb.e0 = fz_b.e0;
+                    eb.e1 = fz_b.e1;
+                    std::memcpy(eb.blob, fz_b.blob, (size_t) (eb.e1 - eb.e0) * sizeof(const uint8_t*));
+                    strata::kernels::exl3_prefill_experts(
+                        eb, ngx, gp.nr, N, FF, 0,
+                        m.GU, lb.mixed_h, d_row_tok + gp.r0, m.Hh, m.Dm, cs);
+                } else if (lay.has_cold(l)) {
                     const int nt = lay.num_tiers(l);
                     for (int ti = 0; ti < nt; ++ti) {
                         const auto& tf = lay.tier_format(l, ti);
@@ -10051,7 +10139,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 if (j > 0) ++u;
                 if (use_issuer) {
                     const std::vector<LmStreamEntry>& iseq = *iss_ctx->seq;
-                    if (lm_fused) {
+                    if (lm_fused_any) {
                         const int ngx = (int) (gp.j1 - gp.j0);
                         size_t k_next = ik;
                         while (k_next < ikend && iseq[k_next].e < e) ++k_next;
@@ -10147,7 +10235,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                 }
             }
-            if (lm_fused) {
+            if (lm_fused_any) {
                 if (use_issuer) {
                     fz_b.blob[(int) q - fz_sub_e0] = blob_dev;
                     if (cur_k != SIZE_MAX) fz_last_stream_k = (int64_t) cur_k;
@@ -10166,26 +10254,37 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     fz_b.e0 = 0;
                     fz_b.e1 = ngx;
                     pt.mark(kPfGemmGU, cs);
-                    fused::group_bounds(d_bounds + gp.b_at, ngx, m.GU, cs);
-                    if (lay.has_cold(l)) {
-                        const int nt = lay.num_tiers(l);
-                        for (int ti = 0; ti < nt; ++ti) {
-                            const auto& tf = lay.tier_format(l, ti);
-                            const fused::NativeGeom ng{tf.gu_type, tf.d_type, tf.gu_row, tf.d_row, tf.up_off, tf.down_off, (int) N, (int) FF};
-                            fused::Batch bt;
-                            bt.e0 = fz_b.e0;
-                            bt.e1 = fz_b.e1;
-                            bool any_t = false;
-                            for (int idx = fz_b.e0; idx < fz_b.e1; ++idx) {
-                                const bool match = (int) lay.expert_tier(l, ents[gp.j0 + (size_t) idx].e) == ti;
-                                bt.blob[idx - fz_b.e0] = match ? fz_b.blob[idx - fz_b.e0] : nullptr;
-                                any_t = any_t || match;
-                            }
-                            if (any_t)
-                                fused::experts_native(bt, ng, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
-                        }
+                    if (lm_exl3_fused) {
+                        strata::kernels::exl3_prefill_group_bounds(d_bounds + gp.b_at, ngx, m.GU, cs);
+                        strata::kernels::Exl3PrefillBatch eb;
+                        eb.e0 = fz_b.e0;
+                        eb.e1 = fz_b.e1;
+                        std::memcpy(eb.blob, fz_b.blob, (size_t) (eb.e1 - eb.e0) * sizeof(const uint8_t*));
+                        strata::kernels::exl3_prefill_experts(
+                            eb, ngx, gp.nr, N, FF, 0,
+                            m.GU, lb.mixed_h, d_row_tok + gp.r0, m.Hh, m.Dm, cs);
                     } else {
-                        fused::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                        fused::group_bounds(d_bounds + gp.b_at, ngx, m.GU, cs);
+                        if (lay.has_cold(l)) {
+                            const int nt = lay.num_tiers(l);
+                            for (int ti = 0; ti < nt; ++ti) {
+                                const auto& tf = lay.tier_format(l, ti);
+                                const fused::NativeGeom ng{tf.gu_type, tf.d_type, tf.gu_row, tf.d_row, tf.up_off, tf.down_off, (int) N, (int) FF};
+                                fused::Batch bt;
+                                bt.e0 = fz_b.e0;
+                                bt.e1 = fz_b.e1;
+                                bool any_t = false;
+                                for (int idx = fz_b.e0; idx < fz_b.e1; ++idx) {
+                                    const bool match = (int) lay.expert_tier(l, ents[gp.j0 + (size_t) idx].e) == ti;
+                                    bt.blob[idx - fz_b.e0] = match ? fz_b.blob[idx - fz_b.e0] : nullptr;
+                                    any_t = any_t || match;
+                                }
+                                if (any_t)
+                                    fused::experts_native(bt, ng, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                            }
+                        } else {
+                            fused::experts_native(fz_b, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                        }
                     }
                     if (fz_n_rel > 0) {
                         const int rel = fz_rel_slots[fz_n_rel - 1];

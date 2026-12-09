@@ -2303,6 +2303,10 @@ void launch_exl3_down_hip(int bpw_d_x2, int chunk_t,
 }
 #endif
 
+#if !defined(__HIPCC__)
+#include "exl3_prefill_fused.cuh"
+#endif
+
 bool exl3_device_ok() noexcept {
 #if defined(__HIPCC__)
     return true;
@@ -2532,6 +2536,120 @@ void exl3_reconstruct_down_f16(const void* blob,
     exl3_reconstruct_blob_f16_kernel<2><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint8_t*>(blob), W_down_out, nullptr);
     exl3_check("exl3_reconstruct_down_f16");
+}
+
+bool exl3_prefill_fused_supported(int64_t n_embd, int64_t n_ff) noexcept {
+#if defined(__HIPCC__)
+    (void) n_embd; (void) n_ff;
+    return false;
+#else
+    if (n_embd <= 0 || n_ff <= 0 || (n_embd % 128) != 0 || (n_ff % 128) != 0) return false;
+    return exl3_device_ok();
+#endif
+}
+
+bool exl3_prefill_fused_enabled(int64_t n_embd, int64_t n_ff) noexcept {
+    if (!exl3_prefill_fused_supported(n_embd, n_ff)) return false;
+    static const bool on = [] {
+        const char* v = std::getenv("SLENDER_EXL3_FUSED_PF");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+size_t exl3_prefill_group_bytes(int64_t n_rows, int n_expert) noexcept {
+    const int e = (n_expert > 0) ? n_expert : 1;
+    const size_t head = ((static_cast<size_t>(4 * e + 2) * 4u) + 15u) & ~static_cast<size_t>(15u);
+    const size_t max_tiles = static_cast<size_t>((n_rows > 0 ? (n_rows / kExl3PrefillTileRows) : 0) + e);
+    return head + max_tiles * sizeof(int2);
+}
+
+void exl3_prefill_group(const int32_t* ids,
+                        int64_t n_rows,
+                        int k,
+                        int n_expert,
+                        void* scratch,
+                        int32_t* slot,
+                        int32_t* src,
+                        void* stream) {
+#if defined(__HIPCC__)
+    (void) ids; (void) n_rows; (void) k; (void) n_expert;
+    (void) scratch; (void) slot; (void) src; (void) stream;
+#else
+    if (n_rows <= 0 || n_expert <= 0) return;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const Exl3PfTables tb = exl3_pf_tables(scratch, n_expert);
+    cudaMemsetAsync(tb.cnt, 0, static_cast<size_t>(n_expert) * sizeof(int32_t), s);
+    const int c_blocks = static_cast<int>((std::min<int64_t>)((n_rows + 255) / 256, 256));
+    exl3_pf_count_kernel<<<c_blocks, 256, static_cast<size_t>(n_expert) * sizeof(int32_t), s>>>(
+        ids, n_rows, n_expert, tb.cnt);
+    int scan_threads = 32;
+    while (scan_threads < n_expert) scan_threads <<= 1;
+    exl3_pf_scan_kernel<<<1, scan_threads, 0, s>>>(tb, n_expert);
+    const int p_blocks = static_cast<int>((n_rows + 255) / 256);
+    exl3_pf_place_kernel<<<p_blocks, 256, 0, s>>>(ids, n_rows, k, n_expert, tb, slot, src);
+    exl3_check("exl3_prefill_group");
+#endif
+}
+
+void exl3_prefill_group_bounds(const int32_t* bounds,
+                               int n_expert,
+                               void* scratch,
+                               void* stream) {
+#if defined(__HIPCC__)
+    (void) bounds; (void) n_expert; (void) scratch; (void) stream;
+#else
+    if (n_expert <= 0) return;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const Exl3PfTables tb = exl3_pf_tables(scratch, n_expert);
+    int scan_threads = 32;
+    while (scan_threads < n_expert) scan_threads <<= 1;
+    exl3_pf_bounds_kernel<<<1, scan_threads, 0, s>>>(bounds, tb, n_expert);
+    exl3_check("exl3_prefill_group_bounds");
+#endif
+}
+
+void exl3_prefill_experts(const Exl3PrefillBatch& b,
+                          int n_expert,
+                          int64_t n_rows,
+                          int64_t n_embd,
+                          int64_t n_ff,
+                          int act,
+                          const void* scratch,
+                          const uint16_t* x_f16,
+                          const int32_t* src,
+                          uint16_t* h_f16,
+                          float* dm_f32,
+                          void* stream) {
+#if defined(__HIPCC__)
+    (void) b; (void) n_expert; (void) n_rows; (void) n_embd; (void) n_ff;
+    (void) act; (void) scratch; (void) x_f16; (void) src; (void) h_f16; (void) dm_f32; (void) stream;
+#else
+    if (b.e1 <= b.e0 || n_rows <= 0 || n_expert <= 0) return;
+    if ((n_embd % 128) != 0 || (n_ff % 128) != 0 || (b.e1 - b.e0) > kExl3PrefillMaxBatch) {
+        std::fprintf(stderr, "exl3_prefill_experts: invalid args (n_embd=%lld, n_ff=%lld, batch=%d)\n",
+                     (long long) n_embd, (long long) n_ff, b.e1 - b.e0);
+        std::exit(1);
+    }
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const Exl3PfTables tb = exl3_pf_tables(const_cast<void*>(scratch), n_expert);
+    const int64_t max_tiles = (n_rows / kExl3PrefillTileRows) + static_cast<int64_t>(b.e1 - b.e0);
+    const unsigned gu_blocks = static_cast<unsigned>(
+        (std::min<int64_t>)(max_tiles * 2 * (n_ff / 128), 131072));
+    const unsigned dn_blocks = static_cast<unsigned>(
+        (std::min<int64_t>)(max_tiles * (n_embd / 128), 131072));
+
+    if (g_exl3_bench_phase != 2) {
+        exl3_prefill_gu_swiglu_kernel<<<gu_blocks, 256, 0, s>>>(
+            b, tb, x_f16, src, static_cast<int>(n_embd), static_cast<int>(n_ff), act, h_f16);
+        exl3_check("exl3_prefill_experts/gu");
+    }
+    if (g_exl3_bench_phase != 1) {
+        exl3_prefill_down_kernel<<<dn_blocks, 256, 0, s>>>(
+            b, tb, h_f16, static_cast<int>(n_embd), static_cast<int>(n_ff), dm_f32);
+        exl3_check("exl3_prefill_experts/down");
+    }
+#endif
 }
 
 }  // namespace strata::kernels

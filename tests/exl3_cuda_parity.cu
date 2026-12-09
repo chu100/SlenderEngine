@@ -9,6 +9,7 @@
 #include "strata/kernels/exl3_kernels.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -1115,6 +1116,417 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaEventDestroy(ev1));
         CUDA_CHECK(cudaFree(d_gu_ring));
         CUDA_CHECK(cudaFree(d_dn_ring));
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 6: Fused Grouped EXL3 Prefill (exl3_prefill_group / _bounds / _experts)
+    //   Mixed bpw {2.5, 3.0, 3.5, 4.0, 5.0, 6.0}, mul1 & mcg, shared & distinct suh,
+    //   mixed bpw_g != bpw_u, varied ne = {1, 3, 7, 16, 31, 32, 64, 129, 256},
+    //   SwiGLU & GeGLU, indirect src & contiguous, sub-batching.
+    // -----------------------------------------------------------------------
+    if (strata::kernels::exl3_prefill_fused_supported(128, 128)) {
+        std::printf("\n[Test 6] Fused Grouped EXL3 Prefill Parity (mixed bpw, mul1/mcg, varied ne)\n");
+        const int ne_list[] = {1, 3, 7, 16, 31, 32, 64, 129, 256};
+        constexpr int kNumTestExp = 9;
+        // Map each of the 9 experts to a distinct (bpw_g, bpw_u, bpw_d, cb_id, shared_suh)
+        // using the 128x128 synthetic golden cases (all bpw_x2 in {5, 6, 7, 8, 10, 12} x {mcg, mul1}).
+        struct ExpSpec {
+            int bpw_g, bpw_u, bpw_d;
+            uint8_t cb_id;
+            bool shared_suh;
+        };
+        const ExpSpec specs[kNumTestExp] = {
+            {5,  5,  5,  strata::kernels::kExl3CbMul1, true},   // 2.5 bpw mul1 shared
+            {6,  6,  6,  strata::kernels::kExl3CbMul1, true},   // 3.0 bpw mul1 shared
+            {7,  7,  7,  strata::kernels::kExl3CbMul1, false},  // 3.5 bpw mul1 distinct suh
+            {8,  8,  8,  strata::kernels::kExl3CbMul1, true},   // 4.0 bpw mul1 shared
+            {10, 10, 10, strata::kernels::kExl3CbMul1, true},   // 5.0 bpw mul1 shared
+            {12, 12, 12, strata::kernels::kExl3CbMul1, false},  // 6.0 bpw mul1 distinct suh
+            {8,  5,  6,  strata::kernels::kExl3CbMul1, true},   // mixed bpw_g != bpw_u != bpw_d
+            {8,  8,  8,  strata::kernels::kExl3CbMcg,  true},   // 4.0 bpw mcg shared
+            {6,  10, 7,  strata::kernels::kExl3CbMcg,  false},  // mixed bpw mcg distinct suh
+        };
+
+        auto find_128_case = [&](int bpw_x2, uint8_t cb_id) -> const GoldenCase* {
+            for (const auto& c : gf.cases) {
+                if (c.K == 128 && c.N == 128 &&
+                    static_cast<int>(c.bpw_x2) == bpw_x2 &&
+                    static_cast<uint8_t>(c.cb_id) == cb_id) {
+                    return &c;
+                }
+            }
+            return nullptr;
+        };
+
+        auto f32_to_f16_bits_host = [](float f) -> uint16_t {
+            const float clamped = std::isnan(f) ? f : (std::min)((std::max)(f, -65504.0f), 65504.0f);
+            return static_cast<uint16_t>(__half_as_ushort(__float2half_rn(clamped)));
+        };
+
+        // Build synthetic 128x128 experts on the fly if golden file didn't have all (bpw, cb) pairs
+        std::vector<GoldenCase> fallback_cases;
+        auto get_128_case = [&](int bpw_x2, uint8_t cb_id, uint64_t salt) -> const GoldenCase& {
+            if (const GoldenCase* found = find_128_case(bpw_x2, cb_id)) {
+                if (salt == 0) return *found;
+            }
+            GoldenCase c;
+            c.K = 128; c.N = 128; c.bpw_x2 = static_cast<uint32_t>(bpw_x2); c.cb_id = cb_id;
+            const size_t t_elems = 8u * 8u * static_cast<size_t>(8 * bpw_x2);
+            c.trellis.resize(t_elems);
+            uint64_t seed = 0xA5A5123456789000ULL ^ (static_cast<uint64_t>(bpw_x2) << 16) ^
+                            (static_cast<uint64_t>(cb_id) << 8) ^ (salt * 0x9E3779B97F4A7C15ULL);
+            auto next_u32 = [&]() -> uint32_t {
+                seed ^= seed >> 12; seed ^= seed << 25; seed ^= seed >> 27;
+                return static_cast<uint32_t>((seed * 0x2545F4914F6CDD1DULL) >> 32);
+            };
+            static constexpr uint16_t kSc[8] = {
+                0x3C00u, 0xBC00u, 0x3800u, 0xB800u, 0x3400u, 0xB400u, 0x3E00u, 0xBE00u
+            };
+            for (size_t i = 0; i < t_elems; ++i) c.trellis[i] = static_cast<uint16_t>(next_u32() & 0xFFFFu);
+            c.suh.resize(128);
+            c.svh.resize(128);
+            for (int i = 0; i < 128; ++i) {
+                c.suh[i] = kSc[next_u32() & 7u];
+                c.svh[i] = kSc[next_u32() & 7u];
+            }
+            c.w_inner_16.resize(128u * 128u);
+            const int tile_u16 = 8 * bpw_x2;
+            for (int kt = 0; kt < 8; ++kt) {
+                for (int nt = 0; nt < 8; ++nt) {
+                    const uint32_t* tp32 = reinterpret_cast<const uint32_t*>(
+                        c.trellis.data() + static_cast<size_t>(kt * 8 + nt) * tile_u16);
+                    for (int idx = 0; idx < 256; ++idx) {
+                        const uint16_t st = strata::kernels::exl3_extract_state(tp32, idx, bpw_x2);
+                        const uint8_t p = strata::kernels::kExl3TensorCorePerm[idx];
+                        const int k = kt * 16 + (p >> 4);
+                        const int n = nt * 16 + (p & 15);
+                        c.w_inner_16[static_cast<size_t>(k) * 128u + static_cast<size_t>(n)] =
+                            strata::kernels::exl3_codebook_f16_bits(st, cb_id);
+                    }
+                }
+            }
+            fallback_cases.push_back(std::move(c));
+            return fallback_cases.back();
+        };
+        fallback_cases.reserve(64);
+
+        struct BuiltExp {
+            GoldenCase g, u, d;
+            std::vector<float> wg_f32, wu_f32, wd_f32;
+            std::vector<uint8_t> blob;
+            uint8_t* d_blob = nullptr;
+        };
+        std::vector<BuiltExp> exps(kNumTestExp);
+        int total_rows = 0;
+        std::vector<int32_t> h_bounds(kNumTestExp + 1, 0);
+        for (int e = 0; e < kNumTestExp; ++e) {
+            exps[e].g = get_128_case(specs[e].bpw_g, specs[e].cb_id, 1 + e * 3);
+            exps[e].u = get_128_case(specs[e].bpw_u, specs[e].cb_id, 2 + e * 3);
+            exps[e].d = get_128_case(specs[e].bpw_d, specs[e].cb_id, 3 + e * 3);
+            if (specs[e].shared_suh) exps[e].u.suh = exps[e].g.suh;
+            exps[e].blob = pack_expert_blob(exps[e].g, exps[e].u, exps[e].d, specs[e].shared_suh);
+            exps[e].wg_f32.resize(128u * 128u);
+            exps[e].wu_f32.resize(128u * 128u);
+            exps[e].wd_f32.resize(128u * 128u);
+            for (size_t i = 0; i < 128u * 128u; ++i) {
+                exps[e].wg_f32[i] = strata::kernels::exl3_f16_bits_to_f32(exps[e].g.w_inner_16[i]);
+                exps[e].wu_f32[i] = strata::kernels::exl3_f16_bits_to_f32(exps[e].u.w_inner_16[i]);
+                exps[e].wd_f32[i] = strata::kernels::exl3_f16_bits_to_f32(exps[e].d.w_inner_16[i]);
+            }
+            CUDA_CHECK(cudaMalloc(&exps[e].d_blob, exps[e].blob.size()));
+            CUDA_CHECK(cudaMemcpy(exps[e].d_blob, exps[e].blob.data(), exps[e].blob.size(), cudaMemcpyHostToDevice));
+            h_bounds[e] = total_rows;
+            total_rows += ne_list[e];
+        }
+        h_bounds[kNumTestExp] = total_rows;
+
+        // Build input tokens (FP16) and indirect src mapping
+        const int n_tok = 300;
+        std::vector<uint16_t> h_x16(static_cast<size_t>(n_tok) * 128u);
+        std::vector<float> h_xf32(static_cast<size_t>(n_tok) * 128u);
+        for (size_t i = 0; i < h_x16.size(); ++i) {
+            const float v = det_val(0xBEEF0000ULL + i) * 0.5f;
+            h_x16[i] = f32_to_f16_bits_host(v);
+            h_xf32[i] = strata::kernels::exl3_f16_bits_to_f32(h_x16[i]);
+        }
+        std::vector<int32_t> h_src(total_rows);
+        for (int r = 0; r < total_rows; ++r) {
+            h_src[r] = (r * 37 + 13) % n_tok;
+        }
+
+        uint16_t* d_x16 = nullptr;
+        uint16_t* d_h16 = nullptr;
+        float* d_dm = nullptr;
+        int32_t* d_bnd = nullptr;
+        int32_t* d_src_pf = nullptr;
+        void* d_tbl = nullptr;
+        const size_t tbl_bytes = strata::kernels::exl3_prefill_group_bytes(total_rows, kNumTestExp);
+        CUDA_CHECK(cudaMalloc(&d_x16, h_x16.size() * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMalloc(&d_h16, static_cast<size_t>(total_rows) * 128u * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMalloc(&d_dm, static_cast<size_t>(total_rows) * 128u * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_bnd, h_bounds.size() * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_src_pf, h_src.size() * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_tbl, tbl_bytes));
+        CUDA_CHECK(cudaMemcpy(d_x16, h_x16.data(), h_x16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bnd, h_bounds.data(), h_bounds.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_src_pf, h_src.data(), h_src.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        strata::kernels::exl3_prefill_group_bounds(d_bnd, kNumTestExp, d_tbl, nullptr);
+
+        // Test both SwiGLU (act=0) and GeGLU (act=1), and split into 2 sub-batches [0,4) and [4,9)!
+        float worst_pf_rel = 0.0f;
+        for (int act : {0, 1}) {
+            CUDA_CHECK(cudaMemset(d_dm, 0, static_cast<size_t>(total_rows) * 128u * sizeof(float)));
+            strata::kernels::Exl3PrefillBatch b0{}, b1{};
+            b0.e0 = 0; b0.e1 = 4;
+            for (int e = 0; e < 4; ++e) b0.blob[e] = exps[e].d_blob;
+            b1.e0 = 4; b1.e1 = kNumTestExp;
+            for (int e = 4; e < kNumTestExp; ++e) b1.blob[e - 4] = exps[e].d_blob;
+
+            strata::kernels::exl3_prefill_experts(b0, kNumTestExp, total_rows, 128, 128, act,
+                                                  d_tbl, d_x16, d_src_pf, d_h16, d_dm, nullptr);
+            strata::kernels::exl3_prefill_experts(b1, kNumTestExp, total_rows, 128, 128, act,
+                                                  d_tbl, d_x16, d_src_pf, d_h16, d_dm, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> h_dm(static_cast<size_t>(total_rows) * 128u);
+            CUDA_CHECK(cudaMemcpy(h_dm.data(), d_dm, h_dm.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            std::vector<float> g_ref(128), u_ref(128), h_ref(128), y_ref(128);
+            for (int e = 0; e < kNumTestExp; ++e) {
+                for (int r = h_bounds[e]; r < h_bounds[e + 1]; ++r) {
+                    const float* xt = h_xf32.data() + static_cast<size_t>(h_src[r]) * 128u;
+                    cpu_exl3_matvec(xt, exps[e].g, exps[e].wg_f32, g_ref.data());
+                    cpu_exl3_matvec(xt, exps[e].u, exps[e].wu_f32, u_ref.data());
+                    for (int i = 0; i < 128; ++i) {
+                        const float gv = g_ref[i];
+                        const float act_v = (act == 1)
+                            ? (0.5f * gv * (1.0f + std::tanh(0.7978845608028654f * gv * (1.0f + 0.044715f * gv * gv))) * u_ref[i])
+                            : ((gv / (1.0f + std::exp(-gv))) * u_ref[i]);
+                        // FP16 rounding of H matches m.Hh storage
+                        h_ref[i] = strata::kernels::exl3_f16_bits_to_f32(f32_to_f16_bits_host(act_v));
+                    }
+                    cpu_exl3_matvec(h_ref.data(), exps[e].d, exps[e].wd_f32, y_ref.data());
+                    const float rel = max_rel_err(h_dm.data() + static_cast<size_t>(r) * 128u, y_ref.data(), 128);
+                    worst_pf_rel = (std::max)(worst_pf_rel, rel);
+                    if (rel >= 2e-3f) {
+                        std::fprintf(stderr,
+                                     "FAIL Test 6 (act=%d, exp=%d, ne=%d, bpw=%d/%d/%d, cb=%u, shared=%d, row=%d): rel=%.6g >= 2e-3\n",
+                                     act, e, ne_list[e], specs[e].bpw_g, specs[e].bpw_u, specs[e].bpw_d,
+                                     specs[e].cb_id, specs[e].shared_suh ? 1 : 0, r - h_bounds[e], rel);
+                        return 1;
+                    }
+                }
+            }
+        }
+        std::printf("PASS Test 6a: mixed bpw/cb/shared_suh/act/sub-batch across ne={1..256} (worst rel_err=%.6g < 2e-3)\n",
+                    worst_pf_rel);
+
+        // Test 6b: Full Qwen4-35B-A3B shape (n_embd=2048, n_ff=512) with GPU exl3_prefill_group + real blobs (4.17bpw + 2.65bpw)
+        if (strata::kernels::exl3_prefill_fused_supported(n_embd, n_ff)) {
+            constexpr int kNE6b = 4;
+            constexpr int kT6b = 140;
+            constexpr int kK6b = 2;
+            const int64_t n_rows6b = kT6b * kK6b;
+            std::vector<int32_t> h_ids6b(static_cast<size_t>(n_rows6b));
+            for (int t = 0; t < kT6b; ++t) {
+                h_ids6b[static_cast<size_t>(t * 2 + 0)] = (t < 1) ? 0 : (t < 8) ? 1 : (t < 73) ? 2 : 3;
+                h_ids6b[static_cast<size_t>(t * 2 + 1)] = (t * 3 + 1) % kNE6b;
+            }
+            std::vector<uint16_t> h_x6b(static_cast<size_t>(kT6b) * static_cast<size_t>(n_embd));
+            std::vector<float> h_xf6b(h_x6b.size());
+            for (size_t i = 0; i < h_x6b.size(); ++i) {
+                const float v = det_val(0xCAFE0000ULL + i) * 0.25f;
+                h_x6b[i] = f32_to_f16_bits_host(v);
+                h_xf6b[i] = strata::kernels::exl3_f16_bits_to_f32(h_x6b[i]);
+            }
+            int32_t *d_ids6b = nullptr, *d_slot6b = nullptr, *d_src6b = nullptr;
+            uint16_t *d_x6b = nullptr, *d_h6b = nullptr;
+            float* d_dm6b = nullptr;
+            void* d_tbl6b = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_ids6b, h_ids6b.size() * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_slot6b, h_ids6b.size() * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_src6b, h_ids6b.size() * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_x6b, h_x6b.size() * sizeof(uint16_t)));
+            CUDA_CHECK(cudaMalloc(&d_h6b, static_cast<size_t>(n_rows6b) * static_cast<size_t>(n_ff) * sizeof(uint16_t)));
+            CUDA_CHECK(cudaMalloc(&d_dm6b, static_cast<size_t>(n_rows6b) * static_cast<size_t>(n_embd) * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_tbl6b, strata::kernels::exl3_prefill_group_bytes(n_rows6b, kNE6b)));
+            CUDA_CHECK(cudaMemcpy(d_ids6b, h_ids6b.data(), h_ids6b.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_x6b, h_x6b.data(), h_x6b.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+            strata::kernels::exl3_prefill_group(d_ids6b, n_rows6b, kK6b, kNE6b, d_tbl6b, d_slot6b, d_src6b, nullptr);
+            strata::kernels::Exl3PrefillBatch b6b{};
+            b6b.e0 = 0; b6b.e1 = kNE6b;
+            b6b.blob[0] = d_blob417;
+            b6b.blob[1] = d_blob417_shared;
+            b6b.blob[2] = d_blob265;
+            b6b.blob[3] = d_blob417_shared;
+            strata::kernels::exl3_prefill_experts(b6b, kNE6b, n_rows6b, n_embd, n_ff, 0,
+                                                  d_tbl6b, d_x6b, d_src6b, d_h6b, d_dm6b, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<int32_t> h_slot6b(static_cast<size_t>(n_rows6b));
+            std::vector<float> h_dm6b(static_cast<size_t>(n_rows6b) * static_cast<size_t>(n_embd));
+            CUDA_CHECK(cudaMemcpy(h_slot6b.data(), d_slot6b, h_slot6b.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_dm6b.data(), d_dm6b, h_dm6b.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            // Spot-check 24 routed pairs across all 4 experts against exact CPU FP32 matvec
+            auto make_w_f32 = [](const GoldenCase& c) {
+                std::vector<float> w(c.w_inner_16.size());
+                for (size_t i = 0; i < w.size(); ++i) w[i] = strata::kernels::exl3_f16_bits_to_f32(c.w_inner_16[i]);
+                return w;
+            };
+            const auto wg417 = make_w_f32(*g417), wu417 = make_w_f32(*u417), wd417 = make_w_f32(*d417);
+            const auto wg265 = make_w_f32(*g265), wu265 = make_w_f32(*u265), wd265 = make_w_f32(*d265);
+            GoldenCase u417_sh = *u417;
+            u417_sh.suh = g417->suh;
+            float worst_6b = 0.0f;
+            std::vector<float> g_r(static_cast<size_t>(n_ff)), u_r(static_cast<size_t>(n_ff)),
+                               h_r(static_cast<size_t>(n_ff)), y_r(static_cast<size_t>(n_embd));
+            for (int pair = 0; pair < static_cast<int>(n_rows6b); pair += 11) {
+                const int e = h_ids6b[static_cast<size_t>(pair)];
+                const int tok = pair / kK6b;
+                const int row = h_slot6b[static_cast<size_t>(pair)];
+                const float* xt = h_xf6b.data() + static_cast<size_t>(tok) * static_cast<size_t>(n_embd);
+                if (e == 2) {
+                    cpu_exl3_matvec(xt, *g265, wg265, g_r.data());
+                    cpu_exl3_matvec(xt, *u265, wu265, u_r.data());
+                } else {
+                    cpu_exl3_matvec(xt, *g417, wg417, g_r.data());
+                    cpu_exl3_matvec(xt, (e == 0) ? *u417 : u417_sh, wu417, u_r.data());
+                }
+                for (int i = 0; i < n_ff; ++i) {
+                    const float gv = g_r[static_cast<size_t>(i)];
+                    const float sv = (gv / (1.0f + std::exp(-gv))) * u_r[static_cast<size_t>(i)];
+                    h_r[static_cast<size_t>(i)] = strata::kernels::exl3_f16_bits_to_f32(f32_to_f16_bits_host(sv));
+                }
+                if (e == 2) cpu_exl3_matvec(h_r.data(), *d265, wd265, y_r.data());
+                else        cpu_exl3_matvec(h_r.data(), *d417, wd417, y_r.data());
+                const float rel = max_rel_err(h_dm6b.data() + static_cast<size_t>(row) * static_cast<size_t>(n_embd),
+                                              y_r.data(), static_cast<size_t>(n_embd));
+                worst_6b = (std::max)(worst_6b, rel);
+                if (rel >= 2e-3f) {
+                    std::fprintf(stderr, "FAIL Test 6b (pair=%d, e=%d, row=%d): rel=%.6g >= 2e-3\n", pair, e, row, rel);
+                    return 1;
+                }
+            }
+            std::printf("PASS Test 6b: Qwen4 2048x512 GPU exl3_prefill_group + mixed 4.17/2.65bpw (worst rel_err=%.6g < 2e-3)\n",
+                        worst_6b);
+
+            // Quick 16K-layer MoE throughput microbenchmark (256 experts x 512 rows = 131,072 rows)
+            {
+                constexpr int kNEb = 256;
+                constexpr int kNePer = 512;
+                const int64_t n_rows_b = static_cast<int64_t>(kNEb) * kNePer;
+                std::vector<int32_t> hb_bnd(kNEb + 1);
+                for (int i = 0; i <= kNEb; ++i) hb_bnd[static_cast<size_t>(i)] = i * kNePer;
+                int32_t* db_bnd = nullptr;
+                void* db_tbl = nullptr;
+                uint16_t* db_x = nullptr;
+                uint16_t* db_h = nullptr;
+                float* db_dm = nullptr;
+                CUDA_CHECK(cudaMalloc(&db_bnd, hb_bnd.size() * sizeof(int32_t)));
+                CUDA_CHECK(cudaMalloc(&db_tbl, strata::kernels::exl3_prefill_group_bytes(n_rows_b, kNEb)));
+                CUDA_CHECK(cudaMalloc(&db_x, static_cast<size_t>(n_rows_b) * static_cast<size_t>(n_embd) * sizeof(uint16_t)));
+                CUDA_CHECK(cudaMalloc(&db_h, static_cast<size_t>(n_rows_b) * static_cast<size_t>(n_ff) * sizeof(uint16_t)));
+                CUDA_CHECK(cudaMalloc(&db_dm, static_cast<size_t>(n_rows_b) * static_cast<size_t>(n_embd) * sizeof(float)));
+                CUDA_CHECK(cudaMemcpy(db_bnd, hb_bnd.data(), hb_bnd.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemset(db_x, 0x38, static_cast<size_t>(n_rows_b) * static_cast<size_t>(n_embd) * sizeof(uint16_t)));
+                strata::kernels::exl3_prefill_group_bounds(db_bnd, kNEb, db_tbl, nullptr);
+
+                strata::kernels::Exl3PrefillBatch bb{};
+                bb.e0 = 0; bb.e1 = kNEb;
+                for (int i = 0; i < kNEb; ++i) bb.blob[i] = d_blob417_shared;
+
+                cudaEvent_t pe0 = nullptr, pe1 = nullptr;
+                CUDA_CHECK(cudaEventCreate(&pe0));
+                CUDA_CHECK(cudaEventCreate(&pe1));
+                auto bench_pf = [&](int phase) -> double {
+                    strata::kernels::exl3_set_bench_phase(phase);
+                    for (int w = 0; w < 2; ++w)
+                        strata::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
+                                                              db_tbl, db_x, nullptr, db_h, db_dm, nullptr);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    CUDA_CHECK(cudaEventRecord(pe0));
+                    for (int it = 0; it < 5; ++it)
+                        strata::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
+                                                              db_tbl, db_x, nullptr, db_h, db_dm, nullptr);
+                    CUDA_CHECK(cudaEventRecord(pe1));
+                    CUDA_CHECK(cudaEventSynchronize(pe1));
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, pe0, pe1));
+                    strata::kernels::exl3_set_bench_phase(0);
+                    return static_cast<double>(ms) / 5.0;
+                };
+                const double ms_gu = bench_pf(1);
+                const double ms_dn = bench_pf(2);
+                const double ms_tot = bench_pf(0);
+                const double flops_tot = 3.0 * static_cast<double>(n_rows_b) * static_cast<double>(n_embd) * static_cast<double>(n_ff) * 2.0;
+                const double tflops_gu = (flops_tot * (2.0 / 3.0)) / (ms_gu * 1e9);
+                const double tflops_dn = (flops_tot * (1.0 / 3.0)) / (ms_dn * 1e9);
+                const double tflops_tot = flops_tot / (ms_tot * 1e9);
+                std::printf("  [Bench 16K MoE Layer: 256 exp x 512 rows, 4.17bpw shared_suh]\n");
+                std::printf("    GU+SwiGLU: %6.2f ms (%5.1f TFLOPS) | Down: %6.2f ms (%5.1f TFLOPS) | Total: %6.2f ms (%5.1f TFLOPS, 40L=%.0f ms)\n",
+                            ms_gu, tflops_gu, ms_dn, tflops_dn, ms_tot, tflops_tot, ms_tot * 40.0);
+
+                // Realistic 16K benchmark: distinct suh (flags=0, matching 4.17bpw pack) + indirect 16K src
+                for (int i = 0; i < kNEb; ++i) bb.blob[i] = d_blob417;
+                std::vector<int32_t> hb_src(static_cast<size_t>(n_rows_b));
+                for (int64_t r = 0; r < n_rows_b; ++r) hb_src[static_cast<size_t>(r)] = static_cast<int32_t>((r * 2654435761ull) & 16383ull);
+                int32_t* db_src = nullptr;
+                CUDA_CHECK(cudaMalloc(&db_src, hb_src.size() * sizeof(int32_t)));
+                CUDA_CHECK(cudaMemcpy(db_src, hb_src.data(), hb_src.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                auto bench_pf_real = [&](int phase) -> double {
+                    strata::kernels::exl3_set_bench_phase(phase);
+                    for (int w = 0; w < 2; ++w)
+                        strata::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
+                                                              db_tbl, db_x, db_src, db_h, db_dm, nullptr);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    CUDA_CHECK(cudaEventRecord(pe0));
+                    for (int it = 0; it < 5; ++it)
+                        strata::kernels::exl3_prefill_experts(bb, kNEb, n_rows_b, n_embd, n_ff, 0,
+                                                              db_tbl, db_x, db_src, db_h, db_dm, nullptr);
+                    CUDA_CHECK(cudaEventRecord(pe1));
+                    CUDA_CHECK(cudaEventSynchronize(pe1));
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, pe0, pe1));
+                    strata::kernels::exl3_set_bench_phase(0);
+                    return static_cast<double>(ms) / 5.0;
+                };
+                const double ms_gu_r = bench_pf_real(1);
+                const double ms_dn_r = bench_pf_real(2);
+                const double ms_tot_r = bench_pf_real(0);
+                std::printf("  [Bench 16K MoE Layer: 256 exp x 512 rows, 4.17bpw distinct_suh + indirect 16K src]\n");
+                std::printf("    GU+SwiGLU: %6.2f ms (%5.1f TFLOPS) | Down: %6.2f ms (%5.1f TFLOPS) | Total: %6.2f ms (%5.1f TFLOPS, 40L=%.0f ms)\n",
+                            ms_gu_r, (flops_tot * (2.0 / 3.0)) / (ms_gu_r * 1e9),
+                            ms_dn_r, (flops_tot * (1.0 / 3.0)) / (ms_dn_r * 1e9),
+                            ms_tot_r, flops_tot / (ms_tot_r * 1e9), ms_tot_r * 40.0);
+                CUDA_CHECK(cudaFree(db_src));
+                CUDA_CHECK(cudaEventDestroy(pe0));
+                CUDA_CHECK(cudaEventDestroy(pe1));
+                CUDA_CHECK(cudaFree(db_bnd));
+                CUDA_CHECK(cudaFree(db_tbl));
+                CUDA_CHECK(cudaFree(db_x));
+                CUDA_CHECK(cudaFree(db_h));
+                CUDA_CHECK(cudaFree(db_dm));
+            }
+
+            CUDA_CHECK(cudaFree(d_ids6b));
+            CUDA_CHECK(cudaFree(d_slot6b));
+            CUDA_CHECK(cudaFree(d_src6b));
+            CUDA_CHECK(cudaFree(d_x6b));
+            CUDA_CHECK(cudaFree(d_h6b));
+            CUDA_CHECK(cudaFree(d_dm6b));
+            CUDA_CHECK(cudaFree(d_tbl6b));
+        }
+
+        for (int e = 0; e < kNumTestExp; ++e) CUDA_CHECK(cudaFree(exps[e].d_blob));
+        CUDA_CHECK(cudaFree(d_x16));
+        CUDA_CHECK(cudaFree(d_h16));
+        CUDA_CHECK(cudaFree(d_dm));
+        CUDA_CHECK(cudaFree(d_bnd));
+        CUDA_CHECK(cudaFree(d_src_pf));
+        CUDA_CHECK(cudaFree(d_tbl));
     }
 
     CUDA_CHECK(cudaFree(d_blob417));
