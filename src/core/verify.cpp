@@ -2073,12 +2073,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     cudaMemset(arena_, 0, count.used);
-    {
-        const auto& lay_m = strata::kernels::cpu::expert_layout();
-        if (lay_m.mixed_experts && d_expert_tier_ != nullptr && !lay_m.expert_class.empty()) {
-            cudaMemcpy(d_expert_tier_, lay_m.expert_class.data(), lay_m.expert_class.size(), cudaMemcpyHostToDevice);
-        }
-    }
     if (lora_ != nullptr && !lora_->empty()) alloc_lora_scratch();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     // Queue 12 (Item M5): Zero-host-bounce Layer 1 PLE buffer + high-priority helper stream on stage 0.
@@ -2148,6 +2142,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (cudaMemcpy(one_, &one, sizeof one, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "verify: the arena could not be set";
             return false;
+        }
+        const auto& lay_m = strata::kernels::cpu::expert_layout();
+        if (lay_m.mixed_experts && d_expert_tier_ != nullptr && !lay_m.expert_class.empty()) {
+            if (cudaMemcpy(d_expert_tier_, lay_m.expert_class.data(), lay_m.expert_class.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "verify: the mixed expert tier table could not be uploaded";
+                return false;
+            }
         }
     }
     {   // APR (prism.hadamard, hadamard.txt): the sign vectors on this device, before any graph capture
