@@ -99,6 +99,19 @@ __device__ __forceinline__ uint16_t f32_to_fp16_u16(float f) {
     return *reinterpret_cast<const uint16_t*>(&hh);
 }
 
+__device__ __forceinline__ float bf16_u16_to_f32(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    return __uint_as_float(u);
+}
+
+// ---------------------------------------------------------------------------
+// BF16 Dequantizer: raw uint16 [n] -> f32 [n] (exact 0-ULP bit shift)
+// ---------------------------------------------------------------------------
+__global__ void k_dequant_bf16(const uint16_t* __restrict__ raw, float* __restrict__ out, int64_t n) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = bf16_u16_to_f32(raw[idx]);
+}
+
 // ---------------------------------------------------------------------------
 // Q8_0 Dequantizer: raw [n_blocks * 34] -> f32 [n_blocks * 32]
 // ---------------------------------------------------------------------------
@@ -779,8 +792,369 @@ __global__ void k_quant_iq3_s(
 }
 
 // ---------------------------------------------------------------------------
+// Q6_K (GGML type 14, 210 B / 256 weights) Block-AP Kernel
+// 16 subblocks of 16 weights per superblock; 16 threads/sb (8 sb per 128-thread block)
+// Exact GGML block_q6_K layout: ql[128], qh[64], scales[16], d[2]
+// ---------------------------------------------------------------------------
+__global__ void k_quant_q6_k(
+    const float* __restrict__ W,   // [n_sb * 256]
+    const float* __restrict__ H,   // [n_sb * 256] or nullptr
+    uint8_t* __restrict__ out,     // [n_sb * 210]
+    int64_t n_sb,
+    int rtn
+) {
+    int tid = threadIdx.x;
+    int sb_local = tid >> 4;        // 0..7
+    int sub = tid & 15;             // 0..15
+    int64_t sb = (int64_t)blockIdx.x * 8 + sb_local;
+    bool active = (sb < n_sb);
+
+    float x[16], hw[16];
+    float amax = 0.0f, vmax = 0.0f;
+    if (active) {
+        const float* wx = W + sb * 256 + sub * 16;
+        const float* hx = H ? (H + sb * 256 + sub * 16) : nullptr;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            x[i] = wx[i];
+            hw[i] = (hx && !rtn) ? fmaxf(hx[i], 1e-12f) : 1.0f;
+            float ax = fabsf(x[i]);
+            if (ax > amax) { amax = ax; vmax = x[i]; }
+        }
+    }
+    float dl_opt = (vmax >= 0.0f) ? (-amax / 32.0f) : (amax / 32.0f);
+
+    if (active && !rtn && amax > 1e-12f) {
+        const float facs[6] = {0.80f, 0.86f, 0.92f, 0.96f, 1.00f, 1.05f};
+        float best_err = 1e38f;
+        float best_dl = dl_opt;
+        for (int sgn_i = 0; sgn_i < 2; ++sgn_i) {
+            float sgn = sgn_i ? 1.0f : -1.0f;
+            for (int f = 0; f < 6; ++f) {
+                float dl_t = sgn * (amax / 32.0f) * facs[f];
+                for (int it = 0; it < 2; ++it) {
+                    float inv = (fabsf(dl_t) > 1e-12f) ? (1.0f / dl_t) : 0.0f;
+                    float num = 0.0f, den = 0.0f;
+                    for (int i = 0; i < 16; ++i) {
+                        float q = clampf(rintf(x[i] * inv), -32.0f, 31.0f);
+                        num += hw[i] * x[i] * q;
+                        den += hw[i] * q * q;
+                    }
+                    if (den > 1e-12f) dl_t = num / den;
+                }
+                float inv = (fabsf(dl_t) > 1e-12f) ? (1.0f / dl_t) : 0.0f;
+                float err = 0.0f;
+                for (int i = 0; i < 16; ++i) {
+                    float q = clampf(rintf(x[i] * inv), -32.0f, 31.0f);
+                    float diff = dl_t * q - x[i];
+                    err += hw[i] * diff * diff;
+                }
+                if (err < best_err) { best_err = err; best_dl = dl_t; }
+            }
+        }
+        dl_opt = best_dl;
+    }
+
+    float a_sub = 0.0f, b_sub = 0.0f;
+    if (active && fabsf(dl_opt) > 1e-12f) {
+        float inv = 1.0f / dl_opt;
+        for (int i = 0; i < 16; ++i) {
+            float q = clampf(rintf(x[i] * inv), -32.0f, 31.0f);
+            a_sub += hw[i] * x[i] * q;
+            b_sub += hw[i] * q * q;
+        }
+    }
+
+    __shared__ float sm_dl[8][16];
+    __shared__ float sm_a[8][16];
+    __shared__ float sm_b[8][16];
+    __shared__ uint16_t sm_d[8];
+    __shared__ int8_t sm_sc[8][16];
+    __shared__ uint8_t sm_L[8][256];
+
+    sm_dl[sb_local][sub] = dl_opt;
+    sm_a[sb_local][sub] = a_sub;
+    sm_b[sb_local][sub] = b_sub;
+    __syncwarp();
+
+    if (active && sub == 0) {
+        float dl_amax = 0.0f, dl_vmax = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            float ad = fabsf(sm_dl[sb_local][j]);
+            if (ad > dl_amax) { dl_amax = ad; dl_vmax = sm_dl[sb_local][j]; }
+        }
+        float d_base = (dl_vmax >= 0.0f) ? (-dl_amax / 128.0f) : (dl_amax / 128.0f);
+        float best_d = (dl_amax > 1e-12f) ? d_base : 0.0f;
+        if (!rtn && dl_amax > 1e-12f) {
+            const float facs[8] = {0.86f, 0.90f, 0.94f, 0.97f, 1.00f, 1.03f, 1.06f, 1.10f};
+            float best_e = 1e38f;
+            for (int si = 0; si < 2; ++si) {
+                float sgn = si ? -1.0f : 1.0f;
+                for (int f = 0; f < 8; ++f) {
+                    float dc = sgn * d_base * facs[f];
+                    float inv = (fabsf(dc) > 1e-12f) ? (1.0f / dc) : 0.0f;
+                    float num = 0.0f, den = 0.0f;
+                    float sc_c[16];
+                    for (int j = 0; j < 16; ++j) {
+                        sc_c[j] = clampf(rintf(sm_dl[sb_local][j] * inv), -128.0f, 127.0f);
+                        num += sm_a[sb_local][j] * sc_c[j];
+                        den += sm_b[sb_local][j] * sc_c[j] * sc_c[j];
+                    }
+                    float dr = (den > 1e-12f) ? (num / den) : dc;
+                    float err = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        float dlc = dr * sc_c[j];
+                        err += sm_b[sb_local][j] * dlc * dlc - 2.0f * sm_a[sb_local][j] * dlc;
+                    }
+                    if (err < best_e) { best_e = err; best_d = dr; }
+                }
+            }
+        }
+        sm_d[sb_local] = f32_to_fp16_u16(best_d);
+    }
+    __syncwarp();
+
+    if (active) {
+        float d_eff = fp16_u16_to_f32(sm_d[sb_local]);
+        int sc_i = (fabsf(d_eff) > 1e-12f) ? (int)clampf(rintf(dl_opt / d_eff), -128.0f, 127.0f) : 0;
+
+        if (!rtn && fabsf(d_eff) > 1e-12f) {
+            float best_e = 1e38f;
+            int best_sc = sc_i;
+            for (int ds = -2; ds <= 2; ++ds) {
+                int st = min(max(sc_i + ds, -128), 127);
+                float dlt = d_eff * (float)st;
+                float inv = (fabsf(dlt) > 1e-12f) ? (1.0f / dlt) : 0.0f;
+                float err = 0.0f;
+                for (int i = 0; i < 16; ++i) {
+                    float q = (fabsf(dlt) > 1e-12f) ? clampf(rintf(x[i] * inv), -32.0f, 31.0f) : 0.0f;
+                    float diff = dlt * q - x[i];
+                    err += hw[i] * diff * diff;
+                }
+                if (err < best_e) { best_e = err; best_sc = st; }
+            }
+            sc_i = best_sc;
+        }
+
+        sm_sc[sb_local][sub] = (int8_t)sc_i;
+        float dl_f = d_eff * (float)sc_i;
+        float inv_f = (fabsf(dl_f) > 1e-12f) ? (1.0f / dl_f) : 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            int q = (fabsf(dl_f) > 1e-12f) ? (int)clampf(rintf(x[i] * inv_f), -32.0f, 31.0f) : 0;
+            sm_L[sb_local][sub * 16 + i] = (uint8_t)(q + 32);
+        }
+    }
+    __syncwarp();
+
+    if (active && sub == 0) {
+        uint8_t* dst = out + sb * 210;
+        uint8_t* ql = dst;
+        uint8_t* qh = dst + 128;
+        const uint8_t* L = sm_L[sb_local];
+        for (int h = 0; h < 2; ++h) {
+            int j = 128 * h;
+            for (int l = 0; l < 32; ++l) {
+                uint8_t L1 = L[j + l +  0];
+                uint8_t L2 = L[j + l + 32];
+                uint8_t L3 = L[j + l + 64];
+                uint8_t L4 = L[j + l + 96];
+                ql[64 * h + l +  0] = (uint8_t)((L1 & 0x0Fu) | ((L3 & 0x0Fu) << 4));
+                ql[64 * h + l + 32] = (uint8_t)((L2 & 0x0Fu) | ((L4 & 0x0Fu) << 4));
+                qh[32 * h + l]      = (uint8_t)(((L1 >> 4) & 3u) | (((L2 >> 4) & 3u) << 2) |
+                                                (((L3 >> 4) & 3u) << 4) | (((L4 >> 4) & 3u) << 6));
+            }
+        }
+        for (int ib = 0; ib < 16; ++ib) {
+            dst[192 + ib] = (uint8_t)sm_sc[sb_local][ib];
+        }
+        uint16_t du = sm_d[sb_local];
+        dst[208] = du & 0xFF;
+        dst[209] = du >> 8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact Per-Expert Hessian-Weighted MSE directly from Packed GGML Blocks
+// 1 block (256 threads) per expert -> exact float64 sum_{i,j} h_j (W[i,j] - dequant(Q)[i,j])^2
+// ---------------------------------------------------------------------------
+__global__ void k_wmse_packed(
+    int fmt,
+    const float* __restrict__ W,         // [n_e * sb_per_e * 256]
+    const float* __restrict__ H,         // [n_e * sb_per_e * 256] or nullptr
+    const uint8_t* __restrict__ packed,  // [n_e * sb_per_e * bsize]
+    double* __restrict__ mse_out,        // [n_e]
+    int n_e,
+    int sb_per_e
+) {
+    int e = blockIdx.x;
+    if (e >= n_e) return;
+    int tid = threadIdx.x;
+
+    int bsize = (fmt == 14) ? 210 : (fmt == 13) ? 176 : (fmt == 23) ? 136 : 110;
+    int64_t sb_base = (int64_t)e * sb_per_e;
+
+    double acc = 0.0;
+    for (int sbl = tid; sbl < sb_per_e; sbl += blockDim.x) {
+        int64_t sb = sb_base + sbl;
+        const float* wx = W + sb * 256;
+        const float* hx = H ? (H + sb * 256) : nullptr;
+        const uint8_t* p = packed + sb * bsize;
+
+        if (fmt == 14) {
+            // Q6_K: ql[128], qh[64], scales[16], d[2]
+            uint16_t du = (uint16_t)p[208] | ((uint16_t)p[209] << 8);
+            float d = fp16_u16_to_f32(du);
+            const uint8_t* ql = p;
+            const uint8_t* qh = p + 128;
+            const int8_t* sc = (const int8_t*)(p + 192);
+            for (int h = 0; h < 2; ++h) {
+                int y0 = 128 * h;
+                const uint8_t* qlh = ql + 64 * h;
+                const uint8_t* qhh = qh + 32 * h;
+                const int8_t* sch = sc + 8 * h;
+                for (int l = 0; l < 32; ++l) {
+                    int is = l >> 4;
+                    int q1 = (int)((qlh[l +  0] & 0xF) | (((qhh[l] >> 0) & 3) << 4)) - 32;
+                    int q2 = (int)((qlh[l + 32] & 0xF) | (((qhh[l] >> 2) & 3) << 4)) - 32;
+                    int q3 = (int)((qlh[l +  0] >> 4)  | (((qhh[l] >> 4) & 3) << 4)) - 32;
+                    int q4 = (int)((qlh[l + 32] >> 4)  | (((qhh[l] >> 6) & 3) << 4)) - 32;
+                    float y1 = d * (float)sch[is + 0] * (float)q1;
+                    float y2 = d * (float)sch[is + 2] * (float)q2;
+                    float y3 = d * (float)sch[is + 4] * (float)q3;
+                    float y4 = d * (float)sch[is + 6] * (float)q4;
+                    double d1 = (double)y1 - (double)wx[y0 + l +  0];
+                    double d2 = (double)y2 - (double)wx[y0 + l + 32];
+                    double d3 = (double)y3 - (double)wx[y0 + l + 64];
+                    double d4 = (double)y4 - (double)wx[y0 + l + 96];
+                    double h1 = hx ? (double)hx[y0 + l +  0] : 1.0;
+                    double h2 = hx ? (double)hx[y0 + l + 32] : 1.0;
+                    double h3 = hx ? (double)hx[y0 + l + 64] : 1.0;
+                    double h4 = hx ? (double)hx[y0 + l + 96] : 1.0;
+                    acc += h1 * d1 * d1 + h2 * d2 * d2 + h3 * d3 * d3 + h4 * d4 * d4;
+                }
+            }
+        } else if (fmt == 13) {
+            // Q5_K: d[2], dmin[2], scales[12], qh[32], qs[128]
+            float d = fp16_u16_to_f32((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            float dmin = fp16_u16_to_f32((uint16_t)p[2] | ((uint16_t)p[3] << 8));
+            const uint8_t* scales = p + 4;
+            const uint8_t* qh = p + 16;
+            const uint8_t* qs = p + 48;
+            uint8_t sc[8], m[8];
+            for (int j = 0; j < 4; ++j) {
+                sc[j] = scales[j] & 63;
+                m[j] = scales[j + 4] & 63;
+            }
+            for (int j = 4; j < 8; ++j) {
+                sc[j] = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4);
+                m[j] = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+            }
+            uint8_t u1 = 1, u2 = 2;
+            for (int g = 0; g < 4; ++g) {
+                float d1 = d * (float)sc[2 * g], m1 = dmin * (float)m[2 * g];
+                float d2 = d * (float)sc[2 * g + 1], m2 = dmin * (float)m[2 * g + 1];
+                const uint8_t* ql = qs + 32 * g;
+                for (int l = 0; l < 32; ++l) {
+                    float y1 = d1 * (float)((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m1;
+                    float y2 = d2 * (float)((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
+                    int i1 = 64 * g + l;
+                    int i2 = 64 * g + 32 + l;
+                    double e1 = (double)y1 - (double)wx[i1];
+                    double e2 = (double)y2 - (double)wx[i2];
+                    double h1 = hx ? (double)hx[i1] : 1.0;
+                    double h2 = hx ? (double)hx[i2] : 1.0;
+                    acc += h1 * e1 * e1 + h2 * e2 * e2;
+                }
+                u1 <<= 2;
+                u2 <<= 2;
+            }
+        } else if (fmt == 23) {
+            // IQ4_XS: d[2], scales_h[2], scales_l[4], qs[128]
+            float d = fp16_u16_to_f32((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            uint16_t sh = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
+            const uint8_t* sl = p + 4;
+            const uint8_t* qs = p + 8;
+            for (int ib = 0; ib < 8; ++ib) {
+                int ls = ((sl[ib >> 1] >> (4 * (ib & 1))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+                float dl = d * (float)(ls - 32);
+                const uint8_t* q = qs + 16 * ib;
+                for (int j = 0; j < 16; ++j) {
+                    float y1 = dl * (float)d_kvalues_iq4nl[q[j] & 0xF];
+                    float y2 = dl * (float)d_kvalues_iq4nl[q[j] >> 4];
+                    int i1 = 32 * ib + j;
+                    int i2 = 32 * ib + 16 + j;
+                    double e1 = (double)y1 - (double)wx[i1];
+                    double e2 = (double)y2 - (double)wx[i2];
+                    double h1 = hx ? (double)hx[i1] : 1.0;
+                    double h2 = hx ? (double)hx[i2] : 1.0;
+                    acc += h1 * e1 * e1 + h2 * e2 * e2;
+                }
+            }
+        } else if (fmt == 21) {
+            // IQ3_S: d[2], qs[64], qh[8], signs[32], scales[4]
+            float d = fp16_u16_to_f32((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            const uint8_t* qs = p + 2;
+            const uint8_t* qh = p + 66;
+            const uint8_t* sg = p + 74;
+            const uint8_t* sc = p + 106;
+            for (int ib = 0; ib < 8; ++ib) {
+                int s4 = (sc[ib >> 1] >> (4 * (ib & 1))) & 0xF;
+                float db = d * (float)(1 + 2 * s4);
+                for (int l = 0; l < 4; ++l) {
+                    int idx1 = (int)qs[8 * ib + 2 * l + 0] | (((int)qh[ib] << (8 - 2 * l)) & 256);
+                    int idx2 = (int)qs[8 * ib + 2 * l + 1] | (((int)qh[ib] << (7 - 2 * l)) & 256);
+                    uint32_t g1 = d_iq3s_grid[idx1];
+                    uint32_t g2 = d_iq3s_grid[idx2];
+                    uint8_t sbyte = sg[4 * ib + l];
+                    for (int j = 0; j < 4; ++j) {
+                        float y1 = db * (float)((g1 >> (8 * j)) & 0xFFu) * ((sbyte & (1 << j)) ? -1.0f : 1.0f);
+                        float y2 = db * (float)((g2 >> (8 * j)) & 0xFFu) * ((sbyte & (1 << (j + 4))) ? -1.0f : 1.0f);
+                        int i1 = 32 * ib + 8 * l + j;
+                        int i2 = 32 * ib + 8 * l + 4 + j;
+                        double e1 = (double)y1 - (double)wx[i1];
+                        double e2 = (double)y2 - (double)wx[i2];
+                        double h1 = hx ? (double)hx[i1] : 1.0;
+                        double h2 = hx ? (double)hx[i2] : 1.0;
+                        acc += h1 * e1 * e1 + h2 * e2 * e2;
+                    }
+                }
+            }
+        }
+    }
+
+    __shared__ double sm[256];
+    sm[tid] = acc;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sm[tid] += sm[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) mse_out[e] = sm[0];
+}
+
+// ---------------------------------------------------------------------------
 // C ABI Exports for Python ctypes
 // ---------------------------------------------------------------------------
+static inline int eqat_fmt_bsize(int fmt) {
+    if (fmt == 14) return 210; // Q6_K
+    if (fmt == 13) return 176; // Q5_K
+    if (fmt == 23) return 136; // IQ4_XS
+    if (fmt == 21) return 110; // IQ3_S
+    return 0;
+}
+
+static inline void eqat_launch_quant(int fmt, const float* d_W, const float* d_H, uint8_t* d_out, int64_t n_sb, int rtn) {
+    if (fmt == 14) {
+        k_quant_q6_k<<<(int)((n_sb + 7) / 8), 128>>>(d_W, d_H, d_out, n_sb, rtn);
+    } else if (fmt == 13) {
+        k_quant_q5_k<<<(int)((n_sb + 15) / 16), 128>>>(d_W, d_H, d_out, n_sb, rtn);
+    } else if (fmt == 23) {
+        k_quant_iq4_xs<<<(int)((n_sb + 15) / 16), 128>>>(d_W, d_H, d_out, n_sb, rtn);
+    } else if (fmt == 21) {
+        k_quant_iq3_s<<<(int)n_sb, 64>>>(d_W, d_H, d_out, n_sb, rtn);
+    }
+}
+
 extern "C" {
 
 int eqat_set_device(int gpu_id) {
@@ -788,14 +1162,15 @@ int eqat_set_device(int gpu_id) {
 }
 
 int eqat_quantize_f32(
-    int fmt,            // 13 = Q5_K, 23 = IQ4_XS, 21 = IQ3_S
+    int fmt,            // 14 = Q6_K, 13 = Q5_K, 23 = IQ4_XS, 21 = IQ3_S
     const float* h_W,   // [n_sb * 256] host float32
     const float* h_H,   // [n_sb * 256] host float32 or nullptr
     uint8_t* h_out,     // [n_sb * bsize] host uint8
     int64_t n_sb,
     int rtn
 ) {
-    int bsize = (fmt == 13) ? 176 : (fmt == 23) ? 136 : 110;
+    int bsize = eqat_fmt_bsize(fmt);
+    if (bsize <= 0) return -1;
     float *d_W = nullptr, *d_H = nullptr;
     uint8_t *d_out = nullptr;
     size_t w_bytes = (size_t)n_sb * 256 * sizeof(float);
@@ -810,15 +1185,7 @@ int eqat_quantize_f32(
     cudaMemcpy(d_W, h_W, w_bytes, cudaMemcpyHostToDevice);
     if (h_H) cudaMemcpy(d_H, h_H, w_bytes, cudaMemcpyHostToDevice);
 
-    if (fmt == 13) {
-        int grid = (int)((n_sb + 15) / 16);
-        k_quant_q5_k<<<grid, 128>>>(d_W, d_H, d_out, n_sb, rtn);
-    } else if (fmt == 23) {
-        int grid = (int)((n_sb + 15) / 16);
-        k_quant_iq4_xs<<<grid, 128>>>(d_W, d_H, d_out, n_sb, rtn);
-    } else if (fmt == 21) {
-        k_quant_iq3_s<<<(int)n_sb, 64>>>(d_W, d_H, d_out, n_sb, rtn);
-    }
+    eqat_launch_quant(fmt, d_W, d_H, d_out, n_sb, rtn);
     e = cudaDeviceSynchronize();
     if (e == cudaSuccess) {
         e = cudaMemcpy(h_out, d_out, o_bytes, cudaMemcpyDeviceToHost);
@@ -845,7 +1212,7 @@ __global__ void k_expand_h(
 }
 
 int eqat_quantize_q8_batch(
-    int fmt,                  // 13 = Q5_K, 23 = IQ4_XS, 21 = IQ3_S
+    int fmt,                  // 14 = Q6_K, 13 = Q5_K, 23 = IQ4_XS, 21 = IQ3_S
     const uint8_t* h_q8_raw,  // [n_e * rows * cols / 32 * 34]
     const float* h_H_cols,    // [n_e * cols] or nullptr
     uint8_t* h_out,           // [n_e * rows * cols / 256 * bsize]
@@ -855,7 +1222,8 @@ int eqat_quantize_q8_batch(
     int64_t total_w = (int64_t)n_e * rows * cols;
     int64_t n_q8 = total_w / 32;
     int64_t n_sb = total_w / 256;
-    int bsize = (fmt == 13) ? 176 : (fmt == 23) ? 136 : 110;
+    int bsize = eqat_fmt_bsize(fmt);
+    if (bsize <= 0) return -1;
 
     uint8_t *d_raw = nullptr, *d_out = nullptr;
     float *d_W = nullptr, *d_Hc = nullptr, *d_H = nullptr;
@@ -874,13 +1242,7 @@ int eqat_quantize_q8_batch(
     cudaMemcpy(d_raw, h_q8_raw, (size_t)n_q8 * 34, cudaMemcpyHostToDevice);
     k_dequant_q8_0<<<(int)((total_w + 255) / 256), 256>>>(d_raw, d_W, n_q8);
 
-    if (fmt == 13) {
-        k_quant_q5_k<<<(int)((n_sb + 15) / 16), 128>>>(d_W, d_H, d_out, n_sb, rtn);
-    } else if (fmt == 23) {
-        k_quant_iq4_xs<<<(int)((n_sb + 15) / 16), 128>>>(d_W, d_H, d_out, n_sb, rtn);
-    } else if (fmt == 21) {
-        k_quant_iq3_s<<<(int)n_sb, 64>>>(d_W, d_H, d_out, n_sb, rtn);
-    }
+    eqat_launch_quant(fmt, d_W, d_H, d_out, n_sb, rtn);
     e = cudaDeviceSynchronize();
     if (e == cudaSuccess) {
         e = cudaMemcpy(h_out, d_out, (size_t)n_sb * bsize, cudaMemcpyDeviceToHost);
@@ -890,6 +1252,71 @@ int eqat_quantize_q8_batch(
     cudaFree(d_out);
     cudaFree(d_Hc);
     cudaFree(d_H);
+    return (int)e;
+}
+
+// Fast fused native BF16 -> dequant -> Block-AP quantize + optional exact per-expert Hessian-weighted MSE
+int eqat_quantize_bf16_batch(
+    int fmt,                    // 14 = Q6_K, 13 = Q5_K, 23 = IQ4_XS, 21 = IQ3_S
+    const uint16_t* h_bf16_raw, // [n_exp * rows * cols] raw BF16 uint16
+    const float* h_H_cols,      // [n_exp * cols] or nullptr
+    uint8_t* h_out,             // [n_exp * rows * cols / 256 * bsize] or nullptr (if only MSE desired)
+    int n_exp, int rows, int cols,
+    int rtn,
+    double* h_mse_out           // [n_exp] or nullptr
+) {
+    int64_t total_w = (int64_t)n_exp * rows * cols;
+    int64_t n_sb = total_w / 256;
+    int sb_per_e = (rows * cols) / 256;
+    int bsize = eqat_fmt_bsize(fmt);
+    if (bsize <= 0) return -1;
+
+    uint16_t *d_raw = nullptr;
+    uint8_t *d_out = nullptr;
+    float *d_W = nullptr, *d_Hc = nullptr, *d_H = nullptr;
+    double *d_mse = nullptr;
+    cudaError_t e;
+    if ((e = cudaMalloc(&d_raw, (size_t)total_w * sizeof(uint16_t))) != cudaSuccess) return (int)e;
+    if ((e = cudaMalloc(&d_W, (size_t)total_w * sizeof(float))) != cudaSuccess) { cudaFree(d_raw); return (int)e; }
+    if ((e = cudaMalloc(&d_out, (size_t)n_sb * bsize)) != cudaSuccess) { cudaFree(d_raw); cudaFree(d_W); return (int)e; }
+    if (h_H_cols && (!rtn || h_mse_out != nullptr)) {
+        if ((e = cudaMalloc(&d_Hc, (size_t)n_exp * cols * sizeof(float))) != cudaSuccess) {
+            cudaFree(d_raw); cudaFree(d_W); cudaFree(d_out); return (int)e;
+        }
+        if ((e = cudaMalloc(&d_H, (size_t)total_w * sizeof(float))) != cudaSuccess) {
+            cudaFree(d_raw); cudaFree(d_W); cudaFree(d_out); cudaFree(d_Hc); return (int)e;
+        }
+        cudaMemcpy(d_Hc, h_H_cols, (size_t)n_exp * cols * sizeof(float), cudaMemcpyHostToDevice);
+        k_expand_h<<<(int)((total_w + 255) / 256), 256>>>(d_Hc, d_H, n_exp, rows, cols);
+    }
+    if (h_mse_out != nullptr) {
+        if ((e = cudaMalloc(&d_mse, (size_t)n_exp * sizeof(double))) != cudaSuccess) {
+            cudaFree(d_raw); cudaFree(d_W); cudaFree(d_out); cudaFree(d_Hc); cudaFree(d_H); return (int)e;
+        }
+    }
+
+    cudaMemcpy(d_raw, h_bf16_raw, (size_t)total_w * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    k_dequant_bf16<<<(int)((total_w + 255) / 256), 256>>>(d_raw, d_W, total_w);
+
+    eqat_launch_quant(fmt, d_W, d_H, d_out, n_sb, rtn);
+
+    if (h_mse_out != nullptr) {
+        k_wmse_packed<<<n_exp, 256>>>(fmt, d_W, d_H, d_out, d_mse, n_exp, sb_per_e);
+    }
+
+    e = cudaDeviceSynchronize();
+    if (e == cudaSuccess && h_out != nullptr) {
+        e = cudaMemcpy(h_out, d_out, (size_t)n_sb * bsize, cudaMemcpyDeviceToHost);
+    }
+    if (e == cudaSuccess && h_mse_out != nullptr) {
+        e = cudaMemcpy(h_mse_out, d_mse, (size_t)n_exp * sizeof(double), cudaMemcpyDeviceToHost);
+    }
+    cudaFree(d_raw);
+    cudaFree(d_W);
+    cudaFree(d_out);
+    cudaFree(d_Hc);
+    cudaFree(d_H);
+    cudaFree(d_mse);
     return (int)e;
 }
 
