@@ -97,6 +97,7 @@ namespace strata::core { void session_set_skip_single_token_scratch(bool skip); 
 #include "strata/core/gated_proposal.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
+#include "strata/kernels/q80_screen.hpp"
 #include "strata/core/draft_cap.hpp"
 #endif
 #if defined(STRATA_HAS_EMBEDDED_SPLIT_QWEN4_2) || defined(STRATA_HAS_EMBEDDED_SPLIT_QWEN4_4) || \
@@ -9457,9 +9458,19 @@ int main(int argc, char** argv) {
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
+    int64_t vram_dense_mib = 0;
+    int64_t vram_kv_mib = 0;
     strata::core::SharedKvPool shared_kv_pool;
     {
         const strata::core::OnDevice on0(primary_device);   // STRATA_PRIMARY_DEVICE (upstream: a literal 0)
+        size_t fb_pre_kv = 0, tb_pre_kv = 0;
+        if (cudaMemGetInfo(&fb_pre_kv, &tb_pre_kv) == cudaSuccess) {
+            const uint64_t mrope_b = (d_mrope != nullptr) ? (uint64_t) mrope_host.size() * sizeof(int32_t) : 0ull;
+            if (init_vram_free > (uint64_t) fb_pre_kv + mrope_b)
+                vram_dense_mib = (int64_t) ((init_vram_free - (uint64_t) fb_pre_kv - mrope_b) >> 20);
+        } else {
+            (void) cudaGetLastError();
+        }
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
         // the elastic K/V (--kv-grow, see kvg_ensure): one GPU, the whole K/V in VRAM (no streaming), a profiled cache
         // that can give slots up, and every expert in RAM for the CPU to compute the ones it gives up
@@ -9548,6 +9559,12 @@ int main(int argc, char** argv) {
                          (unsigned long long) ple_table.rows(), o.ple_gguf.c_str(), ple_table.format(),
                          ple_table.head_dim(), ple_table.row_bytes(),
                          ple_table.mode() == strata::kernels::PleIo::Direct ? "direct" : (ple_table.locked() ? "ram" : "mmap"));
+        }
+        size_t fb_post_kv = 0, tb_post_kv = 0;
+        if (fb_pre_kv > 0 && cudaMemGetInfo(&fb_post_kv, &tb_post_kv) == cudaSuccess && fb_pre_kv > fb_post_kv) {
+            vram_kv_mib = (int64_t) (((uint64_t) fb_pre_kv - (uint64_t) fb_post_kv) >> 20);
+        } else {
+            (void) cudaGetLastError();
         }
     }
     mem_mark("the session (KV, GDN state, PLE history)");
@@ -9792,6 +9809,7 @@ int main(int argc, char** argv) {
             cudaMemGetInfo(&fb, &tb);
             std::fprintf(stderr, "slenderengine: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
                          (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
+            if (k == 0) vram_kv_mib += (int64_t) ((bytes * (uint64_t) bslot_ss[k].size()) >> 20);
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         if (fit < 2) {
@@ -10191,6 +10209,29 @@ int main(int argc, char** argv) {
         }
         return bytes;
     };
+    auto df2_screen_reserve_bytes = [&]() -> int64_t {
+#if defined(STRATA_HAVE_DFLASH2)
+        if (!use_df2 || !native_head.loaded() || !strata::kernels::q80_screen_supported((int) g.n_embd)) return 0;
+        const char* scr_env = std::getenv("STRATA_DF2_SCREEN");
+        if (scr_env != nullptr && scr_env[0] == '0') return 0;
+        // Dflash2Drafter::init_screen() allocates q80_screen_bytes + q80_screen_topk_scratch_bytes and requires
+        // +64 MiB free headroom on top, so reserve the screen + scratch + 64 MiB before expert cache auto-sizing.
+        int64_t screen_rows = n_vocab;
+        if (!strata::core::Dflash2Drafter::head_native()) {
+            if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                const long size = std::ftell(f);
+                std::fclose(f);
+                if (size >= 4 && size % 4 == 0) screen_rows = (int64_t) (size / 4) + 512;
+            }
+        }
+        if (screen_rows < 4096) return 0;
+        return (int64_t) strata::kernels::q80_screen_bytes((int) g.n_embd, screen_rows) +
+               (int64_t) strata::kernels::q80_screen_topk_scratch_bytes(screen_rows, 8) + (64 << 20);
+#else
+        return 0;
+#endif
+    };
     float* d_logits = nullptr;
     if ((!native_pack || o.gpu_only_full) && cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -10483,6 +10524,8 @@ int main(int argc, char** argv) {
         // #773: without a RAM budget there is no RAM copy and the file cache IS the expert tier (measured on a
         // 32 GB, 2 x 16 GB rig: forcing unbuffered reads there re-read 163-629 GB from the drive and halved the
         // speed), so STRATA_UNBUFFERED_LOAD=1 is not honoured in that mode
+        const char* ub_env = std::getenv("STRATA_UNBUFFERED_LOAD");
+        const bool ub_forced_on = (ub_env != nullptr && ub_env[0] != '\0' && ub_env[0] != '0');
         if (o.resident_budget > 0) {
             // Auto-enable adaptive RAM tier promotion + direct read-ahead when a resident RAM budget is active
             // (explicit STRATA_RAM_ADAPT=0 / STRATA_DIRECT_AHEAD=0 opt out).
@@ -10491,10 +10534,15 @@ int main(int argc, char** argv) {
             const bool ub = src.set_unbuffered(o.resident_budget, why);
             std::fprintf(stderr, "slenderengine: the file tier reads %s (%s)\n",
                          ub ? "unbuffered" : "through the file cache", why.c_str());
-        } else if (const char* env = std::getenv("STRATA_UNBUFFERED_LOAD"); env != nullptr && env[0] != '\0' &&
-                   env[0] != '0') {
+        } else if (o.resident_cpu_experts && ub_forced_on) {
+            std::string why;
+            const bool ub = src.set_unbuffered(strata::core::FileExpertSource::kResidentWhatFits, why);
+            std::fprintf(stderr, "slenderengine: the file tier reads %s (%s)\n",
+                         ub ? "unbuffered" : "through the file cache", why.c_str());
+        } else if (ub_forced_on) {
             std::fprintf(stderr, "slenderengine: the file tier reads through the file cache (STRATA_UNBUFFERED_LOAD=%s "
-                                 "ignored: without --resident-budget-gib the file cache holds the experts)\n", env);
+                                 "ignored: without --resident-experts or --resident-budget-gib the file cache holds the experts)\n",
+                         ub_env);
         }
 #if defined(_WIN32)
         // the GPU cache's fill and the RAM copy read unbuffered even so: through the mapping their pages sat in the
@@ -10628,7 +10676,8 @@ int main(int argc, char** argv) {
                         int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
                                             ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
 #if defined(STRATA_HAVE_DFLASH2)
-                        if (use_df2 && native_head.loaded()) mtp_b += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging)
+                        if (use_df2 && native_head.loaded())
+                            mtp_b += df2_head_bytes() + df2_screen_reserve_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);
 #endif
                         if (stages.empty())
                             for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
@@ -10954,7 +11003,8 @@ int main(int argc, char** argv) {
             for (const auto& d : slot_mtp)
                 b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) b += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);
+        if (use_df2 && native_head.loaded())
+            b += df2_head_bytes() + df2_screen_reserve_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);
 #endif
         return b;
     }();
@@ -11033,13 +11083,12 @@ int main(int argc, char** argv) {
                 }
             }
 #elif defined(_WIN32) && !defined(STRATA_GPU_METAL)
-            // Windows WDDM CUDA: STRATA_WINDOW_GRAPH_CAP=4 + DFlash2 Windows <=4 graph cap +
-            // kWddmGraphHeadroom=256 MiB + kLateAllocMib=256 MiB already protect the DXGI local VRAM budget.
-            // On >= 10 GiB GPUs (>= 9.5 GiB reported), 640 MiB (was 800 MiB) reclaims 160 MiB (+~90 expert slots)
-            // while keeping ~400-550 MiB free DXGI headroom; keep 800 MiB on < 10 GiB (8 GB) cards.
+            // Windows WDDM CUDA: keep >= 1024 MiB free on >= 10 GiB GPUs so WDDM never pages VRAM to system RAM
+            // (640 MiB left ~400-550 MiB free on 12 GB cards, triggering the 1024 MiB warning and 10x WDDM paging
+            // stalls under long-context / multi-image sessions); keep 800 MiB on < 10 GiB (8 GB) cards.
             // User --vram-reserve-mib or STRATA_WDDM_RESERVE_MIB overrides it.
             const bool gpu_ge_10gib = init_vram_total >= (uint64_t) (9.5 * 1073741824.0);
-            const int kWddmCudaReserveMib = low_vram_profile ? 220 : (gpu_ge_10gib ? 640 : 800);
+            const int kWddmCudaReserveMib = low_vram_profile ? 220 : (gpu_ge_10gib ? 1024 : 800);
             const char* wr_env = slender::env_get("WDDM_RESERVE_MIB");
             const bool wr_given = wr_env != nullptr && wr_env[0] != '\0';
             const int wddm_reserve = wr_given ? (std::max)(0, std::atoi(wr_env)) : kWddmCudaReserveMib;
@@ -11055,6 +11104,36 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "slenderengine: expert cache auto: low-VRAM GPU keeps 220 MiB free "
                                      "(was %d MiB; --vram-reserve-mib N sets it)\n", o.vram_reserve_mib);
                 o.vram_reserve_mib = 220;
+            }
+#endif
+#if defined(STRATA_HAVE_VISION)
+            if (!o.no_vision && !o.mmproj_path.empty()) {
+                const char* vr_env = slender::env_get("VISION_RESERVE_MIB");
+                const bool vr_given = vr_env != nullptr && vr_env[0] != '\0';
+#if defined(_WIN32)
+                const int default_vis_mib = 512;
+#else
+                const int default_vis_mib = 384;
+#endif
+                const int want_vis_mib = vr_given ? (std::max)(0, std::atoi(vr_env)) : default_vis_mib;
+                if (want_vis_mib > 0) {
+                    const int64_t blob_v = (int64_t) nibble_max_slot_bytes();
+                    const int64_t min_slots_v = (o.prefill_chunk > 0 && pf_borrow)
+                        ? ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob_v - 1) / blob_v + g_lend_keep : 1;
+                    const int64_t prefill_mib_v = owned_prefill_mib();
+                    const int64_t base_rsv = (((int64_t) o.vram_reserve_mib + prefill_mib_v) << 20) + mtp_bind + pipe_first;
+                    const int64_t min_cache_b = min_slots_v * blob_v;
+                    const int64_t headroom_for_vis = (int64_t) free_b - base_rsv - min_cache_b;
+                    const int64_t max_vis_mib = headroom_for_vis > 0 ? (headroom_for_vis >> 20) : 0;
+                    const int add_vis_mib = vr_given ? want_vis_mib : (int) (std::min<int64_t>)(want_vis_mib, max_vis_mib);
+                    if (add_vis_mib > 0) {
+                        o.vram_reserve_mib += add_vis_mib;
+                        std::fprintf(stderr,
+                                     "slenderengine: vision active: +%d MiB VRAM reserve for in-process image encoding "
+                                     "(total reserve %d MiB; SLENDER_VISION_RESERVE_MIB or --vram-reserve-mib overrides)\n",
+                                     add_vis_mib, o.vram_reserve_mib);
+                    }
+                }
             }
 #endif
         }
@@ -13189,18 +13268,27 @@ int main(int argc, char** argv) {
     // IQ2_XS (RTX 5090, 64K context) read at 5,624 tok/s in 8192-token chunks and 6,465 in one 32768 chunk (40K
     // -> 18K experts streamed; an NVFP4 pack at 262K: 3,535 -> 5,201).
     int64_t auto_ceiling = (std::min<int64_t>)(o.prefill_auto_max, o.max_context);
-    // Streaming-aware 65280 (<= kMaxChunk) auto chunk cap: when experts stream from RAM on a single card, every chunk
-    // re-streams the RAM-resident experts, so lifting the auto ceiling from 32768 to 65280 (for blobs > 1.5 MiB) cuts
-    // RAM expert streaming passes in half on 64K-128K prompts (the #2090 RAM guard and VRAM loan fit scan still cap
-    // back down cleanly whenever RAM or VRAM is tighter). Packs whose experts all sit in VRAM keep <= 32768.
+    // Streaming-aware 65280 (<= kMaxChunk) auto chunk cap: only lift above 32768 when layer-major prefill is
+    // unavailable/disabled AND lending 65280 does not wipe >75% of VRAM slots (on 12-16 GB GPUs, 65280 borrows
+    // 88% of VRAM slots -> +274 ms refill + +3.5-5.6 GiB RAM demand, while layer-major already runs 50K-65K
+    // prompts in 1 pass without borrowing 88% of VRAM).
     if (o.prefill_auto_bare && o.prefill_auto_cap == 0 && !multi_gpu && !peer.valid() && o.prefill_gfx12_16k &&
         !strata::qwen_defaults_026()) {
         const char* chunk_env = std::getenv(std::strcmp(o.prefill_raise_who, "NVIDIA") == 0 ? "STRATA_NV_CHUNK"
                                                                                             : "STRATA_GFX12_CHUNK");
+        const char* lm_env = std::getenv("STRATA_PREFILL_LAYER_MAJOR");
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+        const bool lm_default_on = (lm_env != nullptr && lm_env[0] == '1');
+#else
+        const bool lm_default_on = (lm_env == nullptr || lm_env[0] != '0');
+#endif
         const auto& lay_cap = strata::kernels::cpu::expert_layout();
         const uint64_t cached_cap = (uint64_t) (std::max)(int64_t{0}, (int64_t) xcache.bytes());
         const bool experts_stream_ram = (srcp != nullptr) && (lay_cap.total > cached_cap);
-        if (chunk_env == nullptr && experts_stream_ram && lay_cap.max_blob > (3u << 19) && o.max_context > 32768) {
+        const int64_t k_65k = lend_slots(65280);
+        const bool vram_loan_ok = (xcache.slots() > 0) && (k_65k * 100 <= 75 * xcache.slots());
+        if (chunk_env == nullptr && !lm_default_on && vram_loan_ok && experts_stream_ram &&
+            lay_cap.max_blob > (3u << 19) && o.max_context > 32768) {
             constexpr int64_t kStreamAutoMax = 65280;
             o.prefill_auto_max = kStreamAutoMax;
             o.prefill_chunk = kStreamAutoMax;
@@ -13223,13 +13311,13 @@ int main(int argc, char** argv) {
             o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, 8192);
         }
     }
-    // #2090 (bdwilton): the gfx12 16384 ceiling lends the prompt path about twice the slots of 8192 (R9700, Swift 1.5
-    // IQ3_XXS: 3,907 slots / 6.38 GiB against 2,068 / 3.37 GiB), and every lent slot's expert is read from the RAM side
-    // during the read.  On a 30 GB PC with --resident-experts that was 3.4 GB available, 20 GB in swap, 1.5M major faults
-    // and a killed engine on 38-47K prompts; 8192 ran them at 95 tok/s.  The ceiling is the engine's default, not the
-    // user's pick, so when available RAM cannot cover the extra loan safely the default steps down toward 8192.
-    // STRATA_GFX12_CHUNK=1 / STRATA_NV_CHUNK=1 keeps the default ceiling anyway.
-    if (o.prefill_gfx12_16k && auto_ceiling > 8192) {
+    // #2090 (bdwilton) & Zero-SSD-Spill guard: a larger prompt chunk lends more VRAM cache slots, and every lent
+    // slot's expert must be backed in the host RAM complement or else read back from the SSD on every chunk (thrashing
+    // the OS page cache and flipping win_disk_experts = true).  When the cold complement (base_nonres) fits inside
+    // comp_cap, bare `--prefill auto` NEVER picks a chunk ceiling that leaves lent slots unbacked on SSD when a
+    // smaller step (>= 4096) reduces/eliminates unbacked lent bytes.  STRATA_GFX12_CHUNK=1 / STRATA_NV_CHUNK=1 overrides.
+    if ((o.prefill_gfx12_16k && auto_ceiling > 8192) ||
+        (o.prefill_auto_bare && o.prefill_auto_cap == 0 && o.resident_cpu_experts && auto_ceiling > 4096)) {
 #if defined(_WIN32)
         if (o.resident_cpu_experts || o.mmap_experts) {
             // Match #467 (expert_source.cpp): move mapped-GGUF fill pages from the process working set to standby
@@ -13237,21 +13325,31 @@ int main(int argc, char** argv) {
             (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
         }
 #endif
-        const char* force16 = std::getenv(std::strcmp(o.prefill_raise_who, "NVIDIA") == 0 ? "STRATA_NV_CHUNK"
-                                                                                          : "STRATA_GFX12_CHUNK");
+        const char* env_name = std::strcmp(o.prefill_raise_who, "NVIDIA") == 0 ? "STRATA_NV_CHUNK" : "STRATA_GFX12_CHUNK";
+        const char* force16 = std::getenv(env_name);
         const bool forced = (force16 != nullptr && std::strcmp(force16, "1") == 0);
         const auto hm = strata::core::sample_host_memory();   // the cgroup / --memory-limit-mib cap counts too
-        const uint64_t avail = hm ? hm->available : ((uint64_t) mem_sample().avail_mib << 20);
+        uint64_t avail = hm ? hm->available : ((uint64_t) mem_sample().avail_mib << 20);
+#if defined(_WIN32)
+        {
+            MEMORYSTATUSEX mst{};
+            mst.dwLength = sizeof(mst);
+            if (GlobalMemoryStatusEx(&mst) && (uint64_t) mst.ullAvailPageFile < avail)
+                avail = (uint64_t) mst.ullAvailPageFile;   // match clamp_resident_budget min(physical, commit)
+        }
+#endif
         const int64_t max_lend = (std::max<int64_t>)(
             0, (std::min)(xcache.slots(),
                           (std::min)(xcache.slots() - g_lend_keep, (xcache.slots() * kAutoLendPct) / 100)));
         const int64_t k_8192 = (std::min)(max_lend, (std::max<int64_t>)(0, lend_slots(8192)));
+        const int64_t k_4096 = (std::min)(max_lend, (std::max<int64_t>)(0, lend_slots(4096)));
         const uint64_t total = strata::kernels::cpu::expert_layout().total;
         const uint64_t cached = (uint64_t) (std::max<int64_t>)(0, (int64_t) xcache.bytes());
         const uint64_t base_nonres = total > cached ? total - cached : uint64_t{0};
         const uint64_t max_lend_bytes = total > base_nonres ? total - base_nonres : uint64_t{0};
         const uint64_t base_lend_bytes = (std::min)(bytes_from_slots(k_8192), max_lend_bytes);
-        // Compute eff_headroom matching FileExpertSource::pin_cache_complement_from_snapshot (expert_source.cpp:4805-4832).
+        const uint64_t floor_lend_bytes = (std::min)(bytes_from_slots(k_4096), max_lend_bytes);
+        // Compute eff_headroom and comp_cap matching FileExpertSource::pin_cache_complement_from_snapshot (including 0.25 GiB margin).
         uint64_t eff_headroom = o.resident_headroom;
         if (o.resident_cpu_experts && (o.resident_soft || o.resident_budget > 0)) {
             const uint64_t kv_host_cur = strata::core::qsa_kv_host_bytes();
@@ -13267,18 +13365,61 @@ int main(int argc, char** argv) {
                     return mib > 0 ? ((uint64_t) mib << 20) : 0ull;
                 }
 #if defined(_WIN32)
-                return tight_ram_host ? (1228ull << 20) : (1024ull << 20);
+                const uint64_t base_pcr = tight_ram_host ? (1228ull << 20) : (1024ull << 20);
 #else
-                return tight_ram_host ? (1228ull << 20) : 0ull;
+                const uint64_t base_pcr = tight_ram_host ? (1228ull << 20) : 0ull;
 #endif
+                if (o.resident_headroom >= (2560ull << 20)) return (std::min<uint64_t>)(base_pcr, 384ull << 20);
+                return base_pcr;
             }();
             eff_headroom += kv_lazy_reserve + post_complement_reserve;
         }
-        for (int64_t cand = auto_ceiling; cand > 8192;) {
+        constexpr uint64_t kPinMargin = 256ull << 20;   // matches clamp_resident_budget's 0.25 GiB safety margin
+        const uint64_t room_raw = avail > eff_headroom ? avail - eff_headroom : uint64_t{0};
+        uint64_t comp_cap_full = room_raw > kPinMargin ? room_raw - kPinMargin : uint64_t{0};
+        if (o.resident_budget > 0 && comp_cap_full > o.resident_budget) comp_cap_full = o.resident_budget;
+        const bool zero_ssd_mode =
+            (avail > 0 && !forced && o.resident_cpu_experts && base_nonres <= comp_cap_full);
+        const uint64_t floor_unbacked =
+            (base_nonres + floor_lend_bytes > comp_cap_full) ? (base_nonres + floor_lend_bytes - comp_cap_full) : uint64_t{0};
+        auto step_down_chunk = [](int64_t c) -> int64_t {
+            if (c > 32768) return 32768;
+            if (c > 16384) return 16384;
+            if (c > 12288) return 12288;
+            if (c > 8192) return 8192;
+            if (c > 6144) return 6144;
+            return 4096;
+        };
+        const int64_t min_floor = zero_ssd_mode ? int64_t{4096} : int64_t{8192};
+        bool zero_ssd_stepped = false;
+        for (int64_t cand = auto_ceiling; cand > min_floor;) {
             const int64_t k_cand = (std::min)(max_lend, (std::max<int64_t>)(0, lend_slots(cand)));
+            const uint64_t cand_lend_bytes = (std::min)(bytes_from_slots(k_cand), max_lend_bytes);
+            if (zero_ssd_mode) {
+                const uint64_t cand_unbacked =
+                    (base_nonres + cand_lend_bytes > comp_cap_full) ? (base_nonres + cand_lend_bytes - comp_cap_full) : uint64_t{0};
+                if (cand_unbacked > 0 && floor_unbacked < cand_unbacked) {
+                    const int64_t next = step_down_chunk(cand);
+                    auto_ceiling = (std::min<int64_t>)(auto_ceiling, next);
+                    o.prefill_auto_max = (std::min<int64_t>)(o.prefill_auto_max, next);
+                    o.prefill_chunk = (std::min<int64_t>)(o.prefill_chunk, next);
+                    zero_ssd_stepped = true;
+                    std::fprintf(stderr,
+                                 "slenderengine: %s: zero-SSD-spill chunk ceiling %lld -> %lld: %lld would leave "
+                                 "%llu MiB of lent VRAM slots unbacked on SSD (cold %llu MiB + lend %llu MiB > "
+                                 "comp_cap %llu MiB; %s=1 overrides)\n",
+                                 o.prefill_raise_who, (long long) cand, (long long) next, (long long) cand,
+                                 (unsigned long long) (cand_unbacked >> 20), (unsigned long long) (base_nonres >> 20),
+                                 (unsigned long long) (cand_lend_bytes >> 20), (unsigned long long) (comp_cap_full >> 20),
+                                 env_name);
+                    cand = next;
+                    continue;
+                }
+                break;
+            }
+            if (cand <= 8192) break;
             const int64_t extra_slots = k_cand - k_8192;
             if (extra_slots <= 0) break;   // stepping down saves 0 lent slots / 0 RAM
-            const uint64_t cand_lend_bytes = (std::min)(bytes_from_slots(k_cand), max_lend_bytes);
             const uint64_t extra_bytes =
                 cand_lend_bytes > base_lend_bytes ? cand_lend_bytes - base_lend_bytes : uint64_t{0};
             bool step_down = false;
@@ -13288,9 +13429,7 @@ int main(int argc, char** argv) {
                     // pin_cache_complement() already caps pinned RAM to comp_cap, so pinning itself cannot OOM or force
                     // swap; only step down if unbacked lent + file-tier experts would overflow remaining OS page cache.
                     const uint64_t want_pin = base_nonres + cand_lend_bytes;
-                    uint64_t comp_cap =
-                        (std::min)(want_pin, avail > eff_headroom ? avail - eff_headroom : uint64_t{0});
-                    if (o.resident_budget > 0 && comp_cap > o.resident_budget) comp_cap = o.resident_budget;
+                    const uint64_t comp_cap = (std::min)(want_pin, comp_cap_full);
                     const uint64_t base_want_pin = base_nonres + base_lend_bytes;
                     const uint64_t base_unbacked = base_want_pin > comp_cap ? base_want_pin - comp_cap : uint64_t{0};
                     const uint64_t cand_unbacked = want_pin > comp_cap ? want_pin - comp_cap : uint64_t{0};
@@ -13322,12 +13461,24 @@ int main(int argc, char** argv) {
                                      "of resident experts plus that (#2090; %s=1 takes the default ceiling anyway)\n",
                              o.prefill_raise_who, (long long) next, (long long) cand, (long long) extra_slots,
                              (unsigned long long) (extra_bytes >> 20), (unsigned long long) (avail >> 20),
-                             (unsigned long long) log_pin_mib,
-                             std::strcmp(o.prefill_raise_who, "NVIDIA") == 0 ? "STRATA_NV_CHUNK" : "STRATA_GFX12_CHUNK");
+                             (unsigned long long) log_pin_mib, env_name);
                 cand = next;
                 continue;
             }
             break;
+        }
+        if (zero_ssd_stepped) {
+            const int64_t k_final = (std::min)(max_lend, (std::max<int64_t>)(0, lend_slots(auto_ceiling)));
+            const uint64_t lend_final = (std::min)(bytes_from_slots(k_final), max_lend_bytes);
+            const uint64_t unbacked_final =
+                (base_nonres + lend_final > comp_cap_full) ? (base_nonres + lend_final - comp_cap_full) : uint64_t{0};
+            std::fprintf(stderr,
+                         "slenderengine: %s: auto chunk ceiling %lld confirmed (%lld lent slots, %llu MiB lend + "
+                         "%llu MiB cold vs %llu MiB comp_cap -> %llu MiB unbacked lent / %.1f GiB file set)\n",
+                         o.prefill_raise_who, (long long) auto_ceiling, (long long) k_final,
+                         (unsigned long long) (lend_final >> 20), (unsigned long long) (base_nonres >> 20),
+                         (unsigned long long) (comp_cap_full >> 20), (unsigned long long) (unbacked_final >> 20),
+                         (double) unbacked_final / 1073741824.0);
         }
     }
     if (o.prefill_auto_cap > 0) auto_ceiling = std::min<int64_t>(auto_ceiling, o.prefill_auto_cap);   // #1630
@@ -13953,7 +14104,8 @@ int main(int argc, char** argv) {
                 const bool kept = !src.end_startup_unbuffered(why);
                 if (kept) std::fprintf(stderr, "slenderengine: WARNING: %s\n", why.c_str());
                 else
-                    std::fprintf(stderr, "slenderengine: the startup reads are done: experts.bin mapped again (%.0f ms)\n",
+                    std::fprintf(stderr, "slenderengine: the startup reads are done: %s mapped again (%.0f ms)\n",
+                                 src.gguf_mode() ? "GGUF shards" : "experts.bin",
                                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - end_t0).count());
             }
             bg_comp_deferred = true;
@@ -13990,7 +14142,8 @@ int main(int argc, char** argv) {
             startup_kept = !src.end_startup_unbuffered(why);
             if (startup_kept) std::fprintf(stderr, "slenderengine: WARNING: %s\n", why.c_str());
             else
-                std::fprintf(stderr, "slenderengine: the startup reads are done: experts.bin mapped again (%.0f ms)\n",
+                std::fprintf(stderr, "slenderengine: the startup reads are done: %s mapped again (%.0f ms)\n",
+                             src.gguf_mode() ? "GGUF shards" : "experts.bin",
                              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - end_t0).count());
         }
         // #669 / #765: a big chunk lends many cache slots to the prompt path, and each lent slot's expert is read back
@@ -19336,11 +19489,27 @@ int main(int argc, char** argv) {
                 vision_info = " vision=inproc image_token_id=248056";
             }
 #endif
+            // Note: `arena_mib` / `resident_mib` report the host RAM expert arena/complement (kept for backwards
+            // compatibility); `host_complement_mib` is the explicit host RAM complement and `vram_*_mib` expose the
+            // real primary-GPU VRAM breakdown.
             const int64_t ram_arena_mib = (int64_t) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20);
             const int64_t reported_arena_mib = (ram_arena_mib > 0) ? ram_arena_mib : mib_all;
+            uint64_t drafter_vram_b = (!o.mtp.empty()) ? (uint64_t) mtp.vram_bytes() : 0ull;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2 && df2.device() == primary_device) drafter_vram_b += (uint64_t) df2.vram_bytes();
+#endif
+            const int64_t vram_drafter_mib = (int64_t) (drafter_vram_b >> 20);
+            const int64_t vram_vision_mib =
+                (d_mrope != nullptr) ? (int64_t) (((uint64_t) mrope_host.size() * sizeof(int32_t) + (1ull << 20) - 1ull) >> 20) : 0;
+            const int64_t vram_prefill_mib = pf_borrow ? 0 : owned_prefill_mib();
+            const int64_t vram_tracked_mib =
+                mib_primary + vram_dense_mib + vram_kv_mib + vram_drafter_mib + vram_vision_mib + vram_prefill_mib;
+            const int64_t vram_other_mib = vram_used_mib > vram_tracked_mib ? (vram_used_mib - vram_tracked_mib) : 0;
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld vram_used_mib=%lld vram_total_mib=%lld "
+                        "vram_expert_cache_mib=%lld vram_dense_mib=%lld vram_kv_mib=%lld vram_drafter_mib=%lld "
+                        "vram_vision_mib=%lld vram_prefill_mib=%lld vram_other_mib=%lld host_complement_mib=%lld "
                         "cvec=%s lora=%s arena_mib=%lld resident_mib=%lld warming=%d pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
@@ -19353,6 +19522,9 @@ int main(int argc, char** argv) {
                         (long long) slots_primary, (long long) mib_primary,
                         o.spec, o.mtp_max_t,
                         o.suffix_draft, (long long) vram_free_mib, (long long) vram_used_mib, (long long) vram_total_mib,
+                        (long long) mib_all, (long long) vram_dense_mib, (long long) vram_kv_mib,
+                        (long long) vram_drafter_mib, (long long) vram_vision_mib, (long long) vram_prefill_mib,
+                        (long long) vram_other_mib, (long long) ram_arena_mib,
                         cvec_summary.c_str(), lora_info.c_str(),
                         (long long) reported_arena_mib, (long long) ram_arena_mib, bg_comp_deferred ? 1 : 0,
                         pool.workers(), o.pcie_frac,
@@ -19558,10 +19730,11 @@ int main(int argc, char** argv) {
                          (long long) src.resident_lent_slots());
             std::fflush(stderr);
             if (comp_arena_mib > 0) {
-                std::printf("INFO warming=0 arena_mib=%lld resident_mib=%lld\n",
-                            (long long) comp_arena_mib, (long long) comp_resident_mib);
+                std::printf("INFO warming=0 arena_mib=%lld resident_mib=%lld host_complement_mib=%lld\n",
+                            (long long) comp_arena_mib, (long long) comp_resident_mib, (long long) comp_resident_mib);
             } else {
-                std::printf("INFO warming=0 resident_mib=%lld\n", (long long) comp_resident_mib);
+                std::printf("INFO warming=0 resident_mib=%lld host_complement_mib=%lld\n",
+                            (long long) comp_resident_mib, (long long) comp_resident_mib);
             }
             std::fflush(stdout);
         };

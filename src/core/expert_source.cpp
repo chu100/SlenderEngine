@@ -3160,26 +3160,52 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
         why = "STRATA_STARTUP_UNBUFFERED=0";
         return false;
     }
-    if (base_ == nullptr || unmapped_ || startup_ub_ || !role_ptr_.empty() || !maps_.empty() || paths_.size() != 1 ||
-        layer_blob_bytes_.empty()) {
-        why = "experts.bin only";
+    const bool gguf_shards = (!role_ptr_.empty() && !maps_.empty() && maps_.size() == paths_.size());
+    const bool single_bin = (role_ptr_.empty() && maps_.empty() && paths_.size() == 1);
+    if (base_ == nullptr || unmapped_ || startup_ub_ || (!gguf_shards && !single_bin) || layer_blob_bytes_.empty()) {
+        why = "unsupported file layout";
         return false;
     }
     if (!direct_.empty()) { why = "the file tier reads unbuffered already"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
-    const uint8_t* m = mapped_blob(0, 0);   // the first blob as the mapping reads it, for the check below
-    if (m == nullptr) { why = "the first blob is not mapped"; return false; }
-    const std::vector<uint8_t> ref(m, m + (size_t) layer_blob_bytes_[0]);
-    // NTFS runs the unbuffered reads of a file one at a time while it is mapped or open buffered (drop_mapping), so
-    // the view, the section and the handle all go.  The first unbuffered open with no buffered handle left purges the
-    // file's cached pages: 1.2-2.5 s after a mapped start had left IQ2_XS's 33 GiB experts.bin on the standby list,
-    // 3 ms after an unbuffered start.  A buffered handle held open instead keeps the cache and serializes the reads
-    UnmapViewOfFile((LPCVOID) base_);
-    unmapped_ = true;
-    if (mapping_ != nullptr) CloseHandle((HANDLE) mapping_);
-    mapping_ = nullptr;
-    if (file_ != nullptr) CloseHandle((HANDLE) file_);
-    file_ = nullptr;
+    std::vector<uint8_t> ref;
+    if (gguf_shards) {
+        if (role_ptr_.size() < 3 || role_bytes_.size() < 3) { why = "incomplete GGUF role table"; return false; }
+        const size_t total_b = (size_t) (role_bytes_[0] + role_bytes_[1] + role_bytes_[2]);
+        ref.resize(total_b);
+        size_t at = 0;
+        for (int r = 0; r < 3; ++r) {
+            if (role_ptr_[r] == nullptr) { why = "missing GGUF role pointer"; return false; }
+            std::memcpy(ref.data() + at, role_ptr_[r], (size_t) role_bytes_[r]);
+            at += (size_t) role_bytes_[r];
+        }
+        // Unmap all GGUF shard views & close buffered handles so NTFS runs unbuffered reads at full queue depth
+        // and purges cached pages instead of filling the standby list before pin_cache_complement() sizes RAM.
+        for (Map& m : maps_) {
+            if (m.closed) continue;
+            if (m.base != nullptr) UnmapViewOfFile((LPCVOID) m.base);
+            m.closed = true;   // m.base stays for (role_ptr_[i] - m.base) file offset arithmetic
+            if (m.mapping != nullptr) CloseHandle((HANDLE) m.mapping);
+            m.mapping = nullptr;
+            if (m.file != nullptr) CloseHandle((HANDLE) m.file);
+            m.file = nullptr;
+        }
+        unmapped_ = true;
+    } else {
+        const uint8_t* m = mapped_blob(0, 0);   // the first blob as the mapping reads it, for the check below
+        if (m == nullptr) { why = "the first blob is not mapped"; return false; }
+        ref.assign(m, m + (size_t) layer_blob_bytes_[0]);
+        // NTFS runs the unbuffered reads of a file one at a time while it is mapped or open buffered (drop_mapping), so
+        // the view, the section and the handle all go.  The first unbuffered open with no buffered handle left purges the
+        // file's cached pages: 1.2-2.5 s after a mapped start had left IQ2_XS's 33 GiB experts.bin on the standby list,
+        // 3 ms after an unbuffered start.  A buffered handle held open instead keeps the cache and serializes the reads
+        UnmapViewOfFile((LPCVOID) base_);
+        unmapped_ = true;
+        if (mapping_ != nullptr) CloseHandle((HANDLE) mapping_);
+        mapping_ = nullptr;
+        if (file_ != nullptr) CloseHandle((HANDLE) file_);
+        file_ = nullptr;
+    }
     std::string fail;
     if (open_direct(fail)) {
         // the first blob both ways: a drive that does not read it unbuffered keeps the mapped copy
@@ -3189,17 +3215,27 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
             startup_ub_ = true;
             startup_blob_bytes_ = file_blob_bytes_.load();
             startup_us_ = file_us_.load();
-            char note[96];
-            std::snprintf(note, sizeof note, "the view closed until the RAM copy is built; %.0f ms",
+            char note[128];
+            std::snprintf(note, sizeof note,
+                          gguf_shards ? "%zu GGUF shard view%s closed until the RAM copy is built; %.0f ms"
+                                      : "the view closed until the RAM copy is built; %.0f ms",
+                          gguf_shards ? maps_.size() : (size_t) 0,
+                          gguf_shards ? (maps_.size() == 1 ? "" : "s") : "",
                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            if (!gguf_shards) {
+                std::snprintf(note, sizeof note, "the view closed until the RAM copy is built; %.0f ms",
+                              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
             why = note;
             return true;
         }
         fail = "an unbuffered read of the first blob failed or differed from the mapping";
         for (void* d : direct_) close_direct(d);
         direct_.clear();
-        std::lock_guard<std::mutex> lk(stage_mu_);
-        stage_blob_ = 0;
+        if (role_ptr_.empty()) {
+            std::lock_guard<std::mutex> lk(stage_mu_);
+            stage_blob_ = 0;
+        }
     }
     std::string again;
     why = map_view(again) ? fail : fail + "; " + again;
@@ -3221,7 +3257,7 @@ bool FileExpertSource::end_startup_unbuffered(std::string& why) {
     direct_ahead_stop();
     for (void* d : direct_) close_direct(d);
     direct_.clear();
-    {   // the mapped tier hands out the mapping: the startup's stage buffers go
+    {   // the mapped tier hands out the mapping: the startup's stage buffers go (GGUF mode keeps stage_blob_)
         std::lock_guard<std::mutex> lk(stage_mu_);
         stage_buf_.clear();
         stage_skip_.clear();
@@ -3236,7 +3272,7 @@ bool FileExpertSource::end_startup_unbuffered(std::string& why) {
         stage_busy_.clear();
         stage_pf_.clear();
         stage_of_.clear();
-        stage_blob_ = 0;
+        if (role_ptr_.empty()) stage_blob_ = 0;
     }
     file_blob_bytes_.store(startup_blob_bytes_);
     file_us_.store(startup_us_);
@@ -3245,6 +3281,56 @@ bool FileExpertSource::end_startup_unbuffered(std::string& why) {
 
 bool FileExpertSource::map_view(std::string& why) {
 #if defined(_WIN32)
+    if (!maps_.empty()) {
+        struct Opened { HANDLE f = INVALID_HANDLE_VALUE; HANDLE m = nullptr; const uint8_t* base = nullptr; };
+        std::vector<Opened> next(maps_.size());
+        auto cleanup = [&]() {
+            for (const Opened& o : next) {
+                if (o.base != nullptr) UnmapViewOfFile((LPCVOID) o.base);
+                if (o.m != nullptr) CloseHandle(o.m);
+                if (o.f != INVALID_HANDLE_VALUE) CloseHandle(o.f);
+            }
+        };
+        for (size_t fi = 0; fi < maps_.size(); ++fi) {
+            const std::string& path = paths_[fi];
+            const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+            std::vector<wchar_t> wpath((size_t) (wide > 0 ? wide : 1), L'\0');
+            if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wide);
+            HANDLE f = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            LARGE_INTEGER sz{};
+            const bool same = f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &sz) && (uint64_t) sz.QuadPart == maps_[fi].bytes;
+            HANDLE mh = same ? CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+            void* view = mh != nullptr ? MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0) : nullptr;
+            if (view == nullptr) {
+                why = f != INVALID_HANDLE_VALUE && !same
+                          ? (path + " changed size since it was opened")
+                          : (path + " could not be mapped again (error " + std::to_string((unsigned long long) GetLastError()) + ")");
+                if (mh != nullptr) CloseHandle(mh);
+                if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+                cleanup();
+                return false;
+            }
+            next[fi] = Opened{f, mh, (const uint8_t*) view};
+        }
+        for (size_t fi = 0; fi < maps_.size(); ++fi) {
+            const uint8_t* old_base = maps_[fi].base;
+            const uint8_t* new_base = next[fi].base;
+            maps_[fi].file = next[fi].f;
+            maps_[fi].mapping = next[fi].m;
+            maps_[fi].base = new_base;
+            maps_[fi].closed = false;
+            for (size_t i = 0; i < role_ptr_.size(); ++i) {
+                if (role_file_[i] == (int) fi && role_ptr_[i] != nullptr) {
+                    const size_t off = (size_t) (role_ptr_[i] - old_base);
+                    role_ptr_[i] = new_base + off;
+                }
+            }
+        }
+        base_ = maps_.front().base;
+        unmapped_ = false;
+        return true;
+    }
     // open's mapping of experts.bin, again
     const std::string& path = paths_.front();
     const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
@@ -4816,10 +4902,14 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         }
 #if defined(_WIN32)
         // Reserve host RAM for post-complement allocations (exchanges + prefill stager/tables + room_lend).
-        return tight_ram_host ? (1228ull << 20) : (1024ull << 20);
+        const uint64_t base_pcr = tight_ram_host ? (1228ull << 20) : (1024ull << 20);
 #else
-        return tight_ram_host ? (1228ull << 20) : 0ull;
+        const uint64_t base_pcr = tight_ram_host ? (1228ull << 20) : 0ull;
 #endif
+        // Avoid double-counting headroom when the operator already reserves >= 2.5 GiB via --ram-keep-gib
+        // (e.g. --ram-keep-gib 4 + 1.20 GiB + 0.25 GiB = 5.45 GiB starved the cold complement on 32 GB hosts).
+        if (headroom_bytes >= (2560ull << 20)) return (std::min<uint64_t>)(base_pcr, 384ull << 20);
+        return base_pcr;
     }();
     if (kv_lazy_reserve < kv_lazy_uncommitted) {
         std::fprintf(stderr, "FileExpertSource: capping upfront lazy KV reserve to %.2f GiB (of %.2f GiB "
@@ -4894,8 +4984,9 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
         };
         // Lend-region priority under a RAM budget: reserve the prompt path's lendable tail slots BEFORE the coldest
         // tail of the ranked complement so lent slots stay in RAM instead of hitting SSD twice on every prompt.
-        // Arena layout still puts the hottest ranked complement experts FIRST (for partial-pin prefix coverage),
-        // followed immediately by the reserved lendable tail slots.
+        // Under kResidentWhatFits when cold experts already exceed budget_bytes (or lend_reserve would push file_tier
+        // past remaining OS page cache), cap lend_reserve so it never consumes more than min(30% of budget_bytes,
+        // budget_bytes - min_cold_floor) and starves the decode cold complement.
         std::vector<size_t> lend_chosen;
         uint64_t lend_reserve = 0;
         if (lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty()) {
@@ -4904,10 +4995,24 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
                 if (pair_slot[i] >= lend_from_slot && pair_slot[i] < n_slots) order.push_back(i);
             std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pair_slot[a] > pair_slot[b]; });
+            uint64_t lend_cap = budget_bytes;
+            if (what_fits) {
+                uint64_t all_lend = 0;
+                for (size_t i : order)
+                    all_lend += place_bytes(expert_blob_bytes(primary_gpu_pairs[i].first, primary_gpu_pairs[i].second));
+                if (bytes + all_lend > budget_bytes) {
+                    const uint64_t pct30 = (budget_bytes * 3ull) / 10ull;
+                    const uint64_t page_cache_est =
+                        available > budget_bytes + (1200ull << 20) ? (available - budget_bytes - (1200ull << 20)) : 0ull;
+                    const uint64_t min_cold_floor = bytes > page_cache_est ? (bytes - page_cache_est) : 0ull;
+                    const uint64_t max_lend_by_pc = budget_bytes > min_cold_floor ? (budget_bytes - min_cold_floor) : 0ull;
+                    lend_cap = (std::min)(pct30, max_lend_by_pc);
+                }
+            }
             for (size_t i : order) {
                 const uint64_t b = expert_blob_bytes(primary_gpu_pairs[i].first, primary_gpu_pairs[i].second);
                 const uint64_t pb = place_bytes(b);
-                if (pb > budget_bytes - lend_reserve) break;   // contiguous tail of the region
+                if (pb > lend_cap - lend_reserve) break;   // contiguous tail of the region
                 lend_chosen.push_back(i);
                 lend_reserve += pb;
             }

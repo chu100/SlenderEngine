@@ -664,7 +664,11 @@ class AsyncEngineSupervisor:
             for src, dst in (("vram_free_mib", "free_mib"), ("vram_used_mib", "used_mib"), ("vram_total_mib", "total_mib")):
                 if src in self.engine_info:
                     self.vram_info[dst] = self.engine_info[src]
-            for k in ("expert_cache_mib", "arena_mib", "resident_mib", "vram_elastic"):
+            for k in (
+                "expert_cache_mib", "arena_mib", "resident_mib", "host_complement_mib",
+                "vram_expert_cache_mib", "vram_dense_mib", "vram_kv_mib", "vram_drafter_mib",
+                "vram_vision_mib", "vram_prefill_mib", "vram_other_mib", "vram_elastic",
+            ):
                 if k in self.engine_info:
                     self.vram_info[k] = self.engine_info[k]
             if "warming" in self.engine_info:

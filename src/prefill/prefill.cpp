@@ -24,7 +24,13 @@
 #endif
 #include "mmq_resident_sort.hpp"
 #include "wmma_gemm.h"
+#include "strata/core/conversation_memory.hpp"
 #include "strata/core/mtp.hpp"
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
+#endif
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
@@ -254,22 +260,48 @@ bool kv_host_dma_enabled() {
     }();
     return on;
 }
-// SLENDER_KV_UNSTAGE_ASYNC / STRATA_KV_UNSTAGE_ASYNC (default 1 on Linux, default 0 on Windows WDDM;
-// =1 forces on, =0 forces off): run kv_unstage_to_host D2H copies on m.kv_copy overlapped with the
-// layer's attention/MoE compute instead of stalling compute stream m.cs. Default-OFF on Windows to
-// avoid WDDM 3-stream D2H/H2D DMA serialization on 2K/4K prompts.
-bool kv_unstage_async_enabled() {
-    static const bool on = [] {
+// SLENDER_KV_UNSTAGE_ASYNC / STRATA_KV_UNSTAGE_ASYNC (default 1 on Linux; on Windows WDDM default ON for
+// T >= 8192 and OFF for smaller chunks to avoid WDDM 3-stream D2H/H2D serialization on 2K/4K prompts;
+// =1 forces on, =0 forces off): run kv_unstage_to_host D2H copies on m.kv_copy overlapped with attention/MoE.
+int kv_unstage_async_mode() {
+    static const int mode = [] {
         const char* e = std::getenv("SLENDER_KV_UNSTAGE_ASYNC");
         if (e == nullptr || e[0] == '\0') e = std::getenv("STRATA_KV_UNSTAGE_ASYNC");
-        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
-#if defined(_WIN32)
-        return false;
-#else
-        return true;
-#endif
+        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0 ? 1 : 0;
+        return -1;
     }();
-    return on;
+    return mode;
+}
+bool kv_unstage_async_enabled(int64_t tokens) {
+    const int mode = kv_unstage_async_mode();
+    if (mode >= 0) return mode != 0;
+#if defined(_WIN32)
+    return tokens >= 8192;
+#else
+    (void) tokens;
+    return true;
+#endif
+}
+// Windows WDDM batches CUDA stream launches in a user-mode command buffer; a lightweight cudaStreamQuery()
+// forces immediate submission so cross-stream events (m.copied / m.used / ev_ids) reach the other engine
+// without waiting for the batch threshold (no-op on HIP).
+inline void wddm_flush_stream(cudaStream_t st) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    (void) cudaStreamQuery(st);
+#else
+    (void) st;
+#endif
+}
+inline void stager_cpu_pause() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
 }
 // STRATA_PF_PLE_ASYNC (default 1, =0 disables): double-buffered asynchronous PLE/Engram gather on a helper thread
 // overlapping chunk i+1's host gather with chunk i's GPU layers (0-ULP identical rows).
@@ -369,19 +401,15 @@ inline bool force_pageable() {
     static const bool v = [] { const char* e = std::getenv("STRATA_TEST_PAGEABLE"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
-// #1057: the Stager threads wait by sleeping (atomic wait, blocking-sync events) instead of a yield spin.  On Linux the
-// spinners starved a pinned host thread (DGX Spark IQ3_S 8K prompt 91 -> 1,222 tok/s with sleeping waits); on Windows
-// the 5070 read an 8K Q2_0 prompt 1.2% slower with them (1,469.5 -> 1,452 tok/s, 10 pairs), so they stay spinning
-// there.  Same output either way.  STRATA_STAGER_SLEEP=1/0 forces either.
+// #1057: the Stager threads do a brief pause/yield fast-path and then sleep (atomic wait, blocking-sync events)
+// instead of burning 100% CPU across every stager thread on Windows 11 (which fought PleReader and CPU experts
+// for cores).  Because the fast-path polls cudaEventQuery before blocking, already-finished DMAs return in ~50 ns
+// with zero OS wakeup latency.  Same output either way.  STRATA_STAGER_SLEEP=0 forces yield/backoff without blocking events.
 inline bool stager_sleep() {
     static const bool v = [] {
         const char* e = std::getenv("STRATA_STAGER_SLEEP");
         if (e != nullptr && e[0] != '\0') return e[0] != '0';
-#if defined(_WIN32)
-        return false;
-#else
         return true;
-#endif
     }();
     return v;
 }
@@ -1008,25 +1036,54 @@ struct Stager {
                 const int j = claim(seen, batch, k);
                 if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
                 for (int i = j; i < j + k; ++i) {
-                    // The copies run ahead of the DMAs, so most of these threads spend most of a prompt waiting here: sleep
-                    // (atomic wait, and a blocking-sync event below), not a yield spin - 32 spinners took every core
-                    // (Linux; see stager_sleep for Windows).
+                    // The copies run ahead of the DMAs, so most of these threads spend most of a prompt waiting here:
+                    // do a brief pause+yield burst for hot completions, then sleep cleanly (atomic wait / blocking-sync
+                    // event / 50 us backoff) so stager threads never fight PleReader or CPU expert threads for cores.
                     if (i >= kRing) {   // job i - kRing's DMA from this buffer is queued
+                        const int need = i - kRing;
+                        int spins = 0;
+                        while (issued.load(std::memory_order_acquire) <= need) {
+                            if (spins < 32) { stager_cpu_pause(); ++spins; continue; }
+                            if (spins < 48) { std::this_thread::yield(); ++spins; continue; }
 #if defined(STRATA_ATOMIC_WAIT)
-                        if (stager_sleep())
-                            for (int x; (x = issued.load(std::memory_order_acquire)) <= i - kRing;) issued.wait(x);
-                        else
+                            if (stager_sleep()) {
+                                const int x = issued.load(std::memory_order_acquire);
+                                if (x <= need) issued.wait(x);
+                                continue;
+                            }
 #endif
-                            while (issued.load(std::memory_order_acquire) <= i - kRing) std::this_thread::yield();
+                            std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        }
                         // ...and its own copy into the buffer is done: `issued` is a watermark, so a job nobody waits for
                         // (the layer-major prefetch reads experts the routing may skip) can be passed while its thread still
                         // writes the buffer this job is about to fill
-                        while (!ready[(size_t) (i - kRing)].load(std::memory_order_acquire)) std::this_thread::yield();
+                        int rspins = 0;
+                        while (!ready[(size_t) need].load(std::memory_order_acquire)) {
+                            if (rspins < 32) { stager_cpu_pause(); ++rspins; }
+                            else if (rspins < 160) { std::this_thread::yield(); ++rspins; }
+                            else std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        }
                     }
-                    // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
-                    // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
-                    // was a ring entry the routing skipped (an event never recorded returns at once)
-                    cudaEventSynchronize(dma_done[i % kRing]);
+                    // and done - fast-path cudaEventQuery avoids OS sleep latency when the DMA is already complete.
+                    cudaEvent_t ev = dma_done[i % kRing];
+                    if (cudaEventQuery(ev) == cudaErrorNotReady) {
+                        bool done_fast = false;
+                        for (int s = 0; s < 16; ++s) {
+                            stager_cpu_pause();
+                            if (cudaEventQuery(ev) != cudaErrorNotReady) { done_fast = true; break; }
+                        }
+                        if (!done_fast) {
+                            if (stager_sleep()) {
+                                cudaEventSynchronize(ev);
+                            } else {
+                                int espins = 0;
+                                while (cudaEventQuery(ev) == cudaErrorNotReady) {
+                                    if (espins < 16) { std::this_thread::yield(); ++espins; }
+                                    else std::this_thread::sleep_for(std::chrono::microseconds(50));
+                                }
+                            }
+                        }
+                    }
                 }
                 int32_t rl[kMaxBatch], re[kMaxBatch];
                 uint8_t* rd[kMaxBatch];
@@ -1104,7 +1161,12 @@ struct Stager {
     }
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+        int spins = 0;
+        while (!ready[(size_t) j].load(std::memory_order_acquire)) {
+            if (spins < 32) { stager_cpu_pause(); ++spins; }
+            else if (spins < 256) { std::this_thread::yield(); ++spins; }
+            else std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
         return buf[j % kRing] + skip_of[(size_t) (j % kRing)];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
@@ -4087,7 +4149,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // STRATA_PREFILL_TIMING: the host's share
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const bool kv_prefetch = kv_prefetch_enabled();
-    const bool kv_unstage_async = kv_host_dma_enabled() && kv_unstage_async_enabled() && m.stage.present();
+    const bool kv_unstage_async = kv_host_dma_enabled() && kv_unstage_async_enabled((std::max)(n, m.T)) && m.stage.present();
     if (kv_prefetch || kv_unstage_async) {
         if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
             (kv_prefetch && !m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
@@ -4825,10 +4887,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // before the issuer waits: what it issued is covered, so no consumer waits on an entry with no event
                 auto cover = [&](size_t idx) { if (sparse_copied && idx > 0 && last_rec < (int64_t) idx - 1) record(idx - 1); };
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
-                    while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
+                    if (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
                         cover(idx);
-                        if (a_stop.load(std::memory_order_acquire)) return;
-                        std::this_thread::yield();
+                        wddm_flush_stream(m.copy);
+                        while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
+                            if (a_stop.load(std::memory_order_acquire)) return;
+                            std::this_thread::yield();
+                        }
                     }
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
@@ -4863,6 +4928,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     if (!sparse_copied) cudaEventRecord(m.copied[sl], m.copy);
                     else if (strata::prefill::copy_event_due(idx, seq.size(), copy_event_every)) record(idx);
+                    if ((idx & 15) == 15 || idx + 1 == seq.size() || en.job >= 0) wddm_flush_stream(m.copy);
                     m.stage_live[sl] = true;
                     iss_ms += ms_since(th);
                     ++iss_streamed;
@@ -4894,8 +4960,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             cudaStreamWaitEvent(m.cs, m.copied[r % (size_t) m.ring], 0);
         };
         auto give_back = [&](size_t upto) {
-            if (threaded_issue) a_consumed.store(upto, std::memory_order_release);
-            else issue_until(upto + (size_t) m.ring);
+            if (threaded_issue) {
+                wddm_flush_stream(m.cs);
+                a_consumed.store(upto, std::memory_order_release);
+            } else {
+                issue_until(upto + (size_t) m.ring);
+            }
         };
         if (ps_on) {
             int pd = 0;
@@ -5340,7 +5410,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (host_by_dma) {
                             const int64_t ub0 = p0 / s.page_size;
                             const int64_t ub1 = (p0 + T + s.page_size - 1) / s.page_size;
-                            if (kv_unstage_async) {
+                            if (kv_unstage_async && kv_unstage_async_enabled(T)) {
                                 if (cudaEventRecord(m.kv_unstage_start, m.cs) != cudaSuccess ||
                                     cudaStreamWaitEvent(m.kv_copy, m.kv_unstage_start, 0) != cudaSuccess) {
                                     err = "prefill: starting KV host unstage";
@@ -5353,6 +5423,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     err = "prefill: completing KV host unstage";
                                     return false;
                                 }
+                                wddm_flush_stream(m.kv_copy);
                                 kv_unstage_inflight = true;
                             } else {
                                 strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
@@ -8133,9 +8204,10 @@ int64_t lm_margin_bytes(bool by_default) {
     return explicit_v >= 0 ? explicit_v : ((int64_t) (by_default ? 128 : 96) << 20);
 #endif
 }
-// Default super-chunk targets: 32,768 when R is in pinned host, up to 50,000 when R fits in VRAM (r_dev=true).
-constexpr int64_t kLmDefaultTokens = 32768;
-constexpr int64_t kLmDefaultOnTokens = 50000;
+// Default super-chunk targets: up to 65,536 when R fits in VRAM (r_dev=true) so 55K-65K prompts run in
+// 1 single pass over cold experts; up to 65,536 in pinned host when host RAM has >= 4 GiB spare (else 32,768).
+constexpr int64_t kLmDefaultTokens = 65536;
+constexpr int64_t kLmDefaultOnTokens = 65536;
 // the device tables of one layer, in int32s: row_tok (rows) | bounds (2 E) | u_tok (rows) | u_off (rows + E) |
 // u_rows (rows) | u_w (rows), E = the most entries a layer can split into
 int64_t lm_entries_max(int64_t rows, int64_t G) { return NE + rows / (std::max)(G, (int64_t) 1) + 2; }
@@ -8288,20 +8360,22 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     if (lm_by_default_) {
         const uint64_t nonres_b = lm_non_resident_bytes(m, stage_lb_, stage_le_);
         if (nonres_b == 0) { why = "all experts are resident"; return 0; }
-        // Auto-enable layer-major only when chunk-major is genuinely PCIe-bound (>= 1.5 MiB of non-resident experts
-        // per chunk token: e.g. chunk <= 4096 on 16 GB or <= 8192 on 8-12 GB). Large chunks (16K-32K on 16 GB+)
-        // are already ~99% compute-bound in run_impl; STRATA_PREFILL_LAYER_MAJOR=1 still forces layer-major anytime.
-        if (nonres_b < (uint64_t) m.T * (3ull << 19)) {
+        // Keep layer-major active whenever streaming cold experts across chunks is PCIe-meaningful:
+        // >= 2 GiB of non-resident experts AND >= 0.75 MiB/tok (3 << 18).
+        // - 12 GB (nonres=12.5 GiB, m.T=4096..13824): 0.90..3.05 MiB/tok -> ON (old 1.5 MiB/tok killed it at m.T=13824)
+        // - 16 GB (nonres=11.6 GiB, m.T=24576): 0.47 MiB/tok (99.9% compute-bound in chunk-major) -> OFF (avoids -5% overhead)
+        if (nonres_b < (2ull << 30) || nonres_b < (uint64_t) m.T * (3ull << 18)) {
             why = "chunk-major is already compute-bound for this chunk size";
             return 0;
         }
     }
 
     // Minimum tokens for layer-major:
-    // - auto mode: prompt must be >= 2 * m.T so layer-major saves multiple full expert re-streams
+    // - auto mode: prompt must spill >= 128 tokens past m.T (so chunk-major would run >= 2 passes over cold experts;
+    //   a 48K prompt with m.T=24576 has n=49151 which is 2 full chunks in chunk-major, not < 2*m.T)
     // - explicit mode: allow >= 1 with lm_force_, >= m.T with explicit STRATA_PREFILL_LM_TOKENS, else > m.T
     if (!lm_force_ && !lm_force_env()) {
-        if (lm_by_default_ && n < 2 * m.T) { why = "a short prompt"; return 0; }
+        if (lm_by_default_ && n < m.T + 128) { why = "a short prompt"; return 0; }
         if (!lm_by_default_ && lm_tokens_env() <= 0 && n <= m.T) { why = "a short prompt"; return 0; }
     }
     const int64_t chunks_cm = (n + m.T - 1) / m.T;
@@ -8501,7 +8575,24 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         // Explicit STRATA_PREFILL_LAYER_MAJOR=1 (or STRATA_PREFILL_LM_R=host / multi-stage): pinned host fallback
         const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? m.T : 2 * m.T);
         if (n < min_s) { why = "a short prompt"; return 0; }
-        int64_t S = (std::max)(min_s, want_host / m.T * m.T);
+        int64_t want_host_safe = want_host;
+        if (lm_tokens_env() <= 0) {
+            const uint64_t total_ram = strata::platform::total_physical_memory();
+            const bool tight_host = (total_ram > 0 && total_ram <= (36ull << 30));
+            const auto avail_host = strata::core::available_host_bytes();
+            if (tight_host) {
+                // On <= 36 GiB hosts, keep host-resident R strictly bounded (<= 1.0 GiB and <= 32768 tokens).
+                const int64_t cap_1gib = (int64_t) ((1ull << 30) / (uint64_t) (D * 4));
+                want_host_safe = (std::min)(want_host_safe, (std::min<int64_t>)(32768, (std::max)(m.T, cap_1gib)));
+            } else if (want_host_safe > 32768) {
+                // Only lift host-resident R above 32768 when > 6 GiB free host RAM remains after the allocation.
+                const uint64_t need_r_host = (uint64_t) want_host_safe * (uint64_t) D * 4ull;
+                if (!avail_host || *avail_host < need_r_host + (6ull << 30)) {
+                    want_host_safe = 32768;
+                }
+            }
+        }
+        int64_t S = (std::max)(min_s, want_host_safe / m.T * m.T);
         S = (std::min)(S, (n + m.T - 1) / m.T * m.T);
         if (cap > 0) {
             if ((split && !lm_force_ && cap % m.T != 0) || cap < min_s) { why = "the layer split's stages read different chunks"; return 0; }
@@ -9175,7 +9266,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     // When STRATA_KV_PREFETCH=1, also asynchronously prefetch the next QSA layer's prefix on m.kv_copy during
     // lm_experts and intervening GDN layers.
     const bool kv_prefetch = kv_prefetch_enabled();
-    const bool kv_unstage_async = kv_host_dma_enabled() && kv_unstage_async_enabled() && m.stage.present();
+    const bool kv_unstage_async = kv_host_dma_enabled() && kv_unstage_async_enabled(n) && m.stage.present();
     if (kv_prefetch || kv_unstage_async) {
         if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
             (kv_prefetch && !m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
@@ -9246,7 +9337,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     struct EvIdsGuard {
         cudaEvent_t e = nullptr;
         EvIdsGuard() {
-            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
                 (void) cudaGetLastError();
                 e = nullptr;
             }
@@ -9402,7 +9493,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
         }
         core::progress_at("reading the prompt (layer-major): waiting for the GPU (attention, router) at layer", l, pos0);
-        const cudaError_t sync_rc = (ids_copied && ev_ids != nullptr) ? cudaEventSynchronize(ev_ids) : cudaStreamSynchronize(cs);
+        cudaError_t sync_rc = cudaSuccess;
+        if (ids_copied && ev_ids != nullptr) {
+            const cudaError_t qrc = cudaEventQuery(ev_ids);
+            sync_rc = (qrc == cudaErrorNotReady) ? cudaEventSynchronize(ev_ids) : qrc;
+        } else {
+            sync_rc = cudaStreamSynchronize(cs);
+        }
         if (sync_rc != cudaSuccess) {
             (void) cudaGetLastError();
             err = std::string("prefill (layer-major): ") + cudaGetErrorString(sync_rc);
@@ -9886,11 +9983,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         };
         auto iss_release_to = [&](int32_t e_stop) {
             const std::vector<LmStreamEntry>& iseq = *iss_ctx->seq;
+            bool released = false;
             while (ik < ikend && iseq[ik].e < e_stop) {
                 const int sl = (int) (ik % (size_t) lm_stage_n);
                 cudaEventRecord(m.used[sl], cs);
                 m.used_of[sl] = sl;
                 iconsumed = ++ik;
+                released = true;
+            }
+            if (released) {
+                wddm_flush_stream(cs);
                 iss_ctx->a_consumed->store(iconsumed, std::memory_order_release);
             }
         };
@@ -9937,6 +10039,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 for (size_t kk = iconsumed; kk < rel_end; ++kk)
                     m.used_of[kk % (size_t) lm_stage_n] = rel;
                 iconsumed = rel_end;
+                wddm_flush_stream(cs);
                 iss_ctx->a_consumed->store(iconsumed, std::memory_order_release);
             }
         };
@@ -10126,6 +10229,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             cudaEventRecord(m.used[cur_sl], cs);
                             m.used_of[cur_sl] = cur_sl;
                             iconsumed = cur_k + 1;
+                            wddm_flush_stream(cs);
                             iss_ctx->a_consumed->store(iconsumed, std::memory_order_release);
                         }
                     } else if (stage_of[u] >= 0) {   // the blob is read by the dequant: its ring slot is free
@@ -10185,6 +10289,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     cudaEventRecord(m.used[cur_sl], cs);
                     m.used_of[cur_sl] = cur_sl;
                     iconsumed = cur_k + 1;
+                    wddm_flush_stream(cs);
                     iss_ctx->a_consumed->store(iconsumed, std::memory_order_release);
                 }
             } else if (j == last_ent[u] && stage_of[u] >= 0) {   // the blob is read: its ring slot is free
@@ -10461,10 +10566,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     };
                     for (size_t idx = 0; idx < lm_seq.size(); ++idx) {
                         if (lm_a_stop.load(std::memory_order_acquire)) return;
-                        while (idx >= lm_a_consumed.load(std::memory_order_acquire) + (size_t) lm_stage_n) {
+                        if (idx >= lm_a_consumed.load(std::memory_order_acquire) + (size_t) lm_stage_n) {
                             cover(idx);
-                            if (lm_a_stop.load(std::memory_order_acquire)) return;
-                            std::this_thread::yield();
+                            wddm_flush_stream(m.copy);
+                            while (idx >= lm_a_consumed.load(std::memory_order_acquire) + (size_t) lm_stage_n) {
+                                if (lm_a_stop.load(std::memory_order_acquire)) return;
+                                std::this_thread::yield();
+                            }
                         }
                         const LmStreamEntry& en = lm_seq[idx];
                         const int sl = (int) (idx % (size_t) lm_stage_n);
@@ -10493,6 +10601,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         }
                         if (!sc_sparse_copied) cudaEventRecord(m.copied[sl], m.copy);
                         else if (strata::prefill::copy_event_due(idx, lm_seq.size(), lm_copy_event_every)) record(idx);
+                        if ((idx & 15) == 15 || idx + 1 == lm_seq.size() || en.job >= 0) wddm_flush_stream(m.copy);
                         m.stage_live[sl] = true;
                         lm_iss_ms += ms_since(th);
                         ++lm_iss_streamed;
@@ -11089,7 +11198,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (host_by_dma) {
                                 const int64_t ub0 = p0 / s.page_size;
                                 const int64_t ub1 = (p0 + T + s.page_size - 1) / s.page_size;
-                                if (kv_unstage_async) {
+                                if (kv_unstage_async && kv_unstage_async_enabled(Sn)) {
                                     if (cudaEventRecord(m.kv_unstage_start, cs) != cudaSuccess ||
                                         cudaStreamWaitEvent(m.kv_copy, m.kv_unstage_start, 0) != cudaSuccess) {
                                         err = "prefill (layer-major): starting KV host unstage";
@@ -11102,6 +11211,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                         err = "prefill (layer-major): completing KV host unstage";
                                         return false;
                                     }
+                                    wddm_flush_stream(m.kv_copy);
                                     kv_unstage_inflight = true;
                                 } else {
                                     strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
@@ -11167,7 +11277,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             const auto sw = strata::kernels::qsa_select_window(
                                 T, m.sel_batch, m.max_blocks, chunk_last_blk, want_tp ? tp_bytes : 0);
                             static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
-                            const bool tp_fits = !old_sel && want_tp &&
+                            bool sub_any_sparse = !qsa_dense_fast_on();
+                            for (int64_t ti = 0; !sub_any_sparse && ti < T; ++ti) {
+                                const size_t base = (size_t) ti * strata::kernels::kStepCount;
+                                if (m.steps_host[base + strata::kernels::kStepNKv] > m.steps_host[base + strata::kernels::kStepWidth])
+                                    sub_any_sparse = true;
+                            }
+                            const bool tp_fits = sub_any_sparse && !old_sel && want_tp &&
                                                  tp_bytes >= strata::kernels::qsa_two_pass_scratch_bytes(sw.batch, sw.stride);
                             const float* pooled_tp = st.idx_pooled;
                             if (tp_fits && st.idx_fp16) {
@@ -11254,7 +11370,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 lm_route_hist_scan(lb.ids, rows_all, (int32_t) NE, gt.block_hist, gt.cnt, cs);
                                 cudaMemcpyAsync(lb.cnt_host, gt.cnt, (size_t) (NE + 1) * sizeof(int32_t),
                                                 cudaMemcpyDeviceToHost, cs);
-                                if (ev_ids != nullptr) cudaEventRecord(ev_ids, cs);
+                                if (ev_ids != nullptr) {
+                                    cudaEventRecord(ev_ids, cs);
+                                    wddm_flush_stream(cs);
+                                }
                                 lm_route_scatter_sort(lb.ids, lb.w, gt.block_hist, Sn, (int32_t) K, (int32_t) NE,
                                                       gt.row_tok, gt.slot_sorted, gt.w_sorted, cs);
                                 ids_copied = true;
@@ -11265,6 +11384,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 cudaMemcpyAsync(lb.idsw_host, lb.ids, (size_t) rows_all * 4, cudaMemcpyDeviceToHost, cs);
                                 cudaMemcpyAsync(lb.idsw_host + rows_all, lb.w, (size_t) rows_all * 4, cudaMemcpyDeviceToHost, cs);
                                 cudaEventRecord(ev_ids, cs);
+                                wddm_flush_stream(cs);
                                 ids_copied = true;
                             }
                         }

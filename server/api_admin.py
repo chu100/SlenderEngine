@@ -160,8 +160,16 @@ async def status(request: Request) -> JSONResponse:
     native_ctx = int(raw_native) if (eng.loaded and isinstance(raw_native, (int, float)) and int(raw_native) > 0) else max_ctx
     context_block = {"native": native_ctx, "max": max_ctx}
     vram: dict[str, Any] = dict(eng.vram_info)
-    if "resident_mib" not in vram and "resident_mib" in (eng.engine_info or {}):
-        vram["resident_mib"] = eng.engine_info["resident_mib"]
+    for vk in (
+        "resident_mib", "host_complement_mib", "vram_expert_cache_mib", "vram_dense_mib",
+        "vram_kv_mib", "vram_drafter_mib", "vram_vision_mib", "vram_prefill_mib", "vram_other_mib",
+    ):
+        if vk not in vram and vk in (eng.engine_info or {}):
+            vram[vk] = eng.engine_info[vk]
+    if "host_complement_mib" not in vram and "resident_mib" in vram:
+        vram["host_complement_mib"] = vram["resident_mib"]
+    if "vram_expert_cache_mib" not in vram and "expert_cache_mib" in vram:
+        vram["vram_expert_cache_mib"] = vram["expert_cache_mib"]
     if "used_mib" not in vram or "total_mib" not in vram:
         hw = await _hardware_telemetry(request.app.state.hw_cache)
         gpus = hw.get("gpus") or []
@@ -177,6 +185,7 @@ async def status(request: Request) -> JSONResponse:
         "state": eng.state, "loaded": eng.loaded,
         "warming": bool(eng.loaded and getattr(eng, "warming", False)),
         "resident_mib": vram.get("resident_mib") if eng.loaded else None,
+        "host_complement_mib": vram.get("host_complement_mib") if eng.loaded else None,
         "model": active_model_id(eng) if eng.loaded else None,
         "arch": eng.model_meta.get("arch", "") if eng.loaded else "",
         "quant": eng.model_meta.get("quant", "") if eng.loaded else "",

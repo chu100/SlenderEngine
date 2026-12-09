@@ -539,7 +539,14 @@
           <label class="field"><span class="field__label">RAM reserve GiB (<code>--ram-keep-gib</code>)</span><input type="number" id="e-ram-keep-gib" min="0" step="0.5" placeholder="Default"></label>
         </div>
         <div class="field-pair">
+          <label class="field"><span class="field__label">Resident RAM budget GiB (<code>--resident-budget-gib</code>)</span><input type="number" id="e-res-budget-gib" min="0" step="0.5" placeholder="Auto"></label>
+          <label class="field"><span class="field__label">VRAM reserve MiB (<code>--vram-reserve-mib</code>)</span><input type="number" id="e-vram-reserve-mib" min="0" step="64" placeholder="Auto"></label>
+        </div>
+        <div class="field-pair">
+          <label class="field"><span class="field__label">Prefill chunk (<code>--prefill</code>)</span><input type="text" id="e-prefill" placeholder="auto, auto:8192, 4096"></label>
           <label class="field"><span class="field__label">Expert profile (<code>--expert-profile</code>)</span><input type="text" id="e-expert-profile" placeholder="Optional path"></label>
+        </div>
+        <div class="field-pair">
           <label class="field"><span class="field__label">Extra CLI args</span><input type="text" id="e-extra" placeholder="e.g. --flash-attn"></label>
         </div>
       </div>

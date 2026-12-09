@@ -34,7 +34,8 @@ _AUX_PATTERNS = ("mmproj", "ple", "engram", "dflash", "draft", ".lora")
 ENGINE_KEYS = (
     "model", "pack", "ple", "ple_io", "mmproj", "no_mmproj", "mtp", "draft", "draft_vocab",
     "draft_fallback", "spec", "spec_min_p", "lora", "max_context", "kv", "kv_resident",
-    "inkling_kv", "batch", "batch_mtp", "resident_experts", "ram_keep_gib",
+    "inkling_kv", "batch", "batch_mtp", "resident_experts", "resident_budget_gib", "ram_keep_gib",
+    "vram_reserve_mib", "prefill",
     "expert_cache", "expert_profile", "gpu", "prefill_gpu", "peer_prefill_rows", "tp", "tp_weights",
     "park", "park_dir", "park_max_gb", "park_min_tokens", "park_save_stride",
     "conversation_cache_mib", "conversation_cache_slots", "conversation_cache_min_free_mib", "prompt_cache",
@@ -595,7 +596,10 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
                           ("ple_io", "--ple-io"),
                           ("expert_cache", "--expert-cache"),
                           ("expert_profile", "--expert-profile"),
+                          ("resident_budget_gib", "--resident-budget-gib"),
                           ("ram_keep_gib", "--ram-keep-gib"),
+                          ("vram_reserve_mib", "--vram-reserve-mib"),
+                          ("prefill", "--prefill"),
                           ("spec_min_p", "--spec-min-p")):
             if cfg.get(key) is not None and str(cfg[key]).strip() != "":
                 argv += [flag, str(cfg[key]).strip()]

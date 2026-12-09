@@ -26,7 +26,10 @@ const ENGINE_KEYS = [
   "batch",
   "batch_mtp",
   "resident_experts",
+  "resident_budget_gib",
   "ram_keep_gib",
+  "vram_reserve_mib",
+  "prefill",
   "expert_cache",
   "expert_profile",
   "gpu",
@@ -105,7 +108,10 @@ function normalizeEngineConfig(raw = {}) {
     batch: normNum(raw.batch, 1),
     batch_mtp: normBool(raw.batch_mtp),
     resident_experts: normBool(raw.resident_experts),
+    resident_budget_gib: normNum(raw.resident_budget_gib, ""),
     ram_keep_gib: normNum(raw.ram_keep_gib, ""),
+    vram_reserve_mib: normNum(raw.vram_reserve_mib, ""),
+    prefill: normStr(raw.prefill),
     expert_cache: normStr(raw.expert_cache),
     expert_profile: normStr(raw.expert_profile),
     gpu: normStr(raw.gpu),
@@ -315,7 +321,10 @@ export function createSettingsDrawer({
     $("o-batch").textContent = String(e.batch);
     setSwitch("e-batch-mtp", e.batch_mtp);
     setSwitch("e-res-exp", e.resident_experts);
+    setValIfIdle("e-res-budget-gib", e.resident_budget_gib);
     setValIfIdle("e-ram-keep-gib", e.ram_keep_gib);
+    setValIfIdle("e-vram-reserve-mib", e.vram_reserve_mib);
+    setValIfIdle("e-prefill", e.prefill);
     setValIfIdle("e-exp-cache", e.expert_cache);
     setValIfIdle("e-expert-profile", e.expert_profile);
     setValIfIdle("e-gpu", e.gpu);
@@ -358,7 +367,10 @@ export function createSettingsDrawer({
       batch: $("e-batch").value,
       batch_mtp: $("e-batch-mtp").getAttribute("aria-checked") === "true",
       resident_experts: $("e-res-exp").getAttribute("aria-checked") === "true",
+      resident_budget_gib: $("e-res-budget-gib").value,
       ram_keep_gib: $("e-ram-keep-gib").value,
+      vram_reserve_mib: $("e-vram-reserve-mib").value,
+      prefill: $("e-prefill").value,
       expert_cache: $("e-exp-cache").value,
       expert_profile: $("e-expert-profile").value,
       gpu: $("e-gpu").value,
@@ -421,7 +433,10 @@ export function createSettingsDrawer({
       batch: Number(engineDraft.batch) || 1,
       batch_mtp: !!engineDraft.batch_mtp,
       resident_experts: !!engineDraft.resident_experts,
+      resident_budget_gib: engineDraft.resident_budget_gib === "" ? null : Number(engineDraft.resident_budget_gib),
       ram_keep_gib: engineDraft.ram_keep_gib === "" ? null : Number(engineDraft.ram_keep_gib),
+      vram_reserve_mib: engineDraft.vram_reserve_mib === "" ? null : Math.max(0, Math.trunc(Number(engineDraft.vram_reserve_mib))),
+      prefill: engineDraft.prefill || null,
       expert_cache:
         engineDraft.expert_cache === ""
           ? null
@@ -647,7 +662,10 @@ export function createSettingsDrawer({
     "e-lora",
     "e-ctx",
     "e-kv-resident",
+    "e-res-budget-gib",
     "e-ram-keep-gib",
+    "e-vram-reserve-mib",
+    "e-prefill",
     "e-exp-cache",
     "e-expert-profile",
     "e-gpu",

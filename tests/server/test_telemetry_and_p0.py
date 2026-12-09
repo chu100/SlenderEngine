@@ -489,3 +489,61 @@ async def test_mid_stream_sse_error_events_across_all_streaming_endpoints(tmp_pa
         )
 
     await eng.unload()
+
+
+@pytest.mark.asyncio
+async def test_status_vram_breakdown_and_host_complement_fields():
+    app = create_app(ServerConfig())
+    eng = app.state.engine
+    eng.state = "ready"
+    eng._proc = type("_FakeProc", (), {"returncode": None})()
+    eng.max_context = 262144
+    eng._dispatch(
+        "INFO context=262144 expert_cache_mib=6450 vram_free_mib=1180 vram_used_mib=11108 "
+        "vram_total_mib=12288 vram_expert_cache_mib=6450 vram_dense_mib=2400 vram_kv_mib=1440 "
+        "vram_drafter_mib=410 vram_vision_mib=3 vram_prefill_mib=0 vram_other_mib=405 "
+        "host_complement_mib=12800 arena_mib=12800 resident_mib=12800 warming=0"
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/v1/status")
+        assert resp.status_code == 200
+        body = resp.json()
+    assert body["resident_mib"] == 12800
+    assert body["host_complement_mib"] == 12800
+    vram = body["vram"]
+    assert vram["arena_mib"] == 12800
+    assert vram["resident_mib"] == 12800
+    assert vram["host_complement_mib"] == 12800
+    assert vram["expert_cache_mib"] == 6450
+    assert vram["vram_expert_cache_mib"] == 6450
+    assert vram["vram_dense_mib"] == 2400
+    assert vram["vram_kv_mib"] == 1440
+    assert vram["vram_drafter_mib"] == 410
+    assert vram["vram_vision_mib"] == 3
+    assert vram["vram_prefill_mib"] == 0
+    assert vram["vram_other_mib"] == 405
+    assert vram["free_mib"] == 1180
+    assert vram["used_mib"] == 11108
+    assert vram["total_mib"] == 12288
+
+
+def test_server_cli_first_class_vram_prefill_and_resident_budget_flags():
+    from server.app import parse_args
+    from server.presets import build_engine_argv
+
+    cfg = parse_args([
+        "--vram-reserve-mib", "1536",
+        "--prefill", "auto:8192",
+        "--resident-budget-gib", "12.5",
+        "--resident-experts",
+    ])
+    assert cfg.initial_engine["vram_reserve_mib"] == 1536
+    assert cfg.initial_engine["prefill"] == "auto:8192"
+    assert cfg.initial_engine["resident_budget_gib"] == 12.5
+    argv, kind = build_engine_argv(cfg.initial_engine)
+    assert kind == "slenderengine"
+    assert "--vram-reserve-mib" in argv and argv[argv.index("--vram-reserve-mib") + 1] == "1536"
+    assert "--prefill" in argv and argv[argv.index("--prefill") + 1] == "auto:8192"
+    assert "--resident-budget-gib" in argv and argv[argv.index("--resident-budget-gib") + 1] == "12.5"
+    assert "--resident-experts" in argv

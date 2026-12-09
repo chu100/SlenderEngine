@@ -1503,10 +1503,67 @@ bool PleTable::gather_raw_batch(const uint32_t* rows, size_t n_tokens, uint8_t* 
     }
     if (impl_->data == nullptr) return false;
     wait_prefetches();
-    for (size_t i = 0; i < n; ++i) {
-        uint8_t* o = out + i * rb;
-        if (rows[i] >= impl_->n_rows) fill_oob(o);
-        else std::memcpy(o, impl_->data + (size_t) rows[i] * rb, rb);
+    const uint8_t* data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
+    auto copy_range = [&](size_t lo, size_t hi) {
+        for (size_t i = lo; i < hi; ++i) {
+            uint8_t* o = out + i * rb;
+            if (rows[i] >= n_rows) fill_oob(o);
+            else std::memcpy(o, data + (size_t) rows[i] * rb, rb);
+        }
+    };
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned max_thr = std::clamp(hw > 0 ? hw / 2u : 1u, 1u, 8u);
+    auto run_parallel = [&](size_t lo, size_t hi) {
+        const size_t cnt = hi - lo;
+        const unsigned use_thr = std::min<unsigned>(max_thr, (unsigned) ((cnt + 1023u) / 1024u));
+        if (use_thr <= 1u) {
+            copy_range(lo, hi);
+            return;
+        }
+        std::vector<std::thread> workers;
+        workers.reserve(use_thr - 1u);
+        for (unsigned tid = 1u; tid < use_thr; ++tid) {
+            const size_t w0 = lo + (cnt * tid) / use_thr;
+            const size_t w1 = lo + (cnt * (tid + 1u)) / use_thr;
+            workers.emplace_back(copy_range, w0, w1);
+        }
+        copy_range(lo, lo + cnt / use_thr);
+        for (auto& th : workers) th.join();
+    };
+    if (impl_->locked) {
+        run_parallel(0, n);
+        impl_->bytes_read += (uint64_t) n * rb;
+        return true;
+    }
+    // Cold mapped PLE pages: batch OS read-ahead via PrefetchVirtualMemory (Windows) / madvise(MADV_WILLNEED)
+    // (Linux) one window ahead, and fan out copies across worker threads so cold page faults drive NVMe depth.
+    constexpr size_t kWin = 4096;
+    auto hint = [&](size_t a, size_t b) {
+        if (!g_ple_prefetch || a >= b) return;
+#if defined(_WIN32)
+        WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
+        ULONG_PTR k = 0;
+        for (size_t i = a; i < b; ++i) {
+            if (rows[i] >= n_rows) continue;
+            ranges[k].VirtualAddress = (PVOID) (data + (size_t) rows[i] * rb);
+            ranges[k].NumberOfBytes = rb;
+            ++k;
+        }
+        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
+#else
+        for (size_t i = a; i < b; ++i) {
+            if (rows[i] >= n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+        }
+#endif
+    };
+    hint(0, std::min(n, kWin));
+    for (size_t w = 0; w < n; w += kWin) {
+        if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
+        run_parallel(w, std::min(n, w + kWin));
     }
     impl_->bytes_read += (uint64_t) n * rb;
     return true;
