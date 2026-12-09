@@ -650,6 +650,7 @@ struct ExpertDispatch {
     const uint8_t* cache_base = nullptr;   ///< the slot arena on the DEVICE
     int64_t cache_blob = 0;                ///< bytes per slot
     const uint64_t* cache_slot_off = nullptr;   ///< plan v0.3 P6: per-slot offsets when the slots differ in size
+    int64_t cache_slot_guard = 0;          ///< Item 7 Stage 4: guard bytes reserved after each sized slot's blob
     void* hit_scratch = nullptr;           ///< `moe_hit_grouped_scratch_bytes(K, ...)`
     float* parts_out = nullptr;            ///< the graph's `parts` buffer, on the device
     /// Where the GPU's hits land, `K x n_embd`, DEVICE and separate from `parts_out` on purpose: see
@@ -921,6 +922,8 @@ struct SlruPoolInput {
     int64_t usable_slots = 0;
     uint64_t min_room = 0;
     bool allow_cross = false;
+    uint64_t exact_blob_bytes = 0;   ///< Item 7 Stage 4: non-zero filters mixed-expert candidates by exact blob bytes
+    uint64_t exact_slot_room = 0;    ///< Item 7 Stage 4: non-zero filters mixed-expert victims by exact slot room
 };
 
 struct SlruPlanConfig {

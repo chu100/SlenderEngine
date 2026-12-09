@@ -3080,6 +3080,25 @@ uint64_t nibble_max_slot_bytes() {
     return m;
 }
 
+/// Item 7 Stage 4: per-tier sized VRAM slot pools for v6/v7 mixed-expert packs (default ON;
+/// STRATA_MIXED_SIZED_SLOTS=0 forces uniform max-tier slots for A/B diagnostics).
+/// Always false on homogeneous packs (0% overhead, 0 behavior change).
+bool mixed_sized_slots_enabled() {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.mixed_experts) return false;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_MIXED_SIZED_SLOTS");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return env_on;
+}
+
+/// Bytes of one VRAM slot for `(l, e)`: per-expert exact tier size on v6/v7 mixed packs (Stage 4),
+/// or per-layer size on homogeneous / nibble packs.
+uint64_t expert_vram_slot_bytes(int64_t l, int64_t e) {
+    return mixed_sized_slots_enabled() ? nib::slot_bytes(l, e) : nib::slot_bytes(l);
+}
+
 #if STRATA_EXPERT_NIBBLE_BUILT
 /// One expert cache's converted slots.  The startup fill hands a converted layer's pairs to `add` instead of
 /// `fill_slot_blocking`; per layer, `kBatch` GGUF blobs at a time go H2D into one staging buffer (the bytes
@@ -6923,6 +6942,24 @@ int main(int argc, char** argv) {
             const std::filesystem::path exed = exe_dir_path();
             std::error_code ec;
             bool found_prof = false;
+            // Item 7 Stage 4: for v6/v7 mixed-expert packs, prefer the pack's own tier-aligned profile_corpus.bin
+            // when present so Tier 0 (hot) slots are never starved under per-tier VRAM sizing.
+            if (strata::kernels::cpu::expert_layout().mixed_experts && !o.pack.empty()) {
+                const std::filesystem::path pcand = std::filesystem::path(o.pack) / "profile_corpus.bin";
+                if (std::filesystem::is_regular_file(pcand, ec) && !ec) {
+                    const std::string pstr = pcand.lexically_normal().string();
+                    std::vector<std::pair<int32_t, int32_t>> probe_pairs;
+                    int64_t probe_slots = 0;
+                    std::string probe_err;
+                    if (strata::core::read_expert_profile(pstr, g.n_layers, g.n_expert, probe_pairs, probe_slots, probe_err)) {
+                        o.expert_profile = pstr;
+                        if (o.expert_cache == 0 && !o.expert_cache_given) o.expert_cache = -1;
+                        std::fprintf(stderr, "slenderengine: auto-loaded %lldx%lld mixed-pack expert profile (%s)\n",
+                                     (long long) g.n_layers, (long long) g.n_expert, o.expert_profile.c_str());
+                        found_prof = true;
+                    }
+                }
+            }
             for (const char* fname : names) {
                 if (found_prof) break;
                 std::vector<std::filesystem::path> cands;
@@ -7745,7 +7782,7 @@ int main(int argc, char** argv) {
             const auto& lay = strata::kernels::cpu::expert_layout();
             int64_t pairs_bytes = 0;
             for (const auto& pr : prof)
-                pairs_bytes += native_pack ? strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard)
+                pairs_bytes += native_pack ? strata::core::ExpertCache::slot_stride((int64_t) expert_vram_slot_bytes(pr.first, pr.second), slot_guard)
                                            : (int64_t) lay.max_blob;
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
@@ -10254,7 +10291,7 @@ int main(int argc, char** argv) {
                     uint64_t used = 0;
                     skip = 0;
                     for (const auto& pr : profile) {
-                        const uint64_t b = pl.native ? (nib::slot_bytes(pr.first) + 255) / 256 * 256 : (uint64_t) pl.max_blob;
+                        const uint64_t b = pl.native ? (expert_vram_slot_bytes(pr.first, pr.second) + 255) / 256 * 256 : (uint64_t) pl.max_blob;
                         if (used + b > cap_bytes) break;
                         used += b;
                         ++skip;
@@ -10380,7 +10417,7 @@ int main(int argc, char** argv) {
             uint64_t cand_b = 0, pin_b = 0;
             for (size_t ci = 0; ci < pin_nonres; ++ci) {
                 const auto& pr = pin_cand[ci];
-                const uint64_t b = pl.blob_bytes(pr.first);
+                const uint64_t b = pl.blob_bytes(pr.first, pr.second);
                 cand_b += b;
                 if (arena_src.pinned(pr.first, pr.second)) pin_b += b;
             }
@@ -10937,11 +10974,34 @@ int main(int argc, char** argv) {
         const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first;
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
-        for (const auto& pr : profile) {
-            const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
-            if (used + b > cap) break;
-            used += b;
-            sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
+        if (mixed_sized_slots_enabled()) {
+            const strata::core::TierSlotPlan plan = strata::core::plan_mixed_sized_slots(
+                profile, cap, slot_guard, nibble_max_slot_bytes(),
+                [](int32_t l, int32_t e) { return nib::slot_bytes(l, e); });
+            sized_slots = plan.slot_bytes;
+            used = plan.total_bytes;
+            if (!sized_slots.empty()) {
+                std::string tdesc;
+                for (size_t ti = 0; ti < plan.tiers.size(); ++ti) {
+                    char tb[64];
+                    std::snprintf(tb, sizeof tb, "%s%.2f MiB x %lld", ti > 0 ? ", " : "",
+                                  (double) plan.tiers[ti].first / 1048576.0, (long long) plan.tiers[ti].second);
+                    tdesc += tb;
+                }
+                const double gain_pct = plan.uniform_slots > 0
+                    ? 100.0 * ((double) sized_slots.size() / (double) plan.uniform_slots - 1.0) : 0.0;
+                std::fprintf(stderr, "slenderengine: mixed-expert VRAM slot pools: %zu slots (vs %lld uniform, %+.1f%%; "
+                                     "%.2f GiB): [%s]\n",
+                             sized_slots.size(), (long long) plan.uniform_slots, gain_pct,
+                             (double) used / 1073741824.0, tdesc.c_str());
+            }
+        } else {
+            for (const auto& pr : profile) {
+                const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
+                if (used + b > cap) break;
+                used += b;
+                sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
+            }
         }
         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
@@ -11475,7 +11535,7 @@ int main(int argc, char** argv) {
             for (int64_t l = 0; l < g.n_layers; ++l)
                 for (int64_t e = 0; e < g.n_expert; ++e)
                     if (const int32_t s = xcache.slot_of(l, e); s >= 0)
-                        sl.emplace_back(s, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l));
+                        sl.emplace_back(s, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l, e));
             std::sort(sl.begin(), sl.end());
             std::vector<uint64_t> sh(sl.size(), 0);
             std::atomic<size_t> next_slot{0};
@@ -11545,11 +11605,12 @@ int main(int argc, char** argv) {
         std::vector<int64_t> sized;
         int64_t used = 0;
         for (const auto& pr : st.profile) {
-            const int64_t b = native_pack ? strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard)
+            const uint64_t sb = expert_vram_slot_bytes(pr.first, pr.second);
+            const int64_t b = native_pack ? strata::core::ExpertCache::slot_stride((int64_t) sb, slot_guard)
                                           : (int64_t) lay.max_blob;
             if (used + b > room) break;
             used += b;
-            sized.push_back((int64_t) nib::slot_bytes(pr.first));
+            sized.push_back((int64_t) sb);
         }
         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
@@ -11983,6 +12044,7 @@ int main(int argc, char** argv) {
         drive.d.cache_base = (const uint8_t*) xcache.device_slot(0);
         drive.d.cache_blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         drive.d.cache_slot_off = xcache.slot_offsets();
+        drive.d.cache_slot_guard = xcache.slot_guard();
         // Wave 6 W6-B: native packs run Verifier windows only (session_capture / session_capture_token /
         // expert_hit_run are skipped), so omit the single-token R4 hit path scratch buffers on native packs.
         if (!native_pack) {
@@ -12678,7 +12740,7 @@ int main(int argc, char** argv) {
         const bool comp_pinned = srcp == &src && src.complement_ready() && src.complement_pinned();
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
-                const uint64_t b = lay.blob_bytes(l);
+                const uint64_t b = lay.blob_bytes(l, e);
                 total += b;
                 const bool vram_only = comp_pinned && !host_res.empty() &&
                                        host_res[(size_t) (l * g.n_expert + e)] >= 0 && !src.has_resident(l, e);
@@ -13093,14 +13155,17 @@ int main(int argc, char** argv) {
             ++gave;
             if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
                 const int64_t layer = oi / g.n_expert;
+                const int64_t oi_exp = oi % g.n_expert;
+                const uint64_t oi_bb = lay.blob_bytes(layer, oi_exp);
+                const uint64_t oi_need = oi_bb + (uint64_t) xcache.slot_guard();
                 int32_t vi = -1;
                 if (!cold.empty() && cold.back().first < heat(oi)) {
                     vi = cold.back().second;
                     const int32_t vs = host_res[(size_t) vi];
                     nib::guard_raw(layer, "the elastic K/V's slot move (kvg_ensure)");
-                    if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
+                    if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < oi_need ||
                         cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
-                                   (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
+                                   (size_t) oi_bb, cudaMemcpyDeviceToDevice) != cudaSuccess)
                         vi = -1;
                     else {
                         cold.pop_back();
@@ -13205,11 +13270,12 @@ int main(int argc, char** argv) {
             for (; pi < profile.size(); ++pi) {
                 const int32_t l = profile[pi].first, e = profile[pi].second;
                 const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
+                const uint64_t e_bb = lay.blob_bytes(l, e);
+                if (host_res[i] >= 0 || e_bb + (uint64_t) xcache.slot_guard() > room) continue;
                 const uint8_t* b = srcp->blob_stable(l, e);
                 if (b == nullptr) continue;
                 nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
+                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) e_bb, cudaMemcpyHostToDevice,
                                 nullptr);
                 filled.emplace_back(i, (int32_t) s);
                 ++pi;
@@ -17512,11 +17578,66 @@ int main(int argc, char** argv) {
                     swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});
                 }
             };
-            if (allow_cross) {
+            if (lay.mixed_experts && !drive.d.slru_enabled()) {
+                // Item 7 Stage 4: hierarchical mixed-tier swap matching (exact-tier first, then upward fallback;
+                // hard-enforces slot_room >= req_room and complement RAM neutrality).
+                const bool comp_ram = (srcp == &src && src.complement_ready());
+                auto score_mixed = [&](const std::vector<int32_t>& layers, const strata::core::ExpertCache* xc_st) {
+                    std::vector<strata::core::MixedAdaptCand> mc;
+                    std::vector<strata::core::MixedAdaptVict> mv;
+                    const int64_t guard = xc_st->slot_guard();
+                    for (const int32_t l : layers) {
+                        const size_t base = (size_t) l * (size_t) g.n_expert;
+                        const float* u = drive.d.usage.data() + base;
+                        const int32_t* r = host_res.data() + base;
+                        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                            const int32_t rk = profile_rank[base + (size_t) e];
+                            const uint64_t bb = lay.blob_bytes(l, e);
+                            if (r[e] < 0) {
+                                if (u[e] >= cand_floor && !(peer.valid() && peer.has(l, e)) &&
+                                    !(coproc.valid() && coproc.has(l, e)) &&
+                                    !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) &&
+                                    !fetch_skips(l, e)) {
+                                    const uint64_t req = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) bb, guard);
+                                    mc.push_back({u[e], rk, l, e, req, bb});
+                                }
+                            } else {
+                                const bool has_ram = !comp_ram || src.has_resident(l, e);
+                                mv.push_back({u[e], rk, l, e, r[e], xc_st->slot_room(r[e]), bb, has_ram});
+                            }
+                        }
+                    }
+                    std::vector<strata::core::MixedAdaptSwap> msw;
+                    strata::core::pick_mixed_adaptive_swaps(mc, mv, eff_min_gain, comp_ram, msw);
+                    for (const auto& s : msw) swaps.push_back({s.gain, s.layer, s.in, s.out, s.out_layer});
+                };
+                if (allow_cross) {
+                    std::map<int, std::vector<int32_t>> by_stage;
+                    for (int64_t l = 0; l < g.n_layers; ++l)
+                        by_stage[multi_gpu ? stage_of(l) : 0].push_back((int32_t) l);
+                    for (const auto& [stn, layers] : by_stage) {
+                        const strata::core::ExpertCache* xc_st = (multi_gpu && stn > 0) ? &stages[(size_t) stn - 1]->cache : &xcache;
+                        score_mixed(layers, xc_st);
+                    }
+                } else {
+                    std::vector<int32_t> one(1);
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        one[0] = (int32_t) l;
+                        const int stn = multi_gpu ? stage_of(l) : 0;
+                        const strata::core::ExpertCache* xc_st = (multi_gpu && stn > 0) ? &stages[(size_t) stn - 1]->cache : &xcache;
+                        score_mixed(one, xc_st);
+                    }
+                }
+            } else if (allow_cross) {
                 std::map<std::pair<int, uint64_t>, std::vector<int32_t>> pools;
                 for (int64_t l = 0; l < g.n_layers; ++l) {
                     const int stn = multi_gpu ? stage_of(l) : 0;
-                    pools[{stn, (uint64_t) lay.blob_bytes(l)}].push_back((int32_t) l);
+                    if (lay.mixed_experts) {
+                        for (int t = 0; t < lay.num_tiers(l); ++t)
+                            pools[{stn, (uint64_t) lay.tier_format(l, t).bytes}].push_back((int32_t) l);
+                    } else {
+                        pools[{stn, (uint64_t) lay.blob_bytes(l)}].push_back((int32_t) l);
+                    }
                 }
                 if (drive.d.slru_enabled()) {
                     const int nh = multi_gpu ? (int) stages.size() + 1 : 1;
@@ -17548,8 +17669,11 @@ int main(int argc, char** argv) {
                     std::vector<strata::core::SlruSwap> core_sw, tail_sw, merged;
                     for (const auto& [key, layers] : pools) {
                         const strata::core::ExpertCache* xc_st = (multi_gpu && key.first > 0) ? &stages[(size_t) key.first - 1]->cache : &xcache;
+                        const uint64_t exact_rm = lay.mixed_experts
+                            ? (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) key.second, xc_st->slot_guard()) : 0ull;
                         strata::core::SlruPoolInput pin{key.first, &layers, xc_st, xc_st->slru_usable_slots(),
-                                                        key.second + (uint64_t) xc_st->slot_guard(), true};
+                                                        key.second + (uint64_t) xc_st->slot_guard(), true,
+                                                        lay.mixed_experts ? key.second : 0ull, exact_rm};
                         strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) key.first], grads, core_sw, tail_sw);
                     }
                     for (const auto& gr : grads) {
@@ -17610,8 +17734,17 @@ int main(int argc, char** argv) {
                         one[0] = (int32_t) l;
                         const int stn = multi_gpu ? stage_of(l) : 0;
                         const strata::core::ExpertCache* xc_st = (multi_gpu && stn > 0) ? &stages[(size_t) stn - 1]->cache : &xcache;
-                        strata::core::SlruPoolInput pin{stn, &one, xc_st, xc_st->slru_usable_slots(), 0, false};
-                        strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) stn], grads, core_sw, tail_sw);
+                        if (lay.mixed_experts) {
+                            for (int t = 0; t < lay.num_tiers(l); ++t) {
+                                const uint64_t tb = (uint64_t) lay.tier_format(l, t).bytes;
+                                const uint64_t tr = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) tb, xc_st->slot_guard());
+                                strata::core::SlruPoolInput pin{stn, &one, xc_st, xc_st->slru_usable_slots(), tr, false, tb, tr};
+                                strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) stn], grads, core_sw, tail_sw);
+                            }
+                        } else {
+                            strata::core::SlruPoolInput pin{stn, &one, xc_st, xc_st->slru_usable_slots(), 0, false};
+                            strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) stn], grads, core_sw, tail_sw);
+                        }
                     }
                     for (const auto& gr : grads) {
                         strata::core::ExpertCache* xc_m = (multi_gpu && gr.home > 0) ? &stages[(size_t) gr.home - 1]->cache : &xcache;
@@ -18000,12 +18133,20 @@ int main(int argc, char** argv) {
                     std::map<std::pair<int, uint64_t>, std::vector<int32_t>> pools;
                     for (int64_t l = 0; l < g.n_layers; ++l) {
                         const int stn = multi_gpu ? stage_of(l) : 0;
-                        pools[{stn, (uint64_t) lay.blob_bytes(l)}].push_back((int32_t) l);
+                        if (lay.mixed_experts) {
+                            for (int t = 0; t < lay.num_tiers(l); ++t)
+                                pools[{stn, (uint64_t) lay.tier_format(l, t).bytes}].push_back((int32_t) l);
+                        } else {
+                            pools[{stn, (uint64_t) lay.blob_bytes(l)}].push_back((int32_t) l);
+                        }
                     }
                     for (const auto& [key, layers] : pools) {
                         const strata::core::ExpertCache* xc_st = ahomes[(size_t) key.first].cache;
+                        const uint64_t exact_rm = lay.mixed_experts
+                            ? (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) key.second, xc_st->slot_guard()) : 0ull;
                         strata::core::SlruPoolInput pin{key.first, &layers, xc_st, a_slot_usable[(size_t) key.first],
-                                                        key.second + (uint64_t) xc_st->slot_guard(), true};
+                                                        key.second + (uint64_t) xc_st->slot_guard(), true,
+                                                        lay.mixed_experts ? key.second : 0ull, exact_rm};
                         strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) key.first], a_grads, core_sw, tail_sw);
                     }
                 } else {
@@ -18013,8 +18154,18 @@ int main(int argc, char** argv) {
                     for (int64_t l = 0; l < g.n_layers; ++l) {
                         one[0] = (int32_t) l;
                         const int stn = multi_gpu ? stage_of(l) : 0;
-                        strata::core::SlruPoolInput pin{stn, &one, ahomes[(size_t) stn].cache, a_slot_usable[(size_t) stn], 0, false};
-                        strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) stn], a_grads, core_sw, tail_sw);
+                        const strata::core::ExpertCache* xc_st = ahomes[(size_t) stn].cache;
+                        if (lay.mixed_experts) {
+                            for (int t = 0; t < lay.num_tiers(l); ++t) {
+                                const uint64_t tb = (uint64_t) lay.tier_format(l, t).bytes;
+                                const uint64_t tr = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) tb, xc_st->slot_guard());
+                                strata::core::SlruPoolInput pin{stn, &one, xc_st, a_slot_usable[(size_t) stn], tr, false, tb, tr};
+                                strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) stn], a_grads, core_sw, tail_sw);
+                            }
+                        } else {
+                            strata::core::SlruPoolInput pin{stn, &one, xc_st, a_slot_usable[(size_t) stn], 0, false};
+                            strata::core::slru_score_pool(pin, cfg, local_rec[(size_t) stn], a_grads, core_sw, tail_sw);
+                        }
                     }
                 }
                 strata::core::slru_merge_swaps(core_sw, tail_sw, (int) a_eff_cap, merged);
@@ -18024,13 +18175,57 @@ int main(int argc, char** argv) {
                     const int32_t slot = a_res[(size_t) c.out_layer * g.n_expert + c.out];
                     if (slot < 0) continue;
                     const bool x = !a_arena && src.has_resident(c.layer, c.in) && !src.has_resident(c.out_layer, c.out);
+                    if (x && lay.mixed_experts && lay.blob_bytes(c.out_layer, c.out) > lay.blob_bytes(c.layer, c.in)) continue;
                     if (c.tail_swap) ++a_tail_swaps_round;
                     aswaps.push_back({c.layer, c.out_layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) aswaps.size(), x,
                                       nullptr});
                 }
                 return;
             }
-            if (allow_cross) {
+            if (lay.mixed_experts) {
+                const bool comp_ram = !a_arena && src.complement_ready();
+                auto score_mixed = [&](const std::vector<int32_t>& layers, const strata::core::ExpertCache* xc_st) {
+                    std::vector<strata::core::MixedAdaptCand> mc;
+                    std::vector<strata::core::MixedAdaptVict> mv;
+                    const int64_t guard = xc_st->slot_guard();
+                    for (const int32_t l : layers) {
+                        const size_t base = (size_t) l * (size_t) g.n_expert;
+                        const float* u = a_usage.data() + base;
+                        const int32_t* r = a_res.data() + base;
+                        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                            const int32_t rk = profile_rank[base + (size_t) e];
+                            const uint64_t bb = lay.blob_bytes(l, e);
+                            if (r[e] < 0) {
+                                if (u[e] >= a_cand_floor && !helper_holds(l, e)) {
+                                    const float eu = a_ssd_boost != 1.0f && !src.has_resident(l, e) ? u[e] * a_ssd_boost : u[e];
+                                    const uint64_t req = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) bb, guard);
+                                    mc.push_back({eu, rk, l, e, req, bb});
+                                }
+                            } else {
+                                const bool has_ram = !comp_ram || src.has_resident(l, e);
+                                mv.push_back({u[e], rk, l, e, r[e], xc_st->slot_room(r[e]), bb, has_ram});
+                            }
+                        }
+                    }
+                    std::vector<strata::core::MixedAdaptSwap> msw;
+                    strata::core::pick_mixed_adaptive_swaps(mc, mv, a_eff_min_gain, comp_ram, msw);
+                    for (const auto& s : msw) all.push_back({s.gain, s.layer, s.out_layer, s.in, s.out});
+                };
+                if (allow_cross) {
+                    std::map<int, std::vector<int32_t>> by_stage;
+                    for (int64_t l = 0; l < g.n_layers; ++l)
+                        by_stage[multi_gpu ? stage_of(l) : 0].push_back((int32_t) l);
+                    for (const auto& [stn, layers] : by_stage)
+                        score_mixed(layers, ahomes[(size_t) stn].cache);
+                } else {
+                    std::vector<int32_t> one(1);
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        one[0] = (int32_t) l;
+                        const int stn = multi_gpu ? stage_of(l) : 0;
+                        score_mixed(one, ahomes[(size_t) stn].cache);
+                    }
+                }
+            } else if (allow_cross) {
                 std::map<std::pair<int, uint64_t>, std::vector<int32_t>> pools;
                 for (int64_t l = 0; l < g.n_layers; ++l) {
                     const int stn = multi_gpu ? stage_of(l) : 0;
@@ -18057,6 +18252,7 @@ int main(int argc, char** argv) {
                 // an exchange (as resident_stage_swaps): `in` from the RAM copy, `out` held by its slot alone takes its
                 // place there; otherwise `out` is in the copy already (the lend region) or `in` is not (a RAM budget)
                 const bool x = !a_arena && src.has_resident(c.layer, c.in) && !src.has_resident(c.out_layer, c.out);
+                if (x && lay.mixed_experts && lay.blob_bytes(c.out_layer, c.out) > lay.blob_bytes(c.layer, c.in)) continue;
                 aswaps.push_back({c.layer, c.out_layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) aswaps.size(), x,
                                   nullptr});
             }
@@ -19055,9 +19251,13 @@ int main(int argc, char** argv) {
                     if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
                         pick = -1;
                         float best = -1.0f;
+                        const auto& lay_v = strata::kernels::cpu::expert_layout();
+                        const uint64_t room = xcache.slot_room(slot);
+                        const uint64_t guard = (uint64_t) xcache.slot_guard();
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t j = (size_t) (layer * g.n_expert + ex);
                             if (host_res[j] >= 0) continue;
+                            if (lay_v.blob_bytes(layer, ex) + guard > room) continue;
                             const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                             if (u > best) { best = u; pick = (int64_t) j; }
                         }
@@ -22108,43 +22308,56 @@ int main(int argc, char** argv) {
                         std::vector<uint8_t> in_lent((size_t) g.n_expert, 0);
                         std::vector<size_t> pool;
                         std::vector<int32_t> hot_nonres;
+                        const auto& lay_pw = strata::kernels::cpu::expert_layout();
+                        const int64_t guard_pw = p.cache->slot_guard();
                         for (const auto& [l, idxs] : by_layer) {
                             if (l < p.lb || l >= p.le) continue;
                             const size_t base = (size_t) (l * g.n_expert);
                             std::fill(in_lent.begin(), in_lent.end(), 0);
-                            pool.clear();
                             for (const size_t li : idxs) {
                                 const int32_t e_old = (int32_t) (p.lent[li].first % g.n_expert);
                                 in_lent[(size_t) e_old] = 1;
-                                if (!check_comp || src.has_resident(l, e_old)) pool.push_back(li);
                             }
-                            if (pool.empty()) continue;
-                            hot_nonres.clear();
-                            for (int32_t ex = 0; ex < (int32_t) g.n_expert; ++ex) {
-                                if (in_lent[(size_t) ex] || host_res[base + (size_t) ex] >= 0) continue;
-                                if (pcounts[base + (size_t) ex] == 0) continue;
-                                if (check_comp && !src.has_resident(l, ex)) continue;
-                                if ((peer.valid() && peer.has(l, ex)) || (remote_opt && remote_opt->owns(l, ex)) ||
-                                    helper_holds(l, ex)) continue;
-                                hot_nonres.push_back(ex);
-                            }
-                            if (hot_nonres.empty()) continue;
-                            std::sort(pool.begin(), pool.end(), [&](size_t a, size_t b) {
-                                const size_t ia = (size_t) p.lent[a].first, ib = (size_t) p.lent[b].first;
-                                if (pcounts[ia] != pcounts[ib]) return pcounts[ia] < pcounts[ib];
-                                return profile_rank[ia] > profile_rank[ib];
-                            });
-                            std::sort(hot_nonres.begin(), hot_nonres.end(), [&](int32_t a, int32_t b) {
-                                const size_t ia = base + (size_t) a, ib = base + (size_t) b;
-                                if (pcounts[ia] != pcounts[ib]) return pcounts[ia] > pcounts[ib];
-                                return profile_rank[ia] < profile_rank[ib];
-                            });
-                            const size_t nswap = std::min(pool.size(), hot_nonres.size());
-                            for (size_t j = 0; j < nswap; ++j) {
-                                const size_t i_old = (size_t) p.lent[pool[j]].first;
-                                const size_t i_hot = base + (size_t) hot_nonres[j];
-                                if (pcounts[i_hot] <= pcounts[i_old]) break;
-                                p.lent[pool[j]].first = (int32_t) i_hot;
+                            const int n_cls = lay_pw.num_tiers(l);
+                            for (int cls = 0; cls < n_cls; ++cls) {
+                                pool.clear();
+                                for (const size_t li : idxs) {
+                                    const int32_t e_old = (int32_t) (p.lent[li].first % g.n_expert);
+                                    if (lay_pw.mixed_experts && (int) lay_pw.expert_tier(l, e_old) != cls) continue;
+                                    if (!check_comp || src.has_resident(l, e_old)) pool.push_back(li);
+                                }
+                                if (pool.empty()) continue;
+                                hot_nonres.clear();
+                                for (int32_t ex = 0; ex < (int32_t) g.n_expert; ++ex) {
+                                    if (lay_pw.mixed_experts && (int) lay_pw.expert_tier(l, ex) != cls) continue;
+                                    if (in_lent[(size_t) ex] || host_res[base + (size_t) ex] >= 0) continue;
+                                    if (pcounts[base + (size_t) ex] == 0) continue;
+                                    if (check_comp && !src.has_resident(l, ex)) continue;
+                                    if ((peer.valid() && peer.has(l, ex)) || (remote_opt && remote_opt->owns(l, ex)) ||
+                                        helper_holds(l, ex)) continue;
+                                    hot_nonres.push_back(ex);
+                                }
+                                if (hot_nonres.empty()) continue;
+                                std::sort(pool.begin(), pool.end(), [&](size_t a, size_t b) {
+                                    const size_t ia = (size_t) p.lent[a].first, ib = (size_t) p.lent[b].first;
+                                    if (pcounts[ia] != pcounts[ib]) return pcounts[ia] < pcounts[ib];
+                                    return profile_rank[ia] > profile_rank[ib];
+                                });
+                                std::sort(hot_nonres.begin(), hot_nonres.end(), [&](int32_t a, int32_t b) {
+                                    const size_t ia = base + (size_t) a, ib = base + (size_t) b;
+                                    if (pcounts[ia] != pcounts[ib]) return pcounts[ia] > pcounts[ib];
+                                    return profile_rank[ia] < profile_rank[ib];
+                                });
+                                const size_t nswap = std::min(pool.size(), hot_nonres.size());
+                                for (size_t j = 0; j < nswap; ++j) {
+                                    const size_t i_old = (size_t) p.lent[pool[j]].first;
+                                    const size_t i_hot = base + (size_t) hot_nonres[j];
+                                    if (pcounts[i_hot] <= pcounts[i_old]) break;
+                                    const int32_t slot = p.lent[pool[j]].second;
+                                    if (p.cache->slot_room(slot) < lay_pw.blob_bytes(l, hot_nonres[j]) + (uint64_t) guard_pw)
+                                        continue;
+                                    p.lent[pool[j]].first = (int32_t) i_hot;
+                                }
                             }
                         }
                     }
@@ -25774,43 +25987,56 @@ int main(int argc, char** argv) {
                 std::vector<uint8_t> in_lent((size_t) g.n_expert, 0);
                 std::vector<size_t> pool;
                 std::vector<int32_t> hot_nonres;
+                const auto& lay_pw = strata::kernels::cpu::expert_layout();
+                const int64_t guard_pw = xcache.slot_guard();
                 for (const auto& [l, idxs] : by_layer) {
                     const size_t base = (size_t) (l * g.n_expert);
                     std::fill(in_lent.begin(), in_lent.end(), 0);
-                    pool.clear();
                     for (const size_t li : idxs) {
                         const int32_t e_old = (int32_t) (lent[li].first % g.n_expert);
                         in_lent[(size_t) e_old] = 1;
-                        if (!check_comp || src.has_resident(l, e_old)) pool.push_back(li);
                     }
-                    if (pool.empty()) continue;
-                    hot_nonres.clear();
-                    for (int32_t ex = 0; ex < (int32_t) g.n_expert; ++ex) {
-                        if (in_lent[(size_t) ex] || host_res[base + (size_t) ex] >= 0) continue;
-                        if (prompt_counts_saved[base + (size_t) ex] == 0) continue;
-                        if (check_comp && !src.has_resident(l, ex)) continue;
-                        if (helper_holds(l, ex)) continue;
-                        hot_nonres.push_back(ex);
-                    }
-                    if (hot_nonres.empty()) continue;
-                    std::sort(pool.begin(), pool.end(), [&](size_t a, size_t b) {
-                        const size_t ia = (size_t) lent[a].first, ib = (size_t) lent[b].first;
-                        if (prompt_counts_saved[ia] != prompt_counts_saved[ib])
-                            return prompt_counts_saved[ia] < prompt_counts_saved[ib];
-                        return profile_rank[ia] > profile_rank[ib];
-                    });
-                    std::sort(hot_nonres.begin(), hot_nonres.end(), [&](int32_t a, int32_t b) {
-                        const size_t ia = base + (size_t) a, ib = base + (size_t) b;
-                        if (prompt_counts_saved[ia] != prompt_counts_saved[ib])
-                            return prompt_counts_saved[ia] > prompt_counts_saved[ib];
-                        return profile_rank[ia] < profile_rank[ib];
-                    });
-                    const size_t nswap = std::min(pool.size(), hot_nonres.size());
-                    for (size_t j = 0; j < nswap; ++j) {
-                        const size_t i_old = (size_t) lent[pool[j]].first;
-                        const size_t i_hot = base + (size_t) hot_nonres[j];
-                        if (prompt_counts_saved[i_hot] <= prompt_counts_saved[i_old]) break;
-                        lent[pool[j]].first = (int32_t) i_hot;
+                    const int n_cls = lay_pw.num_tiers(l);
+                    for (int cls = 0; cls < n_cls; ++cls) {
+                        pool.clear();
+                        for (const size_t li : idxs) {
+                            const int32_t e_old = (int32_t) (lent[li].first % g.n_expert);
+                            if (lay_pw.mixed_experts && (int) lay_pw.expert_tier(l, e_old) != cls) continue;
+                            if (!check_comp || src.has_resident(l, e_old)) pool.push_back(li);
+                        }
+                        if (pool.empty()) continue;
+                        hot_nonres.clear();
+                        for (int32_t ex = 0; ex < (int32_t) g.n_expert; ++ex) {
+                            if (lay_pw.mixed_experts && (int) lay_pw.expert_tier(l, ex) != cls) continue;
+                            if (in_lent[(size_t) ex] || host_res[base + (size_t) ex] >= 0) continue;
+                            if (prompt_counts_saved[base + (size_t) ex] == 0) continue;
+                            if (check_comp && !src.has_resident(l, ex)) continue;
+                            if (helper_holds(l, ex)) continue;
+                            hot_nonres.push_back(ex);
+                        }
+                        if (hot_nonres.empty()) continue;
+                        std::sort(pool.begin(), pool.end(), [&](size_t a, size_t b) {
+                            const size_t ia = (size_t) lent[a].first, ib = (size_t) lent[b].first;
+                            if (prompt_counts_saved[ia] != prompt_counts_saved[ib])
+                                return prompt_counts_saved[ia] < prompt_counts_saved[ib];
+                            return profile_rank[ia] > profile_rank[ib];
+                        });
+                        std::sort(hot_nonres.begin(), hot_nonres.end(), [&](int32_t a, int32_t b) {
+                            const size_t ia = base + (size_t) a, ib = base + (size_t) b;
+                            if (prompt_counts_saved[ia] != prompt_counts_saved[ib])
+                                return prompt_counts_saved[ia] > prompt_counts_saved[ib];
+                            return profile_rank[ia] < profile_rank[ib];
+                        });
+                        const size_t nswap = std::min(pool.size(), hot_nonres.size());
+                        for (size_t j = 0; j < nswap; ++j) {
+                            const size_t i_old = (size_t) lent[pool[j]].first;
+                            const size_t i_hot = base + (size_t) hot_nonres[j];
+                            if (prompt_counts_saved[i_hot] <= prompt_counts_saved[i_old]) break;
+                            const int32_t slot = lent[pool[j]].second;
+                            if (xcache.slot_room(slot) < lay_pw.blob_bytes(l, hot_nonres[j]) + (uint64_t) guard_pw)
+                                continue;
+                            lent[pool[j]].first = (int32_t) i_hot;
+                        }
                     }
                 }
             }
@@ -26570,19 +26796,37 @@ int main(int argc, char** argv) {
                 std::vector<strata::core::SlruSwap> core_sw, tail_sw, merged;
                 if (allow_cross) {
                     std::map<uint64_t, std::vector<int32_t>> pools;
-                    for (int64_t l = 0; l < g.n_layers; ++l)
-                        pools[(uint64_t) lay.blob_bytes(l)].push_back((int32_t) l);
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        if (lay.mixed_experts) {
+                            for (int t = 0; t < lay.num_tiers(l); ++t)
+                                pools[(uint64_t) lay.tier_format(l, t).bytes].push_back((int32_t) l);
+                        } else {
+                            pools[(uint64_t) lay.blob_bytes(l)].push_back((int32_t) l);
+                        }
+                    }
                     for (const auto& [bb, layers] : pools) {
+                        const uint64_t exact_rm = lay.mixed_experts
+                            ? (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) bb, xcache.slot_guard()) : 0ull;
                         strata::core::SlruPoolInput pin{0, &layers, &xcache, xcache.slru_usable_slots(),
-                                                        bb + (uint64_t) xcache.slot_guard(), true};
+                                                        bb + (uint64_t) xcache.slot_guard(), true,
+                                                        lay.mixed_experts ? bb : 0ull, exact_rm};
                         strata::core::slru_score_pool(pin, cfg, local_rec, grads, core_sw, tail_sw);
                     }
                 } else {
                     std::vector<int32_t> one(1);
                     for (int64_t l = 0; l < g.n_layers; ++l) {
                         one[0] = (int32_t) l;
-                        strata::core::SlruPoolInput pin{0, &one, &xcache, xcache.slru_usable_slots(), 0, false};
-                        strata::core::slru_score_pool(pin, cfg, local_rec, grads, core_sw, tail_sw);
+                        if (lay.mixed_experts) {
+                            for (int t = 0; t < lay.num_tiers(l); ++t) {
+                                const uint64_t tb = (uint64_t) lay.tier_format(l, t).bytes;
+                                const uint64_t tr = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) tb, xcache.slot_guard());
+                                strata::core::SlruPoolInput pin{0, &one, &xcache, xcache.slru_usable_slots(), tr, false, tb, tr};
+                                strata::core::slru_score_pool(pin, cfg, local_rec, grads, core_sw, tail_sw);
+                            }
+                        } else {
+                            strata::core::SlruPoolInput pin{0, &one, &xcache, xcache.slru_usable_slots(), 0, false};
+                            strata::core::slru_score_pool(pin, cfg, local_rec, grads, core_sw, tail_sw);
+                        }
                     }
                 }
                 for (const auto& gr : grads) {
@@ -26603,7 +26847,46 @@ int main(int argc, char** argv) {
                 }
                 drive.d.slru_last_adapt_tick = drive.d.slru_tick;
             } else {
-                if (allow_cross) {
+                if (lay.mixed_experts) {
+                    const bool comp_ram = (srcp == &src && src.complement_ready());
+                    auto score_mixed = [&](const std::vector<int32_t>& layers) {
+                        std::vector<strata::core::MixedAdaptCand> mc;
+                        std::vector<strata::core::MixedAdaptVict> mv;
+                        const int64_t guard = xcache.slot_guard();
+                        for (const int32_t l : layers) {
+                            const size_t base = (size_t) l * (size_t) g.n_expert;
+                            const float* u = drive.d.usage.data() + base;
+                            const int32_t* r = host_res.data() + base;
+                            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                                const int32_t rk = profile_rank[base + (size_t) e];
+                                const uint64_t bb = lay.blob_bytes(l, e);
+                                if (r[e] < 0) {
+                                    if (u[e] >= cand_floor && !helper_holds(l, e) && !fetch_skips(l, e)) {
+                                        const uint64_t req = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) bb, guard);
+                                        mc.push_back({u[e], rk, l, e, req, bb});
+                                    }
+                                } else {
+                                    const bool has_ram = !comp_ram || src.has_resident(l, e);
+                                    mv.push_back({u[e], rk, l, e, r[e], xcache.slot_room(r[e]), bb, has_ram});
+                                }
+                            }
+                        }
+                        std::vector<strata::core::MixedAdaptSwap> msw;
+                        strata::core::pick_mixed_adaptive_swaps(mc, mv, eff_min_gain, comp_ram, msw);
+                        for (const auto& s : msw) swaps.push_back({s.gain, s.layer, s.in, s.out, s.out_layer});
+                    };
+                    if (allow_cross) {
+                        std::vector<int32_t> all_layers((size_t) g.n_layers);
+                        for (int64_t l = 0; l < g.n_layers; ++l) all_layers[(size_t) l] = (int32_t) l;
+                        score_mixed(all_layers);
+                    } else {
+                        std::vector<int32_t> one(1);
+                        for (int64_t l = 0; l < g.n_layers; ++l) {
+                            one[0] = (int32_t) l;
+                            score_mixed(one);
+                        }
+                    }
+                } else if (allow_cross) {
                     std::map<uint64_t, std::vector<int32_t>> pools;
                     for (int64_t l = 0; l < g.n_layers; ++l)
                         pools[(uint64_t) lay.blob_bytes(l)].push_back((int32_t) l);

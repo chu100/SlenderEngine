@@ -7498,32 +7498,94 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0)) cq[nc++] = q;
             }
             std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
-            int32_t vic[64];
-            int nv = 0;
-            for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
-                if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
-                    (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
-                if (nv < nc) vic[nv++] = e;
-                else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
-                else continue;
-                for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
-            }
-            for (int j = 0; j < nc && j < nv; ++j) {
-                const int q = cq[j];
-                const int32_t e = ids[pcie_i0[q]], v = vic[j];
-                if (use[e] < use[v] + d.fetch_margin) break;
-                const int32_t slot = d.res_mut[lb + (size_t) v];
-                P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
-                                                                                   : (size_t) slot * (size_t) d.cache_blob));
-                d.res_mut[lb + (size_t) v] = -1;   // kNotResident
-                d.res_mut[lb + (size_t) e] = slot;
-                d.slru_reset_tail_hits(d.layers, e);
-                d.slru_reset_tail_hits(d.layers, v);
-                ++d.fetch_admitted;
-                d.res_dirty = true;
-                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
-                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
-                if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
+            if (lay.mixed_experts && nc > 0) {
+                // Item 7 Stage 4: hierarchical victim matching for multi-tier sized VRAM slots (zero VRAM overflow).
+                float cand_u[64];
+                uint64_t cand_req[64];
+                int32_t matched_v[64];
+                for (int j = 0; j < nc; ++j) {
+                    const int32_t e = ids[pcie_i0[cq[j]]];
+                    cand_u[j] = use[e];
+                    cand_req[j] = (uint64_t) ExpertCache::slot_stride((int64_t) lay.blob_bytes(d.layers, e),
+                                                                      d.cache_slot_guard);
+                }
+                int32_t ve_stack[512];
+                float vu_stack[512];
+                uint64_t vr_stack[512];
+                std::vector<int32_t> ve_heap;
+                std::vector<float> vu_heap;
+                std::vector<uint64_t> vr_heap;
+                int32_t* ve = ve_stack;
+                float* vu = vu_stack;
+                uint64_t* vr = vr_stack;
+                if (d.n_expert > 512) {
+                    ve_heap.resize((size_t) d.n_expert);
+                    vu_heap.resize((size_t) d.n_expert);
+                    vr_heap.resize((size_t) d.n_expert);
+                    ve = ve_heap.data();
+                    vu = vu_heap.data();
+                    vr = vr_heap.data();
+                }
+                int nv = 0;
+                for (int32_t e = 0; e < (int32_t) d.n_expert; ++e) {
+                    const int32_t slot = d.res_mut[lb + (size_t) e];
+                    if (slot < 0 || d.fetch_mark[(size_t) e] != 0 ||
+                        (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
+                    const uint64_t room = d.cache_slot_off
+                                              ? (d.cache_slot_off[(size_t) slot + 1] - d.cache_slot_off[(size_t) slot])
+                                              : (uint64_t) d.cache_blob;
+                    ve[nv] = e;
+                    vu[nv] = use[e];
+                    vr[nv] = room;
+                    ++nv;
+                }
+                match_fetch_victims_hierarchical(cand_u, cand_req, nc, ve, vu, vr, nv, d.fetch_margin, matched_v);
+                for (int j = 0; j < nc; ++j) {
+                    const int32_t v = matched_v[j];
+                    if (v < 0) continue;
+                    const int q = cq[j];
+                    const int32_t e = ids[pcie_i0[q]];
+                    const int32_t slot = d.res_mut[lb + (size_t) v];
+                    P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                       : (size_t) slot * (size_t) d.cache_blob));
+                    d.res_mut[lb + (size_t) v] = -1;   // kNotResident
+                    d.res_mut[lb + (size_t) e] = slot;
+                    d.slru_reset_tail_hits(d.layers, e);
+                    d.slru_reset_tail_hits(d.layers, v);
+                    ++d.fetch_admitted;
+                    d.res_dirty = true;
+                    d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
+                    d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
+                    if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
+                }
+            } else {
+                int32_t vic[64];
+                int nv = 0;
+                for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
+                    if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
+                        (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
+                    if (nv < nc) vic[nv++] = e;
+                    else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
+                    else continue;
+                    for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
+                }
+                for (int j = 0; j < nc && j < nv; ++j) {
+                    const int q = cq[j];
+                    const int32_t e = ids[pcie_i0[q]], v = vic[j];
+                    if (use[e] < use[v] + d.fetch_margin) break;
+                    const int32_t slot = d.res_mut[lb + (size_t) v];
+                    P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                       : (size_t) slot * (size_t) d.cache_blob));
+                    d.res_mut[lb + (size_t) v] = -1;   // kNotResident
+                    d.res_mut[lb + (size_t) e] = slot;
+                    d.slru_reset_tail_hits(d.layers, e);
+                    d.slru_reset_tail_hits(d.layers, v);
+                    ++d.fetch_admitted;
+                    d.res_dirty = true;
+                    d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
+                    d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
+                    if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
+                }
             }
             for (int64_t i = 0; i < n; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;
@@ -8076,7 +8138,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 // count of distinct experts moved rather than of looks.
                 const uint8_t* b = d.src->blob(d.layers, e);
                 std::string ferr;
-                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers))) {
+                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers, e))) {
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;
@@ -9116,6 +9178,7 @@ void slru_score_pool(const SlruPoolInput& pool, const SlruPlanConfig& cfg,
                 const int32_t s = cfg.host_res[idx];
                 if (s < 0 || s >= usable) continue;
                 const uint64_t room = pool.cache->slot_room(s);
+                if (pool.exact_slot_room != 0 && room != pool.exact_slot_room) continue;
                 if (is_tail_slot(s)) {
                     if (cfg.tail_hits[idx] >= 2) {
                         grad_tail.push_back({cfg.usage[idx], cfg.last_tick[idx], cfg.tail_hits[idx],
@@ -9176,6 +9239,7 @@ void slru_score_pool(const SlruPoolInput& pool, const SlruPlanConfig& cfg,
     std::vector<Entry> core_cand, core_vict, tail_cand, tail_vict;
     std::vector<uint8_t> promoted_in_core;
     const size_t layer_stride = (size_t) cfg.n_expert;
+    const auto& lay_slru = strata::kernels::cpu::expert_layout();
 
     for (const int32_t l : *pool.layers) {
         const size_t base = (size_t) l * layer_stride;
@@ -9187,6 +9251,7 @@ void slru_score_pool(const SlruPoolInput& pool, const SlruPlanConfig& cfg,
             const float raw_u = cfg.usage[idx];
             const uint32_t tk = cfg.last_tick != nullptr ? cfg.last_tick[idx] : 0u;
             if (s < 0) {
+                if (pool.exact_blob_bytes != 0 && lay_slru.blob_bytes(l, e) != pool.exact_blob_bytes) continue;
                 if (cfg.skip_cand && cfg.skip_cand(l, e)) continue;
                 const float eff_u = (cfg.ssd_boost != 1.0f && cfg.is_ssd && cfg.is_ssd(l, e))
                                         ? raw_u * cfg.ssd_boost : raw_u;
@@ -9198,7 +9263,8 @@ void slru_score_pool(const SlruPoolInput& pool, const SlruPlanConfig& cfg,
                 if (eff_u >= cfg.min_gain_tail || (wt && eff_u > 0.0f)) {
                     tail_cand.push_back({eff_u, tk, 0, wt, rk, l, e});
                 }
-            } else if (pool.min_room == 0 || pool.cache->slot_room(s) >= pool.min_room) {
+            } else if ((pool.exact_slot_room != 0 && pool.cache->slot_room(s) == pool.exact_slot_room) ||
+                       (pool.exact_slot_room == 0 && (pool.min_room == 0 || pool.cache->slot_room(s) >= pool.min_room))) {
                 if (is_tail_slot(s)) {
                     const uint16_t th = cfg.tail_hits != nullptr ? cfg.tail_hits[idx] : 0u;
                     tail_vict.push_back({raw_u, tk, th, false, rk, l, e});

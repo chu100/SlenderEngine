@@ -273,6 +273,8 @@ public:
     uint64_t slot_offset(int64_t s) const { return off_.empty() ? (uint64_t) s * (uint64_t) blob_ : off_[(size_t) s]; }
     /// The arena bytes of slot `s` (its blob, any slack and the guard).
     uint64_t slot_room(int32_t s) const { return slot_offset(s + 1) - slot_offset(s); }
+    /// Per-tier slot capacity histogram over `[0, live_slots_)`: `(slot_room_bytes, count)` sorted descending by capacity.
+    std::vector<std::pair<uint64_t, int64_t>> slot_tier_counts() const;
     /// STRATA_MMQ_DIRECT: the address `blob` bytes into slot `s` when the slot has room for `need` more bytes there
     /// (null otherwise, or for a bad slot).  Uniform slots too: their stride is the largest blob.
     uint8_t* slot_tail(int32_t s, uint64_t blob, uint64_t need) const {
@@ -320,5 +322,91 @@ private:
     double slru_frac_ = 0.0;            ///< effective recency tail fraction of slru_usable_
     std::vector<uint8_t> slot_recency_; ///< [slots_]: 1 = recency tail slot, 0 = LFU core or outside slru_usable_
 };
+
+/// Item 7 Stage 4: pure VRAM budget planner for per-expert sized slot pools.
+/// Walks `profile` from hottest to coldest, accumulating each expert's exact `slot_stride(blob_fn(l, e), slot_guard)`
+/// until `cap_bytes` is reached. Produces zero-fragmentation slot sizes and per-tier capacity counts.
+struct TierSlotPlan {
+    std::vector<int64_t> slot_bytes;                  ///< per-slot unaligned blob bytes for `ExpertCache::open_sized`
+    std::vector<std::pair<uint64_t, int64_t>> tiers;  ///< `(slot_stride_bytes, count)` sorted descending by stride
+    uint64_t total_bytes = 0;                         ///< exact sum of aligned slot strides
+    int64_t uniform_slots = 0;                        ///< equivalent slot count if every slot used `max_blob`
+};
+
+template <class BlobFn>
+TierSlotPlan plan_mixed_sized_slots(const std::vector<std::pair<int32_t, int32_t>>& profile,
+                                    uint64_t cap_bytes, int64_t slot_guard, uint64_t max_blob, BlobFn&& blob_fn) {
+    TierSlotPlan out;
+    const uint64_t max_stride = max_blob > 0 ? (uint64_t) ExpertCache::slot_stride((int64_t) max_blob, slot_guard) : 0;
+    out.uniform_slots = max_stride > 0 ? (int64_t) (cap_bytes / max_stride) : 0;
+    if (out.uniform_slots > (int64_t) profile.size()) out.uniform_slots = (int64_t) profile.size();
+    uint64_t used = 0;
+    for (const auto& pr : profile) {
+        const uint64_t sb = (uint64_t) blob_fn(pr.first, pr.second);
+        const uint64_t stride = (uint64_t) ExpertCache::slot_stride((int64_t) sb, slot_guard);
+        if (stride == 0 || used + stride > cap_bytes) break;
+        used += stride;
+        out.slot_bytes.push_back((int64_t) sb);
+        bool found = false;
+        for (auto& tc : out.tiers) {
+            if (tc.first == stride) { ++tc.second; found = true; break; }
+        }
+        if (!found) out.tiers.emplace_back(stride, 1);
+    }
+    out.total_bytes = used;
+    // Sort tiers descending by slot stride (largest tier first, e.g. Q5_K -> IQ4_XS -> IQ3_S).
+    for (size_t i = 0; i < out.tiers.size(); ++i)
+        for (size_t j = i + 1; j < out.tiers.size(); ++j)
+            if (out.tiers[j].first > out.tiers[i].first) std::swap(out.tiers[i], out.tiers[j]);
+    return out;
+}
+
+/// Item 7 Stage 4: two-pass hierarchical adaptive swap matcher for mixed-tier sized VRAM slots.
+/// Hard invariants:
+///   1) `victim.slot_room >= cand.req_room` ALWAYS (zero VRAM overflow).
+///   2) Pass 1 prefers exact-size tier matches (`victim.slot_room == cand.req_room`) so larger tier slots
+///      are preserved for larger experts before smaller experts borrow them.
+///   3) Pass 2 allows unmatched hot smaller experts to fall back hierarchically into leftover cold larger
+///      slots (smallest fitting tier first), while larger experts can always reclaim those slots later.
+///   4) When `complement_ram` is true and `!victim.has_ram_copy`, enforces `victim.blob_bytes <= cand.blob_bytes`
+///      so RAM complement exchange stays memory-safe.
+struct MixedAdaptCand {
+    float u = 0.0f;
+    int32_t rank = 0;
+    int32_t layer = 0;
+    int32_t expert = 0;
+    uint64_t req_room = 0;
+    uint64_t blob_bytes = 0;
+};
+
+struct MixedAdaptVict {
+    float u = 0.0f;
+    int32_t rank = 0;
+    int32_t layer = 0;
+    int32_t expert = 0;
+    int32_t slot = -1;
+    uint64_t slot_room = 0;
+    uint64_t blob_bytes = 0;
+    bool has_ram_copy = true;
+};
+
+struct MixedAdaptSwap {
+    float gain = 0.0f;
+    int32_t layer = 0;
+    int32_t in = 0;
+    int32_t out = 0;
+    int32_t out_layer = 0;
+};
+
+void pick_mixed_adaptive_swaps(std::vector<MixedAdaptCand>& cands, std::vector<MixedAdaptVict>& victs,
+                               float eff_min_gain, bool complement_ram, std::vector<MixedAdaptSwap>& out_swaps);
+
+/// Item 7 Stage 4: two-pass hierarchical victim matcher for in-window `ADAPT_FETCH=2` promotion on mixed-tier caches.
+/// `cand_u[i]` / `cand_req[i]` are sorted by descending `cand_u` (`n_cand` entries); `vict_e[j]` / `vict_u[j]` /
+/// `vict_room[j]` describe eligible resident victims in the same layer (`n_vict` entries).
+/// Writes matched victim expert index into `out_vict_e[i]` (or `-1` if no eligible victim fits or meets `fetch_margin`).
+void match_fetch_victims_hierarchical(const float* cand_u, const uint64_t* cand_req, int n_cand,
+                                      const int32_t* vict_e, const float* vict_u, const uint64_t* vict_room, int n_vict,
+                                      float fetch_margin, int32_t* out_vict_e);
 
 }  // namespace strata::core

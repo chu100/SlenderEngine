@@ -908,15 +908,40 @@ const uint8_t* ExpertCache::device_slot(int32_t slot) const {
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
+std::vector<std::pair<uint64_t, int64_t>> ExpertCache::slot_tier_counts() const {
+    std::vector<std::pair<uint64_t, int64_t>> out;
+    if (base_ == nullptr || live_slots_ <= 0) return out;
+    if (off_.empty()) {
+        out.emplace_back((uint64_t) blob_, live_slots_);
+        return out;
+    }
+    for (int64_t s = 0; s < live_slots_; ++s) {
+        const uint64_t room = off_[(size_t) s + 1] - off_[(size_t) s];
+        bool found = false;
+        for (auto& kv : out) {
+            if (kv.first == room) { ++kv.second; found = true; break; }
+        }
+        if (!found) out.emplace_back(room, 1);
+    }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    return out;
+}
+
 bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot", slot);
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
         err = "ExpertCache::fill_slot: slot " + std::to_string(slot) + " is outside 0.." +
               std::to_string(slots_ - 1);
         return false;
     }
+    const uint64_t room = slot_room(slot);
+    if (bytes > 0 && (uint64_t) bytes > room) {
+        err = "ExpertCache::fill_slot: blob (" + std::to_string(bytes) + " B) exceeds slot " +
+              std::to_string(slot) + " room (" + std::to_string(room) + " B)";
+        return false;
+    }
+    const size_t n = (size_t) (bytes > 0 ? (uint64_t) bytes : room);
     if (host_blob == nullptr) {
         err = "ExpertCache::fill_slot: the host blob is null";
         return false;
@@ -933,12 +958,18 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
 
 bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot_blocking", slot);
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
         err = "ExpertCache::fill_slot_blocking: slot outside the arena";
         return false;
     }
+    const uint64_t room = slot_room(slot);
+    if (bytes > 0 && (uint64_t) bytes > room) {
+        err = "ExpertCache::fill_slot_blocking: blob (" + std::to_string(bytes) + " B) exceeds slot " +
+              std::to_string(slot) + " room (" + std::to_string(room) + " B)";
+        return false;
+    }
+    const size_t n = (size_t) (bytes > 0 ? (uint64_t) bytes : room);
     if (host_blob == nullptr) {
         err = "ExpertCache::fill_slot_blocking: the host blob is null";
         return false;
@@ -965,13 +996,19 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
 
 bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot_queued", slot);
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr || host_blob == nullptr) {
         err = dst == nullptr ? "ExpertCache::fill_slot_queued: slot outside the arena"
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
+    const uint64_t room = slot_room(slot);
+    if (bytes > 0 && (uint64_t) bytes > room) {
+        err = "ExpertCache::fill_slot_queued: blob (" + std::to_string(bytes) + " B) exceeds slot " +
+              std::to_string(slot) + " room (" + std::to_string(room) + " B)";
+        return false;
+    }
+    const size_t n = (size_t) (bytes > 0 ? (uint64_t) bytes : room);
     const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
@@ -988,9 +1025,16 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         err = "ExpertCache::fill_slot_queued_parts: slot outside the arena or no pieces";
         return false;
     }
+    const uint64_t room = slot_room(slot);
     uint64_t total = 0;
-    for (int i = 0; i < n; ++i) total += parts[i].n;
-    if (total > (uint64_t) blob_) {
+    for (int i = 0; i < n; ++i) {
+        if (parts[i].at > room || parts[i].n > room - parts[i].at) {
+            err = "ExpertCache::fill_slot_queued_parts: a piece exceeds the slot room";
+            return false;
+        }
+        total += parts[i].n;
+    }
+    if (total > room) {
         err = "ExpertCache::fill_slot_queued_parts: the pieces are larger than a slot";
         return false;
     }
@@ -1016,12 +1060,18 @@ bool ExpertCache::sync_queued(std::string& err) {
 }
 
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const int64_t nb = bytes > 0 && bytes <= blob_ ? bytes : blob_;
     const uint8_t* src = device_slot(slot);
     if (src == nullptr) {
         err = "ExpertCache::verify_slot: slot outside the arena";
         return false;
     }
+    const uint64_t room = slot_room(slot);
+    if (bytes > 0 && (uint64_t) bytes > room) {
+        err = "ExpertCache::verify_slot: requested bytes (" + std::to_string(bytes) + ") exceed slot " +
+              std::to_string(slot) + " room (" + std::to_string(room) + " B)";
+        return false;
+    }
+    const int64_t nb = (int64_t) (bytes > 0 ? (uint64_t) bytes : room);
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.
@@ -1037,11 +1087,168 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
         char buf[256];
         std::snprintf(buf, sizeof buf,
                       "ExpertCache::verify_slot: slot %d differs from the arena at byte %llu (of %lld)",
-                      (int) slot, (unsigned long long) first, (long long) blob_);
+                      (int) slot, (unsigned long long) first, (long long) nb);
         err = buf;
         return false;
     }
     return true;
+}
+
+void pick_mixed_adaptive_swaps(std::vector<MixedAdaptCand>& cands, std::vector<MixedAdaptVict>& victs,
+                               float eff_min_gain, bool complement_ram, std::vector<MixedAdaptSwap>& out_swaps) {
+    if (cands.empty() || victs.empty()) return;
+    std::sort(cands.begin(), cands.end(), [](const MixedAdaptCand& a, const MixedAdaptCand& b) {
+        if (a.u != b.u) return a.u > b.u;
+        if (a.rank != b.rank) return a.rank < b.rank;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    });
+    // Bucket resident victims by fixed physical slot_room, sorted ascending by slot_room (smallest tier first).
+    struct RoomBucket {
+        uint64_t room = 0;
+        uint64_t min_nonram_blob = UINT64_MAX;
+        bool any_ram_copy = false;
+        std::vector<size_t> idxs;
+        size_t head = 0;       // first unused entry
+        size_t ram_head = 0;   // first unused entry with has_ram_copy == true
+    };
+    std::vector<RoomBucket> buckets;
+    for (size_t i = 0; i < victs.size(); ++i) {
+        const uint64_t rm = victs[i].slot_room;
+        if (rm == 0) continue;
+        size_t bi = buckets.size();
+        for (size_t k = 0; k < buckets.size(); ++k) {
+            if (buckets[k].room == rm) { bi = k; break; }
+        }
+        if (bi == buckets.size()) buckets.push_back({rm, UINT64_MAX, false, {}, 0, 0});
+        buckets[bi].idxs.push_back(i);
+        if (victs[i].has_ram_copy) buckets[bi].any_ram_copy = true;
+        else if (victs[i].blob_bytes < buckets[bi].min_nonram_blob) buckets[bi].min_nonram_blob = victs[i].blob_bytes;
+    }
+    std::sort(buckets.begin(), buckets.end(), [](const RoomBucket& a, const RoomBucket& b) {
+        return a.room < b.room;
+    });
+    for (RoomBucket& b : buckets) {
+        std::sort(b.idxs.begin(), b.idxs.end(), [&](size_t ia, size_t ib) {
+            const MixedAdaptVict& a = victs[ia];
+            const MixedAdaptVict& bb = victs[ib];
+            if (a.u != bb.u) return a.u < bb.u;
+            if (a.rank != bb.rank) return a.rank > bb.rank;
+            if (a.layer != bb.layer) return a.layer > bb.layer;
+            return a.expert > bb.expert;
+        });
+    }
+    std::vector<uint8_t> vict_used(victs.size(), 0);
+    std::vector<uint8_t> cand_used(cands.size(), 0);
+
+    auto try_bucket = [&](size_t ci, RoomBucket& b) -> bool {
+        const MixedAdaptCand& c = cands[ci];
+        if (b.room < c.req_room) return false;
+        const bool ram_only = complement_ram && b.min_nonram_blob > c.blob_bytes;
+        if (ram_only) {
+            if (!b.any_ram_copy) return false;
+            while (b.ram_head < b.idxs.size() &&
+                   (vict_used[b.idxs[b.ram_head]] || !victs[b.idxs[b.ram_head]].has_ram_copy)) {
+                ++b.ram_head;
+            }
+            if (b.ram_head >= b.idxs.size()) return false;
+            const size_t vi = b.idxs[b.ram_head];
+            const MixedAdaptVict& v = victs[vi];
+            if (c.u < v.u + eff_min_gain) return false;
+            vict_used[vi] = 1;
+            cand_used[ci] = 1;
+            out_swaps.push_back({c.u - v.u, c.layer, c.expert, v.expert, v.layer});
+            ++b.ram_head;
+            return true;
+        }
+        while (b.head < b.idxs.size() && vict_used[b.idxs[b.head]]) ++b.head;
+        for (size_t pos = b.head; pos < b.idxs.size(); ++pos) {
+            const size_t vi = b.idxs[pos];
+            if (vict_used[vi]) continue;
+            const MixedAdaptVict& v = victs[vi];
+            if (c.u < v.u + eff_min_gain) return false;   // sorted by ascending v.u: no colder victim left in bucket
+            if (complement_ram && !v.has_ram_copy && v.blob_bytes > c.blob_bytes) continue;
+            vict_used[vi] = 1;
+            cand_used[ci] = 1;
+            out_swaps.push_back({c.u - v.u, c.layer, c.expert, v.expert, v.layer});
+            return true;
+        }
+        return false;
+    };
+
+    // Pass 1: exact-size tier match first (Q5_K -> Q5_K, IQ4_XS -> IQ4_XS, IQ3_S -> IQ3_S).
+    for (size_t ci = 0; ci < cands.size(); ++ci) {
+        for (RoomBucket& b : buckets) {
+            if (b.room == cands[ci].req_room) {
+                (void) try_bucket(ci, b);
+                break;
+            }
+        }
+    }
+    // Pass 2: hierarchical upward fallback into leftover cold larger-capacity slots (smallest fitting tier first).
+    for (size_t ci = 0; ci < cands.size(); ++ci) {
+        if (cand_used[ci]) continue;
+        for (RoomBucket& b : buckets) {
+            if (b.room <= cands[ci].req_room) continue;
+            if (try_bucket(ci, b)) break;
+        }
+    }
+}
+
+void match_fetch_victims_hierarchical(const float* cand_u, const uint64_t* cand_req, int n_cand,
+                                      const int32_t* vict_e, const float* vict_u, const uint64_t* vict_room, int n_vict,
+                                      float fetch_margin, int32_t* out_vict_e) {
+    if (n_cand <= 0 || out_vict_e == nullptr) return;
+    for (int i = 0; i < n_cand; ++i) out_vict_e[i] = -1;
+    if (n_vict <= 0 || cand_u == nullptr || cand_req == nullptr ||
+        vict_e == nullptr || vict_u == nullptr || vict_room == nullptr)
+        return;
+
+    uint8_t vused_stack[512];
+    std::vector<uint8_t> vused_heap;
+    uint8_t* vused = vused_stack;
+    if (n_vict <= 512) {
+        std::memset(vused_stack, 0, (size_t) n_vict);
+    } else {
+        vused_heap.assign((size_t) n_vict, 0);
+        vused = vused_heap.data();
+    }
+
+    // Pass 1: exact-size tier match (`vict_room[j] == cand_req[i]`), coldest eligible victim.
+    for (int i = 0; i < n_cand; ++i) {
+        const float cu = cand_u[i];
+        const uint64_t req = cand_req[i];
+        int best_j = -1;
+        for (int j = 0; j < n_vict; ++j) {
+            if (vused[(size_t) j] || vict_room[j] != req) continue;
+            if (cu < vict_u[j] + fetch_margin) continue;
+            if (best_j < 0 || vict_u[j] < vict_u[best_j]) best_j = j;
+        }
+        if (best_j >= 0) {
+            vused[(size_t) best_j] = 1;
+            out_vict_e[i] = vict_e[best_j];
+        }
+    }
+
+    // Pass 2: hierarchical upward fallback (`vict_room[j] > cand_req[i]`), smallest fitting room first, then coldest.
+    for (int i = 0; i < n_cand; ++i) {
+        if (out_vict_e[i] >= 0) continue;
+        const float cu = cand_u[i];
+        const uint64_t req = cand_req[i];
+        int best_j = -1;
+        for (int j = 0; j < n_vict; ++j) {
+            if (vused[(size_t) j] || vict_room[j] <= req) continue;
+            if (cu < vict_u[j] + fetch_margin) continue;
+            if (best_j < 0 || vict_room[j] < vict_room[best_j] ||
+                (vict_room[j] == vict_room[best_j] && vict_u[j] < vict_u[best_j])) {
+                best_j = j;
+            }
+        }
+        if (best_j >= 0) {
+            vused[(size_t) best_j] = 1;
+            out_vict_e[i] = vict_e[best_j];
+        }
+    }
 }
 
 }  // namespace strata::core

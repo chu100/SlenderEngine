@@ -346,10 +346,14 @@ inline std::vector<LayerVram> plan_layers(const strata::kernels::cpu::ExpertLayo
     const Config& c = config();
     std::vector<LayerVram> out((size_t) (lay.n_layers > 0 ? lay.n_layers : 0));
     for (int64_t l = 0; l < (int64_t) out.size(); ++l) {
-        if (lay.native && (size_t) l < lay.fmt.size()) out[(size_t) l] = plan_layer(l, lay.fmt[(size_t) l], c);
-        else out[(size_t) l].slot_bytes = out[(size_t) l].raw_bytes = lay.blob_bytes(l);
+        if (lay.native && !lay.mixed_experts && (size_t) l < lay.fmt.size())
+            out[(size_t) l] = plan_layer(l, lay.fmt[(size_t) l], c);
+        else
+            out[(size_t) l].slot_bytes = out[(size_t) l].raw_bytes = lay.blob_bytes(l);
     }
     if (c.on && !lay.native) err = "STRATA_EXPERT_NIBBLE needs a native pack (native_experts.txt)";
+    if (c.on && lay.mixed_experts && err.empty())
+        err = "STRATA_EXPERT_NIBBLE is not supported with per-expert mixed quantization packs";
     for (const int64_t s : c.skip)
         if (c.on && (s < 0 || s >= lay.n_layers) && err.empty())
             err = "STRATA_EXPERT_NIBBLE_SKIP: layer " + std::to_string(s) + " is not in the model";
@@ -387,6 +391,15 @@ inline uint64_t slot_bytes(int64_t l) {
     const auto& t = detail::table();
     if (l >= 0 && (size_t) l < t.size()) return t[(size_t) l].slot_bytes;
     return strata::kernels::cpu::expert_layout().blob_bytes(l);
+}
+
+/// Per-(layer, expert) VRAM slot bytes: for converted nibble layers returns the converted layer size,
+/// otherwise returns the exact per-expert blob size (`blob_bytes(l, e)` — identical to `blob_bytes(l)`
+/// on homogeneous packs, and exact tier size on v6/v7 mixed-expert packs).
+inline uint64_t slot_bytes(int64_t l, int64_t e) {
+    const auto& t = detail::table();
+    if (l >= 0 && (size_t) l < t.size() && t[(size_t) l].on) return t[(size_t) l].slot_bytes;
+    return strata::kernels::cpu::expert_layout().blob_bytes(l, e);
 }
 
 // ------------------------------------------------------------------------------------------------ fatal paths

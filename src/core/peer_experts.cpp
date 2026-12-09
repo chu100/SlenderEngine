@@ -199,7 +199,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     uint64_t used = 0;
     for (const auto& pr : ranked) {
         if (primary.slot_of(pr.first, pr.second) >= 0) continue;
-        const uint64_t b = lay.blob_bytes(pr.first);
+        const uint64_t b = lay.blob_bytes(pr.first, pr.second);
         const uint64_t b256 = lay.native ? (b + 255) / 256 * 256 : lay.max_blob;
         if (used + b256 > budget) break;
         if (max_slots > 0 && (int64_t) pick.size() >= max_slots) break;
@@ -222,7 +222,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         if (advise && i + kAhead < pick.size()) (void) src.advise_pairs(&pick[i + kAhead], 1);
         const int32_t slot = cache_.admit(pr.first, pr.second);
         const uint8_t* b = src.blob(pr.first, pr.second);
-        if (slot < 0 || b == nullptr || !cache_.fill_slot(slot, b, refill_, err, (int64_t) lay.blob_bytes(pr.first))) {
+        if (slot < 0 || b == nullptr || !cache_.fill_slot(slot, b, refill_, err, (int64_t) lay.blob_bytes(pr.first, pr.second))) {
             err = "peer experts: fill failed: " + err;
             close();
             return false;
@@ -233,7 +233,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     if (!ck(cudaStreamSynchronize(refill_), "fill", err)) { close(); return false; }
     const auto& f0 = pick.front();
     if (!cache_.verify_slot(res_[(size_t) (f0.first * n_expert + f0.second)], src.blob(f0.first, f0.second), err,
-                            (int64_t) lay.blob_bytes(f0.first))) {
+                            (int64_t) lay.blob_bytes(f0.first, f0.second))) {
         err = "peer experts: " + err;
         close();
         return false;
