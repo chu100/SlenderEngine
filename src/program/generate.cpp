@@ -13195,42 +13195,103 @@ int main(int argc, char** argv) {
     // IQ3_XXS: 3,907 slots / 6.38 GiB against 2,068 / 3.37 GiB), and every lent slot's expert is read from the RAM side
     // during the read.  On a 30 GB PC with --resident-experts that was 3.4 GB available, 20 GB in swap, 1.5M major faults
     // and a killed engine on 38-47K prompts; 8192 ran them at 95 tok/s.  The ceiling is the engine's default, not the
-    // user's pick, so when the RAM available now does not cover the extra loan plus 6 GiB (that PC thrashed with 3.4 GB left and
-    // ran with ~6.4) the default stays at 8192.
-    // STRATA_GFX12_CHUNK=1 keeps the default ceiling anyway.  The ceiling is 32768 now: the guard steps it down 32768 -> 16384 -> 8192 until the loan fits.
-    for (int64_t cand = auto_ceiling; o.prefill_gfx12_16k && cand > 8192;) {
-        static const char* force16 = std::getenv(std::strcmp(o.prefill_raise_who, "NVIDIA") == 0 ? "STRATA_NV_CHUNK" : "STRATA_GFX12_CHUNK");
-        const int64_t extra_slots = (std::max)(int64_t{0}, lend_slots(cand) - lend_slots(8192));
-        const uint64_t extra_mib = o.resident_budget > 0 ? 0ull
-                                                         : (((uint64_t) extra_slots * strata::kernels::cpu::expert_layout().max_blob) >> 20);
+    // user's pick, so when available RAM cannot cover the extra loan safely the default steps down toward 8192.
+    // STRATA_GFX12_CHUNK=1 / STRATA_NV_CHUNK=1 keeps the default ceiling anyway.
+    if (o.prefill_gfx12_16k && auto_ceiling > 8192) {
+#if defined(_WIN32)
+        if (o.resident_cpu_experts || o.mmap_experts) {
+            // Match #467 (expert_source.cpp): move mapped-GGUF fill pages from the process working set to standby
+            // before GlobalMemoryStatusEx() runs so #2090 sees true available RAM.
+            (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
+        }
+#endif
+        const char* force16 = std::getenv(std::strcmp(o.prefill_raise_who, "NVIDIA") == 0 ? "STRATA_NV_CHUNK"
+                                                                                          : "STRATA_GFX12_CHUNK");
+        const bool forced = (force16 != nullptr && std::strcmp(force16, "1") == 0);
         const auto hm = strata::core::sample_host_memory();   // the cgroup / --memory-limit-mib cap counts too
-        const uint64_t avail_mib = hm ? hm->available >> 20 : mem_sample().avail_mib;
-        // --resident-experts pins its RAM copy after this point, and that copy also holds the lent slots' experts: what
-        // has to fit is every expert the cache does not hold plus the 16384 loan (R9700 IQ3_XXS: 23.35 GiB at 16384)
-        uint64_t pin_mib = 0;
-        if (o.resident_cpu_experts) {
-            const uint64_t total = strata::kernels::cpu::expert_layout().total;
-            const uint64_t cached = (uint64_t) (std::max)(int64_t{0}, (int64_t) xcache.bytes());
-            uint64_t raw_pin = (total > cached ? total - cached : 0) +
-                               (uint64_t) (std::max)(int64_t{0}, lend_slots(8192)) * strata::kernels::cpu::expert_layout().max_blob;
-            if (o.resident_budget > 0 && raw_pin > o.resident_budget) raw_pin = o.resident_budget;
-            pin_mib = raw_pin >> 20;
+        const uint64_t avail = hm ? hm->available : ((uint64_t) mem_sample().avail_mib << 20);
+        const int64_t max_lend = (std::max<int64_t>)(
+            0, (std::min)(xcache.slots(),
+                          (std::min)(xcache.slots() - g_lend_keep, (xcache.slots() * kAutoLendPct) / 100)));
+        const int64_t k_8192 = (std::min)(max_lend, (std::max<int64_t>)(0, lend_slots(8192)));
+        const uint64_t total = strata::kernels::cpu::expert_layout().total;
+        const uint64_t cached = (uint64_t) (std::max<int64_t>)(0, (int64_t) xcache.bytes());
+        const uint64_t base_nonres = total > cached ? total - cached : uint64_t{0};
+        const uint64_t max_lend_bytes = total > base_nonres ? total - base_nonres : uint64_t{0};
+        const uint64_t base_lend_bytes = (std::min)(bytes_from_slots(k_8192), max_lend_bytes);
+        // Compute eff_headroom matching FileExpertSource::pin_cache_complement_from_snapshot (expert_source.cpp:4805-4832).
+        uint64_t eff_headroom = o.resident_headroom;
+        if (o.resident_cpu_experts && (o.resident_soft || o.resident_budget > 0)) {
+            const uint64_t kv_host_cur = strata::core::qsa_kv_host_bytes();
+            const uint64_t kv_host_rsv = strata::core::qsa_kv_host_reserved_bytes();
+            const uint64_t kv_lazy_uncommitted = kv_host_rsv > kv_host_cur ? (kv_host_rsv - kv_host_cur) : 0ull;
+            const uint64_t total_ram_bytes = strata::platform::total_physical_memory();
+            const uint64_t kv_lazy_reserve =
+                strata::core::detail::cap_kv_lazy_reserve(kv_lazy_uncommitted, total_ram_bytes);
+            const bool tight_ram_host = (total_ram_bytes > 0 && total_ram_bytes <= (36ull << 30));
+            const uint64_t post_complement_reserve = [&]() -> uint64_t {
+                if (const char* v = slender::env_get("POST_COMPLEMENT_RESERVE_MIB"); v != nullptr && v[0] != '\0') {
+                    const long long mib = std::atoll(v);
+                    return mib > 0 ? ((uint64_t) mib << 20) : 0ull;
+                }
+#if defined(_WIN32)
+                return tight_ram_host ? (1228ull << 20) : (1024ull << 20);
+#else
+                return tight_ram_host ? (1228ull << 20) : 0ull;
+#endif
+            }();
+            eff_headroom += kv_lazy_reserve + post_complement_reserve;
         }
-        if (avail_mib > 0 && avail_mib < pin_mib + extra_mib + 6144 && !(force16 != nullptr && std::strcmp(force16, "1") == 0)) {
-            const int64_t next = cand > 32768 ? int64_t{32768} : strata::core::gfx12_chunk_step_down(cand);
-            auto_ceiling = std::min<int64_t>(auto_ceiling, next);
-            o.prefill_auto_max = std::min<int64_t>(o.prefill_auto_max, next);
-            o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, next);
-            std::fprintf(stderr, "slenderengine: %s: prompt chunks stay at %lld: %lld would lend %lld more cache slots "
-                                 "(%llu MiB more held in RAM during a prompt), and %llu MiB of RAM is available for %llu MiB "
-                                 "of resident experts plus that (#2090; %s=1 takes the default ceiling anyway)\n",
-                         o.prefill_raise_who, (long long) next, (long long) cand, (long long) extra_slots, (unsigned long long) extra_mib,
-                         (unsigned long long) avail_mib, (unsigned long long) pin_mib,
-                         std::strcmp(o.prefill_raise_who, "NVIDIA") == 0 ? "STRATA_NV_CHUNK" : "STRATA_GFX12_CHUNK");
-            cand = next;
-            continue;
+        for (int64_t cand = auto_ceiling; cand > 8192;) {
+            const int64_t k_cand = (std::min)(max_lend, (std::max<int64_t>)(0, lend_slots(cand)));
+            const int64_t extra_slots = k_cand - k_8192;
+            if (extra_slots <= 0) break;   // stepping down saves 0 lent slots / 0 RAM
+            const uint64_t cand_lend_bytes = (std::min)(bytes_from_slots(k_cand), max_lend_bytes);
+            const uint64_t extra_bytes =
+                cand_lend_bytes > base_lend_bytes ? cand_lend_bytes - base_lend_bytes : uint64_t{0};
+            bool step_down = false;
+            uint64_t log_pin_mib = 0;
+            if (avail > 0 && !forced) {
+                if (o.resident_cpu_experts && (o.resident_soft || o.resident_budget > 0)) {
+                    // pin_cache_complement() already caps pinned RAM to comp_cap, so pinning itself cannot OOM or force
+                    // swap; only step down if unbacked lent + file-tier experts would overflow remaining OS page cache.
+                    const uint64_t want_pin = base_nonres + cand_lend_bytes;
+                    uint64_t comp_cap =
+                        (std::min)(want_pin, avail > eff_headroom ? avail - eff_headroom : uint64_t{0});
+                    if (o.resident_budget > 0 && comp_cap > o.resident_budget) comp_cap = o.resident_budget;
+                    const uint64_t unbacked = want_pin > comp_cap ? want_pin - comp_cap : uint64_t{0};
+                    const uint64_t file_tier = base_nonres > comp_cap ? base_nonres - comp_cap : uint64_t{0};
+                    const uint64_t page_cache_after_comp =
+                        (avail > comp_cap && avail - comp_cap > (1200ull << 20))
+                            ? (avail - comp_cap - (1200ull << 20))
+                            : uint64_t{0};
+                    log_pin_mib = comp_cap >> 20;
+                    step_down = (unbacked > 0) && (file_tier + unbacked > page_cache_after_comp);
+                } else if (o.resident_cpu_experts) {
+                    log_pin_mib = (base_nonres + base_lend_bytes) >> 20;
+                    step_down = (avail < base_nonres + cand_lend_bytes + (6144ull << 20));
+                } else {
+                    log_pin_mib = 0;
+                    step_down = (avail < extra_bytes + (6144ull << 20));
+                }
+            }
+            if (step_down) {
+                const int64_t next = cand > 32768 ? int64_t{32768} : strata::core::gfx12_chunk_step_down(cand);
+                auto_ceiling = (std::min<int64_t>)(auto_ceiling, next);
+                o.prefill_auto_max = (std::min<int64_t>)(o.prefill_auto_max, next);
+                o.prefill_chunk = (std::min<int64_t>)(o.prefill_chunk, next);
+                std::fprintf(stderr, "slenderengine: %s: prompt chunks stay at %lld: %lld would lend %lld more cache slots "
+                                     "(%llu MiB more held in RAM during a prompt), and %llu MiB of RAM is available for %llu MiB "
+                                     "of resident experts plus that (#2090; %s=1 takes the default ceiling anyway)\n",
+                             o.prefill_raise_who, (long long) next, (long long) cand, (long long) extra_slots,
+                             (unsigned long long) (extra_bytes >> 20), (unsigned long long) (avail >> 20),
+                             (unsigned long long) log_pin_mib,
+                             std::strcmp(o.prefill_raise_who, "NVIDIA") == 0 ? "STRATA_NV_CHUNK" : "STRATA_GFX12_CHUNK");
+                cand = next;
+                continue;
+            }
+            break;
         }
-        break;
     }
     if (o.prefill_auto_cap > 0) auto_ceiling = std::min<int64_t>(auto_ceiling, o.prefill_auto_cap);   // #1630
     // The auto scan used to walk a fixed list of sizes - 32768, 16384, 8192, 6144, ... - and take the first that
