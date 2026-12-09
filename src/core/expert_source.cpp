@@ -3410,8 +3410,21 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     // windows less than kGap apart (the same role of nearby experts) are merged into requests of up to kMerge bytes.
     AtrBatchScope atr_scope(n, tl_decode);
     constexpr uint64_t kSector = 4096, kGap = 1ull << 20, kMerge = 32ull << 20;
-    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; bool in_place; };
-    struct Req { HANDLE h; uint64_t a0, size, pos; uint8_t* out; };   // out: the stage buffer it reads straight into (else the scratch at pos)
+    struct Window {
+        int file;
+        uint64_t a0, size, skip, n, at;
+        uint8_t* dst;
+        size_t req;
+        uint64_t in_req;
+        bool in_place;
+        bool exact_in_place;
+    };
+    struct Req {
+        HANDLE h;
+        uint64_t a0, size, pos;
+        uint8_t* out;             // out: the stage/target buffer it reads straight into (else scratch at pos)
+        bool mergeable_in_place;  // exact 4 KiB-aligned unpadded direct read: safe to coalesce contiguous windows
+    };
     struct Io { HANDLE h; uint64_t a0, size; uint8_t* to; size_t req; };   // what the drives are asked for: a request, or its two halves
     // this thread's aligned buffer and events, kept for its next batch
     struct Scratch {
@@ -3438,11 +3451,14 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t per = expert_blob_bytes(f.layer, f.e);
             const uint64_t off = expert_file_offset(f.layer, f.e);
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            const bool in_place = f.in_place && ((uintptr_t) f.dst - (uintptr_t) (off - a0)) % kSector == 0;
+            const bool exact_in_place =
+                (off % kSector == 0) && (((uintptr_t) f.dst) % kSector == 0) && (per % kSector == 0);
+            const bool in_place =
+                exact_in_place || (f.in_place && ((uintptr_t) f.dst - (uintptr_t) (off - a0)) % kSector == 0);
             const int file_idx = (!layer_file_.empty() && (size_t) f.layer < layer_file_.size())
                                      ? layer_file_[(size_t) f.layer]
                                      : 0;
-            sc.win.push_back({file_idx, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0, in_place});
+            sc.win.push_back({file_idx, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0, in_place, exact_in_place});
             continue;
         }
         uint64_t at = 0;
@@ -3452,7 +3468,9 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const Map& m = maps_[(size_t) role_file_[i]];
             const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * per;
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0, false});
+            const bool exact_in_place =
+                (off % kSector == 0) && (((uintptr_t) (f.dst + at)) % kSector == 0) && (per % kSector == 0);
+            sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0, exact_in_place, exact_in_place});
             at += per;
         }
     }
@@ -3466,8 +3484,18 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     int last_file = -1;
     for (size_t w : sc.order) {
         Window& x = sc.win[w];
-        if (x.in_place) {   // read straight into its stage buffer: a request of its own, and nothing to copy below
-            sc.req.push_back({(HANDLE) direct_[(size_t) x.file], x.a0, x.size, 0, x.dst - x.skip});
+        if (x.in_place) {   // read straight into its target buffer: zero bounce memory, zero memcpy
+            uint8_t* x_out = x.dst + x.at - x.skip;
+            if (x.exact_in_place && !sc.req.empty() && x.file == last_file && sc.req.back().mergeable_in_place) {
+                Req& q = sc.req.back();
+                if (x.a0 == q.a0 + q.size && x_out == q.out + q.size && q.size + x.size <= kMerge) {
+                    x.req = sc.req.size() - 1;
+                    x.in_req = q.size;
+                    q.size += x.size;
+                    continue;
+                }
+            }
+            sc.req.push_back({(HANDLE) direct_[(size_t) x.file], x.a0, x.size, 0, x_out, x.exact_in_place});
             last_file = x.file;
             x.req = sc.req.size() - 1;
             x.in_req = 0;
@@ -3486,7 +3514,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
                 continue;
             }
         }
-        sc.req.push_back({(HANDLE) direct_[(size_t) x.file], x.a0, x.size, total, nullptr});
+        sc.req.push_back({(HANDLE) direct_[(size_t) x.file], x.a0, x.size, total, nullptr, false});
         total += x.size;
         last_file = x.file;
         x.req = sc.req.size() - 1;
@@ -3652,8 +3680,21 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     // own context and aligned buffer, kept for its next batch, so concurrent batches never see each other's events.
     constexpr uint64_t kSector = 4096, kMerge = 32ull << 20;
     constexpr long kDepth = 256;   // requests in flight per thread; a larger batch is read in waves of this many
-    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; };
-    struct Req { int fd; uint64_t a0, size, pos; };
+    struct Window {
+        int file;
+        uint64_t a0, size, skip, n, at;
+        uint8_t* dst;
+        size_t req;
+        uint64_t in_req;
+        bool in_place;
+        bool exact_in_place;
+    };
+    struct Req {
+        int fd;
+        uint64_t a0, size, pos;
+        uint8_t* out;             // non-null: zero-copy read directly into target buffer
+        bool mergeable_in_place;  // exact 4 KiB-aligned unpadded direct read: safe to coalesce contiguous windows
+    };
     struct Scratch {
         uint8_t* buf = nullptr;
         size_t cap = 0;
@@ -3683,10 +3724,14 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t per = expert_blob_bytes(f.layer, f.e);
             const uint64_t off = expert_file_offset(f.layer, f.e);
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
+            const bool exact_in_place =
+                (off % kSector == 0) && (((uintptr_t) f.dst) % kSector == 0) && (per % kSector == 0);
+            const bool in_place =
+                exact_in_place || (f.in_place && ((uintptr_t) f.dst - (uintptr_t) (off - a0)) % kSector == 0);
             const int file_idx = (!layer_file_.empty() && (size_t) f.layer < layer_file_.size())
                                      ? layer_file_[(size_t) f.layer]
                                      : 0;
-            sc.win.push_back({file_idx, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0});
+            sc.win.push_back({file_idx, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0, in_place, exact_in_place});
             continue;
         }
         uint64_t at = 0;
@@ -3696,7 +3741,9 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const Map& m = maps_[(size_t) role_file_[i]];
             const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * per;
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0});
+            const bool exact_in_place =
+                (off % kSector == 0) && (((uintptr_t) (f.dst + at)) % kSector == 0) && (per % kSector == 0);
+            sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0, exact_in_place, exact_in_place});
             at += per;
         }
     }
@@ -3708,9 +3755,27 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     sc.req.clear();
     uint64_t total = 0;
     int last_file = -1;
+    const auto& dir_fds = direct_.empty() ? pdirect_ : direct_;
     for (size_t w : sc.order) {
         Window& x = sc.win[w];
-        if (!sc.req.empty() && x.file == last_file) {
+        if (x.in_place) {
+            uint8_t* x_out = x.dst + x.at - x.skip;
+            if (x.exact_in_place && !sc.req.empty() && x.file == last_file && sc.req.back().mergeable_in_place) {
+                Req& q = sc.req.back();
+                if (x.a0 == q.a0 + q.size && x_out == q.out + q.size && q.size + x.size <= kMerge) {
+                    x.req = sc.req.size() - 1;
+                    x.in_req = q.size;
+                    q.size += x.size;
+                    continue;
+                }
+            }
+            sc.req.push_back({(int) (intptr_t) dir_fds[(size_t) x.file], x.a0, x.size, 0, x_out, x.exact_in_place});
+            last_file = x.file;
+            x.req = sc.req.size() - 1;
+            x.in_req = 0;
+            continue;
+        }
+        if (!sc.req.empty() && x.file == last_file && sc.req.back().out == nullptr) {
             Req& q = sc.req.back();
             const uint64_t end = q.a0 + q.size, xend = x.a0 + x.size;
             if (x.a0 <= end && std::max(end, xend) - q.a0 <= kMerge) {
@@ -3723,7 +3788,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
                 continue;
             }
         }
-        sc.req.push_back({(int) (intptr_t) (direct_.empty() ? pdirect_ : direct_)[(size_t) x.file], x.a0, x.size, total});
+        sc.req.push_back({(int) (intptr_t) dir_fds[(size_t) x.file], x.a0, x.size, total, nullptr, false});
         total += x.size;
         last_file = x.file;
         x.req = sc.req.size() - 1;
@@ -3749,7 +3814,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             std::memset(&c, 0, sizeof c);
             c.aio_lio_opcode = IOCB_CMD_PREAD;
             c.aio_fildes = (uint32_t) r.fd;
-            c.aio_buf = (uint64_t) (uintptr_t) (sc.buf + r.pos);
+            c.aio_buf = (uint64_t) (uintptr_t) (r.out != nullptr ? r.out : sc.buf + r.pos);
             c.aio_nbytes = r.size;
             c.aio_offset = (int64_t) r.a0;
             c.aio_data = (uint64_t) (w0 + j);
@@ -3786,7 +3851,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     for (const Window& x : sc.win) {
         // a request may run past the end of the file: only the role's own bytes have to arrive
         if (sc.got[x.req] < 0 || (uint64_t) sc.got[x.req] < x.in_req + x.skip + x.n) return false;
-        std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
+        if (!x.in_place) std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
     }
     return true;
 #else
@@ -4801,10 +4866,23 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
         }
         lock_off = partial_pin > 0 ? (std::min<uint64_t>)(p.bytes, (partial_pin + kPage - 1) & ~(kPage - 1)) : 0;
         if (lock_off < p.bytes) {
-            const strata::platform::LockResult lr =
-                strata::platform::lock_resident((uint8_t*) p.arena + lock_off, p.bytes - lock_off);
-            locked = lr.locked_bytes;
-            if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
+#if defined(_WIN32)
+            const bool want_win_lock = [] {
+                const char* v = std::getenv("STRATA_WIN_LOCK_TAIL");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (!want_win_lock && partial_on) {
+                // Leave the unregistered tail pageable under WDDM bounded host registration so working-set
+                // locks do not compete with the shared adapter budget or trigger error 1314 step-down retries.
+                note += (note.empty() ? "" : "; ") + std::string("unregistered tail kept pageable (WDDM)");
+            } else
+#endif
+            {
+                const strata::platform::LockResult lr =
+                    strata::platform::lock_resident((uint8_t*) p.arena + lock_off, p.bytes - lock_off);
+                locked = lr.locked_bytes;
+                if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
+            }
         }
     }
 
@@ -4925,8 +5003,9 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
     // #467: the GPU cache's pre-fill touched its experts through the mapping (~19 GiB on a 24 GB card), and Windows
     // counts those file pages in this process's working set, not as available: a 32 GB PC read 0.44 GiB here
     // (20.7 GiB before the start).  Trimmed, they move to the standby list (still cached, counted as available).
-    // Resident mode only: nothing else calls this function.  Locked/pinned pages stay; the rest fault back softly.
-    if (!bg_mode) {
+    // Skip when startup_unbuffered() / unbuffered() was active: the mapped file was never read, so trimming the
+    // process working set would only evict code/heap pages needlessly.
+    if (!bg_mode && !startup_ub_ && direct_.empty()) {
         uint64_t before = 0, after = 0;
         const bool read_before = available_memory_bytes(before);
         (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
@@ -5679,25 +5758,39 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                 }
                 if (!paced)
                     lock_off = partial_pin > 0 ? std::min<uint64_t>(bytes, (partial_pin + kPage - 1) & ~(kPage - 1)) : 0;
-                // Lock the non-pinned RAM tail immediately after cudaHostRegister so Windows/Linux cannot page out
-                // the cold RAM experts when the user switches apps.
-                const strata::platform::LockResult lr =
-                    lock_off < bytes ? strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
-                                     : strata::platform::LockResult{true, 0, ""};
-                locked = lr.locked_bytes;
-                if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
-                if (lock_off < bytes && (!lr.ok || lr.locked_bytes < bytes - lock_off)) {
+                // Lock the non-pinned RAM tail immediately after cudaHostRegister so Linux cannot page out
+                // the cold RAM experts when the user switches apps. On Windows WDDM with bounded host
+                // registration / hybrid partial-pin, leave the unregistered tail pageable (matching basalt) so
+                // working-set locks do not compete with the shared adapter pool or emit error 1314 warnings.
 #if defined(_WIN32)
-                    std::fprintf(stderr, "FileExpertSource: WARNING: locked only %.2f of %.2f GiB RAM tail (%s); "
-                                         "run `powershell -ExecutionPolicy Bypass -File tools\\windows\\prep_ram.ps1` "
-                                         "to free standby RAM without closing apps\n",
-                                 (double) lr.locked_bytes / 1073741824.0, (double) (bytes - lock_off) / 1073741824.0,
-                                 lr.note.c_str());
-#else
-                    std::fprintf(stderr, "FileExpertSource: WARNING: could not lock %.2f GiB RAM tail (%s); "
-                                         "run `ulimit -l unlimited` so cold RAM experts stay resident\n",
-                                 (double) (bytes - lock_off) / 1073741824.0, lr.note.c_str());
+                const bool skip_win_tail_lock = partial_on && [] {
+                    const char* v = std::getenv("STRATA_WIN_LOCK_TAIL");
+                    return !(v != nullptr && v[0] == '1');
+                }();
+                if (lock_off < bytes && skip_win_tail_lock) {
+                    locked = 0;
+                    note += (note.empty() ? "" : "; ") + std::string("unregistered tail kept pageable (WDDM)");
+                } else
 #endif
+                {
+                    const strata::platform::LockResult lr =
+                        lock_off < bytes ? strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
+                                         : strata::platform::LockResult{true, 0, ""};
+                    locked = lr.locked_bytes;
+                    if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
+                    if (lock_off < bytes && (!lr.ok || lr.locked_bytes < bytes - lock_off)) {
+#if defined(_WIN32)
+                        std::fprintf(stderr, "FileExpertSource: WARNING: locked only %.2f of %.2f GiB RAM tail (%s); "
+                                             "run `powershell -ExecutionPolicy Bypass -File tools\\windows\\prep_ram.ps1` "
+                                             "to free standby RAM without closing apps\n",
+                                     (double) lr.locked_bytes / 1073741824.0, (double) (bytes - lock_off) / 1073741824.0,
+                                     lr.note.c_str());
+#else
+                        std::fprintf(stderr, "FileExpertSource: WARNING: could not lock %.2f GiB RAM tail (%s); "
+                                             "run `ulimit -l unlimited` so cold RAM experts stay resident\n",
+                                     (double) (bytes - lock_off) / 1073741824.0, lr.note.c_str());
+#endif
+                    }
                 }
             }
         }
@@ -5729,7 +5822,8 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
             if (is_cancelled() || failed.load()) return;
             const int64_t layer = next_layer.fetch_add(1);
             if (layer >= n_layers_ || failed.load() || is_cancelled()) return;
-            std::vector<Fill> batch;   // #286, unbuffered: up to 256 blobs' reads in flight at once, merged where near
+            std::vector<Fill> batch;   // #286, unbuffered: up to 256 aligned in-place blobs (or 32 MiB bounce) per batch
+            uint64_t batch_bounce_bytes = 0;
             auto flush = [&]() {
                 if (batch.empty()) return true;
                 if (is_cancelled()) return false;
@@ -5740,6 +5834,7 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                 for (const Fill& bf : batch) bsum += expert_blob_bytes(bf.layer, bf.e);
                 copied.fetch_add(bsum);
                 batch.clear();
+                batch_bounce_bytes = 0;
                 return true;
             };
             if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
@@ -5761,8 +5856,12 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                 }
                 uint8_t* dst = (uint8_t*) host + (size_t) offset;
                 if (!direct_.empty()) {
+                    const bool aligned_in_place =
+                        role_ptr_.empty() && (expert_file_offset(layer, expert) % 4096 == 0) &&
+                        (((uintptr_t) dst) % 4096 == 0) && (blob_bytes % 4096 == 0);
+                    if (!aligned_in_place) batch_bounce_bytes += blob_bytes;
                     batch.push_back({0, layer, expert, dst});
-                    if (batch.size() == 256 && !flush()) {
+                    if ((batch.size() == 256 || batch_bounce_bytes >= (32ull << 20)) && !flush()) {
                         if (is_cancelled()) return;
                         fail("FileExpertSource: an expert could not be read while building the cache complement");
                         return;

@@ -445,7 +445,7 @@ bool Dflash2Drafter::load_df2p(const std::string& path, std::string& err) {
     if (std::fread(hdr, 4, 3, f) != 3 || std::memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) { err = "dflash2: " + path + " is not a DF2P v1 pack"; return false; }
     std::string index(hdr[2], ' ');
     if (std::fread(index.data(), 1, hdr[2], f) != hdr[2]) { err = "dflash2: the pack's index is cut short"; return false; }
-    const long data_off = 12 + (long) hdr[2];
+    const int64_t data_off = 12 + (int64_t) hdr[2];
     uint64_t total = 0;
     for (size_t i = 0; i < index.size();) {
         const size_t j = index.find('\n', i);
@@ -488,33 +488,127 @@ bool Dflash2Drafter::load_df2p(const std::string& path, std::string& err) {
     blob_bytes_ = total;
     uint64_t max_bytes = 0;
     for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
-    std::vector<uint8_t> stage(max_bytes);
     uint8_t* tmp = nullptr;
-    if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
-    struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
+    if (max_bytes > 0 && cudaMalloc((void**) &tmp, (size_t) max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
+    // Declared before upload stream guard so `tmp` is freed AFTER the stream has been synchronized.
+    struct TmpFree { uint8_t* p; ~TmpFree() { if (p) cudaFree(p); } } tmp_free{tmp};
+
+    // Double-buffered pinned staging + non-blocking stream: overlap file reads with async H2D + tile kernels,
+    // syncing ONCE at the end instead of per-tensor cudaDeviceSynchronize().
+    struct UploadCtx {
+        cudaStream_t st = nullptr;
+        uint8_t* pin[2] = {nullptr, nullptr};
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        bool async_pinned = false;
+        ~UploadCtx() {
+            if (st != nullptr) {
+                (void) cudaStreamSynchronize(st);
+                (void) cudaStreamDestroy(st);
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (ev[i] != nullptr) (void) cudaEventDestroy(ev[i]);
+                if (pin[i] != nullptr) (void) cudaFreeHost(pin[i]);
+            }
+        }
+    } up;
+    if (max_bytes > 0 && cudaStreamCreateWithFlags(&up.st, cudaStreamNonBlocking) == cudaSuccess) {
+        bool ok_pin = true;
+        for (int i = 0; i < 2 && ok_pin; ++i) {
+            if (cudaHostAlloc((void**) &up.pin[i], (size_t) max_bytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaEventCreateWithFlags(&up.ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                ok_pin = false;
+            }
+        }
+        if (ok_pin) {
+            up.async_pinned = true;
+        } else {
+            (void) cudaGetLastError();
+            for (int i = 0; i < 2; ++i) {
+                if (up.ev[i] != nullptr) { (void) cudaEventDestroy(up.ev[i]); up.ev[i] = nullptr; }
+                if (up.pin[i] != nullptr) { (void) cudaFreeHost(up.pin[i]); up.pin[i] = nullptr; }
+            }
+        }
+    } else if (max_bytes > 0) {
+        (void) cudaGetLastError();
+    }
+    std::vector<uint8_t> stage(up.async_pinned ? 0 : (size_t) max_bytes);
+
+    int64_t cur_pos = data_off;
+    int buf_idx = 0;
+    bool ev_live[2] = {false, false};
     for (const Tensor& t : tensors_) {
+        const int64_t want_pos = data_off + (int64_t) t.off;
+        if (cur_pos != want_pos) {
 #if defined(_WIN32)
-        _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
+            _fseeki64(f, (long long) want_pos, SEEK_SET);
 #else
-        fseeko(f, data_off + (off_t) t.off, SEEK_SET);
+            fseeko(f, (off_t) want_pos, SEEK_SET);
 #endif
-        if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
-        if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
-            if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
-            kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
-            if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
-        } else if (t.dtype == "q4_0" && t.name.find("_codebook") != std::string::npos) {   // the selector's Q4_0 rows stay in block order (read row by row)
-            if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
-        } else if (t.dtype == "q4_0") {   // GGML Q4_0 blocks -> the tiled nibble plane at the tensor's offset, then the d plane (same total bytes)
-            if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
-            kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, nullptr);
-            if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
-            q4_ = true;
-        } else if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "dflash2: weight upload failed";
+            cur_pos = want_pos;
+        }
+        uint8_t* host_buf = stage.data();
+        if (up.async_pinned) {
+            if (ev_live[buf_idx] && cudaEventSynchronize(up.ev[buf_idx]) != cudaSuccess) {
+                err = "dflash2: weight upload sync failed";
+                return false;
+            }
+            host_buf = up.pin[buf_idx];
+        }
+        if (std::fread(host_buf, 1, (size_t) t.bytes, f) != (size_t) t.bytes) {
+            err = "dflash2: the pack is shorter than its index";
             return false;
         }
+        cur_pos += (int64_t) t.bytes;
+        auto h2d = [&](void* dst) -> bool {
+            if (up.async_pinned) {
+                if (cudaMemcpyAsync(dst, host_buf, (size_t) t.bytes, cudaMemcpyHostToDevice, up.st) != cudaSuccess)
+                    return false;
+                if (cudaEventRecord(up.ev[buf_idx], up.st) != cudaSuccess)
+                    return false;
+                ev_live[buf_idx] = true;
+                buf_idx ^= 1;
+                return true;
+            }
+            return (up.st != nullptr
+                        ? cudaMemcpyAsync(dst, host_buf, (size_t) t.bytes, cudaMemcpyHostToDevice, up.st)
+                        : cudaMemcpy(dst, host_buf, (size_t) t.bytes, cudaMemcpyHostToDevice)) == cudaSuccess;
+        };
+        if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
+            if (!h2d(tmp)) { err = "dflash2: weight upload failed"; return false; }
+            kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, (void*) up.st);
+            if (!up.async_pinned && up.st != nullptr && cudaStreamSynchronize(up.st) != cudaSuccess) {
+                err = "dflash2: weight conversion failed";
+                return false;
+            }
+        } else if (t.dtype == "q4_0" && t.name.find("_codebook") != std::string::npos) {   // the selector's Q4_0 rows stay in block order (read row by row)
+            if (!h2d(blob_ + t.off)) { err = "dflash2: weight upload failed"; return false; }
+            if (!up.async_pinned && up.st != nullptr && cudaStreamSynchronize(up.st) != cudaSuccess) {
+                err = "dflash2: weight upload failed";
+                return false;
+            }
+        } else if (t.dtype == "q4_0") {   // GGML Q4_0 blocks -> the tiled nibble plane at the tensor's offset, then the d plane (same total bytes)
+            if (!h2d(tmp)) { err = "dflash2: weight upload failed"; return false; }
+            kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, (void*) up.st);
+            q4_ = true;
+            if (!up.async_pinned && up.st != nullptr && cudaStreamSynchronize(up.st) != cudaSuccess) {
+                err = "dflash2: weight conversion failed";
+                return false;
+            }
+        } else {
+            if (!h2d(blob_ + t.off)) { err = "dflash2: weight upload failed"; return false; }
+            if (!up.async_pinned && up.st != nullptr && cudaStreamSynchronize(up.st) != cudaSuccess) {
+                err = "dflash2: weight upload failed";
+                return false;
+            }
+        }
     }
+    if (up.st != nullptr) {
+        if (cudaStreamSynchronize(up.st) != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
+    } else if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = "dflash2: weight conversion failed";
+        return false;
+    }
+    if (cudaGetLastError() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
     return true;
 }
 

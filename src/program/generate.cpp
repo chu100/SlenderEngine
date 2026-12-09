@@ -3784,17 +3784,10 @@ int main(int argc, char** argv) {
     if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
 #endif
-    // Unified binary with embedded multi-GPU TP split engines holds fatbins for single-GPU + Qwen4 TP2/TP4 +
-    // Flash-Next TP2 (~273 MB). Default to CUDA_MODULE_LOADING=LAZY so each GPU only loads the kernels of the
-    // active engine path (~25 MiB vs ~412 MiB/card with EAGER); explicit user env always wins.
+    // Default CUDA_MODULE_LOADING=LAZY for all CUDA builds so each GPU only loads kernels actually used by the
+    // active model/engine path (saves ~400-750 ms startup + ~100-350 MiB VRAM); explicit user env always wins.
     if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
-#if defined(STRATA_HAS_EMBEDDED_SPLIT_QWEN4_2) || defined(STRATA_HAS_EMBEDDED_SPLIT_QWEN4_4) || \
-    defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_2) || defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_3) || \
-    defined(STRATA_HAS_EMBEDDED_SPLIT_FNX_4)
         const char* mod_loading = "LAZY";
-#else
-        const char* mod_loading = "EAGER";
-#endif
 #if defined(_WIN32)
         _putenv_s("CUDA_MODULE_LOADING", mod_loading);
 #else
@@ -10306,7 +10299,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
         std::fprintf(stderr, "slenderengine: GPU %d: %s (%s)\n", dev, name, named ? p.gcnArchName : "?");
         // the first prompt's one-time hipBLAS library loads (about 2.5 s), done on a thread while the expert arena loads
-        if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+        if (named && !g_warm_thr.joinable()) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
         // (RDNA4's matrix-core prompt attention is the default since 148-amd: the engine says so once, at its first prompt;
         // STRATA_HIP_WMMA=0 turns it off.)
 #if defined(_WIN32)
@@ -10362,6 +10355,8 @@ int main(int argc, char** argv) {
                                      "toolkit>, with its libcudart.so present) (#542)\n",
                              CUDART_VERSION / 1000, CUDART_VERSION % 1000 / 10, rt / 1000, rt % 1000 / 10);
         }
+        // Pre-warm cuBLAS on a background thread while the expert cache & complement load so sp.init() does not stall.
+        if (named && !g_warm_thr.joinable()) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
 #endif
 #endif
         const std::string e = strata::core::device_code_error();
@@ -11728,12 +11723,19 @@ int main(int argc, char** argv) {
         bool used_fast_fill = false;
 #if !defined(STRATA_GPU_METAL)
         if (!fill_jobs.empty() && !nib_x.active()) {
-            constexpr int kRun = 2;
+            constexpr int kMaxRun = 16;
+            constexpr size_t kMaxTotalStage = 96ull << 20;   // keep temporary pinned staging bounded (<= 96 MiB)
             const unsigned hw = std::thread::hardware_concurrency();
-            const int max_t = (std::min<int>)(8, (std::max<int>)(4, hw > 0 ? (int) (hw / 2) : 4));
+            const bool unbuf_io = (srcp == &src) && src.unbuffered();
+            const int max_t = unbuf_io ? 2 : (std::min<int>)(4, (std::max<int>)(2, hw > 0 ? (int) (hw / 2) : 4));
             const int nt = (std::min<int>)(max_t, (int) fill_jobs.size());
             size_t maxb = 0;
             for (const PrefillJob& j : fill_jobs) maxb = (std::max)(maxb, (size_t) j.bytes);
+            // Round per-blob lane stride to 4 KiB so every ds[k] is sector-aligned for zero-copy in_place read_direct.
+            const size_t slot_stride = (maxb + 4095u) & ~size_t(4095u);
+            const size_t denom = (size_t) nt * 2u * (slot_stride > 0 ? slot_stride : 1u);
+            int run_sz = slot_stride > 0 ? (int) (kMaxTotalStage / denom) : 2;
+            run_sz = std::clamp(run_sz, 2, kMaxRun);
             int fill_dev = 0;
             (void) cudaGetDevice(&fill_dev);
 
@@ -11758,17 +11760,35 @@ int main(int argc, char** argv) {
                 }
             } lane_guard{lanes, fill_dev};
 
-            bool alloc_ok = maxb > 0;
-            for (int t = 0; t < nt && alloc_ok; ++t) {
-                FillLane& L = lanes[(size_t) t];
-                if (cudaStreamCreateWithFlags(&L.st, cudaStreamNonBlocking) != cudaSuccess) { alloc_ok = false; break; }
-                for (int b = 0; b < 2; ++b) {
-                    if (cudaHostAlloc((void**) &L.buf[b], maxb * (size_t) kRun, cudaHostAllocDefault) != cudaSuccess ||
-                        cudaEventCreateWithFlags(&L.done[b], cudaEventDisableTiming) != cudaSuccess) {
-                        alloc_ok = false;
-                        break;
+            auto free_lanes = [&]() {
+                for (FillLane& L : lanes) {
+                    if (L.st) { (void) cudaStreamDestroy(L.st); L.st = nullptr; }
+                    for (int b = 0; b < 2; ++b) {
+                        if (L.done[b]) { (void) cudaEventDestroy(L.done[b]); L.done[b] = nullptr; }
+                        if (L.buf[b]) { (void) cudaFreeHost(L.buf[b]); L.buf[b] = nullptr; }
                     }
                 }
+            };
+            auto try_alloc_lanes = [&](int try_run) -> bool {
+                if (slot_stride == 0) return false;
+                for (int t = 0; t < nt; ++t) {
+                    FillLane& L = lanes[(size_t) t];
+                    if (cudaStreamCreateWithFlags(&L.st, cudaStreamNonBlocking) != cudaSuccess) { free_lanes(); return false; }
+                    for (int b = 0; b < 2; ++b) {
+                        if (cudaHostAlloc((void**) &L.buf[b], slot_stride * (size_t) try_run, cudaHostAllocDefault) != cudaSuccess ||
+                            cudaEventCreateWithFlags(&L.done[b], cudaEventDisableTiming) != cudaSuccess) {
+                            free_lanes();
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            };
+            bool alloc_ok = try_alloc_lanes(run_sz);
+            if (!alloc_ok && run_sz > 2) {
+                (void) cudaGetLastError();
+                run_sz = 2;
+                alloc_ok = try_alloc_lanes(run_sz);
             }
             if (!alloc_ok) {
                 (void) cudaGetLastError();
@@ -11807,9 +11827,9 @@ int main(int argc, char** argv) {
                         bool ev_live[2] = {false, false};
                         for (;;) {
                             if (!copy_ok.load(std::memory_order_relaxed)) break;
-                            const size_t idx = next_job.fetch_add((size_t) kRun, std::memory_order_relaxed);
+                            const size_t idx = next_job.fetch_add((size_t) run_sz, std::memory_order_relaxed);
                             if (idx >= fill_jobs.size()) break;
-                            const size_t n = (std::min<size_t>)((size_t) kRun, fill_jobs.size() - idx);
+                            const size_t n = (std::min<size_t>)((size_t) run_sz, fill_jobs.size() - idx);
                             if (ev_live[b]) {
                                 const cudaError_t ce = cudaEventSynchronize(L.done[b]);
                                 if (ce != cudaSuccess) {
@@ -11842,12 +11862,12 @@ int main(int argc, char** argv) {
                                     }
                                 }
                             } else {
-                                int32_t ls[kRun], es[kRun];
-                                uint8_t* ds[kRun];
+                                int32_t ls[kMaxRun], es[kMaxRun];
+                                uint8_t* ds[kMaxRun];
                                 for (size_t k = 0; k < n; ++k) {
                                     ls[k] = fill_jobs[idx + k].layer;
                                     es[k] = fill_jobs[idx + k].expert;
-                                    ds[k] = L.buf[b] + k * maxb;
+                                    ds[k] = L.buf[b] + k * slot_stride;
                                 }
                                 if (!srcp->copy_blobs(ls, es, ds, n)) {
                                     copy_blob_failed.store(true, std::memory_order_relaxed);
@@ -15867,6 +15887,7 @@ int main(int argc, char** argv) {
         strata::prefill::Prefill* room_path = nullptr;
         auto init_prompt_paths = [&]() -> int {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
             room_path = nullptr;
+            if (g_warm_thr.joinable()) g_warm_thr.join();
             for (size_t i = 0; i < stages.size(); ++i) {
                 GpuStage& st = *stages[i];
                 st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);

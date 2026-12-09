@@ -2354,6 +2354,17 @@ void warm_gemm_libraries(int device) {
     if (ok)
         std::fprintf(stderr, "slenderengine prefill: warmed the BF16 and FP16 GEMM libraries on GPU %d in %.0f ms (STRATA_PREFILL_WARM=0 skips)\n",
                      device, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+#elif !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    static std::mutex mu;
+    static unsigned done_mask = 0;
+    if (device < 0 || device >= 32) return;
+    std::lock_guard<std::mutex> lk(mu);
+    if (done_mask & (1u << device)) return;
+    done_mask |= 1u << device;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (Gemm::warm_cublas(device) && slender::env_verbose())
+        std::fprintf(stderr, "slenderengine prefill: warmed cuBLAS on GPU %d in %.0f ms (STRATA_PREFILL_WARM=0 skips)\n",
+                     device, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 #else
     (void) device;
 #endif

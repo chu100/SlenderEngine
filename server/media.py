@@ -14,9 +14,6 @@ import uuid
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
-import httpx
-from PIL import Image, ImageOps
-
 # Explicitly allow only safe raster formats; NEVER JPEG2000 (GHSA-78g4-xqwv-q3g8).
 ALLOWED_FORMATS = ("PNG", "JPEG", "WEBP", "GIF", "BMP")
 DEFAULT_MAX_EDGE = 2048
@@ -70,6 +67,8 @@ def _validate_public_url(url: str) -> str:
 
 def fetch_remote_image(url: str, *, timeout: float = DEFAULT_TIMEOUT, max_bytes: int = DEFAULT_MAX_BYTES) -> bytes:
     """Fetch an image over HTTP(S) with strict SSRF validation on every hop and size/timeout caps."""
+    import httpx
+
     current = url
     with httpx.Client(timeout=timeout, follow_redirects=False) as client:
         for _ in range(6):
@@ -122,6 +121,8 @@ def normalize_image(raw: bytes, *, max_edge: int = DEFAULT_MAX_EDGE) -> tuple[by
     """Decode allowed raster formats, EXIF-transpose, convert to RGB, cap max edge, return (png_bytes, img_key)."""
     if not raw:
         raise ValueError("Empty image payload")
+    from PIL import Image, ImageOps
+
     try:
         with Image.open(io.BytesIO(raw), formats=ALLOWED_FORMATS) as im:
             im.load()

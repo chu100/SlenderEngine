@@ -9,6 +9,7 @@
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -151,6 +152,131 @@ bool upload_direct(void* dst, const std::string& path, uint64_t off, uint64_t by
     return ok;
 }
 #endif
+
+// Multi-threaded direct/pread copy of [off, off + bytes) from `path` into host memory `dst`.
+// Windows: FILE_FLAG_NO_BUFFERING avoids NTFS standby-list pollution and single-threaded mmap faults.
+// POSIX: shared-fd multi-threaded pread avoids mmap minor-fault contention across threads.
+bool read_direct_to_host(void* dst, const std::string& path, uint64_t off, uint64_t bytes) {
+    if (bytes == 0) return true;
+    if (dst == nullptr || path.empty()) return false;
+#if defined(_WIN32)
+    constexpr uint64_t kSector = 4096;
+    constexpr uint64_t kBufChunk = 4ull << 20;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int nt = (std::min<int>)(8, (std::max<int>)(4, hw > 0 ? (int) (hw / 2) : 4));
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (wlen <= 0) return false;
+    std::wstring wpath((size_t) wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
+    std::vector<HANDLE> hs;
+    hs.reserve((size_t) nt);
+    for (int t = 0; t < nt; ++t) {
+        HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (h == INVALID_HANDLE_VALUE) break;
+        hs.push_back(h);
+    }
+    struct HandleGuard {
+        std::vector<HANDLE>& hs;
+        ~HandleGuard() { for (HANDLE h : hs) CloseHandle(h); }
+    } hguard{hs};
+    if (hs.empty()) return false;
+    const int n_thr = (int) hs.size();
+    const uint64_t end = off + bytes;
+    const bool direct_aligned = (off % kSector == 0) && (bytes % kSector == 0) && (((uintptr_t) dst) % kSector == 0);
+    const uint64_t part = (((bytes + (uint64_t) n_thr - 1) / (uint64_t) n_thr) + kSector - 1) & ~(kSector - 1);
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> ts;
+    ts.reserve((size_t) n_thr);
+    for (int t = 0; t < n_thr; ++t) {
+        const uint64_t rel0 = (uint64_t) t * part;
+        if (rel0 >= bytes) break;
+        const uint64_t rel1 = (std::min<uint64_t>)(bytes, rel0 + part);
+        ts.emplace_back([&, t, rel0, rel1]() {
+            const HANDLE h = hs[(size_t) t];
+            const uint64_t f0 = off + rel0;
+            const uint64_t f1 = off + rel1;
+            if (direct_aligned) {
+                for (uint64_t cur = f0; cur < f1 && ok.load(std::memory_order_relaxed); ) {
+                    const uint64_t n = (std::min<uint64_t>)(kBufChunk, f1 - cur);
+                    OVERLAPPED ov = {};
+                    ov.Offset = (DWORD) (cur & 0xffffffffu);
+                    ov.OffsetHigh = (DWORD) (cur >> 32);
+                    DWORD got = 0;
+                    if (!ReadFile(h, (uint8_t*) dst + (cur - off), (DWORD) n, &got, &ov) || got != (DWORD) n) {
+                        ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                    cur += n;
+                }
+                return;
+            }
+            uint8_t* tmp = (uint8_t*) VirtualAlloc(nullptr, (SIZE_T) kBufChunk, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (tmp == nullptr) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            struct BufFree { uint8_t* p; ~BufFree() { VirtualFree(p, 0, MEM_RELEASE); } } bfree{tmp};
+            const uint64_t a0_start = f0 & ~(kSector - 1);
+            const uint64_t a1_end = (f1 + kSector - 1) & ~(kSector - 1);
+            for (uint64_t cur = a0_start; cur < f1 && ok.load(std::memory_order_relaxed); cur += kBufChunk) {
+                const uint64_t n = (std::min<uint64_t>)(kBufChunk, a1_end - cur);
+                OVERLAPPED ov = {};
+                ov.Offset = (DWORD) (cur & 0xffffffffu);
+                ov.OffsetHigh = (DWORD) (cur >> 32);
+                DWORD got = 0;
+                if (!ReadFile(h, tmp, (DWORD) n, &got, &ov) || cur + (uint64_t) got < (std::min<uint64_t>)(cur + n, end)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                const uint64_t s = (std::max<uint64_t>)(cur, f0);
+                const uint64_t e = (std::min<uint64_t>)(cur + n, f1);
+                if (e > s) std::memcpy((uint8_t*) dst + (s - off), tmp + (s - cur), (size_t) (e - s));
+            }
+        });
+    }
+    for (auto& th : ts) th.join();
+    return ok.load(std::memory_order_relaxed);
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct FdGuard { int fd; ~FdGuard() { ::close(fd); } } fguard{fd};
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int max_t = (std::min<int>)(8, (std::max<int>)(4, hw > 0 ? (int) (hw / 2) : 4));
+    const int nt = (int) (std::min<uint64_t>)((uint64_t) max_t, (bytes + (4ull << 20) - 1) / (4ull << 20));
+    const uint64_t part = (bytes + (uint64_t) nt - 1) / (uint64_t) nt;
+    std::atomic<bool> ok{true};
+    auto read_slice = [&](uint64_t rel0, uint64_t rel1) {
+        uint64_t done = 0;
+        const uint64_t len = rel1 - rel0;
+        while (done < len && ok.load(std::memory_order_relaxed)) {
+            const size_t want = (size_t) (std::min<uint64_t>)(len - done, 1ull << 30);
+            const ssize_t got = ::pread(fd, (uint8_t*) dst + rel0 + done, want, (off_t) (off + rel0 + done));
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            if (got == 0) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            done += (uint64_t) got;
+        }
+    };
+    std::vector<std::thread> ts;
+    ts.reserve(nt > 1 ? (size_t) (nt - 1) : 0);
+    for (int t = 1; t < nt; ++t) {
+        const uint64_t rel0 = (uint64_t) t * part;
+        if (rel0 >= bytes) break;
+        const uint64_t rel1 = (std::min<uint64_t>)(bytes, rel0 + part);
+        ts.emplace_back(read_slice, rel0, rel1);
+    }
+    read_slice(0, (std::min<uint64_t>)(bytes, part));
+    for (auto& th : ts) th.join();
+    return ok.load(std::memory_order_relaxed);
+#endif
+}
 }   // namespace
 
 NativeHead::~NativeHead() {
@@ -768,7 +894,6 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             bytes_ = 0;
             return false;
         }
-        strata::platform::advise_willneed(gguf.tensor_data(*t), bytes_);   // copied out of the mapping below
         // STRATA_EMBED_VRAM=1: the table in the current device's VRAM instead of mapped host memory. The same
         // bytes, read by the same gather kernels through dev_ (bitwise the same rows); what changes is where a
         // prompt's scattered row reads go: over a PCIe Gen2 x4 link they cost more than the table's size in VRAM
@@ -780,6 +905,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             void* d = nullptr;
             if (have_free && (uint64_t) free_b > bytes_ + ((uint64_t) 512 << 20) &&
                 cudaMalloc(&d, bytes_) == cudaSuccess) {
+                strata::platform::advise_willneed(gguf.tensor_data(*t), bytes_);
                 if (cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) == cudaSuccess) {
                     std::fprintf(stderr, "slenderengine: native embedding: STRATA_EMBED_VRAM=1: %llu MiB placed in VRAM "
                                          "(%llu MiB were free)\n",
@@ -805,6 +931,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             cudaGetLastError();
             host_ = nullptr;
             void* d = nullptr;
+            strata::platform::advise_willneed(gguf.tensor_data(*t), bytes_);
             if (cudaMalloc(&d, bytes_) != cudaSuccess ||
                 cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
                 if (d) cudaFree(d);
@@ -817,7 +944,12 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                          (unsigned long long) (bytes_ >> 20));
             dev_ = d;
         } else {
-            std::memcpy(host_, gguf.tensor_data(*t), bytes_);
+            const bool direct_ok = head_fast_load() &&
+                                   read_direct_to_host(host_, gguf.path(), gguf.data_start() + t->offset, bytes_);
+            if (!direct_ok) {
+                strata::platform::advise_willneed(gguf.tensor_data(*t), bytes_);
+                std::memcpy(host_, gguf.tensor_data(*t), bytes_);
+            }
             void* d = nullptr;
 #if defined(STRATA_USE_HIP)
             // #325: the Windows HIP stack can refuse the device alias of a mapped allocation (and, when it gives
@@ -828,7 +960,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 cudaGetLastError();
                 d = nullptr;
                 if (cudaMalloc(&d, bytes_) != cudaSuccess ||
-                    cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaMemcpy(d, host_, bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
                     if (d) cudaFree(d);
                     cudaGetLastError();
                     err = "native embedding: no device alias for the mapped table, and no VRAM to copy it into";

@@ -11,10 +11,14 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <set>
@@ -280,6 +284,405 @@ struct Pending {
     DevicePtr data;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
 };
+
+bool dense_fast_load() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DENSE_FAST_LOAD");
+        return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+// Per-shard unbuffered / pread file reader for NativeDense::load.
+// Windows: FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED avoids standby-list pollution and serial handle locks.
+// POSIX: shared-fd pread avoids single-threaded mmap minor-fault overhead across worker threads.
+struct ShardDirectReader {
+#if defined(_WIN32)
+    static constexpr uint64_t kSector = 4096;
+    static constexpr uint64_t kBounceBytes = 4ull << 20;
+#endif
+
+    struct ThreadState {
+#if defined(_WIN32)
+        HANDLE ev = nullptr;
+        uint8_t* bounce = nullptr;
+        ThreadState() {
+            ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            bounce = (uint8_t*) VirtualAlloc(nullptr, (SIZE_T) kBounceBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        }
+        ~ThreadState() {
+            if (bounce != nullptr) VirtualFree(bounce, 0, MEM_RELEASE);
+            if (ev != nullptr) CloseHandle(ev);
+        }
+        ThreadState(const ThreadState&) = delete;
+        ThreadState& operator=(const ThreadState&) = delete;
+#endif
+    };
+
+#if defined(_WIN32)
+    std::vector<HANDLE> handles;
+#else
+    std::vector<int> fds;
+#endif
+    std::vector<uint64_t> sizes;
+
+    ~ShardDirectReader() {
+#if defined(_WIN32)
+        for (HANDLE h : handles)
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+#else
+        for (int fd : fds)
+            if (fd >= 0) ::close(fd);
+#endif
+    }
+
+    void open_shards(const std::vector<std::unique_ptr<strata::GgufFile>>& gguf_shards) {
+        sizes.resize(gguf_shards.size(), 0);
+#if defined(_WIN32)
+        handles.assign(gguf_shards.size(), INVALID_HANDLE_VALUE);
+        for (size_t i = 0; i < gguf_shards.size(); ++i) {
+            const std::string& path = gguf_shards[i]->path();
+            sizes[i] = gguf_shards[i]->file_size();
+            if (path.empty() || sizes[i] == 0) continue;
+            const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+            if (wlen <= 0) continue;
+            std::wstring wpath((size_t) wlen, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
+            handles[i] = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                     FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        }
+#else
+        fds.assign(gguf_shards.size(), -1);
+        for (size_t i = 0; i < gguf_shards.size(); ++i) {
+            const std::string& path = gguf_shards[i]->path();
+            sizes[i] = gguf_shards[i]->file_size();
+            if (path.empty() || sizes[i] == 0) continue;
+            fds[i] = ::open(path.c_str(), O_RDONLY);
+        }
+#endif
+    }
+
+    bool has(int shard_idx) const {
+        if (shard_idx < 0) return false;
+        const size_t i = (size_t) shard_idx;
+#if defined(_WIN32)
+        return i < handles.size() && handles[i] != INVALID_HANDLE_VALUE;
+#else
+        return i < fds.size() && fds[i] >= 0;
+#endif
+    }
+
+    bool read_at(int shard_idx, uint64_t file_off, uint8_t* dst, uint64_t bytes, ThreadState& ts) const {
+        if (bytes == 0) return true;
+        if (!has(shard_idx) || dst == nullptr) return false;
+        const size_t i = (size_t) shard_idx;
+        if (file_off > sizes[i] || bytes > sizes[i] - file_off) return false;
+#if defined(_WIN32)
+        if (ts.ev == nullptr) return false;
+        const HANDLE h = handles[i];
+        const uint64_t end = file_off + bytes;
+        const bool aligned = (file_off % kSector == 0) && (((uintptr_t) dst) % kSector == 0) && (bytes % kSector == 0);
+        auto read_ov = [&](uint64_t off, uint8_t* out, uint64_t len, DWORD& got) -> bool {
+            ResetEvent(ts.ev);
+            OVERLAPPED ov = {};
+            ov.Offset = (DWORD) (off & 0xffffffffu);
+            ov.OffsetHigh = (DWORD) (off >> 32);
+            ov.hEvent = ts.ev;
+            if (!ReadFile(h, out, (DWORD) len, nullptr, &ov)) {
+                const DWORD err_code = GetLastError();
+                if (err_code != ERROR_IO_PENDING) return false;
+            }
+            got = 0;
+            return GetOverlappedResult(h, &ov, &got, TRUE) != 0;
+        };
+        if (aligned) {
+            for (uint64_t done = 0; done < bytes;) {
+                const uint64_t n = (std::min<uint64_t>)(kBounceBytes, bytes - done);
+                DWORD got = 0;
+                if (!read_ov(file_off + done, dst + done, n, got) || got != (DWORD) n) return false;
+                done += n;
+            }
+            return true;
+        }
+        if (ts.bounce == nullptr) return false;
+        const uint64_t a0 = file_off & ~(kSector - 1);
+        const uint64_t a1 = (end + kSector - 1) & ~(kSector - 1);
+        for (uint64_t cur = a0; cur < end; cur += kBounceBytes) {
+            const uint64_t n = (std::min<uint64_t>)(kBounceBytes, a1 - cur);
+            DWORD got = 0;
+            if (!read_ov(cur, ts.bounce, n, got) || cur + (uint64_t) got < (std::min<uint64_t>)(cur + n, end))
+                return false;
+            const uint64_t s = (std::max<uint64_t>)(cur, file_off);
+            const uint64_t e = (std::min<uint64_t>)(cur + n, end);
+            if (e > s) std::memcpy(dst + (s - file_off), ts.bounce + (s - cur), (size_t) (e - s));
+        }
+        return true;
+#else
+        (void) ts;
+        const int fd = fds[i];
+        uint64_t done = 0;
+        while (done < bytes) {
+            const size_t want = (size_t) (std::min<uint64_t>)(bytes - done, 1ull << 30);
+            const ssize_t got = ::pread(fd, dst + done, want, (off_t) (file_off + done));
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (got == 0) return false;
+            done += (uint64_t) got;
+        }
+        return true;
+#endif
+    }
+};
+
+struct ArenaCopyItem {
+    uint64_t dst_off;
+    int shard_idx;
+    uint64_t file_off;
+    const uint8_t* mmap_src;
+    uint64_t bytes;
+};
+
+// Double-buffered pinned staging + multi-threaded direct/pread reader + async H2D upload.
+// Falls back cleanly to pageable staging + sync cudaMemcpy when pinned alloc is unavailable or on Metal.
+bool upload_arena_fast(void* arena_base, const std::vector<ArenaCopyItem>& items, const ShardDirectReader& reader,
+                       std::string& err, const char* label) {
+    if (items.empty()) return true;
+    uint64_t max_item = 0;
+    uint64_t total_span = 0;
+    for (const auto& sc : items) {
+        max_item = (std::max)(max_item, sc.bytes);
+        total_span = (std::max)(total_span, sc.dst_off + sc.bytes);
+    }
+    if (total_span > items.front().dst_off) total_span -= items.front().dst_off;
+    constexpr uint64_t kMaxStageChunk = 16ull << 20;
+    uint64_t chunk_cap = (std::min<uint64_t>)(kMaxStageChunk, (std::max<uint64_t>)(max_item, total_span));
+    chunk_cap = (std::max<uint64_t>)(4096ull, (chunk_cap + 4095ull) & ~4095ull);
+
+    struct StageCtx {
+        cudaStream_t st = nullptr;
+        uint8_t* pin[2] = {nullptr, nullptr};
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        bool pinned = false;
+        ~StageCtx() {
+            if (st != nullptr) {
+                (void) cudaStreamSynchronize(st);
+                (void) cudaStreamDestroy(st);
+            }
+            for (int b = 0; b < 2; ++b) {
+                if (ev[b] != nullptr) (void) cudaEventDestroy(ev[b]);
+                if (pin[b] != nullptr) (void) cudaFreeHost(pin[b]);
+            }
+        }
+    } ctx;
+
+#if !defined(STRATA_GPU_METAL)
+    if (dense_fast_load() && cudaStreamCreateWithFlags(&ctx.st, cudaStreamNonBlocking) == cudaSuccess) {
+        bool ok_pin = true;
+        for (int b = 0; b < 2 && ok_pin; ++b) {
+            if (cudaHostAlloc((void**) &ctx.pin[b], (size_t) chunk_cap, cudaHostAllocPortable) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ctx.ev[b], cudaEventDisableTiming) != cudaSuccess) {
+                ok_pin = false;
+            }
+        }
+        if (ok_pin) {
+            ctx.pinned = true;
+        } else {
+            (void) cudaGetLastError();
+            for (int b = 0; b < 2; ++b) {
+                if (ctx.ev[b] != nullptr) { (void) cudaEventDestroy(ctx.ev[b]); ctx.ev[b] = nullptr; }
+                if (ctx.pin[b] != nullptr) { (void) cudaFreeHost(ctx.pin[b]); ctx.pin[b] = nullptr; }
+            }
+            (void) cudaStreamDestroy(ctx.st);
+            ctx.st = nullptr;
+        }
+    } else if (dense_fast_load()) {
+        (void) cudaGetLastError();
+    }
+#endif
+
+    std::vector<uint8_t> page_stage(ctx.pinned ? 0 : (size_t) chunk_cap);
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned nt = (std::min)(8u, (std::max)(4u, hw > 0 ? hw / 2u : 4u));
+
+    // Persistent worker team for this arena upload so threads & per-thread Win32 bounce buffers are created once.
+    struct Team {
+        std::mutex mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::function<void(unsigned, ShardDirectReader::ThreadState&)> job;
+        uint64_t gen = 0;
+        unsigned remaining = 0;
+        bool stop = false;
+        std::vector<std::thread> workers;
+        ShardDirectReader::ThreadState main_ts;
+
+        explicit Team(unsigned n_threads) {
+            workers.reserve(n_threads > 1 ? n_threads - 1 : 0);
+            for (unsigned tid = 1; tid < n_threads; ++tid) {
+                workers.emplace_back([this, tid]() {
+                    ShardDirectReader::ThreadState ts;
+                    uint64_t my_gen = 0;
+                    for (;;) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&] { return stop || gen != my_gen; });
+                        if (stop) return;
+                        my_gen = gen;
+                        lk.unlock();
+                        job(tid, ts);
+                        lk.lock();
+                        if (--remaining == 0) cv_done.notify_one();
+                    }
+                });
+            }
+        }
+        ~Team() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_work.notify_all();
+            for (auto& th : workers) th.join();
+        }
+        void run(std::function<void(unsigned, ShardDirectReader::ThreadState&)> fn) {
+            if (workers.empty()) {
+                fn(0, main_ts);
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                job = std::move(fn);
+                remaining = (unsigned) workers.size();
+                ++gen;
+            }
+            cv_work.notify_all();
+            job(0, main_ts);
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&] { return remaining == 0; });
+        }
+    } team(nt);
+
+    auto read_range = [&](int shard_idx, uint64_t file_off, const uint8_t* mmap_src, uint8_t* dst, uint64_t bytes,
+                          ShardDirectReader::ThreadState& ts) {
+        if (bytes == 0) return;
+        if (!reader.read_at(shard_idx, file_off, dst, bytes, ts)) {
+            std::memcpy(dst, mmap_src, (size_t) bytes);
+        }
+    };
+
+    int b = 0;
+    bool ev_live[2] = {false, false};
+    auto acquire_stage = [&]() -> uint8_t* {
+        if (!ctx.pinned) return page_stage.data();
+        if (ev_live[b]) {
+            const cudaError_t ce = cudaEventSynchronize(ctx.ev[b]);
+            if (ce != cudaSuccess) {
+                err = std::string(label) + ": " + cudaGetErrorString(ce);
+                return nullptr;
+            }
+        }
+        return ctx.pin[b];
+    };
+    auto submit_stage = [&](uint64_t dst_off, const uint8_t* src, uint64_t n_bytes) -> bool {
+        if (ctx.pinned) {
+            const cudaError_t ce = cudaMemcpyAsync((uint8_t*) arena_base + dst_off, src, (size_t) n_bytes,
+                                                   cudaMemcpyHostToDevice, ctx.st);
+            if (ce != cudaSuccess) {
+                err = std::string(label) + ": " + cudaGetErrorString(ce);
+                return false;
+            }
+            const cudaError_t ee = cudaEventRecord(ctx.ev[b], ctx.st);
+            if (ee != cudaSuccess) {
+                err = std::string(label) + ": " + cudaGetErrorString(ee);
+                return false;
+            }
+            ev_live[b] = true;
+            b ^= 1;
+            return true;
+        }
+        const cudaError_t ce = cudaMemcpy((uint8_t*) arena_base + dst_off, src, (size_t) n_bytes,
+                                          cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) {
+            err = std::string(label) + ": " + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    };
+
+    size_t i = 0;
+    while (i < items.size()) {
+        const auto& first = items[i];
+        if (first.bytes > chunk_cap) {
+            for (uint64_t sub = 0; sub < first.bytes; sub += chunk_cap) {
+                const uint64_t sub_n = (std::min<uint64_t>)(chunk_cap, first.bytes - sub);
+                uint8_t* stage_ptr = acquire_stage();
+                if (stage_ptr == nullptr) return false;
+                const uint64_t slice = (((sub_n + nt - 1) / nt) + 4095ull) & ~4095ull;
+                team.run([&](unsigned tid, ShardDirectReader::ThreadState& ts) {
+                    const uint64_t rel0 = (uint64_t) tid * slice;
+                    if (rel0 >= sub_n) return;
+                    const uint64_t rel1 = (std::min<uint64_t>)(sub_n, rel0 + slice);
+                    read_range(first.shard_idx, first.file_off + sub + rel0, first.mmap_src + sub + rel0,
+                               stage_ptr + rel0, rel1 - rel0, ts);
+                });
+                if (!submit_stage(first.dst_off + sub, stage_ptr, sub_n)) return false;
+            }
+            ++i;
+            continue;
+        }
+        const uint64_t chunk_base = first.dst_off;
+        size_t j = i + 1;
+        while (j < items.size()) {
+            const uint64_t next_end = items[j].dst_off + items[j].bytes;
+            if (items[j].dst_off < chunk_base || next_end - chunk_base > chunk_cap) break;
+            ++j;
+        }
+        const uint64_t span = items[j - 1].dst_off + items[j - 1].bytes - chunk_base;
+        uint8_t* stage_ptr = acquire_stage();
+        if (stage_ptr == nullptr) return false;
+        if (j - i == 1) {
+            if (first.bytes >= (1ull << 20)) {
+                const uint64_t slice = (((first.bytes + nt - 1) / nt) + 4095ull) & ~4095ull;
+                team.run([&](unsigned tid, ShardDirectReader::ThreadState& ts) {
+                    const uint64_t rel0 = (uint64_t) tid * slice;
+                    if (rel0 >= first.bytes) return;
+                    const uint64_t rel1 = (std::min<uint64_t>)(first.bytes, rel0 + slice);
+                    read_range(first.shard_idx, first.file_off + rel0, first.mmap_src + rel0,
+                               stage_ptr + rel0, rel1 - rel0, ts);
+                });
+            } else {
+                read_range(first.shard_idx, first.file_off, first.mmap_src, stage_ptr, first.bytes, team.main_ts);
+            }
+        } else {
+            std::atomic<size_t> next_sc{i};
+            team.run([&](unsigned, ShardDirectReader::ThreadState& ts) {
+                for (size_t idx; (idx = next_sc.fetch_add(1, std::memory_order_relaxed)) < j;) {
+                    const auto& sc = items[idx];
+                    const uint64_t rel = sc.dst_off - chunk_base;
+                    read_range(sc.shard_idx, sc.file_off, sc.mmap_src, stage_ptr + rel, sc.bytes, ts);
+                    if (idx + 1 < j) {
+                        const uint64_t gap_start = rel + sc.bytes;
+                        const uint64_t gap_end = items[idx + 1].dst_off - chunk_base;
+                        if (gap_end > gap_start)
+                            std::memset(stage_ptr + gap_start, 0, (size_t) (gap_end - gap_start));
+                    }
+                }
+            });
+        }
+        if (!submit_stage(chunk_base, stage_ptr, span)) return false;
+        i = j;
+    }
+
+    if (ctx.pinned) {
+        const cudaError_t ce = cudaStreamSynchronize(ctx.st);
+        if (ce != cudaSuccess) {
+            err = std::string(label) + ": " + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    return true;
+}
 }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
@@ -547,6 +950,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         bool have_architecture = false;
         const bool want_dense_arena = dense_arena_env();
         const bool want_hc_q8 = hc_q8_env();
+        // Open and parse all GGUF shards ONCE (shared across arena sizing pre-pass and upload pass).
+        std::vector<std::unique_ptr<strata::GgufFile>> gguf_shards;
+        gguf_shards.reserve(shards.size());
+        for (const auto& path : shards) {
+            gguf_shards.push_back(std::make_unique<strata::GgufFile>(path));
+        }
+        ShardDirectReader direct_reader;
+        if (dense_fast_load()) {
+            direct_reader.open_shards(gguf_shards);
+        }
         // Contiguous arena pre-pass:
         // - STRATA_DENSE_ARENA (default ON on CUDA): exact sum of arena_round(bytes) for every plain native matrix,
         //   carved from one cudaMalloc `arena_` so the 2 MiB granule rounding is paid once instead of per matrix.
@@ -561,8 +974,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             uint64_t need = 0;
             uint64_t hc_need = 0;
             const bool q8_inject = hc_q8_inject_env();
-            for (const auto& path : shards) {
-                strata::GgufFile gguf(path);
+            for (size_t si = 0; si < gguf_shards.size(); ++si) {
+                const strata::GgufFile& gguf = *gguf_shards[si];
                 if (trunk_layers < 0) trunk_layers = trunk_layers_from_gguf(gguf);
                 if (want_dense_arena) {
                     for (const auto& tensor : gguf.tensors()) {
@@ -689,6 +1102,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
             }
         }
+        std::vector<ArenaCopyItem> shard_copies;
+        std::vector<ArenaCopyItem> hc_copies;
         auto alloc_hc_buf = [&](uint64_t bytes, bool& carved, cudaError_t& status) -> DevicePtr {
             void* raw = nullptr;
             carved = hc_arena_ != nullptr && hc_arena_off + arena_round(bytes) <= hc_arena_bytes_;
@@ -702,12 +1117,20 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             return DevicePtr(raw);
         };
-        auto upload_hc_q8 = [&](WeightRef& ref, const std::string& label, const uint8_t* src_ptr, uint64_t bytes) -> bool {
+        auto upload_hc_q8 = [&](WeightRef& ref, const std::string& label, const uint8_t* src_ptr, int shard_idx,
+                                uint64_t file_off, uint64_t bytes) -> bool {
             if (ref.hc_q8 != nullptr) return true;
             bool carved = false;
             cudaError_t st = cudaSuccess;
+            const uint64_t my_off = hc_arena_off;
             DevicePtr p = alloc_hc_buf(bytes, carved, st);
-            if (st == cudaSuccess) st = cudaMemcpy(p.get(), src_ptr, bytes, cudaMemcpyHostToDevice);
+            if (st == cudaSuccess) {
+                if (carved && shard_idx >= 0) {
+                    hc_copies.push_back({my_off, shard_idx, file_off, src_ptr, bytes});
+                } else {
+                    st = cudaMemcpy(p.get(), src_ptr, bytes, cudaMemcpyHostToDevice);
+                }
+            }
             if (st != cudaSuccess) {
                 err = "native dense (STRATA_HC_Q8) upload " + label; return false;
             }
@@ -736,10 +1159,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
             return true;
         };
-        struct ShardCopy { uint64_t off; const uint8_t* src; uint64_t bytes; };
-        std::vector<ShardCopy> shard_copies;
-        std::vector<uint8_t> stage;
-        auto upload_native_slice = [&](WeightRef& ref, const std::string& label, const uint8_t* src_ptr, uint32_t tensor_type) -> bool {
+        auto upload_native_slice = [&](WeightRef& ref, const std::string& label, const uint8_t* src_ptr, int shard_idx,
+                                       uint64_t file_off, uint32_t tensor_type) -> bool {
             const auto bytes = strata::kernels::native_mmvq_weight_bytes(tensor_type, (int) ref.ne0, (int) ref.ne1);
             void* allocation = nullptr;
             const bool carved = arena_ != nullptr && arena_off + arena_round(bytes) <= arena_bytes_;
@@ -749,7 +1170,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 allocation = (uint8_t*) arena_ + my_off;
                 arena_off += arena_round(bytes);
                 arena_payload += bytes;
-                shard_copies.push_back({my_off, src_ptr, bytes});
+                shard_copies.push_back({my_off, shard_idx, file_off, src_ptr, bytes});
             } else {
                 status = cudaMalloc(&allocation, bytes);
                 if (status == cudaSuccess)
@@ -783,8 +1204,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             pending.push_back(Pending{&ref, (int) tensor_type, bytes, std::move(data), std::move(packed)});
             return true;
         };
-        for (const auto& path : shards) {
-            strata::GgufFile gguf(path);
+        for (size_t si = 0; si < gguf_shards.size(); ++si) {
+            const strata::GgufFile& gguf = *gguf_shards[si];
+            const int shard_idx = (int) si;
             if (trunk_layers < 0) trunk_layers = trunk_layers_from_gguf(gguf);
             const auto* count = gguf.get("split.count");
             const auto* number = gguf.get("split.no");
@@ -818,6 +1240,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // Validate every directory span, including tensors we do not upload:
             // an ignored tensor must not overlap the native matrix that follows it.
             const uint64_t payload = gguf.file_size() - gguf.data_start();
+            const bool use_direct_shard = direct_reader.has(shard_idx);
             for (const auto& tensor : gguf.tensors()) {
                 int block_elements = 0, block_bytes = 0;
                 uint64_t elements = 1;
@@ -843,8 +1266,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (next != offsets.end() && bytes > *next - tensor.offset) {
                     err = "native dense: overlapping payload " + tensor.name; return false;
                 }
-                // the uploads below read these: ask for them now so the reads overlap
-                if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
+                // Skip mmap readahead when reading payloads via direct/pread handles.
+                if (!use_direct_shard && eligible(tensor, include_ple_key) && !outside(tensor.name) &&
                     strata::kernels::native_mmvq_supported(tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
@@ -890,8 +1313,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
                     const uint64_t bytes_a = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref_a.ne0, (int) ref_a.ne1);
                     const uint8_t* base = gguf.tensor_data(tensor);
-                    if (!upload_native_slice(ref_a, qkv_name, base, tensor.type)) return false;
-                    if (!upload_native_slice(ref_b, gate_name, base + bytes_a, tensor.type)) return false;
+                    const uint64_t file_base = gguf.data_start() + tensor.offset;
+                    if (!upload_native_slice(ref_a, qkv_name, base, shard_idx, file_base, tensor.type)) return false;
+                    if (!upload_native_slice(ref_b, gate_name, base + bytes_a, shard_idx, file_base + bytes_a, tensor.type)) return false;
                     continue;
                 }
                 if (!seen.insert(tensor.name).second) {
@@ -915,7 +1339,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                if (!upload_native_slice(ref, tensor.name, gguf.tensor_data(tensor), tensor.type)) return false;
+                if (!upload_native_slice(ref, tensor.name, gguf.tensor_data(tensor), shard_idx,
+                                         gguf.data_start() + tensor.offset, tensor.type)) return false;
             }
             if (want_hc_q8)
                 for (const auto& tensor : gguf.tensors()) {
@@ -937,8 +1362,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         const uint64_t bytes_down = (uint64_t) ref_down.ne0 / 32 * 34 * (uint64_t) ref_down.ne1;
                         const uint64_t bytes_inject = (uint64_t) ref_inject.ne0 / 32 * 34 * (uint64_t) ref_inject.ne1;
                         const uint8_t* base = gguf.tensor_data(tensor);
-                        if (!upload_hc_q8(ref_down, down_name, base, bytes_down)) return false;
-                        if (!upload_hc_q8(ref_inject, inject_name, base + bytes_down, bytes_inject)) return false;
+                        const uint64_t file_base = gguf.data_start() + tensor.offset;
+                        if (!upload_hc_q8(ref_down, down_name, base, shard_idx, file_base, bytes_down)) return false;
+                        if (!upload_hc_q8(ref_inject, inject_name, base + bytes_down, shard_idx, file_base + bytes_down,
+                                          bytes_inject)) return false;
                         continue;
                     }
                     // S25: the F32 inject rows hold BF16-exact values: the read takes the pack's BF16 rows unless
@@ -955,80 +1382,19 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     const uint64_t bytes = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
                     std::vector<uint8_t> q8;
                     if (f32_inject) q8 = q8_0_of((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1);
-                    if (!upload_hc_q8(ref, tensor.name, f32_inject ? q8.data() : gguf.tensor_data(tensor), bytes)) return false;
+                    if (!upload_hc_q8(ref, tensor.name, f32_inject ? q8.data() : gguf.tensor_data(tensor),
+                                      f32_inject ? -1 : shard_idx, f32_inject ? 0 : gguf.data_start() + tensor.offset,
+                                      bytes)) return false;
                 }
-            if (!shard_copies.empty()) {
-                // Stage carved shard weights in parallel across CPU threads in bounded 128 MiB chunks before
-                // uploading to the contiguous arena, avoiding multi-GiB host spikes on 16-32 GB machines.
-                constexpr uint64_t kMaxStageBytes = 128ull << 20;
-                const unsigned max_nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
-                size_t i = 0;
-                while (i < shard_copies.size()) {
-                    const uint64_t chunk_base = shard_copies[i].off;
-                    if (shard_copies[i].bytes >= kMaxStageBytes) {
-                        const cudaError_t ust = cudaMemcpy((uint8_t*) arena_ + chunk_base, shard_copies[i].src,
-                                                           (size_t) shard_copies[i].bytes, cudaMemcpyHostToDevice);
-                        if (ust != cudaSuccess) {
-                            shard_copies.clear();
-                            err = std::string("native dense batch upload: ") + cudaGetErrorString(ust);
-                            return false;
-                        }
-                        ++i;
-                        continue;
-                    }
-                    size_t j = i + 1;
-                    while (j < shard_copies.size()) {
-                        const uint64_t next_end = shard_copies[j].off + shard_copies[j].bytes;
-                        if (shard_copies[j].off < chunk_base || next_end - chunk_base > kMaxStageBytes) break;
-                        ++j;
-                    }
-                    if (j - i == 1) {
-                        const cudaError_t ust = cudaMemcpy((uint8_t*) arena_ + chunk_base, shard_copies[i].src,
-                                                           (size_t) shard_copies[i].bytes, cudaMemcpyHostToDevice);
-                        if (ust != cudaSuccess) {
-                            shard_copies.clear();
-                            err = std::string("native dense batch upload: ") + cudaGetErrorString(ust);
-                            return false;
-                        }
-                        i = j;
-                        continue;
-                    }
-                    const uint64_t span = shard_copies[j - 1].off + shard_copies[j - 1].bytes - chunk_base;
-                    stage.resize((size_t) span);
-                    std::atomic<size_t> next_sc{i};
-                    const unsigned nt = (std::min)((unsigned) (j - i), max_nt);
-                    auto cp_fn = [&]() {
-                        for (size_t idx; (idx = next_sc.fetch_add(1, std::memory_order_relaxed)) < j;) {
-                            const auto& sc = shard_copies[idx];
-                            const uint64_t rel = sc.off - chunk_base;
-                            std::memcpy(stage.data() + rel, sc.src, (size_t) sc.bytes);
-                            if (idx + 1 < j) {
-                                const uint64_t gap_start = rel + sc.bytes;
-                                const uint64_t gap_end = shard_copies[idx + 1].off - chunk_base;
-                                if (gap_end > gap_start)
-                                    std::memset(stage.data() + gap_start, 0, (size_t) (gap_end - gap_start));
-                            }
-                        }
-                    };
-                    std::vector<std::thread> cpool;
-                    cpool.reserve(nt > 1 ? nt - 1 : 0);
-                    for (unsigned t = 1; t < nt; ++t) cpool.emplace_back(cp_fn);
-                    cp_fn();
-                    for (auto& th : cpool) th.join();
-                    const cudaError_t ust = cudaMemcpy((uint8_t*) arena_ + chunk_base, stage.data(), (size_t) span,
-                                                       cudaMemcpyHostToDevice);
-                    if (ust != cudaSuccess) {
-                        shard_copies.clear();
-                        err = std::string("native dense batch upload: ") + cudaGetErrorString(ust);
-                        return false;
-                    }
-                    i = j;
-                }
-                shard_copies.clear();
-            }
         }
-        stage.clear();
-        stage.shrink_to_fit();
+        if (!shard_copies.empty()) {
+            if (!upload_arena_fast(arena_, shard_copies, direct_reader, err, "native dense batch upload")) return false;
+            shard_copies.clear();
+        }
+        if (!hc_copies.empty()) {
+            if (!upload_arena_fast(hc_arena_, hc_copies, direct_reader, err, "native dense (STRATA_HC_Q8) batch upload")) return false;
+            hc_copies.clear();
+        }
         if (want_hc_q8) {
             // a bf16 pack stores no Q8_0 copy: quantize the layers' down / up projections. A row the arena kept
             // (--keep-canonical, a layer split) is quantized on the GPU from the arena's bf16; a skipped row (the

@@ -732,6 +732,23 @@ void* Gemm::cublas_handle() const {
 #endif
 }
 
+bool Gemm::warm_cublas(int device) {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(__APPLE__)
+    (void) device;
+    return false;
+#else
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (prev != device && cudaSetDevice(device) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    cublasHandle_t h = nullptr;
+    const cublasStatus_t s = cublasCreate(&h);
+    if (s == CUBLAS_STATUS_SUCCESS && h != nullptr) (void) cublasDestroy(h);
+    (void) cudaGetLastError();
+    if (prev != device) (void) cudaSetDevice(prev);
+    return s == CUBLAS_STATUS_SUCCESS;
+#endif
+}
+
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes) {
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
