@@ -962,6 +962,161 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaFree(d_bscr));
     }
 
+    // -----------------------------------------------------------------------
+    // Test 6: Prefill Reconstruction Microbenchmark (DRAM-cold 64 blobs)
+    //   Measures exl3_reconstruct_gu_interleaved_f16 + exl3_reconstruct_down_f16
+    //   across 64 DRAM-cold blobs (printing exact us/expert, write GB/s, RW GB/s)
+    //   plus Q4_K iq_dequant_{gu_,}f16 reference on the exact same expert shape.
+    // -----------------------------------------------------------------------
+    std::printf("\n[Test 6] Prefill reconstruction microbenchmark (64 DRAM-cold blobs, n_embd=%lld, n_ff=%lld)\n",
+                (long long) n_embd, (long long) n_ff);
+    {
+        constexpr int kPoolExp = 64;
+        constexpr int kOutSlotsRing = 2;   // matches prefill.cpp DQ double-buffering (12 MiB)
+        constexpr int kOutSlotsCold = 8;   // 48 MiB (> 32 MiB L2) for pure DRAM write measurement
+        constexpr int kWarmup = 64;
+        constexpr int kIters  = 256;       // 4 full rotations across all 64 DRAM-cold blobs
+
+        const size_t gu_out_bytes = 2u * static_cast<size_t>(n_ff) * static_cast<size_t>(n_embd) * sizeof(uint16_t);
+        const size_t dn_out_bytes = static_cast<size_t>(n_embd) * static_cast<size_t>(n_ff) * sizeof(uint16_t);
+        const size_t tot_out_bytes = gu_out_bytes + dn_out_bytes;
+
+        uint16_t* d_gu_ring = nullptr;
+        uint16_t* d_dn_ring = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_gu_ring, static_cast<size_t>(kOutSlotsCold) * gu_out_bytes));
+        CUDA_CHECK(cudaMalloc(&d_dn_ring, static_cast<size_t>(kOutSlotsCold) * dn_out_bytes));
+
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        CUDA_CHECK(cudaEventCreate(&ev0));
+        CUDA_CHECK(cudaEventCreate(&ev1));
+
+        struct RecSpec {
+            const char* name;
+            const std::vector<uint8_t>* host_blob;
+            int exl3_type;
+        };
+        const RecSpec rspecs[] = {
+            {"4.17bpw (EXL3_4_0)", &blob417, strata::kernels::kExl3_4_0},
+            {"2.65bpw (EXL3_2_5)", &blob265, strata::kernels::kExl3_2_5},
+        };
+
+        for (const auto& rs : rspecs) {
+            const size_t blob_bytes = rs.host_blob->size();
+            const size_t gu_in_bytes = 2u * strata::kernels::exl3_trellis_bytes(
+                n_embd, n_ff, strata::kernels::exl3_bpw_x2(rs.exl3_type)) +
+                2u * static_cast<size_t>(n_embd + n_ff) * sizeof(uint16_t);
+            const size_t dn_in_bytes = strata::kernels::exl3_trellis_bytes(
+                n_ff, n_embd, strata::kernels::exl3_bpw_x2(rs.exl3_type)) +
+                static_cast<size_t>(n_embd + n_ff) * sizeof(uint16_t);
+
+            uint8_t* d_pool = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_pool, static_cast<size_t>(kPoolExp) * blob_bytes));
+            for (int i = 0; i < kPoolExp; ++i) {
+                CUDA_CHECK(cudaMemcpy(d_pool + static_cast<size_t>(i) * blob_bytes,
+                                      rs.host_blob->data(), blob_bytes, cudaMemcpyHostToDevice));
+            }
+
+            std::printf("  --- %s (in=%.2f MiB, out=%.2f MiB, total RW=%.2f MiB) ---\n",
+                        rs.name,
+                        static_cast<double>(blob_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(tot_out_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(blob_bytes + tot_out_bytes) / (1024.0 * 1024.0));
+
+            for (int ring_n : {kOutSlotsRing, kOutSlotsCold}) {
+                const char* mode_lbl = (ring_n == kOutSlotsRing) ? "DQ-ring(2x6MiB)" : "DRAM-cold(8x6MiB)";
+                auto bench_rec = [&](int which) -> double {
+                    for (int i = 0; i < kWarmup; ++i) {
+                        const uint8_t* b = d_pool + static_cast<size_t>(i % kPoolExp) * blob_bytes;
+                        uint16_t* og = d_gu_ring + static_cast<size_t>(i % ring_n) * (gu_out_bytes / sizeof(uint16_t));
+                        uint16_t* od = d_dn_ring + static_cast<size_t>(i % ring_n) * (dn_out_bytes / sizeof(uint16_t));
+                        if (which != 2) strata::kernels::exl3_reconstruct_gu_interleaved_f16(b, n_embd, n_ff, og, nullptr);
+                        if (which != 1) strata::kernels::exl3_reconstruct_down_f16(b, n_embd, n_ff, od, nullptr);
+                    }
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    CUDA_CHECK(cudaEventRecord(ev0));
+                    for (int i = 0; i < kIters; ++i) {
+                        const uint8_t* b = d_pool + static_cast<size_t>(i % kPoolExp) * blob_bytes;
+                        uint16_t* og = d_gu_ring + static_cast<size_t>(i % ring_n) * (gu_out_bytes / sizeof(uint16_t));
+                        uint16_t* od = d_dn_ring + static_cast<size_t>(i % ring_n) * (dn_out_bytes / sizeof(uint16_t));
+                        if (which != 2) strata::kernels::exl3_reconstruct_gu_interleaved_f16(b, n_embd, n_ff, og, nullptr);
+                        if (which != 1) strata::kernels::exl3_reconstruct_down_f16(b, n_embd, n_ff, od, nullptr);
+                    }
+                    CUDA_CHECK(cudaEventRecord(ev1));
+                    CUDA_CHECK(cudaEventSynchronize(ev1));
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                    return (static_cast<double>(ms) * 1000.0) / static_cast<double>(kIters);
+                };
+
+                const double us_gu  = bench_rec(1);
+                const double us_dn  = bench_rec(2);
+                const double us_tot = bench_rec(0);
+                const double gbs_gu_w  = static_cast<double>(gu_out_bytes) / (us_gu * 1e3);
+                const double gbs_dn_w  = static_cast<double>(dn_out_bytes) / (us_dn * 1e3);
+                const double gbs_tot_w = static_cast<double>(tot_out_bytes) / (us_tot * 1e3);
+                const double gbs_tot_rw = static_cast<double>(gu_in_bytes + dn_in_bytes + tot_out_bytes) / (us_tot * 1e3);
+                std::printf("    %-18s: gu=%6.2f us (%5.1f GB/s W) | down=%6.2f us (%5.1f GB/s W) | total=%6.2f us/exp (%5.1f GB/s W, %5.1f GB/s RW)\n",
+                            mode_lbl, us_gu, gbs_gu_w, us_dn, gbs_dn_w, us_tot, gbs_tot_w, gbs_tot_rw);
+            }
+
+            CUDA_CHECK(cudaFree(d_pool));
+        }
+
+        // Reference comparison: Q4_K iq_dequant_gu_f16 + iq_dequant_f16
+        constexpr int kGgmlQ4K = 12;
+        if (strata::kernels::iq_supported(kGgmlQ4K)) {
+            const auto Lq = strata::kernels::native_expert_layout(kGgmlQ4K, kGgmlQ4K, kGgmlQ4K, n_embd, n_ff);
+            const size_t q_bytes = Lq.bytes;
+            uint8_t* d_qpool = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_qpool, static_cast<size_t>(kPoolExp) * q_bytes));
+            CUDA_CHECK(cudaMemset(d_qpool, 0x11, static_cast<size_t>(kPoolExp) * q_bytes));
+            std::printf("  --- Q4_K iq_dequant reference (in=%.2f MiB, out=%.2f MiB) ---\n",
+                        static_cast<double>(q_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(tot_out_bytes) / (1024.0 * 1024.0));
+            for (int ring_n : {kOutSlotsRing, kOutSlotsCold}) {
+                const char* mode_lbl = (ring_n == kOutSlotsRing) ? "DQ-ring(2x6MiB)" : "DRAM-cold(8x6MiB)";
+                auto bench_q4 = [&](int which) -> double {
+                    for (int i = 0; i < kWarmup; ++i) {
+                        const uint8_t* b = d_qpool + static_cast<size_t>(i % kPoolExp) * q_bytes;
+                        uint16_t* og = d_gu_ring + static_cast<size_t>(i % ring_n) * (gu_out_bytes / sizeof(uint16_t));
+                        uint16_t* od = d_dn_ring + static_cast<size_t>(i % ring_n) * (dn_out_bytes / sizeof(uint16_t));
+                        if (which != 2) strata::kernels::iq_dequant_gu_f16(kGgmlQ4K, kGgmlQ4K, b, b + Lq.up_off, n_ff, n_embd, og, nullptr, nullptr);
+                        if (which != 1) strata::kernels::iq_dequant_f16(kGgmlQ4K, b + Lq.down_off, n_embd * n_ff, od, nullptr, nullptr);
+                    }
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    CUDA_CHECK(cudaEventRecord(ev0));
+                    for (int i = 0; i < kIters; ++i) {
+                        const uint8_t* b = d_qpool + static_cast<size_t>(i % kPoolExp) * q_bytes;
+                        uint16_t* og = d_gu_ring + static_cast<size_t>(i % ring_n) * (gu_out_bytes / sizeof(uint16_t));
+                        uint16_t* od = d_dn_ring + static_cast<size_t>(i % ring_n) * (dn_out_bytes / sizeof(uint16_t));
+                        if (which != 2) strata::kernels::iq_dequant_gu_f16(kGgmlQ4K, kGgmlQ4K, b, b + Lq.up_off, n_ff, n_embd, og, nullptr, nullptr);
+                        if (which != 1) strata::kernels::iq_dequant_f16(kGgmlQ4K, b + Lq.down_off, n_embd * n_ff, od, nullptr, nullptr);
+                    }
+                    CUDA_CHECK(cudaEventRecord(ev1));
+                    CUDA_CHECK(cudaEventSynchronize(ev1));
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                    return (static_cast<double>(ms) * 1000.0) / static_cast<double>(kIters);
+                };
+                const double us_gu  = bench_q4(1);
+                const double us_dn  = bench_q4(2);
+                const double us_tot = bench_q4(0);
+                const double gbs_gu_w  = static_cast<double>(gu_out_bytes) / (us_gu * 1e3);
+                const double gbs_dn_w  = static_cast<double>(dn_out_bytes) / (us_dn * 1e3);
+                const double gbs_tot_w = static_cast<double>(tot_out_bytes) / (us_tot * 1e3);
+                const double gbs_tot_rw = static_cast<double>(q_bytes + tot_out_bytes) / (us_tot * 1e3);
+                std::printf("    %-18s: gu=%6.2f us (%5.1f GB/s W) | down=%6.2f us (%5.1f GB/s W) | total=%6.2f us/exp (%5.1f GB/s W, %5.1f GB/s RW)\n",
+                            mode_lbl, us_gu, gbs_gu_w, us_dn, gbs_dn_w, us_tot, gbs_tot_w, gbs_tot_rw);
+            }
+            CUDA_CHECK(cudaFree(d_qpool));
+        }
+
+        CUDA_CHECK(cudaEventDestroy(ev0));
+        CUDA_CHECK(cudaEventDestroy(ev1));
+        CUDA_CHECK(cudaFree(d_gu_ring));
+        CUDA_CHECK(cudaFree(d_dn_ring));
+    }
+
     CUDA_CHECK(cudaFree(d_blob417));
     CUDA_CHECK(cudaFree(d_blob417_shared));
     CUDA_CHECK(cudaFree(d_blob265));
