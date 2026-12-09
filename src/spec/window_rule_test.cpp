@@ -103,6 +103,17 @@ int main() {
         check(!mtp_q_applies(true, false, false, false, false, 4), "greedy / mode off: no q");
         check(!mtp_q_applies(false, false, true, false, false, 4), "no MTP: no q");
     }
+    {   // 4. ShadowSam DFlash2 defer rule (SLENDER_DF2_SHADOW_SKIP)
+        check(!skip_draft_for_shadow_lookup(true, 0, 8, 8, 10, 1), "raw lookup (source 1) does not skip DFlash2 when global_min=0");
+        check(skip_draft_for_shadow_lookup(true, 0, 8, 8, 8, 3), "JsonShadow (source 3) match >= 8 defers DFlash2");
+        check(skip_draft_for_shadow_lookup(true, 0, 8, 8, 8, 4), "DiffShadow (source 4) match >= 8 defers DFlash2");
+        check(skip_draft_for_shadow_lookup(true, 0, 8, 8, 8, 5), "LineNumShadow (source 5) match >= 8 defers DFlash2");
+        check(skip_draft_for_shadow_lookup(true, 0, 8, 8, 8, 6), "ThinkShadow (source 6) match >= 8 defers DFlash2");
+        check(!skip_draft_for_shadow_lookup(true, 0, 8, 8, 7, 3), "ShadowSam match < 8 does not defer DFlash2");
+        check(!skip_draft_for_shadow_lookup(true, 0, -8, 8, 10, 4), "negative shadow_min defers only JSON (source 3), not diff");
+        check(skip_draft_for_shadow_lookup(true, 0, -8, 8, 10, 3), "negative shadow_min defers JSON (source 3) at >= -N");
+        check(!skip_draft_for_shadow_lookup(true, 0, 0, 8, 12, 3), "shadow_min=0 disables shadow defer");
+    }
     std::printf("%s\n", g_fail == 0 ? "window_rule_test: ok" : "window_rule_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }

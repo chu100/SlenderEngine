@@ -47,10 +47,28 @@ inline bool skip_draft_for_lookup(bool df2_active, int min_match, int lookup_k, 
 /// STRATA_DF2_LOOKUP_SKIP=N (match length in tokens; 0 = off).  `build_default`: what a build without the variable uses (Metal 8, others 0 until measured).
 inline int df2_lookup_skip_min(int build_default) {
     static const int v = [build_default] {
-        const char* e = std::getenv("STRATA_DF2_LOOKUP_SKIP");
+        const char* e = std::getenv("SLENDER_DF2_LOOKUP_SKIP");
+        if (e == nullptr || e[0] == '\0') e = std::getenv("STRATA_DF2_LOOKUP_SKIP");
         return e != nullptr && e[0] != '\0' ? std::atoi(e) : build_default;
     }();
     return v;
+}
+
+/// SLENDER_DF2_SHADOW_SKIP / STRATA_DF2_SHADOW_SKIP=N (match length in tokens for ShadowSam matches;
+/// 0 = off, >0 = source >= 3 [json/diff/linenum/think shadow], <0 = source == 3 [json shadow only] at threshold -N).
+/// Default 8 so transformed shadow copies skip the redundant DFlash2 draft without removing DFlash2's veto on raw code edits.
+inline int df2_shadow_skip_min(int build_default) {
+    const char* e = std::getenv("SLENDER_DF2_SHADOW_SKIP");
+    if (e == nullptr || e[0] == '\0') e = std::getenv("STRATA_DF2_SHADOW_SKIP");
+    return e != nullptr && e[0] != '\0' ? std::atoi(e) : build_default;
+}
+
+inline bool skip_draft_for_shadow_lookup(bool df2_active, int global_min_match, int shadow_min_match,
+                                         int lookup_k, int match, int source) {
+    if (skip_draft_for_lookup(df2_active, global_min_match, lookup_k, match)) return true;
+    if (shadow_min_match > 0) return source >= 3 && skip_draft_for_lookup(df2_active, shadow_min_match, lookup_k, match);
+    if (shadow_min_match < 0) return source == 3 && skip_draft_for_lookup(df2_active, -shadow_min_match, lookup_k, match);
+    return false;
 }
 
 inline int choose_window(const WindowRuleIn& in) {

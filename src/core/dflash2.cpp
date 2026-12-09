@@ -277,6 +277,7 @@ struct Dflash2Drafter::CtxBatch {
     float* fcy = nullptr;
     float* kc = nullptr;
     float* vc = nullptr;
+    float* taps_stage = nullptr;
     int8_t* h_logq[2] = {};
     float* h_logd[2] = {};
     cudaEvent_t ev[2] = {};
@@ -287,7 +288,7 @@ void Dflash2Drafter::free_ctx_batch() {
     auto* cb = ctx_batch_;
     ctx_batch_ = nullptr;
     auto fr = [](void* p) { if (p) cudaFree(p); };
-    fr(cb->pos); fr(cb->rt); fr(cb->xqc); fr(cb->xdc); fr(cb->fcy); fr(cb->kc); fr(cb->vc);
+    fr(cb->pos); fr(cb->rt); fr(cb->xqc); fr(cb->xdc); fr(cb->fcy); fr(cb->kc); fr(cb->vc); fr(cb->taps_stage);
     for (int i = 0; i < 2; ++i) {
         if (cb->h_logq[i]) cudaFreeHost(cb->h_logq[i]);
         if (cb->h_logd[i]) cudaFreeHost(cb->h_logd[i]);
@@ -1751,22 +1752,52 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
     const Clock::time_point t0 = Clock::now();
     const OnDevice on_device(device_);
     const size_t row = taps_.size() * (size_t) N_;
-    int64_t from = std::max<int64_t>(dpend_lo_, upto - 2047);
-    upto = std::min<int64_t>(upto, dpend_hi_);
+    int64_t from = (std::max)(dpend_lo_, upto - int64_t(2047));
+    upto = (std::min)(upto, dpend_hi_);
     int64_t replayed = 0;
+
+    // Batched catch-up: when replaying > kRows deferred rows (e.g. after a ShadowSam / lookup streak),
+    // stage up to CtxBatch::kB (64) contiguous rows in 1-2 H2D transfers so context() takes the batched path.
+    static const bool batch_on = [] {
+        const char* e = std::getenv("STRATA_DF2_CTX_BATCH");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    float* stage_buf = landing_;
+    int chunk_cap = kRows;
+    if (batch_on && (upto - from) > kRows && prof_ == nullptr && ensure_ctx_batch(err)) {
+        if (ctx_batch_->taps_stage == nullptr) {
+            if (cudaMalloc((void**) &ctx_batch_->taps_stage, (size_t) CtxBatch::kB * row * sizeof(float)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ctx_batch_->taps_stage = nullptr;
+            }
+        }
+        if (ctx_batch_->taps_stage != nullptr) {
+            stage_buf = ctx_batch_->taps_stage;
+            chunk_cap = CtxBatch::kB;
+        }
+    }
+
     while (from < upto) {
-        const int m = (int) std::min<int64_t>(kRows, upto - from);
+        const int m = (int) (std::min)(int64_t(chunk_cap), upto - from);
         if (!context_wait(err)) return false;
-        for (int i = 0; i < m; ++i)   // (the held run wraps at 2048 positions: row by row)
-            if (cudaMemcpyAsync(landing_ + (size_t) i * row, dpend_ + (size_t) ((from + i) % kRing2048) * row, row * 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        const int64_t ring_pos = from % kRing2048;
+        const int first_n = (int) (std::min)(int64_t(m), int64_t(kRing2048) - ring_pos);
+        if (cudaMemcpyAsync(stage_buf, dpend_ + (size_t) ring_pos * row, (size_t) first_n * row * sizeof(float), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "dflash2: the deferred rows' upload";
+            return false;
+        }
+        if (first_n < m) {
+            const int second_n = m - first_n;
+            if (cudaMemcpyAsync(stage_buf + (size_t) first_n * row, dpend_, (size_t) second_n * row * sizeof(float), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
                 err = "dflash2: the deferred rows' upload";
                 return false;
             }
-        if (!context(landing_, m, from, err)) return false;   // (waits for the stream, so the next chunk may reuse the landing)
+        }
+        if (!context(stage_buf, m, from, err)) return false;   // (waits for the stream, so the next chunk may reuse stage_buf)
         from += m;
         replayed += m;
     }
-    dpend_lo_ = std::max<int64_t>(upto, dpend_lo_);
+    dpend_lo_ = (std::max)(upto, dpend_lo_);
     if (dpend_lo_ >= dpend_hi_) dpend_lo_ = dpend_hi_ = 0;
     ++n_catchups;
     n_catchup_rows += replayed;
