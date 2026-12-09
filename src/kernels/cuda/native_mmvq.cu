@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -4641,6 +4642,20 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__)
+    if (ggml_type == 8 && n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
+        n_in > 0 && (n_in % 256) == 0 && w1 && w2 && x_q8_1 && y1 && y2 && stream &&
+        dense_i8_tc_decode_enabled() && dense_i8_tc_fuse_enabled()) {
+        const auto& reg = q8_packed_registry();
+        if (reg.empty() || (!reg.count(w1) && !reg.count(w2))) {
+            const DenseQ8Seg segs[2] = {{w1, y1, n_out}, {w2, y2, n_out}};
+            if (dense_i8_tc_q8_multi(segs, 2, x_q8_1, n_in, ncols, stream)) {
+                strata::dispatch::kernel(strata::dispatch::kDense, 31, ggml_type, n_in, n_out * 2, ncols);
+                return true;
+            }
+        }
+    }
+#endif
     const int max_pair_cols = (ggml_type == 8 && mmvq_wide_cols_on()) ? 16 : 8;
     if (!g_multi_exact || ncols < 1 || ncols > max_pair_cols || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
         !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
@@ -4811,6 +4826,21 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__)
+    // Clean-room MIT coalesced INT8 Tensor Core decode path (sm_80+: Ampere/Ada/Hopper/Blackwell):
+    // Evaluates T >= min_t (default 3; SLENDER_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
+    // up to T=64 in a single coalesced cp.async.cg / smem-staged weight pass using mma.m16n8k32/k16.
+    if (n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
+        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
+        const bool is_packed =
+            (ggml_type == 8 && !q8_packed_registry().empty() && q8_packed_registry().count(weights) != 0) ||
+            (ggml_type == 14 && !q6_packed_registry().empty() && q6_packed_registry().count(weights) != 0);
+        if (!is_packed && dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+            strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
+            return;
+        }
+    }
+#endif
     // more columns than one launch takes: ceil(ncols / MAX_NCOLS) passes over the same weights.  Every column of a
     // multi-column pass is bitwise the single-column result (bench/micro/native_mmvq_multi.cpp), so the split changes no
     // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.  (Never reached by a
@@ -5380,6 +5410,12 @@ bool il_arch_ok() {
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok() || il_disabled()) return false;
+    // When coalesced INT8 Tensor Core dense decode covers this shape (T >= min_t, n_out >= 256), decline native_mmvq_il
+    // so callers skip the redundant native_q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq.
+    if (g_tune_rows == 0 && n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
+        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
+        return false;
+    }
     if (ggml_type == 8 && !il_q8_on()) return false;
     if (ggml_type == 2 && !il_q40_on()) return false;
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&

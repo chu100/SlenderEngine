@@ -7,6 +7,7 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/defaults_026.hpp"
 #include "strata/core/sm120_series.hpp"
 #define STRATA_Q81_FASTMATH_DIV 1   // #3948: the q8_1 stores divide as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
@@ -39,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1136,6 +1138,358 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     }
 }
 
+#if !defined(__HIPCC__)
+// 1-warp BV=8 GDN recurrence (STRATA_GDN_BV8): GS_COLS8 = 8, RG = 4 -> 32 threads (1 warp/CTA),
+// grid (h_v, S/8) = 512 CTAs across all SMs (vs 32 or 128), 0 __syncthreads() in the token loop, 1024 B SMEM,
+// exact sequential (r0 + r1 + r2 + r3) shuffle reduction -> 0-ULP bitwise equal to gdn_step_norm_multi_kernel
+// and gdn_step_split_kernel for both FP32 and BF16 (uint16_t) state storage.
+constexpr int GS_COLS8 = 8;
+template<typename StateT, bool OUT, bool RO_STATE>
+__global__ void __launch_bounds__(32) gdn_step_split8_kernel(StateT* state_, const float* hbuf_, int C,
+                                                             const float* gate_, const float* beta_, float* y_,
+                                                             int h_k, int h_v, int T, const int32_t* n_keep_,
+                                                             int t_out_begin) {
+    __shared__ __align__(16) float sk[S], sq[S];
+    const int head = (int) blockIdx.x;
+    const int c0 = (int) blockIdx.y * GS_COLS8;
+    const int lane = (int) threadIdx.x;   // 0..31 (single warp)
+    const int lc = lane & 7;              // 0..7: local column
+    const int rg = lane >> 3;             // 0..3: row group
+    const int col = c0 + lc;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const size_t row_stride = (size_t) h_v * S;
+
+    float s[RPG];
+    if constexpr (RO_STATE) {
+        // Verify windows never mutate `state`: prefetch the state tensor before pdl_wait() to hide DRAM latency behind conv/SiLU.
+        const StateT* base_ro = state_ + ((size_t) (rg * RPG) * h_v + head) * S + col;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<StateT>(&base_ro[r * row_stride]);
+    }
+
+    pdl_wait();
+    StateT* STRATA_PDL_RESTRICT state = state_;
+    const float* STRATA_PDL_RESTRICT hbuf = hbuf_;
+    const float* STRATA_PDL_RESTRICT gate = gate_;
+    const float* STRATA_PDL_RESTRICT beta = beta_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    const int32_t* STRATA_PDL_RESTRICT n_keep = n_keep_;
+
+    const int n = RO_STATE ? T : (n_keep ? *n_keep : T);
+    StateT* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    if constexpr (!RO_STATE) {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<StateT>(&base[r * row_stride]);
+    }
+
+    const float inv_sqrt_s = rsqrtf((float) S);
+    for (int t = 0; t < n; ++t) {
+        const float* ht = hbuf + (size_t) t * C;
+        *reinterpret_cast<float4*>(&sk[lane * 4]) = *reinterpret_cast<const float4*>(ht + qk + qh * S + lane * 4);
+        if constexpr (OUT) {
+            *reinterpret_cast<float4*>(&sq[lane * 4]) = *reinterpret_cast<const float4*>(ht + qh * S + lane * 4);
+        }
+        __syncwarp();
+
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        const float k0 = __shfl_sync(0xffffffffu, kv, lc + 0);
+        const float k1 = __shfl_sync(0xffffffffu, kv, lc + 8);
+        const float k2 = __shfl_sync(0xffffffffu, kv, lc + 16);
+        const float k3 = __shfl_sync(0xffffffffu, kv, lc + 24);
+        const float kv_col = k0 + k1 + k2 + k3;
+
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            if constexpr (OUT) o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        if constexpr (OUT) {
+            const float o0 = __shfl_sync(0xffffffffu, o, lc + 0);
+            const float o1 = __shfl_sync(0xffffffffu, o, lc + 8);
+            const float o2 = __shfl_sync(0xffffffffu, o, lc + 16);
+            const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
+            if (rg == 0 && t >= t_out_begin)
+                y[(size_t) t * value_dim + head * S + col] = (o0 + o1 + o2 + o3) * inv_sqrt_s;
+        }
+    }
+    if constexpr (!RO_STATE) {
+        if (n_keep != nullptr && n > 0) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) gdn_state_store<StateT>(&base[r * row_stride], s[r]);
+        }
+    }
+    pdl_trigger();
+}
+
+__device__ __forceinline__ void gdn_cp_async_16b(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gmem_src) : "memory");
+#else
+    *reinterpret_cast<float4*>(smem_dst) = *reinterpret_cast<const float4*>(gmem_src);
+#endif
+}
+__device__ __forceinline__ void gdn_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+template<int N>
+__device__ __forceinline__ void gdn_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#endif
+}
+
+// Double-buffered cp.async.cg pipelined GDN recurrence (STRATA_GDN_W64_PIPE, WARPS in {1, 2, 4}, CH=4 tokens/stage).
+// Unlocked for 8-row+ verify windows (and T>=2 with mode=8). Each warp handles 8 columns x 4 row-groups with exact
+// r0+r1+r2+r3 intra-warp shuffle -> 0-ULP bitwise identical to gdn_step_norm_multi_kernel & gdn_step_split_kernel
+// across both FP32 and BF16 (uint16_t) state storage.
+template<typename StateT, int WARPS, int CH, bool OUT, bool RO_STATE>
+__global__ void __launch_bounds__(WARPS * 32, WARPS == 1 ? 8 : 4) gdn_step_w64_pipe_kernel(
+    StateT* state_, const float* hbuf_, int C, const float* gate_, const float* beta_, float* y_,
+    int h_k, int h_v, int T, const int32_t* n_keep_, int t_out_begin) {
+    static_assert(WARPS == 1 || WARPS == 2 || WARPS == 4, "WARPS must divide S/8=16");
+    static_assert(CH == 4, "CH=4 matches 8 KiB SMEM double-buffered tile");
+    __shared__ __align__(16) float sk[2][CH][S];
+    __shared__ __align__(16) float sq[OUT ? 2 : 1][OUT ? CH : 1][OUT ? S : 1];
+
+    const int head = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int lc = lane & 7;
+    const int rg = lane >> 3;
+    const int col = ((int) blockIdx.y * WARPS + warp) * GS_COLS8 + lc;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const size_t row_stride = (size_t) h_v * S;
+
+    float s[RPG];
+    if constexpr (RO_STATE) {
+        const StateT* base_ro = state_ + ((size_t) (rg * RPG) * h_v + head) * S + col;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<StateT>(&base_ro[r * row_stride]);
+    }
+
+    pdl_wait();
+    StateT* STRATA_PDL_RESTRICT state = state_;
+    const float* STRATA_PDL_RESTRICT hbuf = hbuf_;
+    const float* STRATA_PDL_RESTRICT gate = gate_;
+    const float* STRATA_PDL_RESTRICT beta = beta_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    const int32_t* STRATA_PDL_RESTRICT n_keep = n_keep_;
+
+    const int n = RO_STATE ? T : (n_keep ? *n_keep : T);
+    StateT* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    if constexpr (!RO_STATE) {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<StateT>(&base[r * row_stride]);
+    }
+
+    auto stage_chunk = [&](int buf, int t0) {
+        constexpr int STEP = WARPS * 32;
+#pragma unroll
+        for (int idx = tid; idx < CH * 32; idx += STEP) {
+            const int dt = idx >> 5;
+            const int v4 = idx & 31;
+            const int tt = t0 + dt;
+            if (tt < n) {
+                const float* ht = hbuf + (size_t) tt * C;
+                gdn_cp_async_16b(&sk[buf][dt][v4 * 4], ht + qk + qh * S + v4 * 4);
+                if constexpr (OUT) gdn_cp_async_16b(&sq[buf][dt][v4 * 4], ht + qh * S + v4 * 4);
+            }
+        }
+        gdn_cp_async_commit();
+    };
+
+    const float inv_sqrt_s = rsqrtf((float) S);
+    if (n > 0) {
+        stage_chunk(0, 0);
+        int cur = 0;
+        for (int t0 = 0; t0 < n; t0 += CH) {
+            const int nxt = cur ^ 1;
+            const bool has_next = (t0 + CH) < n;
+            if (has_next) {
+                stage_chunk(nxt, t0 + CH);
+                gdn_cp_async_wait<1>();
+            } else {
+                gdn_cp_async_wait<0>();
+            }
+            if constexpr (WARPS == 1) __syncwarp();
+            else __syncthreads();
+
+            const int c_len = (n - t0 < CH) ? (n - t0) : CH;
+            float gv[CH], bv[CH], vv[CH];
+#pragma unroll
+            for (int dt = 0; dt < CH; ++dt) {
+                if (dt < c_len) {
+                    const int tt = t0 + dt;
+                    gv[dt] = gate[(size_t) tt * h_v + head];
+                    bv[dt] = beta[(size_t) tt * h_v + head];
+                    vv[dt] = hbuf[(size_t) tt * C + 2 * qk + head * S + col];
+                }
+            }
+
+            for (int dt = 0; dt < c_len; ++dt) {
+                const int tt = t0 + dt;
+                const float g = __expf(gv[dt]);
+                const float* k_ptr = &sk[cur][dt][rg * RPG];
+                float kv = 0.0f;
+#pragma unroll
+                for (int r4 = 0; r4 < RPG / 4; ++r4) {
+                    const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
+                    kv = fmaf(s[r4 * 4 + 0], kv4.x, kv);
+                    kv = fmaf(s[r4 * 4 + 1], kv4.y, kv);
+                    kv = fmaf(s[r4 * 4 + 2], kv4.z, kv);
+                    kv = fmaf(s[r4 * 4 + 3], kv4.w, kv);
+                }
+                const float k0 = __shfl_sync(0xffffffffu, kv, lc + 0);
+                const float k1 = __shfl_sync(0xffffffffu, kv, lc + 8);
+                const float k2 = __shfl_sync(0xffffffffu, kv, lc + 16);
+                const float k3 = __shfl_sync(0xffffffffu, kv, lc + 24);
+                const float kv_col = k0 + k1 + k2 + k3;
+
+                const float delta = (vv[dt] - g * kv_col) * bv[dt];
+                if constexpr (OUT) {
+                    const float* q_ptr = &sq[cur][dt][rg * RPG];
+                    float o = 0.0f;
+#pragma unroll
+                    for (int r4 = 0; r4 < RPG / 4; ++r4) {
+                        const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
+                        const float4 qv4 = *reinterpret_cast<const float4*>(q_ptr + r4 * 4);
+                        s[r4 * 4 + 0] = fmaf(g, s[r4 * 4 + 0], kv4.x * delta);
+                        o = fmaf(s[r4 * 4 + 0], qv4.x, o);
+                        s[r4 * 4 + 1] = fmaf(g, s[r4 * 4 + 1], kv4.y * delta);
+                        o = fmaf(s[r4 * 4 + 1], qv4.y, o);
+                        s[r4 * 4 + 2] = fmaf(g, s[r4 * 4 + 2], kv4.z * delta);
+                        o = fmaf(s[r4 * 4 + 2], qv4.z, o);
+                        s[r4 * 4 + 3] = fmaf(g, s[r4 * 4 + 3], kv4.w * delta);
+                        o = fmaf(s[r4 * 4 + 3], qv4.w, o);
+                    }
+                    const float o0 = __shfl_sync(0xffffffffu, o, lc + 0);
+                    const float o1 = __shfl_sync(0xffffffffu, o, lc + 8);
+                    const float o2 = __shfl_sync(0xffffffffu, o, lc + 16);
+                    const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
+                    if (rg == 0 && tt >= t_out_begin)
+                        y[(size_t) tt * value_dim + head * S + col] = (o0 + o1 + o2 + o3) * inv_sqrt_s;
+                } else {
+#pragma unroll
+                    for (int r4 = 0; r4 < RPG / 4; ++r4) {
+                        const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
+                        s[r4 * 4 + 0] = fmaf(g, s[r4 * 4 + 0], kv4.x * delta);
+                        s[r4 * 4 + 1] = fmaf(g, s[r4 * 4 + 1], kv4.y * delta);
+                        s[r4 * 4 + 2] = fmaf(g, s[r4 * 4 + 2], kv4.z * delta);
+                        s[r4 * 4 + 3] = fmaf(g, s[r4 * 4 + 3], kv4.w * delta);
+                    }
+                }
+            }
+            if constexpr (WARPS > 1) __syncthreads();
+            else __syncwarp();
+            cur = nxt;
+        }
+    }
+    if constexpr (!RO_STATE) {
+        if (n_keep != nullptr && n > 0) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) gdn_state_store<StateT>(&base[r * row_stride], s[r]);
+        }
+    }
+    pdl_trigger();
+}
+
+// 128-thread (4-warp, 0 dead warps) PDL-aware output norm: 0-ULP bit-exact match to gdn_out_norm_kernel.
+template<bool Q>
+__global__ void __launch_bounds__(S) gdn_out_norm_pdl_128_kernel(
+    const float* z_, const float* gamma_, float eps, float* y_, int h_v, int T,
+    const int32_t* n_keep_, int t_out_begin, GdnQ81* xq_) {
+    __shared__ float wsum[4];
+    const int head = (int) blockIdx.x;
+    const int t = (int) blockIdx.y + t_out_begin;
+    const int col = (int) threadIdx.x;
+    const float gval = gamma_[col];
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT z = z_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    const int32_t* STRATA_PDL_RESTRICT n_keep = n_keep_;
+    GdnQ81* STRATA_PDL_RESTRICT xq = xq_;
+    const int n = n_keep ? *n_keep : T;
+    if (t >= n) { pdl_trigger(); return; }
+    const int value_dim = S * h_v;
+    const float oc = y[(size_t) t * value_dim + head * S + col];
+    float sq_part = oc * oc;
+#pragma unroll
+    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+    if ((col & 31) == 0) wsum[col >> 5] = sq_part;
+    __syncthreads();
+    pdl_trigger();
+    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    const float scale = rsqrtf(ss / (float) S + eps);
+    const float zz = z[(size_t) t * value_dim + head * S + col];
+    const float yv = oc * scale * gval * (1.0f / (1.0f + __expf(-zz)));
+    y[(size_t) t * value_dim + head * S + col] = yv;
+    if constexpr (Q) {
+        gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+    }
+}
+
+static bool gdn_sm80_binary_ok() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> ready[64]{};
+    int v = ready[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        cudaFuncAttributes fa0{}, fa1{};
+        const bool ok =
+            cudaFuncGetAttributes(&fa0, gdn_step_w64_pipe_kernel<float, 1, 4, true, true>) == cudaSuccess &&
+            fa0.binaryVersion >= 80 && fa0.ptxVersion >= 80 &&
+            cudaFuncGetAttributes(&fa1, gdn_step_split8_kernel<float, true, true>) == cudaSuccess &&
+            fa1.binaryVersion >= 80 && fa1.ptxVersion >= 80;
+        if (!ok) (void) cudaGetLastError();
+        v = ok ? 1 : -1;
+        ready[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+}
+
+static int gdn_w64_pipe_mode_for_device() {
+    static const int env_mode = [] {
+        const char* v = std::getenv("STRATA_GDN_W64_PIPE");
+        if (v == nullptr || v[0] == '\0') return -1;
+        if (v[0] == '0') return 0;
+        const int m = std::atoi(v);
+        return (m == 1 || m == 2 || m == 4 || m == 8) ? m : 1;
+    }();
+    if (env_mode == 0 || !gdn_sm80_binary_ok()) return 0;
+    if (env_mode > 0) return env_mode;
+    return strata::qwen_defaults_026() ? 0 : 1;
+}
+
+static int gdn_bv8_min_t_for_device() {
+    static const int env_mode = [] {
+        const char* v = std::getenv("STRATA_GDN_BV8");
+        if (v == nullptr || v[0] == '\0') return -1;
+        if (v[0] == '0') return 0;
+        const int n = std::atoi(v);
+        return n > 1 ? n : 2;
+    }();
+    if (env_mode == 0 || !gdn_sm80_binary_ok()) return 0;
+    if (env_mode > 0) return env_mode;
+    return strata::qwen_defaults_026() ? 0 : 2;
+}
+#endif
+
 __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
                                             const float* __restrict__ offsets, const int32_t* __restrict__ tokens,
                                             int64_t n, int code_bits, int code_bias, int group_elems,
@@ -2217,6 +2571,69 @@ void gdn_step_norm_multi_t(float* state, const float* h, int conv_channels, cons
                            const int32_t* n_keep, void* stream, int t_out_begin, GdnQ81* xq, float* corr_out) {
     static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
     cudaStream_t cs = (cudaStream_t) stream;
+#if !defined(__HIPCC__)
+    if (corr_out == nullptr && (((uintptr_t) h & 15u) == 0) && ((conv_channels & 3) == 0)) {
+        // SLENDER_GDN_W64_PIPE / STRATA_GDN_W64_PIPE: 0-ULP bit-exact double-buffered cp.async.cg GDN recurrence
+        // + 128-thread PDL output norm (unlocked for 8-row+ verify windows on sm_80+ CUDA; =8 applies to T>=2).
+        const int w64_pipe_mode = gdn_w64_pipe_mode_for_device();
+        const int pipe_min_t = (w64_pipe_mode == 8) ? 2 : 8;
+        if (w64_pipe_mode > 0 && n_tok >= pipe_min_t && n_tok <= kVerifyMaxT) {
+            const bool want_out = (t_out_begin < n_tok);
+            const bool ro_state = (n_keep == nullptr);
+            auto launch_pipe = [&](auto warps_tag) {
+                constexpr int W = decltype(warps_tag)::value;
+                const dim3 gridw((unsigned) h_v, S / (GS_COLS8 * W));
+                const dim3 blockw(W * 32);
+                StateT* st_ptr = reinterpret_cast<StateT*>(state);
+                if (want_out && ro_state)
+                    launch_pdl(gdn_step_w64_pipe_kernel<StateT, W, 4, true, true>, gridw, blockw, 0, cs,
+                               st_ptr, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, nullptr, t_out_begin);
+                else if (want_out && !ro_state)
+                    launch_pdl(gdn_step_w64_pipe_kernel<StateT, W, 4, true, false>, gridw, blockw, 0, cs,
+                               st_ptr, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+                else if (!want_out && ro_state)
+                    return;   // no outputs and read-only state: no-op
+                else
+                    launch_pdl(gdn_step_w64_pipe_kernel<StateT, W, 4, false, false>, gridw, blockw, 0, cs,
+                               st_ptr, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+            };
+            if (w64_pipe_mode == 2) launch_pipe(std::integral_constant<int, 2>{});
+            else if (w64_pipe_mode == 4) launch_pipe(std::integral_constant<int, 4>{});
+            else launch_pipe(std::integral_constant<int, 1>{});
+            if (want_out) {
+                const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
+                if (xq) launch_pdl(gdn_out_norm_pdl_128_kernel<true>, ng, dim3(S), 0, cs,
+                                   z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
+                else launch_pdl(gdn_out_norm_pdl_128_kernel<false>, ng, dim3(S), 0, cs,
+                                z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
+            }
+            check("gdn_step_norm_multi (w64_pipe)");
+            return;
+        }
+        // SLENDER_GDN_BV8 / STRATA_GDN_BV8: 0-barrier 512-CTA 1-warp BV=8 GDN recurrence + 128-thread PDL norm
+        // (default ON for T=2..15 on sm_80+ CUDA; 0-ULP bitwise identical to gdn_step_norm_multi_kernel).
+        const int bv8_min_t = gdn_bv8_min_t_for_device();
+        const int bv8_max_t = (bv8_min_t < 16) ? 15 : kVerifyMaxT;
+        if (bv8_min_t > 0 && t_out_begin < n_tok && n_tok <= bv8_max_t && (n_tok - t_out_begin >= bv8_min_t)) {
+            const dim3 grid8((unsigned) h_v, S / GS_COLS8);
+            StateT* st_ptr = reinterpret_cast<StateT*>(state);
+            if (n_keep == nullptr) {
+                launch_pdl(gdn_step_split8_kernel<StateT, true, true>, grid8, dim3(32), 0, cs,
+                           st_ptr, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, nullptr, t_out_begin);
+            } else {
+                launch_pdl(gdn_step_split8_kernel<StateT, true, false>, grid8, dim3(32), 0, cs,
+                           st_ptr, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+            }
+            const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
+            if (xq) launch_pdl(gdn_out_norm_pdl_128_kernel<true>, ng, dim3(S), 0, cs,
+                               z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
+            else launch_pdl(gdn_out_norm_pdl_128_kernel<false>, ng, dim3(S), 0, cs,
+                            z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
+            check("gdn_step_norm_multi (bv8)");
+            return;
+        }
+    }
+#endif
     // S26: the split runs where it is faster (gfx1151 harness, h_v 48: the commit 8-19% per call; a window of 2+ rows
     // 3-13%; one row: no gain, the old kernel stays) - bitwise equal in every case
     if (split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) {

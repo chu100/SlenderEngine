@@ -615,7 +615,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
-    target_sources(strata_kernels PRIVATE src/kernels/cuda/vhead_bitplane.cu)
+    target_sources(strata_kernels PRIVATE
+      src/kernels/cuda/vhead_bitplane.cu
+      src/kernels/cuda/dense_i8_tc.cu)
   endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE

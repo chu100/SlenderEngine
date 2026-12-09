@@ -54,6 +54,7 @@
 #include "strata/kernels/kv_nvfp4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_dense_gemv.hpp"
 #endif
@@ -2943,10 +2944,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
-                // Queue 11B (Item D6-b): fuse Q8_0 attn_qkv + attn_gate (z) into one persistent launch reading shared
-                // xq_ once into smem (zero native_q8_1_interleave launch, zero side2_ event overhead, 0-ULP exact).
+                // Queue 11B (Item D6-b) & Wave E2 Batch 2C (dense_i8_tc):
+                // On sm_80+ CUDA at T >= min_t (default 3), dispatch Q8_0 GDN attn_qkv + attn_gate (z) to a single
+                // fused double-buffered cp.async.cg INT8 TC launch (or individual INT8 TC launches when FUSE=0).
+                const bool dense_tc_qkv_z =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    !br && !prof_on_ &&
+                    wqkv->native_type == 8 && wg->native_type == 8 &&
+                    !strata::kernels::native_q8_0_packed_enabled() &&
+                    std::getenv("STRATA_Q8_SM60") == nullptr &&
+                    strata::kernels::dense_i8_tc_decode_enabled() &&
+                    n >= strata::kernels::dense_i8_tc_min_t() && n <= 64;
+#else
+                    false;
+#endif
+                const bool dense_tc_fuse_qkv_z = dense_tc_qkv_z && strata::kernels::dense_i8_tc_fuse_enabled() &&
+                                                 ((int) N % 256) == 0;
                 const bool fuse_qkv_z =
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    !dense_tc_qkv_z &&
                     fuse_gdn_qkv_z_on() && !br && !prof_on_ &&
                     wqkv->native_type == 8 && wg->native_type == 8 &&
                     !strata::kernels::native_q8_0_packed_enabled() &&
@@ -2961,10 +2977,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                     false;
 #endif
-                const bool gdn_side_proj = side_proj && !fuse_qkv_z;
+                const bool gdn_side_proj = side_proj && !fuse_qkv_z && !dense_tc_fuse_qkv_z;
                 // When not profiling and not using side streams or fused Q8_0 qkv+z, run attn_gate (z) right after
                 // attn_qkv while xq_/xil_ is still hot in L2, and let conv(+ab) feed gdn_step_norm_multi hot in L2.
-                const bool z_early = !fuse_qkv_z && !gdn_side_proj && !br && !prof_on_;
+                const bool z_early = !fuse_qkv_z && !dense_tc_fuse_qkv_z && !gdn_side_proj && !br && !prof_on_;
                 if (gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
@@ -2993,7 +3009,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !gdn_sidem;   // the side mixer computes the gates on its branch
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) gdn_sidem, (long) gdn_side_proj, (long) br);
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld qkv+z fused=%ld batch_rows=%ld", (long) fuse_ab, (long) fuse_qkv_z, (long) batch_rec_);
-                if (fuse_qkv_z) {
+                if (dense_tc_fuse_qkv_z) {
+                    const strata::kernels::DenseQ8Seg segs[2] = {
+                        {wqkv->native_data, qkv + (size_t) tb * C, (int) C},
+                        {wg->native_data, z_ + (size_t) tb * ZV, (int) ZV},
+                    };
+                    if (!strata::kernels::dense_i8_tc_q8_multi(segs, 2, xq_, (int) N, n, cs)) {
+                        mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                        mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                    }
+                } else if (fuse_qkv_z) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                     if (!strata::kernels::hip_dense_gemv_q8_0_dual(wqkv->native_data, wg->native_data, xq_,
                                                                    qkv + (size_t) tb * C, z_ + (size_t) tb * ZV,
@@ -3070,7 +3095,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                              n, cs);
                 stamp(l, 4, grp);
-                if (!gdn_side_proj && !fuse_qkv_z && !z_early) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj && !fuse_qkv_z && !dense_tc_fuse_qkv_z && !z_early) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 stamp(l, 5, grp);
                 if (gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the gate projection's branch could not join";
@@ -3378,12 +3403,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // split with norm and RoPE, the rotation
                 const bool q_il = side_proj && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
+                bool q_proj_done = false;
                 auto q_chain = [&](cudaStream_t ns) -> bool {
-                    if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
-                    else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
-                                                                   qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
-                    else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
-                                     (int) (NH * 2 * HD), n, ns);
+                    if (!q_proj_done) {
+                        if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                        else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
+                                                                       qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
+                        else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                         (int) (NH * 2 * HD), n, ns);
+                    }
 #if defined(STRATA_HAVE_LORA)
                     if (ll && ll->attn_q && lora_h_)
                         strata::kernels::lora_add_f32(xm, *ll->attn_q, qfull_ + tb * NH * 2 * HD, n,
@@ -3439,12 +3467,39 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                bool kv_fused = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (!prof_on_ && wk->native_type == 8 && wv->native_type == 8 &&
+                    !strata::kernels::native_q8_0_packed_enabled() &&
+                    std::getenv("STRATA_Q8_SM60") == nullptr &&
+                    strata::kernels::dense_i8_tc_decode_enabled() &&
+                    strata::kernels::dense_i8_tc_fuse_enabled() &&
+                    n >= strata::kernels::dense_i8_tc_min_t() && n <= 64 && ((int) N % 256) == 0) {
+                    if (!side_proj && !qbr && wq->native_type == 8) {
+                        const strata::kernels::DenseQ8Seg segs[3] = {
+                            {wq->native_data, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD)},
+                            {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                            {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                        };
+                        if (strata::kernels::dense_i8_tc_q8_multi(segs, 3, xq_, (int) N, n, cs)) {
+                            kv_fused = true;
+                            q_proj_done = true;
+                        }
+                    } else {
+                        const strata::kernels::DenseQ8Seg segs[2] = {
+                            {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                            {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                        };
+                        kv_fused = strata::kernels::dense_i8_tc_q8_multi(segs, 2, xq_, (int) N, n, cs);
+                    }
+                }
+#endif
+                if (!kv_fused) mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
 #if defined(STRATA_HAVE_LORA)
                 if (ll && ll->attn_k && lora_h_)
                     strata::kernels::lora_add_f32(xm, *ll->attn_k, kcur_ + tb * NKV * HD, n, lora_h_, (int) N, (int) (NKV * HD), cs);
 #endif
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                if (!kv_fused) mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
 #if defined(STRATA_HAVE_LORA)
                 if (ll && ll->attn_v && lora_h_)
                     strata::kernels::lora_add_f32(xm, *ll->attn_v, vcur_ + tb * NKV * HD, n, lora_h_, (int) N, (int) (NKV * HD), cs);
