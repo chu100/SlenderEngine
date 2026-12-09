@@ -445,15 +445,79 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         g_layout = L;
         return true;
     }
-#if !defined(STRATA_NATIVE_EXPERTS)
-    err = "this pack has native (IQ) experts but the engine was built without STRATA_NATIVE_EXPERTS";
-    return false;
-#else
     L.native = true;
     L.fmt.resize((size_t) n_layers);
     L.offset.assign((size_t) n_layers, ~0ull);
     L.bytes.assign((size_t) n_layers, 0);
     L.max_blob = 0;
+
+    auto parse_type_id = [](const std::string& s, int& out) -> bool {
+        if (s.empty()) return false;
+        const int exl3 = strata::kernels::exl3_parse_type_name(s);
+        if (exl3 >= 0) {
+            out = exl3;
+            return true;
+        }
+        long long v = 0;
+        for (char ch : s) {
+            if (ch < '0' || ch > '9') return false;
+            v = v * 10 + (ch - '0');
+            if (v > 1000000) return false;
+        }
+        out = (int) v;
+        return true;
+    };
+    auto parse_gu_tok = [&](const std::string& tok, int& gate_t, int& up_t) -> bool {
+        const size_t comma = tok.find(',');
+        if (comma == std::string::npos) {
+            if (!parse_type_id(tok, gate_t)) return false;
+            up_t = gate_t;
+            return true;
+        }
+        if (tok.find(',', comma + 1) != std::string::npos) return false;
+        return parse_type_id(tok.substr(0, comma), gate_t) && parse_type_id(tok.substr(comma + 1), up_t);
+    };
+    auto fill_expert_fmt = [&](int gt, int ut, int dt, NativeFmt& f) -> bool {
+        const bool eg = strata::kernels::is_exl3_type(gt);
+        const bool eu = strata::kernels::is_exl3_type(ut);
+        const bool ed = strata::kernels::is_exl3_type(dt);
+        if (eg || eu || ed) {
+            if (!(eg && eu && ed)) {
+                err = "native_experts.txt: EXL3 expert cannot mix EXL3 and non-EXL3 projections";
+                return false;
+            }
+            const int bg = strata::kernels::exl3_bpw_x2(gt);
+            const int bu = strata::kernels::exl3_bpw_x2(ut);
+            const int bd = strata::kernels::exl3_bpw_x2(dt);
+            const size_t total = strata::kernels::exl3_expert_blob_bytes(n_embd, n_ff, bg, bu, bd);
+            if (total == 0) {
+                err = "native_experts.txt: invalid EXL3 expert geometry (" + std::to_string(n_embd) + "x" +
+                      std::to_string(n_ff) + ")";
+                return false;
+            }
+            const strata::kernels::Exl3BlobOffsets lay =
+                strata::kernels::exl3_expert_blob_offsets(n_embd, n_ff, bg, bu, bd);
+            f = NativeFmt{};
+            f.gu_type = gt;
+            f.up_type = ut;
+            f.d_type = dt;
+            f.n_embd = n_embd;
+            f.n_ff = n_ff;
+            f.up_off = lay.up_off;
+            f.down_off = lay.down_off;
+            f.bytes = lay.total_bytes;
+            L.has_exl3 = true;
+            return true;
+        }
+#if !defined(STRATA_NATIVE_EXPERTS)
+        err = "this pack has native (IQ) experts but the engine was built without STRATA_NATIVE_EXPERTS";
+        return false;
+#else
+        return native_fmt(gt, ut, dt, n_embd, n_ff, f, err);
+#endif
+    };
+
+    bool v8_any_multi_tier = false;
     std::string line;
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') {
@@ -478,38 +542,18 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             }
             continue;
         }
-        auto parse_gu_tok = [](const std::string& tok, int& gate_t, int& up_t) -> bool {
-            auto parse_nonneg = [](const std::string& s, int& out) -> bool {
-                if (s.empty()) return false;
-                long long v = 0;
-                for (char ch : s) {
-                    if (ch < '0' || ch > '9') return false;
-                    v = v * 10 + (ch - '0');
-                    if (v > 1000000) return false;
-                }
-                out = (int) v;
-                return true;
-            };
-            const size_t comma = tok.find(',');
-            if (comma == std::string::npos) {
-                if (!parse_nonneg(tok, gate_t)) return false;
-                up_t = gate_t;
-                return true;
-            }
-            if (tok.find(',', comma + 1) != std::string::npos) return false;
-            return parse_nonneg(tok.substr(0, comma), gate_t) && parse_nonneg(tok.substr(comma + 1), up_t);
-        };
         std::istringstream ss(line);
-        long long l = -1, dt = -1;
-        std::string gt_tok;
-        int gt = -1, ut = -1;
+        long long l = -1;
+        std::string gt_tok, dt_tok;
+        int gt = -1, ut = -1, dt = -1;
         unsigned long long off = 0, blob = 0, go = 0, uo = 0, dox = 0;
-        if (!(ss >> l >> gt_tok >> dt >> off >> blob) || !parse_gu_tok(gt_tok, gt, ut) || l < 0 || l >= n_layers) {
+        if (!(ss >> l >> gt_tok >> dt_tok >> off >> blob) || !parse_gu_tok(gt_tok, gt, ut) ||
+            !parse_type_id(dt_tok, dt) || l < 0 || l >= n_layers) {
             err = "native_experts.txt: a malformed line: " + line;
             return false;
         }
         NativeFmt f;
-        if (!native_fmt(gt, ut, (int) dt, n_embd, n_ff, f, err)) return false;
+        if (!fill_expert_fmt(gt, ut, dt, f)) return false;
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);
@@ -523,17 +567,17 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             L.tier_fmt[(size_t) l][0] = f;
             uint64_t max_b = blob;
             for (int ti = 1; ti < expect_tiers; ++ti) {
-                std::string tgt_tok;
-                int tgt = -1, tut = -1;
-                long long tdt = -1;
+                std::string tgt_tok, tdt_tok;
+                int tgt = -1, tut = -1, tdt = -1;
                 unsigned long long tblob = 0;
-                if (!(ss >> tgt_tok >> tdt >> tblob) || !parse_gu_tok(tgt_tok, tgt, tut)) {
+                if (!(ss >> tgt_tok >> tdt_tok >> tblob) || !parse_gu_tok(tgt_tok, tgt, tut) ||
+                    !parse_type_id(tdt_tok, tdt)) {
                     err = "native_experts.txt v" + std::to_string(L.version) + ": missing tier " + std::to_string(ti) +
                           " format columns: " + line;
                     return false;
                 }
                 NativeFmt tf;
-                if (!native_fmt(tgt, tut, (int) tdt, n_embd, n_ff, tf, err)) return false;
+                if (!fill_expert_fmt(tgt, tut, tdt, tf)) return false;
                 if (tf.bytes != tblob) {
                     err = "native_experts.txt v" + std::to_string(L.version) + ": layer " + std::to_string(l) +
                           " tier " + std::to_string(ti) + " blob is " + std::to_string(tblob) +
@@ -546,6 +590,47 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             L.cold_fmt[(size_t) l] = L.tier_fmt[(size_t) l][(size_t) (expect_tiers - 1)];
             L.layer_tiers[(size_t) l] = (uint8_t) expect_tiers;
             L.mixed_experts = true;
+            L.fmt[(size_t) l] = f;
+            L.offset[(size_t) l] = off;
+            L.bytes[(size_t) l] = max_b;
+            if (max_b > L.max_blob) L.max_blob = max_b;
+            continue;
+        }
+        if (L.version == 8) {
+            if (L.cold_fmt.empty()) L.cold_fmt.resize((size_t) n_layers);
+            if (L.tier_fmt.empty()) L.tier_fmt.resize((size_t) n_layers);
+            if (L.layer_tiers.empty()) L.layer_tiers.assign((size_t) n_layers, 0);
+            L.tier_fmt[(size_t) l][0] = f;
+            uint64_t max_b = blob;
+            int nt = 1;
+            std::string tgt_tok;
+            while (ss >> tgt_tok) {
+                if (nt >= kMaxExpertTiers) {
+                    err = "native_experts.txt v8: layer " + std::to_string(l) + " exceeds kMaxExpertTiers (" +
+                          std::to_string(kMaxExpertTiers) + "): " + line;
+                    return false;
+                }
+                std::string tdt_tok;
+                int tgt = -1, tut = -1, tdt = -1;
+                unsigned long long tblob = 0;
+                if (!(ss >> tdt_tok >> tblob) || !parse_gu_tok(tgt_tok, tgt, tut) || !parse_type_id(tdt_tok, tdt)) {
+                    err = "native_experts.txt v8: malformed tier " + std::to_string(nt) + " columns: " + line;
+                    return false;
+                }
+                NativeFmt tf;
+                if (!fill_expert_fmt(tgt, tut, tdt, tf)) return false;
+                if (tf.bytes != tblob) {
+                    err = "native_experts.txt v8: layer " + std::to_string(l) + " tier " + std::to_string(nt) +
+                          " blob is " + std::to_string(tblob) + " B but its formats make " + std::to_string(tf.bytes);
+                    return false;
+                }
+                L.tier_fmt[(size_t) l][(size_t) nt] = tf;
+                if (tblob > max_b) max_b = tblob;
+                ++nt;
+            }
+            if (nt > 1) v8_any_multi_tier = true;
+            L.cold_fmt[(size_t) l] = L.tier_fmt[(size_t) l][(size_t) (nt - 1)];
+            L.layer_tiers[(size_t) l] = (uint8_t) nt;
             L.fmt[(size_t) l] = f;
             L.offset[(size_t) l] = off;
             L.bytes[(size_t) l] = max_b;
@@ -588,6 +673,81 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         L.offset[(size_t) l] = off;
         L.bytes[(size_t) l] = blob;
         if (blob > L.max_blob) L.max_blob = blob;
+    }
+    if (L.version == 8) {
+        if (L.layer_tiers.size() != (size_t) n_layers || L.tier_fmt.size() != (size_t) n_layers) {
+            err = "native_experts.txt v8: incomplete layer format table";
+            return false;
+        }
+        for (int64_t l = 0; l < n_layers; ++l) {
+            if (L.layer_tiers[(size_t) l] < 1) {
+                err = "native_experts.txt v8: layer " + std::to_string(l) + " is missing";
+                return false;
+            }
+        }
+        if (v8_any_multi_tier) {
+            L.mixed_experts = true;
+            const std::string qpath = pack_dir + "/expert_quants.bin";
+            std::ifstream qf(qpath, std::ios::binary);
+            if (!qf) {
+                err = "native_experts.txt v8 declares mixed per-expert quant, but " + qpath + " is missing";
+                return false;
+            }
+            const size_t total_exps = (size_t) n_layers * (size_t) L.n_expert;
+            L.expert_class.resize(total_exps);
+            qf.read(reinterpret_cast<char*>(L.expert_class.data()), (std::streamsize) total_exps);
+            if ((size_t) qf.gcount() != total_exps) {
+                err = qpath + ": truncated (expected " + std::to_string(total_exps) + " bytes)";
+                return false;
+            }
+            L.expert_off.resize(total_exps);
+            L.layer_bytes_total.assign((size_t) n_layers, 0);
+            uint64_t at = 0;
+            for (int64_t l = 0; l < n_layers; ++l) {
+                if (L.offset[(size_t) l] != at) {
+                    err = "native_experts.txt v8: layer " + std::to_string(l) + " offset mismatch (expected " +
+                          std::to_string(at) + ", got " + std::to_string(L.offset[(size_t) l]) + ")";
+                    return false;
+                }
+                const uint64_t lstart = at;
+                const uint8_t nt = L.layer_tiers[(size_t) l];
+                for (int64_t e = 0; e < L.n_expert; ++e) {
+                    const size_t idx = (size_t) l * (size_t) L.n_expert + (size_t) e;
+                    const uint8_t cls = L.expert_class[idx];
+                    if (cls >= nt) {
+                        err = qpath + ": invalid class " + std::to_string(cls) + " at (" + std::to_string(l) + "," +
+                              std::to_string(e) + ")";
+                        return false;
+                    }
+                    L.expert_off[idx] = at;
+                    at += (uint64_t) L.tier_fmt[(size_t) l][(size_t) cls].bytes;
+                }
+                L.layer_bytes_total[(size_t) l] = at - lstart;
+                L.fmt[(size_t) l].layer = (int) l;
+                L.cold_fmt[(size_t) l].layer = (int) l;
+                for (uint8_t ti = 0; ti < nt; ++ti) L.tier_fmt[(size_t) l][ti].layer = (int) l;
+            }
+            L.total = at;
+            hadamard_set({});
+            g_layout = L;
+            return true;
+        }
+        // v8 uniform-per-layer (each layer has 1 tier; different layers may still differ in bpw)
+        uint64_t at = 0;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            if (L.offset[(size_t) l] != at) {
+                err = "native_experts.txt v8: layer " + std::to_string(l) + " is missing or not contiguous";
+                return false;
+            }
+            at += L.bytes[(size_t) l] * (uint64_t) L.n_expert;
+            L.fmt[(size_t) l].layer = (int) l;
+            L.cold_fmt[(size_t) l].layer = (int) l;
+            L.tier_fmt[(size_t) l][0].layer = (int) l;
+        }
+        L.total = at;
+        hadamard_set({});
+        g_layout = L;
+        return true;
     }
     if (L.version == 6 || L.version == 7) {
         const uint8_t expect_tiers = (L.version == 7) ? 3u : 2u;
@@ -700,7 +860,6 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     }
     g_layout = L;
     return true;
-#endif
 }
 
 }  // namespace strata::kernels::cpu

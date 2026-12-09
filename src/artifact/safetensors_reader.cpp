@@ -41,6 +41,8 @@ StDtype dtype_of(const std::string& s) {
     if (s == "F8_E5M2" || s == "FLOAT8_E5M2") return StDtype::F8_E5M2;
     if (s == "I8") return StDtype::I8;
     if (s == "U8") return StDtype::U8;
+    if (s == "I16") return StDtype::I16;
+    if (s == "U16") return StDtype::U16;
     if (s == "I32") return StDtype::I32;
     if (s == "U32") return StDtype::U32;
     if (s == "I64") return StDtype::I64;
@@ -59,6 +61,8 @@ const char* st_dtype_name(StDtype d) {
     case StDtype::F8_E5M2: return "F8_E5M2";
     case StDtype::I8: return "I8";
     case StDtype::U8: return "U8";
+    case StDtype::I16: return "I16";
+    case StDtype::U16: return "U16";
     case StDtype::I32: return "I32";
     case StDtype::U32: return "U32";
     case StDtype::I64: return "I64";
@@ -75,6 +79,8 @@ int64_t StTensor::itemsize() const {
         return 4;
     case StDtype::F16:
     case StDtype::BF16:
+    case StDtype::I16:
+    case StDtype::U16:
         return 2;
     case StDtype::F8_E4M3:
     case StDtype::F8_E5M2:
@@ -214,7 +220,7 @@ void SafetensorsFile::parse(const uint8_t* header, size_t n) {
                 throw std::runtime_error(key + ": a shape entry that is not a whole count");
             t.shape.push_back((int64_t) d.number);
         }
-        if (t.shape.empty()) throw std::runtime_error(key + ": an empty shape (a scalar is not a tensor here)");
+        // 0-D scalar tensors (empty shape, e.g. EXL3 `*.mul1` / `*.mcg` I32 markers) have elements() == 1 and nbytes() == itemsize().
         const double b = off->array[0].number, e = off->array[1].number;
         if (b < 0 || e < b) throw std::runtime_error(key + ": data_offsets [" + std::to_string(b) + ", " +
                                                      std::to_string(e) + "]");

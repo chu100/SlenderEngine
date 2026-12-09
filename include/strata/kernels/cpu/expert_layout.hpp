@@ -8,6 +8,7 @@
 
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/exl3_common.hpp"
 
 #include <array>
 #include <cstdint>
@@ -16,8 +17,8 @@
 
 namespace strata::kernels::cpu {
 
-/// Maximum per-expert quantization tiers within a single layer (v6 = 2 tiers: hot + cold; v7 = 3 tiers: hot + warm + cold).
-inline constexpr int kMaxExpertTiers = 3;
+/// Maximum per-expert quantization tiers within a single layer (v6 = 2 tiers, v7 = 3 tiers, v8 = up to 4 tiers).
+inline constexpr int kMaxExpertTiers = 4;
 
 struct ExpertLayout {
     bool native = false;
@@ -45,6 +46,19 @@ struct ExpertLayout {
     std::vector<uint8_t> expert_class;                                      ///< [n_layers * n_expert]: tier ID in [0, layer_tiers[l])
     std::vector<uint64_t> expert_off;                                       ///< [n_layers * n_expert]: exact byte offset in experts.bin
     std::vector<uint64_t> layer_bytes_total;                                ///< per layer: exact total bytes across all n_expert blobs
+
+    /// v8: true when any layer/tier uses native EXL3 trellis experts (self-contained Exl3ExpertHeader + suh/svh + trellises).
+    bool has_exl3 = false;
+
+    bool is_exl3() const noexcept { return has_exl3; }
+    bool is_exl3_layer(int64_t layer) const noexcept {
+        if (!native || layer < 0 || (size_t) layer >= fmt.size()) return false;
+        return strata::kernels::is_exl3_type(fmt[(size_t) layer].gu_type);
+    }
+    bool is_exl3_expert(int64_t layer, int64_t expert) const noexcept {
+        if (!native || layer < 0 || (size_t) layer >= fmt.size()) return false;
+        return strata::kernels::is_exl3_type(expert_fmt(layer, expert).gu_type);
+    }
 
     int num_tiers(int64_t layer) const {
         if (!mixed_experts || layer < 0 || (size_t) layer >= layer_tiers.size()) return 1;
@@ -149,6 +163,8 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 /// so an engine that cannot rotate the activations refuses the pack instead of running it wrong.
 /// v6 = per-expert mixed quant (2-tier: hot + cold formats per layer in `experts.bin`, `expert_quants.bin` tier IDs).
 /// v7 = per-expert 3-tier mixed quant (hot + warm + cold formats per layer in `experts.bin`, `expert_quants.bin` tier IDs 0/1/2).
-inline constexpr int kExpertLayoutVersion = 7;
+/// v8 = EXL3 trellis experts & general variable-tier per-layer packs (1..kMaxExpertTiers tiers per layer; `expert_quants.bin`
+///      present iff any layer has >1 tier; supports numeric type IDs 238..248 or `EXL3_*` names).
+inline constexpr int kExpertLayoutVersion = 8;
 
 }  // namespace strata::kernels::cpu

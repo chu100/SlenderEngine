@@ -27,7 +27,7 @@ namespace strata {
 
 /// The dtypes a safetensors header can name.  `F8_E4M3` is a bare code byte, `U8` raw unsigned bytes (an NVFP4
 /// checkpoint stores its E2M1 codes as U8 pairs).
-enum class StDtype : uint8_t { Unknown = 0, F32, F16, BF16, F8_E4M3, F8_E5M2, I8, U8, I32, U32, I64, U64 };
+enum class StDtype : uint8_t { Unknown = 0, F32, F16, BF16, F8_E4M3, F8_E5M2, I8, U8, I16, U16, I32, U32, I64, U64 };
 
 const char* st_dtype_name(StDtype d);
 
@@ -39,8 +39,10 @@ struct StTensor {
     uint64_t begin = 0;           ///< byte offset of the payload from the file's start
     uint64_t bytes = 0;           ///< payload length
 
-    /// The contiguous dimension (torch's last): a projection's n_in.
-    int64_t ne0() const { return shape.empty() ? 0 : shape.back(); }
+    /// The contiguous dimension (torch's last): a projection's n_in (1 for a 0-D scalar).
+    int64_t ne0() const { return shape.empty() ? 1 : shape.back(); }
+    /// True when the tensor is a 0-D scalar (empty shape, e.g. EXL3 `*.mul1` / `*.mcg` markers).
+    bool is_scalar() const { return shape.empty(); }
     /// The number of ne0-wide rows the payload holds (all outer dimensions multiplied).
     int64_t rows() const {
         int64_t r = 1;
@@ -52,6 +54,7 @@ struct StTensor {
         for (int64_t d : shape) n *= d;
         return n;
     }
+    int64_t nbytes() const { return elements() * itemsize(); }
     int64_t itemsize() const;
 };
 
