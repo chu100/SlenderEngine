@@ -1998,7 +1998,7 @@ static int df2_q4_auto(int rows) {
 #ifndef DF2_Q4_AUTO
 #define DF2_Q4_AUTO(rows) df2_q4_auto(rows)
 #endif
-void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
+void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc) {
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
     Df2Segs segs;
     int rows = 0;
@@ -2018,7 +2018,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             const char* e = std::getenv("STRATA_DF2_GEMM_TC");
             return !(e != nullptr && e[0] == '0');
         }();
-        if (batch_tc_env && df2_device_tc() && (rows & 15) == 0) {
+        if (batch_tc_env && g_gemm_variant == 0 && df2_device_tc() && (rows & 15) == 0) {
             const dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 63) / 64));
             if (mats[0].q4) {
                 gemm_batch_tc_kernel<true><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
@@ -2038,7 +2038,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
                 sub[i] = mats[i];
                 sub[i].y = mats[i].y + (size_t) c0 * (size_t) mats[i].n_out;
             }
-            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream);
+            df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream, prefer_tc);
         }
         return;
     }
@@ -2048,7 +2048,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         if (e == nullptr || e[0] == '\0') return -1;   // default: ON for sm_80+ when ncols >= 2 && rows >= 1024
         return e[0] == '0' ? 0 : 1;
     }();
-    if (tc_gemm_env != 0 && g_gemm_variant == 0 && df2_device_tc() && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
+    if (tc_gemm_env != 0 && g_gemm_variant == 0 && df2_device_tc() && (rows & 15) == 0 && (prefer_tc || (ncols >= 2 && rows >= 1024))) {
         if (mats[0].q4) {
             gemm_tc_kernel<true><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
             check("gemm4_tc");
@@ -2058,6 +2058,8 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         }
         return;
     }
+#else
+    (void) prefer_tc;
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)

@@ -178,6 +178,8 @@ namespace strata::core { void session_set_skip_single_token_scratch(bool skip); 
 #include <dbghelp.h>
 #include <io.h>
 #include <process.h>
+
+#include "strata/platform/commit.hpp"
 #else
 #include <unistd.h>
 #include <cerrno>
@@ -4871,6 +4873,15 @@ int main(int argc, char** argv) {
                 if (o.prefill_auto_cap > 0) o.prefill_chunk = std::min(o.prefill_chunk, o.prefill_auto_cap);
                 if (strata::platform::host_limits::warn_user_chunk(win_hip, bare_auto, o.prefill_chunk))
                     o.prefill_cap_warn = v;   // printed once the device is known (gfx1151 does not print it)
+            }
+            // #2743: the prompt path launches kernels with one grid row per token of the chunk (the token embedding,
+            // the GDN q/k norm), and a grid's y is at most 65535.  --prefill 65536 read prompts up to 65536 tokens and
+            // stopped the engine at the first longer one ("iq_embed_rows: invalid argument").  auto stays at 32768.
+            constexpr int64_t kMaxChunk = 65280;   // the largest multiple of 256 under that limit
+            if (o.prefill_chunk > kMaxChunk) {
+                std::fprintf(stderr, "slenderengine: --prefill %s: a prompt chunk is at most %lld tokens (one grid row per token, "
+                                     "#2743); using %lld\n", v.c_str(), (long long) kMaxChunk, (long long) kMaxChunk);
+                o.prefill_chunk = kMaxChunk;
             }
         }
         else if (a == "--prefill-pipe") o.prefill_pipe = std::max(0.0, std::atof(next("--prefill-pipe")));
@@ -14878,12 +14889,17 @@ int main(int argc, char** argv) {
             MEMORYSTATUSEX cs{};
             cs.dwLength = sizeof cs;
             if (GlobalMemoryStatusEx(&cs)) {
-                const uint64_t planned = (o.prompt_cache > 0 ? (uint64_t) std::max<int64_t>(o.conversation_cache_mib, 0) << 20 : 0) +
+                const uint64_t planned = (o.prompt_cache > 0 ? (uint64_t) (std::max)(int64_t(o.conversation_cache_mib), int64_t(0)) << 20 : 0) +
                                          (2ull << 30);   // checkpoints and prompt staging
-                const auto cv = strata::platform::host_limits::commit_verdict((uint64_t) cs.ullAvailPageFile,
-                                                                              (uint64_t) cs.ullTotalPageFile, planned, 4ull << 30);
-                std::fprintf(stderr, "slenderengine serve: Windows commit: %.1f GiB left of a %.1f GiB limit (RAM + page file)\n",
+                // #5742: a page file still below its maximum grows when more is committed: that room counts too
+                const uint64_t grow = strata::platform::commit_growth((uint64_t) cs.ullTotalPhys);
+                const auto cv = strata::platform::host_limits::commit_verdict(
+                    strata::platform::commit_available((uint64_t) cs.ullAvailPageFile, grow),
+                    strata::platform::commit_available((uint64_t) cs.ullTotalPageFile, grow), planned, 4ull << 30);
+                std::fprintf(stderr, "slenderengine serve: Windows commit: %.1f GiB left of a %.1f GiB limit (RAM + page file)",
                              (double) cs.ullAvailPageFile / 1073741824.0, (double) cs.ullTotalPageFile / 1073741824.0);
+                if (grow > 0) std::fprintf(stderr, "; the page files may grow by %.1f GiB more", (double) grow / 1073741824.0);
+                std::fputc('\n', stderr);
                 if (cv.warn) std::fprintf(stderr, "slenderengine serve: %s\n", cv.text.c_str());
             }
         }
@@ -19436,6 +19452,7 @@ int main(int argc, char** argv) {
         const int S_mtp_narrow = o.draft_auto ? std::min(S_mtp_wide, std::max(2, o.draft_mtp_spec)) : S_mtp_wide;
         int S_mtp = S_mtp_wide;   // this request's (set when it starts)
         int S_look = S;   // --draft auto: the widest window a prompt-lookup draft may make for this request (the MTP requests keep the MTP's width, as without DFlash2)
+        int df2_serve_win_cap = S;   // lowered at runtime if a DFlash2 verify window graph capture runs out of VRAM
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
@@ -19646,6 +19663,7 @@ int main(int argc, char** argv) {
         const double df2_conf = [&] { const char* e = std::getenv("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf > 0.0 ? o.draft_conf : 0.35); }();
         const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
+        int batch_df2_win_cap = (int) strata::kernels::kVerifyNarrowT;   // lowered at runtime if a batch DFlash2 verify window graph capture runs out of VRAM
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
@@ -19921,6 +19939,7 @@ int main(int argc, char** argv) {
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
+        retry_batch_df2:
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
@@ -19931,8 +19950,8 @@ int main(int argc, char** argv) {
             int A = 0;
             // (--batch-mtp: two rows a slot, up to batch_max_t() <= kVerifyMaxT; DFlash2 slot drafts keep kVerifyNarrowT;
             // plain windows hold up to kVerifyMaxT)
-            const int win_cap = batch_df2 ? (int) strata::kernels::kVerifyNarrowT
-                              : batch_mtp ? std::min(batch_max_t(), (int) strata::kernels::kVerifyMaxT)
+            const int win_cap = batch_df2 ? (std::min)(batch_df2_win_cap, (int) strata::kernels::kVerifyNarrowT)
+                              : batch_mtp ? (std::min)(batch_max_t(), (int) strata::kernels::kVerifyMaxT)
                                           : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
@@ -19986,6 +20005,7 @@ int main(int argc, char** argv) {
                 }
 #endif
             }
+            const size_t saved_next_slot = next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
@@ -20063,6 +20083,15 @@ int main(int argc, char** argv) {
                 ~RestoreFetchAdmit() { target = saved; }
             } restore_fetch_admit{drive.d.fetch_admit, saved_fetch_admit};
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+                if (batch_df2 && !drive.d.failed && S > A && err.find("out of memory") != std::string::npos) {
+                    batch_df2_win_cap = S - 1;
+                    std::fprintf(stderr, "slenderengine batch: not enough VRAM left for an %d-row verify window: batch windows are %d rows at most from here\n",
+                                 S, batch_df2_win_cap);
+                    err.clear();
+                    next_slot = saved_next_slot;
+                    strata::core::progress().busy.store(was_busy);
+                    goto retry_batch_df2;
+                }
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
             }
@@ -21375,8 +21404,8 @@ int main(int argc, char** argv) {
                 }
                 if (!req_df2 && !req_min_p_set && o.draft_mtp_min_p >= 0.0) req_spec_min_p = o.draft_mtp_min_p;
                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
-                S_mtp = req_df2 ? S_mtp_wide : S_mtp_narrow;
-                S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
+                S_mtp = req_df2 ? (std::min)(S_mtp_wide, df2_serve_win_cap) : S_mtp_narrow;
+                S_look = req_df2 ? (std::min)(S, df2_serve_win_cap) : (std::min)(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
@@ -22054,30 +22083,41 @@ int main(int argc, char** argv) {
             if (borrow) {
                 const auto t0 = Clock::now();
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
-                if (donor == nullptr ||
-                    strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
-                                                                       use_mtp ? &mtp.kv_state() : nullptr, err) !=
-                        strata::core::ConversationRestore::restored) {
-                    // validated above and guarded while parking: a failure here is fatal, as for a whole restore
-                    std::printf("ERR restoring a borrowed conversation prefix: %s\n",
-                                err.empty() ? "gone" : err.c_str());
-                    return 1;
+                // #7648: the donor can be dropped between the check above and this line - the outgoing conversation's
+                // park drops the copies this request supersedes (drop_superseded), and only one of that park's paths
+                // guards this one (borrow && !keep_branch && park_worth).  That first check already treats a donor that
+                // is not there as a miss ("cannot borrow from a parked conversation (gone)"); this second decision
+                // point now agrees with it - it used to ask the restore of a nullptr donor, which ended the engine.
+                if (donor == nullptr) {
+                    std::fprintf(stderr, "slenderengine serve: conversation cache: cannot borrow from a parked conversation "
+                                         "(gone); prefilling plainly\n");
+                    borrow = false;
+                    err.clear();
+                } else {
+                    if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
+                                                                           use_mtp ? &mtp.kv_state() : nullptr, err) !=
+                            strata::core::ConversationRestore::restored) {
+                        // validated above and guarded while parking: a failure here is fatal, as for a whole restore
+                        std::printf("ERR restoring a borrowed conversation prefix: %s\n",
+                                    err.empty() ? "gone" : err.c_str());
+                        return 1;
+                    }
+                    // the donor's checkpoints on this prompt's path, copied: the donor keeps its own (the one at
+                    // parked.tokens is mounted below, as for any checkpoint resume)
+                    checks.clear();
+                    for (const ConvCheckpoint& c : donor->checkpoints)
+                        if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
+                    for (const ConvCheckpoint& c : checks)
+                        if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
+                    cvec_cached = donor->cvec;
+                    resume = parked.tokens;
+                    from_live = false;
+                    conversations.count_borrow();
+                    std::fprintf(stderr, "slenderengine serve: conversation cache: borrowed %lld tokens from a parked "
+                                 "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
+                                 (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 conversations.size(), conversations.bytes(), conversations.borrowed());
                 }
-                // the donor's checkpoints on this prompt's path, copied: the donor keeps its own (the one at
-                // parked.tokens is mounted below, as for any checkpoint resume)
-                checks.clear();
-                for (const ConvCheckpoint& c : donor->checkpoints)
-                    if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
-                for (const ConvCheckpoint& c : checks)
-                    if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
-                cvec_cached = donor->cvec;
-                resume = parked.tokens;
-                from_live = false;
-                conversations.count_borrow();
-                std::fprintf(stderr, "slenderengine serve: conversation cache: borrowed %lld tokens from a parked "
-                             "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
-                             (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                             conversations.size(), conversations.bytes(), conversations.borrowed());
             }
             if (incoming) {
                 const auto t0 = Clock::now();
@@ -24957,7 +24997,7 @@ int main(int argc, char** argv) {
                         chain_n = std::max(0, t - T);
                     }
                 }
-                const int T_mtp = T;
+                int T_mtp = T;
                 T += chain_n;
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
@@ -25197,14 +25237,47 @@ int main(int argc, char** argv) {
                 if (drive.d.defer_usage) drive.d.clear_deferred_usage();
 #if defined(STRATA_HAVE_DFLASH2)
                 std::string df2_early_err;
-                if (use_df2 && req_df2 && draft_on && !df2_chain && ver.df_taps_event() != nullptr &&
-                    T >= 1 && T <= strata::core::Dflash2Drafter::kRows && strata::core::Dflash2Drafter::overlap_on()) {
-                    ver.set_taps_hook([&df2, &ver, T, p, &df2_early_err]() {
-                        (void) df2.commit_after(ver.df_taps_event(), ver.tap_dev(), T, p, df2_early_err);
-                    });
-                }
+                auto arm_df2_taps_hook = [&]() {
+                    df2_early_err.clear();
+                    if (use_df2 && req_df2 && draft_on && !df2_chain && ver.df_taps_event() != nullptr &&
+                        T >= 1 && T <= strata::core::Dflash2Drafter::kRows && strata::core::Dflash2Drafter::overlap_on()) {
+                        ver.set_taps_hook([&df2, &ver, T, p, &df2_early_err]() {
+                            (void) df2.commit_after(ver.df_taps_event(), ver.tap_dev(), T, p, df2_early_err);
+                        });
+                    }
+                };
+                arm_df2_taps_hook();
 #endif
-                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
+                bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
+                       err.find("out of memory") != std::string::npos) {
+                    --T;
+                    T_mtp = (std::min)(T_mtp, T);
+                    chain_n = (std::max)(0, T - T_mtp);
+                    df2_serve_win_cap = T;
+                    S_mtp = (std::min)(S_mtp, T);
+                    S_look = (std::min)(S_look, T);
+                    policy.disable(T + 1);
+                    std::fprintf(stderr, "slenderengine serve: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T + 1, T);
+                    err.clear();
+                    drive.d.layers = 0;
+                    drive.d.experts = 0;
+                    drive.d.failed = false;
+                    if (drive.d.defer_usage) drive.d.clear_deferred_usage();
+                    if (hist_n > 0) {
+                        strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
+                                                      hist_n, hist_stage.data());
+                        const strata::core::OnDevice on_h(hist_dev);
+                        cudaStream_t hist_stream = last_st ? last_st->ver.stream() : ver.stream();
+                        (void) cudaMemcpyAsync(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice, hist_stream);
+                    }
+#if defined(STRATA_HAVE_DFLASH2)
+                    arm_df2_taps_hook();
+#endif
+                    run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                }
+                if (!run_ok || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
