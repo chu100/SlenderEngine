@@ -20,10 +20,11 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include <cuda_runtime.h>
 #include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
-#include <cuda_runtime.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -91,7 +92,7 @@ __device__ __forceinline__ float4 load_mapped_f4(const float4* p) {
     const volatile float4* vp = reinterpret_cast<const volatile float4*>(p);
     return *const_cast<const float4*>(vp);
 #else
-    return __ldcg(p);
+    return __ldcv(p);
 #endif
 }
 template<int K_TOP, bool GATED = false>
@@ -222,14 +223,16 @@ __global__ void combine_k_vec4_hits(const float4* parts4_, const float4* hits4_,
     output4[c4] = sum;
     pdl_trigger();
 }
-// W5-D1: Fused copy_rows_from_mapped + moe_hit_add + combine (0-ULP bit-exact).
+// W5-D1 / Wave E2: Fused wait_flag_ge + copy_rows_from_mapped + moe_hit_add + combine (0-ULP bit-exact).
 // Hit rows ((mask >> e) & 1): read ONLY hits4 with 0.0f + hit (-0.0f normalization), ZERO read of parts_out or mapped4.
-// CPU miss rows (!((mask >> e) & 1)): read directly from mapped host memory via L1-bypassing load_mapped_f4.
+// CPU miss rows (!((mask >> e) & 1)): poll wait_flag >= wait_val (when wait_flag != nullptr) + __threadfence_system(),
+// then read directly from mapped host memory via cache-volatile load_mapped_f4.
 template<int K_TOP, bool GATED = false>
 __global__ void combine_k_vec4_hits_mapped(const float4* mapped4_, const float4* hits4_,
                                            const int32_t* dst_, const int32_t* count_,
                                            const float* weights_, const float4* shared4_,
-                                           float4* output4_, int64_t n4, const float* sg_ = nullptr) {
+                                           float4* output4_, int64_t n4, const float* sg_ = nullptr,
+                                           const uint32_t* wait_flag_ = nullptr, uint32_t wait_val = 0) {
     const float4* mapped4 = mapped4_;
     const float4* STRATA_PDL_RESTRICT hits4 = hits4_;
     const int32_t* STRATA_PDL_RESTRICT dst = dst_;
@@ -256,6 +259,19 @@ __global__ void combine_k_vec4_hits_mapped(const float4* mapped4_, const float4*
     }
     __syncthreads();
     const int mask = hit_mask;
+    if (wait_flag_ != nullptr) {
+        // Every CTA with at least one CPU miss waits before reading mapped host rows; CTA (0, 0) always waits so the
+        // host ring has retired before the kernel exits even on an all-hit layer.
+        const bool need_wait = (mask != ((1 << K_TOP) - 1)) || (blockIdx.x == 0 && blockIdx.y == 0);
+        if (need_wait) {
+            if (threadIdx.x == 0) {
+                const volatile uint32_t* wf = wait_flag_;
+                while (*wf < wait_val) strata_spin_pause();
+                __threadfence_system();
+            }
+            __syncthreads();
+        }
+    }
     if (c4 >= n4) return;
     const float w0 = weights[0];
     float4 p0;
@@ -409,7 +425,8 @@ bool native_moe_combine_hits_mapped_supported(const float* mapped, const float* 
 void native_moe_combine_multi_hits_mapped(const float* mapped, const float* hits, const int32_t* dst,
                                           const int32_t* count, const float* weights, const float* shared,
                                           float* output, int64_t n_embd, int64_t k, int n_tok, void* stream,
-                                          const float* shared_gate) {
+                                          const float* shared_gate,
+                                          const uint32_t* wait_flag, uint32_t wait_val) {
     if (!stream || !dst || !count || !weights ||
         !native_moe_combine_hits_mapped_supported(mapped, hits, shared, output, n_embd, k, n_tok))
         throw std::invalid_argument("native MoE combine (hits mapped) requires k in {8, 10}, aligned spans, 1..kVerifyMaxT tokens");
@@ -421,24 +438,24 @@ void native_moe_combine_multi_hits_mapped(const float* mapped, const float* hits
             launch_pdl(combine_k_vec4_hits_mapped<8, true>, grid, dim3(128), 0, s,
                        reinterpret_cast<const float4*>(mapped), reinterpret_cast<const float4*>(hits), dst, count,
                        weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
-                       shared_gate);
+                       shared_gate, wait_flag, wait_val);
         } else {
             launch_pdl(combine_k_vec4_hits_mapped<10, true>, grid, dim3(128), 0, s,
                        reinterpret_cast<const float4*>(mapped), reinterpret_cast<const float4*>(hits), dst, count,
                        weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
-                       shared_gate);
+                       shared_gate, wait_flag, wait_val);
         }
     } else {
         if (k == 8) {
             launch_pdl(combine_k_vec4_hits_mapped<8, false>, grid, dim3(128), 0, s,
                        reinterpret_cast<const float4*>(mapped), reinterpret_cast<const float4*>(hits), dst, count,
                        weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
-                       (const float*) nullptr);
+                       (const float*) nullptr, wait_flag, wait_val);
         } else {
             launch_pdl(combine_k_vec4_hits_mapped<10, false>, grid, dim3(128), 0, s,
                        reinterpret_cast<const float4*>(mapped), reinterpret_cast<const float4*>(hits), dst, count,
                        weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4,
-                       (const float*) nullptr);
+                       (const float*) nullptr, wait_flag, wait_val);
         }
     }
     const auto error = cudaGetLastError();

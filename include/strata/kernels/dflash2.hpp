@@ -20,6 +20,8 @@ constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block ke
 constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up to 33 chunks of 64 keys (part: kDf2PartChunks x 8 x 32 x 130 floats)
 constexpr int kDf2TopK = 16;
 constexpr int kDf2TopBlocks = 64;      ///< partial top-k blocks per row (a block holds at most 4096 logits)
+constexpr int kDf2MaxMats = 16;        ///< maximum matrices fused in one df2_gemm launch (e.g. 5..8 layers of K + V)
+constexpr int kDf2MaxLayers = 8;       ///< maximum drafter layers in one df2_kv_ring_multi launch
 
 /// out[b][c] = sum_{o < 2, b - o >= 0} (base[o][c] + dyn[b * dyn_stride + o * groups + c / group]) * x[(b - o) * H + c]  (+ resid[b][c] when
 /// resid != null; out may equal resid).  x is [rows][H]; base is [2][H]; `dyn` points at this convolution's [2][groups] slice of row 0.
@@ -96,6 +98,10 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
 /// With `tag` (int64 per slot) the slot is stamped (*epoch << 32 | pos) and the attention (same tag / epoch) ignores a slot whose stamp is not the position it expects.
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, void* kring, void* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr, int head_dim = kDf2Hd, bool kv_bf16 = false);
+/// Multi-layer batched ring write (1..kDf2MaxLayers layers in a single launch): layer `l` reads `kin + l * rows * heads * head_dim` and `vin + l * rows * heads * head_dim`.
+struct Df2KvRingLayer { const float* gk; void* kring; void* vring; };
+void df2_kv_ring_multi(const float* kin, const float* vin, const Df2KvRingLayer* layers, int n_layers, const int32_t* pos, const float* table, int slots, int rows,
+                       int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr, int head_dim = kDf2Hd, bool kv_bf16 = false);
 
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
@@ -106,8 +112,11 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 /// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
 /// `cb_q4`: the codebooks are ggml Q4_0 rows in block order (rank / 32 blocks of 18 bytes a row: fp16 d, 16 bytes, value i in the low nibble of byte i,
 /// value i + 16 in the high nibble; NOT tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot; default: bf16 rows.
+/// `pair_scratch` (optional, >= (1 + (rows - 1) * kDf2TopK) * kDf2TopK floats): when non-null and rows > 1, precomputes
+/// all (position, predecessor) pair scores in parallel before walking (bitwise identical to the single-block kernel).
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false,
+                float* pair_scratch = nullptr);
 
 /// The verify window's tap: when `inject != nullptr` (hyper-connection GR models like Flash-Next, hc=4),
 /// out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc));

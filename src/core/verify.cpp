@@ -964,13 +964,28 @@ bool fuse_router_plan_on() {
 
 // W5-D1: STRATA_FUSE_COMBINE_MAP (default ON = 1 on CUDA, 0 disables).
 // Skips copy_rows_from_mapped and reads CPU miss rows directly from mapped m_ymiss_ inside combine_k_vec4_hits_mapped
-// (0-ULP exact; keeps wait_flag_ge intact).
+// (0-ULP exact).
 bool fuse_combine_map_on() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_FUSE_COMBINE_MAP");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
+// Wave E2: STRATA_FUSE_COMBINE_POLL (default ON = 1 on CUDA, 0 disables).
+// Folds the m_flag_ poll directly into combine_k_vec4_hits_mapped when m_bal_ == nullptr, eliminating 40 wait_flag_ge
+// kernel launches per decode window on partial-residency runs (0-ULP exact).
+bool fuse_combine_poll_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_FUSE_COMBINE_POLL");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -4286,6 +4301,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         bool hits_in_combine = false;
         bool combine_mapped = false;
+        bool combine_poll = false;
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
@@ -4468,8 +4484,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                  n >= 1 && n <= fuse_max_n && native_moe_combine_enabled() &&
                                  native_moe_combine_hits_mapped_supported(m_ymiss_ + (size_t) tb * K * N, hit_out,
                                                                           shared_ + tb * N, bo_ + tb * N, N, K, n);
+                combine_poll = combine_mapped && fuse_combine_poll_on() && m_bal_ == nullptr;
                 const bool fuse_rows = !combine_mapped && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch;   // 143-amdk (also stamps m_bal_)
-                if (!fuse_rows) {
+                if (!fuse_rows && !combine_poll) {
                     if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
                         wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
                     else
@@ -4477,8 +4494,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 23, grp);
                 if (combine_mapped) {
-                    // W5-D1: skip copy_rows_from_mapped and moe_hit_add; combine_k_vec4_hits_mapped reads hits4
-                    // directly for GPU rows and m_ymiss_ directly for CPU miss rows (0-ULP exact).
+                    // W5-D1 / Wave E2: skip copy_rows_from_mapped and moe_hit_add (and wait_flag_ge when combine_poll);
+                    // combine_k_vec4_hits_mapped polls m_flag_ directly and reads hits4/m_ymiss_ (0-ULP exact).
                 } else if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
                     remote_opt_->copy_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
                 else if (fuse_rows) {   // the wait folded into the copy's blocks
@@ -4499,8 +4516,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
                 if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
             }
-            strata::dispatch::notef("experts layer: cpu rows via %ld (2 = combine_mapped, 1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld",
-                                    (long) (combine_mapped ? 2 : (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch ? 1 : 0)),
+            strata::dispatch::notef("experts layer: cpu rows via %ld (3 = combine_mapped+poll, 2 = combine_mapped, 1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld",
+                                    (long) (combine_poll ? 3 : combine_mapped ? 2 : (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch ? 1 : 0)),
                                     (long) (combine_mapped || hits_in_combine));
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
@@ -4514,7 +4531,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 native_moe_combine_multi_hits_mapped(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1,
                                                      w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs,
-                                                     sg_gated_[grp] ? (sh_g_ + tb) : nullptr);
+                                                     sg_gated_[grp] ? (sh_g_ + tb) : nullptr,
+                                                     combine_poll ? m_flag_ : nullptr,
+                                                     combine_poll ? ring : 0u);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else if (hits_in_combine) {
             try {

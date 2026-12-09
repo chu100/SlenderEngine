@@ -241,6 +241,9 @@ private:
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
+    void project_and_write_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, float* kc_buf, float* vc_buf,
+                              const int32_t* pos, const float* rt, const int32_t* epoch_dev);
+    bool ensure_mask_x(std::string& err);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true, const int32_t* meta_dev = nullptr);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
@@ -361,7 +364,8 @@ private:
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
     bool hs_fork_ = false;          ///< recording selector hidden_projection beside head (active for both exec_[0] and exec_[1..kRows])
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
-    float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
+    float *h_ = nullptr, *mask_x_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
+    bool mask_x_set_ = false;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
