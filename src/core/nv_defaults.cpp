@@ -60,6 +60,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_EXP_MODE", "8"},
             {"STRATA_DEQUANT_SIDE", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_LFUSE", "1"},
+            {"STRATA_Q80_ROWS1", "1"},
             {"STRATA_PREFILL_EQUAL", "1"},
         };
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
@@ -126,6 +128,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_DEQUANT_SIDE", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_LFUSE", "1"},
+            {"STRATA_Q80_ROWS1", "1"},
         };
         if (!defaults026) {
             t.push_back({"STRATA_PREFILL_EQUAL", "1"});

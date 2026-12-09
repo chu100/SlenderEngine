@@ -2067,14 +2067,14 @@ __device__ __forceinline__ void exl3_reconstruct_block_128x128(
 }
 #endif
 
-template <int BPW_SPEC, int CB_SPEC>
-__global__ void __launch_bounds__(256,
 #if defined(__HIPCC__)
-    2
+#define EXL3_TC_MIN_BLOCKS_PER_SM 2
 #else
-    3
+#define EXL3_TC_MIN_BLOCKS_PER_SM 3
 #endif
-)
+
+template <int BPW_SPEC, int CB_SPEC>
+__global__ void __launch_bounds__(256, EXL3_TC_MIN_BLOCKS_PER_SM)
 exl3_reconstruct_f16_kernel(const uint32_t* __restrict__ trellis_u32,
                             const uint16_t* __restrict__ suh,
                             const uint16_t* __restrict__ svh,
@@ -2097,13 +2097,7 @@ exl3_reconstruct_f16_kernel(const uint32_t* __restrict__ trellis_u32,
 // MODE == 1: gate+up separate    (grid.z = 2 -> blockIdx.z 0=gate into dst0, 1=up into dst1)
 // MODE == 2: down                (grid.z = 1 -> down into dst0)
 template <int MODE>
-__global__ void __launch_bounds__(256,
-#if defined(__HIPCC__)
-    2
-#else
-    3
-#endif
-)
+__global__ void __launch_bounds__(256, EXL3_TC_MIN_BLOCKS_PER_SM)
 exl3_reconstruct_blob_f16_kernel(const uint8_t* __restrict__ blob,
                                  uint16_t* __restrict__ dst0,
                                  uint16_t* __restrict__ dst1) {

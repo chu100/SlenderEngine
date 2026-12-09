@@ -145,7 +145,7 @@ inline constexpr EnvSpec kPublicEnvVars[] = {
     {"SLENDER_HC_V2",                 "1",      "decode",  false, "Fused v2 hyper-connection GEMV on sm_80+ CUDA (0 opts out)"},
     {"SLENDER_GR_DOWN_NOSPILL",       "1",      "decode",  false, "Spill-free Q8_0 HC-down kernel (STACK:0 LOCAL:0 across T=1..8 on CUDA; 0 opts out)"},
     {"SLENDER_HC_Q8_UP_FAST",         "auto",   "decode",  false, "Fast PDL + cp.async INT8 TC Q8_0 HC-up kernel (1=sm_90+ DSM cluster, 2=no cluster on sm_80..89, 0=off; 0-ULP exact vs TC up)"},
-    {"SLENDER_DENSE_I8_TC",           "1",      "decode",  false, "INT8 Tensor Core dense decode (Q8_0 cp.async/K512/fused multi-out + Q6_K cp.async head at T>=3 on sm_80+ CUDA; 0 opts out)"},
+    {"SLENDER_DENSE_I8_TC",           "0",      "decode",  false, "Opt-in INT8 Tensor Core dense decode (+8.4% decode boost at T>=3 on sm_80+ CUDA; non-bitwise vs T=1; 1 enables)"},
     {"SLENDER_HC_Q8",                 "auto",   "memory",  true,  "Store hyper-connection projections as Q8_0 on <=16 GB GPUs to save ~335 MiB VRAM (0 keeps BF16)"},
     {"SLENDER_IDX_FP16",              "auto",   "memory",  true,  "Store QSA pooled indexer keys as FP16 on <=6 GB or long-context <=12.5 GB GPUs (-160 MiB at 262K; 0 keeps FP32)"},
     {"SLENDER_ROPE_TABLE_SKIP",       "auto",   "memory",  false, "Skip unused 64-256 MiB QSA RoPE cos/sin table under native RoPE/indexer with exact float64 fallback (0 restores table)"},

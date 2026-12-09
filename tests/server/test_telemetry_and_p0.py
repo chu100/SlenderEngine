@@ -547,3 +547,62 @@ def test_server_cli_first_class_vram_prefill_and_resident_budget_flags():
     assert "--prefill" in argv and argv[argv.index("--prefill") + 1] == "auto:8192"
     assert "--resident-budget-gib" in argv and argv[argv.index("--resident-budget-gib") + 1] == "12.5"
     assert "--resident-experts" in argv
+
+
+@pytest.mark.asyncio
+async def test_server_preset_merges_cli_engine_overrides(tmp_path: Path):
+    from server.app import parse_args
+    from server.presets import PresetStore, build_engine_argv
+
+    presets_file = tmp_path / "presets.json"
+    store = PresetStore(str(presets_file))
+    store.upsert({
+        "id": "qwen4-test",
+        "name": "Qwen4 Test",
+        "engine": {
+            "model": "/fake/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            "pack": "/fake/pack_q4",
+            "vram_reserve_mib": 512,
+            "prefill": "auto",
+            "resident_budget_gib": 8.0,
+        },
+    })
+
+    cfg = parse_args([
+        "--presets-file", str(presets_file),
+        "--preset", "qwen4-test",
+        "--vram-reserve-mib", "1536",
+        "--prefill", "8192",
+        "--resident-budget-gib", "14",
+    ])
+    cfg.web_dir = None
+
+    captured: dict = {}
+
+    class _FakeEngine:
+        parker = None
+        console = None
+
+        async def load(self, engine_cfg, preset_id=None):
+            captured["preset_id"] = preset_id
+            captured["engine_cfg"] = dict(engine_cfg)
+            argv, kind = build_engine_argv(engine_cfg)
+            captured["argv"] = argv
+            captured["kind"] = kind
+
+        async def shutdown(self):
+            pass
+
+    cfg.engine_override = _FakeEngine()
+    app = create_app(cfg)
+    async with app.router.lifespan_context(app):
+        pass
+
+    assert captured["preset_id"] == "qwen4-test"
+    assert captured["engine_cfg"]["model"] == "/fake/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+    assert captured["engine_cfg"]["pack"] == "/fake/pack_q4"
+    argv = captured["argv"]
+    assert captured["kind"] == "slenderengine"
+    assert "--vram-reserve-mib" in argv and argv[argv.index("--vram-reserve-mib") + 1] == "1536"
+    assert "--prefill" in argv and argv[argv.index("--prefill") + 1] == "8192"
+    assert "--resident-budget-gib" in argv and float(argv[argv.index("--resident-budget-gib") + 1]) == 14.0

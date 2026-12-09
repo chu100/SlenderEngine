@@ -122,7 +122,9 @@ def create_app(config: ServerConfig | None = None) -> Starlette:
             p = presets.get(cfg.initial_preset)
             if p is not None:
                 console.print_engine_event("preset", f"activating '{p.get('name') or cfg.initial_preset}'")
-                await engine.load(p.get("engine") or {}, preset_id=cfg.initial_preset)
+                merged = dict(p.get("engine") or {})
+                merged.update(cfg.initial_engine)
+                await engine.load(merged, preset_id=cfg.initial_preset)
             else:
                 console.print_engine_event("error", f"initial preset not found: '{cfg.initial_preset}'")
         elif cfg.initial_engine.get("model"):

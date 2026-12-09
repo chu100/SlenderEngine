@@ -17,6 +17,7 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/platform/slender_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1429,7 +1430,7 @@ static bool dense_i8_tc_binary_sm80_ok() {
 static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
 #if !defined(__HIPCC__)
     static const int env_mode = [] {
-        const char* e = std::getenv("STRATA_DENSE_I8_TC_CPASYNC");
+        const char* e = slender::env_get("DENSE_I8_TC_CPASYNC");
         if (e == nullptr || e[0] == '\0') return -1;
         const int m = std::atoi(e);
         return m <= 0 ? 0 : m;
@@ -1469,7 +1470,7 @@ static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
 
 static bool dense_i8_tc_q8_only() noexcept {
     static const bool only = [] {
-        const char* v = std::getenv("STRATA_DENSE_I8_TC_Q8_ONLY");
+        const char* v = slender::env_get("DENSE_I8_TC_Q8_ONLY");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     return only;
@@ -1490,18 +1491,17 @@ bool dense_i8_tc_type_ok(int ggml_type) noexcept {
 
 bool dense_i8_tc_decode_enabled() {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_DENSE_I8_TC");
-        if (v == nullptr || v[0] == '\0') return -1;
+        const char* v = slender::env_get("DENSE_I8_TC");
+        if (v == nullptr || v[0] == '\0') return 0;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
     if (env == 0) return false;
-    if (env < 0 && strata::qwen_defaults_026()) return false;
     return dense_i8_tc_supported();
 }
 
 int dense_i8_tc_min_t() {
     static const int v = [] {
-        const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+        const char* e = slender::env_get("DENSE_I8_TC_MIN_T");
         return (e != nullptr && e[0] != '\0') ? (std::max)(1, std::atoi(e)) : 3;
     }();
     return v;
@@ -1509,7 +1509,7 @@ int dense_i8_tc_min_t() {
 
 bool dense_i8_tc_fuse_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_DENSE_I8_TC_FUSE");
+        const char* v = slender::env_get("DENSE_I8_TC_FUSE");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }();
     return on;
@@ -1529,7 +1529,7 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
 
     static const bool q8_smem = [] {
-        const char* e = std::getenv("STRATA_Q8_SMEM");
+        const char* e = slender::env_get("Q8_SMEM");
         return !(e != nullptr && e[0] == '0');
     }();
     if (q8_smem && ggml_type == kTypeQ8_0 && (n_in % 256) == 0 && (((uintptr_t) w & 15u) == 0)) {
