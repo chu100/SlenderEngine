@@ -148,6 +148,60 @@ int main(int argc, char** argv) {
         }
         cudaFree(dx); cudaFree(dxlo); cudaFree(dw); cudaFree(dy); cudaFree(dr);
     }
+    // Also verify Gemm::bf16_multi (fused ssm_alpha + ssm_beta pairs, N=32+32 and N=48+48, beta=0 and beta=1)
+    for (const int64_t hv : {(int64_t) 32, (int64_t) 48}) {
+        const int64_t T = 517, K = (hv == 32 ? 2048 : 2560), ldy = 2 * hv;
+        std::vector<uint16_t> x((size_t) (T * K)), xlo(x.size()), wa((size_t) (hv * K)), wb((size_t) (hv * K));
+        for (size_t i = 0; i < x.size(); ++i) {
+            x[i] = to_bf16(3.0f * nd(rng));
+            xlo[i] = to_bf16(1e-3f * nd(rng));
+        }
+        for (auto& v : wa) v = to_bf16(0.02f * nd(rng));
+        for (auto& v : wb) v = to_bf16(0.02f * nd(rng));
+        uint16_t *dx = nullptr, *dxlo = nullptr, *dwa = nullptr, *dwb = nullptr;
+        float *dy = nullptr, *dr = nullptr;
+        const size_t ybytes = (size_t) (T * ldy) * 4;
+        bool ok = ok_or(cudaMalloc((void**) &dx, x.size() * 2), "mx") && ok_or(cudaMalloc((void**) &dxlo, x.size() * 2), "mxlo") &&
+                  ok_or(cudaMalloc((void**) &dwa, wa.size() * 2), "mwa") && ok_or(cudaMalloc((void**) &dwb, wb.size() * 2), "mwb") &&
+                  ok_or(cudaMalloc((void**) &dy, ybytes), "my") && ok_or(cudaMalloc((void**) &dr, ybytes), "mr");
+        if (!ok) return 1;
+        cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dxlo, xlo.data(), xlo.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dwa, wa.data(), wa.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dwb, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemset(dy, 0, ybytes);
+        cudaMemset(dr, 0, ybytes);
+        const strata::prefill::BF16MultiSeg segs[2] = {{dwa, dy, hv, ldy}, {dwb, dy + hv, hv, ldy}};
+        gemm.bf16_multi(dx, segs, 2, T, K, 0.0f);
+        gemm.bf16_multi(dxlo, segs, 2, T, K, 1.0f);
+        const float one = 1.0f, zero = 0.0f;
+        auto ref2 = [&](const uint16_t* X, float beta) {
+            return cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) hv, (int) T, (int) K, &one, dwa, CUDA_R_16BF,
+                                (int) K, X, CUDA_R_16BF, (int) K, &beta, dr, CUDA_R_32F, (int) ldy,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS &&
+                   cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) hv, (int) T, (int) K, &one, dwb, CUDA_R_16BF,
+                                (int) K, X, CUDA_R_16BF, (int) K, &beta, dr + hv, CUDA_R_32F, (int) ldy,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+        };
+        if (!ref2(dx, zero) || !ref2(dxlo, one)) { std::printf("FAIL: reference bf16_multi\n"); return 1; }
+        if (!ok_or(cudaStreamSynchronize(st), "msync")) return 1;
+        std::vector<float> y((size_t) (T * ldy)), r(y.size());
+        cudaMemcpy(y.data(), dy, ybytes, cudaMemcpyDeviceToHost);
+        cudaMemcpy(r.data(), dr, ybytes, cudaMemcpyDeviceToHost);
+        double worst = 0.0, mag = 1e-30;
+        int bad = 0;
+        for (size_t i = 0; i < y.size(); ++i) {
+            if (!std::isfinite(y[i])) ++bad;
+            worst = std::max(worst, (double) std::fabs(y[i] - r[i]));
+            mag = std::max(mag, (double) std::fabs(r[i]));
+        }
+        const bool pass = bad == 0 && worst <= 1e-4 * mag;
+        if (!pass) ++failures;
+        std::printf("  bf16_multi ssm_ab HV=%-2lld           T %5lld N %5lld K %5lld ldy %5lld: worst |diff| %.3e of max |ref| %.3e (rel %.2e) %s\n",
+                    (long long) hv, (long long) T, (long long) (2 * hv), (long long) K, (long long) ldy, worst, mag,
+                    worst / mag, pass ? "pass" : "FAIL");
+        cudaFree(dx); cudaFree(dxlo); cudaFree(dwa); cudaFree(dwb); cudaFree(dy); cudaFree(dr);
+    }
     cublasDestroy(h);
     cudaStreamDestroy(st);
     std::printf("gemm_bf16_parity: %d failures\n", failures);

@@ -1204,6 +1204,167 @@ inline void launch_bf16_skinny_gemv_nt(const uint16_t* X, const uint16_t* W, flo
             break;
     }
 }
+
+// Fused multi-segment small BF16 Tensor-Core GEMM (sm_80+): packs 1..3 weight matrices sharing X[T, K]
+// (e.g. GDN ssm_alpha + ssm_beta: 32+32 = 64 cols -> 1 tile reading X once!) into a single 64x64x64 cp.async
+// 3-stage mma.m16n8k16.row.col.f32.bf16.bf16.f32 launch with deterministic K-order independent of T.
+constexpr int TH_BM = 64, TH_BN = 64, TH_BK = 64, TH_ST = 3;
+constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;
+constexpr int64_t kThinMaxTotalN = 256;
+
+__device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
+__device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#else
+    (void) smem; (void) gmem; (void) valid; __trap();
+#endif
+}
+__device__ __forceinline__ void th_ldsm4(uint32_t (&r)[4], const void* smem) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(sa));
+#else
+    r[0] = r[1] = r[2] = r[3] = 0u; (void) smem; __trap();
+#endif
+}
+__device__ __forceinline__ void th_mma_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void) d; (void) a; (void) b0; (void) b1; __trap();
+#endif
+}
+
+struct ThinMultiSegs {
+    const uint16_t* W[3];
+    float* Y[3];
+    int n_off[4];
+    int64_t ldy[3];
+    int n;
+};
+
+__global__ void __launch_bounds__(128)
+bf16_thin_multi_kernel(const uint16_t* __restrict__ X, ThinMultiSegs sg, int T, int K, float beta) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) uint16_t th_smem[];
+    uint16_t* As = th_smem;
+    uint16_t* Bs = th_smem + TH_ST * TH_BM * TH_BK;
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int64_t t0 = (int64_t) blockIdx.y * TH_BM;
+    const int n0 = (int) blockIdx.x * TH_BN;
+    const int total_N = sg.n > 2 ? sg.n_off[3] : (sg.n > 1 ? sg.n_off[2] : sg.n_off[1]);
+    const int KT = K / TH_BK;
+    auto load = [&](int st, int kt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+            const bool ok = t0 + row < T;
+            th_cp16(As + st * TH_BM * TH_BK + th_at(row, ch), X + (ok ? (t0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+            const int g_row = n0 + row;
+            const bool ok = g_row < total_N;
+            const bool is2 = (sg.n > 2 && g_row >= sg.n_off[2]);
+            const bool is1 = (!is2 && sg.n > 1 && g_row >= sg.n_off[1]);
+            const uint16_t* w_base = is2 ? sg.W[2] : (is1 ? sg.W[1] : sg.W[0]);
+            const int local_row = g_row - (is2 ? sg.n_off[2] : (is1 ? sg.n_off[1] : 0));
+            const uint16_t* w_src = ok ? (w_base + (int64_t) local_row * K + kt * TH_BK + ch * 8) : sg.W[0];
+            th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), w_src, ok);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    const int wm = warp >> 1, wn = warp & 1;   // 32 tokens x 32 output rows per warp
+    float acc[2][4][4] = {};
+#pragma unroll
+    for (int s = 0; s < TH_ST - 1; ++s) {
+        if (s < KT) load(s, s);
+        else asm volatile("cp.async.commit_group;\n" ::);
+    }
+#pragma unroll 1
+    for (int kt = 0; kt < KT; ++kt) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(TH_ST - 2));
+        __syncthreads();
+        if (kt + TH_ST - 1 < KT) load((kt + TH_ST - 1) % TH_ST, kt + TH_ST - 1);
+        else asm volatile("cp.async.commit_group;\n" ::);
+        const uint16_t* a_s = As + (kt % TH_ST) * TH_BM * TH_BK;
+        const uint16_t* b_s = Bs + (kt % TH_ST) * TH_BN * TH_BK;
+#pragma unroll
+        for (int kk = 0; kk < TH_BK / 16; ++kk) {
+            uint32_t a[2][4], b[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) th_ldsm4(a[mt], a_s + th_at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+#pragma unroll
+            for (int nb = 0; nb < 2; ++nb)
+                th_ldsm4(b[nb], b_s + th_at(wn * 32 + nb * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+                    th_mma_bf16(acc[mt][nt], a[mt], b[nt >> 1][(nt & 1) * 2], b[nt >> 1][(nt & 1) * 2 + 1]);
+        }
+    }
+    const int g = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int rh = 0; rh < 2; ++rh) {
+            const int64_t t = t0 + wm * 32 + mt * 16 + rh * 8 + g;
+            if (t >= T) continue;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int g_col = n0 + wn * 32 + nt * 8 + 2 * q + e;
+                    if (g_col >= total_N) continue;
+                    const bool is2 = (sg.n > 2 && g_col >= sg.n_off[2]);
+                    const bool is1 = (!is2 && sg.n > 1 && g_col >= sg.n_off[1]);
+                    float* y_base = is2 ? sg.Y[2] : (is1 ? sg.Y[1] : sg.Y[0]);
+                    const int64_t ldy = is2 ? sg.ldy[2] : (is1 ? sg.ldy[1] : sg.ldy[0]);
+                    const int local_col = g_col - (is2 ? sg.n_off[2] : (is1 ? sg.n_off[1] : 0));
+                    float* y = y_base + t * ldy + local_col;
+                    *y = beta != 0.0f ? (*y + acc[mt][nt][rh * 2 + e]) : acc[mt][nt][rh * 2 + e];
+                }
+        }
+#else
+    (void) X; (void) sg; (void) T; (void) K; (void) beta; __trap();
+#endif
+}
+
+bool bf16_thin_multi_supported() {
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_PF_BF16_MULTI");
+        if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_PF_BF16_MULTI");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (!env_on) return false;
+    static int ok[64] = {};   // 0 = unchecked, 1 = ok, -1 = no
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int maj = 0;
+        cudaFuncAttributes fa{};
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            strata::cc_major_of(maj) >= 8 &&
+            cudaFuncGetAttributes(&fa, bf16_thin_multi_kernel) == cudaSuccess &&
+            fa.binaryVersion >= 80 &&
+            cudaFuncSetAttribute(bf16_thin_multi_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, TH_SMEM) == cudaSuccess) {
+            ok[dev] = 1;
+        } else {
+            cudaGetLastError();
+            ok[dev] = -1;
+        }
+    }
+    return ok[dev] == 1;
+}
 }  // namespace
 #endif
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
@@ -1357,6 +1518,45 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        "cublasGemmEx");
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
+}
+
+void Gemm::bf16_multi(const uint16_t* X, const BF16MultiSeg* segs, int num_segs, int64_t T, int64_t K, float beta) {
+    if (T <= 0 || num_segs <= 0 || segs == nullptr) return;
+#if !defined(__HIPCC__)
+    bool can_fuse = num_segs >= 1 && num_segs <= 3 && K > 0 && (K % TH_BK) == 0 && T <= INT_MAX &&
+                    (beta == 0.0f || beta == 1.0f) && ((uintptr_t) X & 15u) == 0 && bf16_path() == 0 &&
+                    bf16_thin_multi_supported();
+    int64_t total_N = 0;
+    for (int i = 0; can_fuse && i < num_segs; ++i) {
+        if (segs[i].W == nullptr || segs[i].Y == nullptr || segs[i].N <= 0 || ((uintptr_t) segs[i].W & 15u) != 0) {
+            can_fuse = false;
+            break;
+        }
+        total_N += segs[i].N;
+    }
+    if (can_fuse && total_N > 0 && total_N <= kThinMaxTotalN) {
+        ThinMultiSegs sg{};
+        sg.n = num_segs;
+        sg.n_off[0] = 0;
+        for (int i = 0; i < num_segs; ++i) {
+            sg.W[i] = segs[i].W;
+            sg.Y[i] = segs[i].Y;
+            sg.n_off[i + 1] = sg.n_off[i] + (int) segs[i].N;
+            sg.ldy[i] = segs[i].ldy > 0 ? segs[i].ldy : segs[i].N;
+        }
+        const dim3 grid((unsigned) ((total_N + TH_BN - 1) / TH_BN), (unsigned) ((T + TH_BM - 1) / TH_BM));
+        bf16_thin_multi_kernel<<<grid, 128, TH_SMEM, (cudaStream_t) stream_>>>(X, sg, (int) T, (int) K, beta);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "prefill gemm: bf16_multi: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
+    }
+#endif
+    for (int i = 0; i < num_segs; ++i) {
+        bf16(X, segs[i].W, segs[i].Y, T, segs[i].N, K, segs[i].ldy, beta);
+    }
 }
 
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,

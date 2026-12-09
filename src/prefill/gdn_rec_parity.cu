@@ -961,6 +961,71 @@ int check_tc(int64_t T, uint64_t seed) {
     Inputs in(T, seed);
     return check_variant(in, "tc (STRATA_GDN_TC=1)", gdn_rec_tc, kTcNeeds);
 }
+// 0-ULP bitwise parity of the 8-col/warp transposed TC scans (NTL=4 split, NTL=4 compact, NTL=2 compact)
+// against the 16-col/warp split scan on any sm_80+ card (including 99-KB / <48-SM cards like RTX 5060 Ti).
+int check_tc_8c(int64_t T, uint64_t seed) {
+    int dev = 0, major = 0, smem = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+        major < 8 || (size_t) smem < kTcScanSmemSplit) {
+        return 0;
+    }
+    const GtcScratch sc = gdn_tc_scratch();
+    if (sc.ti == nullptr) return 1;
+    static bool attrs_ok = false;
+    if (!attrs_ok) {
+        ck(cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit2), "attr 16c2");
+        ck(cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmemSplit<4>), "attr 8c4s");
+        ck(cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmemCompact<4>), "attr 8c4c");
+        ck(cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmemCompact<2>), "attr 8c2c");
+        attrs_ok = true;
+    }
+    Inputs in(T, seed);
+    const size_t st = (size_t) S * HV * S, oc_n = (size_t) T * HV * S;
+    float* s_ref = dalloc<float>(st);
+    float* o_ref = dalloc<float>(oc_n);
+    float* s_tst = dalloc<float>(st);
+    float* o_tst = dalloc<float>(oc_n);
+    ck(cudaMemcpy(s_ref, in.state0, st * 4, cudaMemcpyDeviceToDevice), "st ref");
+    for (int64_t t0 = 0; t0 < T; t0 += GSB) {
+        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem>>>(in.h, in.gate, in.beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit2>>>(s_ref, in.h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, o_ref, t0, nch, T);
+    }
+    ck(cudaDeviceSynchronize(), "16c ref");
+    int fails = 0;
+    auto run_one = [&](const char* name, auto&& launch) {
+        ck(cudaMemcpy(s_tst, in.state0, st * 4, cudaMemcpyDeviceToDevice), "st tst");
+        ck(cudaMemset(o_tst, 0, oc_n * 4), "oc clr");
+        for (int64_t t0 = 0; t0 < T; t0 += GSB) {
+            const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+            gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem>>>(in.h, in.gate, in.beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+            launch(t0, nch);
+        }
+        ck(cudaDeviceSynchronize(), name);
+        const unsigned long long d_oc = diff_words(o_ref, o_tst, oc_n * 4);
+        const unsigned long long d_st = diff_words(s_ref, s_tst, st * 4);
+        if (d_oc || d_st) {
+            std::printf("FAIL T=%-6lld %s: %llu output words, %llu state words differ from 16c TC\n",
+                        (long long) T, name, d_oc, d_st);
+            ++fails;
+        } else {
+            std::printf("     T=%-6lld %-14s: the same bits (0-ULP vs 16c TC)\n", (long long) T, name);
+        }
+    };
+    run_one("tc_8c4_split", [&](int64_t t0, int nch) {
+        gdn_tc_scan_8c_kernel<4, false><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmemSplit<4> >>>(s_tst, in.h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, o_tst, t0, nch, T);
+    });
+    run_one("tc_8c4_compact", [&](int64_t t0, int nch) {
+        gdn_tc_scan_8c_kernel<4, true><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmemCompact<4> >>>(s_tst, in.h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, o_tst, t0, nch, T);
+    });
+    run_one("tc_8c2_compact", [&](int64_t t0, int nch) {
+        gdn_tc_scan_8c_kernel<2, true><<<HV * 2, (GTC_CW8 / 2) * 32, kTcScan8cSmemCompact<2> >>>(s_tst, in.h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, o_tst, t0, nch, T);
+    });
+    cudaFree(s_ref); cudaFree(o_ref); cudaFree(s_tst); cudaFree(o_tst);
+    return fails;
+}
 // the tensor-core scan on the stress inputs (Inputs): its f16 range handling has a case for each
 int check_tc_stress(int64_t T, uint64_t seed) {
     struct Case { const char* label; float state_scale, v_scale; bool slow_gates, coherent_keys; };
@@ -1741,6 +1806,7 @@ int main(int argc, char** argv) {
     for (const int64_t T : Ts) fails += check_tc(T, seed++);
     for (const int64_t T : {(int64_t) 8192, (int64_t) 32768}) fails += check_tc(T, seed++);
     for (const int64_t T : {(int64_t) 4099, (int64_t) 32768}) { fails += check_tc_stress(T, seed); seed += 8; }
+    for (const int64_t T : {(int64_t) 1, (int64_t) 31, (int64_t) 33, (int64_t) 257, (int64_t) 2049}) fails += check_tc_8c(T, seed++);
     if (do_long) fails += check_tc(51820, seed++);   // the engine's longest prompt (about 7 GB of inputs and outputs)
     if (do_bench) {
         std::printf("--bench: the prompt path's DeltaNet recurrence\n");

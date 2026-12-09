@@ -15,6 +15,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 
@@ -35,7 +36,7 @@ struct QsaAttnPools {
 };
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
-inline constexpr int kAttnRowsMax = 8;
+inline constexpr int kAttnRowsMax = kWindowMaxT < 16 ? kWindowMaxT : 16;
 struct QsaAttnPoolsRows {
     QsaAttnPools p[kAttnRowsMax];
     int n = 0;

@@ -22,6 +22,7 @@
 
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 
@@ -98,7 +99,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream, bool mtp_share);
 
-inline constexpr int kKvResolveMaxGroups = 8;
+inline constexpr int kKvResolveMaxGroups = kWindowMaxT < 16 ? kWindowMaxT : 16;
 /// Batched resolve of up to `kKvResolveMaxGroups` distinct streamed slots in one resolve + one copy launch.
 /// Every group MUST target a physically distinct KvStreamMap so CTAs never race on one map.
 struct KvResolveGroups {

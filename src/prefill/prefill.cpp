@@ -3946,6 +3946,35 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
 #endif
     return true;
 }
+bool bf16_proj_pair(Gemm& gm, const core::WeightRef* wa, const core::WeightRef* wb, const uint16_t* X, float* Ya,
+                    float* Yb, int64_t T, const std::string& na, const std::string& nb, std::string& err,
+                    int64_t ldy = 0, const uint16_t* X_lo = nullptr) {
+    if (wa->kind == core::WeightKind::Bf16InF32 && wb->kind == core::WeightKind::Bf16InF32 && wa->data && wb->data &&
+        wa->q8_scale == nullptr && wb->q8_scale == nullptr && wa->ne0 == wb->ne0) {
+        const BF16MultiSeg segs[2] = {
+            {(const uint16_t*) wa->data, Ya, wa->ne1 > 0 ? wa->ne1 : 1, ldy},
+            {(const uint16_t*) wb->data, Yb, wb->ne1 > 0 ? wb->ne1 : 1, ldy},
+        };
+        const bool ct = g_cold.begin();
+        gm.bf16_multi(X, segs, 2, T, wa->ne0, 0.0f);
+        if (ct) g_cold.end("bf16_multi", na + "+" + nb, T, segs[0].N + segs[1].N, wa->ne0);
+        if (X_lo) gm.bf16_multi(X_lo, segs, 2, T, wa->ne0, 1.0f);
+#if defined(STRATA_HAVE_LORA)
+        if (g_pf_lora_h != nullptr) {
+            if (wa->lora != nullptr)
+                strata::kernels::lora_prefill_add_bf16(X, *wa->lora, Ya, (int) T, g_pf_lora_h, 0, (int) ldy,
+                                                       gm.cublas_handle(), gm.stream());
+            if (wb->lora != nullptr)
+                strata::kernels::lora_prefill_add_bf16(X, *wb->lora, Yb, (int) T, g_pf_lora_h, 0, (int) ldy,
+                                                       gm.cublas_handle(), gm.stream());
+        }
+#endif
+        return true;
+    }
+    if (!bf16_proj(gm, wa, X, Ya, T, na, err, ldy, X_lo)) return false;
+    if (!bf16_proj(gm, wb, X, Yb, T, nb, err, ldy, X_lo)) return false;
+    return true;
+}
 
 }  // namespace
 
@@ -5379,8 +5408,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else {
                         if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
                     }
-                    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-                    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    if (!bf16_proj_pair(m.gemm, wa, wb, m.mixed_bf, m.ab, m.ab + HV, T, v.name("ssm_alpha.weight"),
+                                        v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo))
+                        return false;
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
@@ -11421,8 +11451,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             float* ys[2] = {m.qkv, m.z};
                             if (!native_proj_multi(m.gemm, ws, ys, 2, m.mixed_h, T, err)) return false;
                         }
-                        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-                        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                        if (!bf16_proj_pair(m.gemm, wa, wb, m.mixed_bf, m.ab, m.ab + HV, T, v.name("ssm_alpha.weight"),
+                                            v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo))
+                            return false;
                         pt.mark(kPfGdnConv, cs);
                         gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
                         bool fused_gdn = false;
@@ -12064,6 +12095,35 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                          (long long) p->stage_le_, (long long) p->stats_.experts_direct,
                          (long long) p->stats_.experts_resident, (long long) p->stats_.experts_streamed);
     }
+    return true;
+}
+bool bf16_proj_pair(Gemm& gm, const core::WeightRef* wa, const core::WeightRef* wb, const uint16_t* X, float* Ya,
+                    float* Yb, int64_t T, const std::string& na, const std::string& nb, std::string& err,
+                    int64_t ldy = 0, const uint16_t* X_lo = nullptr) {
+    if (wa->kind == core::WeightKind::Bf16InF32 && wb->kind == core::WeightKind::Bf16InF32 && wa->data && wb->data &&
+        wa->q8_scale == nullptr && wb->q8_scale == nullptr && wa->ne0 == wb->ne0) {
+        const BF16MultiSeg segs[2] = {
+            {(const uint16_t*) wa->data, Ya, wa->ne1 > 0 ? wa->ne1 : 1, ldy},
+            {(const uint16_t*) wb->data, Yb, wb->ne1 > 0 ? wb->ne1 : 1, ldy},
+        };
+        const bool ct = g_cold.begin();
+        gm.bf16_multi(X, segs, 2, T, wa->ne0, 0.0f);
+        if (ct) g_cold.end("bf16_multi", na + "+" + nb, T, segs[0].N + segs[1].N, wa->ne0);
+        if (X_lo) gm.bf16_multi(X_lo, segs, 2, T, wa->ne0, 1.0f);
+#if defined(STRATA_HAVE_LORA)
+        if (g_pf_lora_h != nullptr) {
+            if (wa->lora != nullptr)
+                strata::kernels::lora_prefill_add_bf16(X, *wa->lora, Ya, (int) T, g_pf_lora_h, 0, (int) ldy,
+                                                       gm.cublas_handle(), gm.stream());
+            if (wb->lora != nullptr)
+                strata::kernels::lora_prefill_add_bf16(X, *wb->lora, Yb, (int) T, g_pf_lora_h, 0, (int) ldy,
+                                                       gm.cublas_handle(), gm.stream());
+        }
+#endif
+        return true;
+    }
+    if (!bf16_proj(gm, wa, X, Ya, T, na, err, ldy, X_lo)) return false;
+    if (!bf16_proj(gm, wb, X, Yb, T, nb, err, ldy, X_lo)) return false;
     return true;
 }
 

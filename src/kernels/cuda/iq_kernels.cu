@@ -1815,7 +1815,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, int NT = 256, int LNT = LDS_NT>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+template<int TD, int NT = 256, int LNT = LDS_NT, bool SKIP_HOT = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -1834,6 +1834,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e0 >= e1) return;
+    if constexpr (SKIP_HOT) { if (e1 - e0 > 8) return; }
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if constexpr (TD == 18) {
         sgrid[tid] = iq3xxs_grid[tid];
@@ -2086,7 +2087,7 @@ bool gu_nt512() {
     return per_dev[dev] == 2;
 }
 
-template<int TG, int NT = 256, int LNT = LDS_NT>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
+template<int TG, int NT = 256, int LNT = LDS_NT, bool SKIP_HOT = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -2108,6 +2109,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e0 >= e1) return;
+    if constexpr (SKIP_HOT) { if (e1 - e0 > 8) return; }
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if constexpr (kHasGrid) {
         const GT* gsrc = GridOf<TG>::src();
@@ -2455,7 +2457,105 @@ namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 }  // namespace
 
+#include "moe_sh9_q4.cuh"
+#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+#include "moe_tc_kq_w64.cuh"
+#endif
+
 void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
+
+bool native_expert_sh9_enabled() {
+#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+    const char* v = std::getenv("STRATA_MOE_SH9");
+    if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_IQ3_SH9");
+    if (v == nullptr || v[0] == '\0') v = std::getenv("SLENDER_MOE_SH9");
+    if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+    static std::atomic<int> per_dev[64];   // 0 unknown, 1 off, 2 on
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int cur = per_dev[dev].load(std::memory_order_acquire);
+    if (cur == 0) {
+        int maj = 0, mnr = 0;
+        cudaFuncAttributes fa{};
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        strata::cc_major_of(maj) == 12 && strata::cc_minor_of(mnr) == 0 &&
+                        cudaFuncGetAttributes(&fa, native_gu_fused_sh9_kernel<12>) == cudaSuccess &&
+                        fa.binaryVersion >= 75;
+        (void) cudaGetLastError();
+        cur = ok ? 2 : 1;
+        per_dev[dev].store(cur, std::memory_order_release);
+    }
+    return cur == 2;
+#else
+    return false;
+#endif
+}
+
+bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
+#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+    return n_embd == 2048 && n_ff == 512 && moe_sh9_type_ok(gu_type) && moe_sh9_type_ok(d_type) &&
+           !g_grouped_v1 && exp_mode() == 8 && gu_nt512() && g_exp_phase == 0;
+#else
+    (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
+    return false;
+#endif
+}
+
+bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                               const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                               int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out,
+                               const void* sh_gate, const void* sh_up, const void* sh_down, void* sh_hq, float* sh_out,
+                               int sh_ntok, void* stream) {
+#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+    if (!native_expert_sh9_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.mixed_gu() || L.act != 0 ||
+        L.had_block != 0 || L.tail_off != 0 || nib_layout(L) || cap_groups <= 0 || cap_entries <= 0 ||
+        sh_ntok < 1 || sh_ntok > 8 || !sh_gate || !sh_up || !sh_down || !sh_hq || !sh_out)
+        return false;
+    cudaStream_t s = (cudaStream_t) stream;
+    const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float);
+    const size_t fa = (f + 255) & ~(size_t) 255;
+    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+    const auto* X = (const block_q8_1*) x_q8_1;
+    const uint8_t* sh_g = (const uint8_t*) sh_gate;
+    const uint8_t* sh_u = (const uint8_t*) sh_up;
+    const uint8_t* sh_d = (const uint8_t*) sh_down;
+    block_q8_1* sh_hq_p = (block_q8_1*) sh_hq;
+
+    const dim3 gl_gu((unsigned) (L.n_ff / 32), (unsigned) (cap_groups + 1));
+    const size_t sh_gu = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+    switch (L.gu_type) {
+        case 8:  launch_pdl(native_gu_fused_sh9_kernel<8>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        case 12: launch_pdl(native_gu_fused_sh9_kernel<12>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        case 13: launch_pdl(native_gu_fused_sh9_kernel<13>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+#ifdef STRATA_Q6K_EXPERTS
+        case 14: launch_pdl(native_gu_fused_sh9_kernel<14>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+#endif
+        case 23: launch_pdl(native_gu_fused_sh9_kernel<23>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        default: return false;
+    }
+    const dim3 gl_dn((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) (cap_groups + 1));
+    const size_t sh_dn = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+    switch (L.d_type) {
+        case 8:  launch_pdl(native_down_lds_sh9_kernel<8>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+        case 12: launch_pdl(native_down_lds_sh9_kernel<12>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+        case 13: launch_pdl(native_down_lds_sh9_kernel<13>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+#ifdef STRATA_Q6K_EXPERTS
+        case 14: launch_pdl(native_down_lds_sh9_kernel<14>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+#endif
+        case 23: launch_pdl(native_down_lds_sh9_kernel<23>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+        default: return false;
+    }
+    strata::dispatch::kernel(strata::dispatch::kExpert, 2, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+    check("native_expert_grouped_sh9");
+    return true;
+#else
+    (void) L; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent_dst; (void) ent_tok;
+    (void) cap_groups; (void) cap_entries; (void) x_q8_1; (void) scratch; (void) out;
+    (void) sh_gate; (void) sh_up; (void) sh_down; (void) sh_hq; (void) sh_out; (void) sh_ntok; (void) stream;
+    return false;
+#endif
+}
 
 
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
@@ -2596,7 +2696,27 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = !mixed_gu && !hip_gu_done && !has_lora && !nib_layout(L) && L.act == 0 && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+    // Opt-in Wide-64 Swap-AB INT8 TC K-quant grouped MoE + Hot/Cold cnt>8 disjoint split (STRATA_MOE_W64_TC=1..7, T>=32).
+    bool w64_tc_gu_done = false;
+    bool w64_tc_hot_gu = false;
+    bool w64_tc_hot_dn = false;
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+    if (!mixed_gu && !has_lora && !hip_gu_done && !nib_layout(L) && L.act == 0 && !v1 && g_exp_phase == 0 && em0 == 8 &&
+        cap_entries >= 256) {
+        const bool hot_cold_ok = gu_nt512() && L.n_embd == 2048 && (L.n_ff % 32) == 0;
+        const int w64_rc = launch_moe_w64_tc_kq(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                                X, scratch, out, hot_cold_ok, s);
+        if (w64_rc == 1) {
+            strata::dispatch::kernel(strata::dispatch::kExpert, 3, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+            check("native_expert_grouped/w64_tc_kq");
+            return;
+        }
+        w64_tc_gu_done = (w64_rc == 2);
+        w64_tc_hot_gu = (w64_rc == 3 || w64_rc == 4);
+        w64_tc_hot_dn = (w64_rc == 3);
+    }
+#endif
+    const bool fused_gu = w64_tc_gu_done || (!mixed_gu && !hip_gu_done && !has_lora && !nib_layout(L) && L.act == 0 && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
@@ -2604,18 +2724,30 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            L.gu_type == 14 ||
 #endif
                            L.gu_type == 40) &&
-                          L.n_ff % 32 == 0;
-    if (fused_gu && g_exp_phase != 2) {
+                          L.n_ff % 32 == 0);
+    if (fused_gu && g_exp_phase != 2 && !w64_tc_gu_done) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         // Use LNT=8 when T=5..8 (or small-group wide batches) and N<=2560 so hot experts read weights once
         // without hurting SMEM/register occupancy on T=1..4 or N=4096.
-        const bool lnt8 = (L.n_embd <= 2560) && (cap_entries > LDS_NT) && (cap_groups <= LDS_NT || cap_entries > 32);
+        const bool lnt8 = !w64_tc_hot_gu && (L.n_embd <= 2560) && (cap_entries > LDS_NT) && (cap_groups <= LDS_NT || cap_entries > 32);
         const size_t sh = (size_t) (lnt8 ? LDS_NT_WIDE : LDS_NT) * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.gu_type == 8 || (L.gu_type >= 10 && L.gu_type <= 13)
 #ifdef STRATA_Q6K_EXPERTS
                                                                 || L.gu_type == 14
 #endif
                                                                 || L.gu_type == 23);   // K-quant / Q8_0 / IQ4_XS gate-up of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+        if (w64_tc_hot_gu) {
+            switch (L.gu_type) {
+                case 12: launch_pdl(native_gu_fused_kernel<12, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                case 13: launch_pdl(native_gu_fused_kernel<13, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+#ifdef STRATA_Q6K_EXPERTS
+                case 14: launch_pdl(native_gu_fused_kernel<14, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+#endif
+                default: break;
+            }
+        } else
+#endif
         if (lnt8) launch_gu_fused_lnt<LDS_NT_WIDE>(L, gl, sh, nt512, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq);
         else      launch_gu_fused_lnt<LDS_NT>(L, gl, sh, nt512, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq);
         check("native_expert_grouped/gu fused");
@@ -2787,13 +2919,25 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
-        const bool lnt8 = (L.n_ff <= 2560) && (cap_entries > LDS_NT) && (cap_groups <= LDS_NT || cap_entries > 32);
+        const bool lnt8 = !w64_tc_hot_dn && (L.n_ff <= 2560) && (cap_entries > LDS_NT) && (cap_groups <= LDS_NT || cap_entries > 32);
         const size_t sh = (size_t) (lnt8 ? LDS_NT_WIDE : LDS_NT) * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.d_type == 8 || L.d_type == 12 || L.d_type == 13 || L.d_type == 23
 #ifdef STRATA_Q6K_EXPERTS
                                                               || L.d_type == 14
 #endif
                                                               );   // K-quant / Q8_0 / IQ4_XS down of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+        if (w64_tc_hot_dn) {
+            switch (L.d_type) {
+                case 12: launch_pdl(native_down_lds_kernel<12, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 13: launch_pdl(native_down_lds_kernel<13, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+#ifdef STRATA_Q6K_EXPERTS
+                case 14: launch_pdl(native_down_lds_kernel<14, 512, LDS_NT, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+#endif
+                default: break;
+            }
+        } else
+#endif
         if (lnt8) launch_down_lds_lnt<LDS_NT_WIDE>(L, gl, sh, nt512, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
         else      launch_down_lds_lnt<LDS_NT>(L, gl, sh, nt512, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
         check("native_expert_grouped/down");

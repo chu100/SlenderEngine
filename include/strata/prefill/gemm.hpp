@@ -30,6 +30,14 @@ struct NativeMultiSeg {
     int64_t ldy = 0;
 };
 
+/// One segment for `Gemm::bf16_multi`: `(W, Y, N, ldy)` sharing the same BF16 `X[T, K]`.
+struct BF16MultiSeg {
+    const uint16_t* W = nullptr;
+    float* Y = nullptr;
+    int64_t N = 0;
+    int64_t ldy = 0;
+};
+
 
 class Gemm {
 public:
@@ -54,6 +62,11 @@ public:
     /// (prefill's xn16 with its f16img writers): that path skips the conversion; any other converts back.
     void bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
               float beta = 0.0f, int64_t ldx = 0, bool x_f16 = false);
+    /// Compute 1..3 small BF16 projections sharing the SAME BF16 activation `X[T, K]` in one Tensor-Core launch
+    /// (e.g. GDN `ssm_alpha` + `ssm_beta`, reading `X` once). Falls back to sequential `bf16()` on HIP / pre-sm_80 /
+    /// ineligible shapes (`STRATA_PF_BF16_MULTI=0` disables the fused launch).
+    void bf16_multi(const uint16_t* X, const BF16MultiSeg* segs, int num_segs, int64_t T, int64_t K,
+                    float beta = 0.0f);
     /// true when bf16() runs its products through FP16 tensor cores here (Turing, STRATA_BF16_TC): where X may be FP16
     bool bf16_converts_x() const;
 

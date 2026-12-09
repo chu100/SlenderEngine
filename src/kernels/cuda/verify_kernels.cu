@@ -2638,13 +2638,23 @@ void gdn_step_norm_multi_t(float* state, const float* h, int conv_channels, cons
     // 3-13%; one row: no gain, the old kernel stays) - bitwise equal in every case
     if (split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) {
         const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
-        if (t_out_begin >= n_tok) {   // no outputs (the commit): the state only
+        constexpr int kReplayWideT = kVerifyMaxT > 16 ? 16 : kVerifyMaxT;
+        if (t_out_begin >= n_tok && n_tok <= kReplayWideT) {   // no outputs (the commit): the state only
             if (n_tok > kVerifyNarrowT)
-                gdn_state_replay_kernel<StateT, kVerifyMaxT><<<grid, block, 0, cs>>>(
+                gdn_state_replay_kernel<StateT, kReplayWideT><<<grid, block, 0, cs>>>(
                     reinterpret_cast<StateT*>(state), h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
             else
                 gdn_state_replay_kernel<StateT, kVerifyNarrowT><<<grid, block, 0, cs>>>(
                     reinterpret_cast<StateT*>(state), h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
+        } else if (t_out_begin >= n_tok) {
+            if (n_keep != nullptr) {
+                gdn_step_commit_kernel<StateT, false><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, cs>>>(
+                    reinterpret_cast<StateT*>(state), h, conv_channels, gate, beta, h_k, h_v, n_keep, n_tok);
+            } else {
+                gdn_step_split_kernel<StateT, false, false><<<grid, block, 0, cs>>>(
+                    reinterpret_cast<StateT*>(state), h, conv_channels, gate, beta, y, h_k, h_v, n_tok, nullptr,
+                    t_out_begin, nullptr);
+            }
         } else {
             if (corr_out != nullptr)
                 gdn_step_split_kernel<StateT, true, true><<<grid, block, 0, cs>>>(
@@ -2833,11 +2843,11 @@ namespace {
 // 7+ tokens lost its last entries).  A window of 9..16 rows (up to 160 entries) runs the same kernel on 256 threads;
 // one block size per window class, so a narrow window launches exactly the 128-thread kernel it always did.
 constexpr int kResidentPlanNarrow = 128;
-constexpr int kResidentPlanMax = kVerifyMaxT > kVerifyNarrowT ? 256 : kResidentPlanNarrow;
+constexpr int kResidentPlanMax = kVerifyMaxT > 32 ? 1024 : (kVerifyMaxT > 16 ? 512 : (kVerifyMaxT > kVerifyNarrowT ? 256 : kResidentPlanNarrow));
 static_assert(kVerifyNarrowT * 10 <= kResidentPlanNarrow, "resident_plan: one thread per entry");
 static_assert(kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread per entry");
 // the parallel scan keeps one partial sum per warp in s_wsum[NT / 32] and packs (entries << 16 | groups) in an int
-static_assert(kResidentPlanMax <= 256 && kResidentPlanMax % 32 == 0, "resident_plan: at most 8 warps");
+static_assert(kResidentPlanMax <= 1024 && kResidentPlanMax % 32 == 0, "resident_plan: at most 32 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
 template <int NT>
 __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,

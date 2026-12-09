@@ -2484,6 +2484,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                shared_expert_native_bf16_enabled();
     };
     bool sg_gated_[2] = {false, false};     // per group: the combine applies the shared gate
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    struct Sh9State {
+        bool active = false;
+        bool forked = false;
+        const void* gate = nullptr;
+        const void* up = nullptr;
+        const void* down = nullptr;
+    };
+    Sh9State sh9_[2];
+#endif
     bool hit_pl_ready_[2] = {false, false}; // W5-D1: per group: hit_pl_ already built by fused router+doorbell+hitplan
     if (!batch_rec_) groups_[T] = G;
     // Programmatic dependent launch (pdl.hpp; sm_90+, STRATA_PDL auto ON for all-resident sm_120 graphs, STRATA_PDL=0/1 overrides):
@@ -3954,7 +3964,47 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const char* e = std::getenv("STRATA_SH_FORK_LATE");
             return !e || e[0] != '0';
         }();
-        const bool sh_fork = sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        bool sh9_want = false;
+        {
+            const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
+            const bool sh9_lora =
+#if defined(STRATA_HAVE_LORA)
+                (ll != nullptr && (ll->has_shexp() || ll->has_moe()));
+#else
+                false;
+#endif
+            if (ar_on() && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
+                !sh9_lora && lay_sh9.native && !lay_sh9.has_cold(l) && (size_t) l < lay_sh9.fmt.size() &&
+                lay_sh9.fmt[(size_t) l].n_embd == 2048 && lay_sh9.fmt[(size_t) l].n_ff == 512 &&
+                lay_sh9.fmt[(size_t) l].eff_up_type() == lay_sh9.fmt[(size_t) l].gu_type &&
+                !lay_sh9.fmt[(size_t) l].had_gu && !lay_sh9.fmt[(size_t) l].had_d &&
+                strata::kernels::native_expert_sh9_enabled() &&
+                strata::kernels::native_expert_sh9_supported(lay_sh9.fmt[(size_t) l].gu_type, lay_sh9.fmt[(size_t) l].d_type, N, g.n_ff)) {
+                const WeightRef *tsg = v.get("ffn_gate_shexp.weight"), *tsu = v.get("ffn_up_shexp.weight"),
+                                *tsd = v.get("ffn_down_shexp.weight"), *tsgi = v.get("ffn_gate_inp_shexp.weight");
+                auto sh9_shape = [](const WeightRef* w) { return (w->ne0 == 2048 && w->ne1 == 512) || (w->ne0 == 512 && w->ne1 == 2048); };
+                if (tsg && tsu && tsd && tsgi && tsg->native_data && tsu->native_data && tsd->native_data &&
+                    tsg->native_type == 8 && tsu->native_type == 8 && tsd->native_type == 8 &&
+                    sh9_shape(tsg) && sh9_shape(tsu) && sh9_shape(tsd)) {
+#if STRATA_EXPERT_NIBBLE_BUILT
+                    sh9_want = !strata::core::nibble::layer(l).on;
+#else
+                    sh9_want = true;
+#endif
+                }
+            }
+        }
+        sh9_[grp] = {};
+#endif
+        const bool sh_fork =
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            !sh9_want &&
+#endif
+            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        sh9_[grp].forked = sh_fork;
+#endif
         const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
         cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
         if (sh_fork && !sh_fork_late) {
@@ -4210,6 +4260,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (sh9_want && sg_ready) {
+                sh9_[grp] = {true, false, wsg->native_data, wsu->native_data, wsd->native_data};
+                sg_gated_[grp] = true;
+            } else
+#endif
             try {
                 const bool lfuse_pair_ok = g_lfuse() && g_lfuse_pair() && dec_batch && n > 1 && n <= 8 &&
                                            shared_expert_native_bf16_enabled();
@@ -4426,6 +4482,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (sh9_[grp].active) {
+                bool sh9_ran = false;
+                if (lay.native) {
+                    const auto& f = lay.fmt[(size_t) l];
+                    NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                    sh9_ran = native_expert_grouped_sh9(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap,
+                                                        nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, parts_out,
+                                                        sh9_[grp].gate, sh9_[grp].up, sh9_[grp].down,
+                                                        xq_, shared_ + tb * N, n, cs);
+                }
+                if (!sh9_ran) {
+                    err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
+                    return false;
+                }
+            } else
+#endif
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
             stamp(l, 20, grp);
         } else if (zero_doorbell) {
@@ -4643,9 +4716,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
-        if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
+        if (
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            sh9_[grp].forked &&
+#endif
+            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
             cudaStreamWaitEvent(cs, ev_join_, 0);
         }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        sh9_[grp] = {};
+#endif
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated, 4 hits+mapped)",
                                 (long) (combine_mapped ? 4 : sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
         if (combine_mapped) {
@@ -4931,17 +5011,17 @@ std::string Verifier::profile_by_t_report() {
                                           "(gap)", "head", "hc0 norm", "hc0 down", "hc0 up", "hc1 norm", "hc1 down", "hc1 up"};
     std::string out;
     char b[96];
-    for (int T = 1; T <= 8; ++T) {
-        if (prof_t_win_[T] == 0) continue;
+    for (int T = 1; T <= strata::kernels::kVerifyLongT; ++T) {
+        if (prof_t_win_[T] == 0 || (size_t) T >= prof_t_sum_.size()) continue;
         double total = 0;
         std::snprintf(b, sizeof b, "T%d (n=%lld):", T, (long long) prof_t_win_[T]);
         out += b;
         for (int k = 0; k < 2; ++k) {
             out += k == 0 ? " GDN[" : " | QSA[";
             for (int i = 0; i < kProfPer; ++i) {
-                if (prof_t_sum_[T][k][i] <= 0) continue;
-                total += prof_t_sum_[T][k][i];
-                std::snprintf(b, sizeof b, " %s %.3f", names[i], prof_t_sum_[T][k][i] / 1e6 / (double) prof_t_win_[T]);
+                if (prof_t_sum_[(size_t) T][k][i] <= 0) continue;
+                total += prof_t_sum_[(size_t) T][k][i];
+                std::snprintf(b, sizeof b, " %s %.3f", names[i], prof_t_sum_[(size_t) T][k][i] / 1e6 / (double) prof_t_win_[T]);
                 out += b;
             }
             out += " ]";
@@ -4949,7 +5029,7 @@ std::string Verifier::profile_by_t_report() {
         std::snprintf(b, sizeof b, " | total %.2f ms\n", total / 1e6 / (double) prof_t_win_[T]);
         out += b;
     }
-    std::memset(prof_t_sum_, 0, sizeof prof_t_sum_);
+    prof_t_sum_.clear();
     std::memset(prof_t_win_, 0, sizeof prof_t_win_);
     return out;
 }
@@ -5419,9 +5499,10 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
     double before[2][kProfPer];
     std::memcpy(before, prof_sum_, sizeof before);
     accumulate_profile_inner(stamps);
-    if (last_t_ >= 1 && last_t_ <= 8) {
+    if (last_t_ >= 1 && last_t_ <= strata::kernels::kVerifyLongT) {
+        if (prof_t_sum_.empty()) prof_t_sum_.assign((size_t) strata::kernels::kVerifyLongT + 1, {});
         for (int k = 0; k < 2; ++k)
-            for (int i = 0; i < kProfPer; ++i) prof_t_sum_[last_t_][k][i] += prof_sum_[k][i] - before[k][i];
+            for (int i = 0; i < kProfPer; ++i) prof_t_sum_[(size_t) last_t_][k][i] += prof_sum_[k][i] - before[k][i];
         ++prof_t_win_[last_t_];
     }
 }
