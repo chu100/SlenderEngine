@@ -23,7 +23,7 @@
 #  endif
 #  include <windows.h>
 #else
-extern char** environ;
+extern "C" char** environ;
 #endif
 
 namespace slender {
