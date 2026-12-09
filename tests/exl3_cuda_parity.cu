@@ -22,6 +22,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace strata::kernels {
+void exl3_set_bench_phase(int phase) noexcept;
+}
+
 namespace {
 
 #define CUDA_CHECK(call)                                                                          \
@@ -584,15 +588,16 @@ int main(int argc, char** argv) {
     unsigned long long* d_grp_ptr = nullptr;
     int32_t *d_grp_start = nullptr, *d_n_groups = nullptr, *d_ent_dst = nullptr, *d_ent_tok = nullptr;
 
+    const int max_total_e = 128;
     CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
     CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(max_T) * 2 * static_cast<size_t>(n_embd) * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_scratch, strata::kernels::native_expert_scratch_bytes(max_T * 2, n_ff)));
+    CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(max_total_e) * static_cast<size_t>(n_embd) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_scratch, strata::kernels::native_expert_scratch_bytes(max_total_e, n_ff)));
     CUDA_CHECK(cudaMalloc(&d_grp_ptr, 16 * sizeof(unsigned long long)));
     CUDA_CHECK(cudaMalloc(&d_grp_start, 17 * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_n_groups, sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_ent_dst, static_cast<size_t>(max_T) * 2 * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_ent_tok, static_cast<size_t>(max_T) * 2 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_ent_dst, static_cast<size_t>(max_total_e) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_ent_tok, static_cast<size_t>(max_total_e) * sizeof(int32_t)));
 
     for (const auto& sp : specs) {
         const auto L = strata::kernels::native_expert_layout(sp.exl3_type, sp.exl3_type, sp.exl3_type, n_embd, n_ff);
@@ -727,25 +732,29 @@ int main(int argc, char** argv) {
     }
 
     // -----------------------------------------------------------------------
-    // Test 5: Throughput microbenchmark (8 experts x T = 1, 4, 8)
+    // Test 5: DRAM-Cold Throughput microbenchmark (8 experts x T = 1, 4, 8)
+    //   Rotates across 64 distinct expert blobs (~96 MiB for 4bpw, ~64 MiB for
+    //   2.5bpw, both > 32 MiB L2 cache) to measure true DRAM-cold bandwidth,
+    //   with separate gu / down / total breakdown plus Q4_K_M comparison.
     // -----------------------------------------------------------------------
-    std::printf("\n[Test 5] Throughput microbenchmark (8 experts, n_embd=%lld, n_ff=%lld)\n",
+    std::printf("\n[Test 5] DRAM-cold throughput microbenchmark (8 experts rotating over 64 blobs, n_embd=%lld, n_ff=%lld)\n",
                 (long long) n_embd, (long long) n_ff);
     {
-        constexpr int kNumExp = 8;
-        constexpr int kWarmup = 20;
-        constexpr int kIters  = 100;
-        const int bench_Ts[]  = {1, 4, 8};
+        constexpr int kNumExp   = 8;
+        constexpr int kPoolSets = 8;
+        constexpr int kPoolExp  = kNumExp * kPoolSets;  // 64 distinct blobs (> 60 MiB even at 2.5bpw)
+        constexpr int kWarmup   = 16;
+        constexpr int kIters    = 80;                   // 10 full rotations over all 64 blobs
+        const int bench_Ts[]    = {1, 4, 8};
 
         struct BenchSpec {
             const char* name;
-            uint8_t* d_blob;
-            size_t blob_bytes;
+            const std::vector<uint8_t>* host_blob;
             int exl3_type;
         };
         const BenchSpec bspecs[] = {
-            {"4.17bpw (EXL3_4_0)", d_blob417, blob417.size(), strata::kernels::kExl3_4_0},
-            {"2.65bpw (EXL3_2_5)", d_blob265, blob265.size(), strata::kernels::kExl3_2_5},
+            {"4.17bpw (EXL3_4_0)", &blob417, strata::kernels::kExl3_4_0},
+            {"2.65bpw (EXL3_2_5)", &blob265, strata::kernels::kExl3_2_5},
         };
 
         float* d_bout = nullptr;
@@ -753,19 +762,43 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc(&d_bout, static_cast<size_t>(kNumExp * 8) * static_cast<size_t>(n_embd) * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_bscr, strata::kernels::native_expert_scratch_bytes(kNumExp * 8, n_ff)));
 
+        unsigned long long* d_ptr_sets = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_ptr_sets, static_cast<size_t>(kPoolSets) * static_cast<size_t>(kNumExp) * sizeof(unsigned long long)));
+
         cudaEvent_t ev0 = nullptr, ev1 = nullptr;
         CUDA_CHECK(cudaEventCreate(&ev0));
         CUDA_CHECK(cudaEventCreate(&ev1));
 
         for (const auto& bs : bspecs) {
             const auto L = strata::kernels::native_expert_layout(bs.exl3_type, bs.exl3_type, bs.exl3_type, n_embd, n_ff);
+            const size_t blob_bytes = bs.host_blob->size();
+            const size_t gu_bytes   = 2u * strata::kernels::exl3_trellis_bytes(n_embd, n_ff, strata::kernels::exl3_bpw_x2(bs.exl3_type)) +
+                                      2u * static_cast<size_t>(n_embd + n_ff) * sizeof(uint16_t);
+            const size_t down_bytes = strata::kernels::exl3_trellis_bytes(n_ff, n_embd, strata::kernels::exl3_bpw_x2(bs.exl3_type)) +
+                                      static_cast<size_t>(n_embd + n_ff) * sizeof(uint16_t);
+
+            uint8_t* d_pool = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_pool, static_cast<size_t>(kPoolExp) * blob_bytes));
+            for (int i = 0; i < kPoolExp; ++i) {
+                CUDA_CHECK(cudaMemcpy(d_pool + static_cast<size_t>(i) * blob_bytes,
+                                      bs.host_blob->data(), blob_bytes, cudaMemcpyHostToDevice));
+            }
+            std::vector<unsigned long long> h_ptr_sets(static_cast<size_t>(kPoolExp));
+            for (int i = 0; i < kPoolExp; ++i) {
+                h_ptr_sets[i] = reinterpret_cast<unsigned long long>(d_pool + static_cast<size_t>(i) * blob_bytes);
+            }
+            CUDA_CHECK(cudaMemcpy(d_ptr_sets, h_ptr_sets.data(),
+                                  h_ptr_sets.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice));
+
+            std::printf("  --- %s (blob=%.2f MiB, pool=%.1f MiB) ---\n",
+                        bs.name, static_cast<double>(blob_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(blob_bytes * kPoolExp) / (1024.0 * 1024.0));
+
             for (int T : bench_Ts) {
                 const int total_e = kNumExp * T;
-                unsigned long long h_ptrs[kNumExp];
                 int32_t h_starts[kNumExp + 1];
                 std::vector<int32_t> h_dst(total_e), h_tok(total_e);
                 for (int g = 0; g < kNumExp; ++g) {
-                    h_ptrs[g]   = reinterpret_cast<unsigned long long>(bs.d_blob);
                     h_starts[g] = g * T;
                     for (int t = 0; t < T; ++t) {
                         h_dst[g * T + t] = g * T + t;
@@ -775,40 +808,156 @@ int main(int argc, char** argv) {
                 h_starts[kNumExp] = total_e;
                 const int32_t ng = kNumExp;
 
-                CUDA_CHECK(cudaMemcpy(d_grp_ptr, h_ptrs, sizeof(h_ptrs), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_grp_start, h_starts, sizeof(h_starts), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_n_groups, &ng, sizeof(ng), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_ent_dst, h_dst.data(), h_dst.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_ent_tok, h_tok.data(), h_tok.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+                auto bench_phase = [&](int phase, bool cold) -> double {
+                    strata::kernels::exl3_set_bench_phase(phase);
+                    for (int i = 0; i < kWarmup; ++i) {
+                        const unsigned long long* p = cold ? (d_ptr_sets + static_cast<size_t>((i % kPoolSets) * kNumExp)) : d_ptr_sets;
+                        strata::kernels::exl3_expert_grouped(
+                            L, p, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
+                            kNumExp, total_e, d_x, d_bscr, d_bout, nullptr, 0);
+                    }
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    CUDA_CHECK(cudaEventRecord(ev0));
+                    for (int i = 0; i < kIters; ++i) {
+                        const unsigned long long* p = cold ? (d_ptr_sets + static_cast<size_t>((i % kPoolSets) * kNumExp)) : d_ptr_sets;
+                        strata::kernels::exl3_expert_grouped(
+                            L, p, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
+                            kNumExp, total_e, d_x, d_bscr, d_bout, nullptr, 0);
+                    }
+                    CUDA_CHECK(cudaEventRecord(ev1));
+                    CUDA_CHECK(cudaEventSynchronize(ev1));
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                    return (static_cast<double>(ms) * 1000.0) / kIters;
+                };
+
+                const double us_gu_cold   = bench_phase(1, true);
+                const double us_dn_cold   = bench_phase(2, true);
+                const double us_tot_cold  = bench_phase(0, true);
+                const double us_tot_warm  = bench_phase(0, false);
+                strata::kernels::exl3_set_bench_phase(0);
+
+                // Also measure CUDA/HIP Graph replay (8 disjoint sets inside 1 captured graph)
+                double us_graph_cold = 0.0;
+                {
+                    cudaStream_t gst = nullptr;
+                    cudaGraph_t gr = nullptr;
+                    cudaGraphExec_t gex = nullptr;
+                    CUDA_CHECK(cudaStreamCreate(&gst));
+#if defined(__HIPCC__)
+                    CUDA_CHECK(cudaStreamBeginCapture(gst, hipStreamCaptureModeGlobal));
+#else
+                    CUDA_CHECK(cudaStreamBeginCapture(gst, cudaStreamCaptureModeGlobal));
+#endif
+                    for (int set_i = 0; set_i < kPoolSets; ++set_i) {
+                        const unsigned long long* p = d_ptr_sets + static_cast<size_t>(set_i * kNumExp);
+                        strata::kernels::exl3_expert_grouped(
+                            L, p, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
+                            kNumExp, total_e, d_x, d_bscr, d_bout, gst, 0);
+                    }
+                    CUDA_CHECK(cudaStreamEndCapture(gst, &gr));
+                    CUDA_CHECK(cudaGraphInstantiate(&gex, gr, nullptr, nullptr, 0));
+                    for (int i = 0; i < 2; ++i) CUDA_CHECK(cudaGraphLaunch(gex, gst));
+                    CUDA_CHECK(cudaStreamSynchronize(gst));
+                    CUDA_CHECK(cudaEventRecord(ev0, gst));
+                    constexpr int kGraphReps = kIters / kPoolSets;
+                    for (int i = 0; i < kGraphReps; ++i) CUDA_CHECK(cudaGraphLaunch(gex, gst));
+                    CUDA_CHECK(cudaEventRecord(ev1, gst));
+                    CUDA_CHECK(cudaEventSynchronize(ev1));
+                    float gms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&gms, ev0, ev1));
+                    us_graph_cold = (static_cast<double>(gms) * 1000.0) / static_cast<double>(kGraphReps * kPoolSets);
+                    CUDA_CHECK(cudaGraphExecDestroy(gex));
+                    CUDA_CHECK(cudaGraphDestroy(gr));
+                    CUDA_CHECK(cudaStreamDestroy(gst));
+                }
+
+                const double gbs_gu    = (static_cast<double>(gu_bytes)   * kNumExp) / (us_gu_cold    * 1e3);
+                const double gbs_dn    = (static_cast<double>(down_bytes) * kNumExp) / (us_dn_cold    * 1e3);
+                const double gbs_tot   = (static_cast<double>(blob_bytes) * kNumExp) / (us_tot_cold   * 1e3);
+                const double gbs_graph = (static_cast<double>(blob_bytes) * kNumExp) / (us_graph_cold * 1e3);
+                std::printf("    T=%d COLD: gu=%6.2f us (%5.1f GB/s) | down=%6.2f us (%5.1f GB/s) | total=%6.2f us (%5.2f us/exp, %5.1f GB/s) | graph=%6.2f us (%5.1f GB/s) | L2-warm=%6.2f us\n",
+                            T, us_gu_cold, gbs_gu, us_dn_cold, gbs_dn, us_tot_cold, us_tot_cold / kNumExp, gbs_tot, us_graph_cold, gbs_graph, us_tot_warm);
+            }
+
+            CUDA_CHECK(cudaFree(d_pool));
+        }
+
+        // Reference comparison: Q4_K (GGML type 12) DRAM-cold 8 experts on same shape
+        constexpr int kGgmlQ4K = 12;
+        if (strata::kernels::native_expert_supported(kGgmlQ4K, kGgmlQ4K, kGgmlQ4K, n_embd, n_ff)) {
+            const auto Lq = strata::kernels::native_expert_layout(kGgmlQ4K, kGgmlQ4K, kGgmlQ4K, n_embd, n_ff);
+            const size_t q_bytes = Lq.bytes;
+            uint8_t* d_qpool = nullptr;
+            void* d_xq8 = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_qpool, static_cast<size_t>(kPoolExp) * q_bytes));
+            CUDA_CHECK(cudaMemset(d_qpool, 0x11, static_cast<size_t>(kPoolExp) * q_bytes));
+            CUDA_CHECK(cudaMalloc(&d_xq8, static_cast<size_t>(8) * static_cast<size_t>(n_embd / 32) * 36u));
+            strata::kernels::quantize_q8_1_rows(d_x, 8, n_embd, d_xq8, nullptr);
+
+            std::vector<unsigned long long> h_qptrs(static_cast<size_t>(kPoolExp));
+            for (int i = 0; i < kPoolExp; ++i) {
+                h_qptrs[i] = reinterpret_cast<unsigned long long>(d_qpool + static_cast<size_t>(i) * q_bytes);
+            }
+            CUDA_CHECK(cudaMemcpy(d_ptr_sets, h_qptrs.data(),
+                                  h_qptrs.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice));
+
+            std::printf("  --- Q4_K reference (blob=%.2f MiB, pool=%.1f MiB) ---\n",
+                        static_cast<double>(q_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(q_bytes * kPoolExp) / (1024.0 * 1024.0));
+            for (int T : bench_Ts) {
+                const int total_e = kNumExp * T;
+                int32_t h_starts[kNumExp + 1];
+                std::vector<int32_t> h_dst(total_e), h_tok(total_e);
+                for (int g = 0; g < kNumExp; ++g) {
+                    h_starts[g] = g * T;
+                    for (int t = 0; t < T; ++t) {
+                        h_dst[g * T + t] = g * T + t;
+                        h_tok[g * T + t] = t;
+                    }
+                }
+                h_starts[kNumExp] = total_e;
+                const int32_t ng = kNumExp;
                 CUDA_CHECK(cudaMemcpy(d_grp_start, h_starts, sizeof(h_starts), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_n_groups, &ng, sizeof(ng), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_ent_dst, h_dst.data(), h_dst.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_ent_tok, h_tok.data(), h_tok.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
                 for (int i = 0; i < kWarmup; ++i) {
-                    strata::kernels::exl3_expert_grouped(
-                        L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
-                        kNumExp, total_e, d_x, d_bscr, d_bout, nullptr, 0);
+                    const unsigned long long* p = d_ptr_sets + static_cast<size_t>((i % kPoolSets) * kNumExp);
+                    strata::kernels::native_expert_grouped(
+                        Lq, p, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
+                        kNumExp, total_e, d_xq8, d_bscr, d_bout, nullptr, 0, d_x);
                 }
                 CUDA_CHECK(cudaDeviceSynchronize());
-
                 CUDA_CHECK(cudaEventRecord(ev0));
                 for (int i = 0; i < kIters; ++i) {
-                    strata::kernels::exl3_expert_grouped(
-                        L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
-                        kNumExp, total_e, d_x, d_bscr, d_bout, nullptr, 0);
+                    const unsigned long long* p = d_ptr_sets + static_cast<size_t>((i % kPoolSets) * kNumExp);
+                    strata::kernels::native_expert_grouped(
+                        Lq, p, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
+                        kNumExp, total_e, d_xq8, d_bscr, d_bout, nullptr, 0, d_x);
                 }
                 CUDA_CHECK(cudaEventRecord(ev1));
                 CUDA_CHECK(cudaEventSynchronize(ev1));
-
                 float ms = 0.0f;
                 CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
                 const double us_call = (static_cast<double>(ms) * 1000.0) / kIters;
-                const double us_exp  = us_call / kNumExp;
-                const double eff_gbs = (static_cast<double>(bs.blob_bytes) * kNumExp) / (us_call * 1e3);
-                std::printf("  %-20s T=%d: %6.2f us/call (%5.2f us/expert, eff %.1f GB/s)\n",
-                            bs.name, T, us_call, us_exp, eff_gbs);
+                const double gbs = (static_cast<double>(q_bytes) * kNumExp) / (us_call * 1e3);
+                std::printf("    T=%d COLD: total=%6.2f us (%5.2f us/exp, %5.1f GB/s)\n",
+                            T, us_call, us_call / kNumExp, gbs);
             }
+            CUDA_CHECK(cudaFree(d_xq8));
+            CUDA_CHECK(cudaFree(d_qpool));
         }
 
         CUDA_CHECK(cudaEventDestroy(ev0));
         CUDA_CHECK(cudaEventDestroy(ev1));
+        CUDA_CHECK(cudaFree(d_ptr_sets));
         CUDA_CHECK(cudaFree(d_bout));
         CUDA_CHECK(cudaFree(d_bscr));
     }
