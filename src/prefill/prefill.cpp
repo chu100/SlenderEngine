@@ -5904,8 +5904,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_HAVE_LORA)
                     const core::LoraLayer* const ll_moe = lora_ ? lora_->layer((int) l) : nullptr;
                     const bool moe_lora_l = (ll_moe != nullptr && ll_moe->has_moe());
+                    const bool moe_lora_gu = (ll_moe != nullptr && (ll_moe->moe.gate != nullptr || ll_moe->moe.up != nullptr));
+                    const bool moe_lora_down = (ll_moe != nullptr && ll_moe->moe.down != nullptr);
 #else
                     const bool moe_lora_l = false;
+                    const bool moe_lora_gu = false;
+                    const bool moe_lora_down = false;
 #endif
                     const bool allow_fused = (m.group_cap == 0);
                     const bool mixed_gu = lay.native && lay.fmt[(size_t) l].mixed_gu();
@@ -5921,12 +5925,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     const bool nvfp4_tc_l = false;
 #endif
-                    const bool exl3_fused_l = allow_fused && !moe_lora_l && stream_all && no_peer && lay.native &&
+                    const bool exl3_fused_l = allow_fused && !moe_lora_gu && stream_all && no_peer && lay.native &&
                                               !had_gu && !had_d && layer_all_exl3(lay, l) &&
                                               strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
                                               m.mixed_h != nullptr && m.GU != nullptr && m.Hh != nullptr && m.Dm != nullptr &&
                                               m.gu_bytes >= strata::kernels::exl3_prefill_group_bytes(T * K, (int) m.g->n_expert);
-                    const bool fused_l = allow_fused && !moe_lora_l && ((use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat || nvfp4_tc_l || exl3_fused_l);
+                    const bool fused_l = allow_fused && ((!moe_lora_l && ((use_mmq && stream_all && no_peer && !lay.native && fused_geom && fused::enabled()) || fused_nat || nvfp4_tc_l)) || exl3_fused_l);
                     // Only the router needs to finish before readback. Queue the shared expert afterwards on the
                     // host-grouped path (both staged and stream_all) so it overlaps CPU grouping and streaming DMA
                     // (shared_expert only reads constant mixed_h/mixed_bf and writes dedicated sgate/sup/sh_h/shared/sg
@@ -6114,6 +6118,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 give_back(consumed);
                             }
                         }
+#if defined(STRATA_HAVE_LORA)
+                        if (exl3_fused_l && moe_lora_down) {
+                            strata::kernels::lora_moe_prefill_add(
+                                m.Hh, true, nullptr, reinterpret_cast<const int32_t*>(m.GU) + m.g->n_expert,
+                                (int) m.g->n_expert, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
+                                nullptr, 1, 0, 0);
+                        }
+#endif
                     } else {
                         // group the (token, k) pairs by expert on the host
                         pt.mark(kPfHostGroup, cs);
@@ -6552,7 +6564,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const size_t exl3_grp_b = (strata::kernels::exl3_prefill_group_bytes(
                             rows_local, (int) (std::max)((size_t) 1, order.size())) + 255u) & ~size_t(255u);
                         const size_t exl3_bnd_b = ((order.size() + 1u) * sizeof(int32_t) + 255u) & ~size_t(255u);
-                        const bool exl3_staged = !moe_lora_l && !stream_all && lay.native && !fused_l && !fz_staged &&
+                        const bool exl3_staged = !moe_lora_gu && !stream_all && lay.native && !fused_l && !fz_staged &&
                                                  !had_gu && !had_d && on_peer.empty() && !m.pp && rows_cpu == 0 &&
                                                  layer_all_exl3(lay, l) &&
                                                  strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
@@ -7220,6 +7232,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     strata::kernels::exl3_prefill_experts(
                                         eb, (int) order.size(), rows_local, N, FF, 0,
                                         m.GU, m.mixed_h, m.src_dev, m.Hh, m.Dm, m.cs);
+#if defined(STRATA_HAVE_LORA)
+                                    if (moe_lora_down) {
+                                        strata::kernels::lora_moe_prefill_add(
+                                            m.Hh, true, m.pf_lora_eids + eb.e0,
+                                            m.pf_lora_eids + order.size() + eb.e0,
+                                            eb.e1 - eb.e0, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, m.cs,
+                                            nullptr, 1, 0, 0);
+                                    }
+#endif
                                 } else if (lay.has_cold(l)) {
                                     const int nt = lay.num_tiers(l);
                                     for (int ti = 0; ti < nt; ++ti) {
@@ -9797,8 +9818,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #if defined(STRATA_HAVE_LORA)
         const core::LoraLayer* const ll_moe = lora_ ? lora_->layer((int) l) : nullptr;
         const bool moe_lora_l = (ll_moe != nullptr && ll_moe->has_moe());
+        const bool moe_lora_gu = (ll_moe != nullptr && (ll_moe->moe.gate != nullptr || ll_moe->moe.up != nullptr));
+        const bool moe_lora_down = (ll_moe != nullptr && ll_moe->moe.down != nullptr);
 #else
         const bool moe_lora_l = false;
+        const bool moe_lora_gu = false;
+        const bool moe_lora_down = false;
 #endif
         if (lm_cpu_rows > 0 && !moe_lora_l && lb.mixed != nullptr && cpu_pool_ != nullptr && m.src != nullptr && cpu_fmt != nullptr && !lay.mixed_experts &&
             !lay.is_exl3_layer(l) &&
@@ -9914,11 +9939,24 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
         const bool fp16_l = !mmq_plan(m.device).layer[(size_t) l];
         const bool lm_fused = !moe_lora_l && lm_layer_fused(l, Sn);
-        const bool lm_exl3_fused = !moe_lora_l && !lm_fused && m.group_cap == 0 && lay.native &&
+        const bool lm_exl3_fused = !moe_lora_gu && !lm_fused && m.group_cap == 0 && lay.native &&
                                    layer_all_exl3(lay, l) &&
                                    strata::kernels::exl3_prefill_fused_enabled(N, FF) &&
                                    lb.mixed_h != nullptr && m.GU != nullptr && m.Hh != nullptr && m.Dm != nullptr &&
                                    m.gu_bytes >= strata::kernels::exl3_prefill_group_bytes(G, MMQ_GROUP);
+        if (lm_exl3_fused) {
+            if (static bool said_lm_exl3 = false; !said_lm_exl3) {
+                said_lm_exl3 = true;
+                std::fprintf(stderr, "slenderengine: prompt experts (layer-major) on EXL3 Tensor-Core fused grouped kernel (SLENDER_EXL3_FUSED_PF=1)\n");
+            }
+        } else if (moe_lora_l && lay.native && layer_all_exl3(lay, l) &&
+                   strata::kernels::exl3_prefill_fused_enabled(N, FF)) {
+            if (static bool said_lm_exl3_lora_fb = false; !said_lm_exl3_lora_fb) {
+                said_lm_exl3_lora_fb = true;
+                std::fprintf(stderr, "slenderengine: prompt experts (layer-major) falling back from EXL3 fused kernel on layer %lld due to MoE gate/up LoRA\n",
+                             (long long) l);
+            }
+        }
         const bool lm_fused_any = lm_fused || lm_exl3_fused;
         const bool wmma_only = l < (int64_t) mmq_plan(m.device).wmma_only.size() && mmq_plan(m.device).wmma_only[(size_t) l];
         const bool wmma_l = !fp16_l && !lm_fused_any && pf_wmma_on(m.device) && lay.native &&
@@ -10486,6 +10524,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         fz_n_rel = 0;
                     }
                 }
+#if defined(STRATA_HAVE_LORA)
+                if (lm_exl3_fused && moe_lora_down) {
+                    const int ngx = (int) (gp.j1 - gp.j0);
+                    strata::kernels::lora_moe_prefill_add(
+                        m.Hh, true, m.pf_lora_eids + gp.j0, d_bounds + gp.b_at,
+                        ngx, *ll_moe->moe.down, m.Dm, (int) FF, (int) N, cs,
+                        nullptr, 1, 0, 0);
+                }
+#endif
                 lm_scatter_group(gp);
                 ++lm_groups;
                 ++lm_groups_fused;

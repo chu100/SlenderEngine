@@ -189,6 +189,32 @@ __device__ __forceinline__ uint32_t exl3_decode_cb_pair_t(uint32_t s0, uint32_t 
     return exl3_decode_cb_pair_t<-1>(static_cast<uint32_t>(s0), static_cast<uint32_t>(s1), cb_id);
 }
 
+__device__ __forceinline__ uint32_t exl3_shfl_tile_word(uint32_t w0, uint32_t w1, int idx, int words) {
+#if defined(__HIPCC__)
+    const uint32_t v0 = __shfl(w0, idx & 31, 32);
+    if (words <= 32) return v0;
+    const uint32_t v1 = __shfl(w1, idx & 31, 32);
+    return (idx < 32) ? v0 : v1;
+#else
+    const uint32_t v0 = __shfl_sync(0xFFFFFFFFu, w0, idx & 31);
+    if (words <= 32) return v0;
+    const uint32_t v1 = __shfl_sync(0xFFFFFFFFu, w1, idx & 31);
+    return (idx < 32) ? v0 : v1;
+#endif
+}
+
+__device__ __forceinline__ uint32_t exl3_extract_state_reg_generic(
+    uint32_t w0, uint32_t w1, int idx, int bpw_x2, int words) {
+    const int rel_b1 = (idx >> 1) * bpw_x2 + ((idx & 1) ? bpw_x2 : (bpw_x2 >> 1));
+    const int rel_b0 = rel_b1 - 16;
+    const int i0     = (rel_b0 < 0) ? (words - 1) : (rel_b0 >> 5);
+    const int i1     = (rel_b1 - 1) >> 5;
+    const uint32_t s0 = static_cast<uint32_t>((-rel_b1) & 31);
+    const uint32_t wi1 = exl3_shfl_tile_word(w0, w1, i1, words);
+    const uint32_t wi0 = exl3_shfl_tile_word(w0, w1, i0, words);
+    return exl3_shf_r(wi1, wi0, s0) & 0xFFFFu;
+}
+
 // ---------------------------------------------------------------------------
 // Register-Only 32-Thread Warp 128-Point Normalized Sylvester FWHT
 // ---------------------------------------------------------------------------
@@ -471,6 +497,75 @@ __device__ __forceinline__ void exl3_mma_kchunk_1tile(
     }
 }
 
+// Polymorphic zero-SMEM register-pipelined 128-K MMA step (BPW_X2 == 0):
+// Handles arbitrary per-expert bpw_x2 in [2..16] and all codebooks with 2-tile DRAM prefetching
+// and fast zero-loop warp-shuffle decode for common bpw_x2 in {4, 5, 8}.
+__device__ __forceinline__ void exl3_mma_kchunk_1tile_poly(
+    uint32_t smem_a_base,
+    const uint32_t*& tp,
+    size_t tile_step,
+    uint32_t& w0_a,
+    uint32_t& w0_b,
+    uint32_t& w1_a,
+    uint32_t& w1_b,
+    bool has_next_kc,
+    int rt_bpw_x2,
+    uint8_t rt_cb_id,
+    int lane,
+    float& dl0, float& dl1, float& dl2, float& dl3,
+    float& dr0, float& dr1, float& dr2, float& dr3) {
+    const int words = 4 * rt_bpw_x2;
+    const bool lo_lane = (lane < words);
+    const bool hi_lane = (words > 32) && (lane + 32 < words);
+#pragma unroll 1
+    for (int kt_loc = 0; kt_loc < 8; ++kt_loc) {
+        const uint32_t cur_a = w0_a;
+        const uint32_t cur_b = w0_b;
+        w0_a = w1_a;
+        w0_b = w1_b;
+        if (kt_loc < 6 || has_next_kc) {
+            w1_a = lo_lane ? __ldg(tp + lane) : 0u;
+            w1_b = hi_lane ? __ldg(tp + lane + 32) : 0u;
+            tp += tile_step;
+        }
+        uint32_t a0, a1, a2, a3;
+        exl3_ldmatrix_x4(a0, a1, a2, a3, smem_a_base + static_cast<uint32_t>(kt_loc << 5));
+
+        uint32_t bl0, bl1, br0, br1;
+        if (rt_bpw_x2 == 8) {
+            exl3_decode_lane_tile_reg<8, -1>(cur_a, lane, rt_cb_id, bl0, bl1, br0, br1);
+        } else if (rt_bpw_x2 == 5) {
+            exl3_decode_lane_tile_reg<5, -1>(cur_a, lane, rt_cb_id, bl0, bl1, br0, br1);
+        } else if (rt_bpw_x2 == 4) {
+            exl3_decode_lane_tile_reg<4, -1>(cur_a, lane, rt_cb_id, bl0, bl1, br0, br1);
+        } else {
+            const int base = lane << 3;
+            {
+                const uint32_t s0 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 0, rt_bpw_x2, words);
+                const uint32_t s1 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 1, rt_bpw_x2, words);
+                bl0 = exl3_decode_cb_pair_t<-1>(s0, s1, rt_cb_id);
+            }
+            {
+                const uint32_t s2 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 2, rt_bpw_x2, words);
+                const uint32_t s3 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 3, rt_bpw_x2, words);
+                bl1 = exl3_decode_cb_pair_t<-1>(s2, s3, rt_cb_id);
+            }
+            {
+                const uint32_t s4 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 4, rt_bpw_x2, words);
+                const uint32_t s5 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 5, rt_bpw_x2, words);
+                br0 = exl3_decode_cb_pair_t<-1>(s4, s5, rt_cb_id);
+            }
+            {
+                const uint32_t s6 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 6, rt_bpw_x2, words);
+                const uint32_t s7 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 7, rt_bpw_x2, words);
+                br1 = exl3_decode_cb_pair_t<-1>(s6, s7, rt_cb_id);
+            }
+        }
+        exl3_mma_m16n8k16_f32_f16(dl0, dl1, dl2, dl3, a0, a1, a2, a3, bl0, bl1);
+        exl3_mma_m16n8k16_f32_f16(dr0, dr1, dr2, dr3, a0, a1, a2, a3, br0, br1);
+    }
+}
+
 // Decode Kernel 1 (CUDA sm_80+): Split-Gate/Up + Intra-CTA 2-Way Split-K + In-CTA H_128 + svh
 // Grid: (n_ff / 128, gy, 2) [or z=1 twice for mixed bpw_g != bpw_u], Block: 512 threads (16 warps).
 // Warps 0..7 = K-half 0 (8 N-tiles), Warps 8..15 = K-half 1 (8 N-tiles).
@@ -489,12 +584,13 @@ exl3_gu_512_kernel(const unsigned long long* __restrict__ grp_ptr,
                    float* __restrict__ gate_out,
                    float* __restrict__ up_out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool kNoTileSmem = kExl3RegTile<BPW_X2> || (BPW_X2 == 0);
     constexpr int kSrotStride = 136;  // 128 + 8 half padding (16-byte aligned rows, bank-conflict free)
     constexpr int kEpStride   = 132;  // 128 + 4 float padding (bank-conflict free scatter)
     union SmemUnion {
         struct {
             uint16_t xrot[2][16][kSrotStride];  // 8,704 B
-            uint32_t tile[kExl3RegTile<BPW_X2> ? 1 : 16][kExl3RegTile<BPW_X2> ? 1 : 64];
+            uint32_t tile[kNoTileSmem ? 1 : 16][kNoTileSmem ? 1 : 64];
         } kphase;
         float ep[16][kEpStride];                // 8,448 B
     };
@@ -563,6 +659,7 @@ exl3_gu_512_kernel(const unsigned long long* __restrict__ grp_ptr,
                 static_cast<size_t>(words) + (kExl3RegTile<BPW_X2> ? lane : 0);
 
             uint32_t w0 = 0u, w1 = 0u;
+            uint32_t w0_b = 0u, w1_b = 0u;
             if constexpr (kExl3RegTile<BPW_X2>) {
                 if (kc0 < kc1) {
                     w0 = exl3_load_tile_reg_lane<BPW_X2>(tp, lane);
@@ -570,6 +667,19 @@ exl3_gu_512_kernel(const unsigned long long* __restrict__ grp_ptr,
                     w1 = exl3_load_tile_reg_lane<BPW_X2>(tp, lane);
                     tp += tile_step;
                 }
+            } else if constexpr (BPW_X2 == 0) {
+                if (kc0 < kc1) {
+                    const bool lo_lane = (lane < words);
+                    const bool hi_lane = (words > 32) && (lane + 32 < words);
+                    w0   = lo_lane ? __ldg(tp + lane) : 0u;
+                    w0_b = hi_lane ? __ldg(tp + lane + 32) : 0u;
+                    tp += tile_step;
+                    w1   = lo_lane ? __ldg(tp + lane) : 0u;
+                    w1_b = hi_lane ? __ldg(tp + lane + 32) : 0u;
+                    tp += tile_step;
+                }
+            } else {
+                (void) w0_b; (void) w1_b;
             }
 
             for (int ki = 0; ki < n_kc_h; ++ki) {
@@ -601,20 +711,23 @@ exl3_gu_512_kernel(const unsigned long long* __restrict__ grp_ptr,
 
                 if (active_kc) {
                     const bool has_next_kc = (kc + 1 < kc1);
-                    uint32_t* wtile = kExl3RegTile<BPW_X2> ? nullptr : sm.kphase.tile[warp];
                     if constexpr (kExl3RegTile<BPW_X2>) {
                         if (cb_id == kExl3CbMul1) {
                             exl3_mma_kchunk_1tile<BPW_X2, kExl3CbMul1>(
-                                smem_a_base, tp, tile_step, w0, w1, has_next_kc, wtile, bpw, cb_id, lane,
+                                smem_a_base, tp, tile_step, w0, w1, has_next_kc, nullptr, bpw, cb_id, lane,
                                 dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
                         } else {
                             exl3_mma_kchunk_1tile<BPW_X2, -1>(
-                                smem_a_base, tp, tile_step, w0, w1, has_next_kc, wtile, bpw, cb_id, lane,
+                                smem_a_base, tp, tile_step, w0, w1, has_next_kc, nullptr, bpw, cb_id, lane,
                                 dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
                         }
+                    } else if constexpr (BPW_X2 == 0) {
+                        exl3_mma_kchunk_1tile_poly(
+                            smem_a_base, tp, tile_step, w0, w0_b, w1, w1_b, has_next_kc, bpw, cb_id, lane,
+                            dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
                     } else {
                         exl3_mma_kchunk_1tile<BPW_X2, -1>(
-                            smem_a_base, tp, tile_step, w0, w1, has_next_kc, wtile, bpw, cb_id, lane,
+                            smem_a_base, tp, tile_step, w0, w1, has_next_kc, sm.kphase.tile[warp], bpw, cb_id, lane,
                             dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
                     }
                 }
@@ -690,12 +803,13 @@ exl3_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                  int act,
                  float* __restrict__ out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool kNoTileSmem = kExl3RegTile<BPW_D_X2> || (BPW_D_X2 == 0);
     constexpr int kSrotStride = 136;
     constexpr int kEpStride   = 132;
     union SmemUnion {
         struct {
             uint16_t xrot[16][kSrotStride];  // 4,352 B
-            uint32_t tile[kExl3RegTile<BPW_D_X2> ? 1 : 8][kExl3RegTile<BPW_D_X2> ? 1 : 64];
+            uint32_t tile[kNoTileSmem ? 1 : 8][kNoTileSmem ? 1 : 64];
         } kphase;
         float ep[16][kEpStride];             // 8,448 B
     };
@@ -751,11 +865,23 @@ exl3_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                 static_cast<size_t>(nt) * static_cast<size_t>(words_d) + (kExl3RegTile<BPW_D_X2> ? lane : 0);
 
             uint32_t w0 = 0u, w1 = 0u;
+            uint32_t w0_b = 0u, w1_b = 0u;
             if constexpr (kExl3RegTile<BPW_D_X2>) {
                 w0 = exl3_load_tile_reg_lane<BPW_D_X2>(tp, lane);
                 tp += tile_step;
                 w1 = exl3_load_tile_reg_lane<BPW_D_X2>(tp, lane);
                 tp += tile_step;
+            } else if constexpr (BPW_D_X2 == 0) {
+                const bool lo_lane = (lane < words_d);
+                const bool hi_lane = (words_d > 32) && (lane + 32 < words_d);
+                w0   = lo_lane ? __ldg(tp + lane) : 0u;
+                w0_b = hi_lane ? __ldg(tp + lane + 32) : 0u;
+                tp += tile_step;
+                w1   = lo_lane ? __ldg(tp + lane) : 0u;
+                w1_b = hi_lane ? __ldg(tp + lane + 32) : 0u;
+                tp += tile_step;
+            } else {
+                (void) w0_b; (void) w1_b;
             }
 
             for (int kc = 0; kc < n_kc; ++kc) {
@@ -786,20 +912,23 @@ exl3_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                 __syncthreads();
 
                 const bool has_next_kc = (kc + 1 < n_kc);
-                uint32_t* wtile = kExl3RegTile<BPW_D_X2> ? nullptr : sm.kphase.tile[warp];
                 if constexpr (kExl3RegTile<BPW_D_X2>) {
                     if (cb_id == kExl3CbMul1) {
                         exl3_mma_kchunk_1tile<BPW_D_X2, kExl3CbMul1>(
-                            smem_a_base, tp, tile_step, w0, w1, has_next_kc, wtile, bpw_d, cb_id, lane,
+                            smem_a_base, tp, tile_step, w0, w1, has_next_kc, nullptr, bpw_d, cb_id, lane,
                             dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
                     } else {
                         exl3_mma_kchunk_1tile<BPW_D_X2, -1>(
-                            smem_a_base, tp, tile_step, w0, w1, has_next_kc, wtile, bpw_d, cb_id, lane,
+                            smem_a_base, tp, tile_step, w0, w1, has_next_kc, nullptr, bpw_d, cb_id, lane,
                             dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
                     }
+                } else if constexpr (BPW_D_X2 == 0) {
+                    exl3_mma_kchunk_1tile_poly(
+                        smem_a_base, tp, tile_step, w0, w0_b, w1, w1_b, has_next_kc, bpw_d, cb_id, lane,
+                        dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
                 } else {
                     exl3_mma_kchunk_1tile<BPW_D_X2, -1>(
-                        smem_a_base, tp, tile_step, w0, w1, has_next_kc, wtile, bpw_d, cb_id, lane,
+                        smem_a_base, tp, tile_step, w0, w1, has_next_kc, sm.kphase.tile[warp], bpw_d, cb_id, lane,
                         dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
                 }
             }
@@ -1510,32 +1639,6 @@ __device__ __forceinline__ uint32_t exl3_h2_to_u32(__half2 h) {
     return __half22float2(exl3_u32_to_h2(bits));
 }
 
-__device__ __forceinline__ uint32_t exl3_shfl_tile_word(uint32_t w0, uint32_t w1, int idx, int words) {
-#if defined(__HIPCC__)
-    const uint32_t v0 = __shfl(w0, idx & 31, 32);
-    if (words <= 32) return v0;
-    const uint32_t v1 = __shfl(w1, idx & 31, 32);
-    return (idx < 32) ? v0 : v1;
-#else
-    const uint32_t v0 = __shfl_sync(0xFFFFFFFFu, w0, idx & 31);
-    if (words <= 32) return v0;
-    const uint32_t v1 = __shfl_sync(0xFFFFFFFFu, w1, idx & 31);
-    return (idx < 32) ? v0 : v1;
-#endif
-}
-
-__device__ __forceinline__ uint32_t exl3_extract_state_reg_generic(
-    uint32_t w0, uint32_t w1, int idx, int bpw_x2, int words) {
-    const int rel_b1 = (idx >> 1) * bpw_x2 + ((idx & 1) ? bpw_x2 : (bpw_x2 >> 1));
-    const int rel_b0 = rel_b1 - 16;
-    const int i0     = (rel_b0 < 0) ? (words - 1) : (rel_b0 >> 5);
-    const int i1     = (rel_b1 - 1) >> 5;
-    const uint32_t s0 = static_cast<uint32_t>((-rel_b1) & 31);
-    const uint32_t wi1 = exl3_shfl_tile_word(w0, w1, i1, words);
-    const uint32_t wi0 = exl3_shfl_tile_word(w0, w1, i0, words);
-    return exl3_shf_r(wi1, wi0, s0) & 0xFFFFu;
-}
-
 __device__ __forceinline__ void exl3_load_decode_tile_generic_reg(
     const uint32_t* __restrict__ tile_gmem,
     int lane,
@@ -2229,7 +2332,7 @@ void launch_exl3_gu_256_hip_t(int bpw_x2,
         case 12: exl3_gu_256_hip_kernel<12, 4><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x_f32, n_embd, n_ff, proj_fixed, gate_out, up_out); return;
         default: break;
     }
-    exl3_gu_256_hip_kernel<0, 4><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x_f32, n_embd, n_ff, proj_fixed, gate_out, up_out);
+    exl3_gu_256_hip_kernel<0, CHUNK_T><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x_f32, n_embd, n_ff, proj_fixed, gate_out, up_out);
 }
 
 void launch_exl3_gu_hip(int bpw_x2, int chunk_t,
@@ -2274,7 +2377,7 @@ void launch_exl3_down_256_hip_t(int bpw_d_x2,
         case 12: exl3_down_256_hip_kernel<12, 4><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, n_embd, n_ff, act, out); return;
         default: break;
     }
-    exl3_down_256_hip_kernel<0, 4><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, n_embd, n_ff, act, out);
+    exl3_down_256_hip_kernel<0, CHUNK_T><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, gate_in, up_in, n_embd, n_ff, act, out);
 }
 
 void launch_exl3_down_hip(int bpw_d_x2, int chunk_t,
@@ -2436,6 +2539,81 @@ void exl3_expert_grouped(const NativeExpertLayout& L,
                              grp_ptr, grp_start, n_groups, ent_dst,
                              gate_buf, up_buf, static_cast<int>(L.n_embd), static_cast<int>(L.n_ff), L.act, out);
         exl3_check("exl3_expert_grouped/down");
+    }
+#endif
+}
+
+void exl3_expert_grouped_mixed(int64_t n_embd,
+                               int64_t n_ff,
+                               int act,
+                               int bpw_g_uniform,
+                               int bpw_u_uniform,
+                               int bpw_d_uniform,
+                               const unsigned long long* grp_ptr,
+                               const int32_t* grp_start,
+                               const int32_t* n_groups,
+                               const int32_t* ent_dst,
+                               const int32_t* ent_tok,
+                               int64_t cap_groups,
+                               int64_t cap_entries,
+                               const float* x_f32,
+                               void* scratch,
+                               float* out,
+                               void* stream,
+                               int64_t grid_groups) {
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (x_f32 == nullptr || scratch == nullptr || out == nullptr) {
+        std::fprintf(stderr, "exl3_expert_grouped_mixed: null buffer (x_f32=%p scratch=%p out=%p)\n",
+                     (const void*) x_f32, scratch, (void*) out);
+        std::exit(1);
+    }
+    if ((n_embd % 128) != 0 || (n_ff % 128) != 0) {
+        std::fprintf(stderr, "exl3_expert_grouped_mixed: dimensions (%lld, %lld) must be divisible by 128\n",
+                     (long long) n_embd, (long long) n_ff);
+        std::exit(1);
+    }
+
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int64_t gy = (grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups;
+    const size_t f_bytes  = static_cast<size_t>(cap_entries) * static_cast<size_t>(n_ff) * sizeof(float);
+    const size_t stride_f = (f_bytes + 255u) & ~static_cast<size_t>(255u);
+    float* gate_buf = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch));
+    float* up_buf   = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + stride_f);
+    const int gu_bpw = (bpw_g_uniform > 0 && bpw_g_uniform == bpw_u_uniform) ? bpw_g_uniform : 0;
+#if !defined(__HIPCC__)
+    if (g_exl3_bench_phase != 2) {
+        const dim3 grid_gu(static_cast<unsigned>(n_ff / 128), static_cast<unsigned>(gy), 2u);
+        launch_exl3_gu_512(gu_bpw, grid_gu, s,
+                           grp_ptr, grp_start, n_groups, ent_tok,
+                           x_f32, static_cast<int>(n_embd), static_cast<int>(n_ff),
+                           -1, gate_buf, up_buf);
+        exl3_check("exl3_expert_grouped_mixed/gu");
+    }
+    if (g_exl3_bench_phase != 1) {
+        const dim3 grid_down(static_cast<unsigned>(n_embd / 128), static_cast<unsigned>(gy));
+        launch_exl3_down(bpw_d_uniform, grid_down, s,
+                         grp_ptr, grp_start, n_groups, ent_dst,
+                         gate_buf, up_buf, static_cast<int>(n_embd), static_cast<int>(n_ff), act, out);
+        exl3_check("exl3_expert_grouped_mixed/down");
+    }
+#else
+    const int chunk_t = (cap_entries <= cap_groups && cap_entries <= 8) ? 1
+                      : (cap_entries <= 4 * cap_groups && cap_entries <= 32) ? 4
+                      : 8;
+    if (g_exl3_bench_phase != 2) {
+        const dim3 grid_gu(static_cast<unsigned>(n_ff / 128), static_cast<unsigned>(gy), 2u);
+        launch_exl3_gu_hip(gu_bpw, chunk_t, grid_gu, s,
+                           grp_ptr, grp_start, n_groups, ent_tok,
+                           x_f32, static_cast<int>(n_embd), static_cast<int>(n_ff),
+                           -1, gate_buf, up_buf);
+        exl3_check("exl3_expert_grouped_mixed/gu");
+    }
+    if (g_exl3_bench_phase != 1) {
+        const dim3 grid_down(static_cast<unsigned>(n_embd / 128), static_cast<unsigned>(gy));
+        launch_exl3_down_hip(bpw_d_uniform, chunk_t, grid_down, s,
+                             grp_ptr, grp_start, n_groups, ent_dst,
+                             gate_buf, up_buf, static_cast<int>(n_embd), static_cast<int>(n_ff), act, out);
+        exl3_check("exl3_expert_grouped_mixed/down");
     }
 #endif
 }
@@ -2628,19 +2806,33 @@ void exl3_prefill_experts(const Exl3PrefillBatch& b,
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const Exl3PfTables tb = exl3_pf_tables(const_cast<void*>(scratch), n_expert);
     const int64_t max_tiles = (n_rows / kExl3PrefillTileRows) + static_cast<int64_t>(b.e1 - b.e0);
+    static const bool f16acc = [] {
+        const char* v = std::getenv("SLENDER_EXL3_PF_F16ACC");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
     const unsigned gu_blocks = static_cast<unsigned>(
         (std::min<int64_t>)(max_tiles * 2 * (n_ff / 128), 131072));
     const unsigned dn_blocks = static_cast<unsigned>(
         (std::min<int64_t>)(max_tiles * (n_embd / 128), 131072));
 
     if (g_exl3_bench_phase != 2) {
-        exl3_prefill_gu_swiglu_kernel<<<gu_blocks, 256, 0, s>>>(
-            b, tb, x_f16, src, static_cast<int>(n_embd), static_cast<int>(n_ff), act, h_f16);
+        if (f16acc) {
+            exl3_prefill_gu_swiglu_kernel<true><<<gu_blocks, 256, 0, s>>>(
+                b, tb, x_f16, src, static_cast<int>(n_embd), static_cast<int>(n_ff), act, h_f16);
+        } else {
+            exl3_prefill_gu_swiglu_kernel<false><<<gu_blocks, 256, 0, s>>>(
+                b, tb, x_f16, src, static_cast<int>(n_embd), static_cast<int>(n_ff), act, h_f16);
+        }
         exl3_check("exl3_prefill_experts/gu");
     }
     if (g_exl3_bench_phase != 1) {
-        exl3_prefill_down_kernel<<<dn_blocks, 256, 0, s>>>(
-            b, tb, h_f16, static_cast<int>(n_embd), static_cast<int>(n_ff), dm_f32);
+        if (f16acc) {
+            exl3_prefill_down_kernel<true><<<dn_blocks, 256, 0, s>>>(
+                b, tb, h_f16, static_cast<int>(n_embd), static_cast<int>(n_ff), dm_f32);
+        } else {
+            exl3_prefill_down_kernel<false><<<dn_blocks, 256, 0, s>>>(
+                b, tb, h_f16, static_cast<int>(n_embd), static_cast<int>(n_ff), dm_f32);
+        }
         exl3_check("exl3_prefill_experts/down");
     }
 #endif

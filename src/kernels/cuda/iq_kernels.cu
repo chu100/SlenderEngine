@@ -2916,6 +2916,49 @@ void native_expert_grouped_mixed(const NativeExpertLayout* tiers, int n_tiers,
 #endif
 ) {
     if (tiers == nullptr || n_tiers <= 0 || cap_groups <= 0 || cap_entries <= 0) return;
+    const int nt = n_tiers < kMixedMaxTiers ? n_tiers : kMixedMaxTiers;
+    // Single-launch polymorphic EXL3 path: every EXL3 blob carries its own 64-byte Exl3ExpertHeader
+    // (bpw_x2[0..2], cb_id, offsets), so all-EXL3 mixed-tier layers bypass tier partitioning completely.
+    bool all_exl3 = (nt > 0);
+    int bpw_g_u = 0, bpw_u_u = 0, bpw_d_u = 0;
+    for (int t = 0; t < nt && all_exl3; ++t) {
+        if (!is_exl3_type(tiers[t].gu_type) ||
+            !is_exl3_type(tiers[t].eff_up_type()) ||
+            !is_exl3_type(tiers[t].d_type) ||
+            tiers[t].n_embd != tiers[0].n_embd ||
+            tiers[t].n_ff != tiers[0].n_ff ||
+            tiers[t].act != tiers[0].act) {
+            all_exl3 = false;
+            break;
+        }
+        const int bg = exl3_bpw_x2(tiers[t].gu_type);
+        const int bu = exl3_bpw_x2(tiers[t].eff_up_type());
+        const int bd = exl3_bpw_x2(tiers[t].d_type);
+        if (t == 0) {
+            bpw_g_u = bg; bpw_u_u = bu; bpw_d_u = bd;
+        } else {
+            if (bg != bpw_g_u) bpw_g_u = 0;
+            if (bu != bpw_u_u) bpw_u_u = 0;
+            if (bd != bpw_d_u) bpw_d_u = 0;
+        }
+    }
+    if (all_exl3) {
+        strata::dispatch::kernel(strata::dispatch::kExpert, 0, tiers[0].gu_type, (int) tiers[0].n_embd,
+                                 (int) tiers[0].n_ff, tiers[0].d_type);
+        exl3_expert_grouped_mixed(
+            tiers[0].n_embd, tiers[0].n_ff, tiers[0].act,
+            bpw_g_u, bpw_u_u, bpw_d_u,
+            grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+            cap_groups, cap_entries, x_f32, scratch, out, stream, grid_groups);
+#if defined(STRATA_HAVE_LORA)
+        if (moe_lora != nullptr && moe_lora->down != nullptr && ent_ids != nullptr) {
+            lora_moe_grouped_add(static_cast<const float*>(scratch), /*x_by_tok=*/false, ent_tok, ent_dst,
+                                 grp_start, n_groups, ent_ids, (int) cap_groups, *moe_lora->down, out,
+                                 (int) tiers[0].n_embd, stream);
+        }
+#endif
+        return;
+    }
     if (n_tiers <= 1 || expert_tier == nullptr || ent_ids == nullptr || bucket_scratch == nullptr) {
         native_expert_grouped(tiers[0], grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                               x_q8_1, scratch, out, stream, grid_groups, x_f32
@@ -2925,7 +2968,6 @@ void native_expert_grouped_mixed(const NativeExpertLayout* tiers, int n_tiers,
         );
         return;
     }
-    const int nt = n_tiers < kMixedMaxTiers ? n_tiers : kMixedMaxTiers;
     uint8_t* base = static_cast<uint8_t*>(bucket_scratch);
     const size_t bn_b = align256((size_t) kMixedMaxTiers * sizeof(int32_t));
     const size_t bp_b = align256((size_t) kMixedMaxTiers * (size_t) cap_groups * sizeof(unsigned long long));

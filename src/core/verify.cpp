@@ -37,6 +37,7 @@
 #include "strata/core/p2p.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/exl3_kernels.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -4297,25 +4298,66 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // gate/up there as 4-bit codes (expert_nibble.hpp); the PCIe share's blobs (host memory, staging) never do.
         auto grouped_with = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn,
                                 const int32_t* gdst, const int32_t* gtok, int64_t gy, float* dst_buf, bool vram) {
-            if (lay.native && lay.has_cold(l) && d_expert_tier_ != nullptr && mixed_bucket_scratch_ != nullptr) {
+            if (lay.native && lay.has_cold(l)) {
                 (void) vram;
                 const int nt = lay.num_tiers(l);
-                NativeExpertLayout tiers[strata::kernels::cpu::kMaxExpertTiers];
-                for (int ti = 0; ti < nt; ++ti) {
+                bool all_exl3_l = (nt > 0);
+                int bpw_g_u = 0, bpw_u_u = 0, bpw_d_u = 0;
+                for (int ti = 0; ti < nt && all_exl3_l; ++ti) {
                     const auto& tf = lay.tier_format(l, ti);
-                    tiers[ti] = native_expert_layout(tf.gu_type, tf.eff_up_type(), tf.d_type, tf.n_embd, tf.n_ff);
-                    if (tf.had_d) { tiers[ti].had_block = tf.had_block; tiers[ti].d_signs = had_sh_; }
+                    if (!strata::kernels::is_exl3_type(tf.gu_type) ||
+                        !strata::kernels::is_exl3_type(tf.eff_up_type()) ||
+                        !strata::kernels::is_exl3_type(tf.d_type)) {
+                        all_exl3_l = false;
+                        break;
+                    }
+                    const int bg = strata::kernels::exl3_bpw_x2(tf.gu_type);
+                    const int bu = strata::kernels::exl3_bpw_x2(tf.eff_up_type());
+                    const int bd = strata::kernels::exl3_bpw_x2(tf.d_type);
+                    if (ti == 0) {
+                        bpw_g_u = bg; bpw_u_u = bu; bpw_d_u = bd;
+                    } else {
+                        if (bg != bpw_g_u) bpw_g_u = 0;
+                        if (bu != bpw_u_u) bpw_u_u = 0;
+                        if (bd != bpw_d_u) bpw_d_u = 0;
+                    }
                 }
-                native_expert_grouped_mixed(
-                    tiers, nt, d_expert_tier_ + (size_t) l * (size_t) g.n_expert, ids_ + tb * K,
-                    gp, gs, gn, gdst, gtok, cap, cap,
-                    nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, mixed_bucket_scratch_, dst_buf, cs, gy,
-                    xm_post
+                if (all_exl3_l) {
+                    const auto& f0 = lay.tier_format(l, 0);
+                    strata::kernels::exl3_expert_grouped_mixed(
+                        f0.n_embd, f0.n_ff, 0, bpw_g_u, bpw_u_u, bpw_d_u,
+                        gp, gs, gn, gdst, gtok, cap, cap,
+                        xm_post, hit_scratch_, dst_buf, cs, gy);
 #if defined(STRATA_HAVE_LORA)
-                    , (ll_post && ll_post->has_moe()) ? &ll_post->moe : nullptr
+                    if (ll_post && ll_post->has_moe() && ll_post->moe.down != nullptr) {
+                        strata::kernels::lora_moe_grouped_add(
+                            static_cast<const float*>(hit_scratch_), /*x_by_tok=*/false, gtok, gdst,
+                            gs, gn, ids_ + tb * K, (int) cap, *ll_post->moe.down, dst_buf,
+                            (int) f0.n_embd, cs);
+                    }
 #endif
-                );
-            } else if (lay.native) {
+                    return;
+                }
+                if (d_expert_tier_ != nullptr && mixed_bucket_scratch_ != nullptr) {
+                    NativeExpertLayout tiers[strata::kernels::cpu::kMaxExpertTiers];
+                    for (int ti = 0; ti < nt; ++ti) {
+                        const auto& tf = lay.tier_format(l, ti);
+                        tiers[ti] = native_expert_layout(tf.gu_type, tf.eff_up_type(), tf.d_type, tf.n_embd, tf.n_ff);
+                        if (tf.had_d) { tiers[ti].had_block = tf.had_block; tiers[ti].d_signs = had_sh_; }
+                    }
+                    native_expert_grouped_mixed(
+                        tiers, nt, d_expert_tier_ + (size_t) l * (size_t) g.n_expert, ids_ + tb * K,
+                        gp, gs, gn, gdst, gtok, cap, cap,
+                        nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, mixed_bucket_scratch_, dst_buf, cs, gy,
+                        xm_post
+#if defined(STRATA_HAVE_LORA)
+                        , (ll_post && ll_post->has_moe()) ? &ll_post->moe : nullptr
+#endif
+                    );
+                    return;
+                }
+            }
+            if (lay.native) {
                 // the layer's GGUF/EXL3 formats
                 const auto& f = lay.fmt[(size_t) l];
 #if STRATA_EXPERT_NIBBLE_BUILT

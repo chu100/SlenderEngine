@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover
 from .chat import ChatFormatter
 from .console import ConsoleLog
 from .park import ConversationParker, ParkEntry, build_model_key, compute_prefix_hashes
-from .presets import build_engine_argv, peek_model_meta
+from .presets import build_engine_argv, peek_model_meta, peek_pack_meta
 
 
 def _shield_cancel():
@@ -203,6 +203,8 @@ def _load_meta_and_formatter(
     mpath: Any, pack_dir: Any = None, *, load_formatter: bool = True,
 ) -> tuple[dict[str, Any], ChatFormatter | None]:
     meta = dict(peek_model_meta(mpath))
+    if pack_meta := peek_pack_meta(pack_dir):
+        meta.update(pack_meta)
     fmt = ChatFormatter.from_model(mpath, pack_dir=pack_dir, arch=meta.get("arch", "")) if load_formatter else None
     return meta, fmt
 
@@ -381,7 +383,8 @@ class AsyncEngineSupervisor:
                 build_cfg["park"] = self.parker.mode
             argv, backend = (list(argv_override), backend_override or "slenderengine") if argv_override is not None else build_engine_argv(build_cfg, self.bin_dir)
             self.backend = backend
-            self.model_meta = {}
+            pack_meta = peek_pack_meta(cfg.get("pack"))
+            self.model_meta = dict(pack_meta)
             mpath = cfg.get("model")
             has_model = bool(mpath and os.path.exists(str(mpath)))
             load_formatter = formatter_override is None and has_model
@@ -460,6 +463,8 @@ class AsyncEngineSupervisor:
                 raise
 
             self.model_meta = dict(meta)
+            if pack_meta and not self.model_meta.get("is_exl3"):
+                self.model_meta.update(pack_meta)
             if formatter_override is not None:
                 self.formatter = formatter_override
             elif loaded_fmt is not None:

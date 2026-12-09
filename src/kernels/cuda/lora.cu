@@ -552,7 +552,7 @@ __global__ void __launch_bounds__(256) lora_moe_prefill_add_kernel(
     const int r0 = row_bounds[g];
     const int r1 = row_bounds[g + 1];
     if (r1 <= r0) return;
-    const int e = expert_ids[g];
+    const int e = (expert_ids != nullptr) ? expert_ids[g] : g;
     if (e < 0 || e >= n_expert) return;
 
     const __half* A_e = A_all + static_cast<size_t>(e) * static_cast<size_t>(rank) * static_cast<size_t>(in_dim);
@@ -809,7 +809,7 @@ void lora_moe_prefill_add(const void* x, bool x_is_f16, const int32_t* expert_id
                           void* stream, const int32_t* src_idx, int out_col_stride,
                           int x_row_base, int y_row_base) {
     if (n_groups <= 0 || lt.rank <= 0 || lt.in_dim <= 0 || lt.out_dim <= 0 || lt.n_expert <= 0 ||
-        !lt.d_a || !lt.d_b_t || !lt.d_scales || !x || !expert_ids || !row_bounds || !y) {
+        !lt.d_a || !lt.d_b_t || !lt.d_scales || !x || !row_bounds || !y) {
         return;
     }
     const int sx = ldx > 0 ? ldx : lt.in_dim;

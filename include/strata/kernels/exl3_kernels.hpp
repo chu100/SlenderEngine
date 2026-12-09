@@ -48,6 +48,29 @@ void exl3_expert_grouped(const NativeExpertLayout& L,
                          void* stream,
                          int64_t grid_groups = 0);
 
+/// Single-launch polymorphic mixed-tier grouped EXL3 forward pass (decode / verify).
+/// Every active blob in `grp_ptr[0..*n_groups)` carries its own 64-byte Exl3ExpertHeader
+/// (`bpw_x2[0..2]`, `cb_id`, offsets), bypassing tier partitioning completely.
+/// `bpw_*_uniform`: > 0 when all tiers share that bpw_x2, else 0 (polymorphic per-expert header).
+void exl3_expert_grouped_mixed(int64_t n_embd,
+                               int64_t n_ff,
+                               int act,
+                               int bpw_g_uniform,
+                               int bpw_u_uniform,
+                               int bpw_d_uniform,
+                               const unsigned long long* grp_ptr,
+                               const int32_t* grp_start,
+                               const int32_t* n_groups,
+                               const int32_t* ent_dst,
+                               const int32_t* ent_tok,
+                               int64_t cap_groups,
+                               int64_t cap_entries,
+                               const float* x_f32,
+                               void* scratch,
+                               float* out,
+                               void* stream,
+                               int64_t grid_groups = 0);
+
 /// Reconstruct a single EXL3 matrix W = diag(suh) @ H_128 @ W_hat @ H_128 @ diag(svh) (logical [K, N])
 /// into row-major transposed FP16 [N, K] (row n has K contiguous FP16 elements, matching cuBLAS/GGUF layout).
 /// Optional `row_stride` (in half elements; 0 => K) and `row_offset` (in half elements) support interleaved outputs.

@@ -1167,7 +1167,7 @@ void pick_mixed_adaptive_swaps(std::vector<MixedAdaptCand>& cands, std::vector<M
             if (vict_used[vi]) continue;
             const MixedAdaptVict& v = victs[vi];
             if (c.u < v.u + eff_min_gain) return false;   // sorted by ascending v.u: no colder victim left in bucket
-            if (complement_ram && !v.has_ram_copy && v.blob_bytes > c.blob_bytes) continue;
+            if (complement_ram && !v.has_ram_copy && v.blob_bytes != c.blob_bytes) continue;
             vict_used[vi] = 1;
             cand_used[ci] = 1;
             out_swaps.push_back({c.u - v.u, c.layer, c.expert, v.expert, v.layer});

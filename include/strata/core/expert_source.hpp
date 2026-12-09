@@ -198,6 +198,19 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
                                   const std::vector<std::vector<std::pair<int32_t, int32_t>>>& regions,
                                   std::string& err);
 
+/// Per-expert-sized variant of `append_stage_lend_regions` for mixed v6/v7/v8 packs.
+int64_t append_stage_lend_regions_sized(int64_t n_layers, int64_t n_expert,
+                                        const std::function<uint64_t(int64_t, int64_t)>& expert_bytes_fn,
+                                        std::vector<uint64_t>& offsets, uint64_t& bytes, uint64_t cap_bytes,
+                                        const std::vector<std::vector<std::pair<int32_t, int32_t>>>& regions,
+                                        std::string& err);
+
+/// Compute post-complement host RAM reserve (exchanges + prefill stager/tables + caller-supplied deferred host
+/// allocations such as mmproj staging, explicit conversation cache, and tight-host lm working buffers).
+/// Shared between FileExpertSource::pin_cache_complement_from_snapshot and generate.cpp #2090 so both stay in sync.
+uint64_t compute_post_complement_reserve(uint64_t headroom_bytes, uint64_t total_ram_bytes,
+                                         uint64_t extra_post_complement_bytes = 0);
+
 }  // namespace detail
 
 
@@ -1142,12 +1155,17 @@ public:
     int64_t exchange_capacity() const { return xstage_cap_; }
     /// The exchange buffers are page-locked (cudaHostAlloc): copies to and from them are asynchronous.
     bool exchange_pinned() const { return xstage_pinned_; }
-    /// Buffer `q`.  `layer` >= 0: the buffer an exchange of that layer's experts stages into (STRATA_EXCHANGE_ROTATE with
-    /// several block sizes keeps one per size); without it, one that holds any layer's block.
-    uint8_t* exchange_buffer(int64_t q, int64_t layer = -1) const;
+    /// Buffer `q`.  `layer` >= 0: the buffer an exchange of that (layer, expert)'s size stages into (STRATA_EXCHANGE_ROTATE
+    /// with several block sizes keeps one per size); without it, one that holds any expert's block.
+    uint8_t* exchange_buffer(int64_t q, int64_t layer = -1, int64_t expert = -1) const;
     /// Requires `has_resident(layer, in)`, `!has_resident(out_layer, out)` (default `out_layer = layer`), equal
-    /// layer blob sizes when `out_layer != layer`, and `exchange_buffer(q, out_layer)` holding out's blob.
+    /// per-expert blob sizes (`expert_blob_bytes(layer, in) == expert_blob_bytes(out_layer, out)`), and
+    /// `exchange_buffer(q, out_layer, out)` holding out's blob.
     bool stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q, int64_t out_layer = -1);
+    /// Declare known host RAM that will be allocated AFTER pin_cache_complement (mmproj staging, explicit
+    /// conversation cache, tight-host lm working buffers) so `--ram-keep-gib` preserves true free RAM at runtime.
+    void set_extra_post_complement_bytes(uint64_t bytes) { extra_post_complement_bytes_ = bytes; }
+    uint64_t extra_post_complement_bytes() const { return extra_post_complement_bytes_; }
     /// --pipeline-windows: size the exchange table now, so a `stage_exchange` on the adaptive tier's thread never
     /// reallocates it under a concurrent `blob` (the pool reads it while windows are in flight).
     void prepare_overrides() { if (override_.empty()) override_.assign((size_t) blobs_, nullptr); }
@@ -1713,6 +1731,7 @@ private:
     BgPendingComplement bg_pending_;
     std::thread bg_complement_thread_;
     bool complement_full_ = false;            ///< true when the RAM complement holds 100% of non-GPU experts (no file reads)
+    uint64_t extra_post_complement_bytes_ = 0; ///< deferred host RAM allocations (mmproj, conv cache, tight-host lm buffers)
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region

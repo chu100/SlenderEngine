@@ -184,6 +184,15 @@ class ConsoleLog:
         qual = [x for x in (str(meta.get("quant") or ""), str(meta.get("arch") or "")) if x]
         qual_s = f" ({self._dot.join(qual)})" if qual else ""
         binary = Path(argv[0]).name if argv else "slenderengine"
+        if meta.get("is_exl3") and meta.get("pack_dir"):
+            pp = Path(str(meta["pack_dir"]))
+            pack_lbl = f"{pp.parent.name}/{pp.name}" if pp.parent.name else pp.name
+            base_s = Path(str(cfg["model"])).name if cfg.get("model") else ""
+            base_tag = "base/PLE" if cfg.get("ple") else "base"
+            base_sfx = f" [{base_tag}: {base_s}]" if base_s else ""
+            load_target = f"{self._s(pack_lbl, _BOLD)}{qual_s}{self._s(base_sfx, _DIM)}"
+        else:
+            load_target = f"{self._s(model_name, _BOLD)}{qual_s}"
 
         details: list[str] = []
         if preset_name:
@@ -225,7 +234,7 @@ class ConsoleLog:
         if cfg.get("park") and str(cfg["park"]).strip().lower() != "ram":
             details.append(f"park={cfg['park']}")
 
-        self._write(f"{self._s('[engine]', _BOLD, _BLUE)} loading {self._s(model_name, _BOLD)}{qual_s} via {binary}")
+        self._write(f"{self._s('[engine]', _BOLD, _BLUE)} loading {load_target} via {binary}")
         if details:
             self._write(f"         {self._s(' | '.join(details), _DIM)}")
         if self.level == "verbose" and argv:

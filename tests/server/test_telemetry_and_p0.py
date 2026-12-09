@@ -606,3 +606,120 @@ async def test_server_preset_merges_cli_engine_overrides(tmp_path: Path):
     assert "--vram-reserve-mib" in argv and argv[argv.index("--vram-reserve-mib") + 1] == "1536"
     assert "--prefill" in argv and argv[argv.index("--prefill") + 1] == "8192"
     assert "--resident-budget-gib" in argv and float(argv[argv.index("--resident-budget-gib") + 1]) == 14.0
+
+
+@pytest.mark.asyncio
+async def test_extra_args_cli_override_dedup(tmp_path: Path):
+    """CLI first-class overrides strip conflicting flags from preset extra_args."""
+    from server.app import parse_args
+    from server.presets import PresetStore, build_engine_argv
+
+    presets_file = tmp_path / "presets.json"
+    store = PresetStore(presets_file)
+    store.upsert({
+        "id": "qwen4-extra",
+        "name": "Qwen4 Extra",
+        "engine": {
+            "model": "/fake/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            "pack": "/fake/pack_exl3",
+            "extra_args": [
+                "--prefill", "auto",
+                "--vram-reserve-mib=512",
+                "--ram-keep-gib", "2",
+                "--no-graph",
+            ],
+        },
+    })
+
+    cfg = parse_args([
+        "--presets-file", str(presets_file),
+        "--preset", "qwen4-extra",
+        "--prefill", "8192",
+        "--vram-reserve-mib", "1536",
+        "--ram-keep-gib", "4",
+    ])
+    cfg.web_dir = None
+
+    captured: dict = {}
+
+    class _FakeEngine:
+        parker = None
+        console = None
+
+        async def load(self, engine_cfg, preset_id=None):
+            argv, kind = build_engine_argv(engine_cfg)
+            captured["argv"] = argv
+            captured["kind"] = kind
+
+        async def shutdown(self):
+            pass
+
+    cfg.engine_override = _FakeEngine()
+    app = create_app(cfg)
+    async with app.router.lifespan_context(app):
+        pass
+
+    argv = captured["argv"]
+    assert argv.count("--prefill") == 1
+    assert argv[argv.index("--prefill") + 1] == "8192"
+    assert "auto" not in argv
+    assert argv.count("--vram-reserve-mib") == 1
+    assert argv[argv.index("--vram-reserve-mib") + 1] == "1536"
+    assert not any(a.startswith("--vram-reserve-mib=") for a in argv)
+    assert argv.count("--ram-keep-gib") == 1
+    assert float(argv[argv.index("--ram-keep-gib") + 1]) == 4.0
+    assert "--no-graph" in argv
+
+
+@pytest.mark.asyncio
+async def test_exl3_pack_quant_ux_console_and_status(tmp_path: Path):
+    """EXL3 v8 packs report EXL3 quant in [engine] loading, [ready], and /v1/status instead of base GGUF Q4_K_M."""
+    import io
+    from server.console import ConsoleLog
+    from server.presets import peek_pack_meta
+
+    pack_uniform = tmp_path / "packs" / "qwen4-exl3-4bpw"
+    pack_uniform.mkdir(parents=True)
+    (pack_uniform / "native_experts.txt").write_text(
+        "# strata native experts v8: layer gu_type d_type offset blob (n_expert 256)\n"
+        "0 244 244 0 1581312\n"
+        "1 244 244 404815872 1581312\n",
+        encoding="utf-8",
+    )
+    meta_u = peek_pack_meta(pack_uniform)
+    assert meta_u["is_exl3"] is True
+    assert meta_u["quant"] == "EXL3 (4.0bpw)"
+
+    pack_asym = tmp_path / "packs" / "qwen4-exl3-asym"
+    pack_asym.mkdir(parents=True)
+    (pack_asym / "native_experts.txt").write_text(
+        "# strata native experts v8: layer gu_type d_type offset blob [tier1_gu tier1_d tier1_blob ...] (n_expert 256)\n"
+        "0 244 244 0 1581312 241 241 991488 240 240 794880\n"
+        "1 243,244 244 350000000 1483008 241 241 991488\n",
+        encoding="utf-8",
+    )
+    meta_a = peek_pack_meta(pack_asym)
+    assert meta_a["is_exl3"] is True
+    assert meta_a["quant"] == "EXL3 (asym)"
+
+    buf = io.StringIO()
+    con = ConsoleLog("normal", stream=buf, color=False)
+    eng = AsyncEngineSupervisor(console=con)
+    await eng.load(
+        {
+            "model": "/fake/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            "pack": str(pack_asym),
+        },
+        argv_override=[sys.executable, "-u", MOCK_ENGINE, "--serve", "--ctx=8192", "--reply-tokens=20", "--eos-id=2"],
+    )
+    app = create_app(ServerConfig(presets_file=str(tmp_path / "p.json"), web_dir=None, engine_override=eng))
+    try:
+        out = buf.getvalue()
+        assert "packs/qwen4-exl3-asym" in out
+        assert "EXL3 (asym)" in out
+        assert "[base: Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf]" in out
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            st = (await client.get("/v1/status")).json()
+            assert st["quant"] == "EXL3 (asym)"
+    finally:
+        await eng.unload()

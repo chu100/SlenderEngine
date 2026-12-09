@@ -3506,8 +3506,6 @@ __device__ int g_sp_cnt[SP_MAXQ][SP_MAXCH][2];     // per chunk: cells above the
 __device__ void sp_digit(const int* __restrict__ h, int width, int above, int& digit, int& above_out, int* s_buf) {
     const int t = threadIdx.x;
     // s_buf[d] = sum of h[d'] for d' > d (exclusive suffix), d in 0..255
-    const int v = h[t];
-    int x = v;                                     // inclusive suffix scan over t = 255..0: reverse index r = 255 - t
     const int lane = t & 31, w = t >> 5;
     __shared__ int s_w[SP_W];
     // scan in reverse order: thread t holds element r = 255 - t
@@ -3518,7 +3516,6 @@ __device__ void sp_digit(const int* __restrict__ h, int width, int above, int& d
     int add = 0;
     for (int i = 0; i < w; ++i) add += s_w[i];
     e += add;                                      // inclusive suffix sum of h from 255 down to r = 255 - t
-    (void) x; (void) v;
     s_buf[255 - t] = e;                            // s_buf[r] = sum_{d >= r} h[d]
     __syncthreads();
     // the scan picks the largest d in 1..255 with above + sum_{d' >= d} h >= width, else 0
@@ -3545,18 +3542,19 @@ __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __re
     if (n_kv <= width) return;
     const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
     uint32_t prefix = 0;
-    int above = 0;
-    if (P > 0) {
+    if constexpr (P > 0) {
         const int pa = g_sp_state[P - 1][q][0], ab = g_sp_state[P - 1][q][1];
         int d, ab2;
         sp_digit(g_sp_hist[q][P - 1], (int) width, ab, d, ab2, s_buf);
         prefix = (uint32_t) pa | ((uint32_t) d << (24 - 8 * (P - 1)));
-        above = ab2;
-        if (blockIdx.x == 0 && t == 0) { g_sp_state[P][q][0] = (int) prefix; g_sp_state[P][q][1] = above; }
+        if (blockIdx.x == 0 && t == 0) { g_sp_state[P][q][0] = (int) prefix; g_sp_state[P][q][1] = ab2; }
     } else if (blockIdx.x == 0 && t == 0) {
         g_sp_state[0][q][0] = 0; g_sp_state[0][q][1] = 0;
     }
-    if (P == 4 || b0 >= nb) return;
+    if constexpr (P == 4) {
+        return;
+    } else {
+    if (b0 >= nb) return;
     constexpr int shift = 24 - 8 * (P < 4 ? P : 0);
     const uint32_t hi_mask = P == 0 ? 0u : (0xffffffffu << (shift + 8));
     for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
@@ -3573,6 +3571,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __re
     int s = 0;
     for (int w2 = 0; w2 < SP_W; ++w2) s += hist[w2][t];
     if (s) atomicAdd(&g_sp_hist[q][P][t], s);
+    }
 }
 
 // the threshold from pass 3's histogram, then each chunk's cells above / at it

@@ -1307,13 +1307,18 @@ int main(int argc, char** argv) {
                         h_ref[i] = strata::kernels::exl3_f16_bits_to_f32(f32_to_f16_bits_host(act_v));
                     }
                     cpu_exl3_matvec(h_ref.data(), exps[e].d, exps[e].wd_f32, y_ref.data());
+                    const bool pf_f16acc = [] {
+                        const char* v = std::getenv("SLENDER_EXL3_PF_F16ACC");
+                        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+                    }();
+                    const float pf_tol = pf_f16acc ? 5e-3f : 2e-3f;
                     const float rel = max_rel_err(h_dm.data() + static_cast<size_t>(r) * 128u, y_ref.data(), 128);
                     worst_pf_rel = (std::max)(worst_pf_rel, rel);
-                    if (rel >= 2e-3f) {
+                    if (rel >= pf_tol) {
                         std::fprintf(stderr,
-                                     "FAIL Test 6 (act=%d, exp=%d, ne=%d, bpw=%d/%d/%d, cb=%u, shared=%d, row=%d): rel=%.6g >= 2e-3\n",
+                                     "FAIL Test 6 (act=%d, exp=%d, ne=%d, bpw=%d/%d/%d, cb=%u, shared=%d, row=%d): rel=%.6g >= %.1g\n",
                                      act, e, ne_list[e], specs[e].bpw_g, specs[e].bpw_u, specs[e].bpw_d,
-                                     specs[e].cb_id, specs[e].shared_suh ? 1 : 0, r - h_bounds[e], rel);
+                                     specs[e].cb_id, specs[e].shared_suh ? 1 : 0, r - h_bounds[e], rel, pf_tol);
                         return 1;
                     }
                 }
@@ -1402,11 +1407,16 @@ int main(int argc, char** argv) {
                 }
                 if (e == 2) cpu_exl3_matvec(h_r.data(), *d265, wd265, y_r.data());
                 else        cpu_exl3_matvec(h_r.data(), *d417, wd417, y_r.data());
+                const bool pf_f16acc_b = [] {
+                    const char* v = std::getenv("SLENDER_EXL3_PF_F16ACC");
+                    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+                }();
+                const float pf_tol_b = pf_f16acc_b ? 5e-3f : 2e-3f;
                 const float rel = max_rel_err(h_dm6b.data() + static_cast<size_t>(row) * static_cast<size_t>(n_embd),
                                               y_r.data(), static_cast<size_t>(n_embd));
                 worst_6b = (std::max)(worst_6b, rel);
-                if (rel >= 2e-3f) {
-                    std::fprintf(stderr, "FAIL Test 6b (pair=%d, e=%d, row=%d): rel=%.6g >= 2e-3\n", pair, e, row, rel);
+                if (rel >= pf_tol_b) {
+                    std::fprintf(stderr, "FAIL Test 6b (pair=%d, e=%d, row=%d): rel=%.6g >= %.1g\n", pair, e, row, rel, pf_tol_b);
                     return 1;
                 }
             }

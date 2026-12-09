@@ -722,7 +722,7 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
     const auto& lay_sw = strata::kernels::cpu::expert_layout();
     for (const Swap& s : swaps) {
         if (!src.has_resident(s.layer, s.in) || src.has_resident(s.out_layer, s.out)) { kept.push_back(s); continue; }
-        if (lay_sw.mixed_experts && lay_sw.blob_bytes(s.out_layer, s.out) > lay_sw.blob_bytes(s.layer, s.in)) continue;
+        if (lay_sw.mixed_experts && lay_sw.blob_bytes(s.out_layer, s.out) != lay_sw.blob_bytes(s.layer, s.in)) continue;
         const int64_t q = (int64_t) staged.size();
         if (q >= src.exchange_capacity()) continue;
         const int32_t slot = host_res[(size_t) s.out_layer * (size_t) n_expert + (size_t) s.out];
@@ -730,7 +730,7 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         const SwapHome home = locate(s.out_layer);
         const strata::core::OnDevice on(home.dev);
         nib::guard_raw(s.out_layer, "the adaptive tier's copy back (resident_stage_swaps)");
-        if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.out_layer), home.cache->device_slot(slot),
+        if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.out_layer, s.out), home.cache->device_slot(slot),
                             (size_t) lay_sw.blob_bytes(s.out_layer, s.out), cudaMemcpyDeviceToHost,
                             home.stream); e != cudaSuccess) {
             std::fprintf(stderr, "slenderengine: copy back of layer %d slot %d (device %d) failed: %s\n", (int) s.out_layer,
@@ -13311,6 +13311,30 @@ int main(int argc, char** argv) {
             o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, 8192);
         }
     }
+    // Deferred post-complement host RAM allocations (mmproj staging, explicit conversation cache, tight-host lm_run
+    // working buffers). Kept in sync between #2090 chunk step-down and FileExpertSource::pin_cache_complement so
+    // `--ram-keep-gib` preserves true free RAM at runtime.
+    auto calc_extra_post_complement_bytes = [&](bool include_mmproj) -> uint64_t {
+        uint64_t extra = 0;
+#if defined(STRATA_HAVE_VISION)
+        if (include_mmproj && !o.no_vision && !o.mmproj_path.empty()) {
+            std::error_code ec;
+            const uint64_t fsz = std::filesystem::file_size(o.mmproj_path, ec);
+            if (!ec && fsz > 0) extra += fsz;
+        }
+#else
+        (void) include_mmproj;
+#endif
+        if (o.serve && o.prompt_cache > 0 && o.conversation_cache_mib > 0) {
+            extra += (uint64_t) o.conversation_cache_mib << 20;
+        }
+        const uint64_t total_ram = strata::platform::total_physical_memory();
+        if (total_ram > 0 && total_ram <= (36ull << 30)) {
+            extra += (768ull << 20);
+        }
+        return extra;
+    };
+    const uint64_t extra_post_complement_bytes = calc_extra_post_complement_bytes(/*include_mmproj=*/true);
     // #2090 (bdwilton) & Zero-SSD-Spill guard: a larger prompt chunk lends more VRAM cache slots, and every lent
     // slot's expert must be backed in the host RAM complement or else read back from the SSD on every chunk (thrashing
     // the OS page cache and flipping win_disk_experts = true).  When the cold complement (base_nonres) fits inside
@@ -13358,20 +13382,8 @@ int main(int argc, char** argv) {
             const uint64_t total_ram_bytes = strata::platform::total_physical_memory();
             const uint64_t kv_lazy_reserve =
                 strata::core::detail::cap_kv_lazy_reserve(kv_lazy_uncommitted, total_ram_bytes);
-            const bool tight_ram_host = (total_ram_bytes > 0 && total_ram_bytes <= (36ull << 30));
-            const uint64_t post_complement_reserve = [&]() -> uint64_t {
-                if (const char* v = slender::env_get("POST_COMPLEMENT_RESERVE_MIB"); v != nullptr && v[0] != '\0') {
-                    const long long mib = std::atoll(v);
-                    return mib > 0 ? ((uint64_t) mib << 20) : 0ull;
-                }
-#if defined(_WIN32)
-                const uint64_t base_pcr = tight_ram_host ? (1228ull << 20) : (1024ull << 20);
-#else
-                const uint64_t base_pcr = tight_ram_host ? (1228ull << 20) : 0ull;
-#endif
-                if (o.resident_headroom >= (2560ull << 20)) return (std::min<uint64_t>)(base_pcr, 384ull << 20);
-                return base_pcr;
-            }();
+            const uint64_t post_complement_reserve = strata::core::detail::compute_post_complement_reserve(
+                o.resident_headroom, total_ram_bytes, extra_post_complement_bytes);
             eff_headroom += kv_lazy_reserve + post_complement_reserve;
         }
         constexpr uint64_t kPinMargin = 256ull << 20;   // matches clamp_resident_budget's 0.25 GiB safety margin
@@ -14096,6 +14108,7 @@ int main(int argc, char** argv) {
             }
             src.set_extra_drop_files(std::move(drop));
         }
+        src.set_extra_post_complement_bytes(extra_post_complement_bytes);
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         if (bg_comp_enabled) {
             if (src.startup_unbuffered()) {
@@ -18781,7 +18794,7 @@ int main(int argc, char** argv) {
                     const int32_t slot = a_res[(size_t) c.out_layer * g.n_expert + c.out];
                     if (slot < 0) continue;
                     const bool x = !a_arena && src.has_resident(c.layer, c.in) && !src.has_resident(c.out_layer, c.out);
-                    if (x && lay.mixed_experts && lay.blob_bytes(c.out_layer, c.out) > lay.blob_bytes(c.layer, c.in)) continue;
+                    if (x && lay.mixed_experts && lay.blob_bytes(c.out_layer, c.out) != lay.blob_bytes(c.layer, c.in)) continue;
                     if (c.tail_swap) ++a_tail_swaps_round;
                     aswaps.push_back({c.layer, c.out_layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) aswaps.size(), x,
                                       nullptr});
@@ -18858,7 +18871,7 @@ int main(int argc, char** argv) {
                 // an exchange (as resident_stage_swaps): `in` from the RAM copy, `out` held by its slot alone takes its
                 // place there; otherwise `out` is in the copy already (the lend region) or `in` is not (a RAM budget)
                 const bool x = !a_arena && src.has_resident(c.layer, c.in) && !src.has_resident(c.out_layer, c.out);
-                if (x && lay.mixed_experts && lay.blob_bytes(c.out_layer, c.out) > lay.blob_bytes(c.layer, c.in)) continue;
+                if (x && lay.mixed_experts && lay.blob_bytes(c.out_layer, c.out) != lay.blob_bytes(c.layer, c.in)) continue;
                 aswaps.push_back({c.layer, c.out_layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) aswaps.size(), x,
                                   nullptr});
             }
@@ -18871,7 +18884,7 @@ int main(int argc, char** argv) {
                 for (const ASwap& w : aswaps) {
                     if (w.home != hi || !w.exchange) continue;
                     nib::guard_raw(w.out_layer, "the async adaptive tier's copy back (a_back)");
-                    if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer), h.cache->device_slot(w.slot),
+                    if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer, w.out), h.cache->device_slot(w.slot),
                                                               (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer, w.out),
                                                               cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
                         std::fprintf(stderr, "slenderengine serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
@@ -18893,7 +18906,7 @@ int main(int argc, char** argv) {
                 AHome& h = ahomes[(size_t) w.home];
                 const strata::core::OnDevice on(h.dev);
                 nib::guard_raw(w.out_layer, "the async adaptive tier's copy back (a_copy_back_batch)");
-                if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer), h.cache->device_slot(w.slot),
+                if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.out_layer, w.out), h.cache->device_slot(w.slot),
                                                           (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.out_layer, w.out),
                                                           cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
                     std::fprintf(stderr, "slenderengine serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
@@ -19611,6 +19624,12 @@ int main(int argc, char** argv) {
 #endif
         bool bg_comp_pending = false;
         if (bg_comp_deferred) {
+#if defined(STRATA_HAVE_VISION)
+            const bool mmproj_still_unallocated = !(vision_enc && vision_enc->staged());
+#else
+            const bool mmproj_still_unallocated = false;
+#endif
+            src.set_extra_post_complement_bytes(calc_extra_post_complement_bytes(mmproj_still_unallocated));
             std::string berr;
             if (src.start_cache_complement_async(xcache, berr, o.resident_pin, bg_comp_stage_pairs, bg_comp_lend_from,
                                                  o.resident_headroom, o.resident_budget, &bg_comp_rank_all,

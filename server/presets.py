@@ -158,6 +158,85 @@ def peek_model_meta(path: Path | str) -> dict[str, Any]:
     }
 
 
+_EXL3_ID_BPW: dict[int, float] = {
+    238: 1.0, 239: 1.5, 240: 2.0, 241: 2.5, 242: 3.0, 243: 3.5,
+    244: 4.0, 245: 5.0, 246: 6.0, 247: 7.0, 248: 8.0,
+}
+_EXL3_NAME_RE = re.compile(r"^exl3[_-]?(\d+(?:[._]\d+)?)$", re.IGNORECASE)
+
+
+def _parse_exl3_type_token(tok: str) -> float | None:
+    s = tok.strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return _EXL3_ID_BPW.get(int(s))
+    m = _EXL3_NAME_RE.match(s)
+    if m:
+        try:
+            return float(m.group(1).replace("_", "."))
+        except ValueError:
+            return None
+    return None
+
+
+def peek_pack_meta(pack_dir: Path | str | None) -> dict[str, Any]:
+    """Fast metadata peek for a native expert pack directory (detects EXL3 v8 packs and bpw/asym)."""
+    if not pack_dir or not str(pack_dir).strip():
+        return {}
+    p = Path(str(pack_dir).strip())
+    ne = p / "native_experts.txt"
+    if not ne.is_file():
+        return {}
+    try:
+        text = ne.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return {}
+    bpws: set[float] = set()
+    saw_non_exl3 = False
+    saw_multi_tier = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        toks = line.split()
+        if len(toks) < 5:
+            continue
+        # Format: layer gu_type d_type offset blob [tier1_gu tier1_d tier1_blob ...]
+        tier_pairs: list[tuple[str, str]] = [(toks[1], toks[2])]
+        idx = 5
+        while idx + 2 < len(toks):
+            tier_pairs.append((toks[idx], toks[idx + 1]))
+            saw_multi_tier = True
+            idx += 3
+        for gu_tok, d_tok in tier_pairs:
+            for sub in gu_tok.split(","):
+                b = _parse_exl3_type_token(sub)
+                if b is None:
+                    saw_non_exl3 = True
+                else:
+                    bpws.add(b)
+            bd = _parse_exl3_type_token(d_tok)
+            if bd is None:
+                saw_non_exl3 = True
+            else:
+                bpws.add(bd)
+    if not bpws or saw_non_exl3:
+        return {}
+    if len(bpws) == 1 and not saw_multi_tier:
+        only = next(iter(bpws))
+        quant = f"EXL3 ({only:.1f}bpw)"
+    else:
+        quant = "EXL3 (asym)"
+    return {
+        "is_exl3": True,
+        "quant": quant,
+        "pack_name": p.name,
+        "pack_dir": str(p),
+        "exl3_bpws": sorted(bpws),
+    }
+
+
 def _pack_matches_model(pack_dir: Path, model_name: str) -> int:
     """Score a candidate pack* directory for model_name: 2=exact native_experts match, 1=has native_experts, 0=dir only."""
     ne = pack_dir / "native_experts.txt"
@@ -387,6 +466,30 @@ def _has_cli_flag(args: list[str], *names: str) -> bool:
     return False
 
 
+def _strip_cli_flags(args: list[str], value_flags: set[str], bool_flags: set[str]) -> list[str]:
+    """Strip flags (and their argument tokens) from `extra_args` when explicitly overridden by first-class `cfg` keys."""
+    if not args or (not value_flags and not bool_flags):
+        return list(args)
+    out: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        head = tok.split("=", 1)[0] if "=" in tok else tok
+        if head in value_flags:
+            if "=" not in tok and i + 1 < n and not args[i + 1].startswith("--"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if head in bool_flags:
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def _parse_gpu_list(raw_gpu: Any) -> list[int]:
     if raw_gpu is None:
         return []
@@ -530,18 +633,26 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
     else:
         exe_path = _find_binary(unified_names, bdir)
     argv = [exe_path, "--serve"]
+    # Track first-class flags explicitly set in `cfg` so conflicting duplicates in `extra_args` are stripped.
+    override_val_flags: set[str] = set()
+    override_bool_flags: set[str] = set()
     if tp_auto:
         argv += ["--tp", "auto"]
+        override_val_flags.add("--tp")
     elif use_unified_tp:
         argv += ["--tp", str(tp)]
+        override_val_flags.add("--tp")
     if use_unified_tp and cfg.get("gpu") is not None and str(cfg["gpu"]).strip() != "":
         argv += ["--gpu", str(cfg["gpu"]).strip()]
+        override_val_flags.add("--gpu")
     if cfg.get("tp_weights") is not None and str(cfg["tp_weights"]).strip() != "":
         argv += ["--tp-weights", str(cfg["tp_weights"]).strip()]
+        override_val_flags.add("--tp-weights")
     for key, flag in (("model", "--model"), ("ple", "--ple-gguf"), ("max_context", "--max-context"),
                       ("kv", "--kv"), ("mtp", "--mtp"), ("draft", "--draft")):
         if cfg.get(key) is not None and str(cfg[key]).strip() != "":
             argv += [flag, str(cfg[key]).strip()]
+            override_val_flags.add(flag)
     spec_val = cfg.get("spec")
     if spec_val is not None and not isinstance(spec_val, bool) and str(spec_val).strip() != "":
         try:
@@ -550,34 +661,48 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
             spec_n = 0
         if spec_n > 0:
             argv += ["--spec", str(spec_n)]
+            override_val_flags.add("--spec")
     if cfg.get("draft_vocab"):
-        argv += ["--draft-vocab" if is_split else "--mtp-draft-vocab", str(cfg["draft_vocab"])]
+        dv_flag = "--draft-vocab" if is_split else "--mtp-draft-vocab"
+        argv += [dv_flag, str(cfg["draft_vocab"])]
+        override_val_flags.update({"--draft-vocab", "--mtp-draft-vocab"})
     if cfg.get("no_mmproj"):
         argv.append("--no-mmproj")
+        override_bool_flags.update({"--no-mmproj", "--no-vision"})
+        override_val_flags.add("--mmproj")
     elif cfg.get("mmproj"):
         argv += ["--mmproj", str(cfg["mmproj"])]
+        override_val_flags.add("--mmproj")
+        override_bool_flags.update({"--no-mmproj", "--no-vision"})
     if cfg.get("batch") is not None and int(cfg["batch"]) > 1:
         argv += ["--batch", str(int(cfg["batch"]))]
+        override_val_flags.add("--batch")
     park_mode = str(cfg.get("park") or "ram").strip().lower()
     conv_mib_raw = cfg.get("conversation_cache_mib")
     has_conv_mib = conv_mib_raw is not None and not isinstance(conv_mib_raw, bool) and str(conv_mib_raw).strip() != ""
     if park_mode == "off":
         argv += ["--conversation-cache-mib", "0"]
+        override_val_flags.add("--conversation-cache-mib")
     elif park_mode == "ssd":
         argv += ["--conversation-cache-mib", str(int(conv_mib_raw)) if has_conv_mib else "0"]
+        override_val_flags.add("--conversation-cache-mib")
     elif has_conv_mib:
         argv += ["--conversation-cache-mib", str(int(conv_mib_raw))]
+        override_val_flags.add("--conversation-cache-mib")
     if not is_split:
         conv_slots_raw = cfg.get("conversation_cache_slots")
         if conv_slots_raw is not None and not isinstance(conv_slots_raw, bool) and str(conv_slots_raw).strip() != "":
             argv += ["--conversation-cache-slots", str(int(conv_slots_raw))]
+            override_val_flags.add("--conversation-cache-slots")
         conv_min_free_raw = cfg.get("conversation_cache_min_free_mib")
         if conv_min_free_raw is not None and not isinstance(conv_min_free_raw, bool) and str(conv_min_free_raw).strip() != "":
             argv += ["--conversation-cache-min-free-mib", str(int(conv_min_free_raw))]
+            override_val_flags.add("--conversation-cache-min-free-mib")
         pc_raw = cfg.get("prompt_cache")
         has_pc = pc_raw is not None and not isinstance(pc_raw, bool) and str(pc_raw).strip() != ""
         if has_pc:
             argv += ["--prompt-cache", str(int(pc_raw))]
+            override_val_flags.add("--prompt-cache")
         pack_val = cfg.get("pack")
         if not pack_val and cfg.get("model"):
             mp = Path(str(cfg["model"]))
@@ -587,11 +712,13 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
                     pack_val = sib_pack
         if pack_val is not None and str(pack_val).strip() != "":
             argv += ["--pack", str(pack_val)]
+            override_val_flags.add("--pack")
         kv_res = cfg.get("kv_resident")
         if kv_res is not None and not isinstance(kv_res, bool):
             kv_res_s = str(kv_res).strip()
             if kv_res_s != "" and kv_res_s.lower() not in ("true", "false"):
                 argv += ["--kv-resident", kv_res_s]
+                override_val_flags.add("--kv-resident")
         for key, flag in (("inkling_kv", "--inkling-kv"),
                           ("ple_io", "--ple-io"),
                           ("expert_cache", "--expert-cache"),
@@ -603,21 +730,26 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
                           ("spec_min_p", "--spec-min-p")):
             if cfg.get(key) is not None and str(cfg[key]).strip() != "":
                 argv += [flag, str(cfg[key]).strip()]
+                override_val_flags.add(flag)
         if pg_plan is not None:
             if pg_plan["gpu_csv"] is not None:
                 argv += ["--gpu", pg_plan["gpu_csv"]]
+                override_val_flags.add("--gpu")
             argv += ["--prefill-gpu", str(pg_plan["prefill_gpu"])]
+            override_val_flags.add("--prefill-gpu")
         elif cfg.get("gpu") is not None:
             raw_gpu = cfg["gpu"]
             gpu_s = ",".join(str(x).strip() for x in raw_gpu if str(x).strip()) if isinstance(raw_gpu, (list, tuple)) else str(raw_gpu).strip()
             if gpu_s != "":
                 argv += ["--gpu", gpu_s]
+                override_val_flags.add("--gpu")
 
         ppr_raw = cfg.get("peer_prefill_rows")
         has_cfg_ppr = ppr_raw is not None and not isinstance(ppr_raw, bool) and str(ppr_raw).strip() != ""
         has_extra_ppr = _has_cli_flag(extra_list, "--peer-prefill-rows")
-        if has_cfg_ppr and not has_extra_ppr:
+        if has_cfg_ppr:
             argv += ["--peer-prefill-rows", str(int(ppr_raw))]
+            override_val_flags.add("--peer-prefill-rows")
 
         if pg_plan is not None:
             n_gpus = len(pg_plan["ordered_gpus"])
@@ -640,14 +772,17 @@ def build_engine_argv(cfg: dict[str, Any], bin_dir: str | Path | None = None) ->
         if df is not None and str(df).strip() != "":
             df_val = ("mtp" if df else "none") if isinstance(df, bool) else str(df).strip()
             argv += ["--draft-fallback", df_val]
+            override_val_flags.add("--draft-fallback")
         if cfg.get("resident_experts"):
             argv.append("--resident-experts")
+            override_bool_flags.add("--resident-experts")
         if cfg.get("batch_mtp"):
             argv.append("--batch-mtp")
+            override_bool_flags.add("--batch-mtp")
     loras = cfg.get("lora")
     for item in ([loras] if isinstance(loras, str) else (loras or [])):
         if item and str(item).strip():
             argv += ["--lora", str(item).strip()]
     if extra_list:
-        argv.extend(extra_list)
+        argv.extend(_strip_cli_flags(extra_list, override_val_flags, override_bool_flags))
     return argv, ("sfnx" if is_split else "slenderengine")

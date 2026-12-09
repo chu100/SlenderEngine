@@ -232,8 +232,62 @@ __device__ __forceinline__ void exl3_pf_mma_2m(
     }
 }
 
+__device__ __forceinline__ void exl3_pf_add_h2_to_f32(
+    uint32_t h0, uint32_t h1, float& d0, float& d1, float& d2, float& d3) {
+    const float2 f01 = exl3_unpack_h2(h0);
+    const float2 f23 = exl3_unpack_h2(h1);
+    d0 += f01.x;
+    d1 += f01.y;
+    d2 += f23.x;
+    d3 += f23.y;
+}
+
+__device__ __forceinline__ void exl3_pf_mma_m16n8k16_f16_acc(
+    uint32_t& d0, uint32_t& d1,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0, %1}, "
+        "{%2, %3, %4, %5}, "
+        "{%6, %7}, "
+        "{%0, %1};\n"
+        : "+r"(d0), "+r"(d1)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void exl3_pf_mma_2m_f16(
+    const uint2 (&xrot)[32][32],
+    int kt_loc,
+    int lane,
+    bool two_m,
+    uint32_t bl0, uint32_t bl1, uint32_t br0, uint32_t br1,
+    uint32_t& hl00, uint32_t& hl01, uint32_t& hr00, uint32_t& hr01,
+    uint32_t& hl10, uint32_t& hl11, uint32_t& hr10, uint32_t& hr11) {
+    const int r_in_m = lane & 15;
+    const int c16_swiz = ((kt_loc << 1) | (lane >> 4)) ^ (r_in_m & 7);
+    const uint32_t base_addr = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&xrot[r_in_m][c16_swiz << 1]));
+    uint32_t a0, a1, a2, a3;
+    exl3_ldmatrix_x4(a0, a1, a2, a3, base_addr);
+    if (two_m) {
+        uint32_t b0, b1, b2, b3;
+        exl3_ldmatrix_x4(b0, b1, b2, b3, base_addr + 4096u);
+        exl3_pf_mma_m16n8k16_f16_acc(hl00, hl01, a0, a1, a2, a3, bl0, bl1);
+        exl3_pf_mma_m16n8k16_f16_acc(hr00, hr01, a0, a1, a2, a3, br0, br1);
+        exl3_pf_mma_m16n8k16_f16_acc(hl10, hl11, b0, b1, b2, b3, bl0, bl1);
+        exl3_pf_mma_m16n8k16_f16_acc(hr10, hr11, b0, b1, b2, b3, br0, br1);
+    } else {
+        exl3_pf_mma_m16n8k16_f16_acc(hl00, hl01, a0, a1, a2, a3, bl0, bl1);
+        exl3_pf_mma_m16n8k16_f16_acc(hr00, hr01, a0, a1, a2, a3, br0, br1);
+    }
+}
+
 // Decode + MMA over 8 k-tiles (128 K) for 1 projection on BM=32 rows.
-// Fast branch for (two_m && mul1 && bpw==8) hits 38.7 TFLOPS on sm_120 (0 spills!).
+// When F16ACC == true, accumulates each 128-K Hadamard block in FP16 (2x TC throughput on Ada/Blackwell)
+// and immediately widens to FP32 across K-blocks.
+template <bool F16ACC>
 __device__ __forceinline__ void exl3_pf_kchunk_mma_2m_dispatch(
     const uint2 (&xrot)[32][32],
     const uint32_t* tp,
@@ -246,6 +300,20 @@ __device__ __forceinline__ void exl3_pf_kchunk_mma_2m_dispatch(
     float& dr00, float& dr01, float& dr02, float& dr03,
     float& dl10, float& dl11, float& dl12, float& dl13,
     float& dr10, float& dr11, float& dr12, float& dr13) {
+
+    uint32_t hl00 = 0u, hl01 = 0u, hr00 = 0u, hr01 = 0u;
+    uint32_t hl10 = 0u, hl11 = 0u, hr10 = 0u, hr11 = 0u;
+
+    auto mma_step = [&](int kt_loc, bool tm, uint32_t bl0, uint32_t bl1, uint32_t br0, uint32_t br1) {
+        if constexpr (F16ACC) {
+            exl3_pf_mma_2m_f16(xrot, kt_loc, lane, tm, bl0, bl1, br0, br1,
+                               hl00, hl01, hr00, hr01, hl10, hl11, hr10, hr11);
+        } else {
+            exl3_pf_mma_2m(xrot, kt_loc, lane, tm, bl0, bl1, br0, br1,
+                           dl00, dl01, dl02, dl03, dr00, dr01, dr02, dr03,
+                           dl10, dl11, dl12, dl13, dr10, dr11, dr12, dr13);
+        }
+    };
 
     if (two_m && cb_id == kExl3CbMul1 && bpw == 8) {
         const uint32_t* t_lane = tp + lane;
@@ -260,9 +328,13 @@ __device__ __forceinline__ void exl3_pf_kchunk_mma_2m_dispatch(
                 w_next = exl3_load_tile_reg_lane<8>(t_lane, lane);
                 t_lane += tile_step;
             }
-            exl3_pf_mma_2m(xrot, kt_loc, lane, true, bl0, bl1, br0, br1,
-                           dl00, dl01, dl02, dl03, dr00, dr01, dr02, dr03,
-                           dl10, dl11, dl12, dl13, dr10, dr11, dr12, dr13);
+            mma_step(kt_loc, true, bl0, bl1, br0, br1);
+        }
+        if constexpr (F16ACC) {
+            exl3_pf_add_h2_to_f32(hl00, hl01, dl00, dl01, dl02, dl03);
+            exl3_pf_add_h2_to_f32(hr00, hr01, dr00, dr01, dr02, dr03);
+            exl3_pf_add_h2_to_f32(hl10, hl11, dl10, dl11, dl12, dl13);
+            exl3_pf_add_h2_to_f32(hr10, hr11, dr10, dr11, dr12, dr13);
         }
         return;
     }
@@ -296,9 +368,15 @@ __device__ __forceinline__ void exl3_pf_kchunk_mma_2m_dispatch(
             exl3_load_decode_tile_generic_reg(tp + static_cast<size_t>(kt_loc) * static_cast<size_t>(tile_step),
                                               lane, bpw, cb_id, bl0, bl1, br0, br1);
         }
-        exl3_pf_mma_2m(xrot, kt_loc, lane, two_m, bl0, bl1, br0, br1,
-                       dl00, dl01, dl02, dl03, dr00, dr01, dr02, dr03,
-                       dl10, dl11, dl12, dl13, dr10, dr11, dr12, dr13);
+        mma_step(kt_loc, two_m, bl0, bl1, br0, br1);
+    }
+    if constexpr (F16ACC) {
+        exl3_pf_add_h2_to_f32(hl00, hl01, dl00, dl01, dl02, dl03);
+        exl3_pf_add_h2_to_f32(hr00, hr01, dr00, dr01, dr02, dr03);
+        if (two_m) {
+            exl3_pf_add_h2_to_f32(hl10, hl11, dl10, dl11, dl12, dl13);
+            exl3_pf_add_h2_to_f32(hr10, hr11, dr10, dr11, dr12, dr13);
+        }
     }
 }
 
@@ -365,10 +443,73 @@ __device__ __forceinline__ void exl3_pf_mma_4m_tail(
     }
 }
 
+__device__ __forceinline__ void exl3_pf_mma_4m_full64_f16(
+    const uint2 (&xrot)[kExl3PrefillTileRows][32],
+    int kt_loc,
+    int lane,
+    uint32_t bl0, uint32_t bl1, uint32_t br0, uint32_t br1,
+    uint32_t (&hl0)[4], uint32_t (&hl1)[4],
+    uint32_t (&hr0)[4], uint32_t (&hr1)[4]) {
+    const int r_in_m = lane & 15;
+    const int c16_swiz = ((kt_loc << 1) | (lane >> 4)) ^ (r_in_m & 7);
+    const uint32_t base_addr = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&xrot[r_in_m][c16_swiz << 1]));
+
+    uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
+    exl3_ldmatrix_x4(a0, a1, a2, a3, base_addr);
+    exl3_ldmatrix_x4(b0, b1, b2, b3, base_addr + 4096u);
+    exl3_pf_mma_m16n8k16_f16_acc(hl0[0], hl1[0], a0, a1, a2, a3, bl0, bl1);
+    exl3_pf_mma_m16n8k16_f16_acc(hr0[0], hr1[0], a0, a1, a2, a3, br0, br1);
+    exl3_ldmatrix_x4(a0, a1, a2, a3, base_addr + 8192u);
+    exl3_pf_mma_m16n8k16_f16_acc(hl0[1], hl1[1], b0, b1, b2, b3, bl0, bl1);
+    exl3_pf_mma_m16n8k16_f16_acc(hr0[1], hr1[1], b0, b1, b2, b3, br0, br1);
+    exl3_ldmatrix_x4(b0, b1, b2, b3, base_addr + 12288u);
+    exl3_pf_mma_m16n8k16_f16_acc(hl0[2], hl1[2], a0, a1, a2, a3, bl0, bl1);
+    exl3_pf_mma_m16n8k16_f16_acc(hr0[2], hr1[2], a0, a1, a2, a3, br0, br1);
+    exl3_pf_mma_m16n8k16_f16_acc(hl0[3], hl1[3], b0, b1, b2, b3, bl0, bl1);
+    exl3_pf_mma_m16n8k16_f16_acc(hr0[3], hr1[3], b0, b1, b2, b3, br0, br1);
+}
+
+__device__ __forceinline__ void exl3_pf_mma_4m_tail_f16(
+    const uint2 (&xrot)[kExl3PrefillTileRows][32],
+    int kt_loc,
+    int lane,
+    int chunk_tok,
+    uint32_t bl0, uint32_t bl1, uint32_t br0, uint32_t br1,
+    uint32_t (&hl0)[4], uint32_t (&hl1)[4],
+    uint32_t (&hr0)[4], uint32_t (&hr1)[4]) {
+    const int r_in_m = lane & 15;
+    const int c16_swiz = ((kt_loc << 1) | (lane >> 4)) ^ (r_in_m & 7);
+    const uint32_t base_addr = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&xrot[r_in_m][c16_swiz << 1]));
+
+    uint32_t a0, a1, a2, a3;
+    exl3_ldmatrix_x4(a0, a1, a2, a3, base_addr);
+    exl3_pf_mma_m16n8k16_f16_acc(hl0[0], hl1[0], a0, a1, a2, a3, bl0, bl1);
+    exl3_pf_mma_m16n8k16_f16_acc(hr0[0], hr1[0], a0, a1, a2, a3, br0, br1);
+
+    if (chunk_tok > 16) {
+        exl3_ldmatrix_x4(a0, a1, a2, a3, base_addr + 4096u);
+        exl3_pf_mma_m16n8k16_f16_acc(hl0[1], hl1[1], a0, a1, a2, a3, bl0, bl1);
+        exl3_pf_mma_m16n8k16_f16_acc(hr0[1], hr1[1], a0, a1, a2, a3, br0, br1);
+    }
+    if (chunk_tok > 32) {
+        exl3_ldmatrix_x4(a0, a1, a2, a3, base_addr + 8192u);
+        exl3_pf_mma_m16n8k16_f16_acc(hl0[2], hl1[2], a0, a1, a2, a3, bl0, bl1);
+        exl3_pf_mma_m16n8k16_f16_acc(hr0[2], hr1[2], a0, a1, a2, a3, br0, br1);
+    }
+    if (chunk_tok > 48) {
+        exl3_ldmatrix_x4(a0, a1, a2, a3, base_addr + 12288u);
+        exl3_pf_mma_m16n8k16_f16_acc(hl0[3], hl1[3], a0, a1, a2, a3, bl0, bl1);
+        exl3_pf_mma_m16n8k16_f16_acc(hr0[3], hr1[3], a0, a1, a2, a3, br0, br1);
+    }
+}
+
+template <bool F16ACC>
 __device__ __forceinline__ void exl3_pf_kchunk_mma_dispatch(
     const uint2 (&xrot)[kExl3PrefillTileRows][32],
     const uint32_t*& tp,
-    size_t tile_step,
+    uint32_t tile_step,
     int bpw,
     uint8_t cb_id,
     int lane,
@@ -376,11 +517,26 @@ __device__ __forceinline__ void exl3_pf_kchunk_mma_dispatch(
     float (&dl0)[4], float (&dl1)[4], float (&dl2)[4], float (&dl3)[4],
     float (&dr0)[4], float (&dr1)[4], float (&dr2)[4], float (&dr3)[4]) {
 
+    uint32_t hl0[4] = {0u, 0u, 0u, 0u};
+    uint32_t hl1[4] = {0u, 0u, 0u, 0u};
+    uint32_t hr0[4] = {0u, 0u, 0u, 0u};
+    uint32_t hr1[4] = {0u, 0u, 0u, 0u};
+
+    auto widen_4m = [&]() {
+        if constexpr (F16ACC) {
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                exl3_pf_add_h2_to_f32(hl0[m], hl1[m], dl0[m], dl1[m], dl2[m], dl3[m]);
+                exl3_pf_add_h2_to_f32(hr0[m], hr1[m], dr0[m], dr1[m], dr2[m], dr3[m]);
+            }
+        }
+    };
+
     if (chunk_tok == kExl3PrefillTileRows && cb_id == kExl3CbMul1 && bpw == 8) {
         const uint32_t* t_lane = tp + lane;
         uint32_t w_cur  = exl3_load_tile_reg_lane<8>(t_lane, lane); t_lane += tile_step;
         uint32_t w_next = exl3_load_tile_reg_lane<8>(t_lane, lane); t_lane += tile_step;
-#pragma unroll 2
+#pragma unroll 1
         for (int kt_loc = 0; kt_loc < 8; ++kt_loc) {
             uint32_t bl0, bl1, br0, br1;
             exl3_decode_lane_tile_reg<8, kExl3CbMul1>(w_cur, lane, kExl3CbMul1, bl0, bl1, br0, br1);
@@ -389,10 +545,15 @@ __device__ __forceinline__ void exl3_pf_kchunk_mma_dispatch(
                 w_next = exl3_load_tile_reg_lane<8>(t_lane, lane);
                 t_lane += tile_step;
             }
-            exl3_pf_mma_4m_full64(xrot, kt_loc, lane, bl0, bl1, br0, br1,
-                                  dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
+            if constexpr (F16ACC) {
+                exl3_pf_mma_4m_full64_f16(xrot, kt_loc, lane, bl0, bl1, br0, br1, hl0, hl1, hr0, hr1);
+            } else {
+                exl3_pf_mma_4m_full64(xrot, kt_loc, lane, bl0, bl1, br0, br1,
+                                      dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
+            }
         }
-        tp += tile_step * 8u;
+        widen_4m();
+        tp += static_cast<size_t>(tile_step) * 8u;
         return;
     }
 
@@ -422,18 +583,27 @@ __device__ __forceinline__ void exl3_pf_kchunk_mma_dispatch(
             else               exl3_decode_lane_tile_reg<4, kExl3CbMul1>(w_cur, lane, cb_id, bl0, bl1, br0, br1);
             w_cur = w_next;
         } else {
-            exl3_load_decode_tile_generic_reg(tp + static_cast<size_t>(kt_loc) * tile_step,
+            exl3_load_decode_tile_generic_reg(tp + static_cast<size_t>(kt_loc) * static_cast<size_t>(tile_step),
                                               lane, bpw, cb_id, bl0, bl1, br0, br1);
         }
         if (chunk_tok == kExl3PrefillTileRows) {
-            exl3_pf_mma_4m_full64(xrot, kt_loc, lane, bl0, bl1, br0, br1,
-                                  dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
+            if constexpr (F16ACC) {
+                exl3_pf_mma_4m_full64_f16(xrot, kt_loc, lane, bl0, bl1, br0, br1, hl0, hl1, hr0, hr1);
+            } else {
+                exl3_pf_mma_4m_full64(xrot, kt_loc, lane, bl0, bl1, br0, br1,
+                                      dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
+            }
         } else {
-            exl3_pf_mma_4m_tail(xrot, kt_loc, lane, chunk_tok, bl0, bl1, br0, br1,
-                                dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
+            if constexpr (F16ACC) {
+                exl3_pf_mma_4m_tail_f16(xrot, kt_loc, lane, chunk_tok, bl0, bl1, br0, br1, hl0, hl1, hr0, hr1);
+            } else {
+                exl3_pf_mma_4m_tail(xrot, kt_loc, lane, chunk_tok, bl0, bl1, br0, br1,
+                                    dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
+            }
         }
     }
-    tp += tile_step * 8u;
+    widen_4m();
+    tp += static_cast<size_t>(tile_step) * 8u;
 }
 
 #endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -443,6 +613,7 @@ __device__ __forceinline__ void exl3_pf_kchunk_mma_dispatch(
 //   256 threads (8 warps), BM = 32 rows/CTA, exact 32.0 KiB SMEM -> 2-3 CTAs/SM!
 //   Double-buffered xrot[2][2][32][32] = 1 __syncthreads()/kc EVEN when suh_g != suh_u!
 // ---------------------------------------------------------------------------
+template <bool F16ACC>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __global__ void __launch_bounds__(256, 3)
 #else
@@ -592,9 +763,9 @@ exl3_prefill_gu_swiglu_kernel(Exl3PrefillBatch b,
                 const uint32_t* tp_g = reinterpret_cast<const uint32_t*>(blob + hdr->gate_off) +
                     (static_cast<size_t>(kc << 3) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) *
                     static_cast<size_t>(words_g);
-                exl3_pf_kchunk_mma_2m_dispatch(sm.xrot[cur][0], tp_g, step_g, bpw_g, cb_id, lane, two_m,
-                                               gl00, gl01, gl02, gl03, gr00, gr01, gr02, gr03,
-                                               gl10, gl11, gl12, gl13, gr10, gr11, gr12, gr13);
+                exl3_pf_kchunk_mma_2m_dispatch<F16ACC>(sm.xrot[cur][0], tp_g, step_g, bpw_g, cb_id, lane, two_m,
+                                                       gl00, gl01, gl02, gl03, gr00, gr01, gr02, gr03,
+                                                       gl10, gl11, gl12, gl13, gr10, gr11, gr12, gr13);
             }
             {
                 const int bpw_u = static_cast<int>(hdr->bpw_x2[1]);
@@ -603,9 +774,9 @@ exl3_prefill_gu_swiglu_kernel(Exl3PrefillBatch b,
                 const uint32_t* tp_u = reinterpret_cast<const uint32_t*>(blob + hdr->up_off) +
                     (static_cast<size_t>(kc << 3) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) *
                     static_cast<size_t>(words_u);
-                exl3_pf_kchunk_mma_2m_dispatch(sm.xrot[cur][u_plane], tp_u, step_u, bpw_u, cb_id, lane, two_m,
-                                               ul00, ul01, ul02, ul03, ur00, ur01, ur02, ur03,
-                                               ul10, ul11, ul12, ul13, ur10, ur11, ur12, ur13);
+                exl3_pf_kchunk_mma_2m_dispatch<F16ACC>(sm.xrot[cur][u_plane], tp_u, step_u, bpw_u, cb_id, lane, two_m,
+                                                       ul00, ul01, ul02, ul03, ur00, ur01, ur02, ur03,
+                                                       ul10, ul11, ul12, ul13, ur10, ur11, ur12, ur13);
             }
             if (kc + 1 < n_kc) {
                 load_xrot32(kc + 1, cur ^ 1);
@@ -686,8 +857,9 @@ exl3_prefill_gu_swiglu_kernel(Exl3PrefillBatch b,
 // Kernel 2: Fused Grouped EXL3 Down Projection (FP16 H -> FP32 Dm)
 //   256 threads (8 warps), BM = 64 rows/CTA, exact 32.0 KiB SMEM -> 2-3 CTAs/SM!
 // ---------------------------------------------------------------------------
+template <bool F16ACC>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-__global__ void __launch_bounds__(256, 3)
+__global__ void __launch_bounds__(256, F16ACC ? 2 : 3)
 #else
 __global__ void __launch_bounds__(256, 2)
 #endif
@@ -743,14 +915,13 @@ exl3_prefill_down_kernel(Exl3PrefillBatch b,
         const Exl3ExpertHeader* hdr = reinterpret_cast<const Exl3ExpertHeader*>(blob);
         const uint8_t cb_id   = hdr->cb_id;
         const int bpw         = static_cast<int>(hdr->bpw_x2[2]);
-        const int words       = 4 * bpw;
+        const uint32_t words  = static_cast<uint32_t>(4 * bpw);
         const int n_base      = n_blk << 7;
         const int nt          = (n_blk << 3) + warp;
 
-        const uint32_t* down_u32 = reinterpret_cast<const uint32_t*>(blob + hdr->down_off);
-        const uint16_t* suh_d    = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[2]);
-        const size_t tile_step   = static_cast<size_t>(n_tiles) * static_cast<size_t>(words);
-        const uint32_t* tp       = down_u32 + static_cast<size_t>(nt) * static_cast<size_t>(words);
+        const uint32_t tile_step = static_cast<uint32_t>(n_tiles) * words;
+        const uint32_t* tp       = reinterpret_cast<const uint32_t*>(blob + hdr->down_off) +
+                                   static_cast<size_t>(nt) * static_cast<size_t>(words);
 
         float dl0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float dl1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -763,6 +934,7 @@ exl3_prefill_down_kernel(Exl3PrefillBatch b,
 
         auto load_hrot = [&](int kc, int buf) {
             const int k_off = kc << 7;
+            const uint16_t* suh_d = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[2]);
             const uint2 suh_u2 = __ldg(reinterpret_cast<const uint2*>(suh_d + k_off + k0));
             const float2 sf01 = exl3_unpack_h2(suh_u2.x);
             const float2 sf23 = exl3_unpack_h2(suh_u2.y);
@@ -799,8 +971,8 @@ exl3_prefill_down_kernel(Exl3PrefillBatch b,
 #pragma unroll 1
         for (int kc = 0; kc < n_kc; ++kc) {
             const int cur = kc & 1;
-            exl3_pf_kchunk_mma_dispatch(sm.xrot[cur], tp, tile_step, bpw, cb_id, lane, chunk_tok,
-                                        dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
+            exl3_pf_kchunk_mma_dispatch<F16ACC>(sm.xrot[cur], tp, tile_step, bpw, cb_id, lane, chunk_tok,
+                                                dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
             if (kc + 1 < n_kc) {
                 load_hrot(kc + 1, cur ^ 1);
             }
