@@ -12,11 +12,14 @@ from starlette.responses import JSONResponse, StreamingResponse
 from .api_openai import (
     active_model_id,
     active_preset_defaults,
+    context_overflow_response,
     engine_context_reserve,
+    format_context_overflow_log,
     inject_system_prompt,
     iter_parsed_stream,
     log_request_done,
     merge_sampling,
+    open_engine_stream,
     parse_stops,
     resolve_max_tokens,
     resolve_request_id,
@@ -24,6 +27,7 @@ from .api_openai import (
     sse_bytes,
 )
 from .chat import normalize_anthropic_messages
+from .engine import ContextLengthExceededError
 from .parsers import ParsedEvent
 
 
@@ -81,6 +85,13 @@ async def messages_endpoint(request: Request) -> JSONResponse | StreamingRespons
             th, co, calls, comp, finish, matched, stats = await run_parsed_generation(
                 eng, prompt_ids, pmeta, prepared, max_tokens=max_tok, sampling=sampling, stops=stops, eos_ids=None, request_id=msg_id,
             )
+        except ContextLengthExceededError as exc:
+            log_request_done(
+                request, method="POST", path=rpath, status_code=400, stream=False,
+                prompt_tokens=len(prompt_ids), images=n_imgs, elapsed_s=time.monotonic() - t0,
+                error=format_context_overflow_log(exc, len(prompt_ids)),
+            )
+            return context_overflow_response(exc, anthropic=True)
         except Exception as exc:
             log_request_done(
                 request, method="POST", path=rpath, status_code=500, stream=False,
@@ -109,6 +120,31 @@ async def messages_endpoint(request: Request) -> JSONResponse | StreamingRespons
                       "cache_read_input_tokens": int(stats.get("cached_tokens") or 0)},
         })
 
+    try:
+        preopened = await open_engine_stream(
+            eng, prompt_ids, max_tokens=max_tok, sampling=sampling,
+            media_spec=prepared.media_spec or None, img_keys=prepared.img_keys or None,
+            eos_ids=None, request_id=msg_id,
+        )
+    except ContextLengthExceededError as exc:
+        prepared.cleanup()
+        log_request_done(
+            request, method="POST", path=rpath, status_code=400, stream=True,
+            prompt_tokens=len(prompt_ids), images=n_imgs, elapsed_s=time.monotonic() - t0,
+            error=format_context_overflow_log(exc, len(prompt_ids)),
+        )
+        return context_overflow_response(exc, anthropic=True)
+    except asyncio.CancelledError:
+        prepared.cleanup()
+        raise
+    except Exception as exc:
+        prepared.cleanup()
+        log_request_done(
+            request, method="POST", path=rpath, status_code=500, stream=True,
+            prompt_tokens=len(prompt_ids), images=n_imgs, elapsed_s=time.monotonic() - t0, error=str(exc),
+        )
+        return _err(str(exc), 500, "api_error")
+
     async def sse():
         blk_idx, blk_kind, has_tools = -1, None, False
         comp, finish_lbl, stats, err_str, done_seen = 0, "end_turn", {}, None, False
@@ -128,7 +164,8 @@ async def messages_endpoint(request: Request) -> JSONResponse | StreamingRespons
             }, event="message_start")
 
             async for tag, item in iter_parsed_stream(request, eng, prompt_ids, pmeta, prepared,
-                                                      max_tokens=max_tok, sampling=sampling, stops=stops, eos_ids=None, request_id=msg_id):
+                                                      max_tokens=max_tok, sampling=sampling, stops=stops, eos_ids=None,
+                                                      request_id=msg_id, preopened=preopened):
                 if tag == "event":
                     pe: ParsedEvent = item
                     if pe.kind in ("thinking", "content") and pe.text:

@@ -27,6 +27,7 @@ def main() -> int:
     ap.add_argument("--delay-ms", type=float, default=0.0)
     ap.add_argument("--log-file", default="")
     ap.add_argument("--context-reserve", type=int, default=None)
+    ap.add_argument("--expand-vision-tokens", type=int, default=0)
     ap.add_argument("--session-pad-bytes", type=int, default=0)
     # Ignore standard engine pass-through flags if launched via build_engine_argv
     args, _unknown = ap.parse_known_args()
@@ -234,6 +235,11 @@ def main() -> int:
             continue
         assert parsed is not None
         cmd, slot, max_new, _kvs, _media, ids = parsed
+        reserve = 8 if args.context_reserve is None else args.context_reserve
+        eff_prompt_n = max(len(ids), args.expand_vision_tokens) if (cmd in ("GENI", "BGENI") and args.expand_vision_tokens > 0) else len(ids)
+        if eff_prompt_n + max_new + reserve > args.ctx:
+            say(f"ERR prompt ({eff_prompt_n} tokens) + max_new ({max_new}) exceeds the context ({args.ctx})")
+            continue
         stop_flag.clear()
         bstop_set.discard(slot)
 

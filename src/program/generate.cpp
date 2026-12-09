@@ -21342,7 +21342,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             char* endp = nullptr;
-            const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
+            long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
             // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
             // only).  Absent keys keep today's behavior: greedy, no penalties.
@@ -21523,7 +21523,15 @@ int main(int argc, char** argv) {
                                                  req_vis, ve, [&]() { (void) res_upload(); }, sp.cublas_handle());
                     if (ve.empty()) {
                         n = (int64_t) ids.size();
-                        if (n != n_before && kv_lend) kv_lend_to(kv_lend_keep(n + max_new), true);
+                        if (n > n_before && n + 8 < o.max_context && n + max_new + 8 > o.max_context) {
+                            max_new = (long long) (o.max_context - n - 8);
+                        }
+                        if (admit_slot >= 0 && n > n_before && n + 8 < o.max_context && n + admit_max_new + 8 > o.max_context) {
+                            admit_max_new = (long long) (o.max_context - n - 8);
+                        }
+                        if (n != n_before && kv_lend && n + max_new + 8 <= o.max_context) {
+                            kv_lend_to(kv_lend_keep(n + max_new), true);
+                        }
                         req_imgs = req_vis.img_keys;
                         tr("positions built", (long long) req_vis.dev_spans.size());
                     }
@@ -21551,6 +21559,7 @@ int main(int argc, char** argv) {
             if (n + max_new + 8 > o.max_context) {
                 std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
                             (long long) max_new, (long long) o.max_context);
+                std::fflush(stdout);
                 continue;
             }
             bool bad = false;

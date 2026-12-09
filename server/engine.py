@@ -43,6 +43,43 @@ _ALIASES = {
 }
 _INT_KEYS = frozenset({"top_k", "penalty_last_n", "seed", "keep", "ckpt", "pin", "logprobs", "pen_from"})
 _PROGRESS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_CTX_OVERFLOW_RE = re.compile(
+    r"prompt\s*\(\s*(\d+)\s+tokens?\s*\)\s*\+\s*max_new\s*\(\s*(\d+)\s*\)\s+exceeds\s+(?:the\s+)?context\s*\(\s*(\d+)\s*\)",
+    re.IGNORECASE,
+)
+_EXPANDED_CTX_OVERFLOW_RE = re.compile(
+    r"expanded\s+multimodal\s+prompt\s*\(\s*(\d+)\s+tokens?\s*\)\s+exceeds\s+(?:the\s+)?context\s*\(\s*(\d+)\s*\)",
+    re.IGNORECASE,
+)
+
+
+class ContextLengthExceededError(RuntimeError):
+    """Raised when the engine rejects a prompt that does not fit the active context window."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        prompt_tokens: int,
+        max_new: int,
+        max_context: int,
+        client_prompt_len: int | None = None,
+    ):
+        super().__init__(message)
+        self.prompt_tokens = int(prompt_tokens)
+        self.max_new = int(max_new)
+        self.max_context = int(max_context)
+        self.client_prompt_len = int(client_prompt_len) if client_prompt_len is not None else None
+
+
+def parse_context_overflow_error(msg: str) -> tuple[int, int, int] | None:
+    """Parse engine context-overflow ERR text into `(prompt_n, max_new, max_context)`, or None if unrelated."""
+    text = str(msg or "")
+    if m := _CTX_OVERFLOW_RE.search(text):
+        return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if m := _EXPANDED_CTX_OVERFLOW_RE.search(text):
+        return int(m.group(1)), 0, int(m.group(2))
+    return None
 
 
 @dataclasses.dataclass

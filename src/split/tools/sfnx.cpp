@@ -281,6 +281,7 @@ struct GenReq {
     long seq = 0;   // its number among the request lines (Input)
     int slot = -1;
     int max_new = 0;
+    bool vision_expanded = false;
     fnx::Sampling s;
     fnx::ReadHints hints;
     std::vector<int> ids;
@@ -663,7 +664,11 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
         if (v < 0 || v >= vocab) throw std::runtime_error(cmd + ": token id " + t + " outside the vocabulary");
         r.ids.push_back((int) v);
     }
-    if (images) attach_images(r, emb_path, img_keys, pad, vctx);
+    if (images) {
+        const size_t n_before = r.ids.size();
+        attach_images(r, emb_path, img_keys, pad, vctx);
+        r.vision_expanded = r.ids.size() > n_before;
+    }
     // SFNX_TEST_PROMPT=FILE.bin with SFNX_TEST_PROMPT_CONFIRM=1 (measurements only; check_test_prompt at start): a text
     // request's ids replaced by the file's, so a request through the front end reads exactly the tokens fnx_run reads
     if (const char* tp = std::getenv("SFNX_TEST_PROMPT"); tp && !images) {
@@ -1374,7 +1379,14 @@ struct Server {
             GenReq r;
             try {
                 r = parse_gen(line, m.vocab, (int) m.ple_image, batch, images, &vctx);
-                if ((long) r.ids.size() + r.max_new + 8 > a.max_ctx) throw std::runtime_error(cmd + ": prompt + max_new exceed the context");
+                if (r.vision_expanded && (long) r.ids.size() + 8 < a.max_ctx && (long) r.ids.size() + r.max_new + 8 > a.max_ctx) {
+                    r.max_new = (int) (a.max_ctx - (long) r.ids.size() - 8);
+                }
+                if ((long) r.ids.size() + r.max_new + 8 > a.max_ctx) {
+                    throw std::runtime_error("prompt (" + std::to_string(r.ids.size()) + " tokens) + max_new (" +
+                                             std::to_string(r.max_new) + ") exceeds the context (" +
+                                             std::to_string(a.max_ctx) + ")");
+                }
                 r.seq = seq;
             } catch (const std::exception& ex) {
                 say(std::string("ERR ") + ex.what());

@@ -13,6 +13,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 
 from .chat import normalize_openai_messages, normalize_responses_input
+from .engine import ContextLengthExceededError, EngineEvent, parse_context_overflow_error
 from .parsers import Detokenizer, OutputParser, ParsedEvent, StopHoldback, ToolCall
 
 _SAMPLING_FIELDS = (
@@ -135,6 +136,102 @@ def log_request_done(request: Request, **kwargs: Any) -> None:
             pass
 
 
+def format_context_overflow_log(exc: ContextLengthExceededError, client_prompt_len: int) -> str:
+    """Format a concise request-log error carrying both client_prompt_len and engine-reported prompt_n."""
+    return (
+        f"context_length_exceeded (client_prompt_len={client_prompt_len}, "
+        f"prompt_n={exc.prompt_tokens}, max_new={exc.max_new}, max_context={exc.max_context}): {exc}"
+    )
+
+
+def context_overflow_response(exc: ContextLengthExceededError, *, anthropic: bool = False) -> JSONResponse:
+    """Build a standard HTTP 400 JSON error response for genuine context-window overflow."""
+    err_obj = {
+        "type": "invalid_request_error",
+        "code": "context_length_exceeded",
+        "message": str(exc),
+    }
+    payload = {"type": "error", "error": err_obj} if anthropic else {"error": err_obj}
+    return JSONResponse(payload, status_code=400)
+
+
+async def open_engine_stream(
+    engine,
+    prompt_ids: list[int],
+    *,
+    max_tokens: int,
+    sampling: dict[str, Any],
+    media_spec: str | None = None,
+    img_keys: list[str] | None = None,
+    eos_ids: set[int] | None = None,
+    request_id: str,
+) -> tuple[Any, EngineEvent | None]:
+    """Start engine.generate() and await its first event; clamp-and-retry once invisibly on clampable overflow.
+
+    Raises ContextLengthExceededError if the prompt genuinely does not fit the context window (so HTTP routes can
+    return HTTP 400 before committing StreamingResponse headers).
+    """
+    cur_max = max(1, int(max_tokens))
+    reserve = engine_context_reserve(engine)
+    for attempt in range(2):
+        gen = engine.generate(
+            prompt_ids,
+            max_tokens=cur_max,
+            sampling=sampling,
+            media_spec=media_spec,
+            img_keys=img_keys,
+            eos_ids=eos_ids,
+            request_id=request_id,
+        )
+        try:
+            first_ev = await gen.__anext__()
+            return gen, first_ev
+        except StopAsyncIteration:
+            await gen.aclose()
+            return None, None
+        except BaseException as exc:
+            try:
+                await gen.aclose()
+            except Exception:
+                pass
+            if isinstance(exc, RuntimeError):
+                parsed = parse_context_overflow_error(str(exc))
+                if parsed is not None:
+                    prompt_n, err_max_new, err_ctx = parsed
+                    if attempt == 0 and err_ctx > 0 and err_max_new > 0 and prompt_n + reserve < err_ctx:
+                        clamped_max = max(1, err_ctx - prompt_n - reserve)
+                        if clamped_max < err_max_new:
+                            con = getattr(engine, "console", None)
+                            if con is not None:
+                                try:
+                                    con.print_engine_event(
+                                        "warn",
+                                        f"clamped max_tokens {err_max_new} -> {clamped_max} after engine prompt "
+                                        f"expansion (client_prompt_len={len(prompt_ids)}, prompt_n={prompt_n}, ctx={err_ctx})",
+                                    )
+                                except Exception:
+                                    pass
+                            cur_max = clamped_max
+                            continue
+                    raise ContextLengthExceededError(
+                        str(exc),
+                        prompt_tokens=prompt_n,
+                        max_new=err_max_new,
+                        max_context=err_ctx,
+                        client_prompt_len=len(prompt_ids),
+                    ) from exc
+            raise
+    raise RuntimeError("Context overflow retry exhausted")
+
+
+async def _iter_opened_events(gen: Any, first_ev: EngineEvent | None):
+    if first_ev is not None:
+        yield first_ev
+    if gen is not None:
+        async for ev in gen:
+            yield ev
+
+
 async def run_parsed_generation(
     engine, prompt_ids: list[int], pmeta: dict[str, Any], prepared, *,
     max_tokens: int, sampling: dict[str, Any], stops: list[str], eos_ids: set[int] | None,
@@ -146,12 +243,15 @@ async def run_parsed_generation(
     parser = OutputParser(think_style=pmeta["think_style"], tool_format=pmeta["tool_format"],
                           thinking=pmeta["thinking"], think_prefilled=pmeta["think_prefilled"], tools=pmeta["tools"])
     think_p, cont_p, calls, comp, finish, matched, stats = [], [], [], 0, "stop", None, {}
-    gen = engine.generate(prompt_ids, max_tokens=max_tokens, sampling=sampling,
-                          media_spec=prepared.media_spec or None, img_keys=prepared.img_keys or None,
-                          eos_ids=eos_ids, request_id=request_id)
+    gen = None
     try:
+        gen, first_ev = await open_engine_stream(
+            engine, prompt_ids, max_tokens=max_tokens, sampling=sampling,
+            media_spec=prepared.media_spec or None, img_keys=prepared.img_keys or None,
+            eos_ids=eos_ids, request_id=request_id,
+        )
         stopped = False
-        async for ev in gen:
+        async for ev in _iter_opened_events(gen, first_ev):
             if ev.kind == "token" and ev.token_id is not None:
                 if stopped:
                     continue
@@ -170,7 +270,8 @@ async def run_parsed_generation(
         for pe in parser.feed(hold.flush() + detok.finish()) + parser.finish():
             (think_p if pe.kind == "thinking" else cont_p).append(pe.text) if pe.kind != "tool_call" else (calls.append(pe.tool_call) if pe.tool_call else None)
     finally:
-        await gen.aclose()
+        if gen is not None:
+            await gen.aclose()
         prepared.cleanup()
     return think_p, cont_p, calls, comp, finish, matched, stats
 
@@ -178,7 +279,7 @@ async def run_parsed_generation(
 async def iter_parsed_stream(
     request: Request, engine, prompt_ids: list[int], pmeta: dict[str, Any], prepared, *,
     max_tokens: int, sampling: dict[str, Any], stops: list[str], eos_ids: set[int] | None,
-    request_id: str,
+    request_id: str, preopened: tuple[Any, EngineEvent | None] | None = None,
 ):
     """Shared async generator yielding ('event', ParsedEvent) and a final ('done', (comp, finish, matched, stats))."""
     detok = Detokenizer(engine.formatter.tokenizer.token_bytes)
@@ -186,12 +287,17 @@ async def iter_parsed_stream(
     parser = OutputParser(think_style=pmeta["think_style"], tool_format=pmeta["tool_format"],
                           thinking=pmeta["thinking"], think_prefilled=pmeta["think_prefilled"], tools=pmeta["tools"])
     comp, finish, matched, stats = 0, "stop", None, {}
-    gen = engine.generate(prompt_ids, max_tokens=max_tokens, sampling=sampling,
-                          media_spec=prepared.media_spec or None, img_keys=prepared.img_keys or None,
-                          eos_ids=eos_ids, request_id=request_id)
+    gen: Any = preopened[0] if preopened is not None else None
+    first_ev: EngineEvent | None = preopened[1] if preopened is not None else None
     try:
+        if preopened is None:
+            gen, first_ev = await open_engine_stream(
+                engine, prompt_ids, max_tokens=max_tokens, sampling=sampling,
+                media_spec=prepared.media_spec or None, img_keys=prepared.img_keys or None,
+                eos_ids=eos_ids, request_id=request_id,
+            )
         stopped = False
-        async for ev in gen:
+        async for ev in _iter_opened_events(gen, first_ev):
             if not stopped and await request.is_disconnected():
                 finish = "cancelled"
                 await engine.cancel(request_id)
@@ -218,12 +324,13 @@ async def iter_parsed_stream(
         await engine.cancel(request_id)
         raise
     finally:
-        try:
-            import anyio
-            with anyio.CancelScope(shield=True):
+        if gen is not None:
+            try:
+                import anyio
+                with anyio.CancelScope(shield=True):
+                    await gen.aclose()
+            except ImportError:
                 await gen.aclose()
-        except ImportError:
-            await gen.aclose()
         prepared.cleanup()
 
 
@@ -269,6 +376,13 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             th, co, calls, comp, finish, _, stats = await run_parsed_generation(
                 eng, prompt_ids, pmeta, prepared, max_tokens=max_tok, sampling=sampling, stops=stops, eos_ids=eos_ids, request_id=cid,
             )
+        except ContextLengthExceededError as exc:
+            log_request_done(
+                request, method="POST", path=rpath, status_code=400, stream=False,
+                prompt_tokens=len(prompt_ids), images=n_imgs, elapsed_s=time.monotonic() - t0,
+                error=format_context_overflow_log(exc, len(prompt_ids)),
+            )
+            return context_overflow_response(exc, anthropic=False)
         except Exception as exc:
             log_request_done(
                 request, method="POST", path=rpath, status_code=500, stream=False,
@@ -296,6 +410,31 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             "timings": make_timings(stats, comp, prompt_tokens=len(prompt_ids)),
         })
 
+    try:
+        preopened = await open_engine_stream(
+            eng, prompt_ids, max_tokens=max_tok, sampling=sampling,
+            media_spec=prepared.media_spec or None, img_keys=prepared.img_keys or None,
+            eos_ids=eos_ids, request_id=cid,
+        )
+    except ContextLengthExceededError as exc:
+        prepared.cleanup()
+        log_request_done(
+            request, method="POST", path=rpath, status_code=400, stream=True,
+            prompt_tokens=len(prompt_ids), images=n_imgs, elapsed_s=time.monotonic() - t0,
+            error=format_context_overflow_log(exc, len(prompt_ids)),
+        )
+        return context_overflow_response(exc, anthropic=False)
+    except asyncio.CancelledError:
+        prepared.cleanup()
+        raise
+    except Exception as exc:
+        prepared.cleanup()
+        log_request_done(
+            request, method="POST", path=rpath, status_code=500, stream=True,
+            prompt_tokens=len(prompt_ids), images=n_imgs, elapsed_s=time.monotonic() - t0, error=str(exc),
+        )
+        return JSONResponse({"error": {"message": str(exc), "type": "server_error"}}, status_code=500)
+
     async def sse():
         tool_idx = 0
         comp, finish_lbl, stats, err_str, done_seen = 0, "stop", {}, None, False
@@ -303,7 +442,8 @@ async def chat_completions(request: Request) -> JSONResponse | StreamingResponse
             yield sse_bytes({"id": cid, "object": "chat.completion.chunk", "created": created, "model": mid,
                              "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})
             async for tag, item in iter_parsed_stream(request, eng, prompt_ids, pmeta, prepared,
-                                                      max_tokens=max_tok, sampling=sampling, stops=stops, eos_ids=eos_ids, request_id=cid):
+                                                      max_tokens=max_tok, sampling=sampling, stops=stops, eos_ids=eos_ids,
+                                                      request_id=cid, preopened=preopened):
                 if tag == "event":
                     pe: ParsedEvent = item
                     delta: dict[str, Any] = {}
@@ -378,11 +518,12 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
     cid, created, mid = resolve_request_id(request, "cmpl-"), int(time.time()), active_model_id(eng)
 
     if not body.get("stream", False):
-        parts, comp, finish, stats, err_str = [], 0, "stop", {}, None
-        gen = eng.generate(prompt_ids, max_tokens=max_tok, sampling=sampling, request_id=cid)
+        parts, comp, finish, stats, err_str, status_code = [], 0, "stop", {}, None, 200
+        gen = None
         try:
+            gen, first_ev = await open_engine_stream(eng, prompt_ids, max_tokens=max_tok, sampling=sampling, request_id=cid)
             stopped = False
-            async for ev in gen:
+            async for ev in _iter_opened_events(gen, first_ev):
                 if ev.kind == "token" and ev.token_id is not None:
                     if stopped:
                         continue
@@ -398,13 +539,19 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
                         finish = ev.finish_reason
                     break
             parts.append(hold.flush() + detok.finish())
+        except ContextLengthExceededError as exc:
+            status_code = 400
+            err_str = format_context_overflow_log(exc, len(prompt_ids))
+            return context_overflow_response(exc, anthropic=False)
         except Exception as exc:
+            status_code = 500
             err_str = str(exc)
             raise
         finally:
-            await gen.aclose()
+            if gen is not None:
+                await gen.aclose()
             log_request_done(
-                request, method="POST", path=rpath, status_code=500 if err_str else 200, stream=False,
+                request, method="POST", path=rpath, status_code=status_code, stream=False,
                 prompt_tokens=len(prompt_ids), cached_tokens=int(stats.get("cached_tokens") or 0),
                 prompt_ms=float(stats.get("prompt_ms") or 0.0), gen_tokens=comp,
                 decode_ms=float(stats.get("decode_ms") or 0.0), finish_reason=map_finish(finish),
@@ -417,12 +564,29 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
             "timings": make_timings(stats, comp, prompt_tokens=len(prompt_ids)),
         })
 
+    try:
+        gen_stream, first_ev = await open_engine_stream(eng, prompt_ids, max_tokens=max_tok, sampling=sampling, request_id=cid)
+    except ContextLengthExceededError as exc:
+        log_request_done(
+            request, method="POST", path=rpath, status_code=400, stream=True,
+            prompt_tokens=len(prompt_ids), elapsed_s=time.monotonic() - t0,
+            error=format_context_overflow_log(exc, len(prompt_ids)),
+        )
+        return context_overflow_response(exc, anthropic=False)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log_request_done(
+            request, method="POST", path=rpath, status_code=500, stream=True,
+            prompt_tokens=len(prompt_ids), elapsed_s=time.monotonic() - t0, error=str(exc),
+        )
+        return JSONResponse({"error": {"message": str(exc), "type": "server_error"}}, status_code=500)
+
     async def sse():
         comp, finish, stats, err_str, done_seen = 0, "stop", {}, None, False
-        gen = eng.generate(prompt_ids, max_tokens=max_tok, sampling=sampling, request_id=cid)
         try:
             stopped = False
-            async for ev in gen:
+            async for ev in _iter_opened_events(gen_stream, first_ev):
                 if not stopped and await request.is_disconnected():
                     finish = "cancelled"
                     await eng.cancel(cid)
@@ -458,12 +622,13 @@ async def text_completions(request: Request) -> JSONResponse | StreamingResponse
             finish = "error"
             yield sse_bytes({"error": {"message": err_str, "type": "server_error"}})
         finally:
-            try:
-                import anyio
-                with anyio.CancelScope(shield=True):
-                    await gen.aclose()
-            except ImportError:
-                await gen.aclose()
+            if gen_stream is not None:
+                try:
+                    import anyio
+                    with anyio.CancelScope(shield=True):
+                        await gen_stream.aclose()
+                except ImportError:
+                    await gen_stream.aclose()
             if not done_seen and err_str is None and finish != "cancelled":
                 finish = "cancelled"
             log_request_done(
@@ -518,6 +683,13 @@ async def codex_responses(request: Request) -> JSONResponse | StreamingResponse:
             th, co, calls, comp, finish, _, stats = await run_parsed_generation(
                 eng, prompt_ids, pmeta, prepared, max_tokens=max_tok, sampling=sampling, stops=[], eos_ids=None, request_id=rid,
             )
+        except ContextLengthExceededError as exc:
+            log_request_done(
+                request, method="POST", path=rpath, status_code=400, stream=False,
+                prompt_tokens=len(prompt_ids), images=n_imgs, elapsed_s=time.monotonic() - t0,
+                error=format_context_overflow_log(exc, len(prompt_ids)),
+            )
+            return context_overflow_response(exc, anthropic=False)
         except Exception as exc:
             log_request_done(
                 request, method="POST", path=rpath, status_code=500, stream=False,
@@ -538,6 +710,31 @@ async def codex_responses(request: Request) -> JSONResponse | StreamingResponse:
                       "input_tokens_details": {"cached_tokens": int(stats.get("cached_tokens") or 0)}},
         })
 
+    try:
+        preopened = await open_engine_stream(
+            eng, prompt_ids, max_tokens=max_tok, sampling=sampling,
+            media_spec=prepared.media_spec or None, img_keys=prepared.img_keys or None,
+            eos_ids=None, request_id=rid,
+        )
+    except ContextLengthExceededError as exc:
+        prepared.cleanup()
+        log_request_done(
+            request, method="POST", path=rpath, status_code=400, stream=True,
+            prompt_tokens=len(prompt_ids), images=n_imgs, elapsed_s=time.monotonic() - t0,
+            error=format_context_overflow_log(exc, len(prompt_ids)),
+        )
+        return context_overflow_response(exc, anthropic=False)
+    except asyncio.CancelledError:
+        prepared.cleanup()
+        raise
+    except Exception as exc:
+        prepared.cleanup()
+        log_request_done(
+            request, method="POST", path=rpath, status_code=500, stream=True,
+            prompt_tokens=len(prompt_ids), images=n_imgs, elapsed_s=time.monotonic() - t0, error=str(exc),
+        )
+        return JSONResponse({"error": {"message": str(exc), "type": "server_error"}}, status_code=500)
+
     async def sse():
         th_p, co_p, calls = [], [], []
         comp, finish_lbl, stats, err_str, done_seen = 0, "stop", {}, None, False
@@ -546,7 +743,8 @@ async def codex_responses(request: Request) -> JSONResponse | StreamingResponse:
             yield sse_bytes({"type": "response.created", "response": base}, event="response.created")
             yield sse_bytes({"type": "response.in_progress", "response": base}, event="response.in_progress")
             async for tag, item in iter_parsed_stream(request, eng, prompt_ids, pmeta, prepared,
-                                                      max_tokens=max_tok, sampling=sampling, stops=[], eos_ids=None, request_id=rid):
+                                                      max_tokens=max_tok, sampling=sampling, stops=[], eos_ids=None,
+                                                      request_id=rid, preopened=preopened):
                 if tag == "event":
                     pe: ParsedEvent = item
                     if pe.kind == "thinking":

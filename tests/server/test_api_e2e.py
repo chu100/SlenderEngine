@@ -590,3 +590,192 @@ async def test_bare_api_route_aliases_and_auth_protection(tmp_path: Path):
         assert r_ok2.status_code == 200
 
     await eng.unload()
+
+
+def test_parse_context_overflow_error():
+    from server.engine import parse_context_overflow_error
+
+    assert parse_context_overflow_error(
+        "prompt (13779 tokens) + max_new (258558) exceeds the context (262144)"
+    ) == (13779, 258558, 262144)
+    assert parse_context_overflow_error(
+        "prompt (262140 tokens) + max_new (10) exceeds the context (262144)"
+    ) == (262140, 10, 262144)
+    assert parse_context_overflow_error(
+        "expanded multimodal prompt (12345 tokens) exceeds context (8192)"
+    ) == (12345, 0, 8192)
+    assert parse_context_overflow_error("CUDA OOM mid-stream") is None
+
+
+@pytest.mark.asyncio
+async def test_vision_context_overflow_clamp_retry_and_http_400(tmp_path: Path):
+    from server.console import ConsoleLog
+
+    tok = _build_test_tokenizer()
+    fmt = ChatFormatter(tok)
+    eos_id = tok.ids["<|im_end|>"]
+    reply = _encode_reply(tok, "vision ok")
+    img_uri = _tiny_png_data_uri()
+    img_b64 = img_uri.split(",", 1)[1]
+
+    # 1. Clampable vision expansion overflow: engine expands prompt to 13,779 tokens in a 262,144-token context,
+    #    rejecting max_new=258,558; server invisibly clamps to 262144 - 13779 - 8 = 248,357 and retries -> HTTP 200.
+    clamp_log = tmp_path / "clamp.log"
+    media_dir_ok = tmp_path / "media_ok"
+    eng_ok = AsyncEngineSupervisor()
+    await eng_ok.load(
+        {},
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve", "--vision",
+            "--ctx=262144", "--expand-vision-tokens=13779",
+            f"--reply-tokens={reply}", f"--eos-id={eos_id}",
+            f"--log-file={clamp_log}",
+        ],
+        formatter_override=fmt,
+    )
+    app_ok = create_app(ServerConfig(
+        presets_file=str(tmp_path / "p_clamp.json"),
+        web_dir=None,
+        engine_override=eng_ok,
+        media_work_dir=str(media_dir_ok),
+    ))
+
+    oai_vision_msg = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image_url", "image_url": {"url": img_uri}},
+        ],
+    }]
+    anth_vision_msg = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_b64}},
+        ],
+    }]
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_ok), base_url="http://test") as client:
+        # OpenAI non-streaming
+        r1 = await client.post("/v1/chat/completions", json={
+            "stream": False, "max_tokens": 258558, "messages": oai_vision_msg,
+        })
+        assert r1.status_code == 200
+        assert r1.json()["choices"][0]["message"]["content"] == "vision ok"
+
+        # OpenAI streaming
+        async with client.stream("POST", "/v1/chat/completions", json={
+            "stream": True, "max_tokens": 258558, "messages": oai_vision_msg,
+        }) as resp:
+            assert resp.status_code == 200
+            chunks = [ln async for ln in resp.aiter_lines() if ln.startswith("data: ")]
+        assert chunks[-1] == "data: [DONE]"
+        parsed = [json.loads(c[6:]) for c in chunks[:-1]]
+        assert not any("error" in p for p in parsed)
+        assert "".join(p["choices"][0]["delta"].get("content", "") for p in parsed) == "vision ok"
+
+        # Anthropic non-streaming
+        r3 = await client.post("/v1/messages", json={
+            "stream": False, "max_tokens": 258558, "messages": anth_vision_msg,
+        })
+        assert r3.status_code == 200
+        assert r3.json()["content"][0]["text"] == "vision ok"
+
+        # Anthropic streaming
+        async with client.stream("POST", "/v1/messages", json={
+            "stream": True, "max_tokens": 258558, "messages": anth_vision_msg,
+        }) as resp:
+            assert resp.status_code == 200
+            raw_lines = [ln async for ln in resp.aiter_lines()]
+        assert "event: error" not in raw_lines
+        assert "event: message_stop" in raw_lines
+        deltas = [json.loads(ln[6:]) for ln in raw_lines if ln.startswith("data: ")]
+        text_out = "".join(
+            d.get("delta", {}).get("text", "")
+            for d in deltas
+            if d.get("type") == "content_block_delta"
+        )
+        assert text_out == "vision ok"
+
+    await eng_ok.unload()
+    assert list(media_dir_ok.glob("img_*.png")) == []
+
+    geni_lines = [ln.split() for ln in clamp_log.read_text(encoding="utf-8").splitlines() if ln.startswith("GENI ")]
+    assert len(geni_lines) == 8  # 4 requests x (1 initial + 1 clamped retry)
+    sent_max = [int(parts[1]) for parts in geni_lines]
+    assert sent_max == [258558, 248357, 258558, 248357, 258558, 248357, 258558, 248357]
+
+    # 2. Genuinely over-context prompt (262,140 tokens + 8 reserve >= 262,144): MUST return HTTP 400 (NOT 500!),
+    #    never waste a retry, clean up temp media files, and log client_prompt_len + engine prompt_n.
+    ovf_log = tmp_path / "ovf.log"
+    media_dir_ovf = tmp_path / "media_ovf"
+    console_buf = io.StringIO()
+    con = ConsoleLog(level="normal", stream=console_buf, color=False)
+    eng_ovf = AsyncEngineSupervisor(console=con)
+    await eng_ovf.load(
+        {},
+        argv_override=[
+            sys.executable, "-u", MOCK_ENGINE, "--serve", "--vision",
+            "--ctx=262144", "--expand-vision-tokens=262140",
+            f"--reply-tokens={reply}", f"--eos-id={eos_id}",
+            f"--log-file={ovf_log}",
+        ],
+        formatter_override=fmt,
+    )
+    app_ovf = create_app(ServerConfig(
+        presets_file=str(tmp_path / "p_ovf.json"),
+        web_dir=None,
+        engine_override=eng_ovf,
+        media_work_dir=str(media_dir_ovf),
+        console_override=con,
+    ))
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_ovf), base_url="http://test") as client:
+        # OpenAI non-streaming -> HTTP 400
+        e1 = await client.post("/v1/chat/completions", json={
+            "stream": False, "max_tokens": 10, "messages": oai_vision_msg,
+        })
+        assert e1.status_code == 400
+        b1 = e1.json()["error"]
+        assert b1["type"] == "invalid_request_error"
+        assert b1["code"] == "context_length_exceeded"
+        assert "262140" in b1["message"]
+
+        # OpenAI streaming -> HTTP 400 (before SSE headers committed!)
+        e2 = await client.post("/v1/chat/completions", json={
+            "stream": True, "max_tokens": 10, "messages": oai_vision_msg,
+        })
+        assert e2.status_code == 400
+        b2 = e2.json()["error"]
+        assert b2["type"] == "invalid_request_error"
+        assert b2["code"] == "context_length_exceeded"
+
+        # Anthropic non-streaming -> HTTP 400
+        e3 = await client.post("/v1/messages", json={
+            "stream": False, "max_tokens": 10, "messages": anth_vision_msg,
+        })
+        assert e3.status_code == 400
+        d3 = e3.json()
+        assert d3["type"] == "error"
+        assert d3["error"]["type"] == "invalid_request_error"
+        assert d3["error"]["code"] == "context_length_exceeded"
+
+        # Anthropic streaming -> HTTP 400 (before SSE headers committed!)
+        e4 = await client.post("/v1/messages", json={
+            "stream": True, "max_tokens": 10, "messages": anth_vision_msg,
+        })
+        assert e4.status_code == 400
+        d4 = e4.json()
+        assert d4["type"] == "error"
+        assert d4["error"]["type"] == "invalid_request_error"
+        assert d4["error"]["code"] == "context_length_exceeded"
+
+    await eng_ovf.unload()
+    assert list(media_dir_ovf.glob("img_*.png")) == []
+
+    ovf_geni = [ln for ln in ovf_log.read_text(encoding="utf-8").splitlines() if ln.startswith("GENI ")]
+    assert len(ovf_geni) == 4  # Zero wasted retries on genuinely over-context prompt
+    log_text = console_buf.getvalue()
+    assert "client_prompt_len=" in log_text
+    assert "prompt_n=262140" in log_text
+    assert " 400" in log_text

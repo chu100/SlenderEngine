@@ -508,7 +508,7 @@ private:
                 return;
             }
         }
-        const long long max_new = std::strtoll(p, &p, 10);
+        long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
         std::vector<uint64_t> img_keys;
         for (;;) {
@@ -584,12 +584,15 @@ private:
             if (PictureHooks* ph = ss.pictures()) {
                 const std::string ve = ph->load_expand(emb, ids, img_keys);
                 if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
-                if ((int64_t) ids.size() + max_new > capacity()) {
+                if ((int64_t) ids.size() >= capacity()) {
                     ph->clear();
                     std::printf("ERR prompt (%zu tokens) + max_new (%lld) exceeds the context (%lld)\n", ids.size(), max_new,
                                 (long long) capacity());
                     std::fflush(stdout);
                     return;
+                }
+                if ((int64_t) ids.size() + max_new > capacity()) {
+                    max_new = (long long) (capacity() - (int64_t) ids.size());
                 }
             }
         } else if (PictureHooks* ph = ss.pictures()) {
