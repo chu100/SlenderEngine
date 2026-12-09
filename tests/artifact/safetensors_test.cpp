@@ -168,7 +168,21 @@ void test_st_refusals() {
     bad("count", R"({"a": {"dtype": "U8", "shape": [4], "data_offsets": [0, 8]}})", p8, "bytes of U8");
     bad("dtype", R"({"a": {"dtype": "Q4_K", "shape": [1], "data_offsets": [0, 1]}})", std::vector<uint8_t>(1),
         "no value type");
-    bad("shape", R"({"a": {"dtype": "U8", "shape": [], "data_offsets": [0, 1]}})", std::vector<uint8_t>(1), "empty shape");
+    // 0-D scalar tensors (empty shape, e.g. EXL3 .mul1/.mcg I32 markers) and I16/U16 dtypes are valid.
+    {
+        const std::vector<uint8_t> p4(4, 0x2A);
+        const std::string path = write_file(
+            "scalar_i16",
+            R"({"s": {"dtype": "I32", "shape": [], "data_offsets": [0, 4]}, "t": {"dtype": "I16", "shape": [2], "data_offsets": [0, 4]}})",
+            p4);
+        strata::SafetensorsFile sf(path);
+        const auto* ts = sf.find("s");
+        const auto* tt = sf.find("t");
+        checkf(ts != nullptr && ts->is_scalar() && ts->elements() == 1 && ts->nbytes() == 4,
+               "st: 0-D scalar tensor (empty shape) is accepted");
+        checkf(tt != nullptr && tt->dtype == strata::StDtype::I16 && tt->elements() == 2 && tt->nbytes() == 4,
+               "st: I16 dtype is accepted");
+    }
     bad("neg", R"({"a": {"dtype": "U8", "shape": [1], "data_offsets": [-4, 1]}})", std::vector<uint8_t>(1), "data_offsets");
     bad("nooff", R"({"a": {"dtype": "U8", "shape": [1]}})", std::vector<uint8_t>(1), "no data_offsets");
     bad("noshape", R"({"a": {"dtype": "U8", "data_offsets": [0, 1]}})", std::vector<uint8_t>(1), "no shape");

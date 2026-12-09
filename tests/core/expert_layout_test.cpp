@@ -541,14 +541,27 @@ void mixed_per_expert_v6_v7() {
               "v7 invalid class 3 is refused");
     }
 
-    // Newer version (v8) must be refused cleanly
+    // v8 EXL3 manifest loads cleanly
     {
         TempDir d8;
+        const size_t exl3_4_blob = strata::kernels::exl3_expert_blob_bytes(N_E, N_FF, 8, 8, 8);
         write_text(d8.path / "native_experts.txt",
-                   "# strata native experts v8: future format\n0 13 13 0 " + std::to_string(f_hot.bytes) + "\n");
+                   "# strata native experts v8: EXL3 4.0 bpw\n0 244 244 0 " + std::to_string(exl3_4_blob) + "\n");
+        std::string err8;
+        check(strata::kernels::cpu::expert_layout_load(d8.path.string(), 1, NE_T, err8, N_E, N_FF),
+              "v8 EXL3 manifest loads cleanly");
+        check(strata::kernels::cpu::expert_layout().is_exl3_layer(0),
+              "v8 EXL3 layer 0 is flagged as EXL3");
+    }
+
+    // Newer version (v9) must be refused cleanly
+    {
+        TempDir d9;
+        write_text(d9.path / "native_experts.txt",
+                   "# strata native experts v9: future format\n0 13 13 0 " + std::to_string(f_hot.bytes) + "\n");
         std::string berr;
-        check(!strata::kernels::cpu::expert_layout_load(d8.path.string(), 1, NE_T, berr, N_E, N_FF),
-              "future manifest v8 is refused");
+        check(!strata::kernels::cpu::expert_layout_load(d9.path.string(), 1, NE_T, berr, N_E, N_FF),
+              "future manifest v9 is refused");
     }
 }
 }  // namespace

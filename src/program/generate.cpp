@@ -13259,14 +13259,19 @@ int main(int argc, char** argv) {
                     uint64_t comp_cap =
                         (std::min)(want_pin, avail > eff_headroom ? avail - eff_headroom : uint64_t{0});
                     if (o.resident_budget > 0 && comp_cap > o.resident_budget) comp_cap = o.resident_budget;
-                    const uint64_t unbacked = want_pin > comp_cap ? want_pin - comp_cap : uint64_t{0};
+                    const uint64_t base_want_pin = base_nonres + base_lend_bytes;
+                    const uint64_t base_unbacked = base_want_pin > comp_cap ? base_want_pin - comp_cap : uint64_t{0};
+                    const uint64_t cand_unbacked = want_pin > comp_cap ? want_pin - comp_cap : uint64_t{0};
+                    const uint64_t extra_unbacked =
+                        cand_unbacked > base_unbacked ? cand_unbacked - base_unbacked : uint64_t{0};
                     const uint64_t file_tier = base_nonres > comp_cap ? base_nonres - comp_cap : uint64_t{0};
                     const uint64_t page_cache_after_comp =
                         (avail > comp_cap && avail - comp_cap > (1200ull << 20))
                             ? (avail - comp_cap - (1200ull << 20))
                             : uint64_t{0};
                     log_pin_mib = comp_cap >> 20;
-                    step_down = (unbacked > 0) && (file_tier + unbacked > page_cache_after_comp);
+                    step_down = (extra_unbacked > 0) &&
+                                (file_tier > page_cache_after_comp || extra_unbacked > page_cache_after_comp);
                 } else if (o.resident_cpu_experts) {
                     log_pin_mib = (base_nonres + base_lend_bytes) >> 20;
                     step_down = (avail < base_nonres + cand_lend_bytes + (6144ull << 20));
@@ -17514,7 +17519,7 @@ int main(int argc, char** argv) {
                         const strata::core::QsaState& st = ss.qsa_states[(size_t) (ss.qsa_ord0 + j)];
                         if (st.kv_mode != 1 || !st.kv_int8 || st.kv_hybrid || st.kv_q4 || st.kv_nvfp4 || st.host.k_q == nullptr ||
                             st.host_h == nullptr || st.host_d == nullptr) {
-                            why = "every QSA layer's K/V streamed (--kv-resident) in int8 (--kv int8)";
+                            why = "requires every QSA layer's K/V streamed (--kv-resident) in int8 (--kv int8)";
                             break;
                         }
                         auto add = [&](const void* dev, uint64_t bb) {
