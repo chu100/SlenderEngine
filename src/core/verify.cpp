@@ -4129,13 +4129,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
             nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
-            const bool native_exp = strata::kernels::cpu::expert_layout().native;
-            const bool layer_had_gu = native_exp && strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu;
+            const auto& lay_pre = strata::kernels::cpu::expert_layout();
+            const bool native_exp = lay_pre.native;
+            bool layer_all_exl3 = native_exp && (size_t) l < lay_pre.fmt.size();
+            if (layer_all_exl3) {
+                const int nt_pre = lay_pre.num_tiers(l);
+                for (int ti = 0; ti < nt_pre; ++ti) {
+                    if (!strata::kernels::is_exl3_type(lay_pre.tier_format(l, ti).gu_type)) {
+                        layer_all_exl3 = false;
+                        break;
+                    }
+                }
+            }
+            const bool layer_had_gu = native_exp && !layer_all_exl3 && lay_pre.fmt[(size_t) l].had_gu;
             // STRATA_VERIFY_QDEDUP=1 (without sh_fork, quantizes on cs) OR STRATA_QFUSE/QFUSE_HC (q8_ffn):
             // gr_read_group(1) writes nat_xq_ strictly BEFORE ev_fork_ is recorded, and cs never mutates nat_xq_ while
             // sh_cs_ reads it unless layer_had_gu (Hadamard-folded gate/up rewrites nat_xq_ below), so shared_expert_multi
             // can reuse nat_xq_ even with sh_fork active when q8_ffn && !layer_had_gu.
-            qdedup = g_qdedup() && !sh_fork && native_exp;
+            // EXL3 routed experts consume FP32 `xm` directly, so skip qdedup/quantize_q8_1_rows on all-EXL3 layers.
+            qdedup = g_qdedup() && !sh_fork && native_exp && !layer_all_exl3;
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             const bool sh_use_nat_xq = qdedup || (q8_ffn && native_exp && (!sh_fork || !layer_had_gu));
             if (!shared_expert_native_bf16_enabled()) {
@@ -4169,12 +4181,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // doorbell copy for the CPU pool, which rotates its own in native_quant_act). The q8_1 image of xm that
             // STRATA_QFUSE / STRATA_VERIFY_QDEDUP may already have written is of the unrotated input, so a folded layer
             // always rewrites it from the rotated rows (same stream, after the shared expert has read it).
-            const auto& f = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
-            if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
-                hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
-                quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
-            } else if (!qdedup && !q8_ffn) {
-                quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+            // EXL3 routed experts consume FP32 `xm` directly (no q8_1 quantization needed).
+            const auto& lay_q = strata::kernels::cpu::expert_layout();
+            const auto& f = lay_q.fmt[(size_t) l];
+            bool all_exl3_l = true;
+            const int nt_q = lay_q.num_tiers(l);
+            for (int ti = 0; ti < nt_q; ++ti) {
+                if (!strata::kernels::is_exl3_type(lay_q.tier_format(l, ti).gu_type)) {
+                    all_exl3_l = false;
+                    break;
+                }
+            }
+            if (!all_exl3_l) {
+                if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
+                    hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
+                    quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+                } else if (!qdedup && !q8_ffn) {
+                    quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+                }
             }
         } else
             quantize_q8_0_scaled(xm, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N, cs);
@@ -4208,9 +4232,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         float* parts_out = parts_ + (size_t) tb * K * N;
         const auto& lay = strata::kernels::cpu::expert_layout();
+        const float* const xm_post = mixed_ + tb * N;
 #if defined(STRATA_HAVE_LORA)
         const strata::core::LoraLayer* const ll_post = lora_ ? lora_->layer((int) l) : nullptr;
-        const float* const xm_post = mixed_ + tb * N;
 #endif
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
@@ -4230,14 +4254,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 native_expert_grouped_mixed(
                     tiers, nt, d_expert_tier_ + (size_t) l * (size_t) g.n_expert, ids_ + tb * K,
                     gp, gs, gn, gdst, gtok, cap, cap,
-                    nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, mixed_bucket_scratch_, dst_buf, cs, gy
+                    nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, mixed_bucket_scratch_, dst_buf, cs, gy,
+                    xm_post
 #if defined(STRATA_HAVE_LORA)
-                    , (ll_post && ll_post->has_moe()) ? xm_post : nullptr,
-                    (ll_post && ll_post->has_moe()) ? &ll_post->moe : nullptr
+                    , (ll_post && ll_post->has_moe()) ? &ll_post->moe : nullptr
 #endif
                 );
             } else if (lay.native) {
-                // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
+                // the layer's GGUF/EXL3 formats
                 const auto& f = lay.fmt[(size_t) l];
 #if STRATA_EXPERT_NIBBLE_BUILT
                 NativeExpertLayout L = vram && strata::core::nibble::layer(l).on
@@ -4249,10 +4273,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
                 native_expert_grouped(L, gp, gs, gn, gdst, gtok, cap, cap,
-                                      nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy
+                                      nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy,
+                                      xm_post
 #if defined(STRATA_HAVE_LORA)
                                       , (ll_post && ll_post->has_moe()) ? (ids_ + tb * K) : nullptr,
-                                      (ll_post && ll_post->has_moe()) ? xm_post : nullptr,
                                       (ll_post && ll_post->has_moe()) ? &ll_post->moe : nullptr
 #endif
                 );

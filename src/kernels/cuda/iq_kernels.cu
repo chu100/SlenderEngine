@@ -1,5 +1,9 @@
 // src/kernels/cuda/iq_kernels.cu - grouped down, S26/S27, AMD/HIP LDS layouts, and native_expert_grouped dispatch TU.
+#if defined(__HIPCC__)
+#include <cuda_runtime.h>
+#endif
 #include "iq_kernels_common.cuh"
+#include "strata/kernels/exl3_kernels.hpp"
 
 namespace strata::kernels {
 namespace {
@@ -1271,6 +1275,9 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
 }
 
 bool native_expert_supported(int gate_type, int up_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+    if (is_exl3_type(gate_type) && is_exl3_type(up_type) && is_exl3_type(d_type)) {
+        return exl3_expert_supported(gate_type, up_type, d_type, n_embd, n_ff);
+    }
     const int qg = gu_qk(gate_type), qu = gu_qk(up_type), qd = d_qk(d_type);
     // a type without row bytes would make every row (and the up/down offsets) 0: refused, not run wrong
     return qg > 0 && qu > 0 && qd > 0 && iq_row_bytes(gate_type, n_embd) > 0 && iq_row_bytes(up_type, n_embd) > 0 &&
@@ -1290,6 +1297,17 @@ NativeExpertLayout native_expert_layout(int gate_type, int up_type, int d_type, 
     L.d_type = d_type;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
+    if (is_exl3_type(gate_type) && is_exl3_type(up_type) && is_exl3_type(d_type)) {
+        const Exl3BlobOffsets off = exl3_expert_blob_offsets(
+            n_embd, n_ff, exl3_bpw_x2(gate_type), exl3_bpw_x2(up_type), exl3_bpw_x2(d_type));
+        L.gu_row = 0;
+        L.up_row = 0;
+        L.d_row = 0;
+        L.up_off = off.up_off;
+        L.down_off = off.down_off;
+        L.bytes = off.total_bytes;
+        return L;
+    }
     L.gu_row = iq_row_bytes(gate_type, n_embd);
     L.up_row = iq_row_bytes(up_type, n_embd);
     L.d_row = iq_row_bytes(d_type, n_ff);
@@ -2443,9 +2461,9 @@ void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups
+                           int64_t grid_groups, const float* x_f32
 #if defined(STRATA_HAVE_LORA)
-                           , const int32_t* ent_ids, const float* x_f32,
+                           , const int32_t* ent_ids,
                            const strata::core::MoeExpertLora* moe_lora
 #endif
 ) {
@@ -2461,6 +2479,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool has_lora_down = false;
     const bool has_lora = false;
+#endif
+    if (is_exl3_type(L.gu_type)) {
+        strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+        exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                            cap_groups, cap_entries, x_f32, scratch, out, stream, grid_groups);
+#if defined(STRATA_HAVE_LORA)
+        if (has_lora_down) {
+            lora_moe_grouped_add(static_cast<const float*>(scratch), /*x_by_tok=*/false, ent_tok, ent_dst,
+                                 grp_start, n_groups, ent_ids, (int) cap_groups, *moe_lora->down, out,
+                                 (int) L.n_embd, stream);
+        }
+#endif
+        return;
+    }
+#if !defined(STRATA_HAVE_LORA)
+    (void) x_f32;
 #endif
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
@@ -2794,7 +2828,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 
 namespace {
 
-constexpr int kMixedMaxTiers = 3;
+constexpr int kMixedMaxTiers = 4;
 
 __global__ void __launch_bounds__(32)
 partition_grouped_by_tier_kernel(int n_tiers, const uint8_t* __restrict__ expert_tier,
@@ -2811,8 +2845,8 @@ partition_grouped_by_tier_kernel(int n_tiers, const uint8_t* __restrict__ expert
                                  int32_t* __restrict__ b_dst,
                                  int32_t* __restrict__ b_tok) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    int g0 = 0, g1 = 0, g2 = 0;
-    int ec0 = 0, ec1 = 0, ec2 = 0;
+    int g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+    int ec0 = 0, ec1 = 0, ec2 = 0, ec3 = 0;
     const int ng = *n_groups;
     const int nt = n_tiers < kMixedMaxTiers ? n_tiers : kMixedMaxTiers;
     const size_t cg = (size_t) cap_groups;
@@ -2829,7 +2863,8 @@ partition_grouped_by_tier_kernel(int n_tiers, const uint8_t* __restrict__ expert
         int bg = 0, be0 = 0;
         if (t == 0) { bg = g0++; be0 = ec0; ec0 += (e1 - e0); }
         else if (t == 1) { bg = g1++; be0 = ec1; ec1 += (e1 - e0); }
-        else { bg = g2++; be0 = ec2; ec2 += (e1 - e0); }
+        else if (t == 2) { bg = g2++; be0 = ec2; ec2 += (e1 - e0); }
+        else { bg = g3++; be0 = ec3; ec3 += (e1 - e0); }
         const size_t ts = (size_t) t;
         b_ptr[ts * cg + (size_t) bg] = grp_ptr[g];
         b_start[ts * cs + (size_t) bg] = be0;
@@ -2848,6 +2883,10 @@ partition_grouped_by_tier_kernel(int n_tiers, const uint8_t* __restrict__ expert
     if (nt > 2) {
         b_start[2 * cs + (size_t) g2] = ec2;
         b_n[2] = g2;
+    }
+    if (nt > 3) {
+        b_start[3 * cs + (size_t) g3] = ec3;
+        b_n[3] = g3;
     }
 }
 
@@ -2871,18 +2910,17 @@ void native_expert_grouped_mixed(const NativeExpertLayout* tiers, int n_tiers,
                                  const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                                  int64_t cap_groups, int64_t cap_entries,
                                  const void* x_q8_1, void* scratch, void* bucket_scratch, float* out, void* stream,
-                                 int64_t grid_groups
+                                 int64_t grid_groups, const float* x_f32
 #if defined(STRATA_HAVE_LORA)
-                                 , const float* x_f32,
-                                 const strata::core::MoeExpertLora* moe_lora
+                                 , const strata::core::MoeExpertLora* moe_lora
 #endif
 ) {
     if (tiers == nullptr || n_tiers <= 0 || cap_groups <= 0 || cap_entries <= 0) return;
     if (n_tiers <= 1 || expert_tier == nullptr || ent_ids == nullptr || bucket_scratch == nullptr) {
         native_expert_grouped(tiers[0], grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
-                              x_q8_1, scratch, out, stream, grid_groups
+                              x_q8_1, scratch, out, stream, grid_groups, x_f32
 #if defined(STRATA_HAVE_LORA)
-                              , ent_ids, x_f32, moe_lora
+                              , ent_ids, moe_lora
 #endif
         );
         return;
@@ -2911,9 +2949,9 @@ void native_expert_grouped_mixed(const NativeExpertLayout* tiers, int n_tiers,
             b_n + t,
             b_dst + (size_t) t * (size_t) cap_entries,
             b_tok + (size_t) t * (size_t) cap_entries,
-            cap_groups, cap_entries, x_q8_1, scratch, out, stream, grid_groups
+            cap_groups, cap_entries, x_q8_1, scratch, out, stream, grid_groups, x_f32
 #if defined(STRATA_HAVE_LORA)
-            , ent_ids, x_f32, moe_lora
+            , ent_ids, moe_lora
 #endif
         );
     }

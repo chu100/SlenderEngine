@@ -14,6 +14,10 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
+#endif
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define STRATA_EXL3_HD __host__ __device__ __forceinline__
 #else

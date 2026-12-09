@@ -606,6 +606,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/q80_screen.cu
+                          src/kernels/cuda/exl3_kernels.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/iq_kernels_gu.cu
                           src/kernels/cuda/iq_kernels_misc.cu
@@ -2070,6 +2071,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_nvfp4_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_nvfp4_parity PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_nvfp4_parity COMMAND kv_nvfp4_parity)
+  # Native EXL3 MoE GPU (CUDA sm_80+ Tensor-Core / HIP Wave32) decode & FP16 reconstruction parity.
+  if(STRATA_ENABLE_HIP)
+    set_source_files_properties(tests/exl3_cuda_parity.cu PROPERTIES LANGUAGE HIP)
+  endif()
+  add_executable(exl3_cuda_parity tests/exl3_cuda_parity.cu)
+  target_include_directories(exl3_cuda_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(exl3_cuda_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME exl3_cuda_parity COMMAND exl3_cuda_parity)
   # the verify window's one-launch forms (hyper-connection write, PLE post-ops with the commit's
   # history snapshots) vs the per-token launches they replace, bitwise (GPU, synthetic, no model)
   add_executable(verify_batch_parity src/kernels/verify_batch_parity.cpp)
@@ -2532,7 +2541,8 @@ if(STRATA_NATIVE_EXPERTS)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
                                              src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
                                              src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
-                                             src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
+                                             src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp
+                                             src/kernels/cpu/exl3_avx2.cpp)
     if(STRATA_HAVE_AVXVNNI_INTRINSICS)
       target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/nvfp4_avx2_vnni.cpp)
       if(MSVC)
@@ -2546,7 +2556,7 @@ if(STRATA_NATIVE_EXPERTS)
   else()
     # the trellis dispatcher alone (the DeepSeek engine's CPU lane and Gyro): tq_cpu.cpp runs its scalar rows when the x86 units are
     # not compiled (the Metal build does the same)
-    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/tq_cpu.cpp)
+    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/exl3_avx2.cpp)
   endif()
   target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
   if(MSVC)
@@ -2556,6 +2566,7 @@ if(STRATA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/kernels/cpu/exl3_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     # the router lookahead's AVX1 dot (older CPUs; called behind cpu_avx1_ok): no FMA, no 256-bit integer ops
     set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
@@ -2572,6 +2583,7 @@ if(STRATA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     # the trellis kernels: AVX2 + FMA, and AVX-512 F/BW/VL/VBMI/VNNI (exactly what cpu_avx512_ok() checks)
     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(src/kernels/cpu/exl3_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
@@ -2645,6 +2657,12 @@ if(STRATA_NATIVE_EXPERTS)
   if(STRATA_BUILD_TESTS)
     add_test(NAME iq_avx2_parity COMMAND iq_avx2_parity)
     add_test(NAME iq_avx2_parity_iq3s_mt1 COMMAND ${CMAKE_COMMAND} -E env STRATA_IQ3S_MT1=1 $<TARGET_FILE:iq_avx2_parity>)
+  endif()
+  # Native EXL3 CPU AVX2 + scalar fallback parity (self-contained synthetic + optional --golden file).
+  add_executable(exl3_cpu_parity src/kernels/cpu/exl3_cpu_parity.cpp)
+  target_link_libraries(exl3_cpu_parity PRIVATE strata_kernels_cpu)
+  if(STRATA_BUILD_TESTS)
+    add_test(NAME exl3_cpu_parity COMMAND exl3_cpu_parity --no-bench)
   endif()
   # the older CPUs' AVX1 expert rows (iq_avx1.cpp) against ggml-cpu's dots and against their own one-token
   # rows at every width; --bench: ms per expert, the weights streamed from DRAM.  Runs on any AVX CPU:

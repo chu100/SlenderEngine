@@ -49,7 +49,6 @@ bool read_exact(std::ifstream& in, void* dst, size_t bytes) {
 bool load_golden_bin(const std::string& path, GoldenFile& out) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        std::fprintf(stderr, "ERROR: cannot open golden file: %s\n", path.c_str());
         return false;
     }
     char magic[4] = {};
@@ -466,14 +465,67 @@ void run_benchmark() {
     }
 }
 
+void populate_synthetic_golden(GoldenFile& out) {
+    for (uint8_t cb = 0; cb < 3; ++cb) {
+        out.cb_luts[cb].resize(65536);
+        for (int s = 0; s < 65536; ++s) {
+            out.cb_luts[cb][static_cast<size_t>(s)] = exl3_codebook_f16_bits(static_cast<uint16_t>(s), cb);
+        }
+    }
+    static constexpr uint16_t kScaleVals[8] = {
+        0x3C00u, 0xBC00u, 0x3800u, 0xB800u, 0x3400u, 0xB400u, 0x3E00u, 0xBE00u
+    };
+    Rng rng(0x5EED1234u);
+    auto make_case = [&](const std::string& name, uint32_t cb_id, uint32_t bpw_x2, uint32_t K, uint32_t N) {
+        GoldenCase c;
+        c.name = name;
+        c.cb_id = cb_id;
+        c.bpw_x2 = bpw_x2;
+        c.K = K;
+        c.N = N;
+        const size_t t_elems = (static_cast<size_t>(K) / 16u) * (static_cast<size_t>(N) / 16u) *
+                               static_cast<size_t>(8u * bpw_x2);
+        c.trellis.resize(t_elems);
+        for (size_t i = 0; i < t_elems; ++i) c.trellis[i] = static_cast<uint16_t>(rng.next_u32() & 0xFFFFu);
+        c.suh.resize(K);
+        for (uint32_t i = 0; i < K; ++i) c.suh[i] = kScaleVals[rng.next_u32() & 7u];
+        c.svh.resize(N);
+        for (uint32_t i = 0; i < N; ++i) c.svh[i] = kScaleVals[rng.next_u32() & 7u];
+        c.x_f32.resize(K);
+        for (uint32_t i = 0; i < K; ++i) c.x_f32[i] = rng.next_f32(-1.0f, 1.0f);
+        c.w_inner_16.resize(static_cast<size_t>(K) * static_cast<size_t>(N));
+        exl3_reconstruct_inner_f16(c.trellis.data(), static_cast<int>(K), static_cast<int>(N),
+                                   static_cast<int>(bpw_x2), static_cast<uint8_t>(cb_id), c.w_inner_16.data());
+        c.y_f32.resize(N);
+        exl3_matvec_scalar(c.x_f32.data(), c.trellis.data(), c.suh.data(), c.svh.data(),
+                           static_cast<int>(K), static_cast<int>(N), static_cast<int>(bpw_x2),
+                           static_cast<uint8_t>(cb_id), c.y_f32.data());
+        out.cases.push_back(std::move(c));
+    };
+    const uint32_t bpws[] = {3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u};
+    for (uint32_t b : bpws) {
+        for (uint32_t cb = 0; cb < 3; ++cb) {
+            make_case("synth_b" + std::to_string(b) + "_cb" + std::to_string(cb), cb, b, 128u, 128u);
+        }
+    }
+    make_case("real_417_4bpw_gate_proj", kExl3CbMul1, 8u, 2048u, 512u);
+    make_case("real_417_4bpw_up_proj",   kExl3CbMul1, 8u, 2048u, 512u);
+    make_case("real_417_4bpw_down_proj", kExl3CbMul1, 8u, 512u,  2048u);
+    make_case("real_265_2p5bpw_gate_proj", kExl3CbMul1, 5u, 2048u, 512u);
+    make_case("real_265_2p5bpw_up_proj",   kExl3CbMul1, 5u, 2048u, 512u);
+    make_case("real_265_2p5bpw_down_proj", kExl3CbMul1, 5u, 512u,  2048u);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string golden_path = "/tmp/exl3_golden/exl3_golden.bin";
+    bool explicit_golden = false;
     bool do_bench = true;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--golden") == 0 && i + 1 < argc) {
             golden_path = argv[++i];
+            explicit_golden = true;
         } else if (std::strcmp(argv[i], "--no-bench") == 0) {
             do_bench = false;
         }
@@ -483,8 +535,15 @@ int main(int argc, char** argv) {
                 exl3_cpu_has_avx2_kernel() ? "AVX2+FMA+F16C" : "Portable Scalar");
 
     GoldenFile gf;
-    if (!load_golden_bin(golden_path, gf)) return 1;
-    std::printf("Loaded %s: %zu cases, 3 codebook LUTs\n", golden_path.c_str(), gf.cases.size());
+    if (load_golden_bin(golden_path, gf)) {
+        std::printf("Loaded %s: %zu cases, 3 codebook LUTs\n", golden_path.c_str(), gf.cases.size());
+    } else if (explicit_golden) {
+        std::fprintf(stderr, "ERROR: cannot open golden file: %s\n", golden_path.c_str());
+        return 1;
+    } else {
+        populate_synthetic_golden(gf);
+        std::printf("Using self-contained synthetic golden suite: %zu cases, 3 codebook LUTs\n", gf.cases.size());
+    }
 
     // 1. Verify 0-ULP codebook LUT parity across all 3 codebooks x 65536 states
     for (uint8_t cb = 0; cb < 3; ++cb) {

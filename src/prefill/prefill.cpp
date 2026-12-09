@@ -48,6 +48,7 @@
 #endif
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/exl3_kernels.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -1932,6 +1933,7 @@ const MmqPlan& mmq_plan(int device = -1) {
         bool built = false;
         bool cached_native = false;
         bool cached_mixed = false;
+        bool cached_exl3 = false;
         bool cached_wmma = false;
         int64_t cached_layers = -1, cached_n = -1, cached_ff = -1;
         size_t cached_fmt_sz = 0;
@@ -1948,7 +1950,7 @@ const MmqPlan& mmq_plan(int device = -1) {
     std::lock_guard<std::mutex> lk(mu);
     CachedPlan& cp = slots[d];
     if (cp.built && cp.cached_native == lay.native && cp.cached_mixed == lay.mixed_experts &&
-        cp.cached_wmma == wmma_d && cp.cached_layers == layers &&
+        cp.cached_exl3 == lay.has_exl3 && cp.cached_wmma == wmma_d && cp.cached_layers == layers &&
         cp.cached_fmt_sz == lay.fmt.size() && cp.cached_n == n_embd && cp.cached_ff == n_ff)
         return cp.plan;
     MmqPlan p;
@@ -1967,8 +1969,8 @@ const MmqPlan& mmq_plan(int device = -1) {
         }
     }
     for (int64_t l = 0; on && l < layers; ++l) {
-        if (lay.native && lay.fmt[(size_t) l].mixed_gu()) {
-            // Mixed gate_type != up_type layer: use the FP16 dequant + GEMM path (iq_dequant_gu_f16 takes both types).
+        if (lay.native && (lay.fmt[(size_t) l].mixed_gu() || lay.is_exl3_layer(l))) {
+            // Mixed gate_type != up_type or EXL3 trellis layer: use the FP16 dequant/reconstruct + GEMM path.
             p.fallback = true;
             continue;
         }
@@ -2037,6 +2039,7 @@ const MmqPlan& mmq_plan(int device = -1) {
     cp.built = true;
     cp.cached_native = lay.native;
     cp.cached_mixed = lay.mixed_experts;
+    cp.cached_exl3 = lay.has_exl3;
     cp.cached_wmma = wmma_d;
     cp.cached_layers = layers;
     cp.cached_fmt_sz = lay.fmt.size();
@@ -5930,7 +5933,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
-                                         lay.native && !lay.mixed_experts && !m.pp && !lay.fmt.empty() && !moe_lora_l;
+                                         lay.native && !lay.mixed_experts && !lay.is_exl3_layer(l) && !m.pp && !lay.fmt.empty() && !moe_lora_l;
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
@@ -7353,13 +7356,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             const int q = (int) (j % DQ);
                             if (lay.native) {
-                                // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
+                                // plan v0.3 P6 / Wave E3b: dequantize native GGUF or reconstruct EXL3 trellis blob to FP16
                                 const auto& f = lay.expert_fmt(l, e);
-                                strata::kernels::iq_dequant_gu_f16(f.gu_type, f.eff_up_type(), blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
-                                                                   m.dq_gu[q], m.cs,
-                                                                   f.tail_off ? (const float*) (blob_dev + f.tail_off) : nullptr);
-                                strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
-                                                                f.tail_off ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
+                                if (strata::kernels::is_exl3_type(f.gu_type)) {
+                                    strata::kernels::exl3_reconstruct_gu_interleaved_f16(blob_dev, f.n_embd, f.n_ff, m.dq_gu[q], m.cs);
+                                    strata::kernels::exl3_reconstruct_down_f16(blob_dev, f.n_embd, f.n_ff, m.dq_d[q], m.cs);
+                                } else {
+                                    strata::kernels::iq_dequant_gu_f16(f.gu_type, f.eff_up_type(), blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                                                       m.dq_gu[q], m.cs,
+                                                                       f.tail_off ? (const float*) (blob_dev + f.tail_off) : nullptr);
+                                    strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
+                                                                    f.tail_off ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
+                                }
                             } else {
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
@@ -9338,6 +9346,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const bool moe_lora_l = false;
 #endif
         if (lm_cpu_rows > 0 && !moe_lora_l && lb.mixed != nullptr && cpu_pool_ != nullptr && m.src != nullptr && cpu_fmt != nullptr && !lay.mixed_experts &&
+            !lay.is_exl3_layer(l) &&
             (cpu_fmt->mixed_gu() || !strata::kernels::cpu::q2_native_kernels(cpu_fmt->gu_type))) {
             bool expect = false;
             pool_layer.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
@@ -9996,10 +10005,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     dq = (dq + 1) % DQ;
                     if (lay.native) {
                         const auto& f = lay.expert_fmt(l, e);
-                        strata::kernels::iq_dequant_gu_f16(f.gu_type, f.eff_up_type(), blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
-                                                           m.dq_gu[dq], cs, nullptr);
-                        strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
-                                                        nullptr);
+                        if (strata::kernels::is_exl3_type(f.gu_type)) {
+                            strata::kernels::exl3_reconstruct_gu_interleaved_f16(blob_dev, f.n_embd, f.n_ff, m.dq_gu[dq], cs);
+                            strata::kernels::exl3_reconstruct_down_f16(blob_dev, f.n_embd, f.n_ff, m.dq_d[dq], cs);
+                        } else {
+                            strata::kernels::iq_dequant_gu_f16(f.gu_type, f.eff_up_type(), blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                                               m.dq_gu[dq], cs, nullptr);
+                            strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
+                                                            nullptr);
+                        }
                     } else {
                         blob_dequant_f16(blob_dev, m.dq_gu[dq], m.dq_d[dq], cs);
                     }
