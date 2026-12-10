@@ -8901,7 +8901,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             if (f.had_gu || f.had_d) { why = "an APR (Hadamard-folded) layer"; return 0; }
             if (f.tail_off || mmq::fp4_activations(f.gu_type)) { why = "an NVFP4 layer"; return 0; }
         }
-        if (mp.layer[(size_t) l] || (lay.mixed_experts && mp.fo[(size_t) l])) {
+        if (mp.layer[(size_t) l] || mp.fo[(size_t) l]) {
             if (mp.layer[(size_t) l]) ++n_mmq;
             all_lm_exl3_fused = false;
 #if defined(STRATA_HAVE_LORA)
@@ -10034,7 +10034,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (lora_ && lora_->layer((int) l) && lora_->layer((int) l)->has_moe()) return false;
 #endif
         const auto& mp_lm = mmq_plan(m.device);
-        if ((!mp_lm.layer[(size_t) l] && !(lay.mixed_experts && mp_lm.fo[(size_t) l])) || !lay.native) return false;
+        if ((!mp_lm.layer[(size_t) l] && !mp_lm.fo[(size_t) l]) || !lay.native) return false;
         if (l < (int64_t) mp_lm.wmma_only.size() && mp_lm.wmma_only[(size_t) l]) return false;
         return fused_nat_geom(N, FF) &&
                layer_fused_native_ok(lay, l, (int) N, (int) FF) &&

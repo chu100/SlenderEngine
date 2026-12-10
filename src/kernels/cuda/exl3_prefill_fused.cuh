@@ -1,33 +1,20 @@
-// src/kernels/cuda/exl3_prefill_fused.cuh - 0-ULP Fused Direct EXL3 Tensor-Core Grouped Prefill (CUDA sm_80+).
+// src/kernels/cuda/exl3_prefill_fused.cuh - 0-ULP Fused Direct EXL3 Grouped Prefill:
+//   - Portable GPU grouping kernels (CUDA sm_80+ & AMD HIP RDNA2/3/4 Wave32)
+//   - CUDA sm_80+ Tensor-Core MMA kernels:
+//       * Kernel 1a (exl3_prefill_gu_swiglu_kernel):      BM=32, 256t, 3 CTAs/SM (small-M / opt-out)
+//       * Kernel 1b (exl3_prefill_gu_swiglu_bm64_kernel): BM=64, 256t, 2 CTAs/SM (<=128 regs/thr, 33.25 KiB SMEM,
+//         2x M-reuse, double-buffered ldmatrix.x4, zero-extra-SMEM in-place cp.async for shared & distinct suh)
+//       * Kernel 2  (exl3_prefill_down_kernel):           BM=64, 256t, 3 CTAs/SM, pure cp.async (both fused & LoRA)
 //
 // Included by src/kernels/cuda/exl3_kernels.cu inside `namespace strata::kernels { namespace { ... } }`
-// under `#if !defined(__HIPCC__)`.
+// under `#if !defined(STRATA_HIP_GFX906)`.
 //
 // Mathematical equivalence (0-ULP exact FP16-operand / FP32-accumulate TC math):
 //   W = diag(suh) @ H_128 @ W_hat @ H_128 @ diag(svh)
 //   Y = X @ W = H_128( (H_128(X * suh)) @ W_hat ) * svh
-//
-// Eliminates:
-//   - All per-expert FP16 weight writeback & readback (dq_gu, dq_d: 6 MiB/expert DRAM traffic)
-//   - All per-expert FP32 gate/up writeback & readback (m.GU + separate swiglu_split_f16)
-//   - All host routing sync & gather_rows16 (m.Xs) on streamed chunks
-//   - 122,880+ serial per-expert kernel launches -> 1 grouped launch per wave (up to 256 experts)
-//
-// Kernel 1 (exl3_prefill_gu_swiglu_kernel):
-//   - 256 threads (8 warps, 16 cols/warp = 128 cols), BM = 32 rows/CTA (2 sub-tiles per 64-row table tile).
-//   - Each warp computes BOTH Gate and Up (32 float accumulators/thread -> 3 CTAs/SM on sm_120, 2 on sm_86/89!).
-//   - Double-buffered XOR-swizzled 2x2x32x128 FP16 X_rot = exact 32,768 B (32.0 KiB) SMEM:
-//     ONLY 1 __syncthreads() per 128-K chunk EVEN when suh_g != suh_u, and 1x X global load (shared by Gate & Up)!
-//   - Register-only trellis decode (0 SMEM, all bpw_x2 in [2..16], all cb_id in {0,1,2}, mixed bpw_g != bpw_u).
-//   - Fused FP32 H_128 + svh + SwiGLU/GeGLU epilogue writes coalesced FP16 directly to h_f16 (m.Hh).
-//
-// Kernel 2 (exl3_prefill_down_kernel):
-//   - 256 threads (8 warps, 16 cols/warp = 128 cols), BM = 64 rows/CTA.
-//   - Double-buffered XOR-swizzled 2x64x128 FP16 H_rot = exact 32,768 B (32.0 KiB) SMEM -> 3 CTAs/SM!
-//   - Fused FP32 H_128 + svh_d epilogue writes coalesced float4 directly to dm_f32 (m.Dm).
 #pragma once
 
-#if !defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
 
 constexpr int kExl3PfEpStride = 132;  // 128 + 4 float padding -> bank-conflict-free float4 loads
 
@@ -80,7 +67,11 @@ __device__ __forceinline__ int exl3_pf_block_excl_sum(int v, int* total, int* sh
     int x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
+#if defined(__HIPCC__)
+        const int y = __shfl_up(x, o, 32);
+#else
         const int y = __shfl_up_sync(0xFFFFFFFFu, x, o);
+#endif
         if (lane >= o) x += y;
     }
     if (lane == 31) sh[w] = x;
@@ -89,7 +80,11 @@ __device__ __forceinline__ int exl3_pf_block_excl_sum(int v, int* total, int* sh
         int s = (lane < nw) ? sh[lane] : 0;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
+#if defined(__HIPCC__)
+            const int y = __shfl_up(s, o, 32);
+#else
             const int y = __shfl_up_sync(0xFFFFFFFFu, s, o);
+#endif
             if (lane >= o) s += y;
         }
         sh[lane] = s;
@@ -161,6 +156,12 @@ __global__ void exl3_pf_place_kernel(const int32_t* __restrict__ ids,
     src[p]  = static_cast<int32_t>(i / k);
 }
 
+__device__ __forceinline__ float exl3_pf_sat_f16(float v) {
+    return isnan(v) ? v : fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
+#if !defined(__HIPCC__)
+
 // ---------------------------------------------------------------------------
 // Device Helpers: Contiguous 128-pt Normalized FWHT + Swizzled X_rot + MMA
 // ---------------------------------------------------------------------------
@@ -194,10 +195,6 @@ __device__ __forceinline__ void exl3_pf_warp_fwht_128_contig(
     v1 *= kExl3HadScale;
     v2 *= kExl3HadScale;
     v3 *= kExl3HadScale;
-}
-
-__device__ __forceinline__ float exl3_pf_sat_f16(float v) {
-    return isnan(v) ? v : fminf(fmaxf(v, -65504.0f), 65504.0f);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -897,8 +894,324 @@ exl3_prefill_gu_swiglu_kernel(Exl3PrefillBatch b,
 }
 
 // ---------------------------------------------------------------------------
+// Kernel 1b: Fused Grouped EXL3 Gate + Up + SwiGLU/GeGLU (BM = 64, 2 CTAs/SM!)
+//   256 threads (8 warps, 16 cols/warp = 128 cols), BM = 64 rows/CTA (full 64-row tile).
+//   64 float accumulators/thread -> <= 128 regs/thr -> 2 CTAs/SM on sm_80/86/89/120!
+//   2x M-reuse per decoded 16x16 trellis tile (8 MMAs/tile + double-buffered ldmatrix.x4).
+//   34,048 B (33.25 KiB <= 48 KiB) static SMEM -> 2 CTAs/SM = 66.5 KiB << 100 KiB on sm_89/sm_120!
+//   Zero-extra-SMEM in-place cp.async.ca (8B/lane) overlaps x_f16 DRAM/L2 fetch with MMA for
+//   BOTH shared_suh (1 sync/128-K) AND distinct_suh (Up MMA overlaps next kc cp.async into xrot[0])!
+// ---------------------------------------------------------------------------
+template <int V>
+struct Exl3PfConst {
+    static constexpr int value = V;
+};
+
+template <bool F16ACC, bool FUSE_DOWN_ROT = false>
+__global__ void __launch_bounds__(256, 2)
+exl3_prefill_gu_swiglu_bm64_kernel(Exl3PrefillBatch b,
+                                   Exl3PfTables tb,
+                                   const uint16_t* __restrict__ x_f16,
+                                   const int32_t* __restrict__ src,
+                                   int n_embd,
+                                   int n_ff,
+                                   int act,
+                                   uint16_t* __restrict__ h_f16_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    union SmemGU64 {
+        // [buf 0..1][row 0..63][uint2 0..31] = exact 32,768 B (32.0 KiB)
+        uint2 xrot[2][kExl3PrefillTileRows][32];
+        // Epilogue: 32 rows/pass x 2 projections (Gate + Up) = 33,792 B (33.0 KiB) -> 2 passes!
+        float ep[2][32][kExl3PfEpStride];
+    };
+    __shared__ __align__(16) SmemGU64 sm;
+    __shared__ int32_t s_tok[kExl3PrefillTileRows];  // 256 B -> total static SMEM 34,048 B (33.25 KiB)!
+
+    const int t0 = tb.ts[b.e0];
+    const int t1 = tb.ts[b.e1];
+    const int n_nb = n_ff >> 7;
+    const int total_items = (t1 - t0) * n_nb;
+    if (total_items <= 0) return;
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;       // 0..7 (16 cols/warp -> 128 cols)
+    const int lane    = tid & 31;
+    const int groupID = lane >> 2;      // 0..7
+    const int tid_g   = lane & 3;       // 0..3
+    const int k0      = lane << 2;      // 0, 4, 8, ..., 124
+    const int n_tiles = n_ff >> 4;
+    const int n_kc    = n_embd >> 7;
+    const int c0      = (warp << 4) + (tid_g << 1);
+    const int sw_col  = lane ^ ((warp & 7) << 1);
+
+    for (int item = static_cast<int>(blockIdx.x); item < total_items; item += static_cast<int>(gridDim.x)) {
+        const int tile_idx = t0 + item / n_nb;
+        const int n_blk    = item % n_nb;
+        const int2 tile    = tb.tiles[tile_idx];
+        const int e        = tile.x;
+        const int row0     = tile.y;
+        const uint8_t* blob = b.blob[e - b.e0];
+        if (blob == nullptr) continue;
+
+        const int rem = tb.off[e + 1] - row0;
+        if (rem <= 0) continue;
+        const int chunk_tok = (rem < kExl3PrefillTileRows) ? rem : kExl3PrefillTileRows;
+
+        if (tid < chunk_tok) {
+            s_tok[tid] = (src != nullptr) ? src[row0 + tid] : (row0 + tid);
+        }
+        if (chunk_tok < kExl3PrefillTileRows) {
+            const int r_pad_end = (chunk_tok + 15) & ~15;
+            for (int r = chunk_tok + warp; r < r_pad_end; r += 8) {
+                sm.xrot[0][r][lane] = make_uint2(0u, 0u);
+                sm.xrot[1][r][lane] = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        const Exl3ExpertHeader* hdr = reinterpret_cast<const Exl3ExpertHeader*>(blob);
+        const uint8_t cb_id   = hdr->cb_id;
+        const bool shared_suh = (hdr->flags & kExl3FlagSharedGuSuh) != 0u;
+        const int n_base      = n_blk << 7;
+        const int nt          = (n_blk << 3) + warp;
+
+        // 64 float accumulators/thread: 32 Gate (4 M-tiles) + 32 Up (4 M-tiles)
+        float gl0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float gl1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float gl2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float gl3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float gr0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float gr1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float gr2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float gr3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        float ul0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float ul1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float ul2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float ul3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float ur0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float ur1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float ur2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float ur3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        // Warp-owned 8-byte cp.async.ca: each lane copies its exact uint2 into sm.xrot[buf][r][lane],
+        // so after cp.async.wait_group 0 each lane reads its own SMEM slot with ZERO extra __syncthreads()!
+        auto issue_x_cpasync = [&](int kc, int buf) {
+            const int k_off = kc << 7;
+            const uint16_t* xbase = x_f16 + k_off + k0;
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                const int r = warp + (ri << 3);
+                if (r < chunk_tok) {
+                    const uint32_t dst_smem = static_cast<uint32_t>(
+                        __cvta_generic_to_shared(&sm.xrot[buf][r][lane]));
+                    const void* src_gmem =
+                        xbase + static_cast<size_t>(s_tok[r]) * static_cast<size_t>(n_embd);
+                    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n"
+                                 :: "r"(dst_smem), "l"(src_gmem) : "memory");
+                }
+            }
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        };
+
+        auto transform_x = [&](int kc, int buf, bool is_shared) {
+            const int k_off = kc << 7;
+            const uint16_t* suh_g = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[0]);
+            const uint2 sg_u2 = __ldg(reinterpret_cast<const uint2*>(suh_g + k_off + k0));
+            const float2 sfg01 = exl3_unpack_h2(sg_u2.x);
+            const float2 sfg23 = exl3_unpack_h2(sg_u2.y);
+            float2 sfu01 = sfg01, sfu23 = sfg23;
+            if (!is_shared) {
+                const uint16_t* suh_u = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[1]);
+                const uint2 su_u2 = __ldg(reinterpret_cast<const uint2*>(suh_u + k_off + k0));
+                sfu01 = exl3_unpack_h2(su_u2.x);
+                sfu23 = exl3_unpack_h2(su_u2.y);
+            }
+#pragma unroll 1
+            for (int ri = 0; ri < 8; ++ri) {
+                const int r = warp + (ri << 3);
+                if (r >= chunk_tok) break;
+                const uint2 x_cur = sm.xrot[buf][r][lane];
+                __syncwarp();
+                const float2 xf01 = exl3_unpack_h2(x_cur.x);
+                const float2 xf23 = exl3_unpack_h2(x_cur.y);
+                {
+                    float v0 = xf01.x * sfg01.x, v1 = xf01.y * sfg01.y;
+                    float v2 = xf23.x * sfg23.x, v3 = xf23.y * sfg23.y;
+                    exl3_pf_warp_fwht_128_contig(v0, v1, v2, v3, lane);
+                    sm.xrot[buf][r][sw_col] = make_uint2(exl3_pack_h2_rn(v0, v1), exl3_pack_h2_rn(v2, v3));
+                }
+                if (!is_shared) {
+                    float v0 = xf01.x * sfu01.x, v1 = xf01.y * sfu01.y;
+                    float v2 = xf23.x * sfu23.x, v3 = xf23.y * sfu23.y;
+                    exl3_pf_warp_fwht_128_contig(v0, v1, v2, v3, lane);
+                    sm.xrot[1][r][sw_col] = make_uint2(exl3_pack_h2_rn(v0, v1), exl3_pack_h2_rn(v2, v3));
+                }
+            }
+        };
+
+        // Prologue: load & rotate kc = 0
+        issue_x_cpasync(0, 0);
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        transform_x(0, 0, shared_suh);
+        __syncthreads();
+
+#pragma unroll 1
+        for (int kc = 0; kc < n_kc; ++kc) {
+            const int g_buf = shared_suh ? (kc & 1) : 0;
+            const int u_buf = shared_suh ? (kc & 1) : 1;
+            if (shared_suh && (kc + 1 < n_kc)) {
+                issue_x_cpasync(kc + 1, g_buf ^ 1);
+            }
+            {
+                const int bpw_g = static_cast<int>(hdr->bpw_x2[0]);
+                const uint32_t words_g = static_cast<uint32_t>(4 * bpw_g);
+                const uint32_t step_g = static_cast<uint32_t>(n_tiles) * words_g;
+                const uint32_t* tp_g = reinterpret_cast<const uint32_t*>(blob + hdr->gate_off) +
+                    (static_cast<size_t>(kc << 3) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) *
+                    static_cast<size_t>(words_g);
+                exl3_pf_kchunk_mma_dispatch<F16ACC>(sm.xrot[g_buf], tp_g, step_g, bpw_g, cb_id, lane, chunk_tok,
+                                                    gl0, gl1, gl2, gl3, gr0, gr1, gr2, gr3);
+            }
+            if (!shared_suh) {
+                __syncthreads();
+                if (kc + 1 < n_kc) {
+                    issue_x_cpasync(kc + 1, 0);
+                }
+            }
+            {
+                const int bpw_u = static_cast<int>(hdr->bpw_x2[1]);
+                const uint32_t words_u = static_cast<uint32_t>(4 * bpw_u);
+                const uint32_t step_u = static_cast<uint32_t>(n_tiles) * words_u;
+                const uint32_t* tp_u = reinterpret_cast<const uint32_t*>(blob + hdr->up_off) +
+                    (static_cast<size_t>(kc << 3) * static_cast<size_t>(n_tiles) + static_cast<size_t>(nt)) *
+                    static_cast<size_t>(words_u);
+                exl3_pf_kchunk_mma_dispatch<F16ACC>(sm.xrot[u_buf], tp_u, step_u, bpw_u, cb_id, lane, chunk_tok,
+                                                    ul0, ul1, ul2, ul3, ur0, ur1, ur2, ur3);
+            }
+            if (shared_suh) {
+                if (kc + 1 < n_kc) {
+                    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                    transform_x(kc + 1, g_buf ^ 1, true);
+                }
+                __syncthreads();
+            } else {
+                __syncthreads();
+                if (kc + 1 < n_kc) {
+                    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                    transform_x(kc + 1, 0, false);
+                    __syncthreads();
+                }
+            }
+        }
+
+        // Fused Epilogue: 2 passes of 32 rows (H_128 + svh_g / svh_u + SwiGLU/GeGLU [+ optional 0-ULP suh_d + H_128])
+        const uint16_t* svh_g = reinterpret_cast<const uint16_t*>(blob + hdr->svh_off[0]) + n_base;
+        const uint16_t* svh_u = reinterpret_cast<const uint16_t*>(blob + hdr->svh_off[1]) + n_base;
+        const uint2 svg_u2 = __ldg(reinterpret_cast<const uint2*>(svh_g + k0));
+        const uint2 svu_u2 = __ldg(reinterpret_cast<const uint2*>(svh_u + k0));
+        const float2 svg01 = exl3_unpack_h2(svg_u2.x);
+        const float2 svg23 = exl3_unpack_h2(svg_u2.y);
+        const float2 svu01 = exl3_unpack_h2(svu_u2.x);
+        const float2 svu23 = exl3_unpack_h2(svu_u2.y);
+        float2 sfd01 = make_float2(0.0f, 0.0f);
+        float2 sfd23 = make_float2(0.0f, 0.0f);
+        if constexpr (FUSE_DOWN_ROT) {
+            const uint16_t* suh_d = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[2]) + n_base;
+            const uint2 sd_u2 = __ldg(reinterpret_cast<const uint2*>(suh_d + k0));
+            sfd01 = exl3_unpack_h2(sd_u2.x);
+            sfd23 = exl3_unpack_h2(sd_u2.y);
+        }
+
+        auto run_ep32 = [&](auto pass_c) {
+            constexpr int pass = decltype(pass_c)::value;
+            constexpr int m0   = pass << 1;
+            constexpr int m1   = m0 + 1;
+            if constexpr (pass > 0) __syncthreads();
+            {
+                const int r_lo = groupID;
+                const int r_hi = groupID + 8;
+                sm.ep[0][r_lo][c0 + 0] = gl0[m0]; sm.ep[0][r_lo][c0 + 1] = gl1[m0];
+                sm.ep[0][r_lo][c0 + 8] = gr0[m0]; sm.ep[0][r_lo][c0 + 9] = gr1[m0];
+                sm.ep[0][r_hi][c0 + 0] = gl2[m0]; sm.ep[0][r_hi][c0 + 1] = gl3[m0];
+                sm.ep[0][r_hi][c0 + 8] = gr2[m0]; sm.ep[0][r_hi][c0 + 9] = gr3[m0];
+                sm.ep[1][r_lo][c0 + 0] = ul0[m0]; sm.ep[1][r_lo][c0 + 1] = ul1[m0];
+                sm.ep[1][r_lo][c0 + 8] = ur0[m0]; sm.ep[1][r_lo][c0 + 9] = ur1[m0];
+                sm.ep[1][r_hi][c0 + 0] = ul2[m0]; sm.ep[1][r_hi][c0 + 1] = ul3[m0];
+                sm.ep[1][r_hi][c0 + 8] = ur2[m0]; sm.ep[1][r_hi][c0 + 9] = ur3[m0];
+            }
+            if (((pass << 5) + 16) < chunk_tok) {
+                const int r_lo = 16 + groupID;
+                const int r_hi = 24 + groupID;
+                sm.ep[0][r_lo][c0 + 0] = gl0[m1]; sm.ep[0][r_lo][c0 + 1] = gl1[m1];
+                sm.ep[0][r_lo][c0 + 8] = gr0[m1]; sm.ep[0][r_lo][c0 + 9] = gr1[m1];
+                sm.ep[0][r_hi][c0 + 0] = gl2[m1]; sm.ep[0][r_hi][c0 + 1] = gl3[m1];
+                sm.ep[0][r_hi][c0 + 8] = gr2[m1]; sm.ep[0][r_hi][c0 + 9] = gr3[m1];
+                sm.ep[1][r_lo][c0 + 0] = ul0[m1]; sm.ep[1][r_lo][c0 + 1] = ul1[m1];
+                sm.ep[1][r_lo][c0 + 8] = ur0[m1]; sm.ep[1][r_lo][c0 + 9] = ur1[m1];
+                sm.ep[1][r_hi][c0 + 0] = ul2[m1]; sm.ep[1][r_hi][c0 + 1] = ul3[m1];
+                sm.ep[1][r_hi][c0 + 8] = ur2[m1]; sm.ep[1][r_hi][c0 + 9] = ur3[m1];
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                const int r_loc = warp + (ri << 3);
+                const int r_abs = (pass << 5) + r_loc;
+                if (r_abs < chunk_tok) {
+                    const float4 g4 = *reinterpret_cast<const float4*>(&sm.ep[0][r_loc][k0]);
+                    float g0 = g4.x, g1 = g4.y, g2 = g4.z, g3 = g4.w;
+                    exl3_pf_warp_fwht_128_contig(g0, g1, g2, g3, lane);
+                    g0 *= svg01.x; g1 *= svg01.y; g2 *= svg23.x; g3 *= svg23.y;
+
+                    const float4 u4 = *reinterpret_cast<const float4*>(&sm.ep[1][r_loc][k0]);
+                    float u0 = u4.x, u1 = u4.y, u2 = u4.z, u3 = u4.w;
+                    exl3_pf_warp_fwht_128_contig(u0, u1, u2, u3, lane);
+                    u0 *= svu01.x; u1 *= svu01.y; u2 *= svu23.x; u3 *= svu23.y;
+
+                    const float h0 = exl3_pf_sat_f16(exl3_apply_act(g0, u0, act));
+                    const float h1 = exl3_pf_sat_f16(exl3_apply_act(g1, u1, act));
+                    const float h2 = exl3_pf_sat_f16(exl3_apply_act(g2, u2, act));
+                    const float h3 = exl3_pf_sat_f16(exl3_apply_act(g3, u3, act));
+
+                    const uint32_t hp01 = exl3_pack_h2_rn(h0, h1);
+                    const uint32_t hp23 = exl3_pack_h2_rn(h2, h3);
+                    uint2 out_u2;
+                    if constexpr (FUSE_DOWN_ROT) {
+                        const float2 hf01 = exl3_unpack_h2(hp01);
+                        const float2 hf23 = exl3_unpack_h2(hp23);
+                        float v0 = hf01.x * sfd01.x;
+                        float v1 = hf01.y * sfd01.y;
+                        float v2 = hf23.x * sfd23.x;
+                        float v3 = hf23.y * sfd23.y;
+                        exl3_pf_warp_fwht_128_contig(v0, v1, v2, v3, lane);
+                        out_u2 = make_uint2(exl3_pack_h2_rn(v0, v1), exl3_pack_h2_rn(v2, v3));
+                    } else {
+                        out_u2 = make_uint2(hp01, hp23);
+                    }
+                    uint16_t* dst = h_f16_out +
+                        static_cast<size_t>(row0 + r_abs) * static_cast<size_t>(n_ff) + n_base + k0;
+                    *reinterpret_cast<uint2*>(dst) = out_u2;
+                }
+            }
+        };
+
+        run_ep32(Exl3PfConst<0>{});
+        if (chunk_tok > 32) {
+            run_ep32(Exl3PfConst<1>{});
+        }
+        __syncthreads();
+    }
+#else
+    (void) b; (void) tb; (void) x_f16; (void) src;
+    (void) n_embd; (void) n_ff; (void) act; (void) h_f16_out;
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Kernel 2: Fused Grouped EXL3 Down Projection (FP16 H -> FP32 Dm)
 //   256 threads (8 warps), BM = 64 rows/CTA, exact 32.0 KiB SMEM -> 2-3 CTAs/SM!
+//   Pure cp.async on BOTH fused (16B cp.async.cg) and LoRA unrotated (8B cp.async.ca) paths!
 // ---------------------------------------------------------------------------
 template <bool F16ACC, bool FUSE_DOWN_ROT = false>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -1013,27 +1326,38 @@ exl3_prefill_down_kernel(Exl3PrefillBatch b,
                 __syncthreads();
             }
         } else {
-            auto load_hrot = [&](int kc, int buf) {
+            // Pure cp.async.ca (8B/lane) pipeline for LoRA keep_unrotated_h path:
+            // overlaps h_f16_in DRAM/L2 fetch for kc+1 with kc's 64 MMAs at ZERO extra SMEM!
+            const int sw_col = lane ^ ((warp & 7) << 1);
+            auto issue_h_cpasync = [&](int kc, int buf) {
+                const int k_off = kc << 7;
+                const uint16_t* hbase = h_f16_in + k_off + k0;
+#pragma unroll
+                for (int ri = 0; ri < 8; ++ri) {
+                    const int r = warp + (ri << 3);
+                    if (r < chunk_tok) {
+                        const uint32_t dst_smem = static_cast<uint32_t>(
+                            __cvta_generic_to_shared(&sm.xrot[buf][r][lane]));
+                        const void* src_gmem =
+                            hbase + static_cast<size_t>(row0 + r) * static_cast<size_t>(n_ff);
+                        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n"
+                                     :: "r"(dst_smem), "l"(src_gmem) : "memory");
+                    }
+                }
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+            };
+            auto transform_hrot = [&](int kc, int buf) {
                 const int k_off = kc << 7;
                 const uint16_t* suh_d = reinterpret_cast<const uint16_t*>(blob + hdr->suh_off[2]);
                 const uint2 suh_u2 = __ldg(reinterpret_cast<const uint2*>(suh_d + k_off + k0));
                 const float2 sf01 = exl3_unpack_h2(suh_u2.x);
                 const float2 sf23 = exl3_unpack_h2(suh_u2.y);
-                uint2 h_cur = make_uint2(0u, 0u);
-                if (warp < chunk_tok) {
-                    h_cur = __ldg(reinterpret_cast<const uint2*>(
-                        h_f16_in + static_cast<size_t>(row0 + warp) * static_cast<size_t>(n_ff) + k_off + k0));
-                }
 #pragma unroll 1
                 for (int ri = 0; ri < 8; ++ri) {
                     const int r = warp + (ri << 3);
                     if (r >= chunk_tok) break;
-                    const int r_nxt = r + 8;
-                    uint2 h_nxt = make_uint2(0u, 0u);
-                    if (ri < 7 && r_nxt < chunk_tok) {
-                        h_nxt = __ldg(reinterpret_cast<const uint2*>(
-                            h_f16_in + static_cast<size_t>(row0 + r_nxt) * static_cast<size_t>(n_ff) + k_off + k0));
-                    }
+                    const uint2 h_cur = sm.xrot[buf][r][lane];
+                    __syncwarp();
                     const float2 hf01 = exl3_unpack_h2(h_cur.x);
                     const float2 hf23 = exl3_unpack_h2(h_cur.y);
                     float v0 = hf01.x * sf01.x;
@@ -1041,21 +1365,26 @@ exl3_prefill_down_kernel(Exl3PrefillBatch b,
                     float v2 = hf23.x * sf23.x;
                     float v3 = hf23.y * sf23.y;
                     exl3_pf_warp_fwht_128_contig(v0, v1, v2, v3, lane);
-                    sm.xrot[buf][r][lane ^ ((r & 7) << 1)] =
+                    sm.xrot[buf][r][sw_col] =
                         make_uint2(exl3_pack_h2_rn(v0, v1), exl3_pack_h2_rn(v2, v3));
-                    h_cur = h_nxt;
                 }
             };
 
-            load_hrot(0, 0);
+            issue_h_cpasync(0, 0);
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            transform_hrot(0, 0);
             __syncthreads();
 #pragma unroll 1
             for (int kc = 0; kc < n_kc; ++kc) {
                 const int cur = kc & 1;
+                if (kc + 1 < n_kc) {
+                    issue_h_cpasync(kc + 1, cur ^ 1);
+                }
                 exl3_pf_kchunk_mma_dispatch<F16ACC>(sm.xrot[cur], tp, tile_step, bpw, cb_id, lane, chunk_tok,
                                                     dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3);
                 if (kc + 1 < n_kc) {
-                    load_hrot(kc + 1, cur ^ 1);
+                    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                    transform_hrot(kc + 1, cur ^ 1);
                 }
                 __syncthreads();
             }
@@ -1124,3 +1453,5 @@ exl3_prefill_down_kernel(Exl3PrefillBatch b,
 }
 
 #endif  // !defined(__HIPCC__)
+
+#endif  // !defined(STRATA_HIP_GFX906)

@@ -2169,9 +2169,14 @@ int gdn_tc_tiles() {
         const char* v = std::getenv("STRATA_GDN_TC_TILES4");
         return (v == nullptr || v[0] == '\0') ? -1 : (v[0] != '0' ? 1 : 0);
     }();
+    const int sms = sms_of[dev];
     const bool tiles4 = tiles4_env >= 0 ? (tiles4_env != 0) : (cc_of_dev[dev] == 120 || cc_of_dev[dev] == 89);
-    if (tiles4 && sms_of[dev] >= 2 * hv) return 4;
-    if (sms_of[dev] >= 24) return 2;
+    if (tiles4 && sms >= 2 * hv) return 4;
+    // On 36-SM GPUs (sms <= 44) with HV == 32 (hv <= sms <= 44): NTL=1 runs 32 CTAs in 1 clean wave
+    // with fused output norm (tcl == 1 -> tcnp != nullptr) and 1x Q/K/T/g traffic, avoiding the 64-CTA
+    // 2-wave tail + separate norm kernel. On >44-SM GPUs (e.g. 60-SM RTX 4070 Ti) or when 24 <= sms < hv
+    // (e.g. HV=48 on 36-SM RTX 5060 Ti), NTL=2 (2 CTAs/SM) breaks the wave cliff.
+    if (sms >= 24 && (sms > 44 || sms < hv)) return 2;
     return 1;
 }
 int gdn_tc_8c_mode() {
@@ -2414,6 +2419,81 @@ const char* gdn_chunk_why(bool tc, cudaError_t e, bool any_sms, bool split = fal
 }
 #endif
 #if defined(__HIPCC__)   // the Aurora (gfx11) recurrence kernels: AMD builds only
+// 1-cycle RDNA2/3/4 DPP xor-shuffle (0 ds_bpermute on gfx103x/11xx/12xx; wave shuffle fallback on gfx906).
+template <int O>
+__device__ __forceinline__ float gdn_dpp_xor_f32(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+     defined(__gfx1035__) || defined(__gfx1036__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    int bits = __float_as_int(v);
+    asm volatile("" : "+v"(bits));
+    int out = bits;
+    if constexpr (O == 1) {
+        out = __builtin_amdgcn_mov_dpp(bits, 0x0b1, 0xf, 0xf, true);
+    } else if constexpr (O == 2) {
+        out = __builtin_amdgcn_mov_dpp(bits, 0x04e, 0xf, 0xf, true);
+    } else if constexpr (O == 4) {
+        out = __builtin_amdgcn_mov_dpp(bits, 0x164, 0xf, 0xf, true);
+    } else if constexpr (O == 8) {
+        out = __builtin_amdgcn_mov_dpp(bits, 0x168, 0xf, 0xf, true);
+    } else if constexpr (O == 16) {
+        out = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
+    }
+    asm volatile("" : "+v"(out));
+    return __int_as_float(out);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+// Exact bit-identical 4-group sum ((a0 + a1) + a2) + a3 across g = lane >> 3 in {0, 1, 2, 3}
+// using 3 register-file DPP/permlanex16 ops instead of 4 slow LDS ds_bpermute instructions.
+__device__ __forceinline__ float gdn_quad_sum_exact(float v, int g, int src0) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+     defined(__gfx1035__) || defined(__gfx1036__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    (void) src0;
+    const float vx8 = gdn_dpp_xor_f32<8>(v);
+    const float vx16 = gdn_dpp_xor_f32<16>(v);
+    const float vx24 = gdn_dpp_xor_f32<16>(vx8);
+    const float a0 = (g == 0) ? v : (g == 1) ? vx8 : (g == 2) ? vx16 : vx24;
+    const float a1 = (g == 0) ? vx8 : (g == 1) ? v : (g == 2) ? vx24 : vx16;
+    const float a2 = (g == 0) ? vx16 : (g == 1) ? vx24 : (g == 2) ? v : vx8;
+    const float a3 = (g == 0) ? vx24 : (g == 1) ? vx16 : (g == 2) ? vx8 : v;
+    return ((a0 + a1) + a2) + a3;
+#else
+    (void) g;
+    const float p0 = __shfl_sync(0xffffffffu, v, src0), p1 = __shfl_sync(0xffffffffu, v, src0 + 8),
+                p2 = __shfl_sync(0xffffffffu, v, src0 + 16), p3 = __shfl_sync(0xffffffffu, v, src0 + 24);
+    return p0 + p1 + p2 + p3;
+#endif
+}
+
+// Same exact sum ((a0 + a1) + a2) + a3 when only lane group g == 0 consumes the result (zero selects).
+__device__ __forceinline__ float gdn_quad_sum_g0_exact(float v, int src0) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+     defined(__gfx1035__) || defined(__gfx1036__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    (void) src0;
+    const float vx8 = gdn_dpp_xor_f32<8>(v);
+    const float vx16 = gdn_dpp_xor_f32<16>(v);
+    const float vx24 = gdn_dpp_xor_f32<16>(vx8);
+    return ((v + vx8) + vx16) + vx24;
+#else
+    const float p0 = __shfl_sync(0xffffffffu, v, src0), p1 = __shfl_sync(0xffffffffu, v, src0 + 8),
+                p2 = __shfl_sync(0xffffffffu, v, src0 + 16), p3 = __shfl_sync(0xffffffffu, v, src0 + 24);
+    return p0 + p1 + p2 + p3;
+#endif
+}
 // Aurora (S23): the recurrence with the column-split grid of gdn_rec_cols_pipe_kernel (four 32-column blocks per value
 // head) but FOUR LANES per column, lane g holding the column's state rows 32g .. 32g + 31 in registers - exactly the
 // row group the old kernel's thread (col, rg = g) held - so a token needs no __syncthreads: the four kv / o partials
@@ -2511,9 +2591,7 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ s
             float kv = 0.0f;
 #pragma unroll
             for (int r = 0; r < 32; ++r) kv = fmaf(s[r], k[r], kv);
-            const float p0 = __shfl_sync(0xffffffffu, kv, src0), p1 = __shfl_sync(0xffffffffu, kv, src0 + 8),
-                        p2 = __shfl_sync(0xffffffffu, kv, src0 + 16), p3 = __shfl_sync(0xffffffffu, kv, src0 + 24);
-            const float kv_col = p0 + p1 + p2 + p3;
+            const float kv_col = gdn_quad_sum_exact(kv, g, src0);
             const float cvt = sv[b][tt][cl], cbt = sgb[b][1][tt];
             const float delta = (cvt - g_exp * kv_col) * cbt;
             float o = 0.0f;
@@ -2522,9 +2600,8 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ s
                 s[r] = fmaf(g_exp, s[r], k[r] * delta);
                 o = fmaf(s[r], q[r], o);
             }
-            const float o0 = __shfl_sync(0xffffffffu, o, src0), o1 = __shfl_sync(0xffffffffu, o, src0 + 8),
-                        o2 = __shfl_sync(0xffffffffu, o, src0 + 16), o3 = __shfl_sync(0xffffffffu, o, src0 + 24);
-            if (g == 0) oc_out[(t0 + tt) * HV_T * S + head * S + col] = (o0 + o1 + o2 + o3) * rs_s;
+            const float o_sum = gdn_quad_sum_g0_exact(o, src0);
+            if (g == 0) oc_out[(t0 + tt) * HV_T * S + head * S + col] = o_sum * rs_s;
         }
     }
     {
@@ -2622,9 +2699,7 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict_
             float kv = 0.0f;
 #pragma unroll
             for (int r = 0; r < 32; ++r) kv = fmaf(sin[r], k[r], kv);
-            const float p0 = __shfl_sync(0xffffffffu, kv, src0), p1 = __shfl_sync(0xffffffffu, kv, src0 + 8),
-                        p2 = __shfl_sync(0xffffffffu, kv, src0 + 16), p3 = __shfl_sync(0xffffffffu, kv, src0 + 24);
-            const float kv_col = p0 + p1 + p2 + p3;
+            const float kv_col = gdn_quad_sum_exact(kv, g, src0);
             const float cvt = sv[b][tt][cl], cbt = sgb[b][1][tt];
             const float delta = (cvt - g_exp * kv_col) * cbt;
             float o = 0.0f;
@@ -2633,9 +2708,8 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict_
                 sout[r] = fmaf(g_exp, sin[r], k[r] * delta);
                 o = fmaf(sout[r], q[r], o);
             }
-            const float o0 = __shfl_sync(0xffffffffu, o, src0), o1 = __shfl_sync(0xffffffffu, o, src0 + 8),
-                        o2 = __shfl_sync(0xffffffffu, o, src0 + 16), o3 = __shfl_sync(0xffffffffu, o, src0 + 24);
-            if (g == 0) oc_out[(t0 + tt) * HV_T * S + head * S + col] = (o0 + o1 + o2 + o3) * rs_s;
+            const float o_sum = gdn_quad_sum_g0_exact(o, src0);
+            if (g == 0) oc_out[(t0 + tt) * HV_T * S + head * S + col] = o_sum * rs_s;
         };
         if (nt == HT) {   // the state alternates between two register sets: no copy after the update
             float s2[32];
@@ -2759,11 +2833,8 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
             float kv0 = 0.0f, kv1 = 0.0f;
 #pragma unroll
             for (int r = 0; r < 32; ++r) { kv0 = fmaf(s0[r], k[r], kv0); kv1 = fmaf(s1[r], k[r], kv1); }
-            const float a0 = __shfl_sync(0xffffffffu, kv0, src0), a1 = __shfl_sync(0xffffffffu, kv0, src0 + 8),
-                        a2 = __shfl_sync(0xffffffffu, kv0, src0 + 16), a3 = __shfl_sync(0xffffffffu, kv0, src0 + 24);
-            const float b0 = __shfl_sync(0xffffffffu, kv1, src0), b1 = __shfl_sync(0xffffffffu, kv1, src0 + 8),
-                        b2 = __shfl_sync(0xffffffffu, kv1, src0 + 16), b3 = __shfl_sync(0xffffffffu, kv1, src0 + 24);
-            const float kvc0 = a0 + a1 + a2 + a3, kvc1 = b0 + b1 + b2 + b3;
+            const float kvc0 = gdn_quad_sum_exact(kv0, g, src0);
+            const float kvc1 = gdn_quad_sum_exact(kv1, g, src0);
             const float cbt = sgb[b][1][tt];
             const float d0 = (sv[b][tt][cl0] - g_exp * kvc0) * cbt, d1 = (sv[b][tt][cl1] - g_exp * kvc1) * cbt;
             float o0 = 0.0f, o1 = 0.0f;
@@ -2774,13 +2845,11 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
                 o0 = fmaf(s0[r], q[r], o0);
                 o1 = fmaf(s1[r], q[r], o1);
             }
-            const float x0 = __shfl_sync(0xffffffffu, o0, src0), x1 = __shfl_sync(0xffffffffu, o0, src0 + 8),
-                        x2 = __shfl_sync(0xffffffffu, o0, src0 + 16), x3 = __shfl_sync(0xffffffffu, o0, src0 + 24);
-            const float y0 = __shfl_sync(0xffffffffu, o1, src0), y1 = __shfl_sync(0xffffffffu, o1, src0 + 8),
-                        y2 = __shfl_sync(0xffffffffu, o1, src0 + 16), y3 = __shfl_sync(0xffffffffu, o1, src0 + 24);
+            const float os0 = gdn_quad_sum_g0_exact(o0, src0);
+            const float os1 = gdn_quad_sum_g0_exact(o1, src0);
             if (g == 0) {
-                oc_out[(t0 + tt) * HV_T * S + head * S + col0] = (x0 + x1 + x2 + x3) * rs_s;
-                oc_out[(t0 + tt) * HV_T * S + head * S + col1] = (y0 + y1 + y2 + y3) * rs_s;
+                oc_out[(t0 + tt) * HV_T * S + head * S + col0] = os0 * rs_s;
+                oc_out[(t0 + tt) * HV_T * S + head * S + col1] = os1 * rs_s;
             }
         }
     }
@@ -2809,10 +2878,12 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
         const size_t at = (size_t) row * S + col;
         const float oc = y[at];
         // (warp_sum as the compiler built it: the first xor step adds the partner's rounded square to an unrounded own
-        // one, an fma; spelled out so neither instance's contraction can differ)
-        float sp = __fmaf_rn(oc, oc, __shfl_xor_sync(0xffffffffu, __fmul_rn(oc, oc), 16));
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) sp = __fadd_rn(sp, __shfl_xor_sync(0xffffffffu, sp, o));
+        // one, an fma; spelled out so neither instance's contraction can differ; 1-cycle RDNA DPP preserves exact bits)
+        float sp = __fmaf_rn(oc, oc, gdn_dpp_xor_f32<16>(__fmul_rn(oc, oc)));
+        sp = __fadd_rn(sp, gdn_dpp_xor_f32<8>(sp));
+        sp = __fadd_rn(sp, gdn_dpp_xor_f32<4>(sp));
+        sp = __fadd_rn(sp, gdn_dpp_xor_f32<2>(sp));
+        sp = __fadd_rn(sp, gdn_dpp_xor_f32<1>(sp));
         __syncthreads();                               // the previous row's sums are read
         if ((col & 31) == 0) wsum[col >> 5] = sp;
         __syncthreads();
@@ -3138,13 +3209,345 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
 }
 #include "gdn_wmma12.inc"
 }  // namespace w12_48
-// The opt-in chunked recurrence on gfx11 and gfx12 (STRATA_GDN_CHUNKED=1): false (nothing launched) on another part.
+#if !defined(STRATA_HIP_GFX906)
+// RDNA 2 (gfx103x) chunked WY GDN recurrence accelerated with native __builtin_amdgcn_fdot2 (2x FP32 throughput,
+// exact FP32 state & accumulation, power-of-2 scaled FP16 operands to prevent overflow/underflow).
+// Supports both HV=32 (C=8192) and HV=48 (C=10240) when STRATA_GDN_CHUNKED=1 on gfx103x.
+__device__ __forceinline__ float gdn_rdna2_fdot2_u32(uint32_t a_bits, uint32_t b_bits, float c) {
+    gw_h2 a, b;
+    __builtin_memcpy(&a, &a_bits, sizeof(a));
+    __builtin_memcpy(&b, &b_bits, sizeof(b));
+#if (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+     defined(__gfx1035__) || defined(__gfx1036__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)) && \
+    __has_builtin(__builtin_amdgcn_fdot2)
+    return __builtin_amdgcn_fdot2(a, b, c, false);
+#else
+    return fmaf(static_cast<float>(a[1]), static_cast<float>(b[1]),
+                fmaf(static_cast<float>(a[0]), static_cast<float>(b[0]), c));
+#endif
+}
+
+__device__ __forceinline__ uint32_t gdn_pack_f16x2(float a, float b) {
+    const gw_h2 p = {static_cast<_Float16>(a), static_cast<_Float16>(b)};
+    uint32_t u;
+    __builtin_memcpy(&u, &p, sizeof(u));
+    return u;
+}
+
+__device__ __forceinline__ void gdn_rdna2_pow2_scale(float amax, float& scale, float& inv_scale) {
+    if (amax == 0.0f) {
+        scale = 0.0f;
+        inv_scale = 0.0f;
+    } else if (amax >= 0x1p-120f && amax <= 0x1p120f) {
+        const uint32_t eb = __float_as_uint(amax) & 0x7F800000u;
+        scale = __uint_as_float(eb);
+        inv_scale = __uint_as_float((254u << 23) - eb);
+    } else {
+        scale = 1.0f;
+        inv_scale = 1.0f;
+    }
+}
+
+template <int HV_T, int C_T>
+__global__ void __launch_bounds__(128) gdn_rdna2_prep_kernel(const float* __restrict__ h,
+                                                             const float* __restrict__ gate,
+                                                             const float* __restrict__ beta,
+                                                             _Float16* __restrict__ tp, int64_t T) {
+    constexpr int VPK = HV_T / HK;
+    constexpr int KP2 = S / 2 + 2;  // 66 uint32_t (0 LDS bank conflicts)
+    __shared__ uint32_t sk[GW_CK][KP2];
+    __shared__ uint32_t sq[GW_CK][KP2];
+    __shared__ float skk[GW_CK * GW_CK];
+    __shared__ float sqk[GW_CK * GW_CK];
+    __shared__ float sa[VPK][GW_CK * GW_CK];
+    __shared__ float sg[VPK][GW_CK];
+    __shared__ float sb[VPK][GW_CK];
+
+    const int qh = blockIdx.x, ch = blockIdx.y;
+    const int tid = threadIdx.x, w = tid >> 5, l = tid & 31;
+    const int64_t t0 = (int64_t) ch * GW_CK;
+
+    for (int idx = tid; idx < GW_CK * (S / 4); idx += 128) {
+        const int t = idx >> 5, r4 = idx & 31;
+        const bool ok = t0 + t < T;
+        const float* ht = h + (ok ? t0 + t : 0) * C_T;
+        const float4 k4 = ok ? *reinterpret_cast<const float4*>(ht + HK * S + qh * S + r4 * 4)
+                             : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float4 q4 = ok ? *reinterpret_cast<const float4*>(ht + qh * S + r4 * 4)
+                             : make_float4(0.f, 0.f, 0.f, 0.f);
+        sk[t][2 * r4 + 0] = gdn_pack_f16x2(k4.x, k4.y);
+        sk[t][2 * r4 + 1] = gdn_pack_f16x2(k4.z, k4.w);
+        sq[t][2 * r4 + 0] = gdn_pack_f16x2(q4.x, q4.y);
+        sq[t][2 * r4 + 1] = gdn_pack_f16x2(q4.z, q4.w);
+    }
+    __syncthreads();
+
+    for (int e = tid; e < GW_CK * GW_CK; e += 128) {
+        const int t = e >> 4, i = e & 15;
+        if (i <= t) {
+            float dkk = 0.0f, dqk = 0.0f;
+            const uint32_t* kt = sk[t];
+            const uint32_t* ki = sk[i];
+            const uint32_t* qt = sq[t];
+#pragma unroll 8
+            for (int p = 0; p < S / 2; ++p) {
+                const uint32_t kb = ki[p];
+                dkk = gdn_rdna2_fdot2_u32(kt[p], kb, dkk);
+                dqk = gdn_rdna2_fdot2_u32(qt[p], kb, dqk);
+            }
+            skk[e] = dkk;
+            sqk[e] = dqk;
+        } else {
+            skk[e] = 0.0f;
+            sqk[e] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if (w >= VPK) return;
+    const int vh = qh + w * HK;
+    if (l < GW_CK) {
+        const bool ok = t0 + l < T;
+        float g = ok ? gate[(t0 + l) * HV_T + vh] : 0.0f;
+#pragma unroll
+        for (int o = 1; o < GW_CK; o <<= 1) {
+            const float u = __shfl_up(g, o, GW_CK);
+            if (l >= o) g += u;
+        }
+        sg[w][l] = g;
+        sb[w][l] = ok ? beta[(t0 + l) * HV_T + vh] : 0.0f;
+    }
+    __syncwarp();
+    _Float16* out = tp + ((int64_t) ch * HV_T + vh) * (2 * GW_CK * GW_CK);
+    for (int e = l; e < GW_CK * GW_CK; e += 32) {
+        const int t = e >> 4, i = e & 15;
+        sa[w][e] = (i < t) ? (sb[w][t] * __expf(sg[w][t] - sg[w][i]) * skk[e]) : 0.0f;
+        out[GW_CK * GW_CK + e] = static_cast<_Float16>((i <= t) ? (__expf(sg[w][t] - sg[w][i]) * sqk[e]) : 0.0f);
+    }
+    __syncwarp();
+    if (l < GW_CK) {
+        float tc[GW_CK];
+#pragma unroll
+        for (int t = 0; t < GW_CK; ++t) {
+            float v = (t == l) ? 1.0f : 0.0f;
+#pragma unroll
+            for (int k = 0; k < t; ++k) v = fmaf(-sa[w][t * GW_CK + k], tc[k], v);
+            tc[t] = v;
+            out[t * GW_CK + l] = static_cast<_Float16>(v);
+        }
+    }
+}
+
+template <int HV_T, int C_T>
+__global__ void __launch_bounds__(256, 2) gdn_rdna2_scan_kernel(float* __restrict__ state,
+                                                                const float* __restrict__ h,
+                                                                const float* __restrict__ gate,
+                                                                const float* __restrict__ beta,
+                                                                const float* __restrict__ z,
+                                                                const float* __restrict__ gamma,
+                                                                const _Float16* __restrict__ tp,
+                                                                float eps, uint16_t* __restrict__ y16,
+                                                                int64_t T, int64_t ld16) {
+    constexpr int KP2 = S / 2 + 2;  // 66 uint32_t (0 bank conflicts)
+    __shared__ __align__(16) uint32_t sk[GW_CK][KP2];          //  4,224 B
+    __shared__ __align__(16) uint32_t sq[GW_CK][KP2];          //  4,224 B
+    __shared__ __align__(16) uint32_t skt[S][GW_CK / 2];       //  4,096 B
+    __shared__ __align__(16) _Float16 stp[2 * GW_CK * GW_CK];  //  1,024 B
+    __shared__ __align__(16) float sv[GW_CK * S];              //  8,192 B
+    __shared__ float sn[GW_CK * 8];                            //    512 B
+    __shared__ float sg[GW_CK], sb[GW_CK], sgam[S];            //    640 B -> ~22.4 KiB (2 blocks/CU)
+
+    const int vh = blockIdx.x, qh = vh % HK;
+    const int tid = threadIdx.x, w = tid >> 5, l = tid & 31;
+    const int c = l & 15, hi = l >> 4;
+    const int col = 16 * w + c;
+    const int r_base = hi * 64;
+    const size_t rs = (size_t) HV_T * S;
+
+    float s[64];
+#pragma unroll
+    for (int r = 0; r < 64; ++r) {
+        s[r] = state[(size_t) (r_base + r) * rs + (size_t) vh * S + col];
+    }
+    if (tid < S) sgam[tid] = gamma[tid];
+    const float out_scale = rsqrtf((float) S);
+    const _Float16* st_ = stp;
+    const _Float16* sp_ = stp + GW_CK * GW_CK;
+
+    for (int64_t t0 = 0; t0 < T; t0 += GW_CK) {
+        const int ch = (int) (t0 / GW_CK);
+        {
+            const int st = tid >> 4;
+            const int sr = (tid & 15) * 8;
+            const bool ok = t0 + st < T;
+            const float* ht = h + (ok ? t0 + st : 0) * C_T;
+            const float4 k0 = ok ? *reinterpret_cast<const float4*>(ht + HK * S + qh * S + sr)
+                                 : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 k1 = ok ? *reinterpret_cast<const float4*>(ht + HK * S + qh * S + sr + 4)
+                                 : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 q0 = ok ? *reinterpret_cast<const float4*>(ht + qh * S + sr)
+                                 : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 q1 = ok ? *reinterpret_cast<const float4*>(ht + qh * S + sr + 4)
+                                 : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 v0 = ok ? *reinterpret_cast<const float4*>(ht + 2 * HK * S + vh * S + sr)
+                                 : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 v1 = ok ? *reinterpret_cast<const float4*>(ht + 2 * HK * S + vh * S + sr + 4)
+                                 : make_float4(0.f, 0.f, 0.f, 0.f);
+            const int p0 = sr >> 1;
+            sk[st][p0 + 0] = gdn_pack_f16x2(k0.x, k0.y);
+            sk[st][p0 + 1] = gdn_pack_f16x2(k0.z, k0.w);
+            sk[st][p0 + 2] = gdn_pack_f16x2(k1.x, k1.y);
+            sk[st][p0 + 3] = gdn_pack_f16x2(k1.z, k1.w);
+            sq[st][p0 + 0] = gdn_pack_f16x2(q0.x, q0.y);
+            sq[st][p0 + 1] = gdn_pack_f16x2(q0.z, q0.w);
+            sq[st][p0 + 2] = gdn_pack_f16x2(q1.x, q1.y);
+            sq[st][p0 + 3] = gdn_pack_f16x2(q1.z, q1.w);
+            *reinterpret_cast<float4*>(&sv[st * S + sr]) = v0;
+            *reinterpret_cast<float4*>(&sv[st * S + sr + 4]) = v1;
+            reinterpret_cast<uint32_t*>(stp)[tid] =
+                reinterpret_cast<const uint32_t*>(tp + ((int64_t) ch * HV_T + vh) * (2 * GW_CK * GW_CK))[tid];
+            if (tid < GW_CK) {
+                const bool gok = t0 + tid < T;
+                float g = gok ? gate[(t0 + tid) * HV_T + vh] : 0.0f;
+#pragma unroll
+                for (int o = 1; o < GW_CK; o <<= 1) {
+                    const float u = __shfl_up(g, o, GW_CK);
+                    if (tid >= o) g += u;
+                }
+                sg[tid] = g;
+                sb[tid] = gok ? beta[(t0 + tid) * HV_T + vh] : 0.0f;
+            }
+        }
+        __syncthreads();
+        for (int idx = tid; idx < S * (GW_CK / 2); idx += 256) {
+            const int r = idx >> 3, tp2 = idx & 7;
+            const int r2 = r >> 1, rhi = r & 1;
+            const uint32_t w0 = sk[2 * tp2 + 0][r2];
+            const uint32_t w1 = sk[2 * tp2 + 1][r2];
+            const uint16_t h0 = static_cast<uint16_t>(rhi ? (w0 >> 16) : (w0 & 0xFFFFu));
+            const uint16_t h1 = static_cast<uint16_t>(rhi ? (w1 >> 16) : (w1 & 0xFFFFu));
+            skt[r][tp2] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+        }
+        __syncthreads();
+
+        float smax = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 64; ++r) smax = fmaxf(smax, fabsf(s[r]));
+        smax = fmaxf(smax, gdn_dpp_xor_f32<16>(smax));
+        float scale_s, inv_scale_s;
+        gdn_rdna2_pow2_scale(smax, scale_s, inv_scale_s);
+        uint32_t sp[32];
+#pragma unroll
+        for (int p = 0; p < 32; ++p) {
+            sp[p] = gdn_pack_f16x2(s[2 * p] * inv_scale_s, s[2 * p + 1] * inv_scale_s);
+        }
+        const int p_off = hi * 32;
+        float x[GW_CK], qs[GW_CK];
+#pragma unroll
+        for (int t = 0; t < GW_CK; ++t) {
+            float dx = 0.0f, dq = 0.0f;
+            const uint32_t* kt = &sk[t][p_off];
+            const uint32_t* qt = &sq[t][p_off];
+#pragma unroll 8
+            for (int p = 0; p < 32; ++p) {
+                dx = gdn_rdna2_fdot2_u32(kt[p], sp[p], dx);
+                dq = gdn_rdna2_fdot2_u32(qt[p], sp[p], dq);
+            }
+            x[t] = (dx + gdn_dpp_xor_f32<16>(dx)) * scale_s;
+            qs[t] = (dq + gdn_dpp_xor_f32<16>(dq)) * scale_s;
+        }
+
+        float yv[GW_CK], dv[GW_CK], ov[GW_CK];
+#pragma unroll
+        for (int t = 0; t < GW_CK; ++t) {
+            yv[t] = sb[t] * (sv[t * S + col] - __expf(sg[t]) * x[t]);
+        }
+#pragma unroll
+        for (int t = 0; t < GW_CK; ++t) {
+            float d = 0.0f;
+#pragma unroll
+            for (int i = 0; i <= t; ++i) d = fmaf(static_cast<float>(st_[t * GW_CK + i]), yv[i], d);
+            dv[t] = d;
+        }
+        const float gl = sg[GW_CK - 1];
+        float ddv[GW_CK];
+        float dmax = 0.0f;
+#pragma unroll
+        for (int t = 0; t < GW_CK; ++t) {
+            float o = __expf(sg[t]) * qs[t];
+#pragma unroll
+            for (int i = 0; i <= t; ++i) o = fmaf(static_cast<float>(sp_[t * GW_CK + i]), dv[i], o);
+            ov[t] = o * out_scale;
+            const float dd = __expf(gl - sg[t]) * dv[t];
+            ddv[t] = dd;
+            dmax = fmaxf(dmax, fabsf(dd));
+        }
+
+#pragma unroll
+        for (int t = 0; t < GW_CK; ++t) {
+            float p = ov[t] * ov[t];
+            p += gdn_dpp_xor_f32<8>(p);
+            p += gdn_dpp_xor_f32<4>(p);
+            p += gdn_dpp_xor_f32<2>(p);
+            p += gdn_dpp_xor_f32<1>(p);
+            if (c == 0 && hi == 0) sn[t * 8 + w] = p;
+        }
+
+        float scale_d, inv_scale_d;
+        gdn_rdna2_pow2_scale(dmax, scale_d, inv_scale_d);
+        uint32_t ddp[GW_CK / 2];
+#pragma unroll
+        for (int p = 0; p < GW_CK / 2; ++p) {
+            ddp[p] = gdn_pack_f16x2(ddv[2 * p] * inv_scale_d, ddv[2 * p + 1] * inv_scale_d);
+        }
+        const float eg = __expf(gl);
+#pragma unroll 4
+        for (int r = 0; r < 64; ++r) {
+            float upd = 0.0f;
+            const uint32_t* kr = skt[r_base + r];
+#pragma unroll
+            for (int p = 0; p < GW_CK / 2; ++p) {
+                upd = gdn_rdna2_fdot2_u32(kr[p], ddp[p], upd);
+            }
+            s[r] = fmaf(eg, s[r], upd * scale_d);
+        }
+        __syncthreads();
+
+        if (hi == 0) {
+            const float g_col = sgam[col];
+#pragma unroll
+            for (int t = 0; t < GW_CK; ++t) {
+                if (t0 + t < T) {
+                    const float4 n0 = *reinterpret_cast<const float4*>(&sn[t * 8]);
+                    const float4 n1 = *reinterpret_cast<const float4*>(&sn[t * 8 + 4]);
+                    const float ss = n0.x + n0.y + n0.z + n0.w + n1.x + n1.y + n1.z + n1.w;
+                    const float norm_o = ov[t] * rsqrtf(ss * (1.0f / S) + eps) * g_col;
+                    const float zv = z[(t0 + t) * HV_T * S + vh * S + col];
+                    y16[(t0 + t) * ld16 + vh * S + col] = hf(norm_o * sigm(zv));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < 64; ++r) {
+        state[(size_t) (r_base + r) * rs + (size_t) vh * S + col] = s[r];
+    }
+}
+#endif  // !defined(STRATA_HIP_GFX906)
+
+// The opt-in chunked recurrence on gfx11, gfx12, and gfx103x (STRATA_GDN_CHUNKED=1): false (nothing launched) on another part.
 bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* beta, const float* z, const float* gamma,
                   float eps, float* y, uint16_t* y16, int64_t T, cudaStream_t s, int64_t ld16) {
-    if (g_geom.ssm_v_heads != 48 || g_geom.ssm_conv_ch != 10240) return false;
+    const bool is48 = (g_geom.ssm_v_heads == 48 && g_geom.ssm_conv_ch == 10240);
+    const bool is32 = (g_geom.ssm_v_heads == 32 && g_geom.ssm_conv_ch == 8192);
+    if (!is48 && !is32) return false;
     if (T < kGdnWmmaMin || ld16 % 8 != 0) return false;   // the rows are stored 16 bytes at a time
     static thread_local int last_device = -1;
-    static thread_local bool gfx11 = false, gfx12 = false;
+    static thread_local bool gfx11 = false, gfx12 = false, gfx103 = false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     if (dev != last_device) {
@@ -3152,12 +3555,25 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
         gfx11 = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
         gfx12 = strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
+        gfx103 = strata::kernels::gfx_arch_is_gfx103(p.gcnArchName);
         last_device = dev;
     }
-    if (!gfx11 && !gfx12) return false;
-    if (gfx12 && T < kGdnW12MinT) return false;
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
     _Float16* tp = reinterpret_cast<_Float16*>(y);
+#if !defined(STRATA_HIP_GFX906)
+    if (gfx103) {
+        if (is32) {
+            gdn_rdna2_prep_kernel<32, 8192><<<dim3(HK, (unsigned) nch), 128, 0, s>>>(h, gate, beta, tp, T);
+            gdn_rdna2_scan_kernel<32, 8192><<<32, 256, 0, s>>>(state, h, gate, beta, z, gamma, tp, eps, y16, T, ld16);
+        } else {
+            gdn_rdna2_prep_kernel<48, 10240><<<dim3(HK, (unsigned) nch), 128, 0, s>>>(h, gate, beta, tp, T);
+            gdn_rdna2_scan_kernel<48, 10240><<<48, 256, 0, s>>>(state, h, gate, beta, z, gamma, tp, eps, y16, T, ld16);
+        }
+        return true;
+    }
+#endif
+    if (!is48 || (!gfx11 && !gfx12)) return false;
+    if (gfx12 && T < kGdnW12MinT) return false;
     if (gfx12) {
         w12_48::gdn_w12_prep_kernel<false><<<dim3(HK, (unsigned) nch), 32 * w12_48::GW_VPK, 0, s>>>(h, nullptr, gate, beta, tp, T);
         static const bool lb = [] { const char* v = std::getenv("STRATA_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
@@ -5292,7 +5708,7 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
 #if defined(__HIPCC__)
     if (variant == 0 || variant == 1) {
         static const bool chunked = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) != 0; }();
-        if (!state_bf16 && chunked && !serial && gdn_rec_wmma(state, h, gate, beta, z, gamma, eps, y, y16, T, (cudaStream_t) stream, ld16)) {
+        if (with_out && !state_bf16 && chunked && !serial && gdn_rec_wmma(state, h, gate, beta, z, gamma, eps, y, y16, T, (cudaStream_t) stream, ld16)) {
             check("gdn_recurrence (chunked, WMMA)");
             return;
         }

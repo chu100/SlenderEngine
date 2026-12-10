@@ -31,8 +31,8 @@ constexpr int kBM = 64;     // routed rows per tile (matches fused::kTileRows)
 constexpr int kBNW = 128;   // weight rows per workgroup (GU: 64 gate + 64 up = 64 features; Down: 128 outputs)
 constexpr int kBK = 64;     // K elements per double-buffered LDS stage (two 32-value sub-blocks)
 constexpr int kAB = 80;     // activation bytes per 64 values: 64 int8 codes + float4(d0, d1, s0, s1)
-constexpr int kStrideA = 66;   // 64 + 2 padding -> 0 LDS bank conflicts on both writes and reads
-constexpr int kStrideW = 130;  // 128 + 2 padding -> 0 LDS bank conflicts on both writes and reads
+constexpr int kStrideA = 68;   // 64 + 4 padding -> 16B-aligned, 0 LDS bank conflicts on int4 ds_read_b128
+constexpr int kStrideW = 132;  // 128 + 4 padding -> 16B-aligned, 0 LDS bank conflicts on int4 ds_read_b128
 
 // Compile-time target detection for RDNA3/3.5/4 WMMA vs RDNA2 sdot4.
 #if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
@@ -100,18 +100,21 @@ __device__ __forceinline__ int dpp_xor_i32(int bits) {
      defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
      defined(__gfx1200__) || defined(__gfx1201__))
+    int out = bits;
+    asm volatile("" : "+v"(bits));
     if constexpr (O == 1) {
-        return __builtin_amdgcn_mov_dpp(bits, 0x0b1, 0xf, 0xf, true);
+        out = __builtin_amdgcn_mov_dpp(bits, 0x0b1, 0xf, 0xf, true);  // quad_perm:[1,0,3,2]
     } else if constexpr (O == 2) {
-        return __builtin_amdgcn_mov_dpp(bits, 0x04e, 0xf, 0xf, true);
+        out = __builtin_amdgcn_mov_dpp(bits, 0x04e, 0xf, 0xf, true);  // quad_perm:[2,3,0,1]
     } else if constexpr (O == 4) {
-        return __builtin_amdgcn_mov_dpp(bits, 0x164, 0xf, 0xf, true);
+        out = __builtin_amdgcn_mov_dpp(bits, 0x164, 0xf, 0xf, true);  // row_xmask:4
     } else if constexpr (O == 8) {
-        return __builtin_amdgcn_mov_dpp(bits, 0x168, 0xf, 0xf, true);
+        out = __builtin_amdgcn_mov_dpp(bits, 0x168, 0xf, 0xf, true);  // row_xmask:8
     } else if constexpr (O == 16) {
-        return __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
+        out = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
     }
-    return bits;
+    asm volatile("" : "+v"(out));
+    return out;
 #else
     return __shfl_xor(bits, O, 32);
 #endif
@@ -218,6 +221,17 @@ __device__ __forceinline__ void decode_subblock_32(const uint8_t* __restrict__ r
         const uint32_t sc16 = ld16(bp + 192 + 8 * n + 2 * r);
         s0 = d * static_cast<float>(static_cast<int8_t>(sc16 & 0xFFu));
         s1 = d * static_cast<float>(static_cast<int8_t>((sc16 >> 8) & 0xFFu));
+    } else if constexpr (TY == 20) {
+        // IQ4_NL (18 B): 32 values = [fp16 d (2 B), uint8 qs[16] (16 B)]
+        const uint8_t* bp = row_ptr + static_cast<size_t>(sb) * 18u;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int2 v = hip_iq4nl_table16(ld32a(bp + 2 + 4 * k));
+            q[k] = static_cast<uint32_t>(v.x);
+            q[4 + k] = static_cast<uint32_t>(v.y);
+        }
+        s0 = half_at(ld16(bp));
+        s1 = 0.0f;
     } else if constexpr (TY == 23) {
         // IQ4_XS (136 B): 256 values = 8 sub-blocks of 32, 6-bit signed scale (ls - 32)
         const int ib = sb & 7;
@@ -236,17 +250,17 @@ __device__ __forceinline__ void decode_subblock_32(const uint8_t* __restrict__ r
     }
 }
 
-struct StageSmem {
-    int sA[16][kStrideA];   // 4,224 B
-    int sW[16][kStrideW];   // 8,320 B
+struct alignas(16) StageSmem {
+    int sA[16][kStrideA];   // 4,352 B (16B-aligned rows, 0-conflict int4 ds_read_b128)
+    int sW[16][kStrideW];   // 8,448 B (16B-aligned rows, 0-conflict int4 ds_read_b128)
     float sAd[2][kBM];      //   512 B
     float sAs[2][kBM];      //   512 B
     float sWd[4][kBNW];     // 2,048 B  (Q4_K/Q5_K: [0]=s0,[1]=m0,[2]=s1,[3]=m1; Q6_K: [0..3]=q0..q3; others: [0]=s0,[2]=s1)
-};                          // Total per stage: 15,616 B (2 stages = 31,232 B <= 32 KiB!)
+};                          // Total per stage: 15,872 B (2 stages = 31,744 B <= 32 KiB -> 2 workgroups/CU!)
 
-union TileSmem {
-    StageSmem st[2];        // 31,232 B
-    float sH[kBM][65];      // 16,640 B (reused for GU SwiGLU -> int8 epilogue)
+union alignas(16) TileSmem {
+    StageSmem st[2];        // 31,744 B
+    float sH[kBM][68];      // 17,408 B (16B-aligned rows for float4 ds_write_b128 SwiGLU epilogue)
 };
 
 static_assert(sizeof(TileSmem) <= 32000u, "Double-buffered TileSmem must fit 2 workgroups per 64 KiB RDNA LDS");
@@ -566,35 +580,19 @@ hip_moe_prefill_kq_kernel(const Batch b, const NativeGeom g, const Tables tb, co
         }
 
 #else
-        // ---- RDNA 2 (gfx103x) Register-Tiled Wave32 Micro-Kernel (sdot4) ----
+        // ---- RDNA 2 (gfx103x) Register-Tiled Wave32 Micro-Kernel (sdot4 + 0-conflict int4 ds_read_b128) ----
         // 8 warps = 4 along M (16 rows/warp) x 2 along N (64 weight cols/warp).
-        // Each wave32 lane = 4 M-rows x 8 weight cols = 32 FP32 accumulators (GU: 4 gate + 4 up of same 4 features).
-        // Stride-1 across ln=0..7 gives 0 LDS bank conflicts and coalesced Down global writes.
+        // Each wave32 lane owns 4 contiguous M-rows (m_base..+3) x 8 weight cols (two contiguous 4-wide chunks:
+        // w_base0..+3, w_base1..+3), replacing 12 scalar ds_read_b32 per kw with 3 zero-conflict int4 ds_read_b128
+        // prefetched 1 kw ahead, plus float4 ds_write_b128 / global stores in the epilogue.
         const int wm = warp >> 1;
         const int wn = warp & 1;
         const int lm = lane >> 3;
         const int ln = lane & 7;
 
-        const int m0 = wm * 16 + lm + 0;
-        const int m1 = wm * 16 + lm + 4;
-        const int m2 = wm * 16 + lm + 8;
-        const int m3 = wm * 16 + lm + 12;
-
-        int w_idx[8];
-        if constexpr (GU) {
-            const int f_base = wn * 32 + ln;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                w_idx[j] = f_base + j * 8;            // gate rows [0..63]
-                w_idx[4 + j] = 64 + f_base + j * 8;   // up rows   [64..127]
-            }
-        } else {
-            const int c_base = wn * 64 + ln;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                w_idx[j] = c_base + j * 8;
-            }
-        }
+        const int m_base = wm * 16 + lm * 4;
+        const int w_base0 = GU ? (wn * 32 + ln * 4) : (wn * 64 + ln * 4);
+        const int w_base1 = GU ? (64 + w_base0) : (w_base0 + 32);
 
         float acc[4][8];
 #pragma unroll
@@ -621,38 +619,50 @@ hip_moe_prefill_kq_kernel(const Batch b, const NativeGeom g, const Tables tb, co
                         for (int j = 0; j < 8; ++j) dot[im][j] = 0;
 
                     const int k_base = q * 4;
-#pragma nounroll
+                    int4 av_cur = *reinterpret_cast<const int4*>(&st.sA[k_base][m_base]);
+                    int4 wv0_cur = *reinterpret_cast<const int4*>(&st.sW[k_base][w_base0]);
+                    int4 wv1_cur = *reinterpret_cast<const int4*>(&st.sW[k_base][w_base1]);
+#pragma unroll 2
                     for (int kw = 0; kw < 4; ++kw) {
-                        const int a0 = st.sA[k_base + kw][m0];
-                        const int a1 = st.sA[k_base + kw][m1];
-                        const int a2 = st.sA[k_base + kw][m2];
-                        const int a3 = st.sA[k_base + kw][m3];
+                        int4 av_nxt, wv0_nxt, wv1_nxt;
+                        if (kw + 1 < 4) {
+                            av_nxt = *reinterpret_cast<const int4*>(&st.sA[k_base + kw + 1][m_base]);
+                            wv0_nxt = *reinterpret_cast<const int4*>(&st.sW[k_base + kw + 1][w_base0]);
+                            wv1_nxt = *reinterpret_cast<const int4*>(&st.sW[k_base + kw + 1][w_base1]);
+                        }
+                        const int av[4] = {av_cur.x, av_cur.y, av_cur.z, av_cur.w};
+                        const int wv[8] = {wv0_cur.x, wv0_cur.y, wv0_cur.z, wv0_cur.w,
+                                           wv1_cur.x, wv1_cur.y, wv1_cur.z, wv1_cur.w};
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
-                            const int wj = st.sW[k_base + kw][w_idx[j]];
-                            dot[0][j] = hip_dp4a(wj, a0, dot[0][j]);
-                            dot[1][j] = hip_dp4a(wj, a1, dot[1][j]);
-                            dot[2][j] = hip_dp4a(wj, a2, dot[2][j]);
-                            dot[3][j] = hip_dp4a(wj, a3, dot[3][j]);
+                            dot[0][j] = hip_dp4a(wv[j], av[0], dot[0][j]);
+                            dot[1][j] = hip_dp4a(wv[j], av[1], dot[1][j]);
+                            dot[2][j] = hip_dp4a(wv[j], av[2], dot[2][j]);
+                            dot[3][j] = hip_dp4a(wv[j], av[3], dot[3][j]);
+                        }
+                        if (kw + 1 < 4) {
+                            av_cur = av_nxt;
+                            wv0_cur = wv0_nxt;
+                            wv1_cur = wv1_nxt;
                         }
                     }
 
                     const int h = q >> 1;
-                    const float da0 = st.sAd[h][m0];
-                    const float da1 = st.sAd[h][m1];
-                    const float da2 = st.sAd[h][m2];
-                    const float da3 = st.sAd[h][m3];
+                    const float4 dav = *reinterpret_cast<const float4*>(&st.sAd[h][m_base]);
+                    const float4 dw0 = *reinterpret_cast<const float4*>(&st.sWd[q][w_base0]);
+                    const float4 dw1 = *reinterpret_cast<const float4*>(&st.sWd[q][w_base1]);
+                    const float da[4] = {dav.x, dav.y, dav.z, dav.w};
+                    const float dw[8] = {dw0.x, dw0.y, dw0.z, dw0.w, dw1.x, dw1.y, dw1.z, dw1.w};
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        const float dw = st.sWd[q][w_idx[j]];
-                        acc[0][j] = fmaf(da0 * dw, static_cast<float>(dot[0][j]), acc[0][j]);
-                        acc[1][j] = fmaf(da1 * dw, static_cast<float>(dot[1][j]), acc[1][j]);
-                        acc[2][j] = fmaf(da2 * dw, static_cast<float>(dot[2][j]), acc[2][j]);
-                        acc[3][j] = fmaf(da3 * dw, static_cast<float>(dot[3][j]), acc[3][j]);
+                        acc[0][j] = fmaf(da[0] * dw[j], static_cast<float>(dot[0][j]), acc[0][j]);
+                        acc[1][j] = fmaf(da[1] * dw[j], static_cast<float>(dot[1][j]), acc[1][j]);
+                        acc[2][j] = fmaf(da[2] * dw[j], static_cast<float>(dot[2][j]), acc[2][j]);
+                        acc[3][j] = fmaf(da[3] * dw[j], static_cast<float>(dot[3][j]), acc[3][j]);
                     }
                 }
             } else {
-                // Q8_0, Q4_K, Q5_K, IQ4_XS: 2 halves x 8 k_words = 32 elements per scale.
+                // Q8_0, Q4_K, Q5_K, IQ4_NL, IQ4_XS: 2 halves x 8 k_words = 32 elements per scale.
 #pragma nounroll
                 for (int h = 0; h < 2; ++h) {
                     int dot[4][8];
@@ -662,48 +672,59 @@ hip_moe_prefill_kq_kernel(const Batch b, const NativeGeom g, const Tables tb, co
                         for (int j = 0; j < 8; ++j) dot[im][j] = 0;
 
                     const int k_base = h * 8;
-#pragma nounroll
+                    int4 av_cur = *reinterpret_cast<const int4*>(&st.sA[k_base][m_base]);
+                    int4 wv0_cur = *reinterpret_cast<const int4*>(&st.sW[k_base][w_base0]);
+                    int4 wv1_cur = *reinterpret_cast<const int4*>(&st.sW[k_base][w_base1]);
+#pragma unroll 2
                     for (int kw = 0; kw < 8; ++kw) {
-                        const int a0 = st.sA[k_base + kw][m0];
-                        const int a1 = st.sA[k_base + kw][m1];
-                        const int a2 = st.sA[k_base + kw][m2];
-                        const int a3 = st.sA[k_base + kw][m3];
+                        int4 av_nxt, wv0_nxt, wv1_nxt;
+                        if (kw + 1 < 8) {
+                            av_nxt = *reinterpret_cast<const int4*>(&st.sA[k_base + kw + 1][m_base]);
+                            wv0_nxt = *reinterpret_cast<const int4*>(&st.sW[k_base + kw + 1][w_base0]);
+                            wv1_nxt = *reinterpret_cast<const int4*>(&st.sW[k_base + kw + 1][w_base1]);
+                        }
+                        const int av[4] = {av_cur.x, av_cur.y, av_cur.z, av_cur.w};
+                        const int wv[8] = {wv0_cur.x, wv0_cur.y, wv0_cur.z, wv0_cur.w,
+                                           wv1_cur.x, wv1_cur.y, wv1_cur.z, wv1_cur.w};
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
-                            const int wj = st.sW[k_base + kw][w_idx[j]];
-                            dot[0][j] = hip_dp4a(wj, a0, dot[0][j]);
-                            dot[1][j] = hip_dp4a(wj, a1, dot[1][j]);
-                            dot[2][j] = hip_dp4a(wj, a2, dot[2][j]);
-                            dot[3][j] = hip_dp4a(wj, a3, dot[3][j]);
+                            dot[0][j] = hip_dp4a(wv[j], av[0], dot[0][j]);
+                            dot[1][j] = hip_dp4a(wv[j], av[1], dot[1][j]);
+                            dot[2][j] = hip_dp4a(wv[j], av[2], dot[2][j]);
+                            dot[3][j] = hip_dp4a(wv[j], av[3], dot[3][j]);
+                        }
+                        if (kw + 1 < 8) {
+                            av_cur = av_nxt;
+                            wv0_cur = wv0_nxt;
+                            wv1_cur = wv1_nxt;
                         }
                     }
 
-                    const float da0 = st.sAd[h][m0];
-                    const float da1 = st.sAd[h][m1];
-                    const float da2 = st.sAd[h][m2];
-                    const float da3 = st.sAd[h][m3];
+                    const float4 dav = *reinterpret_cast<const float4*>(&st.sAd[h][m_base]);
+                    const float4 dw0 = *reinterpret_cast<const float4*>(&st.sWd[h * 2 + 0][w_base0]);
+                    const float4 dw1 = *reinterpret_cast<const float4*>(&st.sWd[h * 2 + 0][w_base1]);
+                    const float da[4] = {dav.x, dav.y, dav.z, dav.w};
+                    const float dw[8] = {dw0.x, dw0.y, dw0.z, dw0.w, dw1.x, dw1.y, dw1.z, dw1.w};
                     if constexpr (kHasMin) {
-                        const float sa0 = st.sAs[h][m0];
-                        const float sa1 = st.sAs[h][m1];
-                        const float sa2 = st.sAs[h][m2];
-                        const float sa3 = st.sAs[h][m3];
+                        const float4 sav = *reinterpret_cast<const float4*>(&st.sAs[h][m_base]);
+                        const float4 mw0 = *reinterpret_cast<const float4*>(&st.sWd[h * 2 + 1][w_base0]);
+                        const float4 mw1 = *reinterpret_cast<const float4*>(&st.sWd[h * 2 + 1][w_base1]);
+                        const float sa[4] = {sav.x, sav.y, sav.z, sav.w};
+                        const float mw[8] = {mw0.x, mw0.y, mw0.z, mw0.w, mw1.x, mw1.y, mw1.z, mw1.w};
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
-                            const float dw = st.sWd[h * 2 + 0][w_idx[j]];
-                            const float mw = st.sWd[h * 2 + 1][w_idx[j]];
-                            acc[0][j] = fmaf(da0, fmaf(dw, static_cast<float>(dot[0][j]), mw * sa0), acc[0][j]);
-                            acc[1][j] = fmaf(da1, fmaf(dw, static_cast<float>(dot[1][j]), mw * sa1), acc[1][j]);
-                            acc[2][j] = fmaf(da2, fmaf(dw, static_cast<float>(dot[2][j]), mw * sa2), acc[2][j]);
-                            acc[3][j] = fmaf(da3, fmaf(dw, static_cast<float>(dot[3][j]), mw * sa3), acc[3][j]);
+                            acc[0][j] = fmaf(da[0], fmaf(dw[j], static_cast<float>(dot[0][j]), mw[j] * sa[0]), acc[0][j]);
+                            acc[1][j] = fmaf(da[1], fmaf(dw[j], static_cast<float>(dot[1][j]), mw[j] * sa[1]), acc[1][j]);
+                            acc[2][j] = fmaf(da[2], fmaf(dw[j], static_cast<float>(dot[2][j]), mw[j] * sa[2]), acc[2][j]);
+                            acc[3][j] = fmaf(da[3], fmaf(dw[j], static_cast<float>(dot[3][j]), mw[j] * sa[3]), acc[3][j]);
                         }
                     } else {
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
-                            const float dw = st.sWd[h * 2 + 0][w_idx[j]];
-                            acc[0][j] = fmaf(da0 * dw, static_cast<float>(dot[0][j]), acc[0][j]);
-                            acc[1][j] = fmaf(da1 * dw, static_cast<float>(dot[1][j]), acc[1][j]);
-                            acc[2][j] = fmaf(da2 * dw, static_cast<float>(dot[2][j]), acc[2][j]);
-                            acc[3][j] = fmaf(da3 * dw, static_cast<float>(dot[3][j]), acc[3][j]);
+                            acc[0][j] = fmaf(da[0] * dw[j], static_cast<float>(dot[0][j]), acc[0][j]);
+                            acc[1][j] = fmaf(da[1] * dw[j], static_cast<float>(dot[1][j]), acc[1][j]);
+                            acc[2][j] = fmaf(da[2] * dw[j], static_cast<float>(dot[2][j]), acc[2][j]);
+                            acc[3][j] = fmaf(da[3] * dw[j], static_cast<float>(dot[3][j]), acc[3][j]);
                         }
                     }
                 }
@@ -712,19 +733,20 @@ hip_moe_prefill_kq_kernel(const Batch b, const NativeGeom g, const Tables tb, co
         }
 
         if constexpr (GU) {
-            // Fused SwiGLU in registers -> stage into reused LDS -> 1-cycle DPP int8 quantization directly to ha.
+            // Fused SwiGLU in registers -> float4 ds_write_b128 into reused LDS -> 1-cycle DPP int8 quant to ha.
             __syncthreads();
-            const int ms[4] = {m0, m1, m2, m3};
 #pragma unroll
             for (int im = 0; im < 4; ++im) {
-                const int m = ms[im];
+                const int m = m_base + im;
+                float hv[4];
 #pragma unroll
                 for (int jf = 0; jf < 4; ++jf) {
                     const float gv = acc[im][jf];
                     const float uv = acc[im][4 + jf];
-                    const float hv = (gv / (1.0f + __expf(-gv))) * uv;
-                    smem.sH[m][w_idx[jf]] = isfinite(hv) ? hv : 0.0f;
+                    const float hval = (gv / (1.0f + __expf(-gv))) * uv;
+                    hv[jf] = isfinite(hval) ? hval : 0.0f;
                 }
+                *reinterpret_cast<float4*>(&smem.sH[m][w_base0]) = make_float4(hv[0], hv[1], hv[2], hv[3]);
             }
             __syncthreads();
 
@@ -758,17 +780,24 @@ hip_moe_prefill_kq_kernel(const Batch b, const NativeGeom g, const Tables tb, co
                 }
             }
         } else {
-            // Down projection: coalesced FP32 stores straight from registers to dm.
-            const int ms[4] = {m0, m1, m2, m3};
+            // Down projection: coalesced float4 global stores straight from registers to dm.
             const int c_off = fb * 128;
 #pragma unroll
             for (int im = 0; im < 4; ++im) {
-                const int m = ms[im];
+                const int m = m_base + im;
                 if (m < row_cnt) {
                     float* out_row = dm + static_cast<size_t>(row0 + m) * static_cast<size_t>(g.n_embd) + c_off;
+                    if ((reinterpret_cast<uintptr_t>(out_row) & 15u) == 0u) {
+                        *reinterpret_cast<float4*>(out_row + w_base0) =
+                            make_float4(acc[im][0], acc[im][1], acc[im][2], acc[im][3]);
+                        *reinterpret_cast<float4*>(out_row + w_base1) =
+                            make_float4(acc[im][4], acc[im][5], acc[im][6], acc[im][7]);
+                    } else {
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        out_row[w_idx[j]] = acc[im][j];
+                        for (int j = 0; j < 4; ++j) {
+                            out_row[w_base0 + j] = acc[im][j];
+                            out_row[w_base1 + j] = acc[im][4 + j];
+                        }
                     }
                 }
             }
@@ -815,11 +844,15 @@ const DevCap& current_dev_cap() noexcept {
 }
 
 bool kq_prefill_type_ok(int ty) noexcept {
-    return ty == 8 || ty == 12 || ty == 13 || ty == 14 || ty == 23;
+    return ty == 8 || ty == 12 || ty == 13 || ty == 14 || ty == 20 || ty == 23;
+}
+
+bool kq_prefill_type_blk256(int ty) noexcept {
+    return ty == 12 || ty == 13 || ty == 14 || ty == 23;
 }
 
 bool kq_prefill_geom_ok(int n_embd, int n_ff) noexcept {
-    return n_embd == 2048 && n_ff == 512;
+    return n_embd > 0 && (n_embd % 128) == 0 && n_ff > 0 && (n_ff % 64) == 0;
 }
 
 int g_hip_prefill_moe_override = -1;
@@ -842,6 +875,10 @@ bool launch_by_type(int ty, unsigned grid, hipStream_t s, const Batch& b, const 
             return true;
         case 14:
             hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_prefill_kq_kernel<14, GU>), dim3(grid), dim3(kThreads), 0, s,
+                               b, g, tb, act, src, ha, dm);
+            return true;
+        case 20:
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_prefill_kq_kernel<20, GU>), dim3(grid), dim3(kThreads), 0, s,
                                b, g, tb, act, src, ha, dm);
             return true;
         case 23:
@@ -870,12 +907,14 @@ bool hip_native_prefill_moe_enabled() noexcept {
 
 bool hip_moe_prefill_kq_gu_supported(int gu_type, int n_embd, int n_ff) noexcept {
     return hip_native_prefill_moe_enabled() && current_dev_cap().wave32 &&
-           kq_prefill_geom_ok(n_embd, n_ff) && kq_prefill_type_ok(gu_type);
+           kq_prefill_geom_ok(n_embd, n_ff) && kq_prefill_type_ok(gu_type) &&
+           (!kq_prefill_type_blk256(gu_type) || (n_embd % 256) == 0);
 }
 
 bool hip_moe_prefill_kq_d_supported(int d_type, int n_embd, int n_ff) noexcept {
     return hip_native_prefill_moe_enabled() && current_dev_cap().wave32 &&
-           kq_prefill_geom_ok(n_embd, n_ff) && kq_prefill_type_ok(d_type);
+           kq_prefill_geom_ok(n_embd, n_ff) && kq_prefill_type_ok(d_type) &&
+           (!kq_prefill_type_blk256(d_type) || (n_ff % 256) == 0);
 }
 
 bool hip_moe_prefill_kq_supported(int gu_type, int d_type, int n_embd, int n_ff) noexcept {

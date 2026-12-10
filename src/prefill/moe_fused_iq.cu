@@ -1315,6 +1315,15 @@ __host__ __device__ constexpr size_t v2_smem_bytes() {
     constexpr size_t epi_bytes = GU ? (size_t) BT * (BN / 2) * 4 : 0;
     return loop_bytes > epi_bytes ? loop_bytes : epi_bytes;
 }
+static_assert(v2_smem_bytes<T_Q4_K,   true,  64, 128, 1, 2, true>()  == 47360u, "BT=64 Q4_K CompactB NST_B=2 = 46.25 KiB (2 CTAs/SM <= 99 KiB)");
+static_assert(v2_smem_bytes<T_IQ4_XS, true,  64, 128, 1, 2, true>()  == 46336u, "BT=64 IQ4_XS CompactB NST_B=2 = 45.25 KiB (2 CTAs/SM <= 99 KiB)");
+static_assert(v2_smem_bytes<T_Q4_K,   true, 128, 128, 2, 2, true>()  == 78336u, "BT=128 Q4_K CompactB NST_A=2 NST_B=2 = 76.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_IQ4_XS, true, 128, 128, 2, 2, true>()  == 74240u, "BT=128 IQ4_XS CompactB NST_A=2 NST_B=2 = 72.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_Q5_K,   true, 128, 128, 2, 2, true>()  == 86528u, "BT=128 Q5_K CompactB NST_A=2 NST_B=2 = 84.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_Q8_0,   true, 128, 128, 2, 2, true>()  == 74240u, "BT=128 Q8_0 CompactB NST_A=2 NST_B=2 = 72.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_Q6_K,   true, 128, 128, 2, 2, false>() == 98816u, "BT=128 Q6_K NST_A=2 NST_B=2 = 96.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_IQ3_S,  true, 128, 128, 2, 2, false>() == 76288u, "BT=128 IQ3_S NST_A=2 NST_B=2 = 74.5 KiB <= 99 KiB");
+static_assert(v2_smem_bytes<T_IQ4_NL, false,128, 128, 2, 2, false>() == 66048u, "BT=128 IQ4_NL NST_A=2 NST_B=2 = 64.5 KiB <= 99 KiB");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ int v2_sw_a(int row, int byte) {
@@ -3109,7 +3118,9 @@ struct DevInfo {
     int occ_q8gu = 1;
     bool q6k = false;   // (2560, 640) Q6_K GU + Q8_0 down
     int occ_q6k = 1;
-    // Phase 2 (v2) direct-register-unpack INT8 TC kernels (sm_80+): 64x128x128 (128T, 2 CTAs/SM)
+    // Phase 2 (v2) direct-register-unpack INT8 TC kernels (sm_80+):
+    //   - 64x128x128 (128T, 2 CTAs/SM; CompactB uses NST_B=2 for Q4_K/IQ4_XS/Q8_0)
+    //   - 128x128x128 (256T, 1 CTA/SM, NST_A=2 NST_B=2, <= 96.5 KiB SMEM; STRATA_PF_IQ_V2_BT128=0 disables)
     uint64_t ok_v2_64_2048_gu = 0, ok_v2_64_2048_d = 0;
     uint8_t occ_v2_64_2048_gu[64] = {}, occ_v2_64_2048_d[64] = {};
     uint64_t ok_v2_db_2048_gu = 0, ok_v2_db_2048_d = 0;
@@ -3118,6 +3129,14 @@ struct DevInfo {
     uint8_t occ_v2_64_2560_gu[64] = {}, occ_v2_64_2560_d[64] = {};
     uint64_t ok_v2_db_2560_gu = 0, ok_v2_db_2560_d = 0;
     uint8_t occ_v2_db_2560_gu[64] = {}, occ_v2_db_2560_d[64] = {};
+    uint64_t ok_v2_128_2048_gu = 0, ok_v2_128_2048_d = 0;
+    uint8_t occ_v2_128_2048_gu[64] = {}, occ_v2_128_2048_d[64] = {};
+    uint64_t ok_v2_128_db_2048_gu = 0, ok_v2_128_db_2048_d = 0;
+    uint8_t occ_v2_128_db_2048_gu[64] = {}, occ_v2_128_db_2048_d[64] = {};
+    uint64_t ok_v2_128_2560_gu = 0, ok_v2_128_2560_d = 0;
+    uint8_t occ_v2_128_2560_gu[64] = {}, occ_v2_128_2560_d[64] = {};
+    uint64_t ok_v2_128_db_2560_gu = 0, ok_v2_128_db_2560_d = 0;
+    uint8_t occ_v2_128_db_2560_gu[64] = {}, occ_v2_128_db_2560_d[64] = {};
 #endif
 };
 std::mutex g_mu;
@@ -3239,6 +3258,14 @@ bool v2_enabled() {
         return !(v != nullptr && v[0] == '0');
     }();
     return on;
+}
+int v2_bt128_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_PF_IQ_V2_BT128");
+        if (v == nullptr || v[0] == '\0') return -1;  // auto
+        return std::atoi(v) != 0 ? 1 : 0;             // 1 force, 0 off
+    }();
+    return mode;
 }
 template <int T, bool GU, int BT, int BN, int NT, int NST_A, int NST_B, int MIN_BLK, int N_EMBD, int N_FF, bool CompactB = false>
 void try_setup_v2(uint64_t& mask, uint8_t (&occ_tab)[64]) {
@@ -3494,20 +3521,47 @@ const DevInfo& dev_info() {
     try_setup_v2<T_IQ3_S,  false, 64, 128, 128, 2, 1, 2, 2048, 512>(d.ok_v2_64_2048_d,  d.occ_v2_64_2048_d);
     try_setup_v2<T_IQ4_NL, false, 64, 128, 128, 2, 2, 2, 2048, 512>(d.ok_v2_64_2048_d,  d.occ_v2_64_2048_d);
 
-    // CompactB (2 CTAs/SM):
+    // CompactB BT=64 (2 CTAs/SM):
     // - Q8_0 (kBK_W=128, 8B aligned): NST_A=1, NST_B=2, kStride=144 (45.25 KB SMEM -> 2 CTAs/SM)
-    // - Q4_K (kBK_W=256, 16B aligned): NST_A=2, NST_B=1, kChunks=9, kStride=144 (38.25 KB SMEM -> 2 CTAs/SM; keeps 2-stage A overlap!)
+    // - Q4_K (kBK_W=256, 16B aligned): NST_A=1, NST_B=2, kChunks=9, kStride=144 (46.25 KB SMEM -> 2 CTAs/SM; overlaps 18 KiB B cp.async!)
     // - Q5_K (kBK_W=256, 16B aligned): NST_A=2, NST_B=1, kChunks=11, kStride=176 (42.25 KB SMEM -> 2 CTAs/SM)
-    // - IQ4_XS (kBK_W=256, 8B aligned): NST_A=2, NST_B=1, kChunks=9, kStride=144 (36.25 KB SMEM -> 2 CTAs/SM)
-    try_setup_v2<T_Q4_K,   true,  64, 128, 128, 2, 1, 2, 2048, 512, true>(d.ok_v2_db_2048_gu, d.occ_v2_db_2048_gu);
+    // - IQ4_XS (kBK_W=256, 8B aligned): NST_A=1, NST_B=2, kChunks=9, kStride=144 (45.25 KB SMEM -> 2 CTAs/SM; overlaps 18 KiB B cp.async!)
+    try_setup_v2<T_Q4_K,   true,  64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_gu, d.occ_v2_db_2048_gu);
     try_setup_v2<T_Q5_K,   true,  64, 128, 128, 2, 1, 2, 2048, 512, true>(d.ok_v2_db_2048_gu, d.occ_v2_db_2048_gu);
     try_setup_v2<T_Q8_0,   true,  64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_gu, d.occ_v2_db_2048_gu);
-    try_setup_v2<T_IQ4_XS, true,  64, 128, 128, 2, 1, 2, 2048, 512, true>(d.ok_v2_db_2048_gu, d.occ_v2_db_2048_gu);
+    try_setup_v2<T_IQ4_XS, true,  64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_gu, d.occ_v2_db_2048_gu);
 
-    try_setup_v2<T_Q4_K,   false, 64, 128, 128, 2, 1, 2, 2048, 512, true>(d.ok_v2_db_2048_d,  d.occ_v2_db_2048_d);
+    try_setup_v2<T_Q4_K,   false, 64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_d,  d.occ_v2_db_2048_d);
     try_setup_v2<T_Q5_K,   false, 64, 128, 128, 2, 1, 2, 2048, 512, true>(d.ok_v2_db_2048_d,  d.occ_v2_db_2048_d);
     try_setup_v2<T_Q8_0,   false, 64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_d,  d.occ_v2_db_2048_d);
-    try_setup_v2<T_IQ4_XS, false, 64, 128, 128, 2, 1, 2, 2048, 512, true>(d.ok_v2_db_2048_d,  d.occ_v2_db_2048_d);
+    try_setup_v2<T_IQ4_XS, false, 64, 128, 128, 1, 2, 2, 2048, 512, true>(d.ok_v2_db_2048_d,  d.occ_v2_db_2048_d);
+
+    // BT=128, BN=128, NT=256 (8 warps = 2M x 4N), NST_A=2, NST_B=2, MIN_BLK=1 (<= 96.5 KiB opt-in SMEM):
+    // Halves global weight traffic at large prefill chunks (avg_rows >= 80) with full A+B double-buffering.
+    try_setup_v2<T_Q4_K,   true,  128, 128, 256, 2, 2, 1, 2048, 512, true>(d.ok_v2_128_db_2048_gu, d.occ_v2_128_db_2048_gu);
+    try_setup_v2<T_Q5_K,   true,  128, 128, 256, 2, 2, 1, 2048, 512, true>(d.ok_v2_128_db_2048_gu, d.occ_v2_128_db_2048_gu);
+    try_setup_v2<T_Q8_0,   true,  128, 128, 256, 2, 2, 1, 2048, 512, true>(d.ok_v2_128_db_2048_gu, d.occ_v2_128_db_2048_gu);
+    try_setup_v2<T_IQ4_XS, true,  128, 128, 256, 2, 2, 1, 2048, 512, true>(d.ok_v2_128_db_2048_gu, d.occ_v2_128_db_2048_gu);
+
+    try_setup_v2<T_Q4_K,   false, 128, 128, 256, 2, 2, 1, 2048, 512, true>(d.ok_v2_128_db_2048_d,  d.occ_v2_128_db_2048_d);
+    try_setup_v2<T_Q5_K,   false, 128, 128, 256, 2, 2, 1, 2048, 512, true>(d.ok_v2_128_db_2048_d,  d.occ_v2_128_db_2048_d);
+    try_setup_v2<T_Q8_0,   false, 128, 128, 256, 2, 2, 1, 2048, 512, true>(d.ok_v2_128_db_2048_d,  d.occ_v2_128_db_2048_d);
+    try_setup_v2<T_IQ4_XS, false, 128, 128, 256, 2, 2, 1, 2048, 512, true>(d.ok_v2_128_db_2048_d,  d.occ_v2_128_db_2048_d);
+
+    try_setup_v2<T_Q4_K,   true,  128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_gu, d.occ_v2_128_2048_gu);
+    try_setup_v2<T_Q5_K,   true,  128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_gu, d.occ_v2_128_2048_gu);
+    try_setup_v2<T_Q6_K,   true,  128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_gu, d.occ_v2_128_2048_gu);
+    try_setup_v2<T_Q8_0,   true,  128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_gu, d.occ_v2_128_2048_gu);
+    try_setup_v2<T_IQ4_XS, true,  128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_gu, d.occ_v2_128_2048_gu);
+    try_setup_v2<T_IQ3_S,  true,  128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_gu, d.occ_v2_128_2048_gu);
+
+    try_setup_v2<T_Q4_K,   false, 128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_d,  d.occ_v2_128_2048_d);
+    try_setup_v2<T_Q5_K,   false, 128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_d,  d.occ_v2_128_2048_d);
+    try_setup_v2<T_Q6_K,   false, 128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_d,  d.occ_v2_128_2048_d);
+    try_setup_v2<T_Q8_0,   false, 128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_d,  d.occ_v2_128_2048_d);
+    try_setup_v2<T_IQ4_XS, false, 128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_d,  d.occ_v2_128_2048_d);
+    try_setup_v2<T_IQ3_S,  false, 128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_d,  d.occ_v2_128_2048_d);
+    try_setup_v2<T_IQ4_NL, false, 128, 128, 256, 2, 2, 1, 2048, 512>(d.ok_v2_128_2048_d,  d.occ_v2_128_2048_d);
 
     try_setup_v2<T_Q4_K,   true,  64, 128, 128, 2, 1, 2, 2560, 640>(d.ok_v2_64_2560_gu, d.occ_v2_64_2560_gu);
     try_setup_v2<T_Q5_K,   true,  64, 128, 128, 2, 1, 2, 2560, 640>(d.ok_v2_64_2560_gu, d.occ_v2_64_2560_gu);
@@ -3519,11 +3573,26 @@ const DevInfo& dev_info() {
     try_setup_v2<T_Q8_0,   false, 64, 128, 128, 2, 1, 2, 2560, 640>(d.ok_v2_64_2560_d,  d.occ_v2_64_2560_d);
     try_setup_v2<T_IQ4_NL, false, 64, 128, 128, 2, 2, 2, 2560, 640>(d.ok_v2_64_2560_d,  d.occ_v2_64_2560_d);
 
-    try_setup_v2<T_Q4_K,   true,  64, 128, 128, 2, 1, 2, 2560, 640, true>(d.ok_v2_db_2560_gu, d.occ_v2_db_2560_gu);
+    try_setup_v2<T_Q4_K,   true,  64, 128, 128, 1, 2, 2, 2560, 640, true>(d.ok_v2_db_2560_gu, d.occ_v2_db_2560_gu);
     try_setup_v2<T_Q5_K,   true,  64, 128, 128, 2, 1, 2, 2560, 640, true>(d.ok_v2_db_2560_gu, d.occ_v2_db_2560_gu);
     try_setup_v2<T_Q8_0,   true,  64, 128, 128, 1, 2, 2, 2560, 640, true>(d.ok_v2_db_2560_gu, d.occ_v2_db_2560_gu);
-    try_setup_v2<T_IQ4_XS, true,  64, 128, 128, 2, 1, 2, 2560, 640, true>(d.ok_v2_db_2560_gu, d.occ_v2_db_2560_gu);
+    try_setup_v2<T_IQ4_XS, true,  64, 128, 128, 1, 2, 2, 2560, 640, true>(d.ok_v2_db_2560_gu, d.occ_v2_db_2560_gu);
     try_setup_v2<T_Q8_0,   false, 64, 128, 128, 1, 2, 2, 2560, 640, true>(d.ok_v2_db_2560_d,  d.occ_v2_db_2560_d);
+
+    try_setup_v2<T_Q4_K,   true,  128, 128, 256, 2, 2, 1, 2560, 640, true>(d.ok_v2_128_db_2560_gu, d.occ_v2_128_db_2560_gu);
+    try_setup_v2<T_Q5_K,   true,  128, 128, 256, 2, 2, 1, 2560, 640, true>(d.ok_v2_128_db_2560_gu, d.occ_v2_128_db_2560_gu);
+    try_setup_v2<T_Q8_0,   true,  128, 128, 256, 2, 2, 1, 2560, 640, true>(d.ok_v2_128_db_2560_gu, d.occ_v2_128_db_2560_gu);
+    try_setup_v2<T_IQ4_XS, true,  128, 128, 256, 2, 2, 1, 2560, 640, true>(d.ok_v2_128_db_2560_gu, d.occ_v2_128_db_2560_gu);
+    try_setup_v2<T_Q8_0,   false, 128, 128, 256, 2, 2, 1, 2560, 640, true>(d.ok_v2_128_db_2560_d,  d.occ_v2_128_db_2560_d);
+
+    try_setup_v2<T_Q4_K,   true,  128, 128, 256, 2, 2, 1, 2560, 640>(d.ok_v2_128_2560_gu, d.occ_v2_128_2560_gu);
+    try_setup_v2<T_Q5_K,   true,  128, 128, 256, 2, 2, 1, 2560, 640>(d.ok_v2_128_2560_gu, d.occ_v2_128_2560_gu);
+    try_setup_v2<T_Q6_K,   true,  128, 128, 256, 2, 2, 1, 2560, 640>(d.ok_v2_128_2560_gu, d.occ_v2_128_2560_gu);
+    try_setup_v2<T_Q8_0,   true,  128, 128, 256, 2, 2, 1, 2560, 640>(d.ok_v2_128_2560_gu, d.occ_v2_128_2560_gu);
+    try_setup_v2<T_IQ4_XS, true,  128, 128, 256, 2, 2, 1, 2560, 640>(d.ok_v2_128_2560_gu, d.occ_v2_128_2560_gu);
+    try_setup_v2<T_IQ3_S,  true,  128, 128, 256, 2, 2, 1, 2560, 640>(d.ok_v2_128_2560_gu, d.occ_v2_128_2560_gu);
+    try_setup_v2<T_Q8_0,   false, 128, 128, 256, 2, 2, 1, 2560, 640>(d.ok_v2_128_2560_d,  d.occ_v2_128_2560_d);
+    try_setup_v2<T_IQ4_NL, false, 128, 128, 256, 2, 2, 1, 2560, 640>(d.ok_v2_128_2560_d,  d.occ_v2_128_2560_d);
     if (d.ok && nt256_requested()) {
         int o2 = 1 << 20;
         const bool ok2 = setup_nt<T_IQ2_XXS, true>(o2) && setup_nt<T_IQ2_XS, true>(o2) && setup_nt<T_IQ2_S, true>(o2) &&
@@ -3722,10 +3791,10 @@ bool launch_v2_gu(bool use_db, unsigned grid, const Batch& b, const NativeGeom& 
                   const int32_t* src, void* ha, cudaStream_t s) {
     if (use_db) {
         switch (g.gu_type) {
-            case T_Q4_K:   launch_v2_one<T_Q4_K,   true, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+            case T_Q4_K:   launch_v2_one<T_Q4_K,   true, 64, 128, 128, 1, 2, 2, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
             case T_Q5_K:   launch_v2_one<T_Q5_K,   true, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
             case T_Q8_0:   launch_v2_one<T_Q8_0,   true, 64, 128, 128, 1, 2, 2, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
-            case T_IQ4_XS: launch_v2_one<T_IQ4_XS, true, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+            case T_IQ4_XS: launch_v2_one<T_IQ4_XS, true, 64, 128, 128, 1, 2, 2, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
             default: break;
         }
     }
@@ -3740,6 +3809,28 @@ bool launch_v2_gu(bool use_db, unsigned grid, const Batch& b, const NativeGeom& 
     }
 }
 template <int N_EMBD, int N_FF>
+bool launch_v2_128_gu(bool use_db, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* xa,
+                      const int32_t* src, void* ha, cudaStream_t s) {
+    if (use_db) {
+        switch (g.gu_type) {
+            case T_Q4_K:   launch_v2_one<T_Q4_K,   true, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+            case T_Q5_K:   launch_v2_one<T_Q5_K,   true, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+            case T_Q8_0:   launch_v2_one<T_Q8_0,   true, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+            case T_IQ4_XS: launch_v2_one<T_IQ4_XS, true, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF, true>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+            default: break;
+        }
+    }
+    switch (g.gu_type) {
+        case T_Q4_K:   launch_v2_one<T_Q4_K,   true, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+        case T_Q5_K:   launch_v2_one<T_Q5_K,   true, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+        case T_Q6_K:   launch_v2_one<T_Q6_K,   true, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+        case T_Q8_0:   launch_v2_one<T_Q8_0,   true, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+        case T_IQ4_XS: launch_v2_one<T_IQ4_XS, true, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+        case T_IQ3_S:  launch_v2_one<T_IQ3_S,  true, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, xa, src, ha, nullptr, s); return true;
+        default: return false;
+    }
+}
+template <int N_EMBD, int N_FF>
 bool launch_v2_d(bool use_db, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* ha,
                  const int32_t* src, float* dm, cudaStream_t s) {
     if (use_db) {
@@ -3749,9 +3840,9 @@ bool launch_v2_d(bool use_db, unsigned grid, const Batch& b, const NativeGeom& g
         }
         if constexpr (N_FF % 256 == 0) {
             switch (g.d_type) {
-                case T_Q4_K:   launch_v2_one<T_Q4_K,   false, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+                case T_Q4_K:   launch_v2_one<T_Q4_K,   false, 64, 128, 128, 1, 2, 2, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
                 case T_Q5_K:   launch_v2_one<T_Q5_K,   false, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
-                case T_IQ4_XS: launch_v2_one<T_IQ4_XS, false, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+                case T_IQ4_XS: launch_v2_one<T_IQ4_XS, false, 64, 128, 128, 1, 2, 2, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
                 default: break;
             }
         }
@@ -3771,6 +3862,42 @@ bool launch_v2_d(bool use_db, unsigned grid, const Batch& b, const NativeGeom& g
         switch (g.d_type) {
             case T_Q8_0:   launch_v2_one<T_Q8_0,   false, 64, 128, 128, 2, 1, 2, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
             case T_IQ4_NL: launch_v2_one<T_IQ4_NL, false, 64, 128, 128, 2, 2, 2, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+            default: return false;
+        }
+    }
+}
+template <int N_EMBD, int N_FF>
+bool launch_v2_128_d(bool use_db, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* ha,
+                     const int32_t* src, float* dm, cudaStream_t s) {
+    if (use_db) {
+        if (g.d_type == T_Q8_0) {
+            launch_v2_one<T_Q8_0, false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s);
+            return true;
+        }
+        if constexpr (N_FF % 256 == 0) {
+            switch (g.d_type) {
+                case T_Q4_K:   launch_v2_one<T_Q4_K,   false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+                case T_Q5_K:   launch_v2_one<T_Q5_K,   false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+                case T_IQ4_XS: launch_v2_one<T_IQ4_XS, false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF, true>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+                default: break;
+            }
+        }
+    }
+    if constexpr (N_FF % 256 == 0) {
+        switch (g.d_type) {
+            case T_Q4_K:   launch_v2_one<T_Q4_K,   false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+            case T_Q5_K:   launch_v2_one<T_Q5_K,   false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+            case T_Q6_K:   launch_v2_one<T_Q6_K,   false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+            case T_Q8_0:   launch_v2_one<T_Q8_0,   false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+            case T_IQ4_XS: launch_v2_one<T_IQ4_XS, false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+            case T_IQ3_S:  launch_v2_one<T_IQ3_S,  false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+            case T_IQ4_NL: launch_v2_one<T_IQ4_NL, false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+            default: return false;
+        }
+    } else {
+        switch (g.d_type) {
+            case T_Q8_0:   launch_v2_one<T_Q8_0,   false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
+            case T_IQ4_NL: launch_v2_one<T_IQ4_NL, false, 128, 128, 256, 2, 2, 1, N_EMBD, N_FF>(grid, b, g, tb, ha, src, nullptr, dm, s); return true;
             default: return false;
         }
     }
@@ -4237,16 +4364,36 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
     const bool is_2048 = (g.n_embd == 2048 && g.n_ff == 512);
     const bool try_v2 = v2_enabled() && !d.t75 && staged_blobs_ok(b, g);
+    const int bt128_mode = v2_bt128_mode();
+    const double avg_rows = (double) n / (double) (std::max)(n_expert, 1);
+    const int64_t batch_e = (int64_t) (b.e1 - b.e0);
+    const int64_t est_tiles128 = (std::max<int64_t>)(batch_e, (int64_t) ((batch_e * avg_rows + 127.0) / 128.0));
 
     bool ran_gu = false;
     if (try_v2) {
-        const uint64_t mask_gu_db = is_2048 ? d.ok_v2_db_2048_gu : d.ok_v2_db_2560_gu;
-        const uint64_t mask_gu_64 = is_2048 ? d.ok_v2_64_2048_gu : d.ok_v2_64_2560_gu;
-        const bool use_db = ((mask_gu_db & type_bit(g.gu_type)) != 0) && v2_compact_b_ok(b, g, true, g.gu_type);
-        if (use_db || (mask_gu_64 & type_bit(g.gu_type)) != 0) {
-            const unsigned g_v2 = (unsigned) (tiles * (int64_t) ((2 * g.n_ff) / 128));
-            ran_gu = is_2048 ? launch_v2_gu<2048, 512>(use_db, g_v2, b, g, tb, xa, src, ha, s)
-                             : launch_v2_gu<2560, 640>(use_db, g_v2, b, g, tb, xa, src, ha, s);
+        const int64_t nfb_gu = (int64_t) ((2 * g.n_ff) / 128);
+        const unsigned g_v2 = (unsigned) (tiles * nfb_gu);
+        const bool compact_ok_gu = v2_compact_b_ok(b, g, true, g.gu_type);
+        // Gate auto BT=128 (1 CTA/SM, 256T) to >44 SMs (e.g., 60-SM 4070 Ti); on 36-SM 5060 Ti, BT=64 NST_B=2 (2 CTAs/SM)
+        // measured faster on 32K UD-Q4_K_M prefill. STRATA_PF_IQ_V2_BT128=1/0 overrides.
+        const bool want_128_gu = (bt128_mode == 1) || (bt128_mode < 0 && d.sms > 44 && avg_rows >= 80.0 && est_tiles128 * nfb_gu >= d.sms);
+        if (want_128_gu) {
+            const uint64_t mask_128_db = is_2048 ? d.ok_v2_128_db_2048_gu : d.ok_v2_128_db_2560_gu;
+            const uint64_t mask_128 = is_2048 ? d.ok_v2_128_2048_gu : d.ok_v2_128_2560_gu;
+            const bool use_db_128 = ((mask_128_db & type_bit(g.gu_type)) != 0) && compact_ok_gu;
+            if (use_db_128 || (mask_128 & type_bit(g.gu_type)) != 0) {
+                ran_gu = is_2048 ? launch_v2_128_gu<2048, 512>(use_db_128, g_v2, b, g, tb, xa, src, ha, s)
+                                 : launch_v2_128_gu<2560, 640>(use_db_128, g_v2, b, g, tb, xa, src, ha, s);
+            }
+        }
+        if (!ran_gu) {
+            const uint64_t mask_gu_db = is_2048 ? d.ok_v2_db_2048_gu : d.ok_v2_db_2560_gu;
+            const uint64_t mask_gu_64 = is_2048 ? d.ok_v2_64_2048_gu : d.ok_v2_64_2560_gu;
+            const bool use_db = ((mask_gu_db & type_bit(g.gu_type)) != 0) && compact_ok_gu;
+            if (use_db || (mask_gu_64 & type_bit(g.gu_type)) != 0) {
+                ran_gu = is_2048 ? launch_v2_gu<2048, 512>(use_db, g_v2, b, g, tb, xa, src, ha, s)
+                                 : launch_v2_gu<2560, 640>(use_db, g_v2, b, g, tb, xa, src, ha, s);
+            }
         }
     }
     if (!ran_gu) {
@@ -4257,13 +4404,27 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 
     bool ran_d = false;
     if (try_v2) {
-        const uint64_t mask_d_db = is_2048 ? d.ok_v2_db_2048_d : d.ok_v2_db_2560_d;
-        const uint64_t mask_d_64 = is_2048 ? d.ok_v2_64_2048_d : d.ok_v2_64_2560_d;
-        const bool use_db = ((mask_d_db & type_bit(g.d_type)) != 0) && v2_compact_b_ok(b, g, false, g.d_type);
-        if (use_db || (mask_d_64 & type_bit(g.d_type)) != 0) {
-            const unsigned g_v2 = (unsigned) (tiles * (int64_t) (g.n_embd / 128));
-            ran_d = is_2048 ? launch_v2_d<2048, 512>(use_db, g_v2, b, g, tb, ha, src, dm, s)
-                            : launch_v2_d<2560, 640>(use_db, g_v2, b, g, tb, ha, src, dm, s);
+        const int64_t nfb_d = (int64_t) (g.n_embd / 128);
+        const unsigned g_v2 = (unsigned) (tiles * nfb_d);
+        const bool compact_ok_d = v2_compact_b_ok(b, g, false, g.d_type);
+        const bool want_128_d = (bt128_mode == 1) || (bt128_mode < 0 && d.sms > 44 && avg_rows >= 80.0 && est_tiles128 * nfb_d >= d.sms);
+        if (want_128_d) {
+            const uint64_t mask_128_db = is_2048 ? d.ok_v2_128_db_2048_d : d.ok_v2_128_db_2560_d;
+            const uint64_t mask_128 = is_2048 ? d.ok_v2_128_2048_d : d.ok_v2_128_2560_d;
+            const bool use_db_128 = ((mask_128_db & type_bit(g.d_type)) != 0) && compact_ok_d;
+            if (use_db_128 || (mask_128 & type_bit(g.d_type)) != 0) {
+                ran_d = is_2048 ? launch_v2_128_d<2048, 512>(use_db_128, g_v2, b, g, tb, ha, src, dm, s)
+                                : launch_v2_128_d<2560, 640>(use_db_128, g_v2, b, g, tb, ha, src, dm, s);
+            }
+        }
+        if (!ran_d) {
+            const uint64_t mask_d_db = is_2048 ? d.ok_v2_db_2048_d : d.ok_v2_db_2560_d;
+            const uint64_t mask_d_64 = is_2048 ? d.ok_v2_64_2048_d : d.ok_v2_64_2560_d;
+            const bool use_db = ((mask_d_db & type_bit(g.d_type)) != 0) && compact_ok_d;
+            if (use_db || (mask_d_64 & type_bit(g.d_type)) != 0) {
+                ran_d = is_2048 ? launch_v2_d<2048, 512>(use_db, g_v2, b, g, tb, ha, src, dm, s)
+                                : launch_v2_d<2560, 640>(use_db, g_v2, b, g, tb, ha, src, dm, s);
+            }
         }
     }
     if (!ran_d) {

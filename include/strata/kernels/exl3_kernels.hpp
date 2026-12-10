@@ -111,7 +111,7 @@ void exl3_reconstruct_down_f16(const void* blob,
                                void* stream);
 
 // ---------------------------------------------------------------------------
-// Fused Direct EXL3 Tensor-Core Grouped Prefill (CUDA sm_80+)
+// Fused Direct EXL3 Grouped Prefill (CUDA sm_80+ TC & AMD HIP RDNA2/3/4 Wave32 fdot2)
 // ---------------------------------------------------------------------------
 /// Routed rows per work-item tile (matches strata::prefill::fused::kTileRows).
 constexpr int kExl3PrefillTileRows = 64;
@@ -128,7 +128,8 @@ struct Exl3PrefillBatch {
 };
 static_assert(sizeof(Exl3PrefillBatch) <= 3800, "Exl3PrefillBatch must fit inside CUDA kernel params");
 
-/// True on CUDA sm_80+ when n_embd and n_ff are positive multiples of 128. False on HIP / pre-sm_80.
+/// True on CUDA sm_80+ or AMD HIP RDNA2/3/4 Wave32 (gfx10xx/gfx11xx/gfx12xx, excluding gfx906/CDNA)
+/// when n_embd and n_ff are positive multiples of 128.
 bool exl3_prefill_fused_supported(int64_t n_embd, int64_t n_ff) noexcept;
 
 /// True when exl3_prefill_fused_supported(n_embd, n_ff) and SLENDER_EXL3_FUSED_PF != 0 (default 1).
