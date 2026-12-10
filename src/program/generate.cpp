@@ -10355,8 +10355,9 @@ int main(int argc, char** argv) {
                                      "toolkit>, with its libcudart.so present) (#542)\n",
                              CUDART_VERSION / 1000, CUDART_VERSION % 1000 / 10, rt / 1000, rt % 1000 / 10);
         }
-        // Pre-warm cuBLAS on a background thread while the expert cache & complement load so sp.init() does not stall.
-        if (named && !g_warm_thr.joinable()) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+        // CUDA cuBLAS pre-warm is launched AFTER xcache sizing/allocation (below) so cublasCreate does not
+        // consume 120-170 MiB of LAZY-saved VRAM before the expert cache claims its slots, while still
+        // overlapping completely with the 2-3s host RAM complement copy.
 #endif
 #endif
         const std::string e = strata::core::device_code_error();
@@ -11620,6 +11621,14 @@ int main(int argc, char** argv) {
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (!g_warm_thr.joinable()) {
+        int warm_dev = 0;
+        if (cudaGetDevice(&warm_dev) == cudaSuccess) {
+            g_warm_thr = std::thread([warm_dev] { strata::prefill::warm_gemm_libraries(warm_dev); });
+        }
+    }
+#endif
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "slenderengine: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
@@ -13332,12 +13341,20 @@ int main(int argc, char** argv) {
         }
     }
     // Deferred post-complement host RAM allocations (mmproj staging, explicit conversation cache, tight-host lm_run
-    // working buffers). Kept in sync between #2090 chunk step-down and FileExpertSource::pin_cache_complement so
-    // `--ram-keep-gib` preserves true free RAM at runtime.
+    // working buffers). On <=36 GiB hosts, vision staging stays strictly on-demand (unless SLENDER_VISION_EAGER_STAGE=1)
+    // so text-only sessions do not reserve ~866 MiB out of the ranked expert complement.
+    const uint64_t host_total_ram = strata::platform::total_physical_memory();
+    const bool tight_ram_host = (host_total_ram > 0 && host_total_ram <= (36ull << 30));
+    const bool eager_vision_stage = [&]() {
+        if (const char* v = slender::env_get("VISION_EAGER_STAGE"); v != nullptr && v[0] != '\0') {
+            return std::atoi(v) != 0;
+        }
+        return !tight_ram_host;
+    }();
     auto calc_extra_post_complement_bytes = [&](bool include_mmproj) -> uint64_t {
         uint64_t extra = 0;
 #if defined(STRATA_HAVE_VISION)
-        if (include_mmproj && !o.no_vision && !o.mmproj_path.empty()) {
+        if (include_mmproj && eager_vision_stage && !o.no_vision && !o.mmproj_path.empty()) {
             std::error_code ec;
             const uint64_t fsz = std::filesystem::file_size(o.mmproj_path, ec);
             if (!ec && fsz > 0) extra += fsz;
@@ -13348,8 +13365,7 @@ int main(int argc, char** argv) {
         if (o.serve && o.prompt_cache > 0 && o.conversation_cache_mib > 0) {
             extra += (uint64_t) o.conversation_cache_mib << 20;
         }
-        const uint64_t total_ram = strata::platform::total_physical_memory();
-        if (total_ram > 0 && total_ram <= (36ull << 30)) {
+        if (tight_ram_host) {
             extra += (768ull << 20);
         }
         return extra;
@@ -19641,7 +19657,7 @@ int main(int argc, char** argv) {
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::fflush(stdout);
 #if defined(STRATA_HAVE_VISION)
-        if (vision_enc && !vision_enc->staged()) vision_enc->start_stage_async();
+        if (vision_enc && !vision_enc->staged() && eager_vision_stage) vision_enc->start_stage_async();
 #endif
         bool bg_comp_pending = false;
         if (bg_comp_deferred) {

@@ -549,6 +549,25 @@ void test_kv_lazy_reserve_cap() {
             "capping lazy KV reserve on 32 GiB did not reclaim full 3.14 GiB for RAM complement");
 }
 
+void test_post_complement_reserve() {
+    using strata::core::detail::compute_post_complement_reserve;
+    constexpr uint64_t GiB = 1ull << 30;
+    constexpr uint64_t MiB = 1ull << 20;
+    // 32 GiB host with generous --ram-keep-gib 4 (1.5 GiB slack above 2.5 GiB floor):
+    // 768 MiB tight-host lm_run extra is absorbed into slack -> 384 MiB floor (total 4.375 GiB, not 5.96 GiB).
+    require(compute_post_complement_reserve(4 * GiB, 32 * GiB, 768 * MiB) == 384 * MiB,
+            "32 GiB host with 4 GiB headroom double-counted 768 MiB deferred reserve");
+    // Explicit large extra (2.5 GiB) only adds the unabsorbed portion above 1.5 GiB slack -> 384 MiB + 1 GiB.
+    require(compute_post_complement_reserve(4 * GiB, 32 * GiB, 2560 * MiB) == 384 * MiB + 1 * GiB,
+            "32 GiB host with 4 GiB headroom did not preserve unabsorbed portion of large explicit reserve");
+    // Tight --ram-keep-gib 1.5 (0 slack): full extra is protected on top of 384 MiB floor (max with 1228 MiB).
+    require(compute_post_complement_reserve(1536 * MiB, 32 * GiB, 1536 * MiB) == 384 * MiB + 1536 * MiB,
+            "32 GiB host with low 1.5 GiB headroom failed to protect deferred reserve");
+    // High-RAM host (128 GiB) with 4 GiB headroom and 0 extra -> 0 on Linux (or <= 384 MiB on Win32).
+    require(compute_post_complement_reserve(4 * GiB, 128 * GiB, 0) <= 384 * MiB,
+            "128 GiB host post-complement reserve exceeded 384 MiB");
+}
+
 void test_partial_resident_defaults() {
     using strata::core::detail::choose_partial_resident_defaults;
     // Partial complement with unset env -> auto-enables RAM_ADAPT=4, DIRECT_AHEAD=2
@@ -1126,6 +1145,7 @@ int main(int argc, char** argv) {
         test_resident_exchange();
         test_resident_memory_budget();
         test_kv_lazy_reserve_cap();
+        test_post_complement_reserve();
         test_partial_resident_defaults();
         test_pin_pacing();
         test_wait_for_ram();

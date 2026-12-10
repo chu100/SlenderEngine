@@ -460,15 +460,19 @@ uint64_t compute_post_complement_reserve(uint64_t headroom_bytes, uint64_t total
 #else
     const uint64_t base_pcr = tight_ram_host ? (1228ull << 20) : 0ull;
 #endif
-    // Avoid double-counting headroom when the operator already reserves >= 2.5 GiB via --ram-keep-gib
-    // while still reserving known deferred post-complement host allocations (mmproj, explicit conv cache,
-    // tight-host lm working buffers).
+    // Avoid double-counting headroom when the operator already reserves >= 2.5 GiB via --ram-keep-gib:
+    // keep a 384 MiB floor for small runtime allocations and absorb known deferred post-complement
+    // allocations (mmproj, conv cache, tight-host lm_run buffers) against operator slack above 2.5 GiB
+    // so --ram-keep-gib 4 on a 32 GiB host does not steal ~1.5 GiB from the ranked expert complement.
+    const uint64_t slack = headroom_bytes > (2560ull << 20) ? (headroom_bytes - (2560ull << 20)) : 0ull;
     uint64_t pcr = (headroom_bytes >= (2560ull << 20)) ? (std::min<uint64_t>)(base_pcr, 384ull << 20) : base_pcr;
     if (extra_post_complement_bytes > 0) {
+        const uint64_t unabsorbed =
+            extra_post_complement_bytes > slack ? (extra_post_complement_bytes - slack) : 0ull;
         if (tight_ram_host && pcr > (384ull << 20)) {
-            pcr = (std::max<uint64_t>)(pcr, (384ull << 20) + extra_post_complement_bytes);
+            pcr = (std::max<uint64_t>)(pcr, (384ull << 20) + unabsorbed);
         } else {
-            pcr += extra_post_complement_bytes;
+            pcr += unabsorbed;
         }
     }
     return pcr;
@@ -3451,7 +3455,8 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t per = expert_blob_bytes(f.layer, f.e);
             const uint64_t off = expert_file_offset(f.layer, f.e);
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            const bool exact_in_place =
+            const bool allow_in_place = f.in_place || n == 1;
+            const bool exact_in_place = allow_in_place &&
                 (off % kSector == 0) && (((uintptr_t) f.dst) % kSector == 0) && (per % kSector == 0);
             const bool in_place =
                 exact_in_place || (f.in_place && ((uintptr_t) f.dst - (uintptr_t) (off - a0)) % kSector == 0);
@@ -3468,7 +3473,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const Map& m = maps_[(size_t) role_file_[i]];
             const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * per;
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            const bool exact_in_place =
+            const bool exact_in_place = (f.in_place || n == 1) &&
                 (off % kSector == 0) && (((uintptr_t) (f.dst + at)) % kSector == 0) && (per % kSector == 0);
             sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0, exact_in_place, exact_in_place});
             at += per;
@@ -3724,7 +3729,8 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t per = expert_blob_bytes(f.layer, f.e);
             const uint64_t off = expert_file_offset(f.layer, f.e);
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            const bool exact_in_place =
+            const bool allow_in_place = f.in_place || n == 1;
+            const bool exact_in_place = allow_in_place &&
                 (off % kSector == 0) && (((uintptr_t) f.dst) % kSector == 0) && (per % kSector == 0);
             const bool in_place =
                 exact_in_place || (f.in_place && ((uintptr_t) f.dst - (uintptr_t) (off - a0)) % kSector == 0);
@@ -3741,7 +3747,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const Map& m = maps_[(size_t) role_file_[i]];
             const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * per;
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            const bool exact_in_place =
+            const bool exact_in_place = (f.in_place || n == 1) &&
                 (off % kSector == 0) && (((uintptr_t) (f.dst + at)) % kSector == 0) && (per % kSector == 0);
             sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0, exact_in_place, exact_in_place});
             at += per;
@@ -4867,20 +4873,23 @@ bool FileExpertSource::commit_bg_complement(std::string& err) {
         lock_off = partial_pin > 0 ? (std::min<uint64_t>)(p.bytes, (partial_pin + kPage - 1) & ~(kPage - 1)) : 0;
         if (lock_off < p.bytes) {
 #if defined(_WIN32)
-            const bool want_win_lock = [] {
+            const bool skip_win_lock = partial_on && [] {
                 const char* v = std::getenv("STRATA_WIN_LOCK_TAIL");
-                return v != nullptr && v[0] == '1';
+                return v != nullptr && v[0] == '0';
             }();
-            if (!want_win_lock && partial_on) {
-                // Leave the unregistered tail pageable under WDDM bounded host registration so working-set
-                // locks do not compete with the shared adapter budget or trigger error 1314 step-down retries.
-                note += (note.empty() ? "" : "; ") + std::string("unregistered tail kept pageable (WDDM)");
+            if (skip_win_lock) {
+                note += (note.empty() ? "" : "; ") + std::string("unregistered tail kept pageable (STRATA_WIN_LOCK_TAIL=0)");
             } else
 #endif
             {
                 const strata::platform::LockResult lr =
                     strata::platform::lock_resident((uint8_t*) p.arena + lock_off, p.bytes - lock_off);
                 locked = lr.locked_bytes;
+#if defined(_WIN32)
+                if (partial_on && !lr.ok && lr.note.find("error 1314") != std::string::npos) {
+                    note += (note.empty() ? "" : "; ") + std::string("unregistered tail pageable (WDDM: no working-set privilege)");
+                } else
+#endif
                 if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
             }
         }
@@ -5765,11 +5774,11 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
 #if defined(_WIN32)
                 const bool skip_win_tail_lock = partial_on && [] {
                     const char* v = std::getenv("STRATA_WIN_LOCK_TAIL");
-                    return !(v != nullptr && v[0] == '1');
+                    return v != nullptr && v[0] == '0';
                 }();
                 if (lock_off < bytes && skip_win_tail_lock) {
                     locked = 0;
-                    note += (note.empty() ? "" : "; ") + std::string("unregistered tail kept pageable (WDDM)");
+                    note += (note.empty() ? "" : "; ") + std::string("unregistered tail kept pageable (STRATA_WIN_LOCK_TAIL=0)");
                 } else
 #endif
                 {
@@ -5777,19 +5786,27 @@ bool FileExpertSource::pin_cache_complement_from_snapshot(
                         lock_off < bytes ? strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
                                          : strata::platform::LockResult{true, 0, ""};
                     locked = lr.locked_bytes;
-                    if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
-                    if (lock_off < bytes && (!lr.ok || lr.locked_bytes < bytes - lock_off)) {
 #if defined(_WIN32)
-                        std::fprintf(stderr, "FileExpertSource: WARNING: locked only %.2f of %.2f GiB RAM tail (%s); "
-                                             "run `powershell -ExecutionPolicy Bypass -File tools\\windows\\prep_ram.ps1` "
-                                             "to free standby RAM without closing apps\n",
-                                     (double) lr.locked_bytes / 1073741824.0, (double) (bytes - lock_off) / 1073741824.0,
-                                     lr.note.c_str());
-#else
-                        std::fprintf(stderr, "FileExpertSource: WARNING: could not lock %.2f GiB RAM tail (%s); "
-                                             "run `ulimit -l unlimited` so cold RAM experts stay resident\n",
-                                     (double) (bytes - lock_off) / 1073741824.0, lr.note.c_str());
+                    const bool priv_1314 = partial_on && !lr.ok && lr.note.find("error 1314") != std::string::npos;
+                    if (priv_1314) {
+                        note += (note.empty() ? "" : "; ") + std::string("unregistered tail pageable (WDDM: no working-set privilege)");
+                    } else
 #endif
+                    {
+                        if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
+                        if (lock_off < bytes && (!lr.ok || lr.locked_bytes < bytes - lock_off)) {
+#if defined(_WIN32)
+                            std::fprintf(stderr, "FileExpertSource: WARNING: locked only %.2f of %.2f GiB RAM tail (%s); "
+                                                 "run `powershell -ExecutionPolicy Bypass -File tools\\windows\\prep_ram.ps1` "
+                                                 "to free standby RAM without closing apps\n",
+                                         (double) lr.locked_bytes / 1073741824.0, (double) (bytes - lock_off) / 1073741824.0,
+                                         lr.note.c_str());
+#else
+                            std::fprintf(stderr, "FileExpertSource: WARNING: could not lock %.2f GiB RAM tail (%s); "
+                                                 "run `ulimit -l unlimited` so cold RAM experts stay resident\n",
+                                         (double) (bytes - lock_off) / 1073741824.0, lr.note.c_str());
+#endif
+                        }
                     }
                 }
             }

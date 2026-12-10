@@ -5,6 +5,7 @@
 //     kExl3TensorCorePerm layout in-register with zero weight shuffles.
 //   - Fused 2D H_128 FP16 reconstruction kernel (warp-FWHT, only 2 __syncthreads per 128x128 block).
 #include "strata/kernels/exl3_kernels.hpp"
+#include "strata/platform/slender_env.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2807,8 +2808,12 @@ void exl3_prefill_experts(const Exl3PrefillBatch& b,
     const Exl3PfTables tb = exl3_pf_tables(const_cast<void*>(scratch), n_expert);
     const int64_t max_tiles = (n_rows / kExl3PrefillTileRows) + static_cast<int64_t>(b.e1 - b.e0);
     static const bool f16acc = [] {
-        const char* v = std::getenv("SLENDER_EXL3_PF_F16ACC");
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        const char* v = slender::env_get("EXL3_PF_F16ACC");
+        const bool on = v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        if (on) {
+            std::fprintf(stderr, "slenderengine: EXL3 prefill FP16 accumulation ON (SLENDER_EXL3_PF_F16ACC=1)\n");
+        }
+        return on;
     }();
     const unsigned gu_blocks = static_cast<unsigned>(
         (std::min<int64_t>)(max_tiles * 2 * (n_ff / 128), 131072));
