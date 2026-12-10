@@ -803,25 +803,26 @@ static int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the roun
     static const int64_t v = [] { const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
     return v;
 }
-// STRATA_PF_SG_DOT (CUDA opt-in =1, default 0): vectorized BF16 dot-product kernel for shared-expert scalar gate m.sg.
+// STRATA_PF_SG_DOT (CUDA default ON = 1, =0 opts out): vectorized BF16 dot-product kernel for shared-expert scalar gate m.sg.
 inline bool pf_sg_dot() {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     static const bool on = [] {
         const char* e = std::getenv("STRATA_PF_SG_DOT");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
     }();
     return on;
 #else
     return false;
 #endif
 }
-// STRATA_PF_FUSE_INJECT (CUDA opt-in =1, =2 live parity check vs bf16_proj, default 0): fuse next half's HC inject
+// STRATA_PF_FUSE_INJECT (CUDA default ON = 1, =0 opts out, =2 live parity check vs bf16_proj): fuse next half's HC inject
 // dot product (xn16 @ wi^T) into gr_write_norm_rs_tok_kernel, skipping the separate bf16_proj GEMM over xn16.
 inline int pf_fuse_inject_mode() {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     static const int mode = [] {
         const char* e = std::getenv("STRATA_PF_FUSE_INJECT");
-        if (e == nullptr || e[0] == '\0' || e[0] == '0') return 0;
+        if (e == nullptr || e[0] == '\0') return 1;
+        if (e[0] == '0') return 0;
         return e[0] == '2' ? 2 : 1;
     }();
     return mode;

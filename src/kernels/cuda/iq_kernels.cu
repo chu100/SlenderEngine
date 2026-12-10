@@ -2477,9 +2477,11 @@ bool native_expert_sh9_enabled() {
     if (cur == 0) {
         int maj = 0, mnr = 0;
         cudaFuncAttributes fa{};
-        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        strata::cc_major_of(maj) == 12 && strata::cc_minor_of(mnr) == 0 &&
+        const bool got_cc = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        const int cmaj = strata::cc_major_of(maj), cmnr = strata::cc_minor_of(mnr);
+        const bool ok = got_cc &&
+                        ((cmaj == 12 && cmnr == 0) || (cmaj == 8 && cmnr == 9)) &&
                         cudaFuncGetAttributes(&fa, native_gu_fused_sh9_kernel<12>) == cudaSuccess &&
                         fa.binaryVersion >= 75;
         (void) cudaGetLastError();

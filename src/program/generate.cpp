@@ -7052,7 +7052,7 @@ int main(int argc, char** argv) {
         }
         if (probed_any && min_major >= 8) {
             if (o.batch >= 2) return strata::core::GdnStateDtype::BF16;
-            if (min_vram != SIZE_MAX && min_vram <= (13ull << 30))
+            if (min_vram != SIZE_MAX && min_vram <= (17ull << 30))
                 return strata::core::GdnStateDtype::BF16;
         }
 #elif defined(STRATA_USE_HIP)

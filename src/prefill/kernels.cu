@@ -2171,8 +2171,7 @@ int gdn_tc_tiles() {
     }();
     const bool tiles4 = tiles4_env >= 0 ? (tiles4_env != 0) : (cc_of_dev[dev] == 120 || cc_of_dev[dev] == 89);
     if (tiles4 && sms_of[dev] >= 2 * hv) return 4;
-    if (sms_of[dev] >= 2 * hv) return 2;
-    if (sms_of[dev] < hv && sms_of[dev] >= 24) return 2;
+    if (sms_of[dev] >= 24) return 2;
     return 1;
 }
 int gdn_tc_8c_mode() {
