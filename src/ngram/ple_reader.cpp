@@ -33,6 +33,9 @@ namespace {
 constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
+constexpr uint32_t kMaxCoalescePages = 4;                  // 16 KiB max contiguous direct-I/O read span
+constexpr uint32_t kSlotBytes = kMaxCoalescePages * PAGE;  // 16 KiB per aligned bounce slot
+constexpr int kHarvestBatch = 128;                         // completions harvested per DirectFile::wait()
 
 /// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
 struct RowCache {
@@ -90,7 +93,7 @@ struct Miss {
 
 struct Job {
     uint64_t offset = 0;   // aligned file offset
-    uint32_t length = 0;   // PAGE or 2 * PAGE (a row that straddles a page boundary)
+    uint32_t length = 0;   // PAGE .. kSlotBytes (coalesced contiguous 4 KiB pages, up to 16 KiB)
     uint32_t ticket = 0;
     uint32_t use_begin = 0;// slice [use_begin, use_begin + use_count) in TicketState::uses
     uint32_t use_count = 0;
@@ -148,7 +151,7 @@ struct PleReader::Impl {
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
     uint32_t max_inflight = 0;
-    uint8_t* slab = nullptr;              // max_inflight slots of 2 pages
+    uint8_t* slab = nullptr;              // max_inflight slots of kSlotBytes (16 KiB, 4 KiB aligned)
     std::vector<uint32_t> free_slots;
     std::vector<Job> inflight;            // indexed by slot
     std::vector<Completion> delayed;      // completed but held back by fault injection
@@ -176,7 +179,7 @@ struct PleReader::Impl {
     std::condition_variable cv_done;      // collectors: a ticket may have completed
     std::thread worker;
 
-    uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * 2 * PAGE; }
+    uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * kSlotBytes; }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
 
     void cancel_queued() {
@@ -245,7 +248,7 @@ struct PleReader::Impl {
         queue.push_back(std::move(j));
     }
 
-    bool finish(const Completion& c) {
+    bool finish(const Completion& c, bool do_pump = true) {
         const uint32_t s = (uint32_t) c.tag;
         if (s >= inflight.size()) {
             error = "PleReader: invalid table-read completion";
@@ -262,7 +265,7 @@ struct PleReader::Impl {
             }
             j.keepalive = false;
             free_slots.push_back(s);
-            return error.empty() ? pump() : true;
+            return (do_pump && error.empty()) ? pump() : true;
         }
         if (!c.ok) {
             error = "PleReader: a table read failed";
@@ -297,7 +300,7 @@ struct PleReader::Impl {
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
         j.use_begin = j.use_count = 0;
         free_slots.push_back(s);
-        return error.empty() ? pump() : true;
+        return (do_pump && error.empty()) ? pump() : true;
     }
 
     /// Completions (or wake packets) just returned by `file.wait`, applying fault injection.
@@ -316,33 +319,37 @@ struct PleReader::Impl {
                 ++stats.late_injected;
                 continue;
             }
-            if (!finish(got[i])) ok = false;   // drain the rest of this batch so no completed slot is stranded
+            if (!finish(got[i], /*do_pump=*/false)) ok = false;   // drain the rest of this batch so no completed slot is stranded
         }
+        if (ok && error.empty() && !pump()) ok = false;
         return ok;
     }
 
     bool release_delayed() {
         const double now = now_us();
+        bool released = false;
         for (size_t i = 0; i < delayed.size();) {
             if (now - inflight[(uint32_t) delayed[i].tag].issued_us >= delay_us) {
                 const Completion c = delayed[i];
                 delayed.erase(delayed.begin() + (ptrdiff_t) i);
-                if (!finish(c)) return false;
+                released = true;
+                if (!finish(c, /*do_pump=*/false)) return false;
             } else {
                 ++i;
             }
         }
+        if (released && error.empty() && !pump()) return false;
         return true;
     }
 
     /// Caller-thread mode: process whatever has completed; blocks up to `timeout_ms` for the first completion.
     bool drain(int timeout_ms) {
-        Completion got[64];
+        Completion got[kHarvestBatch];
         if (!delayed.empty()) {
             if (!release_delayed()) return false;
             timeout_ms = 0;                        // keep polling the held completions
         }
-        const int n = file.wait(got, 64, timeout_ms);
+        const int n = file.wait(got, kHarvestBatch, timeout_ms);
         return process(got, n);
     }
 
@@ -368,8 +375,8 @@ struct PleReader::Impl {
             // Block in the port WITHOUT the lock, so `issue` can queue work; `issue` wakes us with a packet.
             const int timeout = delayed.empty() ? -1 : 0;
             lk.unlock();
-            Completion got[64];
-            const int n = file.wait(got, 64, timeout);
+            Completion got[kHarvestBatch];
+            const int n = file.wait(got, kHarvestBatch, timeout);
             lk.lock();
             if (!process(got, n) && error.empty()) error = "PleReader: read failed";
             cv_done.notify_all();
@@ -398,7 +405,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
     impl_->max_inflight = max_inflight;
-    impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * 2 * PAGE);
+    impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * kSlotBytes);
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
     impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
@@ -444,8 +451,8 @@ void PleReader::close() {
     // stopped on an error).
     if (m.file.is_open()) {
         while (m.free_slots.size() < m.max_inflight) {
-            Completion c[64];
-            const int n = m.file.wait(c, 64, -1);
+            Completion c[kHarvestBatch];
+            const int n = m.file.wait(c, kHarvestBatch, -1);
             if (n == 0) break;
             for (int i = 0; i < n; ++i)
                 if (c[i].tag != DirectFile::WAKE_TAG) m.free_slots.push_back((uint32_t) c[i].tag);
@@ -537,20 +544,33 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     ts.uses.reserve(n_miss);
     uint32_t n_jobs = 0;
     for (size_t k = 0; k < n_miss;) {
-        const uint64_t first = misses[k].first;
+        const uint64_t job_start = misses[k].first;
+        uint64_t job_end = job_start + misses[k].length;
         size_t end = k + 1;
-        uint32_t length = misses[k].length;
-        while (end < n_miss && misses[end].first == first) {
-            if (misses[end].length > length) length = misses[end].length;
-            ++m.stats.dedup_rows;
-            ++end;
+        while (end < n_miss) {
+            const uint64_t next_start = misses[end].first;
+            const uint64_t next_end = next_start + misses[end].length;
+            const uint64_t merged_end = next_end > job_end ? next_end : job_end;
+            // Coalesce identical, overlapping, or immediately adjacent 4 KiB pages up to kSlotBytes (16 KiB)
+            // into one aligned direct read (zero gap pages read; 4 KiB sector alignment preserved).
+            if (next_start <= job_end && (merged_end - job_start) <= kSlotBytes) {
+                job_end = merged_end;
+                ++m.stats.dedup_rows;
+                ++end;
+            } else {
+                break;
+            }
         }
+        const uint32_t job_len = (uint32_t) (job_end - job_start);
         const uint32_t use_begin = (uint32_t) ts.uses.size();
         const uint32_t use_count = (uint32_t) (end - k);
-        for (; k < end; ++k) ts.uses.push_back(Use{misses[k].row, misses[k].in_page, misses[k].dst});
+        for (; k < end; ++k) {
+            const uint32_t in_buf = (uint32_t) ((misses[k].first - job_start) + (uint64_t) misses[k].in_page);
+            ts.uses.push_back(Use{misses[k].row, in_buf, misses[k].dst});
+        }
         Job j;
-        j.offset = first;
-        j.length = length;
+        j.offset = job_start;
+        j.length = job_len;
         j.ticket = id;
         j.use_begin = use_begin;
         j.use_count = use_count;

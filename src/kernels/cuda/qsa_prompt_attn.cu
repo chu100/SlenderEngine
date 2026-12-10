@@ -669,6 +669,11 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     const int g = prompt_attn_group_size(s);
+    if (pools.k_nvfp4 != nullptr && pools.v_nvfp4 != nullptr && s.head_dim == HD && g != 0 &&
+        cap > 0 && ids && steps && pools.page_table) {
+        if (hip_qsa_prompt_attn_nvfp4_launch(q, pools, ids, steps, cap, s, nullptr, n_q, stream, qf, o16, ld16))
+            return true;
+    }
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && pools.k_nvfp4 == nullptr && pools.v_nvfp4 == nullptr && s.head_dim == HD && g != 0 &&
         cap > 0 && ids && steps && pools.page_table) {
@@ -703,6 +708,12 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 #if defined(STRATA_HIP_GFX906)
     return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
 #elif defined(__HIPCC__)
+    // Native RDNA wave32 NVFP4-KV prompt FlashAttention (SLENDER_HIP_NATIVE_QSA=0 or STRATA_PROMPT_ATTN_NVFP4=0 opts out).
+    if (pools.k_nvfp4 != nullptr && pools.v_nvfp4 != nullptr && s.head_dim == HD && g != 0 &&
+        cap > 0 && ids && steps && pools.page_table) {
+        if (hip_qsa_prompt_attn_nvfp4_launch(q, pools, ids, steps, cap, s, attn, n_q, stream))
+            return true;
+    }
     // Native RDNA wave32 int8-KV prompt attention (sdot4+fdot2 on RDNA2, WMMA iu8+f16 on RDNA3/4;
     // SLENDER_HIP_NATIVE_QSA=0 opts out to existing WMMA / FP32 decode fallback).
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&

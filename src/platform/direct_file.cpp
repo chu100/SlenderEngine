@@ -3,11 +3,14 @@
 #include "strata/platform/aux_cpus.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -58,56 +61,186 @@ struct Pending {
     uint64_t tag;
 };
 
-/// The number of issuing threads: STRATA_IO_THREADS, else 4 (Windows: overlapped submits) / 16 (Linux: each
+/// The number of issuing threads: STRATA_IO_THREADS, else 4..8 (Windows: overlapped submits) / 16 (Linux: each
 /// thread does one blocking pread, so the thread count is the queue depth).
 int io_threads(int dflt) {
     const char* v = std::getenv("STRATA_IO_THREADS");
     const int n = v ? std::atoi(v) : dflt;
     return std::clamp(n, 1, 64);
 }
+
+inline void cpu_relax() {
+#if defined(_WIN32)
+    YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+/// Bounded lock-free MPMC ring (Vyukov sequence numbers) to eliminate per-read mutex contention on both
+/// Windows IOCP submission and POSIX pread submission/completion hot paths.
+template <typename T, size_t Cap>
+struct LockFreeRing {
+    static_assert((Cap & (Cap - 1)) == 0, "LockFreeRing capacity must be a power of 2");
+    static constexpr size_t kMask = Cap - 1;
+
+    struct Slot {
+        std::atomic<size_t> seq;
+        T item;
+    };
+
+    std::unique_ptr<Slot[]> slots;
+    alignas(64) std::atomic<size_t> head{0};
+    alignas(64) std::atomic<size_t> tail{0};
+
+    LockFreeRing() : slots(new Slot[Cap]) {
+        for (size_t i = 0; i < Cap; ++i) slots[i].seq.store(i, std::memory_order_relaxed);
+    }
+
+    void reset() {
+        head.store(0, std::memory_order_relaxed);
+        tail.store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i < Cap; ++i) slots[i].seq.store(i, std::memory_order_relaxed);
+    }
+
+    bool try_push(const T& v) {
+        size_t pos = tail.load(std::memory_order_relaxed);
+        for (;;) {
+            Slot& s = slots[pos & kMask];
+            const size_t seq = s.seq.load(std::memory_order_acquire);
+            const ptrdiff_t diff = (ptrdiff_t) (seq - pos);
+            if (diff == 0) {
+                if (tail.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+                    s.item = v;
+                    s.seq.store(pos + 1, std::memory_order_release);
+                    return true;
+                }
+            } else if (diff < 0) {
+                return false;   // full
+            } else {
+                pos = tail.load(std::memory_order_relaxed);
+            }
+        }
+    }
+
+    bool try_pop(T& out) {
+        size_t pos = head.load(std::memory_order_relaxed);
+        for (;;) {
+            Slot& s = slots[pos & kMask];
+            const size_t seq = s.seq.load(std::memory_order_acquire);
+            const ptrdiff_t diff = (ptrdiff_t) (seq - (pos + 1));
+            if (diff == 0) {
+                if (head.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+                    out = s.item;
+                    s.seq.store(pos + Cap, std::memory_order_release);
+                    return true;
+                }
+            } else if (diff < 0) {
+                return false;   // empty
+            } else {
+                pos = head.load(std::memory_order_relaxed);
+            }
+        }
+    }
+};
+
+constexpr size_t kRingCap = 2048;
 }  // namespace
 
 #if defined(_WIN32)
 // ------------------------------------------------------------------------------------------------ Windows
 namespace {
+constexpr uint32_t kReqPoolCap = 2048;
+constexpr uint32_t kInvalidReqIdx = 0xFFFFFFFFu;
+
 /// One in-flight request. The OVERLAPPED must be the first member so a completion packet's OVERLAPPED*
 /// converts back to the request.
 struct Req {
     OVERLAPPED ov;
     uint64_t tag;
+    uint32_t next_free;
+    uint32_t pool_idx;
 };
+static_assert(offsetof(Req, ov) == 0, "OVERLAPPED must be the first member of Req");
 }  // namespace
 
 struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
     HANDLE port = nullptr;
     uint64_t size = 0;
-    std::mutex mu;                      // everything below
-    std::deque<Req*> free_reqs;
-    std::vector<Req*> all_reqs;
-    std::deque<Completion> immediate;   // requests that completed without a port packet (EOF) or failed
-    std::deque<Pending> queue;          // submitted, not yet issued
+
+    // Pre-allocated Req slot array + ABA-safe lock-free free-list (32-bit generation | 32-bit index).
+    std::unique_ptr<Req[]> req_pool;
+    alignas(64) std::atomic<uint64_t> free_head{0};
+
+    // Lock-free submission ring + overflow fallback (only touched if > kRingCap queued at once).
+    LockFreeRing<Pending, kRingCap> ring;
+    std::mutex wake_mu;
     std::condition_variable cv;
-    bool stop = false;
+    std::deque<Pending> overflow_queue;
+    std::atomic<uint32_t> overflow_count{0};
+    alignas(64) std::atomic<int64_t> pending_count{0};
+    alignas(64) std::atomic<uint32_t> sleepers{0};
+    std::atomic<bool> stop{false};
+
+    // Immediate completions (EOF / failed ReadFile before IOCP packet); guarded by imm_mu, bypassed via atomic count.
+    std::mutex imm_mu;
+    std::deque<Completion> immediate;
+    std::atomic<uint32_t> immediate_count{0};
+
     std::vector<std::thread> pool;
 
-    Req* take() {
-        if (free_reqs.empty()) {
-            Req* r = new Req();
-            all_reqs.push_back(r);
-            return r;
+    Impl() : req_pool(new Req[kReqPoolCap]) {
+        for (uint32_t i = 0; i < kReqPoolCap; ++i) {
+            req_pool[i].pool_idx = i;
+            req_pool[i].next_free = (i + 1u < kReqPoolCap) ? (i + 1u) : kInvalidReqIdx;
         }
-        Req* r = free_reqs.front();
-        free_reqs.pop_front();
-        return r;
+        free_head.store(0ull, std::memory_order_relaxed);
+    }
+
+    Req* alloc_req() {
+        uint64_t head = free_head.load(std::memory_order_acquire);
+        for (;;) {
+            const uint32_t idx = (uint32_t) (head & 0xFFFFFFFFull);
+            if (idx == kInvalidReqIdx) {
+                Req* r = new Req();
+                r->next_free = kInvalidReqIdx;
+                r->pool_idx = kInvalidReqIdx;
+                return r;
+            }
+            const uint32_t next = req_pool[idx].next_free;
+            const uint64_t next_head = (((head >> 32) + 1ull) << 32) | (uint64_t) next;
+            if (free_head.compare_exchange_weak(head, next_head, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return &req_pool[idx];
+            }
+        }
+    }
+
+    void free_req(Req* r) {
+        if (r->pool_idx == kInvalidReqIdx) {
+            delete r;
+            return;
+        }
+        free_req_chain(r->pool_idx, r->pool_idx);
+    }
+
+    void free_req_chain(uint32_t first_idx, uint32_t last_idx) {
+        uint64_t head = free_head.load(std::memory_order_relaxed);
+        for (;;) {
+            req_pool[last_idx].next_free = (uint32_t) (head & 0xFFFFFFFFull);
+            const uint64_t new_head = (((head >> 32) + 1ull) << 32) | (uint64_t) first_idx;
+            if (free_head.compare_exchange_weak(head, new_head, std::memory_order_release, std::memory_order_relaxed)) {
+                return;
+            }
+        }
     }
 
     void issue(const Pending& p) {
-        Req* r;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            r = take();
-        }
+        Req* r = alloc_req();
         std::memset(&r->ov, 0, sizeof r->ov);
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
         r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
@@ -115,44 +248,96 @@ struct DirectFile::Impl {
         if (!ReadFile(file, p.buffer, p.length, nullptr, &r->ov)) {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
-                std::lock_guard<std::mutex> lk(mu);
-                free_reqs.push_back(r);
-                // at or past end of file: a zero-byte completion; anything else: a failed one
-                immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
+                free_req(r);
+                {
+                    std::lock_guard<std::mutex> lk(imm_mu);
+                    // at or past end of file: a zero-byte completion; anything else: a failed one
+                    immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
+                    immediate_count.fetch_add(1, std::memory_order_release);
+                }
                 PostQueuedCompletionStatus(port, 0, 0, nullptr);   // wake a waiter to collect it
             }
         }
     }
 
+    bool try_take_pending_locked(Pending& p) {
+        if (ring.try_pop(p)) {
+            pending_count.fetch_sub(1, std::memory_order_seq_cst);
+            return true;
+        }
+        if (!overflow_queue.empty()) {
+            p = overflow_queue.front();
+            overflow_queue.pop_front();
+            overflow_count.fetch_sub(1, std::memory_order_release);
+            pending_count.fetch_sub(1, std::memory_order_seq_cst);
+            return true;
+        }
+        return false;
+    }
+
+    bool try_take_pending(Pending& p) {
+        if (ring.try_pop(p)) {
+            pending_count.fetch_sub(1, std::memory_order_seq_cst);
+            return true;
+        }
+        if (overflow_count.load(std::memory_order_acquire) > 0) {
+            std::lock_guard<std::mutex> lk(wake_mu);
+            return try_take_pending_locked(p);
+        }
+        return false;
+    }
+
     void worker() {
-        std::unique_lock<std::mutex> lk(mu);
+        Pending p;
         for (;;) {
-            cv.wait(lk, [&] { return stop || !queue.empty(); });
-            if (stop && queue.empty()) return;
-            const Pending p = queue.front();
-            queue.pop_front();
+            if (try_take_pending(p)) {
+                issue(p);
+                continue;
+            }
+            bool got = false;
+            for (int spin = 0; spin < 32; ++spin) {
+                if (try_take_pending(p)) { got = true; break; }
+                if (stop.load(std::memory_order_acquire)) break;
+                cpu_relax();
+            }
+            if (got) {
+                issue(p);
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(wake_mu);
+            sleepers.fetch_add(1, std::memory_order_seq_cst);
+            if (!stop.load(std::memory_order_seq_cst) && pending_count.load(std::memory_order_seq_cst) <= 0) {
+                cv.wait(lk, [&] {
+                    return stop.load(std::memory_order_acquire) ||
+                           pending_count.load(std::memory_order_acquire) > 0;
+                });
+            }
+            sleepers.fetch_sub(1, std::memory_order_relaxed);
+            if (stop.load(std::memory_order_acquire)) {
+                if (!try_take_pending_locked(p)) return;
+                lk.unlock();
+                issue(p);
+                continue;
+            }
             lk.unlock();
-            issue(p);
-            lk.lock();
         }
     }
 
     void stop_pool() {
         {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
+            std::lock_guard<std::mutex> lk(wake_mu);
+            stop.store(true, std::memory_order_seq_cst);
         }
         cv.notify_all();
         for (std::thread& t : pool) t.join();
         pool.clear();
-        stop = false;
+        stop.store(false, std::memory_order_relaxed);
     }
 };
 
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() {
     close();
-    for (Req* r : impl_->all_reqs) delete r;
     delete impl_;
 }
 
@@ -197,8 +382,18 @@ void DirectFile::close() {
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
     impl_->size = 0;
-    impl_->immediate.clear();
-    impl_->queue.clear();
+    {
+        std::lock_guard<std::mutex> lk(impl_->imm_mu);
+        impl_->immediate.clear();
+        impl_->immediate_count.store(0, std::memory_order_relaxed);
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->wake_mu);
+        impl_->overflow_queue.clear();
+        impl_->overflow_count.store(0, std::memory_order_relaxed);
+    }
+    impl_->ring.reset();
+    impl_->pending_count.store(0, std::memory_order_relaxed);
 }
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
@@ -210,37 +405,48 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
         err = "DirectFile: unaligned request";
         return false;
     }
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+    const Pending p{offset, buffer, length, tag};
+    if (impl_->ring.try_push(p)) {
+        impl_->pending_count.fetch_add(1, std::memory_order_seq_cst);
+    } else {
+        std::lock_guard<std::mutex> lk(impl_->wake_mu);
+        impl_->overflow_queue.push_back(p);
+        impl_->overflow_count.fetch_add(1, std::memory_order_release);
+        impl_->pending_count.fetch_add(1, std::memory_order_seq_cst);
     }
-    impl_->cv.notify_one();
+    if (impl_->sleepers.load(std::memory_order_seq_cst) > 0) {
+        {
+            std::lock_guard<std::mutex> lk(impl_->wake_mu);
+        }
+        impl_->cv.notify_one();
+    }
     return true;
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
+    if (max <= 0) return 0;
     int n = 0;
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->immediate_count.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lk(impl_->imm_mu);
         while (n < max && !impl_->immediate.empty()) {
             out[n++] = impl_->immediate.front();
             impl_->immediate.pop_front();
+            impl_->immediate_count.fetch_sub(1, std::memory_order_relaxed);
         }
     }
     if (n == max || !is_open()) return n;
-    OVERLAPPED_ENTRY entries[64];
-    const ULONG want = (ULONG) (max - n < 64 ? max - n : 64);
+    constexpr ULONG kMaxEntries = 128;
+    OVERLAPPED_ENTRY entries[kMaxEntries];
+    const ULONG want = (ULONG) (max - n < (int) kMaxEntries ? max - n : (int) kMaxEntries);
     ULONG got = 0;
     const DWORD t = timeout_ms < 0 ? INFINITE : (DWORD) timeout_ms;
     if (!GetQueuedCompletionStatusEx(impl_->port, entries, want, &got, n > 0 ? 0 : t, FALSE)) return n;
-    std::lock_guard<std::mutex> lk(impl_->mu);
+    bool saw_wake = false;
+    uint32_t chain_first = kInvalidReqIdx;
+    uint32_t chain_last = kInvalidReqIdx;
     for (ULONG i = 0; i < got; ++i) {
-        if (entries[i].lpOverlapped == nullptr) {          // a wake() packet (or an immediate completion's nudge)
-            while (n < max && !impl_->immediate.empty()) {
-                out[n++] = impl_->immediate.front();
-                impl_->immediate.pop_front();
-            }
-            if (n < max) out[n++] = Completion{WAKE_TAG, 0, true};
+        if (entries[i].lpOverlapped == nullptr) {   // a wake() packet (or an immediate completion's nudge)
+            saw_wake = true;
             continue;
         }
         Req* r = (Req*) entries[i].lpOverlapped;
@@ -251,8 +457,25 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         // STATUS_END_OF_FILE (0xC0000011) is a legal short read at the table's last page.
         c.ok = status == 0 || status == 0xC0000011u;
         out[n++] = c;
-        impl_->free_reqs.push_back(r);
+        if (r->pool_idx == kInvalidReqIdx) {
+            delete r;
+        } else {
+            const uint32_t idx = r->pool_idx;
+            r->next_free = chain_first;
+            chain_first = idx;
+            if (chain_last == kInvalidReqIdx) chain_last = idx;
+        }
     }
+    if (chain_first != kInvalidReqIdx) impl_->free_req_chain(chain_first, chain_last);
+    if (saw_wake && impl_->immediate_count.load(std::memory_order_acquire) > 0 && n < max) {
+        std::lock_guard<std::mutex> lk(impl_->imm_mu);
+        while (n < max && !impl_->immediate.empty()) {
+            out[n++] = impl_->immediate.front();
+            impl_->immediate.pop_front();
+            impl_->immediate_count.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    if (saw_wake && n < max) out[n++] = Completion{WAKE_TAG, 0, true};
     return n;
 }
 
@@ -263,42 +486,142 @@ void DirectFile::wake() {
 #else
 // ------------------------------------------------------------------------------------------------ POSIX
 // perf-review F-2: a pool of threads, each doing blocking O_DIRECT preads, so reads run in parallel (the thread
-// count is the queue depth).  It replaced one synchronous pread inside `submit`, which read the n-gram table's
-// rows one at a time.
+// count is the queue depth).  Lock-free submission and completion rings avoid global mutex contention across all
+// 16 I/O threads during large prefill PLE batches.
 struct DirectFile::Impl {
     int fd = -1;
     uint64_t size = 0;
-    std::mutex mu;
-    std::condition_variable cv_work, cv_done;
-    std::deque<Pending> queue;
-    std::deque<Completion> done;
-    bool stop = false;
+
+    LockFreeRing<Pending, kRingCap> ring;
+    std::mutex work_mu;
+    std::condition_variable cv_work;
+    std::deque<Pending> overflow_queue;
+    std::atomic<uint32_t> overflow_count{0};
+    alignas(64) std::atomic<int64_t> pending_count{0};
+    alignas(64) std::atomic<uint32_t> work_sleepers{0};
+    std::atomic<bool> stop{false};
+
+    LockFreeRing<Completion, kRingCap> done_ring;
+    std::mutex done_mu;
+    std::condition_variable cv_done;
+    std::deque<Completion> done_overflow;
+    std::atomic<uint32_t> done_overflow_count{0};
+    alignas(64) std::atomic<int64_t> done_count{0};
+    alignas(64) std::atomic<uint32_t> done_waiters{0};
+
     std::vector<std::thread> pool;
 
+    bool try_take_pending_locked(Pending& p) {
+        if (ring.try_pop(p)) {
+            pending_count.fetch_sub(1, std::memory_order_seq_cst);
+            return true;
+        }
+        if (!overflow_queue.empty()) {
+            p = overflow_queue.front();
+            overflow_queue.pop_front();
+            overflow_count.fetch_sub(1, std::memory_order_release);
+            pending_count.fetch_sub(1, std::memory_order_seq_cst);
+            return true;
+        }
+        return false;
+    }
+
+    bool try_take_pending(Pending& p) {
+        if (ring.try_pop(p)) {
+            pending_count.fetch_sub(1, std::memory_order_seq_cst);
+            return true;
+        }
+        if (overflow_count.load(std::memory_order_acquire) > 0) {
+            std::lock_guard<std::mutex> lk(work_mu);
+            return try_take_pending_locked(p);
+        }
+        return false;
+    }
+
+    void push_done(const Completion& c, bool wake_all = false) {
+        if (done_ring.try_push(c)) {
+            done_count.fetch_add(1, std::memory_order_seq_cst);
+        } else {
+            std::lock_guard<std::mutex> lk(done_mu);
+            done_overflow.push_back(c);
+            done_overflow_count.fetch_add(1, std::memory_order_release);
+            done_count.fetch_add(1, std::memory_order_seq_cst);
+        }
+        if (done_waiters.load(std::memory_order_seq_cst) > 0) {
+            {
+                std::lock_guard<std::mutex> lk(done_mu);
+            }
+            if (wake_all) cv_done.notify_all();
+            else cv_done.notify_one();
+        }
+    }
+
+    int drain_done(Completion* out, int max) {
+        int n = 0;
+        while (n < max && done_ring.try_pop(out[n])) {
+            done_count.fetch_sub(1, std::memory_order_seq_cst);
+            ++n;
+        }
+        if (n < max && done_overflow_count.load(std::memory_order_acquire) > 0) {
+            std::lock_guard<std::mutex> lk(done_mu);
+            while (n < max && !done_overflow.empty()) {
+                out[n++] = done_overflow.front();
+                done_overflow.pop_front();
+                done_overflow_count.fetch_sub(1, std::memory_order_release);
+                done_count.fetch_sub(1, std::memory_order_seq_cst);
+            }
+        }
+        return n;
+    }
+
     void worker() {
-        std::unique_lock<std::mutex> lk(mu);
+        Pending p;
         for (;;) {
-            cv_work.wait(lk, [&] { return stop || !queue.empty(); });
-            if (stop && queue.empty()) return;
-            const Pending p = queue.front();
-            queue.pop_front();
+            if (try_take_pending(p)) {
+                const ssize_t got = pread(fd, p.buffer, p.length, (off_t) p.offset);
+                push_done(Completion{p.tag, got < 0 ? 0u : (uint32_t) got, got >= 0});
+                continue;
+            }
+            bool got_work = false;
+            for (int spin = 0; spin < 32; ++spin) {
+                if (try_take_pending(p)) { got_work = true; break; }
+                if (stop.load(std::memory_order_acquire)) break;
+                cpu_relax();
+            }
+            if (got_work) {
+                const ssize_t got = pread(fd, p.buffer, p.length, (off_t) p.offset);
+                push_done(Completion{p.tag, got < 0 ? 0u : (uint32_t) got, got >= 0});
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(work_mu);
+            work_sleepers.fetch_add(1, std::memory_order_seq_cst);
+            if (!stop.load(std::memory_order_seq_cst) && pending_count.load(std::memory_order_seq_cst) <= 0) {
+                cv_work.wait(lk, [&] {
+                    return stop.load(std::memory_order_acquire) ||
+                           pending_count.load(std::memory_order_acquire) > 0;
+                });
+            }
+            work_sleepers.fetch_sub(1, std::memory_order_relaxed);
+            if (stop.load(std::memory_order_acquire)) {
+                if (!try_take_pending_locked(p)) return;
+                lk.unlock();
+                const ssize_t got = pread(fd, p.buffer, p.length, (off_t) p.offset);
+                push_done(Completion{p.tag, got < 0 ? 0u : (uint32_t) got, got >= 0});
+                continue;
+            }
             lk.unlock();
-            const ssize_t got = pread(fd, p.buffer, p.length, (off_t) p.offset);
-            lk.lock();
-            done.push_back(Completion{p.tag, got < 0 ? 0u : (uint32_t) got, got >= 0});
-            cv_done.notify_all();
         }
     }
 
     void stop_pool() {
         {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
+            std::lock_guard<std::mutex> lk(work_mu);
+            stop.store(true, std::memory_order_seq_cst);
         }
         cv_work.notify_all();
         for (std::thread& t : pool) t.join();
         pool.clear();
-        stop = false;
+        stop.store(false, std::memory_order_relaxed);
     }
 };
 
@@ -327,45 +650,76 @@ void DirectFile::close() {
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
     impl_->size = 0;
-    impl_->done.clear();
-    impl_->queue.clear();
+    {
+        std::lock_guard<std::mutex> lk(impl_->work_mu);
+        impl_->overflow_queue.clear();
+        impl_->overflow_count.store(0, std::memory_order_relaxed);
+    }
+    impl_->ring.reset();
+    impl_->pending_count.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(impl_->done_mu);
+        impl_->done_overflow.clear();
+        impl_->done_overflow_count.store(0, std::memory_order_relaxed);
+    }
+    impl_->done_ring.reset();
+    impl_->done_count.store(0, std::memory_order_relaxed);
 }
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
     if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
         err = "DirectFile: unaligned request";
         return false;
     }
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+    const Pending p{offset, buffer, length, tag};
+    if (impl_->ring.try_push(p)) {
+        impl_->pending_count.fetch_add(1, std::memory_order_seq_cst);
+    } else {
+        std::lock_guard<std::mutex> lk(impl_->work_mu);
+        impl_->overflow_queue.push_back(p);
+        impl_->overflow_count.fetch_add(1, std::memory_order_release);
+        impl_->pending_count.fetch_add(1, std::memory_order_seq_cst);
     }
-    impl_->cv_work.notify_one();
+    if (impl_->work_sleepers.load(std::memory_order_seq_cst) > 0) {
+        {
+            std::lock_guard<std::mutex> lk(impl_->work_mu);
+        }
+        impl_->cv_work.notify_one();
+    }
     return true;
 }
 
 void DirectFile::wake() {
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->done.push_back(Completion{WAKE_TAG, 0, true});
-    impl_->cv_done.notify_all();
+    impl_->push_done(Completion{WAKE_TAG, 0, true}, /*wake_all=*/true);
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
-    std::unique_lock<std::mutex> lk(impl_->mu);
-    if (impl_->done.empty() && timeout_ms != 0) {
-        auto ready = [&] { return !impl_->done.empty(); };
-        if (timeout_ms < 0) impl_->cv_done.wait(lk, ready);
-        else impl_->cv_done.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready);
+    int n = impl_->drain_done(out, max);
+    if (n > 0 || timeout_ms == 0 || max <= 0) return n;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(impl_->done_mu);
+            impl_->done_waiters.fetch_add(1, std::memory_order_seq_cst);
+            bool ready = impl_->done_count.load(std::memory_order_seq_cst) > 0;
+            if (!ready) {
+                auto pred = [&] { return impl_->done_count.load(std::memory_order_acquire) > 0; };
+                if (timeout_ms < 0) {
+                    impl_->cv_done.wait(lk, pred);
+                    ready = true;
+                } else {
+                    ready = impl_->cv_done.wait_for(lk, std::chrono::milliseconds(timeout_ms), pred);
+                }
+            }
+            impl_->done_waiters.fetch_sub(1, std::memory_order_relaxed);
+            if (!ready) return 0;
+        }
+        n = impl_->drain_done(out, max);
+        if (n > 0 || timeout_ms >= 0) return n;
     }
-    int n = 0;
-    while (n < max && !impl_->done.empty()) {
-        out[n++] = impl_->done.front();
-        impl_->done.pop_front();
-    }
-    return n;
 }
 #endif
 

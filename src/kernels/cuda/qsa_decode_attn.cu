@@ -110,6 +110,74 @@ __device__ __forceinline__ __half2 e2m1x2_to_f16x2_fast(uint32_t u8) {
     h |= ((u8 & 0x08u) << 12) | ((u8 & 0x80u) << 24);
     return *reinterpret_cast<const __half2*>(&h);
 }
+#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+typedef _Float16 hip_f16x2_t __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float hip_fdot2_decode(hip_f16x2_t a, hip_f16x2_t b, float c) {
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+     defined(__gfx1035__) || defined(__gfx1036__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+     defined(__gfx1200__) || defined(__gfx1201__)) && \
+    __has_builtin(__builtin_amdgcn_fdot2)
+    return __builtin_amdgcn_fdot2(a, b, c, false);
+#else
+    return fmaf(static_cast<float>(a[1]), static_cast<float>(b[1]),
+                fmaf(static_cast<float>(a[0]), static_cast<float>(b[0]), c));
+#endif
+}
+
+__device__ __forceinline__ float ue4m3_to_f32_hip(uint8_t x) {
+    const uint32_t u = (x == 0x7Fu) ? 0u : static_cast<uint32_t>(x);
+    const uint32_t e = u >> 3;
+    const uint32_t m = u & 7u;
+    const float norm = __uint_as_float(((e + 120u) << 23) | (m << 20));
+    const float sub = static_cast<float>(m) * 0.001953125f;
+    return (e == 0u) ? sub : norm;
+}
+
+__device__ __forceinline__ _Float16 ue4m3_to_f16_hip(uint8_t x) {
+    const uint32_t u = (x == 0x7Fu) ? 0u : static_cast<uint32_t>(x);
+    const uint32_t e = u >> 3;
+    const uint32_t m = u & 7u;
+    const uint32_t norm_h = ((e + 8u) << 10) | (m << 7);
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_perm)
+    const uint32_t sub_h = __builtin_amdgcn_perm(0x23222120u, 0x1E1C1800u, m << 8);
+    const uint16_t bits = static_cast<uint16_t>(e == 0u ? sub_h : norm_h);
+    _Float16 out;
+    __builtin_memcpy(&out, &bits, 2);
+    return out;
+#else
+    return static_cast<_Float16>(ue4m3_to_f32_hip(x));
+#endif
+}
+
+__device__ __forceinline__ hip_f16x2_t e2m1x2_to_f16x2_hip(uint32_t u8) {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_perm)
+    const uint32_t sel = ((u8 & 0x07u) << 8) | ((u8 & 0x70u) << 20);
+    uint32_t h = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, sel);
+    h |= ((u8 & 0x08u) << 12) | ((u8 & 0x80u) << 24);
+    hip_f16x2_t out;
+    __builtin_memcpy(&out, &h, 4);
+    return out;
+#else
+    return hip_f16x2_t{static_cast<_Float16>(0.5f * static_cast<float>(nvfp4_e2m1_x2_i8(u8 & 0x0Fu))),
+                       static_cast<_Float16>(0.5f * static_cast<float>(nvfp4_e2m1_x2_i8((u8 >> 4) & 0x0Fu)))};
+#endif
+}
+
+__device__ __forceinline__ _Float16 e2m1_to_f16_hip(uint32_t nib) {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_perm)
+    const uint32_t h = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, (nib & 7u) << 8) | ((nib & 8u) << 12);
+    const uint16_t bits = static_cast<uint16_t>(h);
+    _Float16 out;
+    __builtin_memcpy(&out, &bits, 2);
+    return out;
+#else
+    return static_cast<_Float16>(0.5f * static_cast<float>(nvfp4_e2m1_x2_i8(nib & 0x0Fu)));
+#endif
+}
 #endif
 
 __device__ __forceinline__ void load8_nvfp4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
@@ -126,6 +194,15 @@ __device__ __forceinline__ void load8_nvfp4(const QsaAttnPools& p, bool value, l
         const float2 f = __half22float2(v2);
         out[2 * j] = f.x;
         out[2 * j + 1] = f.y;
+    }
+#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const _Float16 sc = ue4m3_to_f16_hip(d_byte);
+    const hip_f16x2_t sc2 = hip_f16x2_t{sc, sc};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const hip_f16x2_t v2 = e2m1x2_to_f16x2_hip((w >> (8 * j)) & 0xFFu) * sc2;
+        out[2 * j] = static_cast<float>(v2[0]);
+        out[2 * j + 1] = static_cast<float>(v2[1]);
     }
 #else
     const float sc = 0.5f * nvfp4_ue4m3_to_f32(d_byte);
@@ -342,6 +419,8 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
             const uint32_t h16 = __byte_perm(0x3E3C3800u, 0x46444240u, (nib & 7u) << 4) | ((nib & 8u) << 12);
             v = __half2float(__hmul(__ushort_as_half((uint16_t) h16), ue4m3_to_f16_fast(d_byte)));
+#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+            v = static_cast<float>(e2m1_to_f16_hip(nib) * ue4m3_to_f16_hip(d_byte));
 #else
             v = (float) nvfp4_e2m1_x2_i8(nib) * (0.5f * nvfp4_ue4m3_to_f32(d_byte));
 #endif
@@ -626,6 +705,8 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
         const uint32_t h16 = __byte_perm(0x3E3C3800u, 0x46444240u, (nib & 7u) << 4) | ((nib & 8u) << 12);
         return __half2float(__hmul(__ushort_as_half((uint16_t) h16), ue4m3_to_f16_fast(d_byte)));
+#elif defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        return static_cast<float>(e2m1_to_f16_hip(nib) * ue4m3_to_f16_hip(d_byte));
 #else
         return (float) nvfp4_e2m1_x2_i8(nib) * (0.5f * nvfp4_ue4m3_to_f32(d_byte));
 #endif
@@ -666,6 +747,10 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     // floats) and the block's shared memory stays what it was before the cell-major layout.
     float (*const spt)[G] = reinterpret_cast<float (*)[G]>(&sq[0][0]);
     static_assert(CHUNK * G <= G * HD, "spt must fit in sq");
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    hip_f16x2_t (*const spt_h2)[G] = reinterpret_cast<hip_f16x2_t (*)[G]>(&sq[0][0] + CHUNK * G);
+    static_assert((CHUNK + CHUNK / 2) * G <= G * HD, "spt + spt_h2 must fit in sq");
+#endif
     const int n_ids = __ldg(step + kStepWidth);
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -709,6 +794,49 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
             all_ok = all_ok && cc[j] < n_here && srow[cc[j]] >= 0;
         }
         if (all_ok) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+            if constexpr (KV_MODE == 4) {
+                hip_f16x2_t kh[NC][4];
+                float ksc[NC];
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    const Nvfp4KvRow* kr = reinterpret_cast<const Nvfp4KvRow*>(
+                        p.k_nvfp4 + srow[cc[j]] * (long long) sizeof(Nvfp4KvRow));
+                    const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(kr->qs + (lane << 2)));
+                    ksc[j] = ue4m3_to_f32_hip(__ldg(&kr->d[lane >> 1]));
+                    kh[j][0] = e2m1x2_to_f16x2_hip(w & 0xFFu);
+                    kh[j][1] = e2m1x2_to_f16x2_hip((w >> 8) & 0xFFu);
+                    kh[j][2] = e2m1x2_to_f16x2_hip((w >> 16) & 0xFFu);
+                    kh[j][3] = e2m1x2_to_f16x2_hip((w >> 24) & 0xFFu);
+                }
+                float pp[NC][16];
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+                    const hip_f16x2_t qh0 = {static_cast<_Float16>(qa.x), static_cast<_Float16>(qa.y)};
+                    const hip_f16x2_t qh1 = {static_cast<_Float16>(qa.z), static_cast<_Float16>(qa.w)};
+                    const hip_f16x2_t qh2 = {static_cast<_Float16>(qb.x), static_cast<_Float16>(qb.y)};
+                    const hip_f16x2_t qh3 = {static_cast<_Float16>(qb.z), static_cast<_Float16>(qb.w)};
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        float s = hip_fdot2_decode(qh0, kh[j][0], 0.0f);
+                        s = hip_fdot2_decode(qh1, kh[j][1], s);
+                        s = hip_fdot2_decode(qh2, kh[j][2], s);
+                        s = hip_fdot2_decode(qh3, kh[j][3], s);
+                        pp[j][h] = s * ksc[j];
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+#pragma unroll
+                    for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
+                    const float sj = reduce12<DPP_>(pp[j], lane);
+                    if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
+                }
+            } else
+#endif
+            {
             float kk[NC][8];
 #pragma unroll
             for (int j = 0; j < NC; ++j) load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
@@ -729,6 +857,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
                 const float sj = reduce12<DPP_>(pp[j], lane);
                 if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
             }
+            }
         } else {
             for (int k = 0; k < NC; ++k) {   // a masked or out-of-range cell in the group: one cell at a time
                 const int c = cc[k];
@@ -736,6 +865,34 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
                     if (lane < G) sp[lane][c] = -FLT_MAX;
                     continue;
                 }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+                if constexpr (KV_MODE == 4) {
+                    const Nvfp4KvRow* kr = reinterpret_cast<const Nvfp4KvRow*>(
+                        p.k_nvfp4 + srow[c] * (long long) sizeof(Nvfp4KvRow));
+                    const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(kr->qs + (lane << 2)));
+                    const float ksc = ue4m3_to_f32_hip(__ldg(&kr->d[lane >> 1]));
+                    const hip_f16x2_t kh0 = e2m1x2_to_f16x2_hip(w & 0xFFu);
+                    const hip_f16x2_t kh1 = e2m1x2_to_f16x2_hip((w >> 8) & 0xFFu);
+                    const hip_f16x2_t kh2 = e2m1x2_to_f16x2_hip((w >> 16) & 0xFFu);
+                    const hip_f16x2_t kh3 = e2m1x2_to_f16x2_hip((w >> 24) & 0xFFu);
+                    float part[16];
+#pragma unroll
+                    for (int h = 0; h < G; ++h) {
+                        const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+                        const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+                        float s = hip_fdot2_decode(hip_f16x2_t{static_cast<_Float16>(qa.x), static_cast<_Float16>(qa.y)}, kh0, 0.0f);
+                        s = hip_fdot2_decode(hip_f16x2_t{static_cast<_Float16>(qa.z), static_cast<_Float16>(qa.w)}, kh1, s);
+                        s = hip_fdot2_decode(hip_f16x2_t{static_cast<_Float16>(qb.x), static_cast<_Float16>(qb.y)}, kh2, s);
+                        s = hip_fdot2_decode(hip_f16x2_t{static_cast<_Float16>(qb.z), static_cast<_Float16>(qb.w)}, kh3, s);
+                        part[h] = s * ksc;
+                    }
+#pragma unroll
+                    for (int h = G; h < 16; ++h) part[h] = 0.0f;
+                    const float s = reduce12<DPP_>(part, lane);
+                    if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
+                } else
+#endif
+                {
                 float k8[8];
                 load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
                 float part[16];
@@ -750,6 +907,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
                 for (int h = G; h < 16; ++h) part[h] = 0.0f;
                 const float s = reduce12<DPP_>(part, lane);
                 if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
+                }
             }
         }
     }
@@ -762,6 +920,16 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
         spt[lane][h] = ea;
         spt[lane + 32][h] = eb;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        if constexpr (KV_MODE == 4) {
+            const float ea_peer = shfl_x<DPP_, 1>(ea);
+            const float eb_peer = shfl_x<DPP_, 1>(eb);
+            if ((lane & 1) == 0) {
+                spt_h2[lane >> 1][h] = hip_f16x2_t{static_cast<_Float16>(ea), static_cast<_Float16>(ea_peer)};
+                spt_h2[(lane >> 1) + 16][h] = hip_f16x2_t{static_cast<_Float16>(eb), static_cast<_Float16>(eb_peer)};
+            }
+        }
+#endif
         const float l = warp_sum_x<DPP_>(ea + eb);
         if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
     }
@@ -787,6 +955,44 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     int c = 0;
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
     // a group holding a masked cell (page -1, rare) leaves this loop and the scalar one below finishes the chunk.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if constexpr (KV_MODE == 4) {
+        const uint32_t nib_shift = static_cast<uint32_t>(t & 1) << 2;
+        const int qs_byte_idx = t >> 1;
+        const int d_grp_idx = t >> 4;
+        for (; c + 4 <= n_here; c += 4) {
+            const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
+            if ((r0 | r1 | r2 | r3) < 0) break;
+            const Nvfp4KvRow* vr0 = reinterpret_cast<const Nvfp4KvRow*>(p.v_nvfp4 + r0 * (long long) sizeof(Nvfp4KvRow));
+            const Nvfp4KvRow* vr1 = reinterpret_cast<const Nvfp4KvRow*>(p.v_nvfp4 + r1 * (long long) sizeof(Nvfp4KvRow));
+            const Nvfp4KvRow* vr2 = reinterpret_cast<const Nvfp4KvRow*>(p.v_nvfp4 + r2 * (long long) sizeof(Nvfp4KvRow));
+            const Nvfp4KvRow* vr3 = reinterpret_cast<const Nvfp4KvRow*>(p.v_nvfp4 + r3 * (long long) sizeof(Nvfp4KvRow));
+            const uint8_t b0 = __ldg(&vr0->qs[qs_byte_idx]);
+            const uint8_t b1 = __ldg(&vr1->qs[qs_byte_idx]);
+            const uint8_t b2 = __ldg(&vr2->qs[qs_byte_idx]);
+            const uint8_t b3 = __ldg(&vr3->qs[qs_byte_idx]);
+            const uint8_t d0 = __ldg(&vr0->d[d_grp_idx]);
+            const uint8_t d1 = __ldg(&vr1->d[d_grp_idx]);
+            const uint8_t d2 = __ldg(&vr2->d[d_grp_idx]);
+            const uint8_t d3 = __ldg(&vr3->d[d_grp_idx]);
+            const uint32_t pair01 = ((static_cast<uint32_t>(b0) >> nib_shift) & 0x0Fu) |
+                                    (((static_cast<uint32_t>(b1) >> nib_shift) & 0x0Fu) << 4);
+            const uint32_t pair23 = ((static_cast<uint32_t>(b2) >> nib_shift) & 0x0Fu) |
+                                    (((static_cast<uint32_t>(b3) >> nib_shift) & 0x0Fu) << 4);
+            const hip_f16x2_t vh01 = e2m1x2_to_f16x2_hip(pair01) *
+                                     hip_f16x2_t{ue4m3_to_f16_hip(d0), ue4m3_to_f16_hip(d1)};
+            const hip_f16x2_t vh23 = e2m1x2_to_f16x2_hip(pair23) *
+                                     hip_f16x2_t{ue4m3_to_f16_hip(d2), ue4m3_to_f16_hip(d3)};
+            const hip_f16x2_t* p01 = spt_h2[c >> 1];
+            const hip_f16x2_t* p23 = spt_h2[(c >> 1) + 1];
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                float a = hip_fdot2_decode(p01[h], vh01, acc[h]);
+                acc[h] = hip_fdot2_decode(p23[h], vh23, a);
+            }
+        }
+    } else
+#endif
     for (; c + 4 <= n_here; c += 4) {
         const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
         if ((r0 | r1 | r2 | r3) < 0) break;

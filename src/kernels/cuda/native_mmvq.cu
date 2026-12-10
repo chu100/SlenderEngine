@@ -4273,6 +4273,12 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ncols >= 1 && ncols <= 8 &&
+        hip_dense_gemv_q5k(weights, x_q8_1, y, n_in, n_out, ncols, n_out, stream)) {
+        return;
+    }
+#endif
     STRATA_WAVE_MMVQ(Q5KTraits)
     if (ncols > 1) {
         launch_multi<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -4548,6 +4554,12 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ncols >= 1 && ncols <= 8 &&
+        hip_dense_gemv_q4k(weights, x_q8_1, y, n_in, n_out, ncols, n_out, stream)) {
+        return;
+    }
+#endif
     STRATA_WAVE_MMVQ(Q4KTraits)
     if (ncols > 1) {
         launch_multi<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -4589,6 +4601,12 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ncols >= 1 && ncols <= 8 &&
+        hip_dense_gemv_q6k(weights, x_q8_1, y, n_in, n_out, ncols, n_out, stream)) {
+        return;
+    }
+#endif
     STRATA_WAVE_MMVQ(Q6KTraits)
     if (ncols > 1) {
         launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -4727,11 +4745,25 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         return true;
     }
 #elif !defined(STRATA_HIP_GFX906)
-    if (ggml_type == 8 && ncols <= 8) {
-        const auto& reg = q8_packed_registry();
-        if (!reg.count(w1) && !reg.count(w2) &&
-            hip_dense_gemv_q8_0_dual(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out, ncols, stream)) {
+    if (ncols <= 8) {
+        if (ggml_type == 8) {
+            const auto& reg = q8_packed_registry();
+            if (!reg.count(w1) && !reg.count(w2) &&
+                hip_dense_gemv_q8_0_dual(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out, ncols, stream)) {
+                return true;
+            }
+        } else if (ggml_type == 12 && (n_in % 256) == 0 &&
+                   hip_dense_gemv_q4k_dual(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out, ncols, n_out, n_out, stream)) {
             return true;
+        } else if (ggml_type == 13 && (n_in % 256) == 0 &&
+                   hip_dense_gemv_q5k_dual(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out, ncols, n_out, n_out, stream)) {
+            return true;
+        } else if (ggml_type == 14 && (n_in % 256) == 0) {
+            const auto& reg = q6_packed_registry();
+            if (!reg.count(w1) && !reg.count(w2) &&
+                hip_dense_gemv_q6k_dual(w1, w2, x_q8_1, y1, y2, n_in, n_out, n_out, ncols, n_out, n_out, stream)) {
+                return true;
+            }
         }
     }
 #endif

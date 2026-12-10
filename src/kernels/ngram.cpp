@@ -26,6 +26,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -779,12 +780,13 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
 
     // Sort relative 4 KiB page indices in ascending LBA order, deduplicate, and coalesce adjacent pages up to 32 KiB
     // before issuing OS read-ahead hints so large mmap PLE prefill chunks submit sequential NVMe I/O.
-    void hint_sorted_pages(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n) {
+    void hint_sorted_pages(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n,
+                           std::vector<uint32_t>& pages, std::vector<uint32_t>& tmp) {
         if (data == nullptr || !g_ple_prefetch || n == 0 || rb == 0) return;
         const uintptr_t base = (uintptr_t) data;
         const uintptr_t base_p = base >> 12;
-        std::vector<uint32_t> pages;
-        pages.reserve(n + (n >> 3));
+        pages.clear();
+        if (pages.capacity() < n + (n >> 3)) pages.reserve(n + (n >> 3));
         for (size_t i = 0; i < n; ++i) {
             const uint32_t r = rows[i];
             if (r >= n_rows) continue;
@@ -802,7 +804,7 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
             for (const uint32_t p : pages) {
                 if (p > max_p) max_p = p;
             }
-            std::vector<uint32_t> tmp(pages.size());
+            tmp.resize(pages.size());
             uint32_t* src = pages.data();
             uint32_t* dst = tmp.data();
             const size_t cnt = pages.size();
@@ -879,6 +881,111 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
 #endif
     }
 
+    /// Lightweight persistent worker pool for chunk-wide mmap PLE decode/copy (lazy-initialized once per PleTable,
+    /// sleeps at 0% CPU on cv_start when idle, cleanly joined on close()/destruction — zero per-chunk thread spawns).
+    struct PleGatherPool {
+        using Fn = void (*)(void* ctx, unsigned tid, unsigned n_thr);
+
+        std::mutex mu;
+        std::condition_variable cv_start;
+        std::condition_variable cv_done;
+        std::vector<std::thread> threads;
+        uint64_t gen = 0;
+        unsigned active_workers = 0;
+        unsigned total_thr = 1;
+        unsigned remaining = 0;
+        Fn fn = nullptr;
+        void* ctx = nullptr;
+        bool stop = false;
+
+        ~PleGatherPool() { shutdown(); }
+
+        void ensure(unsigned max_workers) {
+            if (max_workers == 0 || !threads.empty()) return;
+            stop = false;
+            threads.reserve(max_workers);
+            for (unsigned i = 0; i < max_workers; ++i) {
+                const unsigned tid = i + 1u;
+                try {
+                    threads.emplace_back([this, tid] { worker_loop(tid); });
+                } catch (...) {
+                    break;
+                }
+            }
+        }
+
+        void shutdown() {
+            if (threads.empty()) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+                ++gen;
+            }
+            cv_start.notify_all();
+            for (std::thread& th : threads) {
+                if (th.joinable()) th.join();
+            }
+            threads.clear();
+            gen = 0;
+            stop = false;
+            active_workers = 0;
+            total_thr = 1;
+            remaining = 0;
+            fn = nullptr;
+            ctx = nullptr;
+        }
+
+        void worker_loop(unsigned tid) {
+            uint64_t my_gen = 0;
+            std::unique_lock<std::mutex> lk(mu);
+            for (;;) {
+                cv_start.wait(lk, [&] { return stop || gen != my_gen; });
+                if (stop) return;
+                my_gen = gen;
+                if (tid <= active_workers) {
+                    const Fn run_fn = fn;
+                    const unsigned n_thr = total_thr;
+                    void* const run_ctx = ctx;
+                    lk.unlock();
+                    run_fn(run_ctx, tid, n_thr);
+                    lk.lock();
+                    if (--remaining == 0) cv_done.notify_one();
+                }
+            }
+        }
+
+        void run(unsigned use_thr, unsigned max_thr, Fn run_fn, void* run_ctx) {
+            if (use_thr <= 1u || max_thr <= 1u) {
+                run_fn(run_ctx, 0u, 1u);
+                return;
+            }
+            if (use_thr > max_thr) use_thr = max_thr;
+            ensure(max_thr - 1u);
+            if (threads.empty()) {
+                run_fn(run_ctx, 0u, 1u);
+                return;
+            }
+            const unsigned want_bg = std::min<unsigned>(use_thr - 1u, (unsigned) threads.size());
+            const unsigned n_thr = want_bg + 1u;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                fn = run_fn;
+                ctx = run_ctx;
+                active_workers = want_bg;
+                total_thr = n_thr;
+                remaining = want_bg;
+                ++gen;
+            }
+            cv_start.notify_all();
+            run_fn(run_ctx, 0u, n_thr);
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&] { return remaining == 0; });
+            fn = nullptr;
+            ctx = nullptr;
+            active_workers = 0;
+        }
+    };
+
 }  // namespace
 
 struct PleTable::Impl {
@@ -916,6 +1023,9 @@ struct PleTable::Impl {
     void* shm_base = nullptr;
     uint64_t shm_map_bytes = 0;
     std::string shm_path;
+    PleGatherPool gather_pool;
+    std::vector<uint32_t> hint_pages;
+    std::vector<uint32_t> hint_tmp;
     mutable int check_reports = 0;
     static bool check_on() {
         static const bool on = [] { const char* v = std::getenv("STRATA_PLE_CHECK"); return v != nullptr && std::atoi(v) != 0; }();
@@ -1291,6 +1401,9 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 void PleTable::close() {
     wait_prefetches();
     impl_->reader.close();
+    impl_->gather_pool.shutdown();
+    impl_->hint_pages.clear();
+    impl_->hint_tmp.clear();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
     impl_->last_hint_valid = false;
@@ -1537,7 +1650,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // decode in parallel spawning worker threads once across the whole chunk.
     if (!skip_hint && g_ple_prefetch) {
         if (n >= 256) {
-            hint_sorted_pages(data, n_rows, rb, rows, n);
+            hint_sorted_pages(data, n_rows, rb, rows, n, impl_->hint_pages, impl_->hint_tmp);
         } else {
 #if defined(_WIN32)
             WIN32_MEMORY_RANGE_ENTRY ranges[256];
@@ -1585,18 +1698,39 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         impl_->bytes_read += read_cnt * (uint64_t) rb;
         return true;
     }
-    std::vector<uint64_t> counts(use_thr, 0);
-    std::vector<std::thread> workers;
-    workers.reserve(use_thr - 1u);
-    for (unsigned tid = 1u; tid < use_thr; ++tid) {
-        const size_t w0 = (n * tid) / use_thr;
-        const size_t w1 = (n * (tid + 1u)) / use_thr;
-        workers.emplace_back([&, tid, w0, w1] { counts[tid] = decode_range(w0, w1); });
-    }
-    counts[0] = decode_range(0, n / use_thr);
-    for (auto& th : workers) th.join();
+    uint64_t counts[8] = {};
+    struct DecodeCtx {
+        const PleTable::Impl* impl;
+        const uint8_t* data;
+        uint64_t n_rows;
+        size_t rb;
+        size_t hd;
+        const uint32_t* rows;
+        size_t n;
+        float* out;
+        uint64_t* counts;
+    } dctx{impl_, data, n_rows, rb, hd, rows, n, out, counts};
+    impl_->gather_pool.run(
+        use_thr, max_thr,
+        [](void* p, unsigned tid, unsigned n_thr) {
+            const auto& c = *static_cast<const DecodeCtx*>(p);
+            const size_t w0 = (c.n * tid) / n_thr;
+            const size_t w1 = (c.n * (tid + 1u)) / n_thr;
+            uint64_t read_cnt = 0;
+            for (size_t i = w0; i < w1; ++i) {
+                const uint32_t r = c.rows[i];
+                if (r >= c.n_rows) {
+                    std::memset(c.out + i * c.hd, 0, c.hd * sizeof(float));
+                } else {
+                    c.impl->decode(c.data + (size_t) r * c.rb, c.out + i * c.hd);
+                    ++read_cnt;
+                }
+            }
+            c.counts[tid] = read_cnt;
+        },
+        &dctx);
     uint64_t total_read = 0;
-    for (uint64_t c : counts) total_read += c;
+    for (unsigned tid = 0; tid < 8u; ++tid) total_read += counts[tid];
     impl_->bytes_read += total_read * (uint64_t) rb;
     return true;
 }
@@ -1685,15 +1819,20 @@ bool PleTable::gather_raw_batch(const uint32_t* rows, size_t n_tokens, uint8_t* 
             copy_range(lo, hi);
             return;
         }
-        std::vector<std::thread> workers;
-        workers.reserve(use_thr - 1u);
-        for (unsigned tid = 1u; tid < use_thr; ++tid) {
-            const size_t w0 = lo + (cnt * tid) / use_thr;
-            const size_t w1 = lo + (cnt * (tid + 1u)) / use_thr;
-            workers.emplace_back(copy_range, w0, w1);
-        }
-        copy_range(lo, lo + cnt / use_thr);
-        for (auto& th : workers) th.join();
+        struct CopyCtx {
+            decltype(copy_range)* fn;
+            size_t lo;
+            size_t cnt;
+        } cctx{&copy_range, lo, cnt};
+        impl_->gather_pool.run(
+            use_thr, max_thr,
+            [](void* p, unsigned tid, unsigned n_thr) {
+                const auto& c = *static_cast<const CopyCtx*>(p);
+                const size_t w0 = c.lo + (c.cnt * tid) / n_thr;
+                const size_t w1 = c.lo + (c.cnt * (tid + 1u)) / n_thr;
+                (*c.fn)(w0, w1);
+            },
+            &cctx);
     };
     if (impl_->locked) {
         run_parallel(0, n);
@@ -1702,10 +1841,10 @@ bool PleTable::gather_raw_batch(const uint32_t* rows, size_t n_tokens, uint8_t* 
     }
     // Cold mapped PLE pages: for large prefill chunks (n >= 256), deduplicate & sort unique 4 KiB page indices
     // across the entire chunk in ascending LBA order and coalesce contiguous runs up to 32 KiB into single OS
-    // read-ahead hints, then fan out copies across a single worker pool spanning the whole chunk.
+    // read-ahead hints, then fan out copies across the persistent worker pool spanning the whole chunk.
     if (g_ple_prefetch && n > 0) {
         if (n >= 256) {
-            hint_sorted_pages(data, n_rows, rb, rows, n);
+            hint_sorted_pages(data, n_rows, rb, rows, n, impl_->hint_pages, impl_->hint_tmp);
         } else {
 #if defined(_WIN32)
             WIN32_MEMORY_RANGE_ENTRY ranges[256];

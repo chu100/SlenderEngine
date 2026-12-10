@@ -10,6 +10,7 @@
 #include "strata/kernels/hip_qsa_attn.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_nvfp4.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -150,6 +151,48 @@ __device__ __forceinline__ int8_t clamp_i8(int v) {
 __device__ __forceinline__ uint16_t pack_i8x2(int8_t a, int8_t b) {
     return static_cast<uint16_t>(static_cast<uint8_t>(a)) |
            (static_cast<uint16_t>(static_cast<uint8_t>(b)) << 8);
+}
+
+// =================================================================================================
+// NVFP4 (E2M1 + UE4M3 micro-scales) exact RDNA2/3/4 FP16 helpers via v_perm_b32
+// =================================================================================================
+__device__ __forceinline__ float ue4m3_to_f32_hip(uint8_t x) {
+    const uint32_t u = (x == 0x7Fu) ? 0u : static_cast<uint32_t>(x);
+    const uint32_t e = u >> 3;
+    const uint32_t m = u & 7u;
+    const float norm = __uint_as_float(((e + 120u) << 23) | (m << 20));
+    const float sub = static_cast<float>(m) * 0.001953125f;
+    return (e == 0u) ? sub : norm;
+}
+
+__device__ __forceinline__ _Float16 ue4m3_to_f16_hip(uint8_t x) {
+    const uint32_t u = (x == 0x7Fu) ? 0u : static_cast<uint32_t>(x);
+    const uint32_t e = u >> 3;
+    const uint32_t m = u & 7u;
+    const uint32_t norm_h = ((e + 8u) << 10) | (m << 7);
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_perm)
+    const uint32_t sub_h = __builtin_amdgcn_perm(0x23222120u, 0x1E1C1800u, m << 8);
+    const uint16_t bits = static_cast<uint16_t>(e == 0u ? sub_h : norm_h);
+    _Float16 out;
+    __builtin_memcpy(&out, &bits, 2);
+    return out;
+#else
+    return static_cast<_Float16>(ue4m3_to_f32_hip(x));
+#endif
+}
+
+__device__ __forceinline__ f16x2_t e2m1x2_to_f16x2_hip(uint32_t u8) {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_perm)
+    const uint32_t sel = ((u8 & 0x07u) << 8) | ((u8 & 0x70u) << 20);
+    uint32_t h = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, sel);
+    h |= ((u8 & 0x08u) << 12) | ((u8 & 0x80u) << 24);
+    f16x2_t out;
+    __builtin_memcpy(&out, &h, 4);
+    return out;
+#else
+    return f16x2_t{static_cast<_Float16>(0.5f * static_cast<float>(nvfp4_e2m1_x2_i8(u8 & 0x0Fu))),
+                   static_cast<_Float16>(0.5f * static_cast<float>(nvfp4_e2m1_x2_i8((u8 >> 4) & 0x0Fu)))};
+#endif
 }
 
 // =================================================================================================
@@ -403,6 +446,289 @@ qsa_prompt_attn_rdna2_kernel(const float* __restrict__ q, QsaAttnPools p,
             const float a = S.alpha[h];
             acc[h][0] = fmaf(acc[h][0], a, tmp[h][0] * vdown);
             acc[h][1] = fmaf(acc[h][1], a, tmp[h][1] * vdown);
+        }
+    }
+
+    // Epilogue: normalize and optionally fuse sigmoid output gate directly to FP16 o16.
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        const float l = S.lsum[h];
+        const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        const float a0 = acc[h][0] * inv;
+        const float a1 = acc[h][1] * inv;
+        const int d = dim0 + 2 * lane;
+        if constexpr (GATE) {
+            const int gh = kvh * G + h;
+            const float2 gv = *reinterpret_cast<const float2*>(
+                qf + static_cast<size_t>(qi) * n_head * 2 * kHD + static_cast<size_t>(gh) * 2 * kHD + kHD + d);
+            const uint16_t o0 = __half_as_ushort(__float2half_rn(a0 * (1.0f / (1.0f + expf(-gv.x)))));
+            const uint16_t o1 = __half_as_ushort(__float2half_rn(a1 * (1.0f / (1.0f + expf(-gv.y)))));
+            uint16_t* dst = o16 + static_cast<size_t>(qi) * ld16 + static_cast<size_t>(gh) * kHD + d;
+            dst[0] = o0;
+            dst[1] = o1;
+        } else {
+            *reinterpret_cast<float2*>(attn + static_cast<size_t>(h) * kHD + d) = make_float2(a0, a1);
+        }
+    }
+}
+
+// =================================================================================================
+// RDNA 2 / 3 / 4 wave32 NVFP4-KV (`--kv nvfp4`) FlashAttention kernel:
+//   - Power-of-2 scaled FP16 Q + exact E2M1/UE4M3 unpack via v_perm_b32 + native fdot2 for Q*K^T
+//   - 1-cycle DPP online softmax across the 4 waves
+//   - Exact 0-ULP FP16 V dequant (E2M1 * UE4M3) + native fdot2 for P*V
+//   - Optional fused sigmoid output gate directly to FP16 o16
+// =================================================================================================
+constexpr int kNvfp4Stride = 9;  // 8 uint32 words (32 B = 64 nibbles) + 1 padding word -> 0 bank conflicts on read
+
+template <int G>
+struct alignas(16) QsaNvfp4Rdna2Smem {
+    f16x2_t qh[4][G][32];                // 4 waves x G heads x 64 FP16 dims (6,144 B for G=12)
+    float qscale[4][G];                  // exact power-of-2 undo * scale_log2
+    uint32_t kv[4][kCH][kNvfp4Stride];   // shared K then V nibble buffer (4,608 B)
+    uint32_t vsc_u32[4][kCH];            // 4 UE4M3 V micro-scales packed per (wave, cell)
+    float part[4][G][kCH + 1];           // Q*K^T partials per wave
+    float p[G][kCH + 1];                 // softmax weights P[h][c]
+    f16x2_t p16[4][G][kCH / 2];          // FP16 P pairs for fdot2
+    long long row[kCH];
+    int valid[kCH];
+    float mrow[16];
+    float lsum[16];
+    float alpha[16];
+};
+
+template <int G, bool GATE>
+__global__ void __launch_bounds__(kThreads, 2)
+qsa_prompt_attn_nvfp4_rdna2_kernel(const float* __restrict__ q, QsaAttnPools p,
+                                   const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+                                   int n_kv_heads, int page_size, float scale_log2,
+                                   float* __restrict__ attn, int cap,
+                                   const float* __restrict__ qf, uint16_t* __restrict__ o16, int64_t ld16) {
+    __shared__ QsaNvfp4Rdna2Smem<G> S;
+    const int qi = static_cast<int>(blockIdx.x);
+    const int kvh = static_cast<int>(blockIdx.y);
+    const int n_head = n_kv_heads * G;
+    const int t = static_cast<int>(threadIdx.x);
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int dim0 = warp * 64;
+
+    q += static_cast<size_t>(qi) * n_head * kHD + static_cast<size_t>(kvh) * G * kHD;
+    if constexpr (!GATE) {
+        attn += static_cast<size_t>(qi) * n_head * kHD + static_cast<size_t>(kvh) * G * kHD;
+    }
+    ids += static_cast<size_t>(qi) * cap;
+    const int n = __ldg(steps + static_cast<size_t>(qi) * kStepCount + kStepWidth);
+
+    if (t < 16) {
+        S.mrow[t] = -INFINITY;
+        S.lsum[t] = 0.0f;
+    }
+    __syncthreads();
+
+    // Step 1: Power-of-2 scaled FP16 Q staging per (wave, head) using 1-cycle DPP wave32_max.
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        const float2 q2 = *reinterpret_cast<const float2*>(q + static_cast<size_t>(h) * kHD + dim0 + 2 * lane);
+        const float amax = wave32_max(fmaxf(fabsf(q2.x), fabsf(q2.y)));
+        int qe = 0;
+        if (amax > 0.0f) frexpf(amax, &qe);
+        const float qup = (amax > 0.0f) ? ldexpf(1.0f, 14 - qe) : 0.0f;
+        const float qdown = (amax > 0.0f) ? ldexpf(scale_log2, qe - 14) : 0.0f;
+        S.qh[warp][h][lane] = f16x2_t{static_cast<_Float16>(q2.x * qup), static_cast<_Float16>(q2.y * qup)};
+        if (lane == 0) S.qscale[warp][h] = qdown;
+    }
+
+    float acc[G][2];
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        acc[h][0] = 0.0f;
+        acc[h][1] = 0.0f;
+    }
+
+    const int sub_c = lane >> 3;           // 0..3 (4 cells loaded per step)
+    const int sub_w = lane & 7;            // 0..7 (8 uint32 words = 32 B = 64 nibbles per cell)
+    const int mg_shift = (lane >> 3) << 3; // 0, 8, 16, or 24 (16-dim micro-scale group for lane)
+    const uint8_t* v_bytes = reinterpret_cast<const uint8_t*>(&S.kv[warp][0][0]);
+    constexpr int kVRowBytes = kNvfp4Stride * 4;
+
+    const int n_chunks = (n + kCH - 1) / kCH;
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const int c0 = ci * kCH;
+        __syncthreads();
+        if (warp == 0) {
+            long long r = -1;
+            if (c0 + lane < n) {
+                const int cell = __ldg(ids + c0 + lane);
+                const long long page = static_cast<long long>(__ldg(p.page_table + cell / page_size));
+                if (page >= 0) {
+                    r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
+            }
+            S.row[lane] = r;
+            S.valid[lane] = (r >= 0) ? 1 : 0;
+        }
+        __syncthreads();
+
+        // Coalesced K nibble load: 4 cells x 32 B per step into S.kv[warp][0..31][0..7].
+#pragma unroll 4
+        for (int c = 0; c < kCH; c += 4) {
+            const long long r = S.row[c + sub_c];
+            uint32_t val = 0u;
+            if (r >= 0) {
+                const Nvfp4KvRow* kr = reinterpret_cast<const Nvfp4KvRow*>(
+                    p.k_nvfp4 + r * static_cast<long long>(sizeof(Nvfp4KvRow)));
+                val = __ldg(reinterpret_cast<const uint32_t*>(kr->qs + warp * 32) + sub_w);
+            }
+            S.kv[warp][c + sub_c][sub_w] = val;
+        }
+        const long long my_row = S.row[lane];
+        uint32_t ksc_u32 = 0u;
+        if (my_row >= 0) {
+            const Nvfp4KvRow* kr = reinterpret_cast<const Nvfp4KvRow*>(
+                p.k_nvfp4 + my_row * static_cast<long long>(sizeof(Nvfp4KvRow)));
+            ksc_u32 = __ldg(reinterpret_cast<const uint32_t*>(&kr->d[warp * 4]));
+        }
+        float ksc[4];
+        ksc[0] = ue4m3_to_f32_hip(static_cast<uint8_t>(ksc_u32 & 0xFFu));
+        ksc[1] = ue4m3_to_f32_hip(static_cast<uint8_t>((ksc_u32 >> 8) & 0xFFu));
+        ksc[2] = ue4m3_to_f32_hip(static_cast<uint8_t>((ksc_u32 >> 16) & 0xFFu));
+        ksc[3] = ue4m3_to_f32_hip(static_cast<uint8_t>((ksc_u32 >> 24) & 0xFFu));
+
+        // Step 2: Q*K^T via native fdot2 across the 4 NVFP4 16-elem micro-groups (0 LDS bank conflicts).
+        float score_h[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) score_h[h] = 0.0f;
+
+#pragma unroll
+        for (int mg = 0; mg < 4; ++mg) {
+            const uint32_t w0 = S.kv[warp][lane][2 * mg + 0];
+            const uint32_t w1 = S.kv[warp][lane][2 * mg + 1];
+            const f16x2_t kh0 = e2m1x2_to_f16x2_hip(w0 & 0xFFu);
+            const f16x2_t kh1 = e2m1x2_to_f16x2_hip((w0 >> 8) & 0xFFu);
+            const f16x2_t kh2 = e2m1x2_to_f16x2_hip((w0 >> 16) & 0xFFu);
+            const f16x2_t kh3 = e2m1x2_to_f16x2_hip((w0 >> 24) & 0xFFu);
+            const f16x2_t kh4 = e2m1x2_to_f16x2_hip(w1 & 0xFFu);
+            const f16x2_t kh5 = e2m1x2_to_f16x2_hip((w1 >> 8) & 0xFFu);
+            const f16x2_t kh6 = e2m1x2_to_f16x2_hip((w1 >> 16) & 0xFFu);
+            const f16x2_t kh7 = e2m1x2_to_f16x2_hip((w1 >> 24) & 0xFFu);
+            const float sc = ksc[mg];
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const f16x2_t* qptr = &S.qh[warp][h][mg * 8];
+                float dot = hip_fdot2(qptr[0], kh0, 0.0f);
+                dot = hip_fdot2(qptr[1], kh1, dot);
+                dot = hip_fdot2(qptr[2], kh2, dot);
+                dot = hip_fdot2(qptr[3], kh3, dot);
+                dot = hip_fdot2(qptr[4], kh4, dot);
+                dot = hip_fdot2(qptr[5], kh5, dot);
+                dot = hip_fdot2(qptr[6], kh6, dot);
+                dot = hip_fdot2(qptr[7], kh7, dot);
+                score_h[h] = fmaf(dot, sc, score_h[h]);
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            S.part[warp][h][lane] = score_h[h] * S.qscale[warp][h];
+        }
+
+        // Load V nibbles & scales into the same wave-private S.kv[warp] buffer (wave32 lockstep, no barrier).
+#pragma unroll 4
+        for (int c = 0; c < kCH; c += 4) {
+            const long long r = S.row[c + sub_c];
+            uint32_t val = 0u;
+            if (r >= 0) {
+                const Nvfp4KvRow* vr = reinterpret_cast<const Nvfp4KvRow*>(
+                    p.v_nvfp4 + r * static_cast<long long>(sizeof(Nvfp4KvRow)));
+                val = __ldg(reinterpret_cast<const uint32_t*>(vr->qs + warp * 32) + sub_w);
+            }
+            S.kv[warp][c + sub_c][sub_w] = val;
+        }
+        uint32_t vsc_u32 = 0u;
+        if (my_row >= 0) {
+            const Nvfp4KvRow* vr = reinterpret_cast<const Nvfp4KvRow*>(
+                p.v_nvfp4 + my_row * static_cast<long long>(sizeof(Nvfp4KvRow)));
+            vsc_u32 = __ldg(reinterpret_cast<const uint32_t*>(&vr->d[warp * 4]));
+        }
+        S.vsc_u32[warp][lane] = vsc_u32;
+
+        __syncthreads();
+
+        // Online softmax across the 4 waves using 1-cycle DPP subgroup8 reductions.
+        if (t < G * 8) {
+            const int r = t >> 3;
+            const int sub = t & 7;
+            float x[4];
+            float mx = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int c = sub * 4 + j;
+                x[j] = S.valid[c]
+                           ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c])
+                           : -INFINITY;
+                mx = fmaxf(mx, x[j]);
+            }
+            mx = subgroup8_max(mx);
+            const float m_old = S.mrow[r];
+            const float m_new = fmaxf(m_old, mx);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float e = (x[j] == -INFINITY) ? 0.0f : exp2f(x[j] - m_new);
+                S.p[r][sub * 4 + j] = e;
+                sum += e;
+            }
+            sum = subgroup8_sum(sum);
+            if (sub == 0) {
+                const float a = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
+                S.alpha[r] = a;
+                S.lsum[r] = fmaf(S.lsum[r], a, sum);
+                S.mrow[r] = m_new;
+            }
+        }
+        __syncthreads();
+
+        // Step 3: P*V over this wave's 64 dims via 0-ULP exact FP16 V unpack + native fdot2.
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float pv = S.p[h][lane];
+            const float pv_peer = dpp_xor_f32<1>(pv);
+            if ((lane & 1) == 0) {
+                S.p16[warp][h][lane >> 1] = f16x2_t{static_cast<_Float16>(pv), static_cast<_Float16>(pv_peer)};
+            }
+        }
+
+        float tmp[G][2];
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            tmp[h][0] = 0.0f;
+            tmp[h][1] = 0.0f;
+        }
+
+#pragma unroll 4
+        for (int k = 0; k < kCH / 2; ++k) {
+            const uint8_t b0 = v_bytes[(2 * k) * kVRowBytes + lane];
+            const uint8_t b1 = v_bytes[(2 * k + 1) * kVRowBytes + lane];
+            const _Float16 sc0 = ue4m3_to_f16_hip(static_cast<uint8_t>((S.vsc_u32[warp][2 * k] >> mg_shift) & 0xFFu));
+            const _Float16 sc1 = ue4m3_to_f16_hip(static_cast<uint8_t>((S.vsc_u32[warp][2 * k + 1] >> mg_shift) & 0xFFu));
+            const f16x2_t sc01 = f16x2_t{sc0, sc1};
+            const uint32_t pair_d0 = (static_cast<uint32_t>(b0) & 0x0Fu) | ((static_cast<uint32_t>(b1) & 0x0Fu) << 4);
+            const uint32_t pair_d1 = (static_cast<uint32_t>(b0) >> 4) | (static_cast<uint32_t>(b1) & 0xF0u);
+            const f16x2_t v0 = e2m1x2_to_f16x2_hip(pair_d0) * sc01;
+            const f16x2_t v1 = e2m1x2_to_f16x2_hip(pair_d1) * sc01;
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const f16x2_t ph = S.p16[warp][h][k];
+                tmp[h][0] = hip_fdot2(ph, v0, tmp[h][0]);
+                tmp[h][1] = hip_fdot2(ph, v1, tmp[h][1]);
+            }
+        }
+
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const float a = S.alpha[h];
+            acc[h][0] = fmaf(acc[h][0], a, tmp[h][0]);
+            acc[h][1] = fmaf(acc[h][1], a, tmp[h][1]);
         }
     }
 
@@ -843,7 +1169,8 @@ bool hip_qsa_prompt_attn_launch(const float* q, const QsaAttnPools& pools, const
     if (g != 8 && g != 12) return false;
     if (cap <= 0 || !q || !ids || !steps || !pools.page_table ||
         !pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale ||
-        pools.k_q4 != nullptr || pools.v_q4 != nullptr) {
+        pools.k_q4 != nullptr || pools.v_q4 != nullptr ||
+        pools.k_nvfp4 != nullptr || pools.v_nvfp4 != nullptr) {
         return false;
     }
     const bool gated = (qf != nullptr && o16 != nullptr);
@@ -897,6 +1224,74 @@ bool hip_qsa_prompt_attn_launch(const float* q, const QsaAttnPools& pools, const
     const hipError_t e = hipGetLastError();
     if (e != hipSuccess) {
         std::fprintf(stderr, "hip_qsa_prompt_attn_launch: %s\n", hipGetErrorString(e));
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool hip_qsa_prompt_attn_nvfp4_launch(const float* q, const QsaAttnPools& pools, const int32_t* ids,
+                                      const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn,
+                                      int64_t n_q, void* stream, const float* qf, uint16_t* o16, int64_t ld16) {
+#if defined(STRATA_HIP_GFX906)
+    (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s;
+    (void) attn; (void) n_q; (void) stream; (void) qf; (void) o16; (void) ld16;
+    return false;
+#else
+    if (!hip_qsa_prompt_attn_enabled()) return false;
+    const char* nv_off = std::getenv("STRATA_PROMPT_ATTN_NVFP4");
+    if (nv_off != nullptr && nv_off[0] == '0') return false;
+    if (n_q <= 0) return true;
+    if (s.head_dim != kHD || s.n_head_kv <= 0 || s.n_head % s.n_head_kv != 0) return false;
+    const int g = static_cast<int>(s.n_head / s.n_head_kv);
+    if (g != 8 && g != 12) return false;
+    if (cap <= 0 || !q || !ids || !steps || !pools.page_table ||
+        !pools.k_nvfp4 || !pools.v_nvfp4) {
+        return false;
+    }
+    const bool gated = (qf != nullptr && o16 != nullptr);
+    if (gated) {
+        if (ld16 < s.n_head * kHD) return false;
+    } else if (!attn) {
+        return false;
+    }
+
+    const float scale_log2 = 1.4426950408889634f / std::sqrt(static_cast<float>(kHD));
+    hipStream_t st = static_cast<hipStream_t>(stream);
+    for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
+        const int64_t nb = (std::min)(n_q - q0, static_cast<int64_t>(65535));
+        const dim3 grid(static_cast<unsigned>(nb), static_cast<unsigned>(s.n_head_kv));
+        const float* qq = q + q0 * s.n_head * kHD;
+        const int32_t* idq = ids + q0 * cap;
+        const int32_t* stq = steps + q0 * kStepCount;
+        if (gated) {
+            const float* qfq = qf + static_cast<size_t>(q0) * s.n_head * 2 * kHD;
+            uint16_t* o16q = o16 + static_cast<size_t>(q0) * ld16;
+            if (g == 8) {
+                qsa_prompt_attn_nvfp4_rdna2_kernel<8, true><<<grid, kThreads, 0, st>>>(
+                    qq, pools, idq, stq, static_cast<int>(s.n_head_kv), static_cast<int>(s.page_size),
+                    scale_log2, nullptr, static_cast<int>(cap), qfq, o16q, ld16);
+            } else {
+                qsa_prompt_attn_nvfp4_rdna2_kernel<12, true><<<grid, kThreads, 0, st>>>(
+                    qq, pools, idq, stq, static_cast<int>(s.n_head_kv), static_cast<int>(s.page_size),
+                    scale_log2, nullptr, static_cast<int>(cap), qfq, o16q, ld16);
+            }
+        } else {
+            float* aq = attn + q0 * s.n_head * kHD;
+            if (g == 8) {
+                qsa_prompt_attn_nvfp4_rdna2_kernel<8, false><<<grid, kThreads, 0, st>>>(
+                    qq, pools, idq, stq, static_cast<int>(s.n_head_kv), static_cast<int>(s.page_size),
+                    scale_log2, aq, static_cast<int>(cap), nullptr, nullptr, 0);
+            } else {
+                qsa_prompt_attn_nvfp4_rdna2_kernel<12, false><<<grid, kThreads, 0, st>>>(
+                    qq, pools, idq, stq, static_cast<int>(s.n_head_kv), static_cast<int>(s.page_size),
+                    scale_log2, aq, static_cast<int>(cap), nullptr, nullptr, 0);
+            }
+        }
+    }
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        std::fprintf(stderr, "hip_qsa_prompt_attn_nvfp4_launch: %s\n", hipGetErrorString(e));
         return false;
     }
     return true;

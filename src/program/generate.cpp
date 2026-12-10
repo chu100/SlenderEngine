@@ -13363,6 +13363,112 @@ int main(int argc, char** argv) {
             o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, 8192);
         }
     }
+    // Cap the greedy 90% auto prompt VRAM loan when Layer-Major prefill is eligible OR when 100% of experts fit
+    // resident in VRAM (and auto_ceiling would otherwise borrow cache slots): on 12-16 GB GPUs, borrowing up to 90%
+    // of xcache for a 16K-32K chunk evicts 4,600-7,200 resident experts (causing PCIe refill + extra RAM complement
+    // pinning) even though Layer-Major runs m.T=8192 sub-chunks inside 32K-64K super-chunks in one cold pass, and
+    // 100%-resident models run with 0 borrowed slots at <=8192. STRATA_LEND_CAP_LM=0 disables (A/B arm);
+    // STRATA_LEND_CAP_LM=N sets an explicit token cap (>= 256, default 8192).
+    {
+        const int64_t lend_cap_lm_env = []() -> int64_t {
+            const char* v = std::getenv("STRATA_LEND_CAP_LM");
+            if (v == nullptr || v[0] == '\0') return -1;   // unset = auto (default 8192)
+            const int64_t n = std::atoll(v);
+            if (n <= 0) return 0;                          // 0 = disabled
+            return n >= 256 ? ((n / 256) * 256) : int64_t{8192};
+        }();
+        const int64_t target_cap = (lend_cap_lm_env > 0) ? lend_cap_lm_env : int64_t{8192};
+        const char* chunk_env_lm =
+            std::getenv(std::strcmp(o.prefill_raise_who, "NVIDIA") == 0 ? "STRATA_NV_CHUNK" : "STRATA_GFX12_CHUNK");
+        const bool user_forced_chunk = (chunk_env_lm != nullptr && chunk_env_lm[0] != '\0');
+        const bool eligible_scope =
+            lend_cap_lm_env != 0 && o.prefill_auto && auto_ceiling > target_cap && !multi_gpu && stages.empty() &&
+            !peer.valid() && xcache.slots() > 0 &&
+            (lend_cap_lm_env > 0 || (o.prefill_auto_bare && o.prefill_auto_cap == 0 && !user_forced_chunk));
+        if (eligible_scope) {
+            const auto& lay_lm = strata::kernels::cpu::expert_layout();
+            const uint64_t cached_lm = (uint64_t) (std::max<int64_t>)(0, (int64_t) xcache.bytes());
+            const uint64_t nonres_lm = lay_lm.total > cached_lm ? (lay_lm.total - cached_lm) : uint64_t{0};
+            bool all_experts_res = (xcache.slots() >= g.n_layers * g.n_expert);
+            if (!all_experts_res && !host_res.empty()) {
+                all_experts_res = true;
+                for (int32_t sl : host_res) {
+                    if (sl < 0) { all_experts_res = false; break; }
+                }
+            }
+            bool cap_for_all_res = false;
+            if (all_experts_res) {
+                size_t fb_lm = 0, tb_lm = 0;
+                const bool have_fb = (cudaMemGetInfo(&fb_lm, &tb_lm) == cudaSuccess);
+                if (!have_fb) (void) cudaGetLastError();
+                const uint64_t need_ceil_own =
+                    strata::prefill::Prefill::bytes_needed_owned(g, ss, auto_ceiling, srcp != nullptr);
+                // Only cap 100%-resident models when auto_ceiling would actually borrow cache slots
+                // (24-32 GB cards with abundant free VRAM keep unborrowed 32K owned buffers untouched).
+                cap_for_all_res = !have_fb || ((uint64_t) fb_lm < need_ceil_own + (768ull << 20));
+            }
+            bool cap_for_lm = false;
+            if (!all_experts_res && srcp != nullptr && !nib::any_on() && !strata::prefill::kva_config().on &&
+                o.batch <= 0) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+                constexpr bool lm_hip_build = true;
+                const int lm_cc_val = 0;
+#else
+                constexpr bool lm_hip_build = false;
+                int lm_cc_val = 0;
+                {
+                    int maj = 0, min = 0;
+                    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, primary_device) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, primary_device) == cudaSuccess) {
+                        lm_cc_val = strata::cc_major_of(maj) * 10 + strata::cc_minor_of(min);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+#endif
+                const char* lm_env_str = std::getenv("STRATA_PREFILL_LAYER_MAJOR");
+                bool lm_arch_ok = strata::prefill_layer_major_long_resolve(lm_env_str, lm_hip_build, lm_cc_val, 1,
+                                                                           strata::qwen_defaults_026());
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+                {
+                    const char* lh = std::getenv("STRATA_LM_HIP");
+                    if (lh == nullptr || lh[0] != '1') lm_arch_ok = false;
+                }
+#elif defined(STRATA_GPU_METAL)
+                lm_arch_ok = false;
+#endif
+                bool lm_layers_ok = true;
+                if (lm_arch_ok && lay_lm.native && (int64_t) lay_lm.fmt.size() >= g.n_layers) {
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        const auto& f = lay_lm.fmt[(size_t) l];
+                        if (f.had_gu || f.had_d || f.tail_off != 0 || f.gu_type == strata::kernels::cpu::kNvfp4Type) {
+                            lm_layers_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (lm_arch_ok && lm_layers_ok && nonres_lm >= (2ull << 30)) {
+                    const int64_t k_cap = (std::min)(xcache.slots(), (std::max<int64_t>)(0, lend_slots(target_cap)));
+                    const uint64_t nonres_with_cap = nonres_lm + bytes_from_slots(k_cap);
+                    // Match prefill.cpp lm_prepare threshold (>= 2 GiB non-resident and >= 0.75 MiB/tok at m.T).
+                    if (nonres_with_cap >= (uint64_t) target_cap * (3ull << 18)) {
+                        cap_for_lm = true;
+                    }
+                }
+            }
+            if (cap_for_all_res || cap_for_lm) {
+                const int64_t prev_ceil = auto_ceiling;
+                auto_ceiling = (std::min<int64_t>)(auto_ceiling, target_cap);
+                o.prefill_auto_max = (std::min<int64_t>)(o.prefill_auto_max, target_cap);
+                o.prefill_chunk = (std::min<int64_t>)(o.prefill_chunk, target_cap);
+                std::fprintf(stderr,
+                             "slenderengine: %s: capping --prefill auto loan ceiling %lld -> %lld (%s; "
+                             "STRATA_LEND_CAP_LM=0 disables)\n",
+                             o.prefill_raise_who, (long long) prev_ceil, (long long) auto_ceiling,
+                             cap_for_all_res ? "all experts resident in VRAM" : "layer-major prefill eligible");
+            }
+        }
+    }
     // Deferred post-complement host RAM allocations (mmproj staging, explicit conversation cache, tight-host lm_run
     // working buffers). On <=36 GiB hosts, vision staging stays strictly on-demand (unless SLENDER_VISION_EAGER_STAGE=1)
     // so text-only sessions do not reserve ~866 MiB out of the ranked expert complement.
@@ -14095,6 +14201,16 @@ int main(int argc, char** argv) {
                 if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                     const uint64_t need_pf = strata::prefill::Prefill::bytes_needed(g, ss, chunk);
                     if ((uint64_t) fb >= need_pf + (512ull << 20)) k = 0;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    else if (!o.serve && !multi_gpu && !peer.valid() && !o.kv_grow) {
+                        // Match CLI's all-resident ring=16 owned fast path so pin_cache_complement does not back
+                        // cache slots that CLI prefill will never borrow.
+                        const uint64_t need_r16 =
+                            strata::prefill::Prefill::bytes_needed_no_ring(g, ss, chunk, srcp != nullptr) +
+                            16ull * (uint64_t) strata::kernels::cpu::expert_layout().max_blob + (64ull << 20);
+                        if ((uint64_t) fb >= need_r16 + (768ull << 20)) k = 0;
+                    }
+#endif
                 } else {
                     (void) cudaGetLastError();
                 }

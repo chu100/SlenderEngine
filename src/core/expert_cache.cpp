@@ -9,7 +9,9 @@
 
 #include <thread>
 #include <mutex>
+#include <unordered_map>
 #include <cuda_runtime.h>
+#include "strata/core/dma_batch.hpp"
 #if !defined(STRATA_EC_NO_VMM)
 #include <cuda.h>   // #533: the virtual memory management types (the functions come through the runtime's entry points)
 #endif
@@ -774,7 +776,16 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     return true;
 }
 
+namespace {
+bool flush_queued_refill(const ExpertCache* cache, bool wait_prev, std::string& err, bool destroy_events = false);
+}  // namespace
+
 void ExpertCache::close() {
+    // Flush any queued refill copies and destroy per-cache batch events before freeing the arena.
+    {
+        std::string ignored;
+        (void) flush_queued_refill(this, false, ignored, /*destroy_events=*/true);
+    }
 #if defined(STRATA_USE_HIP)
     if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
     blocking_staging_ = nullptr;
@@ -956,8 +967,166 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
     return true;
 }
 
+namespace {
+
+// STRATA_REFILL_DMA_BATCH (default 1 on CUDA 13+, 0 on HIP / CUDA < 13; falls back to STRATA_DMA_BATCH when set):
+// batches ExpertCache::fill_slot_queued() uploads into up to 128-blob cudaMemcpyBatchAsync submissions via
+// strata::core::copy_blobs(), cutting WDDM kernel-mode interrupts by 16-128x during post-prefill slot refills.
+int refill_dma_batch_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_REFILL_DMA_BATCH");
+        if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_DMA_BATCH");
+        if (v != nullptr && v[0] != '\0') return std::atoi(v);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && \
+    defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+        return 1;
+#else
+        return 0;
+#endif
+    }();
+    return mode;
+}
+
+struct QueuedRefillBatch {
+    static constexpr size_t kCap = 128;
+    void* dst[kCap]{};
+    const void* src[kCap]{};
+    size_t bytes[kCap]{};
+    size_t n = 0;
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    bool ev_live[2] = {false, false};
+    int cur = 0;
+    int dev = -1;
+};
+
+struct QueuedRefillRegistry {
+    std::mutex mu;
+    std::unordered_map<const ExpertCache*, QueuedRefillBatch> map;
+};
+
+QueuedRefillRegistry& queued_refill_registry() {
+    static QueuedRefillRegistry reg;
+    return reg;
+}
+
+// Flush pending queued fills for `cache` on the legacy stream via copy_blobs().
+// When `wait_prev` is true (mid-refill 128-blob flush), double-buffers completion events so the batch
+// from 2 flushes ago (256 slots) is guaranteed complete before returning — preserving FileExpertSource's
+// kStageSeq = 256 rolling stage-buffer lifetime even when note_async_read() runs per call.
+bool flush_queued_refill(const ExpertCache* cache, bool wait_prev, std::string& err, bool destroy_events) {
+    QueuedRefillBatch local;
+    int dev_cur = 0;
+    (void) cudaGetDevice(&dev_cur);
+    const int batch_mode = refill_dma_batch_mode();
+    {
+        QueuedRefillRegistry& reg = queued_refill_registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.map.find(cache);
+        if (it == reg.map.end()) return true;
+        QueuedRefillBatch& qb = it->second;
+        if (qb.n > 0) {
+            local.n = qb.n;
+            for (size_t i = 0; i < qb.n; ++i) {
+                local.dst[i] = qb.dst[i];
+                local.src[i] = qb.src[i];
+                local.bytes[i] = qb.bytes[i];
+            }
+            qb.n = 0;
+        }
+        if (destroy_events) {
+            local.ev[0] = qb.ev[0];
+            local.ev[1] = qb.ev[1];
+            local.dev = qb.dev;
+            reg.map.erase(it);
+        }
+    }
+    if (local.n > 0) {
+        const cudaError_t e = copy_blobs(local.dst, local.src, local.bytes, local.n, (cudaStream_t) 0, batch_mode);
+        if (e != cudaSuccess) {
+            err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
+            if (destroy_events) {
+                for (int i = 0; i < 2; ++i)
+                    if (local.ev[i] != nullptr) (void) cudaEventDestroy(local.ev[i]);
+            }
+            return false;
+        }
+        // Clear any non-fatal sticky error from host_alias() fallback on pageable pointers inside copy_blobs().
+        (void) cudaGetLastError();
+    }
+    if (destroy_events) {
+        if (local.n > 0) (void) cudaStreamSynchronize((cudaStream_t) 0);
+        const bool switch_dev = (local.dev >= 0 && local.dev != dev_cur);
+        if (switch_dev) (void) cudaSetDevice(local.dev);
+        for (int i = 0; i < 2; ++i)
+            if (local.ev[i] != nullptr) (void) cudaEventDestroy(local.ev[i]);
+        if (switch_dev) (void) cudaSetDevice(dev_cur);
+        (void) cudaGetLastError();
+        return true;
+    }
+    if (local.n > 0 && wait_prev) {
+        cudaEvent_t rec_ev = nullptr;
+        cudaEvent_t wait_ev = nullptr;
+        {
+            QueuedRefillRegistry& reg = queued_refill_registry();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            auto it = reg.map.find(cache);
+            if (it != reg.map.end()) {
+                QueuedRefillBatch& qb = it->second;
+                if (qb.dev != dev_cur) {
+                    for (int i = 0; i < 2; ++i) {
+                        if (qb.ev[i] != nullptr) { (void) cudaEventDestroy(qb.ev[i]); qb.ev[i] = nullptr; }
+                        qb.ev_live[i] = false;
+                    }
+                    qb.dev = dev_cur;
+                }
+                if (qb.ev[qb.cur] == nullptr) {
+                    if (cudaEventCreateWithFlags(&qb.ev[qb.cur], cudaEventDisableTiming) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        qb.ev[qb.cur] = nullptr;
+                    }
+                }
+                rec_ev = qb.ev[qb.cur];
+                if (rec_ev != nullptr) {
+                    qb.ev_live[qb.cur] = true;
+                    qb.cur ^= 1;
+                    if (qb.ev_live[qb.cur] && qb.ev[qb.cur] != nullptr) {
+                        wait_ev = qb.ev[qb.cur];
+                        qb.ev_live[qb.cur] = false;
+                    }
+                }
+            }
+        }
+        if (rec_ev != nullptr) {
+            if (cudaEventRecord(rec_ev, (cudaStream_t) 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaStreamSynchronize((cudaStream_t) 0);
+            } else if (wait_ev != nullptr) {
+                const cudaError_t we = cudaEventSynchronize(wait_ev);
+                if (we != cudaSuccess) {
+                    err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(we);
+                    return false;
+                }
+            }
+        } else {
+            (void) cudaStreamSynchronize((cudaStream_t) 0);
+        }
+    } else if (!wait_prev) {
+        QueuedRefillRegistry& reg = queued_refill_registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.map.find(cache);
+        if (it != reg.map.end()) {
+            it->second.ev_live[0] = false;
+            it->second.ev_live[1] = false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
 bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot_blocking", slot);
+    if (!flush_queued_refill(this, false, err)) return false;
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
         err = "ExpertCache::fill_slot_blocking: slot outside the arena";
@@ -1009,6 +1178,39 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
         return false;
     }
     const size_t n = (size_t) (bytes > 0 ? (uint64_t) bytes : room);
+    if (refill_dma_batch_mode() != 0) {
+        int dev_cur = 0;
+        (void) cudaGetDevice(&dev_cur);
+        bool need_flush_before = false;
+        {
+            QueuedRefillRegistry& reg = queued_refill_registry();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            QueuedRefillBatch& qb = reg.map[this];
+            if (qb.n > 0 && qb.dev != dev_cur) {
+                need_flush_before = true;
+            } else {
+                for (size_t i = 0; i < qb.n; ++i) {
+                    if (qb.dst[i] == dst) { need_flush_before = true; break; }
+                }
+            }
+        }
+        if (need_flush_before && !flush_queued_refill(this, false, err)) return false;
+        bool need_flush_after = false;
+        {
+            QueuedRefillRegistry& reg = queued_refill_registry();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            QueuedRefillBatch& qb = reg.map[this];
+            if (qb.dev < 0) qb.dev = dev_cur;
+            qb.dst[qb.n] = dst;
+            qb.src[qb.n] = host_blob;
+            qb.bytes[qb.n] = n;
+            ++qb.n;
+            need_flush_after = (qb.n >= QueuedRefillBatch::kCap);
+        }
+        ++fills_;
+        if (need_flush_after && !flush_queued_refill(this, true, err)) return false;
+        return true;
+    }
     const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
@@ -1020,6 +1222,7 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
 
 bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, int n, std::string& err) {
     if (sealed_) sealed_write("fill_slot_queued_parts", slot);
+    if (!flush_queued_refill(this, false, err)) return false;
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr || parts == nullptr || n <= 0) {
         err = "ExpertCache::fill_slot_queued_parts: slot outside the arena or no pieces";
@@ -1051,6 +1254,7 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
 }
 
 bool ExpertCache::sync_queued(std::string& err) {
+    if (!flush_queued_refill(this, false, err)) return false;
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
@@ -1060,6 +1264,7 @@ bool ExpertCache::sync_queued(std::string& err) {
 }
 
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
+    if (!flush_queued_refill(this, false, err)) return false;
     const uint8_t* src = device_slot(slot);
     if (src == nullptr) {
         err = "ExpertCache::verify_slot: slot outside the arena";
