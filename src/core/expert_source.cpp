@@ -7633,20 +7633,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             fixed = std::clamp((acc + 128) >> 8, 0, nmiss);
             d.pcie_err = std::clamp(acc - fixed * 256, -128, 127);
         }
-        // STRATA_PCIE_MIN1 (default ON on CUDA, opt-out =0): with >= 2 misses give the PCIe lane at least one miss
-        // so it runs in parallel with the CPU pool and keeps STRATA_ADAPT_FETCH admitting hot experts into VRAM.
-        // It only flies if a pinned miss exists below.
+        // STRATA_PCIE_MIN1 (default ON on CUDA and HIP, opt-out =0): with >= 2 misses give the PCIe lane at least one
+        // miss so it runs in parallel with the CPU pool and keeps STRATA_ADAPT_FETCH admitting hot experts into VRAM.
+        // For nmiss == 1, PcieModel::pick handles tie-breaking, warmup, and non-starvation probing (and when PcieModel
+        // is off with ADAPT_FETCH active, want_min1 routes the single miss over PCIe).
         static const bool pcie_min1 = [] {
             const char* v = std::getenv("STRATA_PCIE_MIN1");
-#if !defined(STRATA_USE_HIP)
             return v == nullptr || v[0] == '\0' ? true : std::atoi(v) != 0;
-#else
-            return v != nullptr && std::atoi(v) != 0;
-#endif
         }();
-        const bool want_min1 = pcie_min1 && pcie_ok && nmiss >= 2 &&
-                               (d.fetch_can(d.layers) || (d.pcie_num > 0 && !d.pcie_model.ready()));
-        int m = pcie_ok ? d.pcie_model.pick(nmiss, fixed, want_min1) : 0;
+        const bool fetch_can_l = d.fetch_can(d.layers);
+        const bool want_min1 = pcie_min1 && pcie_ok &&
+                               ((nmiss >= 2 && (fetch_can_l || (d.pcie_num > 0 && !d.pcie_model.ready()))) ||
+                                (nmiss == 1 && fetch_can_l && !d.pcie_model.on));
+        int m = pcie_ok ? d.pcie_model.pick(nmiss, fixed, want_min1, pcie_min1 && fetch_can_l) : 0;
         if (want_min1 && m < 1) m = 1;
         int groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
@@ -7824,7 +7823,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int32_t e = 0; e < (int32_t) d.n_expert; ++e) {
                     const int32_t slot = d.res_mut[lb + (size_t) e];
                     if (slot < 0 || d.fetch_mark[(size_t) e] != 0 ||
-                        (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
+                        (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0) ||
+                        (d.fetch_require_ram_victim && !d.src->in_ram_tier(d.layers, e))) continue;
                     const uint64_t room = d.cache_slot_off
                                               ? (d.cache_slot_off[(size_t) slot + 1] - d.cache_slot_off[(size_t) slot])
                                               : (uint64_t) d.cache_blob;
@@ -7857,7 +7857,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 int nv = 0;
                 for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
                     if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
-                        (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
+                        (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0) ||
+                        (d.fetch_require_ram_victim && !d.src->in_ram_tier(d.layers, e))) continue;
                     if (nv < nc) vic[nv++] = e;
                     else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
                     else continue;

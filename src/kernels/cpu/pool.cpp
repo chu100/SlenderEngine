@@ -1364,8 +1364,13 @@ int ExpertPool::numa_plan_phase(int per, int nb, int64_t row_bytes, int64_t alig
             const int64_t ceiling = (std::min)((int64_t) kMaxTasks, (std::min)((int64_t) task_mult_ * st, max_useful));
             const int64_t floor_t = (std::min)((int64_t) st, ceiling);
             int64_t want = ceiling;
-            if (min_task_bytes_ > 0)
+            if (min_task_bytes_ > 0) {
                 want = row_bytes > 0 ? (ns.rows * row_bytes) / min_task_bytes_ : ns.rows / 64;
+                if (nb > 0 && nb <= 2 && want > st && want < 2 * (int64_t) st) {
+                    const bool uniform_nt = (nb == 1) || mjobs_ == nullptr || (mjobs_[0].nt == mjobs_[1].nt);
+                    if (uniform_nt) want = st;
+                }
+            }
             ns.tasks = (int) (std::max)(int64_t(1), (std::max)(floor_t, (std::min)(ceiling, want)));
         }
         ns.base = base;
@@ -1450,6 +1455,7 @@ void ExpertPool::wait_done(int n) {
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
+    bool host_stamped = false;
     for (;;) {
         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
         // other family's claim fail, so `mode_` is never read before a claim has succeeded (pool.hpp)
@@ -1459,7 +1465,13 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].v.store(ci, std::memory_order_relaxed);
-        else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
+        else {
+            hstate_.store(ci, std::memory_order_relaxed);
+            if (!host_stamped) {
+                hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+                host_stamped = true;
+            }
+        }
         const int64_t pt0 = pt_on_ && (mode_ == 5 || mode_ == 6 || mode_ == 7) ? now_ns() : 0;
         if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
@@ -1739,7 +1751,7 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-int ExpertPool::phase_tasks(int64_t rows, int64_t row_bytes, int64_t align) const {
+int ExpertPool::phase_tasks(int64_t rows, int64_t row_bytes, int64_t align, int nb) const {
     if (rows <= 0) return 1;
     const int64_t max_useful = (std::max)(int64_t(1), rows / align);
     if (tasks_ > 0) return (int) (std::max)(int64_t(1), (std::min)(max_useful, (int64_t) tasks_));
@@ -1747,7 +1759,14 @@ int ExpertPool::phase_tasks(int64_t rows, int64_t row_bytes, int64_t align) cons
     const int64_t ceiling = (std::min)((int64_t) kMaxTasks, (std::min)((int64_t) task_mult_ * threads, max_useful));
     const int64_t floor_t = (std::min)((int64_t) threads, ceiling);
     if (min_task_bytes_ <= 0) return (int) (std::max)(int64_t(1), ceiling);
-    const int64_t want = row_bytes > 0 ? (rows * row_bytes) / min_task_bytes_ : rows / 64;
+    int64_t want = row_bytes > 0 ? (rows * row_bytes) / min_task_bytes_ : rows / 64;
+    // Small homogeneous batches (nb <= 2): avoid a wave-2 tail straggler when `want` lands strictly
+    // between `threads` and `2 * threads` (e.g. nb=1 Q4_K GU want=9 on 8 threads -> 7 threads stall on 1
+    // thread running a 2nd slice, 1.78x wall time). Snap down to `threads` for 1 balanced slice per thread.
+    if (nb > 0 && nb <= 2 && want > threads && want < 2 * (int64_t) threads) {
+        const bool uniform_nt = (nb == 1) || mjobs_ == nullptr || (mjobs_[0].nt == mjobs_[1].nt);
+        if (uniform_nt) want = threads;
+    }
     return (int) (std::max)(int64_t(1), (std::max)(floor_t, (std::min)(ceiling, want)));
 }
 
@@ -1771,7 +1790,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     const auto t0 = std::chrono::steady_clock::now();
     mjobs_ = jobs;
     mrows_ = (int64_t) n * FF;
-    mtasks_ = phase_tasks(mrows_, 2 * (int64_t) (ROW_GU + SC_GU * 2));
+    mtasks_ = phase_tasks(mrows_, 2 * (int64_t) (ROW_GU + SC_GU * 2), 16, n);
     run_phase(3, mtasks_);
     const auto t1 = std::chrono::steady_clock::now();
     for (int e = 0; e < n; ++e)
@@ -1779,7 +1798,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
             act_quant_q8_1(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
     const auto t2 = std::chrono::steady_clock::now();
     mrows_ = (int64_t) n * H;
-    mtasks_ = phase_tasks(mrows_, (int64_t) (ROW_D + SC_D * 2));
+    mtasks_ = phase_tasks(mrows_, (int64_t) (ROW_D + SC_D * 2), 16, n);
     run_phase(4, mtasks_);
     const auto t3 = std::chrono::steady_clock::now();
     ms_multi_gu += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1931,7 +1950,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 for (int e = 0; e < nb; ++e) quant_expert_h(e);
                 const auto c = std::chrono::steady_clock::now();
                 mrows_ = (int64_t) nb * f.n_embd;
-                mtasks_ = phase_tasks(mrows_, d_row_bytes, d_align);
+                mtasks_ = phase_tasks(mrows_, d_row_bytes, d_align, nb);
                 run_phase(6, mtasks_);
                 const auto d = std::chrono::steady_clock::now();
                 ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
@@ -1943,9 +1962,9 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 #endif
         if (fused_on_ && numa_n_ == 0) {   // STRATA_POOL_FUSED: one batch, mode 7 (pool.hpp)
             r5_ = (int64_t) nb * f.n_ff;
-            t5_ = phase_tasks(r5_, gu_row_bytes, gu_align);
+            t5_ = phase_tasks(r5_, gu_row_bytes, gu_align, nb);
             r6_ = (int64_t) nb * f.n_embd;
-            t6_ = phase_tasks(r6_, d_row_bytes, d_align);
+            t6_ = phase_tasks(r6_, d_row_bytes, d_align, nb);
             for (int e = 0; e < nb; ++e) dep_[e].gu_left.store(0, std::memory_order_relaxed);
             for (int j = 0; j < t5_; ++j) {   // each expert's count of gate/up tasks, as drain cuts them
                 const int64_t g0 = aligned_row_cut(r5_, j, t5_, gu_align), g1 = aligned_row_cut(r5_, j + 1, t5_, gu_align);
@@ -1960,7 +1979,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         }
         mrows_ = (int64_t) nb * f.n_ff;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb, gu_row_bytes, gu_align)
-                              : phase_tasks(mrows_, gu_row_bytes, gu_align);
+                              : phase_tasks(mrows_, gu_row_bytes, gu_align, nb);
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_);
         const auto b = std::chrono::steady_clock::now();
@@ -1968,7 +1987,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb, d_row_bytes, d_align)
-                              : phase_tasks(mrows_, d_row_bytes, d_align);
+                              : phase_tasks(mrows_, d_row_bytes, d_align, nb);
         run_phase(6, mtasks_);
         const auto d = std::chrono::steady_clock::now();
         ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
@@ -2015,11 +2034,15 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
     // The host's `done_.fetch_add` is a release for the same reason a worker's is: `j.out` is read by the
     // device after `run()` returns, so the write must be published, not merely performed.
     if (host_works_) {
+        bool host_stamped = false;
         for (;;) {
             const int ci = claim(e);
             if (ci < 0) break;
             hstate_.store(ci, std::memory_order_relaxed);
-            hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+            if (!host_stamped) {
+                hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+                host_stamped = true;
+            }
             const ExpertJob& j = jobs_[ci];
             s2_expert_vnni_q(j.blob, *j.act, j.out, host_scratch_);
             done_.fetch_add(1, std::memory_order_release);

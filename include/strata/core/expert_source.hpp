@@ -481,6 +481,7 @@ struct PcieModel {
     int ncpu = 0, ngpu = 0, ngpu_p = 0, ngpu0 = 0;       ///< samples in each (ngpu_p: n_p > 0, ngpu0: n_p == 0)
     uint32_t explore = 0;
     uint32_t explore_all = 0;
+    uint32_t explore_zero = 0;
     static void mean(double& v, int& n, double x) {   // the first 16 evenly, then 1/20 each
         if (n < 16) v += (x - v) / ++n;
         else v += 0.05 * (x - v);
@@ -588,10 +589,42 @@ struct PcieModel {
     bool ready() const { return on && ncpu >= 8 && ngpu_p >= 4; }
     /// The PCIe count for a layer of `nmiss` misses (`fixed`: pcie_num's).  When `want_min1` is true (e.g. ADAPT_FETCH
     /// is active with >= 2 misses), keeps at least 1 miss on the overlapped PCIe lane so hot experts keep admitting
-    /// into VRAM.  Fast-probes `nmiss - 1` every 8th layer when `m == nmiss` so CPU recovery never stalls.
-    int pick(int nmiss, int fixed, bool want_min1 = false) {
+    /// into VRAM.  For `nmiss == 1`, ties favor PCIe (skipping CPU wakeup and enabling `all_gpu_pcie`), warmup gathers
+    /// both PCIe and CPU samples rapidly so `ready()` converges in <= 12 layers, and `explore_zero` probes PCIe every
+    /// 8-16 layers when `m == 0` so single-miss layers are never permanently starved on CPU.
+    int pick(int nmiss, int fixed, bool want_min1 = false, bool want_fetch_single = false) {
+        if (nmiss <= 0) return 0;
+        if (nmiss == 1) {
+            int m = fixed;
+            if (ready()) {
+                const double t0 = (std::max)(g0, a + c);
+                const double gpu1 = gpu_fit_pos ? (std::max)(g0, g1 + g) : g0 + g;
+                const double t1 = (std::max)(gpu1, p0);
+                // Favor PCIe on ties (e.g. 1 PCIe miss hides behind VRAM hits `g0`, avoiding CPU wakeup and
+                // enabling the `all_gpu_pcie` fast path), and within a small 5% + 10 us margin when ADAPT_FETCH
+                // can admit the single miss into VRAM.
+                const bool prefer_pcie = (t1 <= t0 + 1e-3) || (want_fetch_single && t1 <= t0 * 1.05 + 0.01);
+                m = prefer_pcie ? 1 : 0;
+            } else if (on) {
+                // Warmup: gather both PCIe (4) and CPU (8) samples quickly even when every layer has nmiss == 1.
+                if (ngpu_p < 4) m = 1;
+                else if (ncpu < 8) m = 0;
+                else if (want_min1) m = 1;
+            } else if (want_min1) {
+                m = 1;
+            }
+            if (on) {
+                if (m == 0) {
+                    const uint32_t mask = want_fetch_single ? 7u : 15u;
+                    if ((++explore_zero & mask) == 0) m = 1;
+                } else if ((++explore & 63u) == 0) {
+                    m = 0;
+                }
+            }
+            return m;
+        }
         int m = fixed;
-        const int k0 = (want_min1 && nmiss >= 2) ? 1 : 0;
+        const int k0 = want_min1 ? 1 : 0;
         if (ready()) {
             double best = 1e300;
             for (int k = k0; k <= nmiss; ++k) {
@@ -603,12 +636,12 @@ struct PcieModel {
         } else if (m < k0) {
             m = k0;
         }
-        if (on && nmiss >= 2 && m == nmiss && (++explore_all & 7u) == 0) {
+        if (on && m == nmiss && (++explore_all & 7u) == 0) {
             m = nmiss - 1;
-        } else if (on && nmiss >= 1 && (++explore & 63u) == 0) {
+        } else if (on && (++explore & 63u) == 0) {
             if (m == 0) m = 1;
             else if (m == nmiss) m = nmiss - 1;
-            else if (!gpu_fit_pos && m == 1 && nmiss >= 2) m = 2;
+            else if (!gpu_fit_pos && m == 1) m = 2;
         }
         return m;
     }
@@ -859,6 +892,11 @@ struct ExpertDispatch {
     /// of its own.  `res_mut` is `host_res`, written here (and listed in `res_dirty_idx`); `in_flight`: experts the
     /// adaptive tier is copying in.
     int fetch_admit = 0;
+    /// Resident-complement safety guard: when true (`FileExpertSource` complement mode), ADAPT_FETCH has no D2H
+    /// copy-back (`resident_stage_swaps` + `commit_exchanges`), so victims MUST satisfy `src->in_ram_tier(layer, v)`
+    /// (`has_resident(layer, v)`) — e.g. prompt-lendable slots kept in RAM too — guaranteeing zero SSD fallback and
+    /// zero leaked pinned complement slots.
+    bool fetch_require_ram_victim = false;
     float fetch_min = 1.0f, fetch_margin = 0.5f;
     int32_t* res_mut = nullptr;
     std::vector<uint8_t> in_flight;

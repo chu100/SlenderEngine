@@ -659,7 +659,8 @@ __global__ void route_topk_doorbell_hitplan_kernel(
     const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
     const float* __restrict__ x, int n_x, float* x_out, int32_t* ids_out, uint32_t* seq, uint32_t ring,
     const int32_t* __restrict__ res, const uint8_t* cache_base, const unsigned long long* slot_off,
-    long long blob, int32_t* __restrict__ hit_pl, long long capx) {
+    long long blob, int32_t* __restrict__ hit_pl, long long capx,
+    uint32_t* skip = nullptr, uint32_t* gpu_handled = nullptr, int32_t* host_pl = nullptr) {
 #if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
     static_assert(NE % 32 == 0 && NE >= 32 && NE <= 512, "experts in whole warps up to 512");
     static_assert(K >= 1 && K <= 16, "top-k in 1..16");
@@ -732,8 +733,9 @@ __global__ void route_topk_doorbell_hitplan_kernel(
     }
     __syncthreads();
 
-    // Phase 2: Publish ids_out and check residency in res[], keeping (eid, slot) in registers for Phase 3.
+    // Phase 2: Publish ids_out (unless deferred to miss-only fast bypass) and check residency in res[], keeping (eid, slot) in registers for Phase 3.
     const int n = n_tok * K;
+    const bool bypass_on = (skip != nullptr && gpu_handled != nullptr);
     int32_t eid = -2 - tid;   // unique negative sentinel so misses and inactive lanes never match hits or each other
     int32_t slot = -1;
     if constexpr (MAX_WARPS == 4) {
@@ -741,7 +743,7 @@ __global__ void route_topk_doorbell_hitplan_kernel(
             int is_miss = 0;
             if (lane < n) {
                 const int32_t raw_e = s_ids[lane];
-                ids_out[lane] = raw_e;
+                if (!bypass_on) ids_out[lane] = raw_e;
                 if (raw_e >= 0 && raw_e < NE) {
                     slot = res[raw_e];
                     if (slot >= 0) eid = raw_e;
@@ -758,7 +760,7 @@ __global__ void route_topk_doorbell_hitplan_kernel(
             int is_miss = 0;
             if (tid < n) {
                 const int32_t raw_e = s_ids[tid];
-                ids_out[tid] = raw_e;
+                if (!bypass_on) ids_out[tid] = raw_e;
                 if (raw_e >= 0 && raw_e < NE) {
                     slot = res[raw_e];
                     if (slot >= 0) eid = raw_e;
@@ -775,6 +777,9 @@ __global__ void route_topk_doorbell_hitplan_kernel(
     __syncthreads();
 
     // Conditional coalesced float4 copy of x -> x_out over PCIe iff any routed expert missed.
+    // Wave 4A: when bypass_on && s_any_miss == 0, skip BOTH x_out and ids_out PCIe writes, populate host_pl
+    // with 0 PCIe groups and all-hit mask, mark *skip = ring and gpu_handled[ring - 1] = 1 so pcie_cs_,
+    // combine, and host pool() all fast-bypass with zero CPU roundtrip stall!
     if (s_any_miss) {
         if ((n_x & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15u) == 0) {
             const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
@@ -784,15 +789,36 @@ __global__ void route_topk_doorbell_hitplan_kernel(
         } else {
             for (int i = tid; i < n_x; i += THREADS) x_out[i] = x[i];
         }
+        if (bypass_on && tid < n) ids_out[tid] = s_ids[tid];
+        if (tid == 0) {
+            if (gpu_handled != nullptr) ((volatile uint32_t*) gpu_handled)[ring - 1] = 0u;
+            if (skip != nullptr) *skip = 0u;
+        }
+        __threadfence_system();
+    } else if (bypass_on) {
+        if (host_pl != nullptr) {
+            int32_t* p_dst = host_pl + 4 + (capx + 1);
+            if (tid < n) p_dst[tid] = tid;
+            if (tid == 0) {
+                host_pl[0] = 0;
+                host_pl[1] = n;
+                host_pl[2] = 0;
+            }
+        }
+        if (tid == 0) {
+            *skip = ring;
+            ((volatile uint32_t*) gpu_handled)[ring - 1] = 1u;
+        }
         __threadfence_system();
     } else if (tid < n) {
         __threadfence_system();
     }
     __syncthreads();
 
-    // Ring host doorbell immediately once x_out + ids_out are system-fenced so CPU pool wakes up earliest.
+    // Ring host doorbell immediately once payload + gpu_handled are system-fenced so host ring stays monotonic.
     if (tid == 0) {
         *(volatile uint32_t*) seq = ring;
+        __threadfence_system();
     }
 
     int32_t* counts = hit_pl;
@@ -913,6 +939,7 @@ __global__ void route_topk_doorbell_hitplan_kernel(
     (void) logits; (void) ids; (void) weights; (void) n_tok;
     (void) x; (void) n_x; (void) x_out; (void) ids_out; (void) seq; (void) ring;
     (void) res; (void) cache_base; (void) slot_off; (void) blob; (void) hit_pl; (void) capx;
+    (void) skip; (void) gpu_handled; (void) host_pl;
 #endif
 }
 bool valid(const void* p, size_t bytes) {
@@ -1057,7 +1084,8 @@ void native_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, floa
                                          uint32_t* d_seq, uint32_t ring,
                                          const int32_t* res_layer, const uint8_t* cache_base,
                                          const unsigned long long* slot_off, long long blob,
-                                         int32_t* hit_pl, long long capx, void* stream) {
+                                         int32_t* hit_pl, long long capx, void* stream,
+                                         uint32_t* skip, uint32_t* gpu_handled, int32_t* host_pl) {
     if (!stream || !native_router_topk_doorbell_hitplan_supported(n_expert, k, n_tok) ||
         !x || n_x < 0 || n_x > INT32_MAX || !x_out || !ids_out || !d_seq ||
         !res_layer || !cache_base || !hit_pl || capx < (long long) n_tok * k ||
@@ -1070,15 +1098,15 @@ void native_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, floa
         if (n_expert == 256 && k == 8) {
             route_topk_doorbell_hitplan_kernel<256, 8, 4><<<1, 128, 0, s>>>(
                 logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
-                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+                res_layer, cache_base, slot_off, blob, hit_pl, capx, skip, gpu_handled, host_pl);
         } else if (n_expert == 128 && k == 8) {
             route_topk_doorbell_hitplan_kernel<128, 8, 4><<<1, 128, 0, s>>>(
                 logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
-                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+                res_layer, cache_base, slot_off, blob, hit_pl, capx, skip, gpu_handled, host_pl);
         } else if (n_expert == 512 && k == 10) {
             route_topk_doorbell_hitplan_kernel<512, 10, 4><<<1, 128, 0, s>>>(
                 logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
-                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+                res_layer, cache_base, slot_off, blob, hit_pl, capx, skip, gpu_handled, host_pl);
         } else {
             throw std::invalid_argument("native_router_topk_doorbell_hitplan: unsupported (n_expert, k)");
         }
@@ -1086,15 +1114,15 @@ void native_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, floa
         if (n_expert == 256 && k == 8) {
             route_topk_doorbell_hitplan_kernel<256, 8, 8><<<1, 256, 0, s>>>(
                 logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
-                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+                res_layer, cache_base, slot_off, blob, hit_pl, capx, skip, gpu_handled, host_pl);
         } else if (n_expert == 128 && k == 8) {
             route_topk_doorbell_hitplan_kernel<128, 8, 8><<<1, 256, 0, s>>>(
                 logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
-                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+                res_layer, cache_base, slot_off, blob, hit_pl, capx, skip, gpu_handled, host_pl);
         } else if (n_expert == 512 && k == 10) {
             route_topk_doorbell_hitplan_kernel<512, 10, 8><<<1, 256, 0, s>>>(
                 logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
-                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+                res_layer, cache_base, slot_off, blob, hit_pl, capx, skip, gpu_handled, host_pl);
         } else {
             throw std::invalid_argument("native_router_topk_doorbell_hitplan: unsupported (n_expert, k)");
         }
@@ -1102,21 +1130,34 @@ void native_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, floa
         if (n_expert == 256 && k == 8) {
             route_topk_doorbell_hitplan_kernel<256, 8, 16><<<1, 512, 0, s>>>(
                 logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
-                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+                res_layer, cache_base, slot_off, blob, hit_pl, capx, skip, gpu_handled, host_pl);
         } else if (n_expert == 128 && k == 8) {
             route_topk_doorbell_hitplan_kernel<128, 8, 16><<<1, 512, 0, s>>>(
                 logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
-                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+                res_layer, cache_base, slot_off, blob, hit_pl, capx, skip, gpu_handled, host_pl);
         } else if (n_expert == 512 && k == 10) {
             route_topk_doorbell_hitplan_kernel<512, 10, 16><<<1, 512, 0, s>>>(
                 logits, ids, weights, n_tok, x, (int) n_x, x_out, ids_out, d_seq, ring,
-                res_layer, cache_base, slot_off, blob, hit_pl, capx);
+                res_layer, cache_base, slot_off, blob, hit_pl, capx, skip, gpu_handled, host_pl);
         } else {
             throw std::invalid_argument("native_router_topk_doorbell_hitplan: unsupported (n_expert, k)");
         }
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+void native_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, float* weights,
+                                         int n_expert, int k, int n_tok,
+                                         const float* x, int64_t n_x, float* x_out, int32_t* ids_out,
+                                         uint32_t* d_seq, uint32_t ring,
+                                         const int32_t* res_layer, const uint8_t* cache_base,
+                                         const unsigned long long* slot_off, long long blob,
+                                         int32_t* hit_pl, long long capx, void* stream) {
+    native_router_topk_doorbell_hitplan(logits, ids, weights, n_expert, k, n_tok,
+                                        x, n_x, x_out, ids_out, d_seq, ring,
+                                        res_layer, cache_base, slot_off, blob, hit_pl, capx, stream,
+                                        nullptr, nullptr, nullptr);
 }
 
 // STRATA_ROUTE_RESIDENT (EXPERIMENTAL, opt-in, changes the output): residency-biased routing for 512 x 10.

@@ -421,10 +421,10 @@ struct KqTraits<23> {
     }
 };
 
-template <int TG, int NTC>
+template <int TG, int NTC, int MAX_CHUNK = kMaxChunk>
 __device__ __forceinline__ void hip_gu_row_pair_pass(const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu,
                                                      const block_q8_1* __restrict__ sx, int xb, int n_items,
-                                                     int lane, int col, float (&s_h)[kMaxChunk][32]) {
+                                                     int lane, int col, float (&s_h)[MAX_CHUNK][32]) {
 #pragma clang fp contract(off)
     using KQ = KqTraits<TG>;
     constexpr int P = pow2_ceil(NTC);
@@ -471,7 +471,7 @@ __device__ __forceinline__ void hip_gu_row_pair_pass(const uint8_t* __restrict__
     }
 }
 
-template <int TG>
+template <int TG, int MAX_CHUNK = kMaxChunk>
 __global__ void __launch_bounds__(kThreads, 2)
 hip_moe_gu_swiglu_kq_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                             const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
@@ -482,7 +482,7 @@ hip_moe_gu_swiglu_kq_kernel(const unsigned long long* __restrict__ grp_ptr, cons
     if (static_cast<int>(blockIdx.y) >= ng) return;
 
     extern __shared__ uint32_t sx_u32[];
-    __shared__ float s_h[kMaxChunk][32];
+    __shared__ float s_h[MAX_CHUNK][32];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -499,9 +499,9 @@ hip_moe_gu_swiglu_kq_kernel(const unsigned long long* __restrict__ grp_ptr, cons
         const int e0 = grp_start[g];
         const int e1 = grp_start[g + 1];
 
-        for (int c0 = e0; c0 < e1; c0 += kMaxChunk) {
+        for (int c0 = e0; c0 < e1; c0 += MAX_CHUNK) {
             const int rem = e1 - c0;
-            const int cn = rem < kMaxChunk ? rem : kMaxChunk;
+            const int cn = rem < MAX_CHUNK ? rem : MAX_CHUNK;
 
             // Cooperatively stage cn tokens of q8_1 activations into LDS.
             for (int j = 0; j < cn; ++j) {
@@ -520,15 +520,19 @@ hip_moe_gu_swiglu_kq_kernel(const unsigned long long* __restrict__ grp_ptr, cons
                 const int r = r0 + col;
                 const uint8_t* wg = blob + static_cast<size_t>(r) * L.gu_row;
                 const uint8_t* wu = blob + L.up_off + static_cast<size_t>(r) * L.gu_row;
-                switch (cn) {
-                    case 1: hip_gu_row_pair_pass<TG, 1>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
-                    case 2: hip_gu_row_pair_pass<TG, 2>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
-                    case 3: hip_gu_row_pair_pass<TG, 3>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
-                    case 4: hip_gu_row_pair_pass<TG, 4>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
-                    case 5: hip_gu_row_pair_pass<TG, 5>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
-                    case 6: hip_gu_row_pair_pass<TG, 6>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
-                    case 7: hip_gu_row_pair_pass<TG, 7>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
-                    default: hip_gu_row_pair_pass<TG, 8>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
+                if constexpr (MAX_CHUNK == 1) {
+                    hip_gu_row_pair_pass<TG, 1, 1>(wg, wu, sx, xb, n_items, lane, col, s_h);
+                } else {
+                    switch (cn) {
+                        case 1: hip_gu_row_pair_pass<TG, 1, MAX_CHUNK>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
+                        case 2: hip_gu_row_pair_pass<TG, 2, MAX_CHUNK>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
+                        case 3: hip_gu_row_pair_pass<TG, 3, MAX_CHUNK>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
+                        case 4: hip_gu_row_pair_pass<TG, 4, MAX_CHUNK>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
+                        case 5: hip_gu_row_pair_pass<TG, 5, MAX_CHUNK>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
+                        case 6: hip_gu_row_pair_pass<TG, 6, MAX_CHUNK>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
+                        case 7: hip_gu_row_pair_pass<TG, 7, MAX_CHUNK>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
+                        default: hip_gu_row_pair_pass<TG, 8, MAX_CHUNK>(wg, wu, sx, xb, n_items, lane, col, s_h); break;
+                    }
                 }
             }
             __syncthreads();
@@ -575,7 +579,42 @@ __device__ __forceinline__ void hip_down_row_pass(const uint8_t* __restrict__ wr
     }
 }
 
-template <int TD>
+// 16-lane sub-warp down pass for IQ4_XS (TD == 23) when n_items == 16 (n_ff == 512):
+// 2 rows per wave32 (100% active lanes), 1-cycle intra-16-lane DPP transposed reduction (O=8,4,2,1), 0-ULP bit-exact.
+template <int TD, int NTC>
+__device__ __forceinline__ void hip_down_row_sub16_pass(const uint8_t* __restrict__ wrow,
+                                                        const block_q8_1* __restrict__ sh, int hb, int t16,
+                                                        int r, bool valid_r, int n_embd, int c0,
+                                                        const int32_t* __restrict__ ent_dst,
+                                                        float* __restrict__ out) {
+#pragma clang fp contract(off)
+    using KQ = KqTraits<TD>;
+    constexpr int P = pow2_ceil(NTC);
+    constexpr int kStride = 16 / P;
+    constexpr int kBlocksPerSuper = KQ::qk / 32;
+
+    const int kbx = t16 / KQ::ipb;
+    const int iqs = KQ::step * (t16 % KQ::ipb);
+    const typename KQ::W w = KQ::load(wrow, kbx, iqs);
+    const int x_base = kbx * kBlocksPerSuper;
+
+    float s[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) s[j] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < NTC; ++j) {
+        s[j] += KQ::apply(w, sh + j * hb + x_base, iqs);
+    }
+    const float val = dpp_tsum<P, 8>(s, t16);
+    if (valid_r && (t16 & (kStride - 1)) == 0) {
+        const int tok = t16 / kStride;
+        if (tok < NTC) {
+            out[static_cast<size_t>(ent_dst[c0 + tok]) * static_cast<size_t>(n_embd) + r] = val;
+        }
+    }
+}
+
+template <int TD, int MAX_CHUNK = kMaxChunk>
 __global__ void __launch_bounds__(kThreads, 2)
 hip_moe_down_kq_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                        const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
@@ -602,11 +641,11 @@ hip_moe_down_kq_kernel(const unsigned long long* __restrict__ grp_ptr, const int
         const int e0 = grp_start[g];
         const int e1 = grp_start[g + 1];
 
-        for (int c0 = e0; c0 < e1; c0 += kMaxChunk) {
+        for (int c0 = e0; c0 < e1; c0 += MAX_CHUNK) {
             const int rem = e1 - c0;
-            const int cn = rem < kMaxChunk ? rem : kMaxChunk;
+            const int cn = rem < MAX_CHUNK ? rem : MAX_CHUNK;
 
-            // Cooperatively stage cn tokens of hq into LDS (4.5 KiB for n_ff=512, cn=8).
+            // Cooperatively stage cn tokens of hq into LDS (576 B for MAX_CHUNK=1, 4.5 KiB for MAX_CHUNK=8 at n_ff=512).
             const uint32_t* src_base = reinterpret_cast<const uint32_t*>(hq + static_cast<size_t>(c0) * hb);
             const int total_words = cn * words_per_tok;
             for (int i = tid; i < total_words; i += kThreads) {
@@ -614,20 +653,53 @@ hip_moe_down_kq_kernel(const unsigned long long* __restrict__ grp_ptr, const int
             }
             __syncthreads();
 
+            if constexpr (TD == 23) {
+                if (n_items == 16) {
+                    const int sub_row = tid >> 4;  // 0..15 (2 rows per wave32)
+                    const int t16 = tid & 15;      // 0..15 within 16-lane sub-warp
+#pragma unroll
+                    for (int p = 0; p < 2; ++p) {
+                        const int r = r0 + p * 16 + sub_row;
+                        const bool valid_r = (r < n_embd);
+                        const uint8_t* wrow = blob + L.down_off + static_cast<size_t>(valid_r ? r : 0) * L.d_row;
+                        if constexpr (MAX_CHUNK == 1) {
+                            hip_down_row_sub16_pass<TD, 1>(wrow, sh, hb, t16, r, valid_r, n_embd, c0, ent_dst, out);
+                        } else {
+                            switch (cn) {
+                                case 1: hip_down_row_sub16_pass<TD, 1>(wrow, sh, hb, t16, r, valid_r, n_embd, c0, ent_dst, out); break;
+                                case 2: hip_down_row_sub16_pass<TD, 2>(wrow, sh, hb, t16, r, valid_r, n_embd, c0, ent_dst, out); break;
+                                case 3: hip_down_row_sub16_pass<TD, 3>(wrow, sh, hb, t16, r, valid_r, n_embd, c0, ent_dst, out); break;
+                                case 4: hip_down_row_sub16_pass<TD, 4>(wrow, sh, hb, t16, r, valid_r, n_embd, c0, ent_dst, out); break;
+                                case 5: hip_down_row_sub16_pass<TD, 5>(wrow, sh, hb, t16, r, valid_r, n_embd, c0, ent_dst, out); break;
+                                case 6: hip_down_row_sub16_pass<TD, 6>(wrow, sh, hb, t16, r, valid_r, n_embd, c0, ent_dst, out); break;
+                                case 7: hip_down_row_sub16_pass<TD, 7>(wrow, sh, hb, t16, r, valid_r, n_embd, c0, ent_dst, out); break;
+                                default: hip_down_row_sub16_pass<TD, 8>(wrow, sh, hb, t16, r, valid_r, n_embd, c0, ent_dst, out); break;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    continue;
+                }
+            }
+
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const int r = r0 + p * kWarps + warp;
                 if (r >= n_embd) break;
                 const uint8_t* wrow = blob + L.down_off + static_cast<size_t>(r) * L.d_row;
-                switch (cn) {
-                    case 1: hip_down_row_pass<TD, 1>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
-                    case 2: hip_down_row_pass<TD, 2>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
-                    case 3: hip_down_row_pass<TD, 3>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
-                    case 4: hip_down_row_pass<TD, 4>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
-                    case 5: hip_down_row_pass<TD, 5>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
-                    case 6: hip_down_row_pass<TD, 6>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
-                    case 7: hip_down_row_pass<TD, 7>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
-                    default: hip_down_row_pass<TD, 8>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
+                if constexpr (MAX_CHUNK == 1) {
+                    hip_down_row_pass<TD, 1>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out);
+                } else {
+                    switch (cn) {
+                        case 1: hip_down_row_pass<TD, 1>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
+                        case 2: hip_down_row_pass<TD, 2>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
+                        case 3: hip_down_row_pass<TD, 3>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
+                        case 4: hip_down_row_pass<TD, 4>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
+                        case 5: hip_down_row_pass<TD, 5>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
+                        case 6: hip_down_row_pass<TD, 6>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
+                        case 7: hip_down_row_pass<TD, 7>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
+                        default: hip_down_row_pass<TD, 8>(wrow, sh, hb, n_items, lane, r, n_embd, c0, ent_dst, out); break;
+                    }
                 }
             }
             __syncthreads();
@@ -646,6 +718,12 @@ bool kq_width_ok(int ty, int64_t width) noexcept {
     const int ipb = (ty == 8) ? 4 : (ty == 14) ? 32 : (ty == 23) ? 8 : 16;
     const int64_t n_items = (width / qk) * ipb;
     return n_items >= 32 && (n_items % 32) == 0;
+}
+
+bool kq_down_width_ok(int ty, int64_t width) noexcept {
+    if (kq_width_ok(ty, width)) return true;
+    // IQ4_XS (23) at n_ff == 512 has n_items == 16 -> 16-lane sub-warp down path (2 rows/wave32).
+    return ty == 23 && width == 512;
 }
 
 }  // namespace
@@ -673,10 +751,14 @@ bool hip_moe_gu_swiglu_kq(const NativeExpertLayout& L, const unsigned long long*
     if (L.act != 0 || L.had_block != 0 || L.tail_off != 0 || L.gu_nib || L.mixed_gu()) return false;
     if (!kq_type_supported(L.gu_type) || !kq_width_ok(L.gu_type, L.n_embd) || (L.n_ff % 32) != 0) return false;
 
-    const int cn_cap = (cap_entries < kMaxChunk) ? static_cast<int>(cap_entries) : kMaxChunk;
+    // At T == 1 (cap_entries <= cap_groups), use MAX_CHUNK=1 (2.375 KiB total LDS vs 19 KiB -> full RDNA2 CU residency,
+    // still safely looping if any group has cn > 1).
+    const bool t1 = (cap_entries <= cap_groups);
+    const int cn_cap = t1 ? 1 : ((cap_entries < kMaxChunk) ? static_cast<int>(cap_entries) : kMaxChunk);
     const size_t sh_bytes = static_cast<size_t>(cn_cap) * static_cast<size_t>(L.n_embd >> 5) * sizeof(block_q8_1);
-    // Keep total LDS (dynamic + 1 KiB s_h) <= 48 KiB so RDNA2 64 KiB LDS always accommodates the kernel cleanly.
-    if (sh_bytes + sizeof(float) * kMaxChunk * 32 > 49152u) return false;
+    const size_t s_h_bytes = sizeof(float) * static_cast<size_t>(t1 ? 1 : kMaxChunk) * 32u;
+    // Keep total LDS <= 48 KiB so RDNA2 64 KiB LDS always accommodates the kernel cleanly.
+    if (sh_bytes + s_h_bytes > 49152u) return false;
 
     const int64_t gy = (grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups;
     const dim3 grid(static_cast<unsigned>(L.n_ff / 32), static_cast<unsigned>(gy));
@@ -684,25 +766,52 @@ bool hip_moe_gu_swiglu_kq(const NativeExpertLayout& L, const unsigned long long*
     const auto* X = static_cast<const block_q8_1*>(x_q8_1);
     auto* HQ = static_cast<block_q8_1*>(hq);
 
+    if (t1) {
+        switch (L.gu_type) {
+            case 8:
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<8, 1>), grid, dim3(kThreads), sh_bytes, s,
+                                   grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
+                return true;
+            case 12:
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<12, 1>), grid, dim3(kThreads), sh_bytes, s,
+                                   grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
+                return true;
+            case 13:
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<13, 1>), grid, dim3(kThreads), sh_bytes, s,
+                                   grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
+                return true;
+            case 14:
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<14, 1>), grid, dim3(kThreads), sh_bytes, s,
+                                   grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
+                return true;
+            case 23:
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<23, 1>), grid, dim3(kThreads), sh_bytes, s,
+                                   grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
+                return true;
+            default:
+                return false;
+        }
+    }
+
     switch (L.gu_type) {
         case 8:
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<8>), grid, dim3(kThreads), sh_bytes, s,
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<8, kMaxChunk>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
             return true;
         case 12:
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<12>), grid, dim3(kThreads), sh_bytes, s,
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<12, kMaxChunk>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
             return true;
         case 13:
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<13>), grid, dim3(kThreads), sh_bytes, s,
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<13, kMaxChunk>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
             return true;
         case 14:
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<14>), grid, dim3(kThreads), sh_bytes, s,
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<14, kMaxChunk>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
             return true;
         case 23:
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<23>), grid, dim3(kThreads), sh_bytes, s,
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_gu_swiglu_kq_kernel<23, kMaxChunk>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_tok, X, L, HQ);
             return true;
         default:
@@ -714,9 +823,10 @@ bool hip_moe_down_kq(const NativeExpertLayout& L, const unsigned long long* grp_
                      const int32_t* n_groups, const int32_t* ent_dst, int64_t cap_groups, int64_t cap_entries,
                      int64_t grid_groups, const void* hq, float* out, void* stream) {
     if (L.tail_off != 0) return false;
-    if (!kq_type_supported(L.d_type) || !kq_width_ok(L.d_type, L.n_ff) || L.n_embd <= 0) return false;
+    if (!kq_type_supported(L.d_type) || !kq_down_width_ok(L.d_type, L.n_ff) || L.n_embd <= 0) return false;
 
-    const int cn_cap = (cap_entries < kMaxChunk) ? static_cast<int>(cap_entries) : kMaxChunk;
+    const bool t1 = (cap_entries <= cap_groups);
+    const int cn_cap = t1 ? 1 : ((cap_entries < kMaxChunk) ? static_cast<int>(cap_entries) : kMaxChunk);
     const size_t sh_bytes = static_cast<size_t>(cn_cap) * static_cast<size_t>(L.n_ff >> 5) * sizeof(block_q8_1);
     if (sh_bytes > 49152u) return false;
 
@@ -725,25 +835,52 @@ bool hip_moe_down_kq(const NativeExpertLayout& L, const unsigned long long* grp_
     const hipStream_t s = static_cast<hipStream_t>(stream);
     const auto* HQ = static_cast<const block_q8_1*>(hq);
 
+    if (t1) {
+        switch (L.d_type) {
+            case 8:
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<8, 1>), grid, dim3(kThreads), sh_bytes, s,
+                                   grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
+                return true;
+            case 12:
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<12, 1>), grid, dim3(kThreads), sh_bytes, s,
+                                   grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
+                return true;
+            case 13:
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<13, 1>), grid, dim3(kThreads), sh_bytes, s,
+                                   grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
+                return true;
+            case 14:
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<14, 1>), grid, dim3(kThreads), sh_bytes, s,
+                                   grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
+                return true;
+            case 23:
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<23, 1>), grid, dim3(kThreads), sh_bytes, s,
+                                   grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
+                return true;
+            default:
+                return false;
+        }
+    }
+
     switch (L.d_type) {
         case 8:
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<8>), grid, dim3(kThreads), sh_bytes, s,
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<8, kMaxChunk>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
             return true;
         case 12:
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<12>), grid, dim3(kThreads), sh_bytes, s,
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<12, kMaxChunk>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
             return true;
         case 13:
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<13>), grid, dim3(kThreads), sh_bytes, s,
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<13, kMaxChunk>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
             return true;
         case 14:
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<14>), grid, dim3(kThreads), sh_bytes, s,
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<14, kMaxChunk>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
             return true;
         case 23:
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<23>), grid, dim3(kThreads), sh_bytes, s,
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_moe_down_kq_kernel<23, kMaxChunk>), grid, dim3(kThreads), sh_bytes, s,
                                grp_ptr, grp_start, n_groups, ent_dst, HQ, L, out);
             return true;
         default:

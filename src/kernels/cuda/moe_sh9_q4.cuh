@@ -40,8 +40,9 @@ __device__ __forceinline__ int8_t sh9_q8_1_quant_fast(float xi, float d, float a
 
 // Launch 1: GU + SwiGLU + Q8_1 with 9th-route Q8_0 shared expert at blockIdx.y == 0.
 // Split-out parameters (no unused sh_down/sh_out) keep live register pressure <= 64 with STACK: 0!
-template<int TG>
-__global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsigned long long* grp_ptr_,
+// NT=256, LNT=1 specializes T=1 decode (2.5 KiB SMEM, 4 CTAs/SM -> 1 single wave on 4070 Ti & 5060 Ti).
+template<int TG, int NT = 512, int LNT = LDS_NT>
+__global__ void __launch_bounds__(NT, (NT == 256 ? 4 : 2)) native_gu_fused_sh9_kernel(const unsigned long long* grp_ptr_,
                                                                      const int32_t* grp_start_,
                                                                      const int32_t* n_groups_,
                                                                      const int32_t* ent_tok_,
@@ -53,15 +54,17 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
                                                                      block_q8_1* sh_hq_,
                                                                      int sh_ntok) {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 750)
+    static_assert((NT == 512 && LNT == LDS_NT) || (NT == 256 && LNT == 1),
+                  "native_gu_fused_sh9_kernel: supported configs are (512, LDS_NT) and (256, 1)");
     pdl_trigger();
     pdl_wait();
     const block_q8_1* STRATA_PDL_RESTRICT xq = xq_;
 
-    constexpr int NT = 512;
-    constexpr int kWarps = NT / 32;   // 16
-    constexpr int xb = 64;            // 2048 / 32
-    constexpr int hb = 16;            //  512 / 32
-    __shared__ float res[LDS_NT][64];
+    constexpr int kWarps = NT / 32;        // 16 (NT=512) or 8 (NT=256)
+    constexpr int kPasses = 32 / kWarps;   //  2 (NT=512) or 4 (NT=256)
+    constexpr int xb = 64;                 // 2048 / 32
+    constexpr int hb = 16;                 //  512 / 32
+    __shared__ float res[LNT][64];
     extern __shared__ int sx_raw[];
     const block_q8_1* sx = reinterpret_cast<const block_q8_1*>(sx_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -77,8 +80,8 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
         const int r0 = (int) blockIdx.x * 32;
         const int kbx_base = lane >> 2;   // 0..7
         const int iqs = 2 * (lane & 3);   // 0, 2, 4, 6
-        for (int c0 = 0; c0 < sh_ntok; c0 += LDS_NT) {
-            const int cn = min(LDS_NT, sh_ntok - c0);
+        for (int c0 = 0; c0 < sh_ntok; c0 += LNT) {
+            const int cn = min(LNT, sh_ntok - c0);
             __syncthreads();
             {
                 const int* src = reinterpret_cast<const int*>(xq + (size_t) c0 * xb);
@@ -86,7 +89,7 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
                 for (int i = tid; i < total_ints; i += NT) sx_raw[i] = src[i];
             }
             __syncthreads();
-            for (int p = 0; p < 2; ++p) {
+            for (int p = 0; p < kPasses; ++p) {
                 const int i0 = p * (2 * kWarps) + warp;
                 const int i1 = i0 + kWarps;
                 const uint8_t* w0 = (i0 < 32 ? w_gate : w_up) + (size_t) (r0 + (i0 & 31)) * row_bytes8;
@@ -136,11 +139,15 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
                         if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
                     }
                 };
-                switch (cn) {
-                    case 1: pass(std::integral_constant<int, 1>{}); break;
-                    case 2: pass(std::integral_constant<int, 2>{}); break;
-                    case 3: pass(std::integral_constant<int, 3>{}); break;
-                    default: pass(std::integral_constant<int, 4>{}); break;
+                if constexpr (LNT == 1) {
+                    pass(std::integral_constant<int, 1>{});
+                } else {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        default: pass(std::integral_constant<int, 4>{}); break;
+                    }
                 }
             }
             __syncthreads();
@@ -183,15 +190,15 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
     auto wrow = [&](int i) -> const uint8_t* {
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += LNT) {
+        const int cn = min(LNT, e1 - c0);
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int* src = reinterpret_cast<const int*>(xq + (size_t) ent_tok[c0 + j] * xb);
             for (int i = tid; i < xb * 9; i += NT) sx_raw[j * xb * 9 + i] = src[i];
         }
         __syncthreads();
-        for (int p = 0; p < 2; ++p) {
+        for (int p = 0; p < kPasses; ++p) {
             const int i0 = p * (2 * kWarps) + warp;
             const int i1 = i0 + kWarps;
             const uint8_t* w0 = wrow(i0);
@@ -227,11 +234,15 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
                     if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
                 }
             };
-            switch (cn) {
-                case 1: pass(std::integral_constant<int, 1>{}); break;
-                case 2: pass(std::integral_constant<int, 2>{}); break;
-                case 3: pass(std::integral_constant<int, 3>{}); break;
-                default: pass(std::integral_constant<int, 4>{}); break;
+            if constexpr (LNT == 1) {
+                pass(std::integral_constant<int, 1>{});
+            } else {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    default: pass(std::integral_constant<int, 4>{}); break;
+                }
             }
         }
         __syncthreads();
@@ -256,8 +267,9 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
 }
 
 // Launch 2: Down projection with 9th-route Q8_0 shared expert at blockIdx.y == 0.
-template<int TD>
-__global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsigned long long* grp_ptr_,
+// Supports 16-lane sub-warp (use_sub16) for IQ4_XS (TD == 23, n_items == 16) and (NT=256, LNT=1) for T=1.
+template<int TD, int NT = 512, int LNT = LDS_NT>
+__global__ void __launch_bounds__(NT, (NT == 256 ? 4 : 2)) native_down_lds_sh9_kernel(const unsigned long long* grp_ptr_,
                                                                      const int32_t* grp_start_,
                                                                      const int32_t* n_groups_,
                                                                      const int32_t* ent_dst_,
@@ -269,6 +281,8 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
                                                                      float* sh_out_,
                                                                      int sh_ntok) {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 750)
+    static_assert((NT == 512 && LNT == LDS_NT) || (NT == 256 && LNT == 1),
+                  "native_down_lds_sh9_kernel: supported configs are (512, LDS_NT) and (256, 1)");
     pdl_trigger();
     pdl_wait();
     const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
@@ -278,9 +292,9 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
     const block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
     float* __restrict__ out = out_;
 
-    constexpr int NT = 512;
-    constexpr int kWarps = NT / 32;   // 16
-    constexpr int hb = 16;            // 512 / 32
+    constexpr int kWarps = NT / 32;              // 16 (NT=512) or 8 (NT=256)
+    constexpr int kPasses = LDS_RB / (2 * kWarps);  // 2 (NT=512) or 4 (NT=256)
+    constexpr int hb = 16;                       // 512 / 32
     extern __shared__ int sh_raw[];
     const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(sh_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -295,8 +309,8 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
         const int kbx0 = lane >> 2;       // 0..7  (warp 0 in native_small_mmvq_kernel)
         const int kbx1 = kbx0 + 8;        // 8..15 (warp 1 in native_small_mmvq_kernel)
         const int iqs = 2 * (lane & 3);   // 0, 2, 4, 6
-        for (int c0 = 0; c0 < sh_ntok; c0 += LDS_NT) {
-            const int cn = min(LDS_NT, sh_ntok - c0);
+        for (int c0 = 0; c0 < sh_ntok; c0 += LNT) {
+            const int cn = min(LNT, sh_ntok - c0);
             __syncthreads();
             {
                 const int* src = reinterpret_cast<const int*>(sh_hq + (size_t) c0 * hb);
@@ -304,7 +318,7 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
                 for (int i = tid; i < total_ints; i += NT) sh_raw[i] = src[i];
             }
             __syncthreads();
-            for (int p = 0; p < 2; ++p) {
+            for (int p = 0; p < kPasses; ++p) {
                 const int r0 = blockIdx.x * 64 + p * (2 * kWarps) + warp;
                 const int r1 = r0 + kWarps;
                 const uint8_t* w0 = w_down + (size_t) r0 * row_bytes8;
@@ -346,28 +360,32 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass(std::integral_constant<int, 1>{}); break;
-                    case 2: pass(std::integral_constant<int, 2>{}); break;
-                    case 3: pass(std::integral_constant<int, 3>{}); break;
-                    default: pass(std::integral_constant<int, 4>{}); break;
+                if constexpr (LNT == 1) {
+                    pass(std::integral_constant<int, 1>{});
+                } else {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        default: pass(std::integral_constant<int, 4>{}); break;
+                    }
                 }
             }
         }
         return;
     }
 
-    // Routed experts: blockIdx.y == 1..ng (100% identical arithmetic to native_down_lds_kernel<TD, 512>)
+    // Routed experts: blockIdx.y == 1..ng (100% identical arithmetic to native_down_lds_kernel<TD, NT, LNT>)
     const int g = (int) blockIdx.y - 1;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e0 >= e1) return;
     using F = Fmt<TD>;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
-    const int nb = 512 / F::qk;
-    const int n_items = nb * F::ipb;
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    constexpr int nb = 512 / F::qk;
+    constexpr int n_items = nb * F::ipb;
+    for (int c0 = e0; c0 < e1; c0 += LNT) {
+        const int cn = min(LNT, e1 - c0);
         __syncthreads();
         {
             const int* src = reinterpret_cast<const int*>(hq + (size_t) c0 * hb);
@@ -375,43 +393,87 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
             for (int i = tid; i < total_ints; i += NT) sh_raw[i] = src[i];
         }
         __syncthreads();
-        for (int p = 0; p < 2; ++p) {
-            const int r0 = blockIdx.x * 64 + p * (2 * kWarps) + warp;
-            const int r1 = r0 + kWarps;
-            const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
-            const uint8_t* w1 = blob + L.down_off + (size_t) r1 * L.d_row;
-            auto pass = [&](auto ntc) {
-                constexpr int NTC = decltype(ntc)::value;
-                float s0[NTC], s1[NTC];
-#pragma unroll
-                for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
-                for (int k = lane; k < n_items; k += 32) {
-                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                    const auto rw0 = Split<TD>::template load<false>(w0, kbx, iqs, nullptr);
-                    const auto rw1 = Split<TD>::template load<false>(w1, kbx, iqs, nullptr);
+        if constexpr (TD == 23 && n_items == 16) {
+            // 16-lane sub-warp (2 rows/warp = NT/16 rows/pass x LDS_RB/(NT/16) passes = 64 rows), 100% active lanes + hoisted load!
+            constexpr int kSub16Rows = NT / 16;
+            constexpr int kSub16Passes = LDS_RB / kSub16Rows;
+            const int sub_row = tid >> 4;
+            const int t16 = tid & 15;
+            const int k = t16;
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            for (int p = 0; p < kSub16Passes; ++p) {
+                const int r = blockIdx.x * LDS_RB + p * kSub16Rows + sub_row;
+                const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
+                auto pass16 = [&](auto ntc) {
+                    constexpr int NTC = decltype(ntc)::value;
+                    const auto rw = Split<TD>::template load<false>(w, kbx, iqs, nullptr);
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         const block_q8_1* xk = s_hq + (size_t) j * hb + kbx * (F::qk / 32);
-                        s0[j] += Split<TD>::apply(rw0, xk, iqs);
-                        s1[j] += Split<TD>::apply(rw1, xk, iqs);
-                    }
-                }
+                        // + 0.0f matches warp_sum's o=16 step bit-for-bit (0-ULP identical to native_down_lds_kernel use_sub16).
+                        float v = __fadd_rn(Split<TD>::apply(rw, xk, iqs), 0.0f);
 #pragma unroll
-                for (int j = 0; j < NTC; ++j) {
-                    const float a = warp_sum(s0[j]);
-                    const float b = warp_sum(s1[j]);
-                    if (lane == 0) {
-                        const size_t dst = (size_t) ent_dst[c0 + j] * 2048;
-                        out[dst + r0] = a;
-                        out[dst + r1] = b;
+                        for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                        if (t16 == 0) {
+                            const size_t dst = (size_t) ent_dst[c0 + j] * 2048;
+                            out[dst + r] = v;
+                        }
+                    }
+                };
+                if constexpr (LNT == 1) {
+                    pass16(std::integral_constant<int, 1>{});
+                } else {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        default: pass16(std::integral_constant<int, 4>{}); break;
                     }
                 }
-            };
-            switch (cn) {
-                case 1: pass(std::integral_constant<int, 1>{}); break;
-                case 2: pass(std::integral_constant<int, 2>{}); break;
-                case 3: pass(std::integral_constant<int, 3>{}); break;
-                default: pass(std::integral_constant<int, 4>{}); break;
+            }
+        } else {
+            for (int p = 0; p < kPasses; ++p) {
+                const int r0 = blockIdx.x * LDS_RB + p * (2 * kWarps) + warp;
+                const int r1 = r0 + kWarps;
+                const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
+                const uint8_t* w1 = blob + L.down_off + (size_t) r1 * L.d_row;
+                auto pass = [&](auto ntc) {
+                    constexpr int NTC = decltype(ntc)::value;
+                    float s0[NTC], s1[NTC];
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                    for (int k = lane; k < n_items; k += 32) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const auto rw0 = Split<TD>::template load<false>(w0, kbx, iqs, nullptr);
+                        const auto rw1 = Split<TD>::template load<false>(w1, kbx, iqs, nullptr);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xk = s_hq + (size_t) j * hb + kbx * (F::qk / 32);
+                            s0[j] += Split<TD>::apply(rw0, xk, iqs);
+                            s1[j] += Split<TD>::apply(rw1, xk, iqs);
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const float a = warp_sum(s0[j]);
+                        const float b = warp_sum(s1[j]);
+                        if (lane == 0) {
+                            const size_t dst = (size_t) ent_dst[c0 + j] * 2048;
+                            out[dst + r0] = a;
+                            out[dst + r1] = b;
+                        }
+                    }
+                };
+                if constexpr (LNT == 1) {
+                    pass(std::integral_constant<int, 1>{});
+                } else {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        default: pass(std::integral_constant<int, 4>{}); break;
+                    }
+                }
             }
         }
     }

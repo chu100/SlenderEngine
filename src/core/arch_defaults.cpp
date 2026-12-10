@@ -50,6 +50,13 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
             {"STRATA_MMVF_ROWS", "1"},
             {"STRATA_ADAPT_FETCH", "2"},
             {"STRATA_Q6_PACKED", "1"},
+            {"STRATA_ONE_TOKEN_COMMIT", "1"},
+            {"STRATA_FUSE_WAIT", "1"},
+            {"STRATA_FUSE_HITS", "1"},
+            {"STRATA_SMALL_UNR", "3"},
+            {"STRATA_GR_Q32_G", "2"},
+            {"STRATA_GR_Q8_PFS", "1"},
+            {"STRATA_HEAD_MIX_MULTI", "1"},
         };
         return t;
     }

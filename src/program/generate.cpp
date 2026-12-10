@@ -6987,13 +6987,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "slenderengine: PCIe probe failed -> pcie_frac default %.2f\n", base);
         }
     }
-    // STRATA_PCIE_BALANCE=1 (opt-in): each verify layer's PCIe count from measured costs (Verifier::set_pcie_balance)
-    // instead of the probe's fixed share above - the CPU's speed sets the right share as much as the link's.  IQ2_XS,
-    // one AVX2 pool worker (emulated on an RTX 5090 + 9950X3D): 16.8-17.2 -> 12.8-13.0 ms a round; the 9950X3D's own
-    // 16 workers: 12.2 either way.  One GPU, no batch slots, no --pcie-frac.
+    // STRATA_PCIE_BALANCE (default ON on CUDA and HIP, opt-out =0): each verify layer's PCIe count from measured costs
+    // (Verifier::set_pcie_balance) instead of the probe's fixed share above - the CPU's speed sets the right share as
+    // much as the link's.  IQ2_XS, one AVX2 pool worker (emulated on an RTX 5090 + 9950X3D): 16.8-17.2 -> 12.8-13.0 ms
+    // a round; the 9950X3D's own 16 workers: 12.2 either way.  One GPU, no batch slots, no --pcie-frac.
     auto pcie_balance = [&]() {
         const char* e = std::getenv("STRATA_PCIE_BALANCE");
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL)
         const bool on = e != nullptr && e[0] != '\0' ? std::strcmp(e, "1") == 0 : true;
 #else
         const bool on = e != nullptr && std::strcmp(e, "1") == 0;
@@ -17874,11 +17874,20 @@ int main(int argc, char** argv) {
                               : (o.batch > 0 && o.batch_groups > 1) ? "--batch-groups"
                               : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; default 2 on <= 16 GiB sm_120 and <= 13 GiB sm_86/sm_89)
+            // Resident-complement safety: FileExpertSource's complement holds only non-VRAM experts plus any
+            // prompt-lendable slots kept in RAM (`resident_lent_slots()`). Because ADAPT_FETCH overwrites VRAM slots
+            // in-place without D2H copy-back (`resident_stage_swaps` + `commit_exchanges`), evicting a non-RAM-backed
+            // VRAM slot would drop it to SSD (or nullptr if unmapped) and leak a pinned RAM slot. Allow ADAPT_FETCH in
+            // complement mode ONLY when RAM-backed VRAM victims exist (`resident_lent_slots() > 0`), with
+            // `fetch_require_ram_victim = true` (restricting victims to `in_ram_tier(l, v)`), and effective mode 1
+            // unless all VRAM slots are RAM-backed so the regular D2H-exchange tier keeps adapting non-lent slots.
+            const bool comp_mode = (srcp == &src && src.complement_ready());
+            const bool comp_has_ram_victims = comp_mode && src.resident_lent_slots() > 0;
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
-                            : src.complement_ready() ? "the resident RAM mode" : nullptr;
+                            : (comp_mode && !comp_has_ram_victims) ? "the resident RAM mode (no RAM-backed VRAM victims)" : nullptr;
             if (off != nullptr) {
                 if (slender::env_verbose()) {
                     if (strata::core::adapt_fetch_is_default())
@@ -17886,7 +17895,9 @@ int main(int argc, char** argv) {
                     else std::fprintf(stderr, "slenderengine serve: SLENDER_ADAPT_FETCH is off (%s)\n", off);
                 }
             } else {
-                drive.d.fetch_admit = adapt_fetch();
+                const bool partial_ram_victims = comp_mode && src.resident_lent_slots() < xcache.slots();
+                drive.d.fetch_admit = partial_ram_victims ? 1 : adapt_fetch();
+                drive.d.fetch_require_ram_victim = (srcp == &src);
                 drive.d.res_mut = host_res.data();
                 drive.d.in_flight.assign(host_res.size(), 0);
                 drive.d.fetch_avail.assign((size_t) g.n_layers, 0);
@@ -17895,8 +17906,9 @@ int main(int argc, char** argv) {
                 ver.set_adapt_fetch(true);
                 if (slender::env_verbose())
                     std::fprintf(stderr, "slenderengine serve: SLENDER_ADAPT_FETCH=%d: the PCIe share takes each layer's most-routed "
-                                         "misses and admits those routed >= %.2f and %.2f more than a resident one%s\n",
+                                         "misses and admits those routed >= %.2f and %.2f more than a resident one%s%s\n",
                                  drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
+                                 comp_mode ? " (RAM-backed lend victims only)" : "",
                                  drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
             }
         }
@@ -19738,6 +19750,17 @@ int main(int argc, char** argv) {
                 std::printf("INFO warming=0 resident_mib=0\n");
                 std::fflush(stdout);
                 return;
+            }
+            if (drive.d.fetch_admit > 0 && srcp == &src) {
+                // Enforce the resident-complement victim guard once background complement commits.
+                if (src.resident_lent_slots() <= 0) {
+                    drive.d.fetch_admit = 0;
+                    ver.set_adapt_fetch(false);
+                } else {
+                    drive.d.fetch_require_ram_victim = true;
+                    if (src.resident_lent_slots() < xcache.slots() && drive.d.fetch_admit > 1)
+                        drive.d.fetch_admit = 1;
+                }
             }
             if (!src.complement_full()) {
                 apply_partial_resident_defaults("background partial RAM complement", /*log_on_enable=*/true);
@@ -27413,11 +27436,16 @@ int main(int argc, char** argv) {
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
                               : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; default 2 on <= 16 GiB sm_120 and <= 13 GiB sm_86/sm_89)
+            // Resident-complement safety (see serve path): in complement mode, allow ADAPT_FETCH only into RAM-backed
+            // VRAM victims (`resident_lent_slots() > 0` + `fetch_require_ram_victim = true`), in mode 1 unless all
+            // VRAM slots are RAM-backed so regular D2H-exchange adaptation stays active for non-lent slots.
+            const bool comp_mode = (srcp == &src && src.complement_ready());
+            const bool comp_has_ram_victims = comp_mode && src.resident_lent_slots() > 0;
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
-                            : src.complement_ready() ? "the resident RAM mode" : nullptr;
+                            : (comp_mode && !comp_has_ram_victims) ? "the resident RAM mode (no RAM-backed VRAM victims)" : nullptr;
             if (off != nullptr) {
                 if (slender::env_verbose()) {
                     if (strata::core::adapt_fetch_is_default())
@@ -27425,7 +27453,9 @@ int main(int argc, char** argv) {
                     else std::fprintf(stderr, "slenderengine generate: SLENDER_ADAPT_FETCH is off (%s)\n", off);
                 }
             } else {
-                drive.d.fetch_admit = adapt_fetch();
+                const bool partial_ram_victims = comp_mode && src.resident_lent_slots() < xcache.slots();
+                drive.d.fetch_admit = partial_ram_victims ? 1 : adapt_fetch();
+                drive.d.fetch_require_ram_victim = (srcp == &src);
                 drive.d.res_mut = host_res.data();
                 drive.d.in_flight.assign(host_res.size(), 0);
                 drive.d.fetch_avail.assign((size_t) g.n_layers, 0);
@@ -27435,8 +27465,9 @@ int main(int argc, char** argv) {
                 ver.set_adapt_fetch(true);
                 if (slender::env_verbose())
                     std::fprintf(stderr, "slenderengine generate: SLENDER_ADAPT_FETCH=%d: the PCIe share takes each layer's most-routed "
-                                         "misses and admits those routed >= %.2f and %.2f more than a resident one%s\n",
+                                         "misses and admits those routed >= %.2f and %.2f more than a resident one%s%s\n",
                                  drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
+                                 comp_mode ? " (RAM-backed lend victims only)" : "",
                                  drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
             }
         }
@@ -28389,12 +28420,12 @@ int main(int argc, char** argv) {
             for (size_t i = 1; i < t_cycle_ms.size(); ++i)
                 if (t_cycle_n[i] > 0) std::printf(" T%zu:%.2f(n=%lld)", i, t_cycle_ms[i] / (double) t_cycle_n[i], (long long) t_cycle_n[i]);
             std::printf("\n");
-            {   // STRATA_VERIFY_PROFILE / STRATA_ROUTE_STATS: the same split per window width (bench only)
-                const std::string pt = ver.profile_by_t_report();
-                if (!pt.empty()) std::printf("GPU stages per window width (ms):\n%s", pt.c_str());
-                const std::string rs = ver.route_stats_report();
-                if (!rs.empty()) std::printf("routed experts per window width:\n%s", rs.c_str());
-            }
+        }
+        {   // STRATA_VERIFY_PROFILE / STRATA_ROUTE_STATS: works for both --spec 0 (T=1) and speculative windows
+            const std::string pt = ver.profile_by_t_report();
+            if (!pt.empty()) std::printf("GPU stages per window width (ms):\n%s", pt.c_str());
+            const std::string rs = ver.route_stats_report();
+            if (!rs.empty()) std::printf("routed experts per window width:\n%s", rs.c_str());
         }
         std::printf("%-24s", "accepted per round");
         for (size_t i = 0; i < accepted_hist.size(); ++i) std::printf(" %zu:%lld", i, (long long) accepted_hist[i]);

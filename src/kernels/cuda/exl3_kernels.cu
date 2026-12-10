@@ -3379,7 +3379,9 @@ void exl3_expert_grouped(const NativeExpertLayout& L,
         const size_t scratch_bytes = native_expert_scratch_bytes(cap_entries, L.n_ff);
         const int sms = exl3_device_sm_count();
         const int n_kc_gu = static_cast<int>(L.n_embd / 128);
-        int split_k = (sms > 44) ? 4 : 2;
+        // On <=44 SMs (e.g. 36-SM RTX 5060 Ti), split_k=1 (64 CTAs) avoids doubling FWHT work and partial-sum
+        // reduction; on >44 SMs (e.g. 60-SM RTX 4070 Ti), split_k=4 (256 CTAs) fills all SMs across 2+ waves.
+        int split_k = (sms > 44) ? 4 : 1;
         while (split_k > 1 &&
                (static_cast<size_t>(split_k) * 2u * stride_f > scratch_bytes || (n_kc_gu % split_k) != 0)) {
             split_k >>= 1;
@@ -3535,7 +3537,9 @@ void exl3_expert_grouped_mixed(int64_t n_embd,
         const size_t scratch_bytes = native_expert_scratch_bytes(cap_entries, n_ff);
         const int sms = exl3_device_sm_count();
         const int n_kc_gu = static_cast<int>(n_embd / 128);
-        int split_k = (sms > 44) ? 4 : 2;
+        // On <=44 SMs (e.g. 36-SM RTX 5060 Ti), split_k=1 (64 CTAs) avoids doubling FWHT work and partial-sum
+        // reduction; on >44 SMs (e.g. 60-SM RTX 4070 Ti), split_k=4 (256 CTAs) fills all SMs across 2+ waves.
+        int split_k = (sms > 44) ? 4 : 1;
         while (split_k > 1 &&
                (static_cast<size_t>(split_k) * 2u * stride_f > scratch_bytes || (n_kc_gu % split_k) != 0)) {
             split_k >>= 1;

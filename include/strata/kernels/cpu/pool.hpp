@@ -304,7 +304,7 @@ public:
     static constexpr std::chrono::seconds kStall{60};
 
 private:
-    int phase_tasks(int64_t rows, int64_t row_bytes = 0, int64_t align = 16) const;
+    int phase_tasks(int64_t rows, int64_t row_bytes = 0, int64_t align = 16, int nb = 0) const;
     int tasks_ = 0;
     int task_mult_ = 3;                             // STRATA_POOL_TASK_MULT (default 3)
     int64_t min_task_bytes_ = 128 * 1024;           // STRATA_POOL_MIN_TASK_KB (default 128 KiB)
@@ -407,8 +407,8 @@ private:
     int64_t r5_ = 0, r6_ = 0;
     int t5_ = 1, t6_ = 1;
     struct alignas(64) DepExpert {
-        std::atomic<int32_t> gu_left{0};
-        std::atomic<uint32_t> h_ready{0};
+        alignas(64) std::atomic<int32_t> gu_left{0};
+        alignas(64) std::atomic<uint32_t> h_ready{0};
     };
     alignas(64) DepExpert dep_[kMaxSplitMulti];
     void quant_expert_h(int e);

@@ -66,6 +66,14 @@
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 namespace strata::kernels {
 void q80_bp_set_thread_nonfinite(uint32_t* out_nonfinite, int nonfinite_stride) noexcept;
+void native_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, float* weights,
+                                         int n_expert, int k, int n_tok,
+                                         const float* x, int64_t n_x, float* x_out, int32_t* ids_out,
+                                         uint32_t* d_seq, uint32_t ring,
+                                         const int32_t* res_layer, const uint8_t* cache_base,
+                                         const unsigned long long* slot_off, long long blob,
+                                         int32_t* hit_pl, long long capx, void* stream,
+                                         uint32_t* skip, uint32_t* gpu_handled, int32_t* host_pl);
 }  // namespace strata::kernels
 #endif
 #include "strata/core/dispatch_stats.hpp"
@@ -634,11 +642,32 @@ bool sh_stream_on() {
     return on;
 }
 
-// Queue 9.1 (STRATA_PCIE_OVERLAP, default ON = 1 on CUDA): overlap narrow-grid fetch_blobs on a side stream
-// (`pcie_cs_`) with VRAM grouped experts when `pcie_mode == 2`.
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+bool device_is_gfx103() {
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        cudaDeviceProp p;
+        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                       strata::kernels::gfx_arch_is_gfx103(p.gcnArchName) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+#endif
+
+// Queue 9.1 (STRATA_PCIE_OVERLAP, default ON = 1 on CUDA, opt-in on HIP): overlap narrow-grid fetch_blobs on a side
+// stream (`pcie_cs_`) with VRAM grouped experts when `pcie_mode == 2`.  HIP keeps it opt-in by default because
+// cross-stream hipGraph forks cost more than they save on RDNA2/RDNA4 (#816); single-stream gpu_hit_plan runs instead.
 bool pcie_overlap_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
+#elif defined(STRATA_USE_HIP)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PCIE_OVERLAP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PCIE_OVERLAP");
@@ -649,10 +678,19 @@ bool pcie_overlap_on() {
 }
 
 // Queue 9.4 (STRATA_GPU_HIT_PLAN): -1 = auto (enabled when pcie_frac_hint_ == 0.0 so resident VRAM hits launch
-// immediately without a host roundtrip on m_flagA_), 1 = force ON, 0 = force OFF.
+// immediately without a host roundtrip on m_flagA_), 1 = force ON, 0 = force OFF.  On HIP gfx103 (RDNA2, single-stream
+// cs_ with zero hipGraph cross-stream forks), defaults ON = 1 so VRAM hits overlap with host planning & CPU misses.
 int gpu_hit_plan_mode() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return 0;
+#elif defined(STRATA_USE_HIP)
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_GPU_HIT_PLAN");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    if (env >= 0) return env;
+    return device_is_gfx103() ? 1 : 0;
 #else
     static const int mode = [] {
         const char* v = std::getenv("STRATA_GPU_HIT_PLAN");
@@ -676,16 +714,38 @@ bool df2_overlap_on() {
 #endif
 }
 
-// Queue 9.6 (STRATA_GPU_HIT_OVERLAP, default ON = 1 on CUDA): 3-way per-layer concurrency combining GPU-side resident
-// hit planning on `cs_` (gp_mid) with host plan wait + narrow-grid PCIe blob staging on `pcie_cs_` (gp_hi), while
-// the CPU pool computes CPU misses concurrently.  =0 disables for A/B.
+// Queue 9.6 (STRATA_GPU_HIT_OVERLAP, default ON = 1 on CUDA, opt-in on HIP): 3-way per-layer concurrency combining
+// GPU-side resident hit planning on `cs_` (gp_mid) with host plan wait + narrow-grid PCIe blob staging on `pcie_cs_`
+// (gp_hi), while the CPU pool computes CPU misses concurrently.  =0 disables for A/B.
 bool gpu_hit_overlap_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
+#elif defined(STRATA_USE_HIP)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GPU_HIT_OVERLAP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_GPU_HIT_OVERLAP");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
+// Wave 4A (STRATA_ALL_HIT_BYPASS, opt-in = 1 on CUDA): in partial-VRAM gpu_hit_overlap graphs, when a layer's
+// routed experts are 100% resident in VRAM (`s_any_miss == 0`), skip x/ids PCIe copy, set *skip = ring and
+// gpu_handled[ring - 1] = 1 so pcie_cs_, combine, and the host pool all fast-bypass.  Default OFF (=0): live
+// sm_120 A/B showed the extra +80 prio -5 graph nodes cost +0.06..0.53 ms on UD-Q4_K_M and EXL3-16.5G.
+bool all_hit_bypass_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_ALL_HIT_BYPASS");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     return on;
 #endif
@@ -855,7 +915,9 @@ bool fuse_wait_on() {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (!per_dev[dev]) {
         cudaDeviceProp p;
-        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
+        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                       (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
+                        strata::kernels::gfx_arch_is_gfx103(p.gcnArchName)) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #else
@@ -964,12 +1026,19 @@ bool fuse_router_plan_on() {
 #endif
 }
 
-// W5-D1: STRATA_FUSE_COMBINE_MAP (default ON = 1 on CUDA, 0 disables).
+// W5-D1 / Wave 5: STRATA_FUSE_COMBINE_MAP (default ON = 1 on CUDA and HIP gfx103, 0 disables).
 // Skips copy_rows_from_mapped and reads CPU miss rows directly from mapped m_ymiss_ inside combine_k_vec4_hits_mapped
 // (0-ULP exact).
 bool fuse_combine_map_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
+#elif defined(STRATA_USE_HIP)
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_FUSE_COMBINE_MAP");
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    return device_is_gfx103();
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_FUSE_COMBINE_MAP");
@@ -979,12 +1048,19 @@ bool fuse_combine_map_on() {
 #endif
 }
 
-// Wave E2: STRATA_FUSE_COMBINE_POLL (default ON = 1 on CUDA, 0 disables).
-// Folds the m_flag_ poll directly into combine_k_vec4_hits_mapped when m_bal_ == nullptr, eliminating 40 wait_flag_ge
-// kernel launches per decode window on partial-residency runs (0-ULP exact).
+// Wave E2 / Wave 4A / Wave 5: STRATA_FUSE_COMBINE_POLL (default ON = 1 on CUDA and HIP gfx103, 0 disables).
+// Folds the m_flag_ poll (and optional m_bal_ GPU timestamp / all-hit skip) directly into combine_k_vec4_hits_mapped,
+// eliminating 40 wait_flag_ge / wait_flag_ge_stamped kernel launches per decode window on partial-residency runs (0-ULP exact).
 bool fuse_combine_poll_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
+#elif defined(STRATA_USE_HIP)
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_FUSE_COMBINE_POLL");
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    return device_is_gfx103();
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_FUSE_COMBINE_POLL");
@@ -1008,7 +1084,7 @@ bool fuse_gdn_qkv_z_on() {
 #endif
 }
 
-// 143-amdk: STRATA_FUSE_HITS - moe_hit_add folded into the combine (HIP gfx12 and CUDA sm_89/sm_120 default; =0 / 1 forces off / on)
+// 143-amdk / Wave 5: STRATA_FUSE_HITS - moe_hit_add folded into the combine (HIP gfx103/gfx12 and CUDA sm_89/sm_120 default; =0 / 1 forces off / on)
 bool fuse_hits_on() {
 #if defined(STRATA_USE_HIP)
     static const int env = [] { const char* v = std::getenv("STRATA_FUSE_HITS"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
@@ -1018,7 +1094,9 @@ bool fuse_hits_on() {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (!per_dev[dev]) {
         cudaDeviceProp p;
-        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
+        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                       (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
+                        strata::kernels::gfx_arch_is_gfx103(p.gcnArchName)) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #elif !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -1035,11 +1113,16 @@ bool fuse_hits_on() {
 
 bool one_token_self_commit() {
 #if defined(STRATA_USE_HIP)
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");   // HIP: opt-in (=1)
-        return v != nullptr && std::atoi(v) != 0;
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_HIP_GFX906)
+    return device_is_gfx103();
+#else
+    return false;
+#endif
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");
@@ -2498,18 +2581,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     Sh9State sh9_[2];
 #endif
     bool hit_pl_ready_[2] = {false, false}; // W5-D1: per group: hit_pl_ already built by fused router+doorbell+hitplan
+    bool hit_bypass_ready_[2] = {false, false}; // Wave 4A: per group: all-hit fast-bypass armed in router+db+hitplan
     if (!batch_rec_) groups_[T] = G;
-    // Programmatic dependent launch (pdl.hpp; sm_90+, STRATA_PDL auto ON for all-resident sm_120 graphs, STRATA_PDL=0/1 overrides):
-    // the window's dense/MoE/combine kernels overlap tail retirement and launch latency with weight/LUT setup before
-    // pdl_wait().  Only launches whose graph predecessors are all kernels receive programmatic edges; 0-ULP identical.
-    // Auto mode restricts PDL to all-resident graphs (ar_on()) so partial-VRAM doorbell graphs avoid the doorbell regression.
-    const bool pdl_win_on = G == 1 && pdl_enabled() &&
-                            (pdl_env_mode() == 1 || std::getenv("STRATA_DF_PDL") != nullptr || (!batch_rec_ && ar_on()));
-    struct PdlScope {
-        bool prev;
-        explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
-        ~PdlScope() { pdl_scope() = prev; }
-    } pdl_window(pdl_win_on);
     // BW-MEASURE (dispatch counters, include/strata/core/dispatch_stats.hpp): the window's counts go to the bin of this T and graph kind
     // (0 = zero-doorbell all-resident, 1 = doorbell graph with CPU / PCIe experts, 2 = batch)
     strata::dispatch::Scope dsp_scope(T, batch_rec_ ? 2 : (ar_on() ? 0 : 1));
@@ -2540,6 +2613,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                  (int64_t) ((G == 2 ? (T + 1) / 2 : T) * K) <= 256 &&
                                  staging_ != nullptr && pcie_overlap_on() && sink_.pcie_mode == 2 &&
                                  pcie_cs_ != nullptr && ev_pcie_fork_ != nullptr && ev_pcie_join_ != nullptr;
+    const bool hit_fast_bypass = all_hit_bypass_on() && gpu_hit_overlap && G == 1 &&
+                                 skip_ != nullptr && m_gpu_handled_ != nullptr &&
+                                 !always_publish_ && !remote_opt_ && !prof_on_;
+    // Programmatic dependent launch (pdl.hpp; sm_90+, STRATA_PDL auto ON for all-resident graphs and partial-VRAM
+    // sh9 graphs without sh_cs_ forks on sm_120; STRATA_PDL=0/1 overrides): live sm_120 A/B showed PDL saves -1.70 ms
+    // on partial-VRAM UD-Q4_K_M (sh9, 50 forks) while costing +0.53 ms on partial-VRAM EXL3 (sh_cs_ fork, 90 forks).
+    const bool pdl_partial_sh9 = [&]() {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (!gpu_hit_overlap || !lay_win.native || !strata::kernels::native_expert_sh9_enabled()) return false;
+        int sh9_layers = 0;
+        for (const auto& f : lay_win.fmt) {
+            if (strata::kernels::native_expert_sh9_supported(f.gu_type, f.d_type, N, g.n_ff)) ++sh9_layers;
+        }
+        return sh9_layers * 2 >= (int) lay_win.fmt.size() && sh9_layers > 0;
+#else
+        return false;
+#endif
+    }();
+    const bool pdl_win_on = G == 1 && pdl_enabled() &&
+                            (pdl_env_mode() == 1 || std::getenv("STRATA_DF_PDL") != nullptr ||
+                             (!batch_rec_ && (ar_on() || pdl_partial_sh9)));
+    struct PdlScope {
+        bool prev;
+        explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
+        ~PdlScope() { pdl_scope() = prev; }
+    } pdl_window(pdl_win_on);
     const int ghp_env = gpu_hit_plan_mode();
     const bool gpu_hit_plan = !gpu_hit_overlap &&
                               (ghp_env == 1 || (ghp_env < 0 && pcie_frac_hint_ == 0.0)) &&
@@ -2565,6 +2664,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     int la_buf = 0;
     (void) narrow_blocks; (void) la_blocks; (void) la_mode; (void) la_min_votes; (void) la_pcie_hint;
     (void) la_stats_ptr; (void) lookahead_on; (void) la_pending; (void) la_buf; (void) gpu_hit_overlap;
+    (void) hit_fast_bypass; (void) hit_bypass_ready_;
 #if !defined(STRATA_GPU_METAL)
     auto launch_lookahead = [&](int64_t target_l, int nb, int n_cur, int tb_cur, bool need_fork) {
         const WeightRef* wr_tgt = LayerView(wt, target_l).get("ffn_gate_inp.weight");
@@ -2714,7 +2814,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool pending = l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
-                if (ar_on() || zero_doorbell || device_plan_) wait_flag_ge(m_flag_, 1, cs);
+                if (ar_on() || zero_doorbell || device_plan_ || hit_fast_bypass) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, ple_p2p_on_ ? d_ple_p2p_ : m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes((int) N));
@@ -3982,7 +4082,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                 false;
 #endif
-            if (ar_on() && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
+            if ((ar_on() || gpu_hit_overlap || gpu_hit_plan) && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 &&
+                lfuse_on(n) && g_lfuse_gate() &&
                 !sh9_lora && lay_sh9.native && !lay_sh9.has_cold(l) && (size_t) l < lay_sh9.fmt.size() &&
                 lay_sh9.fmt[(size_t) l].n_embd == 2048 && lay_sh9.fmt[(size_t) l].n_ff == 512 &&
                 lay_sh9.fmt[(size_t) l].eff_up_type() == lay_sh9.fmt[(size_t) l].gu_type &&
@@ -4054,6 +4155,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             false;
 #endif
         hit_pl_ready_[grp] = false;
+        hit_bypass_ready_[grp] = false;
 #if defined(STRATA_HAVE_LORA)
         const bool router_lora_here = (ll && ll->router && lora_h_ != nullptr);
 #else
@@ -4104,6 +4206,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
                 int32_t* hpl = hit_pl_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (hit_fast_bypass) {
+                    int32_t* pl_grp = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                    native_router_topk_doorbell_hitplan(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
+                                                        xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring,
+                                                        hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                                                        (long long) hits_.blob, hpl, (long long) max_t_ * K, cs,
+                                                        skip_ + grp, m_gpu_handled_, pl_grp);
+                    hit_bypass_ready_[grp] = true;
+                } else
+#endif
                 native_router_topk_doorbell_hitplan(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n,
                                                     xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring,
                                                     hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
@@ -4564,7 +4677,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_fork(cs);
                 cudaEventRecord(ev_pcie_fork_, cs);
                 cudaStreamWaitEvent(pcie_cs_, ev_pcie_fork_, 0);
-                if (fuse_wait_on() && !prof_on_) {
+                if (hit_bypass_ready_[grp]) {
+                    wait_flag_ge_or(m_flagA_, ring, skip_ + grp, pcie_cs_);
+                    if (m_bal_ != nullptr) gpu_stamp(m_bal_, (int) (((l - lb_) * 2 + grp) * 4), pcie_cs_);
+                    copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, pcie_cs_);
+                } else if (fuse_wait_on() && !prof_on_) {
                     unsigned long long* t_out = m_bal_ != nullptr ? m_bal_ + ((l - lb_) * 2 + grp) * 4 : nullptr;
                     wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, pcie_cs_, t_out);
                 } else {
@@ -4601,6 +4718,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!hit_pl_ready_[grp])
                     resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                        hits_.cache_base, slot_off_d_, (long long) hits_.blob, hpl, capx, cs);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (sh9_[grp].active) {
+                    bool sh9_ran = false;
+                    if (lay.native) {
+                        const auto& f = lay.fmt[(size_t) l];
+                        NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                        sh9_ran = native_expert_grouped_sh9(L, h_ptr, h_start, h_counts, h_dst, h_tok, cap, cap,
+                                                            nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, hit_out,
+                                                            sh9_[grp].gate, sh9_[grp].up, sh9_[grp].down,
+                                                            xq_, shared_ + tb * N, n, cs);
+                    }
+                    if (!sh9_ran) {
+                        err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
+                        return false;
+                    }
+                } else
+#endif
                 grouped_with(h_ptr, h_start, h_counts, h_dst, h_tok, 0, hit_out, true);
                 stamp(l, 20, grp);
                 cudaStreamWaitEvent(cs, ev_pcie_join_, 0);
@@ -4619,6 +4753,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!hit_pl_ready_[grp])
                         resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                            hits_.cache_base, slot_off_d_, (long long) hits_.blob, hpl, capx, cs);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (sh9_[grp].active) {
+                        bool sh9_ran = false;
+                        if (lay.native) {
+                            const auto& f = lay.fmt[(size_t) l];
+                            NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                            sh9_ran = native_expert_grouped_sh9(L, h_ptr, h_start, h_counts, h_dst, h_tok, cap, cap,
+                                                                nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, hit_out,
+                                                                sh9_[grp].gate, sh9_[grp].up, sh9_[grp].down,
+                                                                xq_, shared_ + tb * N, n, cs);
+                        }
+                        if (!sh9_ran) {
+                            err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
+                            return false;
+                        }
+                    } else
+#endif
                     grouped_with(h_ptr, h_start, h_counts, h_dst, h_tok, 0, hit_out, true);
                 }
 #endif
@@ -4686,21 +4837,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                  n >= 1 && n <= fuse_max_n && native_moe_combine_enabled() &&
                                  native_moe_combine_hits_mapped_supported(m_ymiss_ + (size_t) tb * K * N, hit_out,
                                                                           shared_ + tb * N, bo_ + tb * N, N, K, n);
-                combine_poll = combine_mapped && fuse_combine_poll_on() && m_bal_ == nullptr;
-                const bool fuse_rows = !combine_mapped && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch;   // 143-amdk (also stamps m_bal_)
+                combine_poll = combine_mapped && fuse_combine_poll_on();
+                const bool fuse_rows = !combine_mapped && !hit_bypass_ready_[grp] && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch;   // 143-amdk (also stamps m_bal_)
                 if (!fuse_rows && !combine_poll) {
-                    if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
+                    if (hit_bypass_ready_[grp]) {
+                        if (m_bal_ != nullptr) gpu_stamp(m_bal_, (int) (((l - lb_) * 2 + grp) * 4 + 2), cs);
+                        wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
+                    } else if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
                         wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
                     else
                         wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
                 }
                 stamp(l, 23, grp);
                 if (combine_mapped) {
-                    // W5-D1 / Wave E2: skip copy_rows_from_mapped and moe_hit_add (and wait_flag_ge when combine_poll);
-                    // combine_k_vec4_hits_mapped polls m_flag_ directly and reads hits4/m_ymiss_ (0-ULP exact).
+                    // W5-D1 / Wave E2 / Wave 4A: skip copy_rows_from_mapped and moe_hit_add (and wait_flag_ge when
+                    // combine_poll); combine_k_vec4_hits_mapped polls m_flag_ (stamping m_bal_ or skipping on all-hit
+                    // bypass) and reads hits4/m_ymiss_ directly (0-ULP exact).
                 } else if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
                     remote_opt_->copy_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
-                else if (fuse_rows) {   // the wait folded into the copy's blocks
+                else if (hit_bypass_ready_[grp]) {
+#if !defined(STRATA_GPU_METAL)
+                    copy_rows_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                                  p_dst, p_counts + 1, skip_ + grp, ring, cs);
+#endif
+                } else if (fuse_rows) {   // the wait folded into the copy's blocks
                     unsigned long long* t_in = m_bal_ != nullptr ? m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2 : nullptr;
                     copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
                                                 p_dst, p_counts + 1, cs, t_in);
@@ -4738,11 +4898,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 (long) (combine_mapped ? 4 : sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
         if (combine_mapped) {
             try {
+                unsigned long long* const combine_t_in =
+                    (combine_poll && m_bal_ != nullptr) ? (m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2) : nullptr;
+                const uint32_t* const combine_skip =
+                    (combine_poll && hit_bypass_ready_[grp]) ? (skip_ + grp) : nullptr;
                 native_moe_combine_multi_hits_mapped(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1,
                                                      w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs,
                                                      sg_gated_[grp] ? (sh_g_ + tb) : nullptr,
                                                      combine_poll ? m_flag_ : nullptr,
-                                                     combine_poll ? ring : 0u);
+                                                     combine_poll ? ring : 0u,
+                                                     combine_t_in, combine_skip);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else if (hits_in_combine) {
             try {
@@ -6014,7 +6179,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         strata_load_fence();   // the layer rang: the GPU's activations are read after it (a no-op on x86)
         const Clock::time_point b = Clock::now();
         if (h_gpu_handled_ != nullptr && ((const volatile uint32_t*) h_gpu_handled_)[k] != 0u) {
-            // Queue 9.5 (STRATA_ZERO_DOORBELL): GPU planned and paged all experts for this layer; skip CPU pool.
+            // Queue 9.5 (STRATA_ZERO_DOORBELL) / Wave 4A (all-hit bypass): GPU handled this layer; skip CPU pool.
+            if (h_bal_ != nullptr) bal_ok_[(size_t) ((k / G) * 2 + grp)] = 0;
             if (k == 0 && do_ple && !ple_done) {
                 const Clock::time_point tp = Clock::now();
                 if (ple_p2p_on_) {
