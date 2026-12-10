@@ -2485,26 +2485,6 @@ void exl3_expert_grouped(const NativeExpertLayout& L,
     float* gate_buf = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch));
     float* up_buf   = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + stride_f);
 
-    static const bool carveout_init = [] {
-        // GU kernel uses 32,896 B SMEM (32 KiB xrot + 128 B s_tok), which rounds to 33 KiB and drops
-        // default 64 KiB carveout (sm_89 Ada) from 2 CTAs/SM down to 1 CTA/SM. Request max shared
-        // memory carveout (100 KiB on sm_89/sm_120) once to unlock 2-3 CTAs/SM.
-        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<false>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<true>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<false>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<true>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaGetLastError();
-        return true;
-    }();
-    (void) carveout_init;
     if (g_exl3_bench_phase != 2) {
         if (bpw_g == bpw_u) {
             const dim3 grid_gu(static_cast<unsigned>(L.n_ff / 128), static_cast<unsigned>(gy), 2u);
@@ -2542,26 +2522,6 @@ void exl3_expert_grouped(const NativeExpertLayout& L,
                       : (cap_entries <= 4 * cap_groups && cap_entries <= 32) ? 4
                       : 8;
 
-    static const bool carveout_init = [] {
-        // GU kernel uses 32,896 B SMEM (32 KiB xrot + 128 B s_tok), which rounds to 33 KiB and drops
-        // default 64 KiB carveout (sm_89 Ada) from 2 CTAs/SM down to 1 CTA/SM. Request max shared
-        // memory carveout (100 KiB on sm_89/sm_120) once to unlock 2-3 CTAs/SM.
-        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<false>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<true>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<false>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<true>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaGetLastError();
-        return true;
-    }();
-    (void) carveout_init;
     if (g_exl3_bench_phase != 2) {
         if (bpw_g == bpw_u) {
             const dim3 grid_gu(static_cast<unsigned>(L.n_ff / 128), static_cast<unsigned>(gy), 2u);
@@ -2631,26 +2591,6 @@ void exl3_expert_grouped_mixed(int64_t n_embd,
     float* up_buf   = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + stride_f);
     const int gu_bpw = (bpw_g_uniform > 0 && bpw_g_uniform == bpw_u_uniform) ? bpw_g_uniform : 0;
 #if !defined(__HIPCC__)
-    static const bool carveout_init = [] {
-        // GU kernel uses 32,896 B SMEM (32 KiB xrot + 128 B s_tok), which rounds to 33 KiB and drops
-        // default 64 KiB carveout (sm_89 Ada) from 2 CTAs/SM down to 1 CTA/SM. Request max shared
-        // memory carveout (100 KiB on sm_89/sm_120) once to unlock 2-3 CTAs/SM.
-        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<false>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<true>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<false>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<true>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaGetLastError();
-        return true;
-    }();
-    (void) carveout_init;
     if (g_exl3_bench_phase != 2) {
         const dim3 grid_gu(static_cast<unsigned>(n_ff / 128), static_cast<unsigned>(gy), 2u);
         launch_exl3_gu_512(gu_bpw, grid_gu, s,
@@ -2670,26 +2610,6 @@ void exl3_expert_grouped_mixed(int64_t n_embd,
     const int chunk_t = (cap_entries <= cap_groups && cap_entries <= 8) ? 1
                       : (cap_entries <= 4 * cap_groups && cap_entries <= 32) ? 4
                       : 8;
-    static const bool carveout_init = [] {
-        // GU kernel uses 32,896 B SMEM (32 KiB xrot + 128 B s_tok), which rounds to 33 KiB and drops
-        // default 64 KiB carveout (sm_89 Ada) from 2 CTAs/SM down to 1 CTA/SM. Request max shared
-        // memory carveout (100 KiB on sm_89/sm_120) once to unlock 2-3 CTAs/SM.
-        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<false>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<true>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<false>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<true>,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaGetLastError();
-        return true;
-    }();
-    (void) carveout_init;
     if (g_exl3_bench_phase != 2) {
         const dim3 grid_gu(static_cast<unsigned>(n_ff / 128), static_cast<unsigned>(gy), 2u);
         launch_exl3_gu_hip(gu_bpw, chunk_t, grid_gu, s,
