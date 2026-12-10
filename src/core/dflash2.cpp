@@ -16,6 +16,7 @@
 #include "strata/kernels/q80_bitplane_head.hpp"
 #include "strata/kernels/q80_screen.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/platform/cpu_relax.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/platform/slender_env.hpp"
 
@@ -2739,7 +2740,24 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const int n_new = launch_n_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    // Low-latency user-space spin (up to ~400 us) before blocking cudaStreamSynchronize:
+    // avoids WDDM/OS wakeup jitter (~15-40 us/round) when the ~1 ms DFlash2 draft graph is
+    // already done or finishes within microseconds of verify completion.
+    {
+        cudaError_t qrc = cudaStreamQuery(cs_);
+        if (qrc == cudaErrorNotReady) {
+            const auto spin_end = Clock::now() + std::chrono::microseconds(400);
+            while (qrc == cudaErrorNotReady && Clock::now() < spin_end) {
+                strata_cpu_pause();
+                qrc = cudaStreamQuery(cs_);
+            }
+        }
+        if (qrc == cudaErrorNotReady) qrc = cudaStreamSynchronize(cs_);
+        if (qrc != cudaSuccess) {
+            err = std::string("dflash2 draft: ") + cudaGetErrorString(qrc);
+            return false;
+        }
+    }
     if (ext_head_ && ext_head_post_finish_) ext_head_post_finish_();
     log_flush();
     for (int i = 0; i < kDrafts; ++i) {

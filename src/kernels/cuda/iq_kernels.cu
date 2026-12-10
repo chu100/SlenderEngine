@@ -569,17 +569,18 @@ __global__ void __launch_bounds__(256) s26_gu_l_kernel(const unsigned long long*
                     if (j / GRP_NC == q && c < n) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = sum;
             }
             continue;
+        } else {
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) s[q][c] = warp_sum(s[q][c]);
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n && lane == c) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = s[q][c];
         }
-#pragma unroll
-        for (int q = 0; q < RPW; ++q)
-#pragma unroll
-            for (int c = 0; c < GRP_NC; ++c)
-                if (c < n) s[q][c] = warp_sum(s[q][c]);
-#pragma unroll
-        for (int q = 0; q < RPW; ++q)
-#pragma unroll
-            for (int c = 0; c < GRP_NC; ++c)
-                if (c < n && lane == c) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = s[q][c];
     }
 }
 
@@ -680,17 +681,18 @@ __global__ void __launch_bounds__(256) s26_down_l_kernel(const unsigned long lon
             if (lane == s26ts::tsum_lane<P>(j) && j < RPW * GRP_NC && c < n)
                 out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = sum;
             continue;
+        } else {
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) s[q][c] = warp_sum(s[q][c]);
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = s[q][c];
         }
-#pragma unroll
-        for (int q = 0; q < RPW; ++q)
-#pragma unroll
-            for (int c = 0; c < GRP_NC; ++c)
-                if (c < n) s[q][c] = warp_sum(s[q][c]);
-#pragma unroll
-        for (int q = 0; q < RPW; ++q)
-#pragma unroll
-            for (int c = 0; c < GRP_NC; ++c)
-                if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = s[q][c];
     }
 }
 
@@ -819,17 +821,18 @@ __global__ void __launch_bounds__(256) s27_gu_kernel(const unsigned long long* _
                     if (j / GRP_NC == q && c < n) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = sum;
             }
             continue;
+        } else {
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) s[q][c] = warp_sum(s[q][c]);
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n && lane == c) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = s[q][c];
         }
-#pragma unroll
-        for (int q = 0; q < RPW; ++q)
-#pragma unroll
-            for (int c = 0; c < GRP_NC; ++c)
-                if (c < n) s[q][c] = warp_sum(s[q][c]);
-#pragma unroll
-        for (int q = 0; q < RPW; ++q)
-#pragma unroll
-            for (int c = 0; c < GRP_NC; ++c)
-                if (c < n && lane == c) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = s[q][c];
     }
 }
 
@@ -900,17 +903,18 @@ __global__ void __launch_bounds__(256) s27_down_kernel(const unsigned long long*
             if (lane == s26ts::tsum_lane<P>(j) && j < RPW * GRP_NC && c < n)
                 out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = sum;
             continue;
+        } else {
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) s[q][c] = warp_sum(s[q][c]);
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = s[q][c];
         }
-#pragma unroll
-        for (int q = 0; q < RPW; ++q)
-#pragma unroll
-            for (int c = 0; c < GRP_NC; ++c)
-                if (c < n) s[q][c] = warp_sum(s[q][c]);
-#pragma unroll
-        for (int q = 0; q < RPW; ++q)
-#pragma unroll
-            for (int c = 0; c < GRP_NC; ++c)
-                if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = s[q][c];
     }
 }
 
