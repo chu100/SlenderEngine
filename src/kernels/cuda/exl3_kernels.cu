@@ -216,6 +216,55 @@ __device__ __forceinline__ uint32_t exl3_extract_state_reg_generic(
     return exl3_shf_r(wi1, wi0, s0) & 0xFFFFu;
 }
 
+// Unified 3-word register warp-shuffle decoder for ALL bpw_x2 in [2..12] (1.0..6.0 bpw):
+// replaces 16..32 per-state shuffles with 3 consecutive word shuffles + 2 funnel shifts (0-ULP bit-exact).
+__device__ __forceinline__ void exl3_decode_lane_tile_3word(
+    uint32_t cur_a, uint32_t cur_b, int lane, int bpw_x2, int words, uint8_t cb_id,
+    uint32_t& b_l0, uint32_t& b_l1, uint32_t& b_r0, uint32_t& b_r1) {
+    if (bpw_x2 <= 12) {
+        const int b_end = 4 * bpw_x2 * (lane + 1);
+        const int i2    = (b_end - 1) >> 5;
+        const int i1    = (i2 == 0) ? (words - 1) : (i2 - 1);
+        const int i0    = (i1 == 0) ? (words - 1) : (i1 - 1);
+        const uint32_t w2 = exl3_shfl_tile_word(cur_a, cur_b, i2, words);
+        const uint32_t w1 = exl3_shfl_tile_word(cur_a, cur_b, i1, words);
+        const uint32_t w0 = exl3_shfl_tile_word(cur_a, cur_b, i0, words);
+        const uint32_t sh = static_cast<uint32_t>((-b_end) & 31);
+        const uint32_t lo32 = exl3_shf_r(w2, w1, sh);
+        const uint32_t hi32 = exl3_shf_r(w1, w0, sh);
+        const uint64_t u64  = (static_cast<uint64_t>(hi32) << 32) | static_cast<uint64_t>(lo32);
+        const int h = (bpw_x2 + 1) >> 1;
+        const int b2 = bpw_x2 << 1;
+        const int b3 = b2 + bpw_x2;
+        const uint32_t s0 = static_cast<uint32_t>(u64 >> (b3 + h)) & 0xFFFFu;
+        const uint32_t s1 = static_cast<uint32_t>(u64 >> b3) & 0xFFFFu;
+        const uint32_t s2 = static_cast<uint32_t>(u64 >> (b2 + h)) & 0xFFFFu;
+        const uint32_t s3 = static_cast<uint32_t>(u64 >> b2) & 0xFFFFu;
+        const uint32_t s4 = static_cast<uint32_t>(u64 >> (bpw_x2 + h)) & 0xFFFFu;
+        const uint32_t s5 = static_cast<uint32_t>(u64 >> bpw_x2) & 0xFFFFu;
+        const uint32_t s6 = static_cast<uint32_t>(u64 >> h) & 0xFFFFu;
+        const uint32_t s7 = lo32 & 0xFFFFu;
+        b_l0 = exl3_decode_cb_pair_t<-1>(s0, s1, cb_id);
+        b_l1 = exl3_decode_cb_pair_t<-1>(s2, s3, cb_id);
+        b_r0 = exl3_decode_cb_pair_t<-1>(s4, s5, cb_id);
+        b_r1 = exl3_decode_cb_pair_t<-1>(s6, s7, cb_id);
+        return;
+    }
+    const int base = lane << 3;
+    const uint32_t s0 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 0, bpw_x2, words);
+    const uint32_t s1 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 1, bpw_x2, words);
+    b_l0 = exl3_decode_cb_pair_t<-1>(s0, s1, cb_id);
+    const uint32_t s2 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 2, bpw_x2, words);
+    const uint32_t s3 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 3, bpw_x2, words);
+    b_l1 = exl3_decode_cb_pair_t<-1>(s2, s3, cb_id);
+    const uint32_t s4 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 4, bpw_x2, words);
+    const uint32_t s5 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 5, bpw_x2, words);
+    b_r0 = exl3_decode_cb_pair_t<-1>(s4, s5, cb_id);
+    const uint32_t s6 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 6, bpw_x2, words);
+    const uint32_t s7 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 7, bpw_x2, words);
+    b_r1 = exl3_decode_cb_pair_t<-1>(s6, s7, cb_id);
+}
+
 // ---------------------------------------------------------------------------
 // Register-Only 32-Thread Warp 128-Point Normalized Sylvester FWHT
 // ---------------------------------------------------------------------------
@@ -540,27 +589,7 @@ __device__ __forceinline__ void exl3_mma_kchunk_1tile_poly(
         } else if (rt_bpw_x2 == 4) {
             exl3_decode_lane_tile_reg<4, -1>(cur_a, lane, rt_cb_id, bl0, bl1, br0, br1);
         } else {
-            const int base = lane << 3;
-            {
-                const uint32_t s0 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 0, rt_bpw_x2, words);
-                const uint32_t s1 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 1, rt_bpw_x2, words);
-                bl0 = exl3_decode_cb_pair_t<-1>(s0, s1, rt_cb_id);
-            }
-            {
-                const uint32_t s2 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 2, rt_bpw_x2, words);
-                const uint32_t s3 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 3, rt_bpw_x2, words);
-                bl1 = exl3_decode_cb_pair_t<-1>(s2, s3, rt_cb_id);
-            }
-            {
-                const uint32_t s4 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 4, rt_bpw_x2, words);
-                const uint32_t s5 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 5, rt_bpw_x2, words);
-                br0 = exl3_decode_cb_pair_t<-1>(s4, s5, rt_cb_id);
-            }
-            {
-                const uint32_t s6 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 6, rt_bpw_x2, words);
-                const uint32_t s7 = exl3_extract_state_reg_generic(cur_a, cur_b, base + 7, rt_bpw_x2, words);
-                br1 = exl3_decode_cb_pair_t<-1>(s6, s7, rt_cb_id);
-            }
+            exl3_decode_lane_tile_3word(cur_a, cur_b, lane, rt_bpw_x2, words, rt_cb_id, bl0, bl1, br0, br1);
         }
         exl3_mma_m16n8k16_f32_f16(dl0, dl1, dl2, dl3, a0, a1, a2, a3, bl0, bl1);
         exl3_mma_m16n8k16_f32_f16(dr0, dr1, dr2, dr3, a0, a1, a2, a3, br0, br1);
@@ -573,7 +602,7 @@ __device__ __forceinline__ void exl3_mma_kchunk_1tile_poly(
 // Zero cudaMemsetAsync, zero atomicAdd, zero separate epilogue kernel!
 // Only 8 float accumulators per thread -> <= 64 regs (2 CTAs/SM = 32 warps/SM), STACK:0 LOCAL:0!
 template <int BPW_X2>
-__global__ void __launch_bounds__(512, kExl3RegTile<BPW_X2> ? 2 : 1)
+__global__ void __launch_bounds__(512, (kExl3RegTile<BPW_X2> || BPW_X2 == 0) ? 2 : 1)
 exl3_gu_512_kernel(const unsigned long long* __restrict__ grp_ptr,
                    const int32_t* __restrict__ grp_start,
                    const int32_t* __restrict__ n_groups,
@@ -1657,27 +1686,7 @@ __device__ __forceinline__ void exl3_load_decode_tile_generic_reg(
     const uint32_t w0 = (lane < words) ? __ldg(tile_gmem + lane) : 0u;
     const uint32_t w1 = (words > 32 && lane + 32 < words) ? __ldg(tile_gmem + lane + 32) : 0u;
 #endif
-    const int base = lane << 3;
-    {
-        const uint32_t s0 = exl3_extract_state_reg_generic(w0, w1, base + 0, bpw_x2, words);
-        const uint32_t s1 = exl3_extract_state_reg_generic(w0, w1, base + 1, bpw_x2, words);
-        b_l0 = exl3_decode_cb_pair_t<-1>(s0, s1, cb_id);
-    }
-    {
-        const uint32_t s2 = exl3_extract_state_reg_generic(w0, w1, base + 2, bpw_x2, words);
-        const uint32_t s3 = exl3_extract_state_reg_generic(w0, w1, base + 3, bpw_x2, words);
-        b_l1 = exl3_decode_cb_pair_t<-1>(s2, s3, cb_id);
-    }
-    {
-        const uint32_t s4 = exl3_extract_state_reg_generic(w0, w1, base + 4, bpw_x2, words);
-        const uint32_t s5 = exl3_extract_state_reg_generic(w0, w1, base + 5, bpw_x2, words);
-        b_r0 = exl3_decode_cb_pair_t<-1>(s4, s5, cb_id);
-    }
-    {
-        const uint32_t s6 = exl3_extract_state_reg_generic(w0, w1, base + 6, bpw_x2, words);
-        const uint32_t s7 = exl3_extract_state_reg_generic(w0, w1, base + 7, bpw_x2, words);
-        b_r1 = exl3_decode_cb_pair_t<-1>(s6, s7, cb_id);
-    }
+    exl3_decode_lane_tile_3word(w0, w1, lane, bpw_x2, words, cb_id, b_l0, b_l1, b_r0, b_r1);
 }
 
 __device__ __forceinline__ void exl3_store_f16x4(uint16_t* dst, uint32_t p0, uint32_t p1) {
@@ -2476,6 +2485,26 @@ void exl3_expert_grouped(const NativeExpertLayout& L,
     float* gate_buf = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch));
     float* up_buf   = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + stride_f);
 
+    static const bool carveout_init = [] {
+        // GU kernel uses 32,896 B SMEM (32 KiB xrot + 128 B s_tok), which rounds to 33 KiB and drops
+        // default 64 KiB carveout (sm_89 Ada) from 2 CTAs/SM down to 1 CTA/SM. Request max shared
+        // memory carveout (100 KiB on sm_89/sm_120) once to unlock 2-3 CTAs/SM.
+        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<false>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<true>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<false>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<true>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaGetLastError();
+        return true;
+    }();
+    (void) carveout_init;
     if (g_exl3_bench_phase != 2) {
         if (bpw_g == bpw_u) {
             const dim3 grid_gu(static_cast<unsigned>(L.n_ff / 128), static_cast<unsigned>(gy), 2u);
@@ -2513,6 +2542,26 @@ void exl3_expert_grouped(const NativeExpertLayout& L,
                       : (cap_entries <= 4 * cap_groups && cap_entries <= 32) ? 4
                       : 8;
 
+    static const bool carveout_init = [] {
+        // GU kernel uses 32,896 B SMEM (32 KiB xrot + 128 B s_tok), which rounds to 33 KiB and drops
+        // default 64 KiB carveout (sm_89 Ada) from 2 CTAs/SM down to 1 CTA/SM. Request max shared
+        // memory carveout (100 KiB on sm_89/sm_120) once to unlock 2-3 CTAs/SM.
+        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<false>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<true>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<false>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<true>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaGetLastError();
+        return true;
+    }();
+    (void) carveout_init;
     if (g_exl3_bench_phase != 2) {
         if (bpw_g == bpw_u) {
             const dim3 grid_gu(static_cast<unsigned>(L.n_ff / 128), static_cast<unsigned>(gy), 2u);
@@ -2582,6 +2631,26 @@ void exl3_expert_grouped_mixed(int64_t n_embd,
     float* up_buf   = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + stride_f);
     const int gu_bpw = (bpw_g_uniform > 0 && bpw_g_uniform == bpw_u_uniform) ? bpw_g_uniform : 0;
 #if !defined(__HIPCC__)
+    static const bool carveout_init = [] {
+        // GU kernel uses 32,896 B SMEM (32 KiB xrot + 128 B s_tok), which rounds to 33 KiB and drops
+        // default 64 KiB carveout (sm_89 Ada) from 2 CTAs/SM down to 1 CTA/SM. Request max shared
+        // memory carveout (100 KiB on sm_89/sm_120) once to unlock 2-3 CTAs/SM.
+        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<false>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<true>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<false>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<true>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaGetLastError();
+        return true;
+    }();
+    (void) carveout_init;
     if (g_exl3_bench_phase != 2) {
         const dim3 grid_gu(static_cast<unsigned>(n_ff / 128), static_cast<unsigned>(gy), 2u);
         launch_exl3_gu_512(gu_bpw, grid_gu, s,
@@ -2601,6 +2670,26 @@ void exl3_expert_grouped_mixed(int64_t n_embd,
     const int chunk_t = (cap_entries <= cap_groups && cap_entries <= 8) ? 1
                       : (cap_entries <= 4 * cap_groups && cap_entries <= 32) ? 4
                       : 8;
+    static const bool carveout_init = [] {
+        // GU kernel uses 32,896 B SMEM (32 KiB xrot + 128 B s_tok), which rounds to 33 KiB and drops
+        // default 64 KiB carveout (sm_89 Ada) from 2 CTAs/SM down to 1 CTA/SM. Request max shared
+        // memory carveout (100 KiB on sm_89/sm_120) once to unlock 2-3 CTAs/SM.
+        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<false>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<true>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<false>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<true>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaGetLastError();
+        return true;
+    }();
+    (void) carveout_init;
     if (g_exl3_bench_phase != 2) {
         const dim3 grid_gu(static_cast<unsigned>(n_ff / 128), static_cast<unsigned>(gy), 2u);
         launch_exl3_gu_hip(gu_bpw, chunk_t, grid_gu, s,
@@ -2820,6 +2909,26 @@ void exl3_prefill_experts(const Exl3PrefillBatch& b,
     const unsigned dn_blocks = static_cast<unsigned>(
         (std::min<int64_t>)(max_tiles * (n_embd / 128), 131072));
 
+    static const bool carveout_init = [] {
+        // GU kernel uses 32,896 B SMEM (32 KiB xrot + 128 B s_tok), which rounds to 33 KiB and drops
+        // default 64 KiB carveout (sm_89 Ada) from 2 CTAs/SM down to 1 CTA/SM. Request max shared
+        // memory carveout (100 KiB on sm_89/sm_120) once to unlock 2-3 CTAs/SM.
+        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<false>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_gu_swiglu_kernel<true>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<false>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaFuncSetAttribute(exl3_prefill_down_kernel<true>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+        (void) cudaGetLastError();
+        return true;
+    }();
+    (void) carveout_init;
     if (g_exl3_bench_phase != 2) {
         if (f16acc) {
             exl3_prefill_gu_swiglu_kernel<true><<<gu_blocks, 256, 0, s>>>(

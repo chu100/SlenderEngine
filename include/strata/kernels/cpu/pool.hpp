@@ -304,7 +304,7 @@ public:
     static constexpr std::chrono::seconds kStall{60};
 
 private:
-    int phase_tasks(int64_t rows, int64_t row_bytes = 0) const;
+    int phase_tasks(int64_t rows, int64_t row_bytes = 0, int64_t align = 16) const;
     int tasks_ = 0;
     int task_mult_ = 3;                             // STRATA_POOL_TASK_MULT (default 3)
     int64_t min_task_bytes_ = 128 * 1024;           // STRATA_POOL_MIN_TASK_KB (default 128 KiB)
@@ -452,7 +452,7 @@ private:
     std::atomic<uint32_t>& parked_of(int id) { return numa_n_ > 0 ? nsync_[(size_t) wslice_[(size_t) id]].parked : parked_; }
     uint32_t parked_count() const;
     /// Fill the slices' descriptions for a mode-5/6 phase of `nb` experts of `per` rows; returns the total tasks.
-    int numa_plan_phase(int per, int nb, int64_t row_bytes = 0);
+    int numa_plan_phase(int per, int nb, int64_t row_bytes = 0, int64_t align = 16);
     /// Per-slice counters for the stall messages and `diag` ("" when off).
     std::string numa_counters() const;
     PoolAffinity affinity_ = PoolAffinity::All;

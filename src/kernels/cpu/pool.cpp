@@ -3,6 +3,7 @@
 #include "strata/core/lora.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/exl3_common.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
@@ -83,15 +84,16 @@ constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
 
-// Align task row-slice boundaries to 16 floats (64 bytes, one cache line) so adjacent threads writing
-// `sb.ff[t]` or `mjobs_[e].out[t]` never false-share boundary cache lines.  Monotonic non-decreasing with
-// exact endpoints 0 and R, guaranteeing a gap-free, overlap-free partition of [0, R) for every T >= 1.
+// Align task row-slice boundaries to `align` floats (default 16 floats = 64 B cache line; 128 floats for EXL3
+// so adjacent CPU threads never split a 128-row Hadamard block and duplicate tile decode / DDR reads).
+// Monotonic non-decreasing with exact endpoints 0 and R, guaranteeing a gap-free, overlap-free partition.
 constexpr int64_t kRowAlign = 16;
-inline int64_t aligned_row_cut(int64_t R, int64_t j, int64_t T) {
+constexpr int64_t kExl3RowAlign = 128;
+inline int64_t aligned_row_cut(int64_t R, int64_t j, int64_t T, int64_t align = kRowAlign) {
     if (j <= 0 || R <= 0) return 0;
     if (j >= T) return R;
     const int64_t raw = R * j / T;
-    const int64_t aligned = ((raw + kRowAlign / 2) / kRowAlign) * kRowAlign;
+    const int64_t aligned = ((raw + align / 2) / align) * align;
     return aligned > R ? R : aligned;
 }
 
@@ -1339,7 +1341,7 @@ std::string ExpertPool::numa_counters() const {
     return s;
 }
 
-int ExpertPool::numa_plan_phase(int per, int nb, int64_t row_bytes) {
+int ExpertPool::numa_plan_phase(int per, int nb, int64_t row_bytes, int64_t align) {
     int base = 0;
     for (int k = 0; k < numa_n_; ++k) {
         NodeSync& ns = nsync_[(size_t) k];
@@ -1351,10 +1353,11 @@ int ExpertPool::numa_plan_phase(int per, int nb, int64_t row_bytes) {
         } else if (tasks_ > 0) {
             // an explicit --pool-tasks is shared between the slices
             const int64_t want = (int64_t) (std::max)(1, tasks_ / 2);
-            ns.tasks = (int) (std::max)(int64_t(1), (std::min)(want, ns.rows));
+            const int64_t max_u = (std::max)(int64_t(1), ns.rows / align);
+            ns.tasks = (int) (std::max)(int64_t(1), (std::min)(want, max_u));
         } else {
             const int st = (std::max)(1, slice_threads_[(size_t) k]);
-            const int64_t max_useful = (std::max)(int64_t(1), ns.rows / kRowAlign);
+            const int64_t max_useful = (std::max)(int64_t(1), ns.rows / align);
             const int64_t ceiling = (std::min)((int64_t) kMaxTasks, (std::min)((int64_t) task_mult_ * st, max_useful));
             const int64_t floor_t = (std::min)((int64_t) st, ceiling);
             int64_t want = ceiling;
@@ -1485,7 +1488,9 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const NodeSync& ns = nsync_[(size_t) s];
                 R = ns.rows; T = ns.tasks; h = ns.h; row0 = ns.row0; j = ci - ns.base;
             }
-            const int64_t g0 = aligned_row_cut(R, j, T), g1 = aligned_row_cut(R, j + 1, T);
+            const int64_t row_align =
+                strata::kernels::is_exl3_type(gu ? nfmt_->gu_type : nfmt_->d_type) ? kExl3RowAlign : kRowAlign;
+            const int64_t g0 = aligned_row_cut(R, j, T, row_align), g1 = aligned_row_cut(R, j + 1, T, row_align);
             if (mode_ == 7 && !gu && g1 > g0)
                 for (int e = (int) (g0 / h); e <= (int) ((g1 - 1) / h); ++e) wait_h_ready(e, epoch);
             for (int64_t g = g0; g < g1;) {
@@ -1731,11 +1736,11 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-int ExpertPool::phase_tasks(int64_t rows, int64_t row_bytes) const {
+int ExpertPool::phase_tasks(int64_t rows, int64_t row_bytes, int64_t align) const {
     if (rows <= 0) return 1;
-    if (tasks_ > 0) return (int) (std::max)(int64_t(1), (std::min)(rows, (int64_t) tasks_));
+    const int64_t max_useful = (std::max)(int64_t(1), rows / align);
+    if (tasks_ > 0) return (int) (std::max)(int64_t(1), (std::min)(max_useful, (int64_t) tasks_));
     const int threads = (std::max)(1, n_ + (host_works_ ? 1 : 0));
-    const int64_t max_useful = (std::max)(int64_t(1), rows / kRowAlign);
     const int64_t ceiling = (std::min)((int64_t) kMaxTasks, (std::min)((int64_t) task_mult_ * threads, max_useful));
     const int64_t floor_t = (std::min)((int64_t) threads, ceiling);
     if (min_task_bytes_ <= 0) return (int) (std::max)(int64_t(1), ceiling);
@@ -1823,14 +1828,16 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         narithmetic_ = arithmetic;
         const int64_t gu_row_bytes = (int64_t) f.gu_row + (int64_t) f.eff_up_row();
         const int64_t d_row_bytes = (int64_t) f.d_row;
+        const int64_t gu_align = strata::kernels::is_exl3_type(f.gu_type) ? kExl3RowAlign : kRowAlign;
+        const int64_t d_align = strata::kernels::is_exl3_type(f.d_type) ? kExl3RowAlign : kRowAlign;
         if (fused_on_ && numa_n_ == 0) {   // STRATA_POOL_FUSED: one batch, mode 7 (pool.hpp)
             r5_ = (int64_t) nb * f.n_ff;
-            t5_ = phase_tasks(r5_, gu_row_bytes);
+            t5_ = phase_tasks(r5_, gu_row_bytes, gu_align);
             r6_ = (int64_t) nb * f.n_embd;
-            t6_ = phase_tasks(r6_, d_row_bytes);
+            t6_ = phase_tasks(r6_, d_row_bytes, d_align);
             for (int e = 0; e < nb; ++e) dep_[e].gu_left.store(0, std::memory_order_relaxed);
             for (int j = 0; j < t5_; ++j) {   // each expert's count of gate/up tasks, as drain cuts them
-                const int64_t g0 = aligned_row_cut(r5_, j, t5_), g1 = aligned_row_cut(r5_, j + 1, t5_);
+                const int64_t g0 = aligned_row_cut(r5_, j, t5_, gu_align), g1 = aligned_row_cut(r5_, j + 1, t5_, gu_align);
                 if (g1 > g0)
                     for (int e = (int) (g0 / f.n_ff); e <= (int) ((g1 - 1) / f.n_ff); ++e)
                         dep_[e].gu_left.fetch_add(1, std::memory_order_relaxed);
@@ -1841,14 +1848,16 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             continue;
         }
         mrows_ = (int64_t) nb * f.n_ff;
-        mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb, gu_row_bytes) : phase_tasks(mrows_, gu_row_bytes);
+        mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb, gu_row_bytes, gu_align)
+                              : phase_tasks(mrows_, gu_row_bytes, gu_align);
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_);
         const auto b = std::chrono::steady_clock::now();
         for (int e = 0; e < nb; ++e) quant_expert_h(e);
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
-        mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb, d_row_bytes) : phase_tasks(mrows_, d_row_bytes);
+        mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb, d_row_bytes, d_align)
+                              : phase_tasks(mrows_, d_row_bytes, d_align);
         run_phase(6, mtasks_);
         const auto d = std::chrono::steady_clock::now();
         ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
