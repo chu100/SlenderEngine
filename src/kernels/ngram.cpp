@@ -777,6 +777,108 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
 }
 #endif
 
+    // Sort relative 4 KiB page indices in ascending LBA order, deduplicate, and coalesce adjacent pages up to 32 KiB
+    // before issuing OS read-ahead hints so large mmap PLE prefill chunks submit sequential NVMe I/O.
+    void hint_sorted_pages(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n) {
+        if (data == nullptr || !g_ple_prefetch || n == 0 || rb == 0) return;
+        const uintptr_t base = (uintptr_t) data;
+        const uintptr_t base_p = base >> 12;
+        std::vector<uint32_t> pages;
+        pages.reserve(n + (n >> 3));
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t r = rows[i];
+            if (r >= n_rows) continue;
+            const uintptr_t a0 = base + (uintptr_t) r * (uintptr_t) rb;
+            const uintptr_t a1 = a0 + (uintptr_t) rb - 1;
+            const uint32_t p0 = (uint32_t) ((a0 >> 12) - base_p);
+            const uint32_t p1 = (uint32_t) ((a1 >> 12) - base_p);
+            for (uint32_t p = p0; p <= p1; ++p) pages.push_back(p);
+        }
+        if (pages.empty()) return;
+        if (pages.size() < 1024) {
+            std::sort(pages.begin(), pages.end());
+        } else {
+            uint32_t max_p = 0;
+            for (const uint32_t p : pages) {
+                if (p > max_p) max_p = p;
+            }
+            std::vector<uint32_t> tmp(pages.size());
+            uint32_t* src = pages.data();
+            uint32_t* dst = tmp.data();
+            const size_t cnt = pages.size();
+            for (unsigned shift = 0; shift < 32; shift += 8) {
+                if ((max_p >> shift) == 0) break;
+                size_t hist[256] = {};
+                for (size_t i = 0; i < cnt; ++i) ++hist[(src[i] >> shift) & 0xFFu];
+                size_t sum = 0;
+                for (size_t b = 0; b < 256; ++b) {
+                    const size_t c = hist[b];
+                    hist[b] = sum;
+                    sum += c;
+                }
+                for (size_t i = 0; i < cnt; ++i) {
+                    const uint32_t v = src[i];
+                    dst[hist[(v >> shift) & 0xFFu]++] = v;
+                }
+                std::swap(src, dst);
+            }
+            if (src != pages.data()) pages.swap(tmp);
+        }
+        constexpr uint32_t kMaxCoalescePages = 8u;   // 32 KiB max contiguous hint span
+        const size_t np = pages.size();
+        size_t i = 0;
+#if defined(_WIN32)
+        constexpr size_t kBatch = 4096;
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+        ranges.reserve((std::min)(np, kBatch));
+        while (i < np) {
+            const uint32_t start = pages[i];
+            uint32_t end = start;
+            ++i;
+            while (i < np) {
+                const uint32_t cur = pages[i];
+                if (cur == end) { ++i; continue; }
+                if (cur == end + 1u && (cur - start + 1u) <= kMaxCoalescePages) {
+                    end = cur;
+                    ++i;
+                } else {
+                    break;
+                }
+            }
+            WIN32_MEMORY_RANGE_ENTRY entry{};
+            entry.VirtualAddress = (PVOID) ((base_p + (uintptr_t) start) << 12);
+            entry.NumberOfBytes = (SIZE_T) ((size_t) (end - start + 1u) << 12);
+            ranges.push_back(entry);
+            if (ranges.size() == kBatch) {
+                (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
+                ranges.clear();
+            }
+        }
+        if (!ranges.empty()) {
+            (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
+        }
+#else
+        while (i < np) {
+            const uint32_t start = pages[i];
+            uint32_t end = start;
+            ++i;
+            while (i < np) {
+                const uint32_t cur = pages[i];
+                if (cur == end) { ++i; continue; }
+                if (cur == end + 1u && (cur - start + 1u) <= kMaxCoalescePages) {
+                    end = cur;
+                    ++i;
+                } else {
+                    break;
+                }
+            }
+            const uintptr_t addr = (base_p + (uintptr_t) start) << 12;
+            const size_t len = (size_t) (end - start + 1u) << 12;
+            (void) madvise((void*) addr, len, MADV_WILLNEED);
+        }
+#endif
+    }
+
 }  // namespace
 
 struct PleTable::Impl {
@@ -801,6 +903,8 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * kPleRowBytesBufMax] = {};
+    uint32_t last_hint_rows[PLE_N_HEADS] = {};
+    bool last_hint_valid = false;
     float scale = 1.0f;               // the FP8/NVFP4 table's one scale
     int head_dim = PLE_HEAD_DIM;      // runtime per-head width (160 Flash-Next, 128 Qwen4-35B-A3B)
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
@@ -1160,7 +1264,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         impl_->prefetch_tickets[slot] = impl_->reader.issue(impl_->prefetch_keys[slot], PLE_N_HEADS, impl_->prefetch_raw[slot]);
         return;
     }
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked) {
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
@@ -1179,6 +1283,8 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
             (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
         }
 #endif
+        std::memcpy(impl_->last_hint_rows, rows16, sizeof(uint32_t) * PLE_N_HEADS);
+        impl_->last_hint_valid = true;
     }
 }
 
@@ -1187,6 +1293,7 @@ void PleTable::close() {
     impl_->reader.close();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
+    impl_->last_hint_valid = false;
     impl_->mode = PleIo::Mmap;
 #if !defined(_WIN32)
     if (impl_->shm_base != nullptr) {
@@ -1262,7 +1369,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         impl_->pending = true;
         return true;
     }
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked) {
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
@@ -1326,6 +1433,17 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             impl_->n_prefetch = 0;
             if (n == 0) {
                 if (!all_ok) { err = pf_err; return false; }
+                return true;
+            }
+            if (np == 1 && n_tokens == 1 && slot_ok[0] &&
+                std::memcmp(impl_->prefetch_keys[0], rows, sizeof(uint32_t) * PLE_N_HEADS) == 0) {
+                for (size_t h = 0; h < (size_t) PLE_N_HEADS; ++h) {
+                    const uint8_t* src = impl_->prefetch_raw[0] + h * impl_->rb;
+                    impl_->decode(src, out + h * hd);
+                    if (Impl::check_on())
+                        impl_->check_row("gather_batch (prefetched)", rows[h], src, out + h * hd);
+                }
+                impl_->bytes_read += (uint64_t) n * impl_->rb;
                 return true;
             }
             constexpr size_t kTab = 1024;
@@ -1401,39 +1519,85 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         return true;
     }
     wait_prefetches();
-    // #1984 #1971: a mapped table that is not in the file cache served this loop as serial demand faults, one random
-    // 4 KiB page at a time (16 rows a token, 16 x the chunk's tokens for a prompt), and the first chunk of a prompt has
-    // only layer 0 to hide it behind: a cold 27 GB table at ~0.2-1 ms a fault is minutes with no progress mark, which
-    // is what the stall watchdog stops.  Ask the OS for the next window's pages in one go (PrefetchVirtualMemory /
-    // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
-    constexpr size_t kWin = 4096;   // rows a window
-    auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch) return;
-#if defined(_WIN32)
-        WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
-        ULONG_PTR k = 0;
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * impl_->rb);
-            ranges[k].NumberOfBytes = impl_->rb;
-            ++k;
-        }
-        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
-#else
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
-        }
-#endif
-    };
-    hint(0, std::min(n, kWin));
-    for (size_t w = 0; w < n; w += kWin) {
-        if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
-        const size_t e = std::min(n, w + kWin);
-        for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * hd);
+    const bool skip_hint = impl_->locked ||
+                           (n_tokens == 1 && impl_->last_hint_valid &&
+                            std::memcmp(impl_->last_hint_rows, rows, sizeof(uint32_t) * PLE_N_HEADS) == 0);
+    impl_->last_hint_valid = false;
+    const uint8_t* const data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
+    const size_t rb = (size_t) impl_->rb;
+    if (n == 0) return true;
+    if (data == nullptr) {
+        std::memset(out, 0, n * hd * sizeof(float));
+        return true;
     }
+    // #1984 #1971: a mapped table that is not in the file cache served this loop as serial demand faults.
+    // For large prefill chunks (n >= 256) on unlocked mmap, sort & deduplicate unique 4 KiB page indices across
+    // the entire chunk in ascending LBA order and coalesce contiguous runs up to 32 KiB into single hints, then
+    // decode in parallel spawning worker threads once across the whole chunk.
+    if (!skip_hint && g_ple_prefetch) {
+        if (n >= 256) {
+            hint_sorted_pages(data, n_rows, rb, rows, n);
+        } else {
+#if defined(_WIN32)
+            WIN32_MEMORY_RANGE_ENTRY ranges[256];
+            ULONG_PTR k = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (rows[i] >= n_rows) continue;
+                ranges[k].VirtualAddress = (PVOID) (data + (size_t) rows[i] * rb);
+                ranges[k].NumberOfBytes = rb;
+                ++k;
+            }
+            if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
+#else
+            for (size_t i = 0; i < n; ++i) {
+                if (rows[i] >= n_rows) continue;
+                const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
+                const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+                (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+            }
+#endif
+        }
+    }
+    auto decode_range = [&](size_t lo, size_t hi) -> uint64_t {
+        uint64_t read_cnt = 0;
+        for (size_t i = lo; i < hi; ++i) {
+            const uint32_t r = rows[i];
+            if (r >= n_rows) {
+                std::memset(out + i * hd, 0, hd * sizeof(float));
+            } else {
+                impl_->decode(data + (size_t) r * rb, out + i * hd);
+                ++read_cnt;
+            }
+        }
+        return read_cnt;
+    };
+    if (n < 256) {
+        const uint64_t read_cnt = decode_range(0, n);
+        impl_->bytes_read += read_cnt * (uint64_t) rb;
+        return true;
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned max_thr = std::clamp(hw > 0 ? hw / 2u : 1u, 1u, 8u);
+    const unsigned use_thr = std::min<unsigned>(max_thr, (unsigned) ((n + 1023u) / 1024u));
+    if (use_thr <= 1u) {
+        const uint64_t read_cnt = decode_range(0, n);
+        impl_->bytes_read += read_cnt * (uint64_t) rb;
+        return true;
+    }
+    std::vector<uint64_t> counts(use_thr, 0);
+    std::vector<std::thread> workers;
+    workers.reserve(use_thr - 1u);
+    for (unsigned tid = 1u; tid < use_thr; ++tid) {
+        const size_t w0 = (n * tid) / use_thr;
+        const size_t w1 = (n * (tid + 1u)) / use_thr;
+        workers.emplace_back([&, tid, w0, w1] { counts[tid] = decode_range(w0, w1); });
+    }
+    counts[0] = decode_range(0, n / use_thr);
+    for (auto& th : workers) th.join();
+    uint64_t total_read = 0;
+    for (uint64_t c : counts) total_read += c;
+    impl_->bytes_read += total_read * (uint64_t) rb;
     return true;
 }
 
@@ -1536,35 +1700,34 @@ bool PleTable::gather_raw_batch(const uint32_t* rows, size_t n_tokens, uint8_t* 
         impl_->bytes_read += (uint64_t) n * rb;
         return true;
     }
-    // Cold mapped PLE pages: batch OS read-ahead via PrefetchVirtualMemory (Windows) / madvise(MADV_WILLNEED)
-    // (Linux) one window ahead, and fan out copies across worker threads so cold page faults drive NVMe depth.
-    constexpr size_t kWin = 4096;
-    auto hint = [&](size_t a, size_t b) {
-        if (!g_ple_prefetch || a >= b) return;
+    // Cold mapped PLE pages: for large prefill chunks (n >= 256), deduplicate & sort unique 4 KiB page indices
+    // across the entire chunk in ascending LBA order and coalesce contiguous runs up to 32 KiB into single OS
+    // read-ahead hints, then fan out copies across a single worker pool spanning the whole chunk.
+    if (g_ple_prefetch && n > 0) {
+        if (n >= 256) {
+            hint_sorted_pages(data, n_rows, rb, rows, n);
+        } else {
 #if defined(_WIN32)
-        WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
-        ULONG_PTR k = 0;
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= n_rows) continue;
-            ranges[k].VirtualAddress = (PVOID) (data + (size_t) rows[i] * rb);
-            ranges[k].NumberOfBytes = rb;
-            ++k;
-        }
-        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
+            WIN32_MEMORY_RANGE_ENTRY ranges[256];
+            ULONG_PTR k = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (rows[i] >= n_rows) continue;
+                ranges[k].VirtualAddress = (PVOID) (data + (size_t) rows[i] * rb);
+                ranges[k].NumberOfBytes = rb;
+                ++k;
+            }
+            if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
 #else
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
-        }
+            for (size_t i = 0; i < n; ++i) {
+                if (rows[i] >= n_rows) continue;
+                const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
+                const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+                (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+            }
 #endif
-    };
-    hint(0, std::min(n, kWin));
-    for (size_t w = 0; w < n; w += kWin) {
-        if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
-        run_parallel(w, std::min(n, w + kWin));
+        }
     }
+    run_parallel(0, n);
     impl_->bytes_read += (uint64_t) n * rb;
     return true;
 }
@@ -1613,7 +1776,7 @@ void PleTable::gather(const uint32_t* rows16, float* out) const {
     // `PrefetchVirtualMemory` issues all sixteen in ONE call and lets them complete in parallel.  It is a hint
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked) {
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;

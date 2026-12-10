@@ -4,6 +4,9 @@
 #include "strata/core/progress.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/exl3_common.hpp"
+#if defined(STRATA_NATIVE_EXPERTS)
+#include "strata/kernels/cpu/exl3_cpu.hpp"
+#endif
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
@@ -1830,6 +1833,114 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const int64_t d_row_bytes = (int64_t) f.d_row;
         const int64_t gu_align = strata::kernels::is_exl3_type(f.gu_type) ? kExl3RowAlign : kRowAlign;
         const int64_t d_align = strata::kernels::is_exl3_type(f.d_type) ? kExl3RowAlign : kRowAlign;
+#if defined(STRATA_NATIVE_EXPERTS)
+        // EXL3 Gate/Up split for small batches (e.g. nb=1, n_ff=512 -> 4 Gate + 4 Up = 8 tasks instead of 4),
+        // keeping 8-16 CPU cores saturated at T=1 with 0-ULP bit-exact SwiGLU/GeGLU outputs!
+        if (numa_n_ == 0 && tasks_ == 0 && n_ > 0 &&
+            strata::kernels::is_exl3_type(f.gu_type) &&
+            f.n_ff > 0 && (f.n_ff % kExl3RowAlign) == 0 && f.n_ff <= kNativeFFMax &&
+            f.n_embd > 0 && (f.n_embd % kExl3RowAlign) == 0) {
+            const int64_t gu_blocks = f.n_ff / kExl3RowAlign;
+            const int threads = (std::max)(1, n_ + (host_works_ ? 1 : 0));
+            bool can_split_exl3 = ((int64_t) nb * gu_blocks < (int64_t) threads);
+            for (int e = 0; can_split_exl3 && e < nb; ++e) {
+                const NativeFmt* ef = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : &f;
+                const strata::core::MoeExpertLora* ml = mjobs_[e].moe_lora;
+                const bool has_gu_lora = (ml != nullptr && mjobs_[e].expert_id >= 0 &&
+                                          (ml->gate != nullptr || ml->up != nullptr));
+                if (has_gu_lora || mjobs_[e].nt <= 0 || mjobs_[e].nt > MAXT ||
+                    !strata::kernels::is_exl3_type(ef->gu_type) ||
+                    ef->n_ff != f.n_ff || ef->n_embd != f.n_embd) {
+                    can_split_exl3 = false;
+                }
+            }
+            if (can_split_exl3) {
+                struct Exl3SplitGuCtx {
+                    ExpertJobMulti* jobs;
+                    SplitBufMulti* sbs;
+                    int n_blocks;
+                    int K;
+                    int N;
+                };
+                Exl3SplitGuCtx ctx{mjobs_, split_multi_.data(), (int) gu_blocks, (int) f.n_embd, (int) f.n_ff};
+                auto run_exl3_gu_task = [](void* vctx, int ti) {
+                    const auto* c = static_cast<const Exl3SplitGuCtx*>(vctx);
+                    const int per_exp = c->n_blocks * 2;
+                    const int e = ti / per_exp;
+                    const int rem = ti % per_exp;
+                    const int proj = rem / c->n_blocks;   // 0 = gate, 1 = up
+                    const int blk = rem % c->n_blocks;
+                    const int col0 = blk * (int) kExl3RowAlign;
+                    const int col1 = col0 + (int) kExl3RowAlign;
+                    const ExpertJobMulti& job = c->jobs[e];
+                    SplitBufMulti& sb = c->sbs[e];
+
+                    strata::kernels::Exl3ExpertHeader hdr{};
+                    std::memcpy(&hdr, job.blob, sizeof(hdr));
+                    const uint16_t* trellis = reinterpret_cast<const uint16_t*>(
+                        job.blob + (proj == 0 ? hdr.gate_off : hdr.up_off));
+                    const uint16_t* suh = reinterpret_cast<const uint16_t*>(job.blob + hdr.suh_off[proj]);
+                    const uint16_t* svh = reinterpret_cast<const uint16_t*>(job.blob + hdr.svh_off[proj]);
+                    const int bpw_x2 = static_cast<int>(hdr.bpw_x2[proj]);
+
+                    if (job.nt == 1) {
+                        const float* x_in = static_cast<const float*>(job.nact[0]);
+                        float* y_out = (proj == 0) ? sb.ff[0] : reinterpret_cast<float*>(sb.hq[0]);
+                        exl3_matvec_nt(x_in, 1, trellis, suh, svh, c->K, c->N, bpw_x2, hdr.cb_id, y_out, col0, col1);
+                    } else {
+                        thread_local std::vector<float> x_tmp;
+                        thread_local std::vector<float> y_tmp;
+                        x_tmp.resize((size_t) job.nt * (size_t) c->K);
+                        y_tmp.resize((size_t) job.nt * (size_t) c->N);
+                        for (int t = 0; t < job.nt; ++t) {
+                            std::memcpy(x_tmp.data() + (size_t) t * (size_t) c->K,
+                                        job.nact[t], (size_t) c->K * sizeof(float));
+                        }
+                        exl3_matvec_nt(x_tmp.data(), job.nt, trellis, suh, svh, c->K, c->N, bpw_x2, hdr.cb_id,
+                                       y_tmp.data(), col0, col1);
+                        for (int t = 0; t < job.nt; ++t) {
+                            float* dst = (proj == 0) ? sb.ff[t] : reinterpret_cast<float*>(sb.hq[t]);
+                            std::memcpy(dst + col0, y_tmp.data() + (size_t) t * (size_t) c->N + col0,
+                                        (size_t) (col1 - col0) * sizeof(float));
+                        }
+                    }
+                };
+                const auto a = std::chrono::steady_clock::now();
+                run_range(nb * (int) gu_blocks * 2, run_exl3_gu_task, &ctx);
+                for (int e = 0; e < nb; ++e) {
+                    const NativeFmt* ef = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : &f;
+                    const int act_fn = ef->act;
+                    SplitBufMulti& sb = split_multi_[(size_t) e];
+                    for (int t = 0; t < mjobs_[e].nt; ++t) {
+                        float* g = sb.ff[t];
+                        const float* u = reinterpret_cast<const float*>(sb.hq[t]);
+                        if (act_fn == 1) {
+                            for (int r = 0; r < (int) f.n_ff; ++r) {
+                                const float gv = g[r];
+                                g[r] = 0.5f * gv * (1.0f + std::tanh(0.7978845608028654f * gv * (1.0f + 0.044715f * gv * gv))) * u[r];
+                            }
+                        } else {
+                            for (int r = 0; r < (int) f.n_ff; ++r) {
+                                const float gv = g[r];
+                                g[r] = (gv / (1.0f + std::exp(-gv))) * u[r];
+                            }
+                        }
+                    }
+                }
+                const auto b = std::chrono::steady_clock::now();
+                for (int e = 0; e < nb; ++e) quant_expert_h(e);
+                const auto c = std::chrono::steady_clock::now();
+                mrows_ = (int64_t) nb * f.n_embd;
+                mtasks_ = phase_tasks(mrows_, d_row_bytes, d_align);
+                run_phase(6, mtasks_);
+                const auto d = std::chrono::steady_clock::now();
+                ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
+                ms_multi_q += std::chrono::duration<double, std::milli>(c - b).count();
+                ms_multi_down += std::chrono::duration<double, std::milli>(d - c).count();
+                continue;
+            }
+        }
+#endif
         if (fused_on_ && numa_n_ == 0) {   // STRATA_POOL_FUSED: one batch, mode 7 (pool.hpp)
             r5_ = (int64_t) nb * f.n_ff;
             t5_ = phase_tasks(r5_, gu_row_bytes, gu_align);

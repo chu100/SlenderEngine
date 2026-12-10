@@ -6086,6 +6086,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 strata::kernels::Exl3PrefillBatch eb;
                                 eb.e0 = b.e0;
                                 eb.e1 = b.e1;
+                                eb.keep_unrotated_h = moe_lora_down;
                                 const int eb_n = b.e1 - b.e0;
                                 std::memcpy(eb.blob, blob, (size_t) eb_n * sizeof(const uint8_t*));
                                 strata::kernels::exl3_prefill_experts(
@@ -7270,6 +7271,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     strata::kernels::Exl3PrefillBatch eb;
                                     eb.e0 = fz_b.e0;
                                     eb.e1 = fz_b.e1;
+                                    eb.keep_unrotated_h = moe_lora_down;
                                     std::memcpy(eb.blob, fz_b.blob, (size_t) (eb.e1 - eb.e0) * sizeof(const uint8_t*));
                                     strata::kernels::exl3_prefill_experts(
                                         eb, (int) order.size(), rows_local, N, FF, 0,
@@ -10362,6 +10364,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     strata::kernels::Exl3PrefillBatch eb;
                     eb.e0 = fz_b.e0;
                     eb.e1 = fz_b.e1;
+                    eb.keep_unrotated_h = moe_lora_down;
                     std::memcpy(eb.blob, fz_b.blob, (size_t) (eb.e1 - eb.e0) * sizeof(const uint8_t*));
                     strata::kernels::exl3_prefill_experts(
                         eb, ngx, gp.nr, N, FF, 0,
@@ -10527,6 +10530,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         strata::kernels::Exl3PrefillBatch eb;
                         eb.e0 = fz_b.e0;
                         eb.e1 = fz_b.e1;
+                        eb.keep_unrotated_h = moe_lora_down;
                         std::memcpy(eb.blob, fz_b.blob, (size_t) (eb.e1 - eb.e0) * sizeof(const uint8_t*));
                         strata::kernels::exl3_prefill_experts(
                             eb, ngx, gp.nr, N, FF, 0,

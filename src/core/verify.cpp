@@ -1841,8 +1841,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #endif
     // a window past kVerifyMaxT tokens runs as two token groups of at most kVerifyMaxT (record_window): the CPU experts
     // see one group at a time (and take a wider group as jobs of at most cpu::MAXT tokens)
-    if (max_t < 2 || max_t > strata::kernels::kVerifyLongT) {
-        err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyLongT) + " tokens";
+    if (max_t < 1 || max_t > strata::kernels::kVerifyLongT) {
+        err = "verify: the window must hold 1.." + std::to_string(strata::kernels::kVerifyLongT) + " tokens";
         return false;
     }
     const bool zero_slot_cache = (hits.n_slots == 0 && hits.d_res != nullptr && hits.blob > 0);
@@ -2026,6 +2026,32 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const auto& lay = strata::kernels::cpu::expert_layout();
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any = had_gu_any || lay.fmt[l].had_gu;
     }
+    // Check whether 100% of experts across [lb_, le_) are resident in this stage's VRAM cache before carving the
+    // device arena so all-resident runs skip allocating the unused PCIe staging_ slab (saving ~20-40 MiB VRAM).
+    all_resident_ = false;
+    ar_off_ = false;
+    h_res_ = hits.h_res;
+    if (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr)
+        strata::dispatch::note("init: all-resident graph declined: no expert table on this device (no cache, or no residency map)");
+    if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
+        const char* v_ar = std::getenv("STRATA_VERIFY_ALL_RESIDENT");
+        if (v_ar == nullptr || std::atoi(v_ar) != 0) {
+            bool all_ok = true;
+            for (int64_t l = lb_; l < le_ && all_ok; ++l) {
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    if (hits.h_res[l * g.n_expert + e] < 0) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            all_resident_ = all_ok;
+            if (all_ok) strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
+            else strata::dispatch::note("init: all-resident graph declined: some expert is not resident (doorbell graph with CPU / PCIe experts)");
+        } else
+            strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
+    }
     // ---- the device arena: the same sequence counted, then carved
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
@@ -2057,7 +2083,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
         hit_pl_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
-        staging_ = b.take<uint8_t>((uint64_t) staging_blobs_ * strata::kernels::cpu::expert_layout().max_blob);
+        staging_ = all_resident_
+                       ? nullptr
+                       : b.take<uint8_t>((uint64_t) staging_blobs_ * strata::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
@@ -2173,7 +2201,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         had_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) g.n_ff), (int) g.n_ff);
     }
     sink_.staging = (unsigned long long) staging_;
-    sink_.staging_cap = staging_blobs_;
+    sink_.staging_cap = staging_ != nullptr ? staging_blobs_ : 0;
     (void) TS;
     // STRATA_GRAPH_PRIO=1 (opt-in): the window's streams carry priorities that their captured kernel
     // nodes keep (the window graph is instantiated with cudaGraphInstantiateFlagUseNodePriority): the GDN gates / QSA
@@ -2319,33 +2347,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                       cudaEventCreateWithFlags(&df_join_[i], cudaEventDisableTiming) == cudaSuccess;
             if (!okb) { cudaGetLastError(); df_branch_ = false; }
         }
-    }
-    // Check whether 100% of experts across [lb_, le_) are resident in this stage's VRAM cache.
-    // When true, every layer plans on device and writes directly into parts_ without any CPU doorbells,
-    // wait_flag_ge spins, PCIe empty launches, or moe_hit_add copies.
-    all_resident_ = false;
-    ar_off_ = false;
-    h_res_ = hits.h_res;
-    if (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr)
-        strata::dispatch::note("init: all-resident graph declined: no expert table on this device (no cache, or no residency map)");
-    if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
-    if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
-        const char* v_ar = std::getenv("STRATA_VERIFY_ALL_RESIDENT");
-        if (v_ar == nullptr || std::atoi(v_ar) != 0) {
-            bool all_ok = true;
-            for (int64_t l = lb_; l < le_ && all_ok; ++l) {
-                for (int64_t e = 0; e < g.n_expert; ++e) {
-                    if (hits.h_res[l * g.n_expert + e] < 0) {
-                        all_ok = false;
-                        break;
-                    }
-                }
-            }
-            all_resident_ = all_ok;
-            if (all_ok) strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
-            else strata::dispatch::note("init: all-resident graph declined: some expert is not resident (doorbell graph with CPU / PCIe experts)");
-        } else
-            strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
     }
     if (g_side_mixer() > 0 &&
         ((gprio ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
@@ -2526,7 +2527,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int zd_env = zero_doorbell_mode();
     const bool zd_eligible = zd_env != 0 && !adapt_fetch_ && !host_ptrs_dynamic_ && !lay_win.mixed_experts && dres_coherent &&
                              d_host_ptrs_ != nullptr && d_host_ptrs_count_ >= g.n_layers * g.n_expert &&
-                             sink_.pcie_mode == 2 && !ar_on() && !remote_opt_ && !prof_on_ &&
+                             staging_ != nullptr && sink_.pcie_mode == 2 && !ar_on() && !remote_opt_ && !prof_on_ &&
                              !device_plan_ && !batch_rec_ && G == 1 && skip_ != nullptr &&
                              m_gpu_handled_ != nullptr && m_bal_ == nullptr &&
                              (int64_t) T * K <= 256;
@@ -2535,7 +2536,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool gpu_hit_overlap = gpu_hit_overlap_on() && dres_coherent && !ar_on() && !device_plan_ &&
                                  !zero_doorbell && !remote_opt_ && !prof_on_ && hit_pl_ != nullptr &&
                                  (int64_t) ((G == 2 ? (T + 1) / 2 : T) * K) <= 256 &&
-                                 pcie_overlap_on() && sink_.pcie_mode == 2 &&
+                                 staging_ != nullptr && pcie_overlap_on() && sink_.pcie_mode == 2 &&
                                  pcie_cs_ != nullptr && ev_pcie_fork_ != nullptr && ev_pcie_join_ != nullptr;
     const int ghp_env = gpu_hit_plan_mode();
     const bool gpu_hit_plan = !gpu_hit_overlap &&
@@ -2544,7 +2545,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               !zero_doorbell && !remote_opt_ && !prof_on_ && hit_pl_ != nullptr &&
                               (int64_t) ((G == 2 ? (T + 1) / 2 : T) * K) <= 256;
     const bool pcie_overlap = !gpu_hit_overlap &&
-                              pcie_overlap_on() && sink_.pcie_mode == 2 && !prof_on_ && !ar_on() &&
+                              staging_ != nullptr && pcie_overlap_on() && sink_.pcie_mode == 2 && !prof_on_ && !ar_on() &&
                               (!gpu_hit_plan || la_mode != 0) &&
                               pcie_cs_ != nullptr && ev_pcie_fork_ != nullptr && ev_pcie_join_ != nullptr;
     const bool lookahead_on = la_mode != 0 && !lay_win.mixed_experts && (gpu_hit_overlap || pcie_overlap) && dres_coherent &&
@@ -4650,7 +4651,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
                         wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
                     else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
-                    if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+                    if (sink_.pcie_mode == 2 && staging_ != nullptr) {      // stage it with a copy kernel, then point at staging
                         const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                         uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
 #if !defined(STRATA_GPU_METAL)
@@ -5737,7 +5738,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
     const bool use_samp = pre ? pre_samp : want_samp_graph(T, measure);
-    if (!capture(T, err, use_samp) || !capture_commit(err)) return false;
+    const bool skip_commit_cap = max_t_ == 1 && !always_publish_ && one_token_self_commit();
+    if (!capture(T, err, use_samp) || (!skip_commit_cap && !capture_commit(err))) return false;
     const bool chain = chain_overlap();
     if (!pre && chain) {   // capture every downstream overlapped stage up front on this thread before Stage 0 launches
         for (Verifier* cur = this; cur->chain_overlap(); cur = cur->next_) {
@@ -5746,7 +5748,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             nx->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
             nx->sel_long_ = sel_long_;
             const bool nx_samp = nx->want_samp_graph(T, nx->spec_measure_);
-            if (!nx->capture(T, err, nx_samp) || !nx->capture_commit(err)) return false;
+            const bool nx_skip_commit = nx->max_t_ == 1 && !nx->always_publish_ && one_token_self_commit();
+            if (!nx->capture(T, err, nx_samp) || (!nx_skip_commit && !nx->capture_commit(err))) return false;
         }
     }
     VDBG("captured; staging\n");
@@ -5773,7 +5776,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     bool& graph_launched = use_samp ? launched_samp_[sel_long_][T] : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T]);
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple) {
-            const Clock::time_point tp = Clock::now();
             if (ple_p2p_on_) {
                 if (!wait_ple_p2p(err)) return false;
             } else if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
@@ -5781,7 +5783,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
-            ms_host += ms_since(tp);
         }
         *(volatile uint32_t*) h_flag_ = 1;
         flag_raised = true;
@@ -6217,6 +6218,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (T == 1 && do_ple && !ple_p2p_on_ && out[0] >= 0) {
+        int32_t nxt_prev[2] = {ss.ple_prev[1], tokens[0]};
+        uint32_t nxt_rows[PLE_N_HEADS];
+        ngram_rows(&out[0], nxt_prev, 1, ss.ple.consts, nxt_rows);
+        ss.ple.table->prefetch_rows(nxt_rows);
+    }
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
     note_nonfinite(T, nullptr);
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
@@ -6305,8 +6312,10 @@ void Verifier::set_plan_slot(int grp) {
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     sink_.dst2 = G == 1 ? (unsigned long long*) (base + dst2_off_) : nullptr;
     sink_.bytes2 = bytes2_off_ > 0 ? (uint32_t*) (base + bytes2_off_) : nullptr;
-    const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
-    sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
+    const int64_t per = staging_ != nullptr ? (G == 2 ? staging_blobs_ / 2 : staging_blobs_) : 0;
+    sink_.staging = staging_ != nullptr
+                        ? (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob)
+                        : 0ull;
     sink_.staging_cap = per;
 }
 
@@ -6332,7 +6341,7 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
 void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
     Verifier* v = (Verifier*) ctx;
     const uint32_t want = v->cur_layer_ + 1;
-    if (n <= 0) { raise_flag(v->h_flagB_, want); return; }
+    if (n <= 0 || v->sink_.staging == 0 || v->sink_.staging_cap <= 0) { raise_flag(v->h_flagB_, want); return; }
     if (n > (int) v->sink_.staging_cap) n = (int) v->sink_.staging_cap;
     v->copy_used_ = true;
     uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window

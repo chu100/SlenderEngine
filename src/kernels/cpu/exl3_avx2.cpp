@@ -513,6 +513,191 @@ inline void tile_fma_2p5bpw_avx2(const uint8_t* tile_bytes, const float* const* 
     }
 }
 
+// Fast 3.0 bpw (BPW_X2 = 6) vectorized halfword-pair extraction + codebook decode + FMA.
+// Each column c in [0..7] spans exactly 96 bits = 3 uint32 words = 6 big-endian uint16 halfwords,
+// so all 8 columns share the exact same shift s16 in [0..15] for every row_k and col_half!
+inline void load_3bpw_pairs_avx2(const uint8_t* tile_bytes, __m256i P[6]) noexcept {
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes + 0));
+    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes + 32));
+    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_bytes + 64));
+
+    // Gather C[k][c] = u[3*c + k] for c in [0..7] purely in YMM registers (zero scalar crossings).
+    const __m256i c0 = _mm256_blend_epi32(
+        _mm256_blend_epi32(
+            _mm256_permutevar8x32_epi32(v0, _mm256_setr_epi32(0, 3, 6, 0, 0, 0, 0, 0)),
+            _mm256_permutevar8x32_epi32(v1, _mm256_setr_epi32(0, 0, 0, 1, 4, 7, 0, 0)),
+            0x38),
+        _mm256_permutevar8x32_epi32(v2, _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 2, 5)),
+        0xC0);
+    const __m256i c1 = _mm256_blend_epi32(
+        _mm256_blend_epi32(
+            _mm256_permutevar8x32_epi32(v0, _mm256_setr_epi32(1, 4, 7, 0, 0, 0, 0, 0)),
+            _mm256_permutevar8x32_epi32(v1, _mm256_setr_epi32(0, 0, 0, 2, 5, 0, 0, 0)),
+            0x18),
+        _mm256_permutevar8x32_epi32(v2, _mm256_setr_epi32(0, 0, 0, 0, 0, 0, 3, 6)),
+        0xE0);
+    const __m256i c2 = _mm256_blend_epi32(
+        _mm256_blend_epi32(
+            _mm256_permutevar8x32_epi32(v0, _mm256_setr_epi32(2, 5, 0, 0, 0, 0, 0, 0)),
+            _mm256_permutevar8x32_epi32(v1, _mm256_setr_epi32(0, 0, 0, 3, 6, 0, 0, 0)),
+            0x1C),
+        _mm256_permutevar8x32_epi32(v2, _mm256_setr_epi32(0, 0, 0, 0, 0, 1, 4, 7)),
+        0xE0);
+
+    const __m256i rot_idx = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
+    const __m256i cprev = _mm256_permutevar8x32_epi32(c2, rot_idx);
+    P[0] = _mm256_or_si256(_mm256_slli_epi32(cprev, 16), _mm256_srli_epi32(c0, 16));
+    P[1] = c0;
+    P[2] = _mm256_or_si256(_mm256_slli_epi32(c0, 16), _mm256_srli_epi32(c1, 16));
+    P[3] = c1;
+    P[4] = _mm256_or_si256(_mm256_slli_epi32(c1, 16), _mm256_srli_epi32(c2, 16));
+    P[5] = c2;
+}
+
+template <int ROW_K, int COL_OFF>
+inline __m256i extract8_3bpw_ct(const __m256i P[6], __m256i v_ffff) noexcept {
+    constexpr int kIdx = perm_inv_ct(ROW_K, COL_OFF);
+    constexpr int kD = (kIdx >> 1) * 6 + ((kIdx & 1) ? 6 : 3);
+    constexpr int kM = (kD - 1) >> 4;
+    constexpr int kS16 = (-kD) & 15;
+    if constexpr (kS16 == 0) {
+        return _mm256_and_si256(P[kM], v_ffff);
+    } else {
+        return _mm256_and_si256(_mm256_srli_epi32(P[kM], kS16), v_ffff);
+    }
+}
+
+template <uint8_t CB_ID, int NT, int ROW_K>
+inline void tile_row_3bpw_avx2(const __m256i P[6], __m256i v_ffff, const float* const* x_rot, int k_base,
+                               __m256 acc_lo[NT], __m256 acc_hi[NT]) noexcept {
+    const __m256 w_lo = decode8_cb_avx2<CB_ID>(extract8_3bpw_ct<ROW_K, 0>(P, v_ffff));
+    const __m256 w_hi = decode8_cb_avx2<CB_ID>(extract8_3bpw_ct<ROW_K, 8>(P, v_ffff));
+    fma_row_avx2<NT>(w_lo, w_hi, x_rot, k_base + ROW_K, acc_lo, acc_hi);
+}
+
+template <uint8_t CB_ID, int NT>
+inline void tile_fma_3bpw_avx2(const uint8_t* tile_bytes, const float* const* x_rot, int k_base,
+                               float* const* acc, int col_base) noexcept {
+    __m256i P[6];
+    load_3bpw_pairs_avx2(tile_bytes, P);
+    const __m256i v_ffff = _mm256_set1_epi32(0xFFFF);
+
+    __m256 acc_lo[NT];
+    __m256 acc_hi[NT];
+    for (int t = 0; t < NT; ++t) {
+        acc_lo[t] = _mm256_loadu_ps(acc[t] + col_base);
+        acc_hi[t] = _mm256_loadu_ps(acc[t] + col_base + 8);
+    }
+
+    tile_row_3bpw_avx2<CB_ID, NT, 0>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 1>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 8>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 9>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 2>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 3>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 10>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 11>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 4>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 5>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 12>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 13>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 6>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 7>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 14>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3bpw_avx2<CB_ID, NT, 15>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+
+    for (int t = 0; t < NT; ++t) {
+        _mm256_storeu_ps(acc[t] + col_base, acc_lo[t]);
+        _mm256_storeu_ps(acc[t] + col_base + 8, acc_hi[t]);
+    }
+}
+
+// Fast 3.5 bpw (BPW_X2 = 7) vectorized halfword-pair extraction + codebook decode + FMA.
+// Each column c in [0..7] spans exactly 112 bits = 7 big-endian uint16 halfwords, so all 8
+// columns share the exact same shift s16 in [0..15] for every row_k and col_half!
+inline void load_3p5bpw_pairs_avx2(const uint8_t* tile_bytes, __m256i P[7]) noexcept {
+    uint32_t u[28];
+    std::memcpy(u, tile_bytes, sizeof(u));
+    auto hw = [&](int idx) noexcept -> int {
+        const uint32_t w = u[idx >> 1];
+        return static_cast<int>((idx & 1) ? (w & 0xFFFFu) : (w >> 16));
+    };
+    const __m256i H0 = _mm256_setr_epi32(hw(0), hw(7),  hw(14), hw(21), hw(28), hw(35), hw(42), hw(49));
+    const __m256i H1 = _mm256_setr_epi32(hw(1), hw(8),  hw(15), hw(22), hw(29), hw(36), hw(43), hw(50));
+    const __m256i H2 = _mm256_setr_epi32(hw(2), hw(9),  hw(16), hw(23), hw(30), hw(37), hw(44), hw(51));
+    const __m256i H3 = _mm256_setr_epi32(hw(3), hw(10), hw(17), hw(24), hw(31), hw(38), hw(45), hw(52));
+    const __m256i H4 = _mm256_setr_epi32(hw(4), hw(11), hw(18), hw(25), hw(32), hw(39), hw(46), hw(53));
+    const __m256i H5 = _mm256_setr_epi32(hw(5), hw(12), hw(19), hw(26), hw(33), hw(40), hw(47), hw(54));
+    const __m256i H6 = _mm256_setr_epi32(hw(6), hw(13), hw(20), hw(27), hw(34), hw(41), hw(48), hw(55));
+    const __m256i rot_idx = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
+    const __m256i Hprev = _mm256_permutevar8x32_epi32(H6, rot_idx);
+    P[0] = _mm256_or_si256(_mm256_slli_epi32(Hprev, 16), H0);
+    P[1] = _mm256_or_si256(_mm256_slli_epi32(H0, 16), H1);
+    P[2] = _mm256_or_si256(_mm256_slli_epi32(H1, 16), H2);
+    P[3] = _mm256_or_si256(_mm256_slli_epi32(H2, 16), H3);
+    P[4] = _mm256_or_si256(_mm256_slli_epi32(H3, 16), H4);
+    P[5] = _mm256_or_si256(_mm256_slli_epi32(H4, 16), H5);
+    P[6] = _mm256_or_si256(_mm256_slli_epi32(H5, 16), H6);
+}
+
+template <int ROW_K, int COL_OFF>
+inline __m256i extract8_3p5bpw_ct(const __m256i P[7], __m256i v_ffff) noexcept {
+    constexpr int kIdx = perm_inv_ct(ROW_K, COL_OFF);
+    constexpr int kD = (kIdx >> 1) * 7 + ((kIdx & 1) ? 7 : 3);
+    constexpr int kM = (kD - 1) >> 4;
+    constexpr int kS16 = (-kD) & 15;
+    if constexpr (kS16 == 0) {
+        return _mm256_and_si256(P[kM], v_ffff);
+    } else {
+        return _mm256_and_si256(_mm256_srli_epi32(P[kM], kS16), v_ffff);
+    }
+}
+
+template <uint8_t CB_ID, int NT, int ROW_K>
+inline void tile_row_3p5bpw_avx2(const __m256i P[7], __m256i v_ffff, const float* const* x_rot, int k_base,
+                                 __m256 acc_lo[NT], __m256 acc_hi[NT]) noexcept {
+    const __m256 w_lo = decode8_cb_avx2<CB_ID>(extract8_3p5bpw_ct<ROW_K, 0>(P, v_ffff));
+    const __m256 w_hi = decode8_cb_avx2<CB_ID>(extract8_3p5bpw_ct<ROW_K, 8>(P, v_ffff));
+    fma_row_avx2<NT>(w_lo, w_hi, x_rot, k_base + ROW_K, acc_lo, acc_hi);
+}
+
+template <uint8_t CB_ID, int NT>
+inline void tile_fma_3p5bpw_avx2(const uint8_t* tile_bytes, const float* const* x_rot, int k_base,
+                                 float* const* acc, int col_base) noexcept {
+    __m256i P[7];
+    load_3p5bpw_pairs_avx2(tile_bytes, P);
+    const __m256i v_ffff = _mm256_set1_epi32(0xFFFF);
+
+    __m256 acc_lo[NT];
+    __m256 acc_hi[NT];
+    for (int t = 0; t < NT; ++t) {
+        acc_lo[t] = _mm256_loadu_ps(acc[t] + col_base);
+        acc_hi[t] = _mm256_loadu_ps(acc[t] + col_base + 8);
+    }
+
+    tile_row_3p5bpw_avx2<CB_ID, NT, 0>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 1>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 8>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 9>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 2>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 3>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 10>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 11>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 4>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 5>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 12>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 13>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 6>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 7>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 14>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+    tile_row_3p5bpw_avx2<CB_ID, NT, 15>(P, v_ffff, x_rot, k_base, acc_lo, acc_hi);
+
+    for (int t = 0; t < NT; ++t) {
+        _mm256_storeu_ps(acc[t] + col_base, acc_lo[t]);
+        _mm256_storeu_ps(acc[t] + col_base + 8, acc_hi[t]);
+    }
+}
+
 // Compile-time unrolled row helper for general BPW_X2.
 template <int BPW_X2, uint8_t CB_ID, int NT, int ROW_K>
 inline void tile_row_general_avx2(const uint32_t* u, const float* const* x_rot, int k_base,
@@ -597,6 +782,38 @@ inline void decode_tile_f32_avx2(const uint8_t* tile_bytes, float W_f32[16][16])
             _mm256_store_ps(&W_f32[r0 + 9][0], decode8_cb_avx2<CB_ID>(_mm256_srli_epi32(cur, 16)));
             _mm256_store_ps(&W_f32[r0 + 9][8], decode8_cb_avx2<CB_ID>(_mm256_and_si256(cur, v_ffff)));
         }
+    } else if constexpr (BPW_X2 == 7) {
+        __m256i P[7];
+        load_3p5bpw_pairs_avx2(tile_bytes, P);
+        const __m256i v_ffff = _mm256_set1_epi32(0xFFFF);
+        auto store_row = [&]<int ROW_K>() {
+            _mm256_store_ps(&W_f32[ROW_K][0], decode8_cb_avx2<CB_ID>(extract8_3p5bpw_ct<ROW_K, 0>(P, v_ffff)));
+            _mm256_store_ps(&W_f32[ROW_K][8], decode8_cb_avx2<CB_ID>(extract8_3p5bpw_ct<ROW_K, 8>(P, v_ffff)));
+        };
+        store_row.template operator()<0>();  store_row.template operator()<1>();
+        store_row.template operator()<2>();  store_row.template operator()<3>();
+        store_row.template operator()<4>();  store_row.template operator()<5>();
+        store_row.template operator()<6>();  store_row.template operator()<7>();
+        store_row.template operator()<8>();  store_row.template operator()<9>();
+        store_row.template operator()<10>(); store_row.template operator()<11>();
+        store_row.template operator()<12>(); store_row.template operator()<13>();
+        store_row.template operator()<14>(); store_row.template operator()<15>();
+    } else if constexpr (BPW_X2 == 6) {
+        __m256i P[6];
+        load_3bpw_pairs_avx2(tile_bytes, P);
+        const __m256i v_ffff = _mm256_set1_epi32(0xFFFF);
+        auto store_row = [&]<int ROW_K>() {
+            _mm256_store_ps(&W_f32[ROW_K][0], decode8_cb_avx2<CB_ID>(extract8_3bpw_ct<ROW_K, 0>(P, v_ffff)));
+            _mm256_store_ps(&W_f32[ROW_K][8], decode8_cb_avx2<CB_ID>(extract8_3bpw_ct<ROW_K, 8>(P, v_ffff)));
+        };
+        store_row.template operator()<0>();  store_row.template operator()<1>();
+        store_row.template operator()<2>();  store_row.template operator()<3>();
+        store_row.template operator()<4>();  store_row.template operator()<5>();
+        store_row.template operator()<6>();  store_row.template operator()<7>();
+        store_row.template operator()<8>();  store_row.template operator()<9>();
+        store_row.template operator()<10>(); store_row.template operator()<11>();
+        store_row.template operator()<12>(); store_row.template operator()<13>();
+        store_row.template operator()<14>(); store_row.template operator()<15>();
     } else if constexpr (BPW_X2 == 5) {
         __m256i P[5];
         load_2p5bpw_pairs_avx2(tile_bytes, P);
@@ -677,6 +894,14 @@ void matvec_inner_avx2_nt58(const float* const* x_rot, int nt, const uint16_t* t
             const uint8_t* tile_bytes = base + (row_tile_off + static_cast<size_t>(nti)) * kTileBytes;
             if (nti + 4 < nt_tile_end) {
                 _mm_prefetch(reinterpret_cast<const char*>(tile_bytes + 4 * kTileBytes), _MM_HINT_T0);
+            } else if (kt + 1 < kt_count) {
+                const int pf_nti = nt_tile_start + (nti + 4 - nt_tile_end);
+                if (pf_nti < nt_tile_end) {
+                    const size_t next_row_off = static_cast<size_t>(kt + 1) * static_cast<size_t>(nt_total);
+                    _mm_prefetch(reinterpret_cast<const char*>(
+                                     base + (next_row_off + static_cast<size_t>(pf_nti)) * kTileBytes),
+                                 _MM_HINT_T0);
+                }
             }
             const int col_base = (nti - nt_tile_start) << 4;
             decode_tile_f32_avx2<BPW_X2, CB_ID>(tile_bytes, W_f32);
@@ -714,10 +939,22 @@ void matvec_inner_avx2_nt(const float* const* x_rot, const uint16_t* trellis, in
             const uint8_t* tile_bytes = base + (row_tile_off + static_cast<size_t>(nti)) * kTileBytes;
             if (nti + 4 < nt_tile_end) {
                 _mm_prefetch(reinterpret_cast<const char*>(tile_bytes + 4 * kTileBytes), _MM_HINT_T0);
+            } else if (kt + 1 < kt_count) {
+                const int pf_nti = nt_tile_start + (nti + 4 - nt_tile_end);
+                if (pf_nti < nt_tile_end) {
+                    const size_t next_row_off = static_cast<size_t>(kt + 1) * static_cast<size_t>(nt_total);
+                    _mm_prefetch(reinterpret_cast<const char*>(
+                                     base + (next_row_off + static_cast<size_t>(pf_nti)) * kTileBytes),
+                                 _MM_HINT_T0);
+                }
             }
             const int col_base = (nti - nt_tile_start) << 4;
             if constexpr (BPW_X2 == 8) {
                 tile_fma_4bpw_avx2<CB_ID, NT>(tile_bytes, x_rot, k_base, acc, col_base);
+            } else if constexpr (BPW_X2 == 7) {
+                tile_fma_3p5bpw_avx2<CB_ID, NT>(tile_bytes, x_rot, k_base, acc, col_base);
+            } else if constexpr (BPW_X2 == 6) {
+                tile_fma_3bpw_avx2<CB_ID, NT>(tile_bytes, x_rot, k_base, acc, col_base);
             } else if constexpr (BPW_X2 == 5) {
                 tile_fma_2p5bpw_avx2<CB_ID, NT>(tile_bytes, x_rot, k_base, acc, col_base);
             } else {

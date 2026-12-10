@@ -984,7 +984,11 @@ struct Options {
     bool no_fast_select = false;       ///< plan v0.3 P7 A/B: FP64 row scores + bit-serial cell top-k
     /// Plan v0.3 P4: `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session
     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
+#if !defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    int vram_reserve_mib = 320;
+#else
     int vram_reserve_mib = 700;
+#endif
     bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line (#496: no smaller automatic reserve)
     /// #533 (opt-in): the expert cache in physical segments (CUDA virtual memory management), so the serve loop's
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
@@ -2026,7 +2030,7 @@ constexpr int64_t kVramSafeMib =
 #ifdef _WIN32
     1024;   // WDDM pages instead of failing (docs/DETAILS.md, the sysmem fallback): the line #2065 fell below
 #else
-    512;
+    256;
 #endif
 
 #if defined(_WIN32)
@@ -5591,24 +5595,34 @@ int main(int argc, char** argv) {
             o.spec_auto = true;
         }
     }
+    if (o.spec_given && o.spec >= 0 && o.spec <= 1) {
+        if (o.spec == 0 && (early_native_pack || o.serve)) o.spec = 1;
+        o.suffix_draft = 0;
+        o.lookup_chain = 0;
+        o.lookup_chain_given = true;
+        o.lookup_max_t = 0;
+    }
     // Single-turn CLI never replays multi-turn KV history: disable DFlash2 host ring log unless explicitly set
     // (avoids 2 dead D2H cudaMemcpyAsync copies per draft round; kept ON in --serve for multi-turn KV replay).
     if (!o.serve && o.draft == "dflash2" && slender::env_get("DF2_RING_LOG") == nullptr) {
         set_env_if_unset("STRATA_DF2_RING_LOG", "0");
     }
     // FP16 idx_pooled: halves QSA pooled indexer VRAM (320 -> 160 MiB at 262K) and halves decode QSA indexer bandwidth.
-    // Default ON when total VRAM <= 6 GiB, or (total VRAM <= 12.5 GiB || low_vram_profile) at max_context >= 131072;
-    // STRATA_IDX_FP16=0 opts out. Host-offload RoPE cos/sin tables (UVA pinned float32, 0-ULP identical, L2-cached,
-    // saves 64 MiB VRAM at 262K) under the same <= 6 GiB / long-context <= 12.5 GiB gate; STRATA_ROPE_ON_HOST=0 opts out.
+    // Default ON when total VRAM <= 6 GiB, <= 8.5 GiB at max_context >= 32768, or (total VRAM <= 12.5 GiB || low_vram_profile)
+    // at max_context >= 131072; STRATA_IDX_FP16=0 opts out. Host-offload RoPE cos/sin tables (UVA pinned float32, 0-ULP identical,
+    // L2-cached, saves 64 MiB VRAM at 262K) under the <= 6 GiB / long-context <= 12.5 GiB gate; STRATA_ROPE_ON_HOST=0 opts out.
     {
         const char* idx_env = slender::env_get("IDX_FP16");
         constexpr uint64_t kLongCtxMaxVram = (uint64_t) (12.5 * 1073741824.0);
+        constexpr uint64_t k8GbClassMaxVram = (uint64_t) (8.5 * 1073741824.0);
         const bool long_ctx_tight = o.max_context >= 131072 &&
                                     (low_vram_profile ||
                                      (init_vram_total > 0 && init_vram_total <= kLongCtxMaxVram));
+        const bool mid_ctx_8gb = o.max_context >= 32768 &&
+                                 init_vram_total > 0 && init_vram_total <= k8GbClassMaxVram;
         const bool idx_fp16 = (idx_env != nullptr && idx_env[0] != '\0')
                                   ? (std::atoi(idx_env) != 0)
-                                  : ((init_vram_total > 0 && init_vram_total <= (6ull << 30)) || long_ctx_tight);
+                                  : ((init_vram_total > 0 && init_vram_total <= (6ull << 30)) || long_ctx_tight || mid_ctx_8gb);
         strata::core::qsa_set_idx_fp16(idx_fp16);
         const char* rope_env = slender::env_get("ROPE_ON_HOST");
 #if defined(STRATA_USE_HIP)
@@ -6054,15 +6068,15 @@ int main(int argc, char** argv) {
     if (o.resident_cpu_experts && !o.mmap_experts && o.shared_expert_arena.empty()) {
         o.mmap_experts = true;
     }
-    if (o.resident_cpu_experts && o.spec < 2 && !o.native_preset.empty()) {
+    if (o.resident_cpu_experts && !o.spec_given && o.spec < 2 && !o.native_preset.empty()) {
         o.spec = 2;
     }
     if (o.resident_cpu_experts && !o.expert_cache_given && o.expert_cache == 0 && !o.cpu_oracle_q8_0 && !o.no_pool) {
         o.expert_cache = -1;
     }
-    const bool auto_profile_elig = o.expert_cache != 0 && o.spec >= 2 && !o.cpu_oracle_q8_0 && !o.no_pool;
+    const bool auto_profile_elig = o.expert_cache != 0 && o.spec >= 1 && !o.cpu_oracle_q8_0 && !o.no_pool;
     if (o.resident_cpu_experts && (!o.mmap_experts || (o.expert_profile.empty() && !auto_profile_elig))) {
-        std::fprintf(stderr, "slenderengine: --resident-cpu-experts requires --mmap-experts and either a static --expert-profile or an auto-synthesized profile (--expert-cache != 0, --spec >= 2)\n");
+        std::fprintf(stderr, "slenderengine: --resident-cpu-experts requires --mmap-experts and either a static --expert-profile or an auto-synthesized profile (--expert-cache != 0, --spec >= 1)\n");
         return 2;
     }
     // A layer split keeps the resident RAM mode: every stage's GPU cache is left out of the RAM copy, and an adaptive
@@ -6191,7 +6205,7 @@ int main(int argc, char** argv) {
             have_tokens = true;
         }
         if (!o.native_preset.empty()) {
-            if (o.spec < 2) o.spec = o.mtp.empty() ? 2 : 4;
+            if (!o.spec_given && o.spec < 2) o.spec = o.mtp.empty() ? 2 : 4;
             if (o.prefill_chunk <= 0 && !o.prefill_auto) {
                 o.prefill_auto = true;
                 o.prefill_chunk = o.prefill_auto_max;
@@ -6298,8 +6312,8 @@ int main(int argc, char** argv) {
     // (--lookup-max-t: a prompt-lookup window may be longer, up to kVerifyLongT; the MTP drafts stay at mtp_max_t)
     const int spec_cap = o.lookup_max_t > 0 && o.suffix_draft > 0 ? (int) strata::kernels::kVerifyLongT
                                                                   : (int) strata::kernels::kVerifyNarrowT;
-    if (o.spec > spec_cap) {
-        std::fprintf(stderr, "slenderengine: --spec %d: a speculative window holds 2..%d tokens\n", o.spec, spec_cap);
+    if (o.spec < 0 || o.spec > spec_cap) {
+        std::fprintf(stderr, "slenderengine: --spec %d: a verify window holds 1..%d tokens (0 disables drafting)\n", o.spec, spec_cap);
         return 1;
     }
     // dflash2-kern: right after the start the resident experts are the profile's, not this text's; a speculative round carries
@@ -7243,6 +7257,13 @@ int main(int argc, char** argv) {
                 o.expert_cache = -1;
                 o.expert_cache_auto_picked = true;
             }
+            if (o.spec_given && o.spec == 0) {
+                o.spec = 1;
+                o.suffix_draft = 0;
+                o.lookup_chain = 0;
+                o.lookup_chain_given = true;
+                o.lookup_max_t = 0;
+            }
             if (!o.spec_given && o.spec < 2) {
                 o.spec = 2;
                 o.spec_auto = true;
@@ -7254,9 +7275,9 @@ int main(int argc, char** argv) {
                 o.prefill_chunk = 8192;
             }
         }
-        if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
+        if (o.native_preset.empty() || o.spec < 1 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
-            std::fprintf(stderr, "slenderengine: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
+            std::fprintf(stderr, "slenderengine: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 1, or 0 for plain T=1) "
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
@@ -7278,7 +7299,7 @@ int main(int argc, char** argv) {
     // Item D3 / Queue 12 M3: auto-discover a shipped calibrated expert profile when --expert-profile was not explicitly passed.
     // Checks model-specific profile (expert-profile-qwen4-40x256.bin for 40x256) and generic data/expert-profile.bin
     // (validated against g.n_layers x g.n_expert so mismatched profiles are never loaded).
-    if (o.expert_profile.empty() && (o.expert_cache != 0 || o.spec >= 2 || multi_gpu) && !o.cpu_oracle_q8_0 && !o.no_pool) {
+    if (o.expert_profile.empty() && (o.expert_cache != 0 || o.spec >= 1 || multi_gpu) && !o.cpu_oracle_q8_0 && !o.no_pool) {
         const char* no_auto = std::getenv("STRATA_NO_AUTO_PROFILE");
         if (no_auto == nullptr || no_auto[0] == '\0' || no_auto[0] == '0') {
             std::vector<const char*> names;
@@ -7932,7 +7953,9 @@ int main(int argc, char** argv) {
                 for (int64_t l = 0; l < elay.n_layers; ++l)
                     experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
             }
-            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+            const uint64_t est_vram_exp = (init_vram_total > (5ull << 30)) ? (init_vram_total - (5ull << 30)) : 0;
+            const uint64_t experts_ram_eff = experts_ram > est_vram_exp ? (experts_ram - est_vram_exp) : 0;
+            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram_eff, 8ull << 30)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
                 pio.lock = true;
@@ -7943,7 +7966,7 @@ int main(int argc, char** argv) {
                     ple_lock_by_policy = ple_table.locked();
                     std::fprintf(stderr, "slenderengine: --ple-io ram chosen automatically (table %.1f GiB, "
                                          "experts %.1f GiB, %.1f GiB RAM available; --ple-io direct forces SSD reads)\n",
-                                 (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
+                                 (double) need / (1ull << 30), (double) experts_ram_eff / (1ull << 30),
                                  (double) *available / (1ull << 30));
                 } else {
                     // Back to what was asked for; a table that cannot be mapped must not stop the engine.
@@ -8541,7 +8564,7 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "slenderengine: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
-    } else if (o.expert_cache != 0 && (o.spec >= 2 || peer_enabled || remote_caches) && !o.cpu_oracle_q8_0 && !o.no_pool) {
+    } else if (o.expert_cache != 0 && (o.spec >= 1 || peer_enabled || remote_caches) && !o.cpu_oracle_q8_0 && !o.no_pool) {
         profile.reserve((size_t) g.n_layers * (size_t) g.n_expert);
         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e)
             for (int32_t l = 0; l < (int32_t) g.n_layers; ++l)
@@ -14055,9 +14078,27 @@ int main(int argc, char** argv) {
     }();
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;
-        if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {
+        if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0 &&
+            (o.serve || o.tokens.size() > 1)) {
             int64_t chunk = o.prefill_chunk;
-            const int64_t k = plan_lend(chunk);
+            const int64_t cli_cap =
+                !o.serve ? (((std::max<int64_t>(256, (int64_t) o.tokens.size()) + 255) / 256) * 256) : 0;
+            if (!o.serve) chunk = std::min<int64_t>(chunk, cli_cap);
+            int64_t k = plan_lend(chunk);
+            if (!o.serve && k > 0 && chunk > cli_cap) {
+                chunk = cli_cap;
+                k = lend_slots(chunk);
+                if (k + g_lend_keep > xcache.slots()) k = 0;
+            }
+            if (k > 0 && xcache.slots() >= g.n_layers * g.n_expert) {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                    const uint64_t need_pf = strata::prefill::Prefill::bytes_needed(g, ss, chunk);
+                    if ((uint64_t) fb >= need_pf + (512ull << 20)) k = 0;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
             if (k > 0) lend_from = xcache.slots() - k;
         }
         // a layer split: the experts every later stage's cache holds are left out of the RAM copy, as CUDA0's are
@@ -15153,7 +15194,7 @@ int main(int argc, char** argv) {
     };
 
     if (o.serve) {
-        if (o.spec < 2 || o.prefill_chunk <= 0 ||
+        if (o.spec < 1 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
             std::fprintf(stderr, "slenderengine serve: needs --spec T and --prefill CHUNK (and a fillable "
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");

@@ -123,6 +123,7 @@ constexpr int kExl3PrefillMaxBatch = 256;
 struct Exl3PrefillBatch {
     int e0 = 0;
     int e1 = 0;
+    bool keep_unrotated_h = false;   ///< Keep unrotated h_f16 (required when MoE-Down LoRA reads h_f16)
     const uint8_t* blob[kExl3PrefillMaxBatch] = {};
 };
 static_assert(sizeof(Exl3PrefillBatch) <= 3800, "Exl3PrefillBatch must fit inside CUDA kernel params");
