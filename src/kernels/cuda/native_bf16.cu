@@ -672,6 +672,7 @@ void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64
             else launch_pdl(bf16_f32_mmvf_rows_kernel<B, 8, RPB8, false, true, true>, dim3(nb8 + 1), dim3(B), 0, st, x, ldx, w, y, ldy, n_in, n_out, n_tok, fast, w_aux, y_aux, ldy_aux);
         } else if constexpr (B == 256) {
             switch (n_tok) {
+                case 1: launch_pdl(bf16_f32_mmvf_rows_kernel<B, 1, RPB4, true, false, true>, dim3(nb4 + 1), dim3(B), 0, st, x, ldx, w, y, ldy, n_in, n_out, n_tok, fast, w_aux, y_aux, ldy_aux); break;
                 case 2: launch_pdl(bf16_f32_mmvf_rows_kernel<B, 2, RPB4, true, false, true>, dim3(nb4 + 1), dim3(B), 0, st, x, ldx, w, y, ldy, n_in, n_out, n_tok, fast, w_aux, y_aux, ldy_aux); break;
                 case 3: launch_pdl(bf16_f32_mmvf_rows_kernel<B, 3, RPB4, true, false, true>, dim3(nb4 + 1), dim3(B), 0, st, x, ldx, w, y, ldy, n_in, n_out, n_tok, fast, w_aux, y_aux, ldy_aux); break;
                 case 4: launch_pdl(bf16_f32_mmvf_rows_kernel<B, 4, RPB4, true, false, true>, dim3(nb4 + 1), dim3(B), 0, st, x, ldx, w, y, ldy, n_in, n_out, n_tok, fast, w_aux, y_aux, ldy_aux); break;
@@ -709,6 +710,7 @@ void launch_multi_aux_cta(const float* x, int64_t ldx, const uint16_t* w, float*
     const int fast = mmvf_fast();
     if constexpr (B == 256) {
         switch (n_tok) {
+            case 1: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<B, 1, true>, grid, dim3(B), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, n_in, n_out, n_tok, fast); break;
             case 2: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<B, 2, true>, grid, dim3(B), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, n_in, n_out, n_tok, fast); break;
             case 3: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<B, 3, true>, grid, dim3(B), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, n_in, n_out, n_tok, fast); break;
             case 4: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<B, 4, true>, grid, dim3(B), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, n_in, n_out, n_tok, fast); break;
@@ -726,7 +728,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
     // Works both with mmvf_rows_enabled() (rows kernel + aux CTA) and without (multi_aux_cta_kernel, n_out+1 CTAs).
-    if (n_out < 64 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
+    if (n_out < 64 || n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)

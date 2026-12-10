@@ -1,14 +1,13 @@
-// src/kernels/hip/hc_q8_hip.hip - Native AMD RDNA wave32 Q8_0 Hyper-Connections read.
+// src/kernels/hip/hc_q8_hip.hip - Native AMD RDNA wave32 2-kernel Q8_0 Hyper-Connections read.
 //
-// Zero-extra-VRAM, coalesced wave32 Q8_0 hyper-connections read:
-//   1. hip_hc_q8_norm_quant_kernel (8 blocks): computes stream sum-of-squares ssg + dynamically quantizes
-//      xn = R' * w_norm ONCE per 32-element block into existing xn_scratch (eliminates 17x redundant work).
-//   2. hip_hc_q8_down_kernel (17 x 8 blocks): reads pre-quantized xq/xd from L2, software-pipelined 2-row
-//      coalesced Q8_0 register bursts + native sdot4/sudot4 + 1-cycle DPP reductions.
-//   3. hip_hc_q8_mid_kernel (T blocks): stream rsqrt + SiLU(lo) + inject_out + pre-quantizes lo ONCE
-//      into scratch (eliminates 64x redundant lo quantization in up).
-//   4. hip_hc_q8_up_kernel (N/32 blocks): software-pipelined whole-row coalesced Q8_0 bursts + sdot4/sudot4
-//      + exact FP32 residual update R_out + zero-atomic in-register fused block_q8_1 output tail.
+// Zero-extra-VRAM, coalesced wave32 2-kernel Q8_0 hyper-connections read (4->2 fusion):
+//   1. hip_hc_q8_down_kernel ((kRG + 1) x 8 blocks = 136 or 168 blocks): computes stream sum-of-squares ssg
+//      (on rg == 0) + dynamically quantizes xn = R' * w_norm directly into LDS xq/xd from L2/IC-resident R +
+//      software-pipelined 2-row coalesced Q8_0 register bursts + native sdot4/sudot4 + 1-cycle DPP reductions.
+//   2. hip_hc_q8_up_kernel (N/32 blocks = 64 or 80 blocks): fuses stream rsqrt + part reduction + SiLU(lo) +
+//      inject_out + in-wave32 DPP lo quantization directly into LDS (eliminates the single-block mid stall!),
+//      then runs software-pipelined whole-row coalesced Q8_0 bursts + sdot4/sudot4 + exact FP32 residual update
+//      R_out + zero-atomic in-register fused block_q8_1 output tail.
 
 #include "strata/kernels/hip_hc_q8.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -169,96 +168,17 @@ __device__ __forceinline__ void unpack_q8_4blocks_reg(Q8Raw4 r, int n_blks, int 
 }
 
 // =================================================================================================
-// Kernel 1: hip_hc_q8_norm_quant_kernel (8 blocks = 4 streams x 2 halves)
-// Runs ONCE to compute stream sum-of-squares ssg and pre-quantize xn into scratch (xq + xd).
-// =================================================================================================
-template <int N, int T>
-__global__ void __launch_bounds__(kThreads)
-hip_hc_q8_norm_quant_kernel(HipGrMulti m, int32_t* __restrict__ g_xq, float* __restrict__ g_xd,
-                            float* __restrict__ ssg) {
-    constexpr int kKC = N / 2;
-    constexpr int kNB = kKC / 32;  // 32 (N=2048) or 40 (N=2560)
-    constexpr int kTotalNB = (N * kHC) / 32;
-
-    __shared__ float ss_red[kWarps][T];
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int kc = static_cast<int>(blockIdx.x);
-    const int c = kc >> 1;
-    const int half = kc & 1;
-    const int d_base = half * kKC;
-    const int b_base = kc * kNB;
-
-    float ss_acc[T];
-#pragma unroll
-    for (int k = 0; k < T; ++k) ss_acc[k] = 0.0f;
-
-    float gw[T];
-#pragma unroll
-    for (int k = 0; k < T; ++k) {
-        gw[k] = m.a[k].apply ? (2.0f * sigmoidf_hip(m.a[k].inj_prev[c] * (1.0f / static_cast<float>(kHC)))) : 0.0f;
-    }
-
-    for (int b = warp; b < kNB; b += kWarps) {
-        const int off_in_stream = d_base + b * 32 + lane;
-        const int idx = c * N + off_in_stream;
-        const float wn = __ldg(m.a[0].w_norm + idx);
-        const int gb = b_base + b;
-#pragma unroll
-        for (int k = 0; k < T; ++k) {
-            float rv = __ldg(m.a[k].R + idx);
-            if (m.a[k].apply) {
-                rv = fmaf(__ldg(m.a[k].bo_prev + off_in_stream), gw[k], rv);
-            }
-            ss_acc[k] = fmaf(rv, rv, ss_acc[k]);
-            const float xv = rv * wn;
-            const float amax = wave32_max(fabsf(xv));
-            const float d = amax * (1.0f / 127.0f);
-            const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
-            const int8_t qv = clamp_i8(static_cast<int>(rintf(xv * inv_d)));
-            const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(qv));
-            const uint32_t b1 = static_cast<uint32_t>(dpp_xor_i32<1>(static_cast<int>(b0)));
-            const uint32_t p16 = b0 | (b1 << 8);
-            const uint32_t p16_hi = static_cast<uint32_t>(dpp_xor_i32<2>(static_cast<int>(p16)));
-            if ((lane & 3) == 0) {
-                g_xq[(static_cast<size_t>(k) * kTotalNB + gb) * 8u + (lane >> 2)] =
-                    static_cast<int32_t>(p16 | (p16_hi << 16));
-            }
-            if (lane == 0) {
-                g_xd[static_cast<size_t>(k) * kTotalNB + gb] = d;
-            }
-        }
-    }
-
-#pragma unroll
-    for (int k = 0; k < T; ++k) {
-        const float ws = wave32_sum(ss_acc[k]);
-        if (lane == 0) ss_red[warp][k] = ws;
-    }
-    __syncthreads();
-
-    if (warp == 0 && lane < T) {
-        float tot = 0.0f;
-#pragma unroll
-        for (int w = 0; w < kWarps; ++w) tot += ss_red[w][lane];
-        ssg[lane * 8 + kc] = tot;
-    }
-}
-
-// =================================================================================================
-// Kernel 2: hip_hc_q8_down_kernel (17 x 8 blocks)
-// Loads pre-quantized xq/xd from L2 into LDS (0 norm/quant work!) + pipelined 2-row Q8_0 bursts.
+// Kernel 1: hip_hc_q8_down_kernel ((kRG + 1) x 8 blocks = 136 or 168 blocks)
+// Fuses norm + ssg (on rg == 0) + in-LDS Q8 quantization of xn = R' * w_norm with pipelined 2-row
+// Q8_0 down projection (eliminates the 8-block norm_quant launch and g_xq/g_xd global scratch round-trip).
 // =================================================================================================
 template <int N, int LR, int T>
 __global__ void __launch_bounds__(kThreads, 2)
-hip_hc_q8_down_kernel(HipGrMulti m, const int32_t* __restrict__ g_xq, const float* __restrict__ g_xd,
-                      float* __restrict__ part) {
+hip_hc_q8_down_kernel(HipGrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     constexpr int D = N * kHC;
     constexpr int PR = LR + kHC;
     constexpr int kKC = N / 2;
-    constexpr int kNB = kKC / 32;
+    constexpr int kNB = kKC / 32;  // 32 (N=2048) or 40 (N=2560)
     constexpr int kTotalNB = D / 32;
     constexpr int kRPW = 2;
     constexpr int kRG = LR / (kWarps * kRPW);
@@ -267,6 +187,7 @@ hip_hc_q8_down_kernel(HipGrMulti m, const int32_t* __restrict__ g_xq, const floa
 
     __shared__ int32_t xq[T][kNB][8];
     __shared__ float xd[T][kNB];
+    __shared__ float ss_red[kWarps][T];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -277,31 +198,71 @@ hip_hc_q8_down_kernel(HipGrMulti m, const int32_t* __restrict__ g_xq, const floa
     const int half = kc & 1;
     const int d_base = half * kKC;
     const int col0 = c * N + d_base;
-    const int b_base = kc * kNB;
     const bool is_inj = (rg == kRG);
+    const bool has_q8_inj = (m.a[0].q8_inject != nullptr);
+    const bool has_bf16_inj = (!has_q8_inj && m.a[0].w_inject != nullptr);
+    if (is_inj && !has_q8_inj && !has_bf16_inj) return;
 
-    // Fast coalesced copy of pre-quantized xq/xd from L2 into LDS (zero math!).
-    const int n_xq_words = T * kNB * 8;
-    for (int i = tid; i < n_xq_words; i += kThreads) {
-        const int k = i / (kNB * 8);
-        const int rem = i - k * (kNB * 8);
-        const int b = rem >> 3;
-        const int s = rem & 7;
-        xq[k][b][s] = __ldg(g_xq + (static_cast<size_t>(k) * kTotalNB + b_base + b) * 8u + s);
+    // Fused norm + quantization directly into LDS (0-ULP identical to former norm_quant kernel).
+    if (!is_inj || has_q8_inj) {
+        float ss_acc[T];
+        float gw[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            ss_acc[k] = 0.0f;
+            gw[k] = m.a[k].apply ? (2.0f * sigmoidf_hip(m.a[k].inj_prev[c] * (1.0f / static_cast<float>(kHC)))) : 0.0f;
+        }
+
+        for (int b = warp; b < kNB; b += kWarps) {
+            const int off_in_stream = d_base + b * 32 + lane;
+            const int idx = c * N + off_in_stream;
+            const float wn = __ldg(m.a[0].w_norm + idx);
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                float rv = __ldg(m.a[k].R + idx);
+                if (m.a[k].apply) {
+                    rv = fmaf(__ldg(m.a[k].bo_prev + off_in_stream), gw[k], rv);
+                }
+                if (rg == 0) {
+                    ss_acc[k] = fmaf(rv, rv, ss_acc[k]);
+                }
+                const float xv = rv * wn;
+                const float amax = wave32_max(fabsf(xv));
+                const float d = amax * (1.0f / 127.0f);
+                const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                const int8_t qv = clamp_i8(static_cast<int>(rintf(xv * inv_d)));
+                const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(qv));
+                const uint32_t b1 = static_cast<uint32_t>(dpp_xor_i32<1>(static_cast<int>(b0)));
+                const uint32_t p16 = b0 | (b1 << 8);
+                const uint32_t p16_hi = static_cast<uint32_t>(dpp_xor_i32<2>(static_cast<int>(p16)));
+                if ((lane & 3) == 0) {
+                    xq[k][b][lane >> 2] = static_cast<int32_t>(p16 | (p16_hi << 16));
+                }
+                if (lane == 0) {
+                    xd[k][b] = d;
+                }
+            }
+        }
+
+        if (rg == 0) {
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float ws = wave32_sum(ss_acc[k]);
+                if (lane == 0) ss_red[warp][k] = ws;
+            }
+        }
+        __syncthreads();
+
+        if (rg == 0 && warp == 0 && lane < T) {
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) tot += ss_red[w][lane];
+            ssg[lane * 8 + kc] = tot;
+        }
     }
-    const int n_xd = T * kNB;
-    for (int i = tid; i < n_xd; i += kThreads) {
-        const int k = i / kNB;
-        const int b = i - k * kNB;
-        xd[k][b] = __ldg(g_xd + static_cast<size_t>(k) * kTotalNB + b_base + b);
-    }
-    __syncthreads();
 
     if (is_inj) {
         if (warp >= kHC) return;
-        const bool has_q8_inj = (m.a[0].q8_inject != nullptr);
-        const bool has_bf16_inj = (!has_q8_inj && m.a[0].w_inject != nullptr);
-        if (!has_q8_inj && !has_bf16_inj) return;
 
         float acc[T];
 #pragma unroll
@@ -408,86 +369,21 @@ hip_hc_q8_down_kernel(HipGrMulti m, const int32_t* __restrict__ g_xq, const floa
 }
 
 // =================================================================================================
-// Kernel 3: hip_hc_q8_mid_kernel (T blocks)
-// Reduces 8 K-chunks -> rs, lo, inject_out AND pre-quantizes lo ONCE into g_loq/g_lod!
-// =================================================================================================
-template <int N, int LR, int T>
-__global__ void __launch_bounds__(kThreads)
-hip_hc_q8_mid_kernel(HipGrMulti m, const float* __restrict__ part, const float* __restrict__ ssg,
-                     int32_t* __restrict__ g_loq, float* __restrict__ g_lod) {
-    constexpr int PR = LR + kHC;
-    constexpr int kNB = LR / 32;  // 8 (LR=256) or 10 (LR=320)
-    __shared__ float s_rs[kHC];
-    __shared__ float s_lo[LR];
-
-    const int k = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const FusedGrArgs& a = m.a[k];
-
-    if (tid < kHC) {
-        const float ss = ssg[k * 8 + 2 * tid] + ssg[k * 8 + 2 * tid + 1];
-        const float rs = rsqrtf(ss * (1.0f / static_cast<float>(N)) + a.eps);
-        s_rs[tid] = rs;
-        a.rs[tid] = rs;
-    }
-    __syncthreads();
-
-    const bool want_inj = (a.inject_out != nullptr && (a.q8_inject != nullptr || a.w_inject != nullptr));
-    const int total = want_inj ? PR : LR;
-    for (int row = tid; row < total; row += kThreads) {
-        float sum = 0.0f;
-#pragma unroll
-        for (int c = 0; c < kHC; ++c) {
-            const float csum = part[(k * 8 + 2 * c) * PR + row] + part[(k * 8 + 2 * c + 1) * PR + row];
-            sum = fmaf(csum, s_rs[c], sum);
-        }
-        if (row < LR) {
-            const float x = sum * (1.0f / static_cast<float>(kHC));
-            const float lv = x * sigmoidf_hip(x);
-            s_lo[row] = lv;
-            a.lo[row] = lv;
-        } else {
-            a.inject_out[row - LR] = sum;
-        }
-    }
-    __syncthreads();
-
-    // Quantize lo[0..LR-1] ONCE per token into g_loq/g_lod (8 or 10 blocks -> 1 wave per block!).
-    for (int b = warp; b < kNB; b += kWarps) {
-        const float lv = s_lo[b * 32 + lane];
-        const float amax = wave32_max(fabsf(lv));
-        const float d = amax * (1.0f / 127.0f);
-        const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
-        const int8_t qv = clamp_i8(static_cast<int>(rintf(lv * inv_d)));
-        const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(qv));
-        const uint32_t b1 = static_cast<uint32_t>(dpp_xor_i32<1>(static_cast<int>(b0)));
-        const uint32_t p16 = b0 | (b1 << 8);
-        const uint32_t p16_hi = static_cast<uint32_t>(dpp_xor_i32<2>(static_cast<int>(p16)));
-        if ((lane & 3) == 0) {
-            g_loq[(static_cast<size_t>(k) * kNB + b) * 8u + (lane >> 2)] =
-                static_cast<int32_t>(p16 | (p16_hi << 16));
-        }
-        if (lane == 0) {
-            g_lod[static_cast<size_t>(k) * kNB + b] = d;
-        }
-    }
-}
-
-// =================================================================================================
-// Kernel 4: hip_hc_q8_up_kernel (N / 32 blocks)
-// Reads pre-quantized lo_q/lo_d from L1/L2 (zero quantization!), software-pipelined whole-row
-// Q8_0 bursts + sdot4/sudot4 + exact FP32 residual update + zero-atomic in-register q8_1 tail.
+// Kernel 2: hip_hc_q8_up_kernel (N / 32 blocks = 64 or 80 blocks)
+// Fuses mid reduction (ssg -> rs, part -> SiLU(lo) & inject_out, in-wave32 DPP lo quantization into
+// LDS, matching CUDA USE_MID=false with 0-ULP identical FP32 arithmetic) + pipelined whole-row Q8_0
+// up projection + exact FP32 residual update + zero-atomic in-register q8_1 tail.
 // =================================================================================================
 template <int N, int LR, int T>
 __global__ void __launch_bounds__(kThreads, 2)
-hip_hc_q8_up_kernel(HipGrMulti m, const int32_t* __restrict__ g_loq, const float* __restrict__ g_lod) {
+hip_hc_q8_up_kernel(HipGrMulti m, const float* __restrict__ part, const float* __restrict__ ssg) {
     constexpr int kCols = 32;
-    constexpr int kNB = LR / 32;
+    constexpr int PR = LR + kHC;
+    constexpr int kNB = LR / 32;  // 8 (LR=256) or 10 (LR=320)
     constexpr int kSteps = (kNB + 3) / 4;
     constexpr size_t kRowBytes = static_cast<size_t>(kNB) * 34u;
 
+    __shared__ float s_rs[T][kHC];
     __shared__ int32_t lo_q[T][kNB][8];
     __shared__ float lo_d[T][kNB];
     __shared__ float g_out[T][kHC][kCols];
@@ -497,20 +393,68 @@ hip_hc_q8_up_kernel(HipGrMulti m, const int32_t* __restrict__ g_loq, const float
     const int lane = tid & 31;
     const int d0 = static_cast<int>(blockIdx.x) * kCols;
 
-    // Fast coalesced copy of pre-quantized lo_q/lo_d from L1/L2 into LDS.
-    const int n_loq = T * kNB * 8;
-    for (int i = tid; i < n_loq; i += kThreads) {
-        const int k = i / (kNB * 8);
-        const int rem = i - k * (kNB * 8);
-        const int b = rem >> 3;
-        const int s = rem & 7;
-        lo_q[k][b][s] = __ldg(g_loq + i);
+    // 1. Stream rsqrt from L2-resident ssg (0-ULP identical to former hip_hc_q8_mid_kernel).
+    if (tid < T * kHC) {
+        const int k = tid >> 2;
+        const int c = tid & 3;
+        const float ss = __ldg(ssg + k * 8 + 2 * c) + __ldg(ssg + k * 8 + 2 * c + 1);
+        const float rs = rsqrtf(ss * (1.0f / static_cast<float>(N)) + m.a[k].eps);
+        s_rs[k][c] = rs;
+        if (blockIdx.x == 0) {
+            m.a[k].rs[c] = rs;
+        }
     }
-    const int n_lod = T * kNB;
-    for (int i = tid; i < n_lod; i += kThreads) {
-        const int k = i / kNB;
-        const int b = i - k * kNB;
-        lo_d[k][b] = __ldg(g_lod + i);
+    __syncthreads();
+
+    // 2. Reduce 8 K-chunks -> SiLU(lo) and quantize directly into LDS lo_q/lo_d in wave32 (1 wave per 32-elem block).
+    for (int kb = warp; kb < T * kNB; kb += kWarps) {
+        const int k = kb / kNB;
+        const int b = kb - k * kNB;
+        const int row = b * 32 + lane;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kHC; ++c) {
+            const float csum = __ldg(part + (k * 8 + 2 * c) * PR + row) +
+                               __ldg(part + (k * 8 + 2 * c + 1) * PR + row);
+            sum = fmaf(csum, s_rs[k][c], sum);
+        }
+        const float x = sum * (1.0f / static_cast<float>(kHC));
+        const float lv = x * sigmoidf_hip(x);
+        if (blockIdx.x == 0) {
+            m.a[k].lo[row] = lv;
+        }
+        const float amax = wave32_max(fabsf(lv));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        const int8_t qv = clamp_i8(static_cast<int>(rintf(lv * inv_d)));
+        const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(qv));
+        const uint32_t b1 = static_cast<uint32_t>(dpp_xor_i32<1>(static_cast<int>(b0)));
+        const uint32_t p16 = b0 | (b1 << 8);
+        const uint32_t p16_hi = static_cast<uint32_t>(dpp_xor_i32<2>(static_cast<int>(p16)));
+        if ((lane & 3) == 0) {
+            lo_q[k][b][lane >> 2] = static_cast<int32_t>(p16 | (p16_hi << 16));
+        }
+        if (lane == 0) {
+            lo_d[k][b] = d;
+        }
+    }
+
+    // Reduce inject_out[0..3] once on blockIdx.x == 0.
+    if (blockIdx.x == 0 && tid < T * kHC) {
+        const int k = tid >> 2;
+        const int j = tid & 3;
+        const FusedGrArgs& a = m.a[k];
+        if (a.inject_out != nullptr && (a.q8_inject != nullptr || a.w_inject != nullptr)) {
+            const int row = LR + j;
+            float sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < kHC; ++c) {
+                const float csum = __ldg(part + (k * 8 + 2 * c) * PR + row) +
+                                   __ldg(part + (k * 8 + 2 * c + 1) * PR + row);
+                sum = fmaf(csum, s_rs[k][c], sum);
+            }
+            a.inject_out[j] = sum;
+        }
     }
     __syncthreads();
 
@@ -551,7 +495,7 @@ hip_hc_q8_up_kernel(HipGrMulti m, const int32_t* __restrict__ g_loq, const float
             const FusedGrArgs& a = m.a[lane];
             rv = __ldg(a.R + row_idx);
             wn = __ldg(a.w_norm + row_idx);
-            rsc = __ldg(a.rs + c);
+            rsc = s_rs[lane][c];
             apply = a.apply;
             if (apply) {
                 bo = __ldg(a.bo_prev + d0 + dd);
@@ -622,31 +566,19 @@ hip_hc_q8_up_kernel(HipGrMulti m, const int32_t* __restrict__ g_loq, const float
 template <int N, int LR, int T>
 void launch_hc_q8_t(const HipGrMulti& m, float* scratch, hipStream_t st,
                     unsigned long long* stamp_buf, int stamp_i0) {
-    constexpr int D = N * kHC;
     constexpr int PR = LR + kHC;
     constexpr int kRG = LR / (kWarps * 2);
-    constexpr int kTotalNB = D / 32;
-    constexpr int kLoNB = LR / 32;
 
     // Carve xn_scratch (T * D floats = T * 32 KiB for N=2048, T * 40 KiB for N=2560) with zero extra VRAM:
-    //   [0 .. T*8*PR)          : part (T * 2,080 floats)
-    //   [+0 .. +T*8)           : ssg  (T * 8 floats)
-    //   [+0 .. +T*kTotalNB*8)  : g_xq (T * 2,048 int32)
-    //   [+0 .. +T*kTotalNB)    : g_xd (T * 256 floats)
-    //   [g_loq/g_lod reuse g_xq/g_xd in mid -> up since down is already done!]
+    //   [0 .. T*8*PR)  : part (T * 2,080 floats for N=2048 or T * 2,592 floats for N=2560)
+    //   [+0 .. +T*8)   : ssg  (T * 8 floats)
     float* part = scratch;
     float* ssg = part + static_cast<size_t>(T) * 8u * PR;
-    int32_t* g_xq = reinterpret_cast<int32_t*>(ssg + static_cast<size_t>(T) * 8u);
-    float* g_xd = reinterpret_cast<float*>(g_xq + static_cast<size_t>(T) * kTotalNB * 8u);
-    int32_t* g_loq = g_xq;
-    float* g_lod = reinterpret_cast<float*>(g_loq + static_cast<size_t>(T) * kLoNB * 8u);
 
-    hip_hc_q8_norm_quant_kernel<N, T><<<8, kThreads, 0, st>>>(m, g_xq, g_xd, ssg);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, st);
-    hip_hc_q8_down_kernel<N, LR, T><<<dim3(kRG + 1, 8), kThreads, 0, st>>>(m, g_xq, g_xd, part);
-    hip_hc_q8_mid_kernel<N, LR, T><<<T, kThreads, 0, st>>>(m, part, ssg, g_loq, g_lod);
+    hip_hc_q8_down_kernel<N, LR, T><<<dim3(kRG + 1, 8), kThreads, 0, st>>>(m, part, ssg);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, st);
-    hip_hc_q8_up_kernel<N, LR, T><<<N / 32, kThreads, 0, st>>>(m, g_loq, g_lod);
+    hip_hc_q8_up_kernel<N, LR, T><<<N / 32, kThreads, 0, st>>>(m, part, ssg);
 }
 
 template <int N, int LR>

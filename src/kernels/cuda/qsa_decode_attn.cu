@@ -6,6 +6,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_nvfp4.hpp"
+#include "strata/kernels/pdl.hpp"
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
@@ -813,26 +814,27 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
 //   - Optional pre-translated physical base-row slots `phys_slots` (from qsa_translate_slots) avoid redundant per-head
 //     and per-split page-table indirections.
 template <int G, int KV_MODE, int CH_SZ, bool FP16_PV>
-__global__ void __launch_bounds__(THREADS) attn_chunk_sm80_kernel(const float* __restrict__ q, QsaAttnPools p,
-                                                                  const int32_t* __restrict__ ids,
-                                                                  const int32_t* __restrict__ step, int n_kv_heads,
+__global__ void __launch_bounds__(THREADS) attn_chunk_sm80_kernel(const float* q_, QsaAttnPools p,
+                                                                  const int32_t* ids_,
+                                                                  const int32_t* step_, int n_kv_heads,
                                                                   int page_size, float scale,
-                                                                  float* __restrict__ part_acc,
-                                                                  float* __restrict__ part_m,
-                                                                  float* __restrict__ part_l, int n_chunks,
+                                                                  float* part_acc_,
+                                                                  float* part_m_,
+                                                                  float* part_l_, int n_chunks,
                                                                   int cap = 0, long long scratch_stride = 0,
-                                                                  const int32_t* __restrict__ phys_slots = nullptr) {
+                                                                  const int32_t* phys_slots_ = nullptr) {
     static_assert(CH_SZ == 32 || CH_SZ == 64, "CH_SZ must be 32 or 64");
     static_assert(G % 4 == 0, "G must be a multiple of 4");
     static_assert(CH_SZ * G <= G * HD, "spt must fit in sq");
     static_assert((CH_SZ / 2) * G * sizeof(__half2) <= G * HD * sizeof(float), "spt_h2 must fit in sq");
-    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
-    ids += (size_t) blockIdx.z * (size_t) cap;
-    if (phys_slots != nullptr) phys_slots += (size_t) blockIdx.z * (size_t) cap;
-    step += (size_t) blockIdx.z * kStepCount;
-    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
-    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
-    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT q = q_ + (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    const int32_t* STRATA_PDL_RESTRICT ids = ids_ + (size_t) blockIdx.z * (size_t) cap;
+    const int32_t* STRATA_PDL_RESTRICT phys_slots = phys_slots_ != nullptr ? (phys_slots_ + (size_t) blockIdx.z * (size_t) cap) : nullptr;
+    const int32_t* STRATA_PDL_RESTRICT step = step_ + (size_t) blockIdx.z * kStepCount;
+    float* STRATA_PDL_RESTRICT part_acc = part_acc_ + (size_t) blockIdx.z * (size_t) scratch_stride;
+    float* STRATA_PDL_RESTRICT part_m = part_m_ + (size_t) blockIdx.z * (size_t) scratch_stride;
+    float* STRATA_PDL_RESTRICT part_l = part_l_ + (size_t) blockIdx.z * (size_t) scratch_stride;
     __shared__ __align__(16) float sq[G][HD];
     __shared__ float sp[G][CH_SZ];
     __shared__ long long srow[CH_SZ];
@@ -845,6 +847,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_sm80_kernel(const float* _
     const int n_here = min(CH_SZ, n_ids - c0);
     const int slot = kvh * n_chunks + chunk;
     if (n_here <= 0) {
+        pdl_trigger();
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
     }
@@ -1052,6 +1055,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_sm80_kernel(const float* _
             fold(c, load_v1<KV_MODE>(p, srow[c], t));
         }
     }
+    pdl_trigger();
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
@@ -1635,7 +1639,7 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
 constexpr int kMergeU = 16;
 
 template <int G, int U, bool TAIL>
-__device__ __forceinline__ void merge_max_block(const float* __restrict__ pm, int c0, int n_act, float& M) {
+__device__ __forceinline__ void merge_max_block(const float* STRATA_PDL_RESTRICT pm, int c0, int n_act, float& M) {
     float mm[U];
 #pragma unroll
     for (int u = 0; u < U; ++u) mm[u] = (!TAIL || c0 + u < n_act) ? pm[(size_t) (c0 + u) * G] : -FLT_MAX;
@@ -1645,8 +1649,8 @@ __device__ __forceinline__ void merge_max_block(const float* __restrict__ pm, in
 }
 
 template <int G, int U, bool TAIL>
-__device__ __forceinline__ void merge_sum_block(const float* __restrict__ pm, const float* __restrict__ pl,
-                                                const float* __restrict__ pa, int c0, int n_act, float M, float& L,
+__device__ __forceinline__ void merge_sum_block(const float* STRATA_PDL_RESTRICT pm, const float* STRATA_PDL_RESTRICT pl,
+                                                const float* STRATA_PDL_RESTRICT pa, int c0, int n_act, float M, float& L,
                                                 float& acc) {
     float mm[U], ll[U], aa[U];
 #pragma unroll
@@ -1667,22 +1671,26 @@ __device__ __forceinline__ void merge_sum_block(const float* __restrict__ pm, co
     }
 }
 
-template <int G, int U, int CH = CHUNK>
-__global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restrict__ part_acc,
-                                                           const float* __restrict__ part_m,
-                                                           const float* __restrict__ part_l, int n_chunks,
-                                                           const int32_t* __restrict__ steps,
-                                                           float* __restrict__ attn, long long scratch_stride = 0) {
-    part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
-    part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
-    part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
-    attn += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
+template <int G, int U, int CH = CHUNK, int D_TILE = HD>
+__global__ void __launch_bounds__(D_TILE) attn_merge_v2_kernel(const float* part_acc_,
+                                                               const float* part_m_,
+                                                               const float* part_l_, int n_chunks,
+                                                               const int32_t* steps_,
+                                                               float* attn_, long long scratch_stride = 0) {
+    static_assert(HD % D_TILE == 0, "attn_merge_v2_kernel requires head_dim % D_TILE == 0");
+    const unsigned q_idx = (D_TILE == HD) ? blockIdx.y : blockIdx.z;
+    const int d = (D_TILE == HD) ? (int) threadIdx.x : ((int) blockIdx.y * D_TILE + (int) threadIdx.x);
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT part_acc = part_acc_ + (size_t) q_idx * (size_t) scratch_stride;
+    const float* STRATA_PDL_RESTRICT part_m = part_m_ + (size_t) q_idx * (size_t) scratch_stride;
+    const float* STRATA_PDL_RESTRICT part_l = part_l_ + (size_t) q_idx * (size_t) scratch_stride;
+    const int32_t* STRATA_PDL_RESTRICT steps = steps_;
+    float* STRATA_PDL_RESTRICT attn = attn_ + (size_t) q_idx * (size_t) gridDim.x * HD;
     // the step record the chunk kernel read for this query (attn_chunk_kernel: step + blockIdx.z * kStepCount)
-    const int width = __ldg(steps + (size_t) blockIdx.y * kStepCount + kStepWidth);
+    const int width = __ldg(steps + (size_t) q_idx * kStepCount + kStepWidth);
     const int n_act = width > 0 ? min(n_chunks, (width - 1) / CH + 1) : 0;
-    const int h = blockIdx.x;                 // global query head
+    const int h = (int) blockIdx.x;                 // global query head
     const int kvh = h / G, hl = h % G;
-    const int d = threadIdx.x;
     // chunk c of this head: part_m / part_l [(kvh * n_chunks + c) * G + hl], part_acc [that * HD + d]
     const size_t base = (size_t) kvh * (size_t) n_chunks * G + (size_t) hl;
     const float* pm = part_m + base;
@@ -1695,7 +1703,9 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restri
     float L = 0.0f, acc = 0.0f;
     for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<G, U, false>(pm, pl, pa, c0, n_act, M, L, acc);
     if (n_full < n_act) merge_sum_block<G, U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
-    attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
+    const float out_v = L > 0.0f ? acc / L : 0.0f;
+    pdl_trigger();
+    attn[(size_t) h * HD + d] = out_v;
 }
 
 #if defined(STRATA_HIP_GFX906)
@@ -1912,12 +1922,44 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
                   const int32_t* steps, float* attn, long long stride, unsigned n_head, unsigned n_q, cudaStream_t st,
                   int ch_sz = CHUNK) {
     if (v2) {
-        if (ch_sz == 32)
-            attn_merge_v2_kernel<G, kMergeU, 32><<<dim3(n_head, n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,
-                                                                                   steps, attn, stride);
-        else
-            attn_merge_v2_kernel<G, kMergeU, CHUNK><<<dim3(n_head, n_q), HD, 0, st>>>(part_acc, part_m, part_l,
-                                                                                      n_chunks, steps, attn, stride);
+        // Wave 3B: at T=1 split HD=256 across 4 CTAs of 64 threads (dim3(n_head, 4) -> 64 CTAs on Qwen3.5) with PDL; 0-ULP bit-exact.
+        const bool split64 = (n_q == 1u) && (HD % 64 == 0);
+#if !defined(__HIPCC__)
+        if (split64) {
+            const dim3 g64(n_head, (unsigned) (HD / 64), 1u);
+            if (ch_sz == 32)
+                launch_pdl(attn_merge_v2_kernel<G, kMergeU, 32, 64>, g64, dim3(64), 0, st,
+                           part_acc, part_m, part_l, n_chunks, steps, attn, stride);
+            else
+                launch_pdl(attn_merge_v2_kernel<G, kMergeU, CHUNK, 64>, g64, dim3(64), 0, st,
+                           part_acc, part_m, part_l, n_chunks, steps, attn, stride);
+        } else {
+            const dim3 gfull(n_head, n_q);
+            if (ch_sz == 32)
+                launch_pdl(attn_merge_v2_kernel<G, kMergeU, 32, HD>, gfull, dim3(HD), 0, st,
+                           part_acc, part_m, part_l, n_chunks, steps, attn, stride);
+            else
+                launch_pdl(attn_merge_v2_kernel<G, kMergeU, CHUNK, HD>, gfull, dim3(HD), 0, st,
+                           part_acc, part_m, part_l, n_chunks, steps, attn, stride);
+        }
+#else
+        if (split64) {
+            const dim3 g64(n_head, (unsigned) (HD / 64), 1u);
+            if (ch_sz == 32)
+                attn_merge_v2_kernel<G, kMergeU, 32, 64><<<g64, 64, 0, st>>>(part_acc, part_m, part_l, n_chunks,
+                                                                             steps, attn, stride);
+            else
+                attn_merge_v2_kernel<G, kMergeU, CHUNK, 64><<<g64, 64, 0, st>>>(part_acc, part_m, part_l, n_chunks,
+                                                                                steps, attn, stride);
+        } else {
+            if (ch_sz == 32)
+                attn_merge_v2_kernel<G, kMergeU, 32, HD><<<dim3(n_head, n_q), HD, 0, st>>>(part_acc, part_m, part_l,
+                                                                                           n_chunks, steps, attn, stride);
+            else
+                attn_merge_v2_kernel<G, kMergeU, CHUNK, HD><<<dim3(n_head, n_q), HD, 0, st>>>(part_acc, part_m, part_l,
+                                                                                              n_chunks, steps, attn, stride);
+        }
+#endif
     } else {
         attn_merge_kernel<G><<<dim3(n_head, n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn, stride);
     }
@@ -2059,7 +2101,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     if (kernel < 0 && (ch_sz == 32 || (kv_mode == 1 && fp16_pv_on()))) {
         const bool use_fp16_pv = (kv_mode == 1) && fp16_pv_on();
 #define STRATA_ATTN_SM80(M, CH_, FP16_) \
-    attn_chunk_sm80_kernel<G, M, CH_, FP16_><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, \
+    launch_pdl(attn_chunk_sm80_kernel<G, M, CH_, FP16_>, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, phys_slots)
         if (ch_sz == 32) {
             if (use_fp16_pv) STRATA_ATTN_SM80(1, 32, true);
@@ -2179,8 +2221,8 @@ void launch_step_g(const float* q, const QsaAttnPools& pools, const int32_t* ids
     if (ch_sz == 32 || (kv_mode == 1 && fp16_pv_on())) {
         const bool use_fp16_pv = (kv_mode == 1) && fp16_pv_on();
 #define STRATA_ATTN_STEP_SM80(M, CH_, FP16_) \
-    attn_chunk_sm80_kernel<G, M, CH_, FP16_><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, \
-        (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0, phys_slots)
+    launch_pdl(attn_chunk_sm80_kernel<G, M, CH_, FP16_>, grid, dim3(THREADS), 0, st, q, pools, ids, step, (int) s.n_head_kv, \
+        (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0LL, phys_slots)
         if (ch_sz == 32) {
             if (use_fp16_pv) STRATA_ATTN_STEP_SM80(1, 32, true);
             else if (kv_mode == 4) STRATA_ATTN_STEP_SM80(4, 32, false);

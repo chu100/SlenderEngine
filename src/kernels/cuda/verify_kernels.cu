@@ -58,8 +58,8 @@ void check(const char* what) {
 }
 
 // `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
-__device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* __restrict__ qkv,
-                                                              const float* __restrict__ w, float* __restrict__ h,
+__device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* STRATA_PDL_RESTRICT qkv,
+                                                              const float* __restrict__ w, float* STRATA_PDL_RESTRICT h,
                                                               int C, int qk_heads, float eps, int t_begin, bool commit) {
     __shared__ float part[S / 32];
     const int t = t_begin + by;
@@ -536,7 +536,7 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
 }
 
 template <int PASSES, int MAX_T, bool EXACT_T>
-__device__ __forceinline__ void gdn_ab_unrolled_passes(const uint4* __restrict__ w4, const float* __restrict__ x,
+__device__ __forceinline__ void gdn_ab_unrolled_passes(const uint4* __restrict__ w4, const float* STRATA_PDL_RESTRICT x,
                                                        int n, int T, int lane, float (&acc)[MAX_T]) {
 #pragma unroll
     for (int jj = 0; jj < PASSES; ++jj) {
@@ -563,11 +563,11 @@ __device__ __forceinline__ void gdn_ab_unrolled_passes(const uint4* __restrict__
 }
 
 template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
-__device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
+__device__ __forceinline__ void gdn_ab_body(const int bx, const float* STRATA_PDL_RESTRICT x, const uint16_t* __restrict__ wa,
                                                           const uint16_t* __restrict__ wb,
                                                           const float* __restrict__ dt,
-                                                          const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                          float* __restrict__ beta, int n, int h_v, int T, int fast = 0) {
+                                                          const float* __restrict__ ssm_a, float* STRATA_PDL_RESTRICT gate,
+                                                          float* STRATA_PDL_RESTRICT beta, int n, int h_v, int T, int fast = 0) {
     const int row = bx * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
@@ -633,19 +633,27 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
 // projection and the layer input) and write different outputs, so they only share a node: blocks [0, conv) run the conv body,
 // the following blocks (token row 0 only) the a/b body, each exactly as its own kernel.
 template <int MAX_T, bool EXACT_T>
-__global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
-                                                        const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
-                                                        float eps, int t_begin, bool commit, const float* __restrict__ x,
+__global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* hist_, const float* qkv_,
+                                                        const float* __restrict__ w, float* h_, int C, int qk_heads,
+                                                        float eps, int t_begin, bool commit, const float* x_,
                                                         const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
                                                         const float* __restrict__ dt, const float* __restrict__ ssm_a,
-                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T,
+                                                        float* gate_, float* beta_, int n, int h_v, int T,
                                                         int fast = 0) {
+    pdl_wait();
+    float* STRATA_PDL_RESTRICT hist = hist_;
+    const float* STRATA_PDL_RESTRICT qkv = qkv_;
+    float* STRATA_PDL_RESTRICT h = h_;
+    const float* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT gate = gate_;
+    float* STRATA_PDL_RESTRICT beta = beta_;
     const int ab_blocks = (2 * h_v + 1) / 2;   // the a/b blocks first: their dot chain is the longer one, so it starts with the first wave
     if ((int) blockIdx.x >= ab_blocks) {
         gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
     } else if (blockIdx.y == 0 && threadIdx.x < 64) {
         gdn_ab_body<MAX_T, EXACT_T>((int) blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
     }
+    pdl_trigger();
 }
 
 // State-only commit kernel: each head's 128 independent state columns are split across 4 blocks of 32 columns
@@ -1219,13 +1227,13 @@ __global__ void __launch_bounds__(32) gdn_step_split8_kernel(StateT* state_, con
                 y[(size_t) t * value_dim + head * S + col] = (o0 + o1 + o2 + o3) * inv_sqrt_s;
         }
     }
+    pdl_trigger();
     if constexpr (!RO_STATE) {
         if (n_keep != nullptr && n > 0) {
 #pragma unroll
             for (int r = 0; r < RPG; ++r) gdn_state_store<StateT>(&base[r * row_stride], s[r]);
         }
     }
-    pdl_trigger();
 }
 
 __device__ __forceinline__ void gdn_cp_async_16b(void* smem_dst, const void* gmem_src) {
@@ -1397,13 +1405,13 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 1 ? 8 : 4) gdn_step_w64_p
             cur = nxt;
         }
     }
+    pdl_trigger();
     if constexpr (!RO_STATE) {
         if (n_keep != nullptr && n > 0) {
 #pragma unroll
             for (int r = 0; r < RPG; ++r) gdn_state_store<StateT>(&base[r * row_stride], s[r]);
         }
     }
-    pdl_trigger();
 }
 
 // 128-thread (4-warp, 0 dead warps) PDL-aware output norm: 0-ULP bit-exact match to gdn_out_norm_kernel.
@@ -1476,17 +1484,38 @@ static int gdn_w64_pipe_mode_for_device() {
     return strata::qwen_defaults_026() ? 0 : 1;
 }
 
+static int gdn_dev_sms() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    static std::atomic<int> sms_cache[64];
+    int sms = sms_cache[dev].load(std::memory_order_acquire);
+    if (sms == 0) {
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+            (void) cudaGetLastError();
+            sms = -1;
+        }
+        sms_cache[dev].store(sms, std::memory_order_release);
+    }
+    return sms > 0 ? sms : 0;
+}
+
 static int gdn_bv8_min_t_for_device() {
     static const int env_mode = [] {
         const char* v = std::getenv("STRATA_GDN_BV8");
         if (v == nullptr || v[0] == '\0') return -1;
         if (v[0] == '0') return 0;
         const int n = std::atoi(v);
-        return n > 1 ? n : 2;
+        return n >= 1 ? n : 1;
     }();
     if (env_mode == 0 || !gdn_sm80_binary_ok()) return 0;
     if (env_mode > 0) return env_mode;
-    return strata::qwen_defaults_026() ? 0 : 2;
+    if (strata::qwen_defaults_026()) return 0;
+    // 32-CTA fused gdn_step_norm_multi fills 89% of 36-SM 5060 Ti in 1 launch (measured -0.43 ms vs 2-launch split8),
+    // whereas >=48-SM cards (60-SM 4070 Ti: 47% idle SMs at 32 CTAs) benefit from 512-CTA split8 at T==1.
+    return gdn_dev_sms() >= 48 ? 1 : 2;
 }
 #endif
 
@@ -2369,6 +2398,18 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
     cudaStream_t st = (cudaStream_t) stream;
     float* hist = const_cast<float*>(history);
     const int fast = gdn_ab_fast();
+#if !defined(__HIPCC__)
+    switch (n_tok) {
+        case 1: launch_pdl(gdn_conv_ab_kernel<1, true>, grid, dim3(S), 0, st, conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 2: launch_pdl(gdn_conv_ab_kernel<2, true>, grid, dim3(S), 0, st, conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 3: launch_pdl(gdn_conv_ab_kernel<3, true>, grid, dim3(S), 0, st, conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 4: launch_pdl(gdn_conv_ab_kernel<4, true>, grid, dim3(S), 0, st, conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 5: launch_pdl(gdn_conv_ab_kernel<5, true>, grid, dim3(S), 0, st, conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 6: launch_pdl(gdn_conv_ab_kernel<6, true>, grid, dim3(S), 0, st, conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 7: case 8: launch_pdl(gdn_conv_ab_kernel<kVerifyNarrowT, false>, grid, dim3(S), 0, st, conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        default: launch_pdl(gdn_conv_ab_kernel<kVerifyMaxT, false>, grid, dim3(S), 0, st, conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+    }
+#else
     switch (n_tok) {
         case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
         case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
@@ -2379,6 +2420,7 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
         case 7: case 8: gdn_conv_ab_kernel<kVerifyNarrowT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
         default: gdn_conv_ab_kernel<kVerifyMaxT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
     }
+#endif
     check("gdn_conv_ab_multi");
 }
 
@@ -2611,7 +2653,7 @@ void gdn_step_norm_multi_t(float* state, const float* h, int conv_channels, cons
             return;
         }
         // SLENDER_GDN_BV8 / STRATA_GDN_BV8: 0-barrier 512-CTA 1-warp BV=8 GDN recurrence + 128-thread PDL norm
-        // (default ON for T=2..15 on sm_80+ CUDA; 0-ULP bitwise identical to gdn_step_norm_multi_kernel).
+        // (default ON for T=1..15 on sm_80+ CUDA; 0-ULP bitwise identical to gdn_step_norm_multi_kernel).
         const int bv8_min_t = gdn_bv8_min_t_for_device();
         const int bv8_max_t = (bv8_min_t < 16) ? 15 : kVerifyMaxT;
         if (bv8_min_t > 0 && t_out_begin < n_tok && n_tok <= bv8_max_t && (n_tok - t_out_begin >= bv8_min_t)) {
@@ -2634,9 +2676,14 @@ void gdn_step_norm_multi_t(float* state, const float* h, int conv_channels, cons
         }
     }
 #endif
-    // S26: the split runs where it is faster (gfx1151 harness, h_v 48: the commit 8-19% per call; a window of 2+ rows
-    // 3-13%; one row: no gain, the old kernel stays) - bitwise equal in every case
-    if (split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) {
+    // On HIP (28-CU RX 6600M: 32 CTAs = 28+4 tail) and >=48-SM CUDA cards, split at T=1 wins;
+    // on <48-SM CUDA (36-SM 5060 Ti), 1-launch 32-CTA fused gdn_step_norm_multi beats 2-launch split by -0.43 ms.
+#if defined(__HIPCC__)
+    const bool split_t1_ok = true;
+#else
+    const bool split_t1_ok = (gdn_dev_sms() >= 48);
+#endif
+    if (split && (split_t1_ok || t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) {
         const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
         constexpr int kReplayWideT = kVerifyMaxT > 16 ? 16 : kVerifyMaxT;
         if (t_out_begin >= n_tok && n_tok <= kReplayWideT) {   // no outputs (the commit): the state only

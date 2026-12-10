@@ -2,6 +2,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gdn_bf16_ops.cuh"
+#include "strata/kernels/pdl.hpp"
 #include "strata/core/geometry.hpp"
 
 #include <cuda_fp16.h>
@@ -612,34 +613,47 @@ template <int NB, int NC>
 __launch_bounds__(128, (NC <= 4 ? 4 : 2))
 __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ w_qkv,
                                                 const GdnQ80Block* __restrict__ w_z,
-                                                const GdnQ81Block* __restrict__ x,
-                                                float* __restrict__ qkv_out,
-                                                float* __restrict__ z_out,
+                                                const GdnQ81Block* x_,
+                                                float* qkv_out_,
+                                                float* z_out_,
                                                 int n_qkv, int n_z) {
     static_assert(NB % 8 == 0, "gdn_qkv_z_q8_0_coalesced_kernel requires NB % 8 == 0");
     constexpr int WPB = 4;
     constexpr int NP = (NB + 31) / 32;  // 2 for NB=64 (N=2048), 3 for NB=80 (N=2560)
-    __shared__ int2 sq[NC][NB * 4];
-    __shared__ float sd[NC][NB];
+    constexpr bool USE_SMEM = (NC > 1);
+    __shared__ int2 sq[USE_SMEM ? NC : 1][USE_SMEM ? NB * 4 : 1];
+    __shared__ float sd[USE_SMEM ? NC : 1][USE_SMEM ? NB : 1];
+
+    const GdnQ81Block* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT qkv_out = qkv_out_;
+    float* STRATA_PDL_RESTRICT z_out = z_out_;
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    bool pdl_waited = false;
 
-    for (int i = tid; i < NC * NB * 4; i += WPB * 32) {
-        const int c = i / (NB * 4);
-        const int rem = i - c * (NB * 4);
-        const int b = rem >> 2;
-        const int p = rem & 3;
-        const GdnQ81Block* blk = x + (size_t) c * NB + b;
-        const int* q = reinterpret_cast<const int*>(blk->qs);
-        sq[c][rem] = make_int2(__ldg(q + 2 * p), __ldg(q + 2 * p + 1));
-        if (p == 0) {
-            const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
-            sd[c][b] = __low2float(*reinterpret_cast<const half2*>(&dsb));
+    if constexpr (USE_SMEM) {
+        pdl_wait();
+        pdl_waited = true;
+        for (int i = tid; i < NC * NB * 4; i += WPB * 32) {
+            const int c = i / (NB * 4);
+            const int rem = i - c * (NB * 4);
+            const int b = rem >> 2;
+            const int p = rem & 3;
+            const GdnQ81Block* blk = x + (size_t) c * NB + b;
+            const int* q = reinterpret_cast<const int*>(blk->qs);
+            sq[c][rem] = make_int2(__ldg(q + 2 * p), __ldg(q + 2 * p + 1));
+            if (p == 0) {
+                const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+                sd[c][b] = __low2float(*reinterpret_cast<const half2*>(&dsb));
+            }
         }
+        __syncthreads();
+    } else {
+        (void) sq;
+        (void) sd;
     }
-    __syncthreads();
 
     const int total_rows = n_qkv + n_z;
     const int grp0 = (int) blockIdx.x * WPB + warp;
@@ -647,7 +661,7 @@ __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ 
     const int p = lane & 3;
     const int b0 = lane >> 2;
 
-    // R = 2 rows/warp sharing SMEM sq/sd loads across both rows, exact v = 0..3 / iter = 0..NP-1 order (0-ULP bit-exact).
+    // R = 2 rows/warp sharing activation loads across both rows, exact v = 0..3 / iter = 0..NP-1 order (0-ULP bit-exact).
     for (int grp = grp0; grp * 2 < total_rows; grp += grp_stride) {
         const int r0 = grp * 2;
         const int r1 = r0 + 1;
@@ -675,11 +689,14 @@ __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ 
 #pragma unroll
                 for (int c = 0; c < NC; ++c) sv[r][c] = 0.0f;
 
-            // Preload first chunk for both rows before entering the inner iter pipeline
+            // Preload first chunk for both rows before entering the inner iter pipeline (overlaps PDL wait when NC == 1)
             GdnQ80ChunkRaw cur0, cur1;
             if (8 * v < NB) {
                 cur0 = gdn_q80_load_chunk_raw(ptr0 + 8 * v, lane);
                 cur1 = gdn_q80_load_chunk_raw(ptr1 + 8 * v, lane);
+            }
+            if constexpr (!USE_SMEM) {
+                if (!pdl_waited) { pdl_wait(); pdl_waited = true; }
             }
 
 #pragma unroll
@@ -693,13 +710,21 @@ __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ 
                         nxt1 = gdn_q80_load_chunk_raw(ptr1 + nxt_kbx0, lane);
                     }
                     const int kbx = kbx0 + b0;
-                    const int sidx = kbx * 4 + p;
                     int2 qv[NC];
                     float dv[NC];
+                    if constexpr (USE_SMEM) {
+                        const int sidx = kbx * 4 + p;
 #pragma unroll
-                    for (int c = 0; c < NC; ++c) {
-                        qv[c] = sq[c][sidx];
-                        dv[c] = sd[c][kbx];
+                        for (int c = 0; c < NC; ++c) {
+                            qv[c] = sq[c][sidx];
+                            dv[c] = sd[c][kbx];
+                        }
+                    } else {
+                        const GdnQ81Block* blk = x + kbx;
+                        const int* q = reinterpret_cast<const int*>(blk->qs);
+                        qv[0] = make_int2(__ldg(q + 2 * p), __ldg(q + 2 * p + 1));
+                        const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+                        dv[0] = __low2float(*reinterpret_cast<const half2*>(&dsb));
                     }
                     int v0_0, v1_0, v0_1, v1_1;
                     float d0_0, d0_1;
@@ -738,16 +763,23 @@ __global__ void gdn_qkv_z_q8_0_coalesced_kernel(const GdnQ80Block* __restrict__ 
                 val0 += __shfl_xor_sync(0xffffffffu, val0, off, 32);
                 val1 += __shfl_xor_sync(0xffffffffu, val1, off, 32);
             }
-            if (lane == 0) {
-                if (is_z0) z_out[(size_t) c * n_z + lr0] = val0;
-                else qkv_out[(size_t) c * n_qkv + lr0] = val0;
+            out[0][c] = val0;
+            out[1][c] = val1;
+        }
+        if ((grp + grp_stride) * 2 >= total_rows) pdl_trigger();
+        if (lane == 0) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (is_z0) z_out[(size_t) c * n_z + lr0] = out[0][c];
+                else qkv_out[(size_t) c * n_qkv + lr0] = out[0][c];
                 if (has_r1) {
-                    if (is_z1) z_out[(size_t) c * n_z + lr1] = val1;
-                    else qkv_out[(size_t) c * n_qkv + lr1] = val1;
+                    if (is_z1) z_out[(size_t) c * n_z + lr1] = out[1][c];
+                    else qkv_out[(size_t) c * n_qkv + lr1] = out[1][c];
                 }
             }
         }
     }
+    if (grp0 * 2 >= total_rows) pdl_trigger();
 }
 
 bool gdn_q80_coalesced_on() {
@@ -899,7 +931,12 @@ void launch_gdn_qkv_z_coalesced(const GdnQ80Block* w_qkv, const GdnQ80Block* w_z
     }
     const int target = sms * occ;
     const unsigned grid = (unsigned) (total_blocks < target ? total_blocks : target);
+#if !defined(__HIPCC__)
+    launch_pdl(gdn_qkv_z_q8_0_coalesced_kernel<NB, NC>, dim3(grid), dim3(128), 0, cs,
+               w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z);
+#else
     gdn_qkv_z_q8_0_coalesced_kernel<NB, NC><<<grid, 128, 0, cs>>>(w_qkv, w_z, x, qkv_out, z_out, n_qkv, n_z);
+#endif
 }
 
 template <int NB>

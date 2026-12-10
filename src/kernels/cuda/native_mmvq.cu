@@ -2655,15 +2655,20 @@ __global__ void native_q8_0_warp_kernel(const Q80Block* __restrict__ w, const Q8
         }
 
 #pragma unroll
-        for (int i = 0; i < R; ++i) {
+        for (int i = 0; i < R; ++i)
 #pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                const float s = warp_sum(out[i][c]);
-                if (lane == 0 && row0 + i < n_out) ym[std::size_t(c) * n_out + row0 + i] = s;
-            }
+            for (int c = 0; c < NC; ++c) out[i][c] = warp_sum(out[i][c]);
+        if (grp + int(gridDim.x) * 4 >= total_groups) pdl_trigger();
+        if (lane == 0) {
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (row0 + i < n_out) {
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) ym[std::size_t(c) * n_out + row0 + i] = out[i][c];
+                }
         }
     }
-    pdl_trigger();
+    if (int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5) >= total_groups) pdl_trigger();
 }
 
 // Single-pass ncols = 9..MAX_NC (R=1 row/warp, 0 __syncthreads()) coalesced Q8_0 warp kernel:
@@ -2974,15 +2979,20 @@ __global__ void native_q4_0_warp_kernel(const Q40Block* __restrict__ w, const Q8
         }
 
 #pragma unroll
-        for (int i = 0; i < R; ++i) {
+        for (int i = 0; i < R; ++i)
 #pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                const float s = warp_sum(out[i][c]);
-                if (lane == 0 && row0 + i < n_out) ym[std::size_t(c) * n_out + row0 + i] = s;
-            }
+            for (int c = 0; c < NC; ++c) out[i][c] = warp_sum(out[i][c]);
+        if (grp + int(gridDim.x) * 4 >= total_groups) pdl_trigger();
+        if (lane == 0) {
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (row0 + i < n_out) {
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) ym[std::size_t(c) * n_out + row0 + i] = out[i][c];
+                }
         }
     }
-    pdl_trigger();
+    if (int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5) >= total_groups) pdl_trigger();
 }
 
 template <int NC, int R, bool USE_IL>
@@ -3217,22 +3227,34 @@ __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict_
                 s += acc[1][i][c];
                 s += acc[2][i][c];
                 s += acc[3][i][c];
-                s = warp_sum(s);
-                if (lane == 0 && row0 + i < n_out) y[std::size_t(c) * n_out + row0 + i] = s;
+                acc[0][i][c] = warp_sum(s);
             }
+        if ((grp + int(gridDim.x) * 4) * R >= n_out) pdl_trigger();
+        if (lane == 0) {
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (row0 + i < n_out) {
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) y[std::size_t(c) * n_out + row0 + i] = acc[0][i][c];
+                }
+        }
     }
-    pdl_trigger();
+    if ((int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5)) * R >= n_out) pdl_trigger();
 }
 
 // NOUT < NC (BW-NEXT, STRATA_IL_PAD): the kernel of NC columns computes a column that is not wanted and stores only the first NOUT; each column's value is
 // its own sum, so the stored ones are bitwise those of the NOUT-column kernel.  5 columns of IQ4_XS run as 6 (the 5-column instantiation is 15-40% slower).
 template <typename I, int NC, int R, int NOUT = NC>
 __launch_bounds__(4 * WARP)
-__global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w, const int* __restrict__ xq,
-                                      const float* __restrict__ xd, float* __restrict__ y, int n_in, int n_out) {
+__global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w, const int* xq_,
+                                      const float* xd_, float* y_, int n_in, int n_out) {
     using F = typename I::F;
     constexpr int SUB = WARP / F::T;   // weight blocks a chunk covers
     const int lane = int(threadIdx.x) & (WARP - 1);
+    pdl_wait();
+    const int* STRATA_PDL_RESTRICT xq = xq_;
+    const float* STRATA_PDL_RESTRICT xd = xd_;
+    float* STRATA_PDL_RESTRICT y = y_;
     const auto x = q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
     const int bpr = n_in / F::DIV;
     const int kqs = F::kqs(lane);
@@ -3273,26 +3295,45 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
                 s += acc[1][i][c];
                 s += acc[2][i][c];
                 s += acc[3][i][c];
-                s = warp_sum(s);
-                if (c < NOUT && lane == 0 && row0 + i < n_out) y[std::size_t(c) * n_out + row0 + i] = s;
+                acc[0][i][c] = warp_sum(s);
             }
+        if ((grp + int(gridDim.x) * 4) * R >= n_out) pdl_trigger();
+        if (lane == 0) {
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (row0 + i < n_out) {
+#pragma unroll
+                    for (int c = 0; c < NC; ++c)
+                        if (c < NOUT) y[std::size_t(c) * n_out + row0 + i] = acc[0][i][c];
+                }
+        }
     }
-    pdl_trigger();
+    if ((int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5)) * R >= n_out) pdl_trigger();
 }
 
 int g_il_pf = -1;   // native_mmvq_il_pf (tests, benchmarks): the variant for every launch; -1: STRATA_MMVQ_IL_PF
 int il_pf_env() {
-    static const int env = [] { const char* v = std::getenv("STRATA_MMVQ_IL_PF"); return v ? std::atoi(v) : 0; }();
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_MMVQ_IL_PF");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : -1;
+    }();
     return env;
 }
-int il_pf_table(int type, int ncols, int n_out);   // the sm_80 table below: pf << 4 | rows, 0 = today's kernel and table
-// the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 / unset today's kernel, 1 the measured table, 2-6 that
-// variant for every type and shape), and with the table its rows a warp (0: the rows table's)
+int il_cc();
+int il_pf_table(int type, int ncols, int n_out);   // pf << 4 | rows, 0 = today's kernel and table
+// the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 today's kernel, 1 the measured table, 2-6 that
+// variant for every type and shape, unset: T=1 prefetch table on sm_89/sm_120), and with the table its rows a warp (0: the rows table's)
 int il_pf_for(int type, int ncols, int n_out, int* rows) {
     *rows = 0;
     if (g_il_pf >= 0) return g_il_pf;
     const int env = il_pf_env();
-    if (env != 1) return env;
+    if (env == 0) return 0;
+    if (env > 1) return env;
+    if (env < 0) {
+        if (ncols != 1 || strata::qwen_defaults_026()) return 0;
+        const int cc = il_cc();
+        if (cc != 89 && cc != 120 && cc != 121 && cc != 1201) return 0;
+    }
     const int t = il_pf_table(type, ncols, n_out);
     *rows = t & 15;
     return t >> 4;
@@ -3338,7 +3379,7 @@ void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq
             }
         }
     }
-    native_mmvq_il_kernel<I, NC, R, NOUT><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out);
+    launch_pdl(native_mmvq_il_kernel<I, NC, R, NOUT>, dim3(blocks), dim3(4 * WARP), 0, s, w, xq, xd, y, n_in, n_out);
 }
 
 // STRATA_IL_PAD (bit 0: IQ4_XS 5 columns as 6; default on, 0 off): bitwise, see native_mmvq_il_kernel
@@ -5362,7 +5403,14 @@ int il_rows(int type, int ncols, int n_out) {
     return r;
 }
 int il_pf_table(int type, int ncols, int n_out) {
-    if (il_cc() != 80 || ncols < 2 || ncols > 8) return 0;   // only the CMP 170HX measured one
+    const int cc = il_cc();
+    if (ncols == 1 && cc == 89) {
+        // Wave 3B: T=1 weight prefetch + PDL (pf=2: DB=2 ring prefetch, MINB=4, FAST=true, 0-ULP bit-exact)
+        // on sm_89 for Q4_K/Q5_K/Q6_K/IQ4_XS; sm_120 measured -0.07 ms faster at pf=0.
+        if (type == 12 || type == 13 || type == 14 || type == 23) return 0x20;
+        return 0;
+    }
+    if (cc != 80 || ncols < 2 || ncols > 8) return 0;   // only the CMP 170HX measured one
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
     if (ncols <= 4) {
         for (const IlPf& t : kIlPf_80)

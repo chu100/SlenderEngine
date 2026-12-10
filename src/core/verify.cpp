@@ -2471,17 +2471,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return false;
     };
     // GDN gates (a/b) depend only on xm and layer weights (batch-safe); QSA indexer select is per-slot in batch mode.
-    const bool gdn_sidem = side_mixer;
+    // When fuse_convab_on() can fuse conv+a/b into one launch on cs (!batch_rec_ && !prof_on_), let fuse_ab win over
+    // gdn_sidem so STRATA_SIDE_MIXER stays scoped to QSA (avoids 30 side_ forks/joins + 30 separate gdn_ab_multi launches).
+    const bool gdn_sidem = side_mixer && !(fuse_convab_on() && !batch_rec_ && !prof_on_);
     const bool sidem = side_mixer && !batch_rec_;
     auto stamp = [&](int64_t l, int i, int grp) {
         if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
         if (trace_m_ != nullptr) gpu_stamp(trace_m_, (int) ((l * kProfPer + i) * 2 + grp), cs);   // #649
     };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    // S26 STRATA_LFUSE=1 / W5-D1: where the shared expert's gate / scale fusions apply (both all-resident and
-    // partial-VRAM, since combine_k_vec4_hits_mapped / combine_k_vec4_hits / combine_k_vec4 all support GATED=true).
+    // S26 STRATA_LFUSE=1 / W5-D1 / Wave 3C: where the shared expert's gate / scale fusions apply (both all-resident and
+    // partial-VRAM, 1-8 rows, since combine_k_vec4_hits_mapped / combine_k_vec4_hits / combine_k_vec4 / combine all support GATED=true).
     auto lfuse_on = [&](int n) {
-        return g_lfuse() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 &&
+        return g_lfuse() && native_moe_combine_enabled() && dec_batch && n >= 1 && n <= 8 &&
                shared_expert_native_bf16_enabled();
     };
     bool sg_gated_[2] = {false, false};     // per group: the combine applies the shared gate
@@ -2839,7 +2841,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = std::string("verify PLE: ") + e.what();
                     return false;
                 }
-                if (!keep_rows) copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
+                if (!keep_rows && !self_commit) copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
             }
             pending = false;
         }
@@ -3293,7 +3295,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
                                                  slot_ss(t).qsa_states[qi].idx_tail, TS, ns);
                     } else
-                    if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
+                    if (grp == 0 && !self_commit) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
                 };
                 auto idx_append = [&](cudaStream_t ns) {
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {
@@ -3506,6 +3508,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
 #endif
+                if (!kv_fused && !prof_on_ && n == 1 && wk->native_type == wv->native_type) {
+                    kv_fused = strata::kernels::native_mmvq_pair(wk->native_type, wk->native_data, wv->native_data, xq_,
+                                                                 kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD,
+                                                                 (int) N, (int) (NKV * HD), n, cs);
+                }
                 if (!kv_fused) mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
 #if defined(STRATA_HAVE_LORA)
                 if (ll && ll->attn_k && lora_h_)
@@ -4052,19 +4059,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
         const bool router_lora_here = false;
 #endif
-        const bool batched_native_router = (dec_batch && (n > 1 || router_lora_here)) && w_router != nullptr &&
+        const bool batched_native_router = (dec_batch && (n > 1 || router_lora_here || w_sgi != nullptr)) && w_router != nullptr &&
                                            native_router_enabled() && native_router_topk_supported((int) NE, (int) K);
         if (fuse_router_plan) {
             try {
-                if (n == 1) {
-                    bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                        (int) N, (int) NE, cs);
-                } else {
-                    if (w_sgi != nullptr)
-                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                                 logits_ + tb * NE, NE, N, NE, n,
-                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
-                    if (!sg_ready)
+                if (w_sgi != nullptr)
+                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                             logits_ + tb * NE, NE, N, NE, n,
+                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                if (!sg_ready) {
+                    if (n == 1)
+                        bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                            (int) N, (int) NE, cs);
+                    else
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
                                                   NE, N, NE, n, cs);
                 }
@@ -4079,15 +4086,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = "verify router+plan: " + std::string(e.what()); return false; }
         } else if (fuse_router_db) {
             try {
-                if (n == 1) {
-                    bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                        (int) N, (int) NE, cs);
-                } else {
-                    if (w_sgi != nullptr)
-                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                                 logits_ + tb * NE, NE, N, NE, n,
-                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
-                    if (!sg_ready)
+                if (w_sgi != nullptr)
+                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                             logits_ + tb * NE, NE, N, NE, n,
+                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                if (!sg_ready) {
+                    if (n == 1)
+                        bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                            (int) N, (int) NE, cs);
+                    else
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
                                                   NE, N, NE, n, cs);
                 }
@@ -4105,15 +4112,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = "verify router+db+hitplan: " + std::string(e.what()); return false; }
         } else if (batched_native_router) {
             try {
-                if (n == 1) {
-                    bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                        (int) N, (int) NE, cs);
-                } else {
-                    if (w_sgi != nullptr)
-                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                                 logits_ + tb * NE, NE, N, NE, n,
-                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
-                    if (!sg_ready)
+                if (w_sgi != nullptr)
+                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                             logits_ + tb * NE, NE, N, NE, n,
+                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                if (!sg_ready) {
+                    if (n == 1)
+                        bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                            (int) N, (int) NE, cs);
+                    else
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                                   NE, n, cs);
                 }
@@ -4268,7 +4275,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else
 #endif
             try {
-                const bool lfuse_pair_ok = g_lfuse() && g_lfuse_pair() && dec_batch && n > 1 && n <= 8 &&
+                const bool lfuse_pair_ok = g_lfuse() && g_lfuse_pair() && dec_batch && n >= 1 && n <= 8 &&
                                            shared_expert_native_bf16_enabled();
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,

@@ -3313,7 +3313,9 @@ static void set_max_smem_carveout_impl(const void* fn, std::atomic<uint64_t>& do
 // and 2-row-per-warp xs reuse for T<=4 (1-row ping-pong for T>=5).
 template <int N, int LR, int T, int WARPS_D, int RPW>
 __global__ void __launch_bounds__(WARPS_D * 32, (WARPS_D == 4) ? ((T <= 4) ? 8 : 6) : ((T <= 4) ? 4 : 3))
-gr_down_q8_v2_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+gr_down_q8_v2_kernel(GrMulti m, float* part_, float* ssg_) {
+    float* STRATA_PDL_RESTRICT part = part_;
+    float* STRATA_PDL_RESTRICT ssg = ssg_;
     constexpr int THREADS_D = WARPS_D * 32;
     constexpr int D = N * HC;
     constexpr int PR = LR + HC;
@@ -3352,7 +3354,7 @@ gr_down_q8_v2_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ss
         }
     };
 
-    // 1. Issue Cycle-0 16-byte async weight preloads overlapped with PFS activation staging.
+    // 1. Issue Cycle-0 16-byte async weight preloads overlapped with PFS activation staging (and predecessor via PDL).
     if (!inj) {
         if constexpr (PAIR_ROWS) {
             preload_row(0, 0);
@@ -3367,6 +3369,8 @@ gr_down_q8_v2_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ss
             }
         }
     }
+    pdl_wait();
+    pdl_trigger();
 
     // 2. Hoisted-w_norm PFS staging (B=min(T,2), warp-broadcast gw). Exact 0-ULP ssg reduction order.
     const int tk = tsum_token<P>(lane);
@@ -3573,7 +3577,9 @@ gr_down_q8_v2_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ss
 // 100%-active coalesced epilogue at T=4 + fixed gr_q8_tail_n<4>.
 template <int N, int LR, int T, bool USE_MID = true>
 __global__ void __launch_bounds__(128, 8)
-gr_up_q8_v2_kernel(GrMulti m, const float* __restrict__ part, const float* __restrict__ ssg) {
+gr_up_q8_v2_kernel(GrMulti m, const float* part_, const float* ssg_) {
+    const float* STRATA_PDL_RESTRICT part = part_;
+    const float* STRATA_PDL_RESTRICT ssg = ssg_;
     constexpr int THREADS_U = 128;
     constexpr int D = N * HC;
     constexpr int PR = LR + HC;
@@ -3605,9 +3611,11 @@ gr_up_q8_v2_kernel(GrMulti m, const float* __restrict__ part, const float* __res
         cp_async_commit();
     };
 
-    // 1. Cycle-0 async preload of streams c=0 and c=1 overlapped with rsS + lo staging.
+    // 1. Cycle-0 async preload of streams c=0 and c=1 overlapped with gr_down via PDL + rsS/lo staging.
     preload_stream(0, 0);
     preload_stream(1, 1);
+    pdl_wait();
+    pdl_trigger();
 
     if constexpr (USE_MID) {
         if (t < T * HC) {
@@ -5016,13 +5024,22 @@ gr_hc_q8_v2_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg)
     } while (WALK && (vb += (int) grid) < BLOCKS);
 }
 
-static bool env_on() {
-    static const bool on = [] {
+static int env_mode() {
+    static const int mode = [] {
         const char* v = slender::env_get("HC_V2");
-        if (v == nullptr) return true;
-        return slender::env_truthy(v);
+        if (v == nullptr) return 1;
+        if (!slender::env_truthy(v)) return 0;
+        return std::atoi(v) == 2 ? 2 : 1;
     }();
-    return on;
+    return mode;
+}
+
+static bool env_on() {
+    return env_mode() > 0;
+}
+
+static bool env_force_t1() {
+    return env_mode() == 2;
 }
 
 template <typename ProbeFn>
@@ -5082,6 +5099,26 @@ static int grid_for_dev(int dev) {
     }
     grid_per_dev[dev].store(g > 0 ? g : -1, std::memory_order_release);
     return g;
+}
+
+static bool t1_tail_gpu() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> sms_cache[64];
+    int sms = sms_cache[dev].load(std::memory_order_acquire);
+    if (sms == 0) {
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+            (void) cudaGetLastError();
+            sms = -1;
+        }
+        sms_cache[dev].store(sms, std::memory_order_release);
+    }
+    // 64-CTA persistent hc_v2 hits 53% wave-tail on 48..63-SM cards (e.g. 60-SM 4070 Ti),
+    // whereas on <=44-SM cards (36-SM 5060 Ti: 64/72=89% wave eff) 1-kernel hc_v2 wins by -0.31 ms/tok.
+    return sms >= 48 && sms < 64;
 }
 
 static bool can_run(int& grid_out) {
@@ -5169,8 +5206,9 @@ static void launch_down_v2_one(const GrMulti& m, float* part, float* ssg, cudaSt
     constexpr int Q8_KC = N / 4, Q8_NKC = D / Q8_KC;
     static std::atomic<uint64_t> carveout_done{0};
     set_max_smem_carveout_impl(reinterpret_cast<const void*>(gr_down_q8_v2_kernel<N, LR, T, WARPS_D, RPW>), carveout_done);
-    gr_down_q8_v2_kernel<N, LR, T, WARPS_D, RPW><<<dim3(LR / (WARPS_D * RPW) + 1, Q8_NKC), WARPS_D * 32, 0, st>>>(
-        m, part, ssg);
+    launch_pdl(gr_down_q8_v2_kernel<N, LR, T, WARPS_D, RPW>,
+               dim3(LR / (WARPS_D * RPW) + 1, Q8_NKC), dim3(WARPS_D * 32), 0, st,
+               m, part, ssg);
 }
 
 template <int N, int LR, int T>
@@ -5194,7 +5232,9 @@ static void launch_up_v2_one(const GrMulti& m, const float* part, const float* s
     constexpr int UP8_BLOCKS = N / UP8_COLS;
     static std::atomic<uint64_t> carveout_done{0};
     set_max_smem_carveout_impl(reinterpret_cast<const void*>(gr_up_q8_v2_kernel<N, LR, T, USE_MID>), carveout_done);
-    gr_up_q8_v2_kernel<N, LR, T, USE_MID><<<UP8_BLOCKS, 128, 0, st>>>(m, part, ssg);
+    launch_pdl(gr_up_q8_v2_kernel<N, LR, T, USE_MID>,
+               dim3(UP8_BLOCKS), dim3(128), 0, st,
+               m, part, ssg);
 }
 #endif
 
@@ -5571,7 +5611,10 @@ static bool fused_gr_read_multi_slice_g(const FusedGrArgs* a, int n_tok, float* 
 #if !defined(__HIPCC__)
     int hc_v2_grid = 0;
     if constexpr (N == 2048 && LR == 256) {
-        if (is_q8_read) use_hc_v2 = hc_v2::can_run(hc_v2_grid);
+        // At T==1, bypass 64-CTA hc_v2 only on 48..63-SM cards (60-SM 4070 Ti tail-wave); keep 1-kernel hc_v2
+        // on 36-SM 5060 Ti (89% wave eff, measured -0.31 ms vs 2-kernel) unless SLENDER_HC_V2=2 forces hc_v2.
+        if (is_q8_read && (n_tok >= 2 || hc_v2::env_force_t1() || !hc_v2::t1_tail_gpu()))
+            use_hc_v2 = hc_v2::can_run(hc_v2_grid);
     }
 #endif
 #if !STRATA_GR_FAST_BUILD
