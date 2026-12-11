@@ -116,7 +116,16 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
 // On AMD that needs FINE-GRAINED (coherent) memory - coarse-grained host memory may sit in the GPU's L2 for the
 // whole kernel and the spin never sees the other side.  So every mapped allocation is made coherent here.
 inline hipError_t strata_host_alloc(void** p, size_t bytes, unsigned int flags) {
-    if (flags & hipHostMallocMapped) flags |= hipHostMallocCoherent;
+    if (flags & hipHostMallocMapped) {
+        flags |= hipHostMallocCoherent;
+    } else if (!(flags & (hipHostMallocCoherent | hipHostMallocWriteCombined))) {
+#ifdef hipHostMallocNonCoherent
+        // Pure DMA staging buffers (not GPU-mapped for spin/doorbell polling) should be CPU-cacheable
+        // coarse-grained pinned host memory so strided host writes (e.g. PLE row gathers) do not thrash
+        // uncached/WC buffers on ROCm.
+        flags |= hipHostMallocNonCoherent;
+#endif
+    }
     return hipHostMalloc(p, bytes, flags);
 }
 template <typename T> inline hipError_t strata_host_alloc(T** p, size_t bytes, unsigned int flags) {

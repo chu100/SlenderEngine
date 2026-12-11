@@ -23,12 +23,19 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
 #endif
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 #include <stdexcept>
 
@@ -593,6 +600,59 @@ bool parse_ple_shm_env(std::string& path_out) {
 }
 
 #if !defined(_WIN32)
+void ple_try_madvise_hugepage(void* addr, size_t len) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (addr == nullptr || len == 0 || std::getenv("STRATA_NO_LARGEPAGES") != nullptr) return;
+    const char* force_thp = std::getenv("STRATA_PLE_THP");
+    const bool force_on = force_thp != nullptr && force_thp[0] == '1';
+    if (!force_on) {
+        if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r")) {
+            char line[128] = {0};
+            if (std::fgets(line, sizeof line, f) != nullptr) {
+                const char* open = std::strchr(line, '[');
+                const char* close = open ? std::strchr(open, ']') : nullptr;
+                if (open && close) {
+                    const size_t n = (size_t) (close - (open + 1));
+                    if ((n == 6 && std::memcmp(open + 1, "always", 6) == 0) ||
+                        (n == 5 && std::memcmp(open + 1, "never", 5) == 0)) {
+                        std::fclose(f);
+                        return;
+                    }
+                }
+            }
+            std::fclose(f);
+        }
+        uint64_t free_2m = 0;
+        if (std::FILE* f = std::fopen("/proc/buddyinfo", "r")) {
+            char line[512];
+            while (std::fgets(line, sizeof line, f) != nullptr) {
+                const char* z = std::strstr(line, "zone");
+                if (z == nullptr) continue;
+                const char* q = z + 4;
+                while (*q == ' ') ++q;
+                while (*q != '\0' && *q != ' ') ++q;
+                unsigned long long c[11] = {0};
+                int n = 0;
+                for (; n < 11; ++n) {
+                    char* e = nullptr;
+                    const unsigned long long v = std::strtoull(q, &e, 10);
+                    if (e == q) break;
+                    c[n] = v;
+                    q = e;
+                }
+                for (int o = 9; o < n; ++o) free_2m += c[o] * (4096ull << o);
+            }
+            std::fclose(f);
+        }
+        if (free_2m < (uint64_t) len / 2u) return;
+    }
+    (void) ::madvise(addr, len, MADV_HUGEPAGE);
+#else
+    (void) addr;
+    (void) len;
+#endif
+}
+
 std::string default_ple_shm_path(uint64_t fingerprint) {
     char buf[128];
     std::snprintf(buf, sizeof buf, "/dev/shm/strata-ple-%u-%016llx.bin",
@@ -772,6 +832,7 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
         return false;
     }
     (void) ::madvise(ro_map, (size_t) file_bytes, MADV_RANDOM);
+    ple_try_madvise_hugepage(ro_map, (size_t) file_bytes);
     out_map = ro_map;
     out_map_bytes = file_bytes;
     return true;
@@ -881,6 +942,81 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
 #endif
     }
 
+    inline void ple_prefetch_t0(const char* p) {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_prefetch(p, _MM_HINT_T0);
+#elif defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(p, 0, 1);
+#else
+        (void) p;
+#endif
+    }
+
+    /// Unpin a PLE gather worker thread if it inherited a single-core affinity mask (e.g. CPU 0 from
+    /// `--host-core first` when `--aux-cpus` is off). Spreads workers across all other online CPUs while
+    /// excluding the host core and its SMT siblings so parallel PLE gathers never contend with CPU 0.
+    inline void ple_unpin_worker_thread() {
+#if defined(__linux__)
+        cpu_set_t cur;
+        CPU_ZERO(&cur);
+        if (sched_getaffinity(0, sizeof(cur), &cur) != 0) return;
+        if (CPU_COUNT(&cur) > 1) return;
+        int pinned_cpu = -1;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &cur)) { pinned_cpu = c; break; }
+        }
+        long n_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        if (n_cpus <= 1) return;
+        if (n_cpus > CPU_SETSIZE) n_cpus = CPU_SETSIZE;
+        cpu_set_t excluded;
+        CPU_ZERO(&excluded);
+        if (pinned_cpu >= 0) {
+            CPU_SET(pinned_cpu, &excluded);
+            char path[128];
+            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", pinned_cpu);
+            if (std::FILE* f = std::fopen(path, "r")) {
+                char buf[256] = {0};
+                if (std::fgets(buf, sizeof buf, f) != nullptr) {
+                    const char* p = buf;
+                    while (*p != '\0') {
+                        while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r') ++p;
+                        if (*p < '0' || *p > '9') break;
+                        char* e1 = nullptr;
+                        long lo = std::strtol(p, &e1, 10);
+                        long hi = lo;
+                        p = e1;
+                        if (*p == '-') {
+                            char* e2 = nullptr;
+                            hi = std::strtol(p + 1, &e2, 10);
+                            p = e2;
+                        }
+                        for (long c = lo; c <= hi; ++c) {
+                            if (c >= 0 && c < (int) n_cpus) CPU_SET((int) c, &excluded);
+                        }
+                    }
+                }
+                std::fclose(f);
+            }
+        }
+        cpu_set_t wide;
+        CPU_ZERO(&wide);
+        int added = 0;
+        for (int c = 0; c < (int) n_cpus; ++c) {
+            if (CPU_ISSET(c, &excluded)) continue;
+            CPU_SET(c, &wide);
+            ++added;
+        }
+        if (added == 0) {
+            for (int c = 0; c < (int) n_cpus; ++c) {
+                if (c == pinned_cpu) continue;
+                CPU_SET(c, &wide);
+                ++added;
+            }
+        }
+        if (added > 0) (void) sched_setaffinity(0, sizeof(wide), &wide);
+#endif
+    }
+
     /// Lightweight persistent worker pool for chunk-wide mmap PLE decode/copy (lazy-initialized once per PleTable,
     /// sleeps at 0% CPU on cv_start when idle, cleanly joined on close()/destruction — zero per-chunk thread spawns).
     struct PleGatherPool {
@@ -936,6 +1072,7 @@ bool open_or_populate_ple_shm(const std::string& shm_path, const uint8_t* src_da
         }
 
         void worker_loop(unsigned tid) {
+            ple_unpin_worker_thread();
             uint64_t my_gen = 0;
             std::unique_lock<std::mutex> lk(mu);
             for (;;) {
@@ -1302,6 +1439,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
         const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
+        ple_try_madvise_hugepage((void*) a0, a1 - a0);
         madvise((void*) a0, a1 - a0, MADV_WILLNEED);
         // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
         // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
@@ -1673,8 +1811,18 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
     }
     auto decode_range = [&](size_t lo, size_t hi) -> uint64_t {
+        constexpr size_t kPfAhead = 8;
         uint64_t read_cnt = 0;
         for (size_t i = lo; i < hi; ++i) {
+            if (i + kPfAhead < hi) {
+                const uint32_t pr = rows[i + kPfAhead];
+                if (pr < n_rows) {
+                    const char* psrc = reinterpret_cast<const char*>(data + (size_t) pr * rb);
+                    ple_prefetch_t0(psrc);
+                    if (rb > 64u) ple_prefetch_t0(psrc + rb - 1u);
+                    if (rb > 128u) ple_prefetch_t0(psrc + 64u);
+                }
+            }
             const uint32_t r = rows[i];
             if (r >= n_rows) {
                 std::memset(out + i * hd, 0, hd * sizeof(float));
@@ -1691,14 +1839,14 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         return true;
     }
     const unsigned hw = std::thread::hardware_concurrency();
-    const unsigned max_thr = std::clamp(hw > 0 ? hw / 2u : 1u, 1u, 8u);
+    const unsigned max_thr = std::clamp(hw > 0 ? hw / 2u : 1u, 1u, 15u);
     const unsigned use_thr = std::min<unsigned>(max_thr, (unsigned) ((n + 1023u) / 1024u));
     if (use_thr <= 1u) {
         const uint64_t read_cnt = decode_range(0, n);
         impl_->bytes_read += read_cnt * (uint64_t) rb;
         return true;
     }
-    uint64_t counts[8] = {};
+    uint64_t counts[16] = {};
     struct DecodeCtx {
         const PleTable::Impl* impl;
         const uint8_t* data;
@@ -1713,11 +1861,21 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     impl_->gather_pool.run(
         use_thr, max_thr,
         [](void* p, unsigned tid, unsigned n_thr) {
+            constexpr size_t kPfAhead = 8;
             const auto& c = *static_cast<const DecodeCtx*>(p);
             const size_t w0 = (c.n * tid) / n_thr;
             const size_t w1 = (c.n * (tid + 1u)) / n_thr;
             uint64_t read_cnt = 0;
             for (size_t i = w0; i < w1; ++i) {
+                if (i + kPfAhead < w1) {
+                    const uint32_t pr = c.rows[i + kPfAhead];
+                    if (pr < c.n_rows) {
+                        const char* psrc = reinterpret_cast<const char*>(c.data + (size_t) pr * c.rb);
+                        ple_prefetch_t0(psrc);
+                        if (c.rb > 64u) ple_prefetch_t0(psrc + c.rb - 1u);
+                        if (c.rb > 128u) ple_prefetch_t0(psrc + 64u);
+                    }
+                }
                 const uint32_t r = c.rows[i];
                 if (r >= c.n_rows) {
                     std::memset(c.out + i * c.hd, 0, c.hd * sizeof(float));
@@ -1730,7 +1888,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         },
         &dctx);
     uint64_t total_read = 0;
-    for (unsigned tid = 0; tid < 8u; ++tid) total_read += counts[tid];
+    for (unsigned tid = 0; tid < 16u; ++tid) total_read += counts[tid];
     impl_->bytes_read += total_read * (uint64_t) rb;
     return true;
 }
@@ -1804,14 +1962,40 @@ bool PleTable::gather_raw_batch(const uint32_t* rows, size_t n_tokens, uint8_t* 
     const uint8_t* data = impl_->data;
     const uint64_t n_rows = impl_->n_rows;
     auto copy_range = [&](size_t lo, size_t hi) {
+        constexpr size_t kPfAhead = 8;
         for (size_t i = lo; i < hi; ++i) {
+            if (i + kPfAhead < hi) {
+                const uint32_t pr = rows[i + kPfAhead];
+                if (pr < n_rows) {
+                    const char* psrc = reinterpret_cast<const char*>(data + (size_t) pr * rb);
+                    ple_prefetch_t0(psrc);
+                    if (rb > 64u) ple_prefetch_t0(psrc + rb - 1u);
+                    if (rb > 128u) ple_prefetch_t0(psrc + 64u);
+                }
+            }
             uint8_t* o = out + i * rb;
-            if (rows[i] >= n_rows) fill_oob(o);
-            else std::memcpy(o, data + (size_t) rows[i] * rb, rb);
+            const uint32_t r = rows[i];
+            if (r >= n_rows) {
+                fill_oob(o);
+            } else {
+                const uint8_t* src = data + (size_t) r * rb;
+                if (rb == 72u) {
+                    std::memcpy(o, src, 72u);
+                } else if (rb == 90u) {
+                    std::memcpy(o, src, 90u);
+                } else if (rb == 88u) {
+                    std::memcpy(o, src, 88u);
+                } else if (rb == 136u) {
+                    std::memcpy(o, src, 136u);
+                } else {
+                    std::memcpy(o, src, rb);
+                }
+            }
         }
     };
+    using CopyRangeFn = std::remove_reference_t<decltype(copy_range)>;
     const unsigned hw = std::thread::hardware_concurrency();
-    const unsigned max_thr = std::clamp(hw > 0 ? hw / 2u : 1u, 1u, 8u);
+    const unsigned max_thr = std::clamp(hw > 0 ? hw / 2u : 1u, 1u, 15u);
     auto run_parallel = [&](size_t lo, size_t hi) {
         const size_t cnt = hi - lo;
         const unsigned use_thr = std::min<unsigned>(max_thr, (unsigned) ((cnt + 1023u) / 1024u));
@@ -1820,7 +2004,7 @@ bool PleTable::gather_raw_batch(const uint32_t* rows, size_t n_tokens, uint8_t* 
             return;
         }
         struct CopyCtx {
-            decltype(copy_range)* fn;
+            CopyRangeFn* fn;
             size_t lo;
             size_t cnt;
         } cctx{&copy_range, lo, cnt};

@@ -34,6 +34,25 @@
 namespace strata::kernels {
 namespace {
 constexpr int HISTORY = 9;
+// On CUDA, __fmul_rn / __fadd_rn emit non-contracted mul.rn / add.rn. On HIP/Clang, they expand to plain
+// `*` / `+` which -ffp-contract=fast contracts and reorders across kernels; disable contraction explicitly
+// so HIP matches CUDA and per-token vs batched PLE postops stay 0-ULP bit-exact.
+__device__ __forceinline__ float ple_mul_rn(float a, float b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma clang fp contract(off)
+    return a * b;
+#else
+    return __fmul_rn(a, b);
+#endif
+}
+__device__ __forceinline__ float ple_add_rn(float a, float b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma clang fp contract(off)
+    return a + b;
+#else
+    return __fadd_rn(a, b);
+#endif
+}
 __device__ float warp_sum(float x) {
     for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
     return x;
@@ -48,8 +67,8 @@ __global__ void gate_kernel(const float* key, const float* query, float* gate, f
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = threadIdx.x + j * 512;
-        const float p = d < N ? __fmul_rn(key[row + d], query[row + d]) : 0.0f;
-        sums[j] += p;
+        const float p = d < N ? ple_mul_rn(key[row + d], query[row + d]) : 0.0f;
+        sums[j] = ple_add_rn(sums[j], p);
     }
     float sum = 0;
 #pragma unroll
@@ -65,14 +84,14 @@ __global__ void gate_kernel(const float* key, const float* query, float* gate, f
         const float s = __fmaf_rn(scale, sum, 0.0f); // ggml SCALE's zero bias
         const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
         const float sign = float((s > 0.0f) - (s < 0.0f));
-        gate[blockIdx.x] = 1.0f / (1.0f + expf(-__fmul_rn(sign, mag)));
+        gate[blockIdx.x] = 1.0f / (1.0f + expf(-ple_mul_rn(sign, mag)));
     }
 }
 template <int N, int H>
 __global__ void broadcast_kernel(const float* value, const float* gate, float* gated) {
     constexpr int D = N * H;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < D) gated[i] = __fmul_rn(value[i % N], gate[i / N]);
+    if (i < D) gated[i] = ple_mul_rn(value[i % N], gate[i / N]);
 }
 template <int N, int H>
 __global__ void conv_residual_kernel(const float* history, const float* normalized,
@@ -86,13 +105,13 @@ __global__ void conv_residual_kernel(const float* history, const float* normaliz
     for (int k = 0; k < 4; ++k) {
         const float x = k == 3 ? normalized[c] : history[size_t(c) * HISTORY + 3 * k];
         const float w = __half2float(__ushort_as_half(weights[size_t(c) * 4 + k]));
-        const float term = __fmul_rn(x, w);
-        sum = k == 0 ? term : __fadd_rn(sum, term);
+        const float term = ple_mul_rn(x, w);
+        sum = k == 0 ? term : ple_add_rn(sum, term);
     }
     const float activation = sum / (1.0f + expf(-sum));
     conv[c] = activation;
     // Exact hidden/result alias is safe: each thread owns one element.
-    result[c] = __fadd_rn(hidden[c], __fadd_rn(gated[c], activation));
+    result[c] = ple_add_rn(hidden[c], ple_add_rn(gated[c], activation));
 }
 // ---- the batch: T tokens, the same arithmetic per element as the kernels above
 // weighted_rms_norm (native_gr_norm.cu) with the gamma row repeating every H rows (one token's H groups)
@@ -162,7 +181,7 @@ __global__ void broadcast_batch_kernel(const float* value, const float* gate, fl
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const size_t t = i / D, d = i % D;
-    gated[i] = __fmul_rn(value[t * N + d % N], gate[t * H + d / N]);
+    gated[i] = ple_mul_rn(value[t * N + d % N], gate[t * H + d / N]);
 }
 // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
 template <int N, int H>
@@ -178,11 +197,210 @@ __global__ void conv_residual_batch_kernel(const float* history, const float* no
         const int p = t - 9 + 3 * k;             // the token this tap reads (k == 3: this one)
         const float x = p >= 0 ? normalized[size_t(p) * D + c] : history[size_t(c) * HISTORY + (9 + p)];
         const float wk = __half2float(__ushort_as_half(weights[size_t(c) * 4 + k]));
-        const float term = __fmul_rn(x, wk);
-        sum = k == 0 ? term : __fadd_rn(sum, term);
+        const float term = ple_mul_rn(x, wk);
+        sum = k == 0 ? term : ple_add_rn(sum, term);
     }
     const float activation = sum / (1.0f + expf(-sum));
-    hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
+    hidden[i] = ple_add_rn(hidden[i], ple_add_rn(gated[i], activation));
+}
+// Fused RMS norm of key + RMS norm of hidden (query) + gate scalar, 0-ULP bit-exact with
+// rms_rep_kernel(key) + rms_rep_kernel(hidden) + gate_kernel(key_norm, query_norm).
+// Eliminates writing normalized key & query_norm to global memory and re-reading them in gate_kernel (3x less traffic).
+template <int N, int H, bool RuntimeDiv>
+__global__ void fused_key_query_norm_gate_kernel(const float* __restrict__ key,
+                                                 const float* __restrict__ hidden,
+                                                 const float* __restrict__ gamma_key,
+                                                 const float* __restrict__ gamma_query,
+                                                 float* __restrict__ gate,
+                                                 float gate_scale,
+                                                 int n_cols,
+                                                 float epsilon) {
+    constexpr int BlockSize = 1024;
+    constexpr int MaxPerThr = (N + BlockSize - 1) / BlockSize;
+    static_assert(N <= 8 * 512, "fused_key_query_norm_gate_kernel expects N <= 4096");
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const size_t row_offset = size_t(blockIdx.x) * N;
+    const size_t g_offset = size_t(blockIdx.x % H) * N;
+    key += row_offset;
+    hidden += row_offset;
+    gamma_key += g_offset;
+    gamma_query += g_offset;
+
+    float k_reg[MaxPerThr];
+    float h_reg[MaxPerThr];
+    float pk = 0.0f;
+    float pq = 0.0f;
+#pragma unroll
+    for (int u = 0; u < MaxPerThr; ++u) {
+        const int col = tid + u * BlockSize;
+        if (col < N) {
+            const float kv = key[col];
+            const float hv = hidden[col];
+            k_reg[u] = kv;
+            h_reg[u] = hv;
+            pk = fmaf(kv, kv, pk);
+            pq = fmaf(hv, hv, pq);
+        }
+    }
+
+    __shared__ float sums_k[32];
+    __shared__ float sums_q[32];
+    __shared__ float s_prod[N];
+    pk = norm_warp_sum(pk);
+    pq = norm_warp_sum(pq);
+    if (lane == 0) {
+        sums_k[warp] = pk;
+        sums_q[warp] = pq;
+    }
+    __syncthreads();
+
+    float tk = (lane < BlockSize / 32) ? sums_k[lane] : 0.0f;
+    float tq = (lane < BlockSize / 32) ? sums_q[lane] : 0.0f;
+    tk = norm_warp_sum(tk);
+    tq = norm_warp_sum(tq);
+    const float mean_k = RuntimeDiv ? (tk / n_cols) : (tk / N);
+    const float mean_q = RuntimeDiv ? (tq / n_cols) : (tq / N);
+    const float scale_k = rsqrtf(mean_k + (RuntimeDiv ? epsilon : NG_RMS_EPS));
+    const float scale_q = rsqrtf(mean_q + (RuntimeDiv ? epsilon : NG_RMS_EPS));
+
+#pragma unroll
+    for (int u = 0; u < MaxPerThr; ++u) {
+        const int col = tid + u * BlockSize;
+        if (col < N) {
+            const float nk = scale_k * k_reg[u] * gamma_key[col];
+            const float nq = scale_q * h_reg[u] * gamma_query[col];
+            s_prod[col] = ple_mul_rn(nk, nq);
+        }
+    }
+    __syncthreads();
+
+    // Preserve gate_kernel's exact 512-thread, 8-partial-lane reduction order (0-ULP identical).
+    if (tid < 512) {
+        float gsums[8] = {};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d = tid + j * 512;
+            const float p = d < N ? s_prod[d] : 0.0f;
+            gsums[j] = ple_add_rn(gsums[j], p);
+        }
+        float gsum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) gsum += gsums[j];
+        gsum = warp_sum(gsum);
+        if (lane == 0) sums_k[warp] = gsum;
+    }
+    __syncthreads();
+    float gsum = lane < 16 ? sums_k[lane] : 0.0f;
+    gsum = warp_sum(gsum);
+    if (tid == 0) {
+        const float s = __fmaf_rn(gate_scale, gsum, 0.0f);
+        const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+        const float sign = float((s > 0.0f) - (s < 0.0f));
+        gate[blockIdx.x] = 1.0f / (1.0f + expf(-ple_mul_rn(sign, mag)));
+    }
+}
+
+// Fused broadcast (value * gate -> gated) + RMS norm (gated -> normalized), 0-ULP bit-exact with
+// broadcast_batch_kernel + rms_rep_kernel(gated, norm_conv, query_norm). Saves re-reading gated from global memory.
+template <int N, int H, bool RuntimeDiv>
+__global__ void fused_broadcast_rms_rep_kernel(const float* __restrict__ value,
+                                               const float* __restrict__ gate,
+                                               const float* __restrict__ gamma_conv,
+                                               float* __restrict__ gated,
+                                               float* __restrict__ normalized,
+                                               int n_cols,
+                                               float epsilon) {
+    constexpr int BlockSize = 1024;
+    constexpr int MaxPerThr = (N + BlockSize - 1) / BlockSize;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const size_t row = size_t(blockIdx.x);
+    const size_t t = row / H;
+    const size_t h = row % H;
+    const float g = gate[row];
+    const float* val_row = value + t * N;
+    const float* gam_row = gamma_conv + h * N;
+    float* gated_row = gated + row * N;
+    float* norm_row = normalized + row * N;
+
+    float g_reg[MaxPerThr];
+    float partial = 0.0f;
+#pragma unroll
+    for (int u = 0; u < MaxPerThr; ++u) {
+        const int col = tid + u * BlockSize;
+        if (col < N) {
+            const float gv = ple_mul_rn(val_row[col], g);
+            gated_row[col] = gv;
+            g_reg[u] = gv;
+            partial = fmaf(gv, gv, partial);
+        }
+    }
+
+    __shared__ float sums[32];
+    partial = norm_warp_sum(partial);
+    if (lane == 0) sums[warp] = partial;
+    __syncthreads();
+    partial = (lane < BlockSize / 32) ? sums[lane] : 0.0f;
+    partial = norm_warp_sum(partial);
+    const float mean = RuntimeDiv ? (partial / n_cols) : (partial / N);
+    const float scale = rsqrtf(mean + (RuntimeDiv ? epsilon : NG_RMS_EPS));
+#pragma unroll
+    for (int u = 0; u < MaxPerThr; ++u) {
+        const int col = tid + u * BlockSize;
+        if (col < N) norm_row[col] = scale * g_reg[u] * gam_row[col];
+    }
+}
+
+// 2D channel-tiled dilated conv + residual with 9-element register shift buffer (TileT tokens/thread):
+// loads weights once per TileT tokens, reads normalized 3.1x fewer times, zero integer division, 0-ULP bit-exact.
+template <int N, int H, int TileT>
+__global__ void conv_residual_batch_tiled_kernel(const float* __restrict__ history,
+                                                 const float* __restrict__ normalized,
+                                                 const uint16_t* __restrict__ weights,
+                                                 float* __restrict__ hidden,
+                                                 const float* __restrict__ gated,
+                                                 int T) {
+    constexpr int D = N * H;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= D) return;
+    const int t0 = int(blockIdx.y) * TileT;
+    if (t0 >= T) return;
+    const int t1 = (t0 + TileT < T) ? (t0 + TileT) : T;
+
+    const size_t woff = size_t(c) * 4;
+    const float w0 = __half2float(__ushort_as_half(weights[woff + 0]));
+    const float w1 = __half2float(__ushort_as_half(weights[woff + 1]));
+    const float w2 = __half2float(__ushort_as_half(weights[woff + 2]));
+    const float w3 = __half2float(__ushort_as_half(weights[woff + 3]));
+
+    const float* hist_c = history + size_t(c) * HISTORY;
+    auto load_tap = [&](int p) -> float {
+        return p >= 0 ? normalized[size_t(p) * D + c] : hist_c[9 + p];
+    };
+    float r0 = load_tap(t0 - 9);
+    float r1 = load_tap(t0 - 8);
+    float r2 = load_tap(t0 - 7);
+    float r3 = load_tap(t0 - 6);
+    float r4 = load_tap(t0 - 5);
+    float r5 = load_tap(t0 - 4);
+    float r6 = load_tap(t0 - 3);
+    float r7 = load_tap(t0 - 2);
+    float r8 = load_tap(t0 - 1);
+
+    for (int t = t0; t < t1; ++t) {
+        const size_t idx = size_t(t) * D + c;
+        const float x3 = normalized[idx];
+        float sum = ple_mul_rn(r0, w0);
+        sum = ple_add_rn(sum, ple_mul_rn(r3, w1));
+        sum = ple_add_rn(sum, ple_mul_rn(r6, w2));
+        sum = ple_add_rn(sum, ple_mul_rn(x3, w3));
+        const float activation = sum / (1.0f + expf(-sum));
+        hidden[idx] = ple_add_rn(hidden[idx], ple_add_rn(gated[idx], activation));
+        r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7; r7 = r8; r8 = x3;
+    }
 }
 // the history after the chunk: the last nine normalized rows (older ones from the history when T < 9)
 template <int N, int H>
@@ -277,18 +495,19 @@ template <int N, int H>
 void native_ple_postops_batch_impl(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                    float* query_norm, float* gated, float* gate, int T, void* stream) {
     constexpr int D = N * H;
+    constexpr int TileT = 32;
     static_assert(D % 256 == 0, "D must be a multiple of 256");
     if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gated || !gate)
         throw std::invalid_argument("native PLE postops batch: null input or empty batch");
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
-    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    rms_rep_kernel<N, H><<<rows, 1024, 0, st>>>(key, w.norm_key, key);
-    rms_rep_kernel<N, H><<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
-    gate_kernel<N><<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-    broadcast_batch_kernel<N, H><<<blocks, 256, 0, st>>>(value, gate, gated, T);
-    rms_rep_kernel<N, H><<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
-    conv_residual_batch_kernel<N, H><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
+    const dim3 conv_grid(unsigned(D / 256), unsigned((T + TileT - 1) / TileT));
+    fused_key_query_norm_gate_kernel<N, H, false><<<rows, 1024, 0, st>>>(
+        key, hidden, w.norm_key, w.norm_query, gate, 1.0f / std::sqrt(float(N)), N, NG_RMS_EPS);
+    fused_broadcast_rms_rep_kernel<N, H, false><<<rows, 1024, 0, st>>>(
+        value, gate, w.norm_conv, gated, query_norm, N, NG_RMS_EPS);
+    conv_residual_batch_tiled_kernel<N, H, TileT><<<conv_grid, 256, 0, st>>>(
+        history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_kernel<N, H><<<D / 256, 256, 0, st>>>(history, query_norm, T);
     launch_check();
 }
@@ -297,18 +516,19 @@ template <int N, int H>
 void native_ple_postops_batch_snap_impl(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                         float* query_norm, float* gated, float* gate, int T, float* snap, void* stream) {
     constexpr int D = N * H;
+    constexpr int TileT = 32;
     static_assert(D % 256 == 0, "D must be a multiple of 256");
     if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gated || !gate || !snap)
         throw std::invalid_argument("native PLE postops batch (snapshots): null input or empty batch");
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
-    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    rms_rep_rt_kernel<H><<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
-    rms_rep_rt_kernel<H><<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
-    gate_kernel<N><<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-    broadcast_batch_kernel<N, H><<<blocks, 256, 0, st>>>(value, gate, gated, T);
-    rms_rep_rt_kernel<H><<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
-    conv_residual_batch_kernel<N, H><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
+    const dim3 conv_grid(unsigned(D / 256), unsigned((T + TileT - 1) / TileT));
+    fused_key_query_norm_gate_kernel<N, H, true><<<rows, 1024, 0, st>>>(
+        key, hidden, w.norm_key, w.norm_query, gate, 1.0f / std::sqrt(float(N)), N, NG_RMS_EPS);
+    fused_broadcast_rms_rep_kernel<N, H, true><<<rows, 1024, 0, st>>>(
+        value, gate, w.norm_conv, gated, query_norm, N, NG_RMS_EPS);
+    conv_residual_batch_tiled_kernel<N, H, TileT><<<conv_grid, 256, 0, st>>>(
+        history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_snap_kernel<N, H><<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
     launch_check();
 }

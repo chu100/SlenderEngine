@@ -426,25 +426,31 @@ __constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1
 // qs[j], else the high nibble of qs[j - 16] - the split halves of iq4nl_dequant_row)
 template <int HeadDim>
 __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
-    constexpr int RowBytes = (HeadDim / 32) * 18;
+    (void) HeadDim;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int64_t r = i / HeadDim;
-    const int e = (int) (i - r * HeadDim), b = e >> 5, j = e & 31;
-    const uint8_t* blk = raw + r * RowBytes + b * 18;
-    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const int64_t blk_idx = i >> 5;
+    const int j = (int) (i & 31);
+    const uint8_t* blk = raw + blk_idx * 18;
+    float d = 0.0f;
+    if (j == 0) d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    d = __shfl_sync(0xFFFFFFFFu, d, 0);
     const uint8_t q = blk[2 + (j & 15)];
     out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
 }
 
 __global__ void ple_iq4nl_dequant_kernel_rt(const uint8_t* __restrict__ raw, int64_t n, int head_dim,
                                             int row_bytes, float* __restrict__ out) {
+    (void) head_dim;
+    (void) row_bytes;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int64_t r = i / head_dim;
-    const int e = (int) (i - r * head_dim), b = e >> 5, j = e & 31;
-    const uint8_t* blk = raw + r * row_bytes + b * 18;
-    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const int64_t blk_idx = i >> 5;
+    const int j = (int) (i & 31);
+    const uint8_t* blk = raw + blk_idx * 18;
+    float d = 0.0f;
+    if (j == 0) d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    d = __shfl_sync(0xFFFFFFFFu, d, 0);
     const uint8_t q = blk[2 + (j & 15)];
     out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
 }
@@ -471,24 +477,30 @@ namespace {
 // Bitwise identical to `strata::dequantize_q8_0` (`out[j] = d * (float) qs[j]`).
 template <int HeadDim>
 __global__ void ple_q8_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
-    constexpr int RowBytes = (HeadDim / 32) * 34;
+    (void) HeadDim;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int64_t r = i / HeadDim;
-    const int e = (int) (i - r * HeadDim), b = e >> 5, j = e & 31;
-    const uint8_t* blk = raw + r * RowBytes + b * 34;
-    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const int64_t blk_idx = i >> 5;
+    const int j = (int) (i & 31);
+    const uint8_t* blk = raw + blk_idx * 34;
+    float d = 0.0f;
+    if (j == 0) d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    d = __shfl_sync(0xFFFFFFFFu, d, 0);
     out[i] = d * (float) (int8_t) blk[2 + j];
 }
 
 __global__ void ple_q8_0_dequant_kernel_rt(const uint8_t* __restrict__ raw, int64_t n, int head_dim,
                                            int row_bytes, float* __restrict__ out) {
+    (void) head_dim;
+    (void) row_bytes;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int64_t r = i / head_dim;
-    const int e = (int) (i - r * head_dim), b = e >> 5, j = e & 31;
-    const uint8_t* blk = raw + r * row_bytes + b * 34;
-    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const int64_t blk_idx = i >> 5;
+    const int j = (int) (i & 31);
+    const uint8_t* blk = raw + blk_idx * 34;
+    float d = 0.0f;
+    if (j == 0) d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    d = __shfl_sync(0xFFFFFFFFu, d, 0);
     out[i] = d * (float) (int8_t) blk[2 + j];
 }
 
@@ -496,14 +508,20 @@ __global__ void ple_q8_0_dequant_kernel_rt(const uint8_t* __restrict__ raw, int6
 // Bitwise identical to `strata::dequantize_q5_0`: out[j] = (float)(val - 16) * d.
 template <int HeadDim>
 __global__ void ple_q5_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
-    constexpr int RowBytes = (HeadDim / 32) * 22;
+    (void) HeadDim;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int64_t r = i / HeadDim;
-    const int e = (int) (i - r * HeadDim), b = e >> 5, j = e & 31;
-    const uint8_t* blk = raw + r * RowBytes + b * 22;
-    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
-    const uint32_t h = (uint32_t) blk[2] | ((uint32_t) blk[3] << 8) | ((uint32_t) blk[4] << 16) | ((uint32_t) blk[5] << 24);
+    const int64_t blk_idx = i >> 5;
+    const int j = (int) (i & 31);
+    const uint8_t* blk = raw + blk_idx * 22;
+    float d = 0.0f;
+    uint32_t h = 0u;
+    if (j == 0) {
+        d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+        h = (uint32_t) blk[2] | ((uint32_t) blk[3] << 8) | ((uint32_t) blk[4] << 16) | ((uint32_t) blk[5] << 24);
+    }
+    d = __shfl_sync(0xFFFFFFFFu, d, 0);
+    h = __shfl_sync(0xFFFFFFFFu, h, 0);
     const uint8_t q = blk[6 + (j & 15)];
     const int low4 = (j < 16) ? (int) (q & 0x0F) : (int) (q >> 4);
     const int hi1 = (int) ((h >> j) & 1u);
@@ -513,13 +531,21 @@ __global__ void ple_q5_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t
 
 __global__ void ple_q5_0_dequant_kernel_rt(const uint8_t* __restrict__ raw, int64_t n, int head_dim,
                                            int row_bytes, float* __restrict__ out) {
+    (void) head_dim;
+    (void) row_bytes;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int64_t r = i / head_dim;
-    const int e = (int) (i - r * head_dim), b = e >> 5, j = e & 31;
-    const uint8_t* blk = raw + r * row_bytes + b * 22;
-    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
-    const uint32_t h = (uint32_t) blk[2] | ((uint32_t) blk[3] << 8) | ((uint32_t) blk[4] << 16) | ((uint32_t) blk[5] << 24);
+    const int64_t blk_idx = i >> 5;
+    const int j = (int) (i & 31);
+    const uint8_t* blk = raw + blk_idx * 22;
+    float d = 0.0f;
+    uint32_t h = 0u;
+    if (j == 0) {
+        d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+        h = (uint32_t) blk[2] | ((uint32_t) blk[3] << 8) | ((uint32_t) blk[4] << 16) | ((uint32_t) blk[5] << 24);
+    }
+    d = __shfl_sync(0xFFFFFFFFu, d, 0);
+    h = __shfl_sync(0xFFFFFFFFu, h, 0);
     const uint8_t q = blk[6 + (j & 15)];
     const int low4 = (j < 16) ? (int) (q & 0x0F) : (int) (q >> 4);
     const int hi1 = (int) ((h >> j) & 1u);
