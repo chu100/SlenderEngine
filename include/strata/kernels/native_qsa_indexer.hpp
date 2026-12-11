@@ -9,6 +9,11 @@ namespace strata::kernels {
 void native_qsa_indexer_set_enabled(bool enabled);
 bool native_qsa_indexer_enabled();
 
+// Pillar 09: Optional 0-ULP IEEE FP32 bit-plane split storage in `pooled` ([hi16[128], lo16[128]] per 512 B block,
+// zero extra VRAM vs flat FP32). Default false so existing flat-FP32 callers remain unchanged.
+void native_qsa_indexer_set_bitplane_split(bool enabled);
+bool native_qsa_indexer_bitplane_split();
+
 // Pinned F16 raw-key cache / F32 pooling / weighted RMSNorm / text IMRoPE.
 // Fixed single-sequence geometry: idx_dim=128, idx_block=4, n_rot=64.
 // Uses the existing buffers: tail[3,128] stores half-rounded raw values expanded

@@ -149,4 +149,29 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
 /// Read (and optionally reset) the two_pass::kStatCount device counters on `stream`.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 
+/// Pillar 09: Fused 1-pass streaming QSA prefill selection (CUDA sm_80+, default ON unless STRATA_SELECT_1PASS=0
+/// or STRATA_SELECT_TWO_PASS=0). Eliminates global S1 materialization, tp_band_kernel, and the redundant 2nd
+/// block_topk_radix_part_kernel while emitting 0-ULP bit-identical `ids` (memcmp == 0) vs exact IEEE FP32
+/// `qsa_block_scores` + `qsa_block_topk`.
+bool qsa_select_1pass_on();
+uint64_t qsa_select_1pass_key_bytes(int64_t n_blocks);
+uint64_t qsa_select_1pass_batch_bytes(int64_t nq_batch);
+int64_t qsa_select_1pass_batch_size(int64_t nq_total, int64_t n_blocks, uint64_t scratch_bytes);
+bool qsa_select_1pass_pack_keys(const float* pooled, int64_t n_blocks, void* key_scratch, uint64_t key_bytes,
+                                void* stream, bool pooled_fp16 = false);
+bool qsa_select_1pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                      int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids, const void* key_scratch,
+                      uint64_t key_bytes, void* batch_scratch, uint64_t batch_bytes, void* stream,
+                      int64_t active_blocks, bool pooled_fp16 = false);
+
+/// Pillar 09: 0-ULP IEEE FP32 Bit-Plane Split Indexer for long-context decode (`idx_hi16` truncated BF16 + `idx_lo16`).
+/// Each 512 B block stores `[hi16[128], lo16[128]]` (0 extra VRAM vs FP32). Scans only `hi16` (2x less DRAM BW) with
+/// certified Cauchy-Schwarz bound `err <= (2^-7 + 2^-18) * (sum_h ||q_h||_2) * ||k_hi||_2 + 2^-100`, reconstructing
+/// exact FP32 `(hi16 << 16) | lo16` only for borderline blocks -> 0-ULP bit-identical `ids` vs exact IEEE FP32.
+void qsa_pooled_pack_bitplane(const float* pooled_fp32, uint16_t* pooled_split, int64_t n_blocks, const QsaShapes& s,
+                              void* stream);
+bool qsa_select_decode_bitplane(const uint16_t* pooled_split, const float* dead, const float* q_idx,
+                                const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s,
+                                float* scores_scratch, float* eps_scratch, int32_t* ids, void* stream);
+
 }  // namespace strata::kernels

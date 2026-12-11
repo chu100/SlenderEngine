@@ -71,6 +71,53 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&ids_old, (size_t) (nq * cap) * 4), "malloc");
     ck(cudaMalloc(&ids_new, (size_t) (nq * cap) * 4), "malloc");
     const int64_t active = steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1;
+    if (std::getenv("QSA_BENCH_DECODE_SPLIT")) {
+        uint16_t* d_split = nullptr;
+        float* d_eps = nullptr;
+        ck(cudaMalloc(&d_split, (size_t) (max_blocks * 256) * sizeof(uint16_t)), "malloc split");
+        ck(cudaMalloc(&d_eps, (size_t) (nq * max_blocks) * sizeof(float)), "malloc eps");
+        k::qsa_pooled_pack_bitplane(d_pooled, d_split, max_blocks, s, nullptr);
+        k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_old, nullptr, -1);
+        k::qsa_block_topk(sc_old, d_steps, nq, max_blocks, cap, s, ids_old, nullptr);
+        ck(cudaMemset(ids_new, 0xff, (size_t) (nq * cap) * 4), "memset ids_new");
+        if (!k::qsa_select_decode_bitplane(d_split, d_dead, d_q, d_steps, nq, max_blocks, cap, s, sc_new, d_eps,
+                                           ids_new, nullptr)) {
+            std::fprintf(stderr, "qsa_select_decode_bitplane declined\n");
+            return 2;
+        }
+        ck(cudaDeviceSynchronize(), "sync decode split");
+        std::vector<int32_t> ha((size_t) (nq * cap)), hb(ha.size());
+        ck(cudaMemcpy(ha.data(), ids_old, ha.size() * 4, cudaMemcpyDeviceToHost), "down old");
+        ck(cudaMemcpy(hb.data(), ids_new, hb.size() * 4, cudaMemcpyDeviceToHost), "down split");
+        int64_t exact = 0;
+        for (int64_t i = 0; i < nq; ++i) {
+            const int64_t w = steps[(size_t) (i * k::kStepCount + k::kStepWidth)];
+            exact += (std::memcmp(ha.data() + i * cap, hb.data() + i * cap, (size_t) w * 4) == 0);
+        }
+        cudaEvent_t a0, a1;
+        cudaEventCreate(&a0); cudaEventCreate(&a1);
+        auto timed_d = [&](auto f) {
+            cudaEventRecord(a0);
+            for (int r = 0; r < reps; ++r) f();
+            cudaEventRecord(a1); cudaEventSynchronize(a1);
+            float ms = 0; cudaEventElapsedTime(&ms, a0, a1);
+            return ms / (float) reps;
+        };
+        const float t_ref = timed_d([&] {
+            k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_old, nullptr, -1);
+            k::qsa_block_topk(sc_old, d_steps, nq, max_blocks, cap, s, ids_old, nullptr);
+        });
+        const float t_bp = timed_d([&] {
+            k::qsa_select_decode_bitplane(d_split, d_dead, d_q, d_steps, nq, max_blocks, cap, s, sc_new, d_eps,
+                                          ids_new, nullptr);
+        });
+        std::printf("%s decode bitplane ctx %lld, %lld queries: scores+topk %.3f -> %.3f ms (%.2fx), "
+                    "0-ULP memcmp identical %lld/%lld\n",
+                    exact == nq ? "PASS" : "FAIL", (long long) ctx, (long long) nq, t_ref, t_bp, t_ref / t_bp,
+                    (long long) exact, (long long) nq);
+        cudaFree(d_split); cudaFree(d_eps);
+        return exact == nq ? 0 : 1;
+    }
     if (std::getenv("QSA_BENCH_DECODE")) {   // a decode window's call: no block count (block_scores_multi_kernel)
         auto run_dec = [&] { k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_old, nullptr, -1); };
         run_dec();
@@ -209,5 +256,46 @@ int main(int argc, char** argv) {
                 "mean %.2g max %.2g; selections identical %lld/%lld, cells differing %.4f%%\n", (long long) ctx,
                 (long long) nq, (long long) active, t_old, t_new, t_old / t_new, t_tk, sum_rel / std::max(1.0, n_rel),
                 max_rel, (long long) same_sel, (long long) nq, cells_all ? 100.0 * (double) cells_diff / (double) cells_all : 0.0);
-    return acc_ok && reg_same == nq ? 0 : 1;
+    std::fflush(stdout);
+
+    bool p1_ok = true;
+    if (k::qsa_select_1pass_on()) {
+        const uint64_t kbytes = k::qsa_select_1pass_key_bytes(active);
+        const uint64_t bbytes = k::qsa_select_1pass_batch_bytes(nq);
+        void *d_kscr = nullptr, *d_bscr = nullptr;
+        int32_t* ids_p1 = nullptr;
+        ck(cudaMalloc(&d_kscr, kbytes + 256), "malloc kscr");
+        ck(cudaMalloc(&d_bscr, bbytes + 256), "malloc bscr");
+        ck(cudaMalloc(&ids_p1, (size_t) (nq * cap) * 4), "malloc ids_p1");
+        ck(cudaMemset(ids_p1, 0xff, (size_t) (nq * cap) * 4), "memset ids_p1");
+        if (!k::qsa_select_1pass_pack_keys(d_pooled, active, d_kscr, kbytes, nullptr, false) ||
+            !k::qsa_select_1pass(d_pooled, d_dead, d_q, d_steps, nq, active, cap, s, ids_p1, d_kscr, kbytes, d_bscr,
+                                 bbytes, nullptr, active, false)) {
+            std::fprintf(stderr, "FAIL: qsa_select_1pass declined\n");
+            p1_ok = false;
+        } else {
+            ck(cudaDeviceSynchronize(), "sync p1");
+            std::vector<int32_t> ip1((size_t) (nq * cap));
+            ck(cudaMemcpy(ip1.data(), ids_p1, ip1.size() * 4, cudaMemcpyDeviceToHost), "down p1");
+            int64_t p1_exact = 0;
+            for (int64_t i = 0; i < nq; ++i) {
+                const int64_t w = steps[(size_t) (i * k::kStepCount + k::kStepWidth)];
+                p1_exact += (std::memcmp(ia.data() + i * cap, ip1.data() + i * cap, (size_t) w * 4) == 0);
+            }
+            p1_ok = (p1_exact == nq);
+            const float t_p1 = timed([&] {
+                k::qsa_select_1pass(d_pooled, d_dead, d_q, d_steps, nq, active, cap, s, ids_p1, d_kscr, kbytes, d_bscr,
+                                    bbytes, nullptr, active, false);
+            });
+            const float t_pack = timed([&] {
+                k::qsa_select_1pass_pack_keys(d_pooled, active, d_kscr, kbytes, nullptr, false);
+            });
+            std::printf("%s 1-pass fused vs exact FP32 (scores+topk %.3f ms -> fused %.3f ms, %.2fx; pack_keys %.3f ms): "
+                        "0-ULP memcmp identical %lld/%lld\n",
+                        p1_ok ? "PASS" : "FAIL", t_new + t_tk2, t_p1, (t_new + t_tk2) / t_p1, t_pack,
+                        (long long) p1_exact, (long long) nq);
+        }
+        cudaFree(d_kscr); cudaFree(d_bscr); cudaFree(ids_p1);
+    }
+    return acc_ok && reg_same == nq && p1_ok ? 0 : 1;
 }

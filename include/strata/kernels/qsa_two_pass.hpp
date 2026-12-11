@@ -59,9 +59,10 @@ constexpr int kCandCap = 5120;
 constexpr int kResCap = 128;
 constexpr int kSampleStride = 32;             ///< the candidate threshold comes from every 32nd block, as the
                                               ///< prompt top-k's sample kernel does
-/// The calls (a batch of up to 256+ queries) that take the two-pass path by default: the batch's last query has at
-/// least this many blocks (16,384 cells).  STRATA_SELECT_TWO_PASS_MIN=<blocks> moves it (0: every call).
-constexpr int64_t kMinBlocksDefault = 4096;
+/// The calls (a batch of up to 256+ queries) that take the two-pass / 1-pass fused path by default:
+/// the batch's last query has at least this many blocks (2,048 cells, so Layer-Major sub=4096 and
+/// chunked 8192 early chunks activate cleanly). STRATA_SELECT_TWO_PASS_MIN=<blocks> moves it (0: every call).
+constexpr int64_t kMinBlocksDefault = 512;
 
 /// Target L2 score-matrix footprint for chunk-reach query window sizing (<= 24 MiB keeps scores L2-resident
 /// between the scorer and top-k across RTX 4070 Ti / 5060 Ti / 5090).

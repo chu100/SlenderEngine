@@ -6026,6 +6026,53 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                              strata::kernels::kStepNBid)];
                         const int64_t n_blks = chunk_last_blk + 1;
                         const uint64_t attn_bytes = (uint64_t) T * (uint64_t) (std::min)(QDIM, ZV) * 4ull;
+                        static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                        bool any_sparse_chunk = !qsa_dense_fast_on();
+                        for (int64_t ti = 0; !any_sparse_chunk && ti < T; ++ti) {
+                            const size_t base = (size_t) ti * strata::kernels::kStepCount;
+                            if (m.steps_host[base + strata::kernels::kStepNKv] > m.steps_host[base + strata::kernels::kStepWidth])
+                                any_sparse_chunk = true;
+                        }
+                        const int64_t p1_batch =
+                            (any_sparse_chunk && !old_sel && strata::kernels::qsa_select_1pass_on() &&
+                             n_blks >= strata::kernels::qsa_two_pass_min_blocks())
+                                ? strata::kernels::qsa_select_1pass_batch_size(T, n_blks, attn_bytes)
+                                : 0;
+                        bool p1_done = false;
+                        if (p1_batch > 0) {
+                            const uint64_t key_bytes = strata::kernels::qsa_select_1pass_key_bytes(n_blks);
+                            const uint64_t batch_bytes = attn_bytes - key_bytes;
+                            void* const key_scratch = m.attn;
+                            void* const batch_scratch = reinterpret_cast<uint8_t*>(m.attn) + key_bytes;
+                            if (strata::kernels::qsa_select_1pass_pack_keys(st.idx_pooled, n_blks, key_scratch,
+                                                                            key_bytes, m.cs, st.idx_fp16)) {
+                                p1_done = true;
+                                for (int64_t t0 = 0; t0 < T; t0 += p1_batch) {
+                                    const int64_t nb = (std::min)(p1_batch, T - t0);
+                                    const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
+                                    const int64_t active =
+                                        (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
+                                                                         strata::kernels::kStepNBid)] + 1;
+                                    bool all_dense = qsa_dense_fast_on();
+                                    for (int64_t ti = t0; all_dense && ti < t0 + nb; ++ti) {
+                                        const size_t base = (size_t) ti * strata::kernels::kStepCount;
+                                        if (m.steps_host[base + strata::kernels::kStepNKv] > m.steps_host[base + strata::kernels::kStepWidth])
+                                            all_dense = false;
+                                    }
+                                    if (all_dense) {
+                                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, n_blks, m.cap, s,
+                                                                        m.sel_ids + t0 * m.cap, m.cs, active);
+                                    } else if (!strata::kernels::qsa_select_1pass(
+                                                   st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb, n_blks, m.cap,
+                                                   s, m.sel_ids + t0 * m.cap, key_scratch, key_bytes, batch_scratch,
+                                                   batch_bytes, m.cs, active, st.idx_fp16)) {
+                                        p1_done = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!p1_done) {
                         const bool fp16_unpack_ok = !st.idx_fp16 || (st.idx_pooled != nullptr && s.idx_dim == 128 &&
                                                                      n_blks > 0 && (((uintptr_t) st.idx_pooled & 15u) == 0));
                         const uint64_t pool_f32_bytes =
@@ -6037,7 +6084,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                              n_blks >= strata::kernels::qsa_two_pass_min_blocks();
                         const auto sw = strata::kernels::qsa_select_window(
                             T, m.sel_batch, m.max_blocks, chunk_last_blk, want_tp ? tp_bytes : 0);
-                        static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
                         const bool tp_fits = !old_sel && want_tp &&
                                              tp_bytes >= strata::kernels::qsa_two_pass_scratch_bytes(sw.batch, sw.stride);
                         const float* pooled_tp = st.idx_pooled;
@@ -6078,6 +6124,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sw.stride, m.cap, s,
                                                             m.sel_ids + t0 * m.cap, m.cs, active);
+                        }
                         }
                     }
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
@@ -12323,6 +12370,53 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                  strata::kernels::kStepNBid)];
                             const int64_t n_blks = chunk_last_blk + 1;
                             const uint64_t attn_bytes = (uint64_t) T * (uint64_t) (std::min)(QDIM, ZV) * 4ull;
+                            static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                            bool sub_any_sparse = !qsa_dense_fast_on();
+                            for (int64_t ti = 0; !sub_any_sparse && ti < T; ++ti) {
+                                const size_t base = (size_t) ti * strata::kernels::kStepCount;
+                                if (m.steps_host[base + strata::kernels::kStepNKv] > m.steps_host[base + strata::kernels::kStepWidth])
+                                    sub_any_sparse = true;
+                            }
+                            const int64_t p1_batch =
+                                (sub_any_sparse && !old_sel && strata::kernels::qsa_select_1pass_on() &&
+                                 n_blks >= strata::kernels::qsa_two_pass_min_blocks())
+                                    ? strata::kernels::qsa_select_1pass_batch_size(T, n_blks, attn_bytes)
+                                    : 0;
+                            bool p1_done = false;
+                            if (p1_batch > 0) {
+                                const uint64_t key_bytes = strata::kernels::qsa_select_1pass_key_bytes(n_blks);
+                                const uint64_t batch_bytes = attn_bytes - key_bytes;
+                                void* const key_scratch = m.attn;
+                                void* const batch_scratch = reinterpret_cast<uint8_t*>(m.attn) + key_bytes;
+                                if (strata::kernels::qsa_select_1pass_pack_keys(st.idx_pooled, n_blks, key_scratch,
+                                                                                key_bytes, cs, st.idx_fp16)) {
+                                    p1_done = true;
+                                    for (int64_t q0 = 0; q0 < T; q0 += p1_batch) {
+                                        const int64_t nb = (std::min)(p1_batch, T - q0);
+                                        const int32_t* steps0 = m.steps_dev + q0 * strata::kernels::kStepCount;
+                                        const int64_t active =
+                                            (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
+                                                                             strata::kernels::kStepNBid)] + 1;
+                                        bool all_dense = qsa_dense_fast_on();
+                                        for (int64_t ti = q0; all_dense && ti < q0 + nb; ++ti) {
+                                            const size_t base = (size_t) ti * strata::kernels::kStepCount;
+                                            if (m.steps_host[base + strata::kernels::kStepNKv] > m.steps_host[base + strata::kernels::kStepWidth])
+                                                all_dense = false;
+                                        }
+                                        if (all_dense) {
+                                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, n_blks, m.cap, s,
+                                                                            m.sel_ids + q0 * m.cap, cs, active);
+                                        } else if (!strata::kernels::qsa_select_1pass(
+                                                       st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb, n_blks,
+                                                       m.cap, s, m.sel_ids + q0 * m.cap, key_scratch, key_bytes,
+                                                       batch_scratch, batch_bytes, cs, active, st.idx_fp16)) {
+                                            p1_done = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!p1_done) {
                             const bool fp16_unpack_ok = !st.idx_fp16 || (st.idx_pooled != nullptr && s.idx_dim == 128 &&
                                                                          n_blks > 0 && (((uintptr_t) st.idx_pooled & 15u) == 0));
                             const uint64_t pool_f32_bytes =
@@ -12334,13 +12428,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                  n_blks >= strata::kernels::qsa_two_pass_min_blocks();
                             const auto sw = strata::kernels::qsa_select_window(
                                 T, m.sel_batch, m.max_blocks, chunk_last_blk, want_tp ? tp_bytes : 0);
-                            static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
-                            bool sub_any_sparse = !qsa_dense_fast_on();
-                            for (int64_t ti = 0; !sub_any_sparse && ti < T; ++ti) {
-                                const size_t base = (size_t) ti * strata::kernels::kStepCount;
-                                if (m.steps_host[base + strata::kernels::kStepNKv] > m.steps_host[base + strata::kernels::kStepWidth])
-                                    sub_any_sparse = true;
-                            }
                             const bool tp_fits = sub_any_sparse && !old_sel && want_tp &&
                                                  tp_bytes >= strata::kernels::qsa_two_pass_scratch_bytes(sw.batch, sw.stride);
                             const float* pooled_tp = st.idx_pooled;
@@ -12380,6 +12467,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 }
                                 strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sw.stride, m.cap, s,
                                                                 m.sel_ids + q0 * m.cap, cs, active);
+                            }
                             }
                         }
                         const strata::kernels::QsaAttnPools pools =
