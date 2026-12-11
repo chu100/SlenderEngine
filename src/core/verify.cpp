@@ -63,9 +63,13 @@
 #include "strata/kernels/ple_p2p.hpp"
 #include "strata/kernels/q80_bitplane_head.hpp"
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 namespace strata::kernels {
 void q80_bp_set_thread_nonfinite(uint32_t* out_nonfinite, int nonfinite_stride) noexcept;
+}  // namespace strata::kernels
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+namespace strata::kernels {
 void native_router_topk_doorbell_hitplan(const float* logits, int32_t* ids, float* weights,
                                          int n_expert, int k, int n_tok,
                                          const float* x, int64_t n_x, float* x_out, int32_t* ids_out,
@@ -977,7 +981,7 @@ bool fuse_convab_on() {
 // Captures the 2-stage 0-ULP exact Q8_0 bit-plane greedy argmax inside non-batch verify graphs (T <= 8), lazily
 // materializing full head_logits_ only for sampled/penalized/biased/logprobs/copy_logits requests.
 bool verify_bp_head_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
     static const bool on = [] {
@@ -1002,7 +1006,7 @@ bool fuse_wide_on() {
 }
 
 bool verify_bp_head_batch_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
     static const bool on = [] {
@@ -5427,7 +5431,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
       // graphs and all-greedy batch graphs (sampled non-batch graphs use exec_samp_ with rec_force_full_logits_,
       // and sampled batch graphs use single-pass full-logits q80_bp_mmvq_inplace).
       const bool use_bp_head =
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
           !rec_force_full_logits_ && !lora_has_output() && verify_bp_head_on() && head_ != nullptr && head_->loaded() && head_->bitplane_ready() &&
           (!batch_rec_ || batch_bp_rec_) && T >= 1 && T <= strata::kernels::kQ80BpMaxCols && tap_file_ == nullptr &&
           strata::kernels::q80_bp_supported((int) N, T);
@@ -5517,7 +5521,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (head_ != nullptr && head_->loaded()) {
             try {
                 if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);   // (else the fused read wrote this chunk's image at xq_)
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 if (use_bp_head) {
                     struct BpNfGuard {
                         bool active;
@@ -5694,7 +5698,7 @@ void Verifier::refresh_ar() {
 }
 
 bool Verifier::want_samp_graph(int T, bool measure) const {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     const bool pen_active = hist_d_ != nullptr &&
                             (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
@@ -8046,7 +8050,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     }
     refresh_ar();
     batch_bp_rec_ =
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         !lora_has_output() && verify_bp_head_on() && verify_bp_head_batch_on() && le_ >= g.n_layers &&
         head_ != nullptr && head_->loaded() && head_->bitplane_ready() &&
         S >= 1 && S <= strata::kernels::kQ80BpMaxCols && tap_file_ == nullptr &&

@@ -263,7 +263,7 @@ static std::filesystem::path exe_dir_path() {
 // Item D2-inplace: true when zero-extra-VRAM in-place Q8_0 bit-plane repacking is requested via
 // STRATA_Q80_BP_HEAD_INPLACE=1 (or STRATA_Q80_BP_HEAD=inplace).
 static bool bitplane_inplace_wanted() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
     if (const char* v = std::getenv("STRATA_Q80_BP_HEAD_INPLACE"); v != nullptr && v[0] != '\0') {

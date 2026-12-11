@@ -761,6 +761,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_select_bench_fp32_tiled COMMAND qsa_select_bench 131072 256 3 262144)
     set_tests_properties(qsa_select_bench_fp32_tiled PROPERTIES ENVIRONMENT "STRATA_SELECT_SIMT=1")
   endif()
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_HIP)
+    add_executable(q80_bitplane_head_test src/kernels/q80_bitplane_head_test.cpp)
+    target_link_libraries(q80_bitplane_head_test PRIVATE strata_kernels strata_hip_runtime)
+    add_test(NAME q80_bitplane_head_test COMMAND q80_bitplane_head_test)
+    set_tests_properties(q80_bitplane_head_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   # the same on CUDA: the tensor-core scorer (sm_80+) or the FP32 tiled one (below sm_80, and forced on any card by
   # STRATA_QSA_WARP=1 in the second test) against the warp kernel and FP64, at 32K and 131K
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)

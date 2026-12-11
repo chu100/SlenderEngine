@@ -291,7 +291,8 @@ void NativeHead::unload() {
         room_bp_pinned_ = false;
     }
     if (vhead_bp_) { strata::kernels::vhead_bitplane_destroy(vhead_bp_); vhead_bp_ = nullptr; }
-    if (bp_hi_) cudaFree(bp_hi_);
+    if (bp_hi_) { strata::kernels::q80_bp_release(bp_hi_); cudaFree(bp_hi_); }
+    if (bp_inplace_ && weights_) strata::kernels::q80_bp_release(weights_);
     if (bp_scratch_) cudaFree(bp_scratch_);
     if (bp_xq_) cudaFree(bp_xq_);
     bp_hi_ = nullptr;
@@ -411,8 +412,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        // Item D2: 2-stage 0-ULP exact Q8_0 bit-plane LM head (default ON on CUDA sm_80+ for N=2048 or N=2560).
+#if !defined(STRATA_HIP_GFX906)
+        // Item D2: 2-stage 0-ULP exact Q8_0 bit-plane LM head (CUDA sm_75+ and HIP wave32 RDNA2/3/4, N=2048 or 2560).
         // Keeps `weights_` intact as standard GGUF Q8_0 so verify.cpp / mtp.cpp / dflash2.cpp stay compatible,
         // allocating only the 26 B/block hi_plane + scratch when >= 512 MiB VRAM headroom remains.
         {
@@ -423,10 +424,14 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 strata::kernels::q80_bp_supported(n_in_, 1)) {
                 cudaDeviceProp prop{};
                 int dev = device_ >= 0 ? device_ : 0;
-                const bool sm75_plus = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-                                        (strata::cc_major_of(prop.major) * 10 + strata::cc_minor_of(prop.minor)) >= 75);
-                if (!sm75_plus) (void) cudaGetLastError();
-                if (sm75_plus) {
+#if defined(STRATA_USE_HIP)
+                const bool arch_ok = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.warpSize == 32);
+#else
+                const bool arch_ok = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                                      (strata::cc_major_of(prop.major) * 10 + strata::cc_minor_of(prop.minor)) >= 75);
+#endif
+                if (!arch_ok) (void) cudaGetLastError();
+                if (arch_ok) {
                     const size_t hi_b = strata::kernels::q80_bp_hi_bytes(n_in_, n_out_);
                     const size_t sc_b = strata::kernels::q80_bp_scratch_bytes(n_out_, strata::kernels::kQ80BpMaxCols);
                     const size_t xq_b = strata::kernels::native_q8_1_bytes(n_in_, strata::kernels::kQ80BpMaxCols);
@@ -451,17 +456,20 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                                     bp_hi_ = hi;
                                     bp_scratch_ = sc;
                                     bp_xq_ = xq;
-                                    bp_vram_bytes_ = need;
+                                    bp_vram_bytes_ = need + strata::kernels::q80_bp_svd_vram_bytes(hi);
+                                    const int s0_bits = strata::kernels::q80_bp_svd_rank(hi);
                                     std::fprintf(stderr,
                                                  "slenderengine: native head: 2-stage exact Q8_0 bit-plane ready "
-                                                 "(N=%d, V=%d, %.1f MiB hi-plane, 76.5%% Stage-1 traffic)\n",
-                                                 n_in_, n_out_, (double) hi_b / 1048576.0);
+                                                 "(N=%d, V=%d, %.1f MiB hi-plane, Stage-0 WHT=%db)\n",
+                                                 n_in_, n_out_, (double) hi_b / 1048576.0, s0_bits);
                                 } else {
                                     (void) cudaGetLastError();
+                                    strata::kernels::q80_bp_release(hi);
                                     cudaFree(hi); cudaFree(sc); cudaFree(xq);
                                 }
                             } catch (const std::exception&) {
                                 (void) cudaGetLastError();
+                                strata::kernels::q80_bp_release(hi);
                                 cudaFree(hi); cudaFree(sc); cudaFree(xq);
                             }
                         } else {
@@ -481,6 +489,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 }
             }
         }
+#if !defined(STRATA_USE_HIP)
         // Wave E2: 4-bit nibble-packed Q4_K (12) / Q5_K (13) / Q6_K (14) 2-stage exact bit-plane LM head on CUDA sm_80+.
         // Keeps q80_bitplane_head above intact for Q8_0 (8), and keeps weights_ intact as standard GGUF blocks.
         {
@@ -530,6 +539,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             }
         }
 #endif
+#endif
         return true;
     } catch (const std::exception& error) {
         err = std::string("native head: ") + error.what();
@@ -541,7 +551,7 @@ bool NativeHead::to_host(std::string& err) {
     if (weights_ == nullptr || host_ != nullptr || bp_inplace_ || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked in place: those stay in VRAM)
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     if (vhead_bp_) { strata::kernels::vhead_bitplane_destroy(vhead_bp_); vhead_bp_ = nullptr; }
-    if (bp_hi_) { cudaFree(bp_hi_); bp_hi_ = nullptr; }
+    if (bp_hi_) { strata::kernels::q80_bp_release(bp_hi_); cudaFree(bp_hi_); bp_hi_ = nullptr; }
     if (bp_scratch_) { cudaFree(bp_scratch_); bp_scratch_ = nullptr; }
     if (bp_xq_) { cudaFree(bp_xq_); bp_xq_ = nullptr; }
     bp_vram_bytes_ = 0;
@@ -753,6 +763,7 @@ bool NativeHead::enable_bitplane_inplace(std::string& err) {
     const size_t sc_b = strata::kernels::q80_bp_scratch_bytes(n_out_, strata::kernels::kQ80BpMaxCols);
     const size_t xq_b = strata::kernels::native_q8_1_bytes(n_in_, strata::kernels::kQ80BpMaxCols);
     if (bp_hi_ != nullptr) {
+        strata::kernels::q80_bp_release(bp_hi_);
         cudaFree(bp_hi_);
         bp_hi_ = nullptr;
         bp_vram_bytes_ = (bp_scratch_ ? sc_b : 0) + (bp_xq_ ? xq_b : 0);
@@ -777,10 +788,12 @@ bool NativeHead::enable_bitplane_inplace(std::string& err) {
     }
     bp_inplace_ = true;
     room_sum_ = 0;   // bytes in weights_ changed from raw Q8_0 to 4+2+2 bit-planes
-    bp_vram_bytes_ = (uint64_t) sc_b + (uint64_t) xq_b;
+    const uint64_t s0_b = (uint64_t) strata::kernels::q80_bp_svd_vram_bytes(weights_);
+    const int s0_bits = strata::kernels::q80_bp_svd_rank(weights_);
+    bp_vram_bytes_ = (uint64_t) sc_b + (uint64_t) xq_b + s0_b;
     std::fprintf(stderr,
-                 "slenderengine: native head: Q8_0 bit-plane repacked IN PLACE (N=%d, V=%d, 0 extra weight VRAM, %.1f MiB scratch)\n",
-                 n_in_, n_out_, (double) bp_vram_bytes_ / 1048576.0);
+                 "slenderengine: native head: Q8_0 bit-plane repacked IN PLACE (N=%d, V=%d, 0 extra weight VRAM, %.1f MiB scratch, Stage-0 WHT=%db [%.1f MiB])\n",
+                 n_in_, n_out_, (double) (sc_b + xq_b) / 1048576.0, s0_bits, (double) s0_b / 1048576.0);
     return true;
 }
 

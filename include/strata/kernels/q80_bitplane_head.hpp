@@ -104,4 +104,14 @@ void q80_bp_mmvq_inplace(const void* bp_weights, const void* x_q8_1,
 /// Synchronizes stream before reading.
 void q80_bp_get_survivors(const void* scratch, int ncols, uint32_t* out_counts, void* stream);
 
+/// Release cached auxiliary metadata (residual norms, Stage-0 SVD subspace tables, hot-seed ring)
+/// associated with `key` (hi_plane or in-place bp_weights) before freeing the weight buffer.
+void q80_bp_release(const void* key) noexcept;
+
+/// Return the active Stage-0 exact SVD rank (0, 64, 128, or 256) cached for `key`, or 0 if disabled.
+int q80_bp_svd_rank(const void* key) noexcept;
+
+/// Return permanent VRAM bytes consumed by cached Stage-0 WHT/subspace tables for `key` (0 if disabled).
+std::size_t q80_bp_svd_vram_bytes(const void* key) noexcept;
+
 }  // namespace strata::kernels

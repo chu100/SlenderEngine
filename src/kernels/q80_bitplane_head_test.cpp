@@ -177,6 +177,8 @@ bool run_correctness_case(const char* label, int n_in, int n_out, int ncols,
     CHECK_CUDA(cudaMalloc(&d_out_val, static_cast<size_t>(ncols) * sizeof(float)));
 
     auto cleanup = [&]() {
+        q80_bp_release(d_hi);
+        q80_bp_release(d_bp);
         cudaFree(d_w); cudaFree(d_bp); cudaFree(d_hi); cudaFree(d_lo);
         cudaFree(d_x); cudaFree(d_xq); cudaFree(d_y_ref); cudaFree(d_y_bp);
         cudaFree(d_sc); cudaFree(d_out_id); cudaFree(d_out_val);
@@ -301,7 +303,7 @@ bool run_benchmark(int n_in, int n_out, cudaStream_t s) {
     CHECK_CUDA(cudaMalloc(&d_lo, lo_bytes));
     CHECK_CUDA(cudaMalloc(&d_x, x_host.size() * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&d_xq, xq_bytes));
-    CHECK_CUDA(cudaMalloc(&d_xil, xil_bytes));
+    if (xil_bytes > 0) CHECK_CUDA(cudaMalloc(&d_xil, xil_bytes));
     CHECK_CUDA(cudaMalloc(&d_y, y_bytes));
     CHECK_CUDA(cudaMalloc(&d_sc, sc_bytes));
     CHECK_CUDA(cudaMalloc(&d_id, kMaxT * sizeof(int32_t)));
@@ -320,8 +322,9 @@ bool run_benchmark(int n_in, int n_out, cudaStream_t s) {
     const int kIters = 25;
 
     for (int T = 1; T <= kMaxT; ++T) {
+        const bool use_il = native_mmvq_il_supported(8, T, n_out);
         native_quantize_q8_1(d_x, d_xq, n_in, T, s);
-        if (T >= 2) native_q8_1_interleave(d_xq, d_xil, n_in, T, s);
+        if (use_il && T >= 2) native_q8_1_interleave(d_xq, d_xil, n_in, T, s);
 
         // Verify 0-ULP exactness on the benchmark matrix first
         native_q8_0_mmvq(d_w, d_xq, d_y, n_in, n_out, T, s);
@@ -347,7 +350,6 @@ bool run_benchmark(int n_in, int n_out, cudaStream_t s) {
         }
 
         // Time baseline native_mmvq_il / native_q8_0_mmvq
-        const bool use_il = native_mmvq_il_supported(8, T, n_out);
         for (int i = 0; i < kWarmup; ++i) {
             if (use_il) native_mmvq_il(8, d_w, d_xq, T >= 2 ? d_xil : d_xq, d_y, n_in, n_out, T, s);
             else native_q8_0_mmvq(d_w, d_xq, d_y, n_in, n_out, T, s);
@@ -381,16 +383,175 @@ bool run_benchmark(int n_in, int n_out, cudaStream_t s) {
         for (uint32_t v : surv) avg_surv += double(v);
         avg_surv /= double(T);
 
-        std::printf("  T=%d: Q8_0=%.3f ms | BitPlane=%.3f ms | speedup=%.2fx | avg Stage-1 survivors=%.1f / %d (%.4f%%)\n",
-                    T, base_ms, bp_ms, base_ms / std::max(bp_ms, 1e-6f),
+        std::printf("  T=%d (SVD r=%d): Q8_0=%.3f ms | BitPlane=%.3f ms | speedup=%.2fx | avg exact survivors=%.1f / %d (%.4f%%)\n",
+                    T, q80_bp_svd_rank(d_hi), base_ms, bp_ms, base_ms / std::max(bp_ms, 1e-6f),
                     avg_surv, n_out, 100.0 * avg_surv / double(n_out));
     }
 
+    q80_bp_release(d_hi);
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);
     cudaFree(d_w); cudaFree(d_hi); cudaFree(d_lo);
-    cudaFree(d_x); cudaFree(d_xq); cudaFree(d_xil);
+    cudaFree(d_x); cudaFree(d_xq);
+    if (d_xil != nullptr) cudaFree(d_xil);
     cudaFree(d_y); cudaFree(d_sc); cudaFree(d_id); cudaFree(d_val);
+    return true;
+}
+
+bool run_exhaustive_1024_parity(cudaStream_t s) {
+    using namespace strata::kernels;
+    constexpr int n_in = 2048;
+    constexpr int n_out = 16384;
+    constexpr int kTotalVecs = 1024;
+    constexpr int kBatchT = 8;
+
+    // Build an anisotropic LLM-like LM head matrix W = A * B^T + noise (rank-96 strong spectrum + full-rank tail),
+    // plus adversarial near-tie rows and negative scales.
+    std::mt19937_64 rng(0x50101010ull);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    constexpr int kLatent = 96;
+    std::vector<float> basis(static_cast<size_t>(kLatent) * n_in);
+    for (int j = 0; j < kLatent; ++j) {
+        double n2 = 0.0;
+        for (int k = 0; k < n_in; ++k) {
+            const float v = nd(rng);
+            basis[static_cast<size_t>(j) * n_in + k] = v;
+            n2 += double(v) * double(v);
+        }
+        const float inv = float(1.0 / std::sqrt(std::max(n2, 1e-12)));
+        for (int k = 0; k < n_in; ++k) basis[static_cast<size_t>(j) * n_in + k] *= inv;
+    }
+
+    const size_t row_bytes = static_cast<size_t>(n_in / 32) * 34u;
+    std::vector<uint8_t> w_host(static_cast<size_t>(n_out) * row_bytes);
+    std::vector<float> row_f(n_in);
+    std::vector<float> coeff(kLatent);
+    for (int r = 0; r < n_out; ++r) {
+        std::fill(row_f.begin(), row_f.end(), 0.0f);
+        for (int j = 0; j < kLatent; ++j) {
+            const float decay = 1.0f / (1.0f + 0.06f * float(j));
+            coeff[j] = nd(rng) * decay * 0.25f;
+        }
+        for (int j = 0; j < kLatent; ++j) {
+            const float c = coeff[j];
+            const float* bj = basis.data() + static_cast<size_t>(j) * n_in;
+            for (int k = 0; k < n_in; ++k) row_f[k] += c * bj[k];
+        }
+        for (int k = 0; k < n_in; ++k) row_f[k] += 0.008f * nd(rng);
+        quantize_q8_0_row(row_f.data(), n_in, w_host.data() + static_cast<size_t>(r) * row_bytes, (r & 15) == 0);
+    }
+
+    // Plant adversarial near-tie pairs (1e-5 difference) and exact ties
+    {
+        std::vector<float> base_dir(n_in);
+        for (int k = 0; k < n_in; ++k) {
+            base_dir[k] = 0.4f * basis[k] + 0.3f * basis[n_in + k] + 0.02f * nd(rng);
+        }
+        quantize_q8_0_row(base_dir.data(), n_in, w_host.data() + static_cast<size_t>(777) * row_bytes, false);
+        for (int k = 0; k < n_in; ++k) base_dir[k] *= 0.99998f;
+        quantize_q8_0_row(base_dir.data(), n_in, w_host.data() + static_cast<size_t>(778) * row_bytes, false);
+        std::memcpy(w_host.data() + static_cast<size_t>(15000) * row_bytes,
+                    w_host.data() + static_cast<size_t>(777) * row_bytes, row_bytes);
+    }
+
+    const size_t w_bytes = w_host.size();
+    const size_t xq_bytes = native_q8_1_bytes(n_in, kBatchT);
+    const size_t y_bytes = static_cast<size_t>(kBatchT) * n_out * sizeof(float);
+    const size_t sc_bytes = q80_bp_scratch_bytes(n_out, kBatchT);
+
+    void *d_w = nullptr, *d_bp = nullptr, *d_xq = nullptr, *d_sc = nullptr;
+    float *d_x = nullptr, *d_y_ref = nullptr, *d_out_val = nullptr;
+    int32_t* d_out_id = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_w, w_bytes));
+    CHECK_CUDA(cudaMalloc(&d_bp, w_bytes));
+    CHECK_CUDA(cudaMalloc(&d_x, static_cast<size_t>(kBatchT) * n_in * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_xq, xq_bytes));
+    CHECK_CUDA(cudaMalloc(&d_y_ref, y_bytes));
+    CHECK_CUDA(cudaMalloc(&d_sc, sc_bytes));
+    CHECK_CUDA(cudaMalloc(&d_out_id, kBatchT * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_out_val, kBatchT * sizeof(float)));
+
+    auto cleanup = [&]() {
+        q80_bp_release(d_bp);
+        cudaFree(d_w); cudaFree(d_bp); cudaFree(d_x); cudaFree(d_xq);
+        cudaFree(d_y_ref); cudaFree(d_sc); cudaFree(d_out_id); cudaFree(d_out_val);
+    };
+
+    CHECK_CUDA(cudaMemcpyAsync(d_w, w_host.data(), w_bytes, cudaMemcpyHostToDevice, s));
+    CHECK_CUDA(cudaMemcpyAsync(d_bp, w_host.data(), w_bytes, cudaMemcpyHostToDevice, s));
+    q80_bp_pack_inplace(d_bp, n_in, n_out, s);
+    const int svd_r = q80_bp_svd_rank(d_bp);
+
+    std::vector<float> x_batch(static_cast<size_t>(kBatchT) * n_in);
+    std::vector<float> y_ref(static_cast<size_t>(kBatchT) * n_out);
+    std::vector<int32_t> ref_id, got_id(kBatchT);
+    std::vector<float> ref_val, got_val(kBatchT);
+    std::vector<uint32_t> surv(kBatchT, 0);
+
+    uint64_t total_surv = 0;
+    uint64_t t1_vecs = 0;
+    for (int v0 = 0; v0 < kTotalVecs; ) {
+        // Mix T=1 (first 256 vectors) and T=8 (remaining 768 vectors) so both T=1 and multi-col kernels get hammered!
+        const int T = (v0 < 256) ? 1 : std::min(kBatchT, kTotalVecs - v0);
+        for (int c = 0; c < T; ++c) {
+            const int vi = v0 + c;
+            float* xc = x_batch.data() + static_cast<size_t>(c) * n_in;
+            if (vi < 512) {
+                // Realistic LLM-like hidden state strongly aligned with principal subspace
+                std::fill(xc, xc + n_in, 0.0f);
+                for (int j = 0; j < 24; ++j) {
+                    const float a = nd(rng) * (2.5f / (1.0f + 0.1f * float(j)));
+                    const float* bj = basis.data() + static_cast<size_t>(j) * n_in;
+                    for (int k = 0; k < n_in; ++k) xc[k] += a * bj[k];
+                }
+                for (int k = 0; k < n_in; ++k) xc[k] += 0.05f * nd(rng);
+            } else if (vi < 768) {
+                // Random isotropic Gaussian
+                for (int k = 0; k < n_in; ++k) xc[k] = nd(rng) * 1.5f;
+            } else if (vi < 896) {
+                // Adversarial near-tie targeting planted rows 777 & 778
+                for (int k = 0; k < n_in; ++k) {
+                    xc[k] = 3.0f * (0.4f * basis[k] + 0.3f * basis[n_in + k]) + 1e-3f * nd(rng);
+                }
+            } else if (vi < 960) {
+                // Adversarial cancellation: alternating huge + / - halves
+                for (int k = 0; k < n_in; ++k) xc[k] = ((k & 1) ? 8.0f : -8.0f) + 0.01f * nd(rng);
+            } else {
+                // Adversarial tiny / all-negative-skewed scales
+                for (int k = 0; k < n_in; ++k) xc[k] = -std::fabs(nd(rng)) * 1e-3f;
+            }
+        }
+
+        CHECK_CUDA(cudaMemcpyAsync(d_x, x_batch.data(), static_cast<size_t>(T) * n_in * sizeof(float),
+                                   cudaMemcpyHostToDevice, s));
+        native_quantize_q8_1(d_x, d_xq, n_in, T, s);
+        native_q8_0_mmvq(d_w, d_xq, d_y_ref, n_in, n_out, T, s);
+        CHECK_CUDA(cudaMemcpyAsync(y_ref.data(), d_y_ref, static_cast<size_t>(T) * n_out * sizeof(float),
+                                   cudaMemcpyDeviceToHost, s));
+        q80_bp_argmax_inplace(d_bp, d_xq, n_in, n_out, T, d_sc, d_out_id, d_out_val, s);
+        CHECK_CUDA(cudaMemcpyAsync(got_id.data(), d_out_id, static_cast<size_t>(T) * 4, cudaMemcpyDeviceToHost, s));
+        CHECK_CUDA(cudaMemcpyAsync(got_val.data(), d_out_val, static_cast<size_t>(T) * 4, cudaMemcpyDeviceToHost, s));
+        q80_bp_get_survivors(d_sc, T, surv.data(), s);
+
+        ref_argmax(y_ref.data(), n_out, T, ref_id, ref_val);
+        for (int c = 0; c < T; ++c) {
+            total_surv += surv[c];
+            if (T == 1) ++t1_vecs;
+            if (got_id[c] != ref_id[c] || !check_bits_eq(got_val[c], ref_val[c])) {
+                std::fprintf(stderr,
+                             "[FAIL] exhaustive_1024 vec=%d (T=%d col=%d SVD r=%d): ref=(id=%d, val=%.8g) got=(id=%d, val=%.8g) surv=%u\n",
+                             v0 + c, T, c, svd_r, ref_id[c], ref_val[c], got_id[c], got_val[c], surv[c]);
+                cleanup();
+                return false;
+            }
+        }
+        v0 += T;
+    }
+
+    std::printf("[PASS] exhaustive_1024_parity         N=%d V=%d SVD_r=%d  1024/1024 0-ULP exact (avg exact surv=%.1f / %d = %.3f%%)\n",
+                n_in, n_out, svd_r, double(total_surv) / double(kTotalVecs), n_out,
+                100.0 * double(total_surv) / double(kTotalVecs) / double(n_out));
+    cleanup();
     return true;
 }
 
@@ -477,6 +638,11 @@ int main() {
             std::vector<float> x(2u * static_cast<size_t>(n_in), 1.0f);
             ok = run_correctness_case("all_zeros_100pct_surv", n_in, n_out, 2, w, x, false, s);
         }
+    }
+
+    // 4b. Exhaustive 1,024-vector exact-argmax & adversarial near-tie parity suite
+    if (ok) {
+        ok = run_exhaustive_1024_parity(s);
     }
 
     // 5. Full vocab V=248,320 benchmark & 0-ULP check for both N=2048 and N=2560
