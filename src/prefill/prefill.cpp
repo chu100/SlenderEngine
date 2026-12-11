@@ -408,6 +408,13 @@ bool ple_async_on() {
 }
 }  // namespace
 namespace strata::prefill {
+#if !defined(STRATA_GPU_METAL)
+bool gdn_conv_recurrence_fused_will_run(int64_t T, int64_t ld16, bool state_bf16);
+bool gdn_conv_recurrence_fused_ex(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state,
+                                  const float* gate, const float* beta, const float* z, const float* gamma, float eps,
+                                  float l2eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16,
+                                  bool state_bf16);
+#endif
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -5815,14 +5822,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool fused_gdn = false;
-#if defined(STRATA_USE_HIP)
-                    // gfx12, STRATA_GDN_CHUNKED=1: conv and recurrence together, the conv output as FP16 (their time then shows in "gdn conv+gates")
-                    if (!kva_state_only)
-                        fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y);
+                    bool try_fp32_wy_fused = false;
+#if !defined(STRATA_GPU_METAL)
+                    if (!kva_state_only) try_fp32_wy_fused = gdn_conv_recurrence_fused_will_run(T, ld_y, gdn_bf16);
 #endif
-                    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    if (!try_fp32_wy_fused) {
+#if defined(STRATA_USE_HIP)
+                        // gfx12, STRATA_GDN_CHUNKED=1: conv and recurrence together, the conv output as FP16 (their time then shows in "gdn conv+gates")
+                        if (!kva_state_only)
+                            fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
+                                                                  (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y);
+#endif
+                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    }
                     pt.mark(kPfGdnRec, cs);
+#if !defined(STRATA_GPU_METAL)
+                    if (try_fp32_wy_fused) {
+                        fused_gdn = gdn_conv_recurrence_fused_ex(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
+                                                                 (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y, gdn_bf16);
+                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    }
+#endif
                     if (fused_gdn) {
                     } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
                         gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs, gdn_bf16);
@@ -12180,12 +12200,25 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfGdnConv, cs);
                         gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
                         bool fused_gdn = false;
-#if defined(STRATA_USE_HIP)
-                        fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0);
+                        bool try_fp32_wy_fused = false;
+#if !defined(STRATA_GPU_METAL)
+                        try_fp32_wy_fused = gdn_conv_recurrence_fused_will_run(T, 0, gdn_bf16);
 #endif
-                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                        if (!try_fp32_wy_fused) {
+#if defined(STRATA_USE_HIP)
+                            fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
+                                                                  (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0);
+#endif
+                            if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                        }
                         pt.mark(kPfGdnRec, cs);
+#if !defined(STRATA_GPU_METAL)
+                        if (try_fp32_wy_fused) {
+                            fused_gdn = gdn_conv_recurrence_fused_ex(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
+                                                                     (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, gdn_bf16);
+                            if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                        }
+#endif
                         if (!fused_gdn)
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs, 0, gdn_bf16);
                         pt.mark(kPfGdnOut, cs);

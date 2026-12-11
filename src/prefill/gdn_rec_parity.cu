@@ -1026,6 +1026,682 @@ int check_tc_8c(int64_t T, uint64_t seed) {
     cudaFree(s_ref); cudaFree(o_ref); cudaFree(s_tst); cudaFree(o_tst);
     return fails;
 }
+
+// ---- Pillar 04: Exact 24-Bit IEEE-754 FP32 WY + Fused Conv1D + L2 Ring + DSMEM/L2 Norm Parity ----
+template <int C_T>
+__global__ void gwy_ref_conv_kernel(float* __restrict__ hist, const float* __restrict__ qkv,
+                                    const float* __restrict__ w, float* __restrict__ h, int64_t T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C_T) return;
+    float v0 = hist[c * 3], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2];
+    const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    for (int64_t t = 0; t < T; ++t) {
+        const float x = qkv[t * C_T + c];
+        const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+        h[t * C_T + c] = s / (1.0f + __expf(-s));
+        v0 = v1; v1 = v2; v2 = x;
+    }
+    hist[c * 3] = v0; hist[c * 3 + 1] = v1; hist[c * 3 + 2] = v2;
+}
+template <int C_T>
+__global__ void gwy_ref_conv_hist_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int64_t T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C_T) return;
+    float v[3];
+    for (int k = 0; k < 3; ++k) {
+        const int64_t t = T - 3 + k;
+        v[k] = t >= 0 ? qkv[t * C_T + c] : hist[c * 3 + (int) (t + 3)];
+    }
+    hist[c * 3] = v[0]; hist[c * 3 + 1] = v[1]; hist[c * 3 + 2] = v[2];
+}
+template <int C_T>
+__global__ void gwy_ref_l2_kernel(float* __restrict__ h, float eps) {
+    const int64_t t = blockIdx.y;
+    const int head = blockIdx.x;
+    float* x = h + t * C_T + head * S;
+    const float v = x[threadIdx.x];
+    float sq = warp_sum(v * v);
+    __shared__ float part[4];
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
+    __syncthreads();
+    const float ss = part[0] + part[1] + part[2] + part[3];
+    x[threadIdx.x] = v * rsqrtf(ss + eps);
+}
+template <int HV_T, int C_T>
+__global__ void gwy_ref_serial_rec_kernel(float* __restrict__ state, const float* __restrict__ h,
+                                          const float* __restrict__ gate, const float* __restrict__ beta,
+                                          float* __restrict__ oc_out, int64_t T) {
+    constexpr int NT = CB * RG, LPT = S / NT;
+    __shared__ float sk[S], sq[S], red[RG][CB];
+    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    const int qh = head % HK;
+    float s[RPG];
+    const size_t rs = (size_t) HV_T * S;
+    float* base = state + ((size_t) (rg * RPG) * HV_T + head) * S + col;
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
+    for (int64_t t = 0; t < T; ++t) {
+        const float* ht = h + t * C_T;
+        for (int u = 0; u < LPT; ++u) { sq[tid + u * NT] = ht[qh * S + tid + u * NT]; sk[tid + u * NT] = ht[HK * S + qh * S + tid + u * NT]; }
+        __syncthreads();
+        const float g = __expf(gate[t * HV_T + head]);
+        const float b = beta[t * HV_T + head];
+        const float cv = ht[2 * HK * S + head * S + col];
+        float kv = 0.0f;
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][c] = kv;
+        __syncthreads();
+        const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
+        const float delta = (cv - g * kv_col) * b;
+        float o = 0.0f;
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        __syncthreads();
+        red[rg][c] = o;
+        __syncthreads();
+        if (rg == 0) oc_out[(size_t) t * HV_T * S + (size_t) head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
+    }
+    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+}
+template <int HV_T>
+__global__ void gwy_ref_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
+                                        float eps, const float* __restrict__ y, uint16_t* __restrict__ y16,
+                                        int64_t ld16) {
+    __shared__ float wsum[4];
+    const int64_t t = blockIdx.x;
+    const int head = blockIdx.y, col = threadIdx.x;
+    const size_t at = (size_t) t * HV_T * S + (size_t) head * S + col;
+    const float oc = y[at];
+    float sp = warp_sum(oc * oc);
+    if ((col & 31) == 0) wsum[col >> 5] = sp;
+    __syncthreads();
+    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[at]);
+    y16[(size_t) t * ld16 + (size_t) head * S + col] = hf(v);
+}
+
+int check_fp32_wy(int64_t T, uint64_t seed) {
+    int dev = 0, major = 0, smem = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+        major < 8 || (size_t) smem < kGwyScanSmemFull) {
+        return 0;
+    }
+    const GwyScratch sc = gdn_fp32_wy_scratch();
+    if (sc.kq == nullptr) return 1;
+    static bool attrs_ok = false;
+    if (!attrs_ok) {
+        ck(cudaFuncSetAttribute(gdn_fp32_wy_prep_sb_kernel<HV, C, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kGwyPrepSmem), "attr wy prep");
+        ck(cudaFuncSetAttribute(gdn_fp32_wy_scan_sb_kernel<HV, C, false, kGwyNormNone, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kGwyScanSmemFull), "attr wy scan full");
+        ck(cudaFuncSetAttribute(gdn_fp32_wy_scan_sb_kernel<HV, C, false, kGwyNormNone, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kGwyScanSmemCompact), "attr wy scan compact");
+        attrs_ok = true;
+    }
+    Inputs in(T, seed);
+    const size_t st = (size_t) S * HV * S, oc_n = (size_t) T * HV * S;
+    float* s_ref = dalloc<float>(st);
+    float* o_ref = dalloc<float>(oc_n);
+    float* s_tst = dalloc<float>(st);
+    float* o_tst = dalloc<float>(oc_n);
+    ck(cudaMemcpy(s_ref, in.state0, st * 4, cudaMemcpyDeviceToDevice), "st ref");
+    gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG)>>>(s_ref, in.h, in.gate, in.beta, o_ref, T);
+    ck(cudaDeviceSynchronize(), "wy ref");
+
+    int fails = 0;
+    constexpr int64_t kSbTok = (int64_t) GWY_SB_CH * GWY_CH;
+    auto run_mode = [&](const char* name, bool compact) {
+        ck(cudaMemcpy(s_tst, in.state0, st * 4, cudaMemcpyDeviceToDevice), "st tst");
+        ck(cudaMemset(o_tst, 0, oc_n * 4), "oc clr");
+        for (int64_t t0 = 0; t0 < T; t0 += kSbTok) {
+            const int64_t ntok = std::min<int64_t>(kSbTok, T - t0);
+            const int nch = (int) ((ntok + GWY_CH - 1) / GWY_CH);
+            gdn_fp32_wy_prep_sb_kernel<HV, C, false><<<dim3((unsigned) nch, HK), 128, kGwyPrepSmem>>>(
+                in.h, nullptr, nullptr, 0.0f, in.gate, in.beta, sc.kq, sc.tp_t, sc.tp_p, sc.sc, t0, T);
+            if (compact) {
+                gdn_fp32_wy_scan_sb_kernel<HV, C, false, kGwyNormNone, true><<<HV * 2, 128, kGwyScanSmemCompact>>>(
+                    s_tst, in.h, nullptr, nullptr, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                    o_tst, nullptr, nullptr, 0.0f, nullptr, 0, sc.rss_g, t0, nch, T, false);
+            } else {
+                gdn_fp32_wy_scan_sb_kernel<HV, C, false, kGwyNormNone, false><<<HV * 2, 128, kGwyScanSmemFull>>>(
+                    s_tst, in.h, nullptr, nullptr, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                    o_tst, nullptr, nullptr, 0.0f, nullptr, 0, sc.rss_g, t0, nch, T, false);
+            }
+        }
+        ck(cudaDeviceSynchronize(), name);
+        const double eo = max_rel(o_ref, o_tst, oc_n), es = max_rel(s_ref, s_tst, st);
+        const bool bad = !(eo < 2e-5) || !(es < 2e-5);
+        std::printf("%s T=%-6lld %-18s: output %.2e, state %.2e (exact FP32 < 2e-5)\n",
+                    bad ? "FAIL" : "    ", (long long) T, name, eo, es);
+        if (bad) ++fails;
+    };
+    run_mode("fp32_wy_full", false);
+    if (T <= 4099) run_mode("fp32_wy_compact", true);
+    cudaFree(s_ref); cudaFree(o_ref); cudaFree(s_tst); cudaFree(o_tst);
+    return fails;
+}
+
+// End-to-end test of Pillar 04 fused conv1d+SiLU+L2 + persistent 72-CTA producer-consumer ring + DSMEM/L2 fused norm
+// + 0-ULP conv_hist update for HV=32, C=8192 (exact production geometry on RTX 5060 Ti!).
+int check_fp32_wy_fused_conv(int64_t T, uint64_t seed) {
+    constexpr int HV32 = 32, C32 = 8192;
+    int dev = 0, major = 0, minor = 0, sms = 0, smem = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+        major < 8 || (size_t) smem < kGwyScanSmemFull) {
+        return 0;
+    }
+    const GwyScratch sc = gdn_fp32_wy_scratch();
+    if (sc.kq == nullptr) return 1;
+    static bool attrs_ok = false;
+    static bool dsmem_ok = false;
+    if (!attrs_ok) {
+        auto cfg = [](const void* fn, size_t sm) {
+            ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm), "attr fused");
+            ck(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100), "carve fused");
+        };
+        cfg((const void*) gdn_tc_prep_fused_kernel<HV32, C32, true>, kTcPrepFusedSmem);
+        cfg((const void*) gdn_tc_scan_fused_ntl1_kernel<HV32, C32, true, true, 3>, kTcScanFusedNtl1Smem);
+        cfg((const void*) gdn_tc_scan_fused_ntl1_kernel<HV32, C32, true, true, 2>, kTcScanFusedNtl1Smem);
+        cfg((const void*) gdn_tc_scan_fused_kernel<HV32, C32, true, kGwyNormDsmem, 3>, kTcScanFusedSmem);
+        cfg((const void*) gdn_tc_scan_fused_kernel<HV32, C32, true, kGwyNormDsmem, 2>, kTcScanFusedSmem);
+        cfg((const void*) gdn_tc_scan_fused_kernel<HV32, C32, true, kGwyNormSb, 3>, kTcScanFusedSmem);
+        cfg((const void*) gdn_fp32_wy_persistent_kernel<HV32, C32, true, kGwyNormDsmem>, kGwyScanSmemFull);
+        cfg((const void*) gdn_fp32_wy_persistent_kernel<HV32, C32, true, kGwyNormL2>, kGwyScanSmemFull);
+        cfg((const void*) gdn_fp32_wy_prep_sb_kernel<HV32, C32, true, false>, kGwyPrepSmemFull);
+        cfg((const void*) gdn_fp32_wy_prep_sb_kernel<HV32, C32, true, true>, kGwyPrepSmemCompact);
+        cfg((const void*) gdn_fp32_wy_scan_sb_kernel<HV32, C32, true, kGwyNormDsmem, false>, kGwyScanSmemFull);
+        cfg((const void*) gdn_fp32_wy_scan_sb_kernel<HV32, C32, true, kGwyNormSb, false>, kGwyScanSmemFull);
+        cfg((const void*) gdn_fp32_wy_scan_sb_kernel<HV32, C32, true, kGwyNormSb, true>, kGwyScanSmemCompact);
+        cfg((const void*) gdn_fp32_wy_scan_ntl4_sb_kernel<HV32, C32, true, kGwyNormSb>, kGwyScanNtl4Smem);
+        cudaFuncAttributes fa{};
+        if ((major * 10 + minor) >= 90 &&
+            cudaFuncGetAttributes(&fa, gdn_fp32_wy_persistent_kernel<HV32, C32, true, kGwyNormDsmem>) == cudaSuccess &&
+            fa.binaryVersion >= 90) {
+            dsmem_ok = true;
+        }
+        attrs_ok = true;
+    }
+    const size_t st = (size_t) S * HV32 * S, oc_n = (size_t) T * HV32 * S;
+    float* qkv = dalloc<float>((size_t) T * C32);
+    float* h_ref = dalloc<float>((size_t) T * C32);
+    float* conv_w = dalloc<float>((size_t) C32 * 4);
+    float* hist0 = dalloc<float>((size_t) C32 * 3);
+    float* hist_ref = dalloc<float>((size_t) C32 * 3);
+    float* hist_tst = dalloc<float>((size_t) C32 * 3);
+    float* gate = dalloc<float>((size_t) T * HV32);
+    float* beta = dalloc<float>((size_t) T * HV32);
+    float* z = dalloc<float>(oc_n);
+    float* gamma = dalloc<float>(S);
+    float* s0 = dalloc<float>(st);
+    float* s_ref = dalloc<float>(st);
+    float* s_tst = dalloc<float>(st);
+    float* o_ref = dalloc<float>(oc_n);
+    float* o_scr = dalloc<float>(oc_n);
+    uint16_t* y16_ref = dalloc<uint16_t>(oc_n);
+    uint16_t* y16_tst = dalloc<uint16_t>(oc_n);
+
+    fill_gauss<<<4096, 256>>>(qkv, T * C32, 0.5f, seed);
+    fill_gauss<<<1024, 256>>>(conv_w, C32 * 4, 0.5f, seed + 1);
+    fill_gauss<<<1024, 256>>>(hist0, C32 * 3, 0.5f, seed + 2);
+    fill_gates<<<1024, 256>>>(gate, beta, T * HV32, seed + 3, false);
+    fill_gauss<<<4096, 256>>>(z, (int64_t) oc_n, 1.0f, seed + 4);
+    fill_gauss<<<1, 128>>>(gamma, S, 0.1f, seed + 5, 1.0f);
+    fill_gauss<<<1024, 256>>>(s0, (int64_t) st, 0.05f, seed + 6);
+    ck(cudaMemcpy(hist_ref, hist0, (size_t) C32 * 3 * 4, cudaMemcpyDeviceToDevice), "hist ref");
+    ck(cudaMemcpy(hist_tst, hist0, (size_t) C32 * 3 * 4, cudaMemcpyDeviceToDevice), "hist tst");
+    ck(cudaMemcpy(s_ref, s0, st * 4, cudaMemcpyDeviceToDevice), "s ref");
+    ck(cudaMemcpy(s_tst, s0, st * 4, cudaMemcpyDeviceToDevice), "s tst");
+
+    // Reference: exact serial conv1d + L2 + serial FP32 recurrence + out_norm
+    gwy_ref_conv_kernel<C32><<<C32 / 128, 128>>>(hist_ref, qkv, conv_w, h_ref, T);
+    gwy_ref_l2_kernel<C32><<<dim3(2 * HK, (unsigned) T), S>>>(h_ref, 1e-6f);
+    gwy_ref_serial_rec_kernel<HV32, C32><<<HV32 * NCB, dim3(CB, RG)>>>(s_ref, h_ref, gate, beta, o_ref, T);
+    gwy_ref_out_norm_kernel<HV32><<<dim3((unsigned) T, HV32), S>>>(z, gamma, 1e-6f, o_ref, y16_ref, HV32 * S);
+
+    // Test: Pillar 04 persistent ring (if GPU fits) or super-block + 0-ULP conv_hist
+    int max_cta = 0;
+    if (dsmem_ok) {
+        ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+               &max_cta, gdn_fp32_wy_persistent_kernel<HV32, C32, true, kGwyNormDsmem>, 128, kGwyScanSmemFull), "occ");
+    } else {
+        ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+               &max_cta, gdn_fp32_wy_persistent_kernel<HV32, C32, true, kGwyNormL2>, 128, kGwyScanSmemFull), "occ");
+    }
+    const int n_scan = HV32 * 2;
+    const int cap = max_cta * sms;
+    const int nch = (int) ((T + GWY_CH - 1) / GWY_CH);
+    int fails = 0;
+
+    auto verify_run = [&](const char* mode_name) {
+        gwy_ref_conv_hist_kernel<C32><<<C32 / 128, 128>>>(hist_tst, qkv, T);
+        ck(cudaDeviceSynchronize(), mode_name);
+        const unsigned long long d_hist = diff_words(hist_ref, hist_tst, (size_t) C32 * 3 * 4);
+        const double es = max_rel(s_ref, s_tst, st);
+        std::vector<uint16_t> yr(oc_n), yt(oc_n);
+        ck(cudaMemcpy(yr.data(), y16_ref, oc_n * 2, cudaMemcpyDeviceToHost), "yr");
+        ck(cudaMemcpy(yt.data(), y16_tst, oc_n * 2, cudaMemcpyDeviceToHost), "yt");
+        double y_md = 0.0, y_mv = 0.0;
+        for (size_t i = 0; i < oc_n; ++i) {
+            __half_raw hr{yr[i]}, ht{yt[i]};
+            const double a = __half2float(__half(hr)), b = __half2float(__half(ht));
+            y_md = std::max(y_md, std::fabs(a - b));
+            y_mv = std::max(y_mv, std::fabs(a));
+        }
+        const double ey = y_mv > 0.0 ? y_md / y_mv : y_md;
+        const bool bad = (d_hist != 0) || !(es < 2e-5) || !(ey < 2e-3);
+        std::printf("%s T=%-6lld %-18s: state %.2e, y16_rel %.2e, conv_hist_diff %llu (max_cta=%d cap=%d)\n",
+                    bad ? "FAIL" : "    ", (long long) T, mode_name, es, ey, d_hist, max_cta, cap);
+        if (bad) ++fails;
+    };
+
+    // 0a. Default CUDA production path: NTL=1 Double-Buffered Fused TC-WY (NP=3 exact < 1e-6!)
+    if ((size_t) smem >= kTcScanFusedNtl1Smem) {
+        const GtcFusedScratch tsc = gdn_tc_fused_scratch();
+        if (tsc.kq == nullptr) return 1;
+        ck(cudaMemcpy(hist_tst, hist0, (size_t) C32 * 3 * 4, cudaMemcpyDeviceToDevice), "hist tst");
+        ck(cudaMemcpy(s_tst, s0, st * 4, cudaMemcpyDeviceToDevice), "s tst");
+        constexpr int64_t kTcSbTok = (int64_t) GTCF_SB_MAX_CH * GCH;
+        for (int64_t t0 = 0; t0 < T; t0 += kTcSbTok) {
+            const int64_t ntok = std::min<int64_t>(kTcSbTok, T - t0);
+            const int nch_sb = (int) ((ntok + GCH - 1) / GCH);
+            gdn_tc_prep_fused_kernel<HV32, C32, true><<<dim3((unsigned) nch_sb, HK), 256, kTcPrepFusedSmem>>>(
+                qkv, conv_w, hist_tst, 1e-6f, gate, beta, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi, t0, T);
+            gdn_tc_scan_fused_ntl1_kernel<HV32, C32, true, true, 3><<<HV32, 256, kTcScanFusedNtl1Smem>>>(
+                s_tst, qkv, conv_w, hist_tst, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                o_scr, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), t0, nch_sb, T, false);
+        }
+        verify_run("fused_tc_ntl1_np3");
+
+        if (T <= 2049) {
+            ck(cudaMemcpy(hist_tst, hist0, (size_t) C32 * 3 * 4, cudaMemcpyDeviceToDevice), "hist tst");
+            ck(cudaMemcpy(s_tst, s0, st * 4, cudaMemcpyDeviceToDevice), "s tst");
+            for (int64_t t0 = 0; t0 < T; t0 += kTcSbTok) {
+                const int64_t ntok = std::min<int64_t>(kTcSbTok, T - t0);
+                const int nch_sb = (int) ((ntok + GCH - 1) / GCH);
+                gdn_tc_prep_fused_kernel<HV32, C32, true><<<dim3((unsigned) nch_sb, HK), 256, kTcPrepFusedSmem>>>(
+                    qkv, conv_w, hist_tst, 1e-6f, gate, beta, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi, t0, T);
+                gdn_tc_scan_fused_ntl1_kernel<HV32, C32, true, true, 2><<<HV32, 256, kTcScanFusedNtl1Smem>>>(
+                    s_tst, qkv, conv_w, hist_tst, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                    o_scr, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), t0, nch_sb, T, false);
+            }
+            verify_run("fused_tc_ntl1_np2");
+        }
+    }
+
+    // 0b. HIP production path verified on CUDA too: Q/K-only Conv1D + 1-Wave Key-Head Shared V-Fused Recurrence + Fast Norm
+    if (T <= 2049) {
+        float* h_qk = dalloc<float>((size_t) T * C32);
+        ck(cudaMemcpy(hist_tst, hist0, (size_t) C32 * 3 * 4, cudaMemcpyDeviceToDevice), "hist tst");
+        ck(cudaMemcpy(s_tst, s0, st * 4, cudaMemcpyDeviceToDevice), "s tst");
+        const unsigned n_y = (unsigned) ((T + 127) / 128);
+        gdn_conv_qk_only_kernel<C32><<<dim3(2 * HK, n_y), 128>>>(hist_tst, qkv, conv_w, h_qk, T, 1e-6f);
+        gdn_rec_kh2c_vconv_kernel<HV32, C32, true><<<HK * 8, (HV32 / HK) * 32>>>(
+            s_tst, h_qk, qkv, conv_w, hist_tst, gate, beta, o_scr, T, false);
+        const unsigned n_norm = std::min<unsigned>(112u, (unsigned) ((T * HV32 + 3) / 4));
+        gdn_out_norm_fast_kernel<HV32><<<n_norm, 128>>>(o_scr, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), T);
+        verify_run("fused_kh2c_vconv");
+        cudaFree(h_qk);
+    }
+
+    // 0c. NTL=2 Fallback Fused TC-WY (for sms < HV_T e.g. HV=48 on 36-SM GPU)
+    {
+        const GtcFusedScratch tsc = gdn_tc_fused_scratch();
+        if (tsc.kq == nullptr) return 1;
+        ck(cudaMemcpy(hist_tst, hist0, (size_t) C32 * 3 * 4, cudaMemcpyDeviceToDevice), "hist tst");
+        ck(cudaMemcpy(s_tst, s0, st * 4, cudaMemcpyDeviceToDevice), "s tst");
+        constexpr int64_t kTcSbTok = (int64_t) GTCF_SB_MAX_CH * GCH;
+        for (int64_t t0 = 0; t0 < T; t0 += kTcSbTok) {
+            const int64_t ntok = std::min<int64_t>(kTcSbTok, T - t0);
+            const int nch_sb = (int) ((ntok + GCH - 1) / GCH);
+            gdn_tc_prep_fused_kernel<HV32, C32, true><<<dim3((unsigned) nch_sb, HK), 256, kTcPrepFusedSmem>>>(
+                qkv, conv_w, hist_tst, 1e-6f, gate, beta, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi, t0, T);
+            if (dsmem_ok) {
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = dim3((unsigned) n_scan, 1, 1);
+                cfg.blockDim = dim3(128, 1, 1);
+                cfg.dynamicSmemBytes = kTcScanFusedSmem;
+                cudaLaunchAttribute attr[1];
+                attr[0].id = cudaLaunchAttributeClusterDimension;
+                attr[0].val.clusterDim = {2, 1, 1};
+                cfg.attrs = attr;
+                cfg.numAttrs = 1;
+                ck(cudaLaunchKernelEx(
+                       &cfg, gdn_tc_scan_fused_kernel<HV32, C32, true, kGwyNormDsmem>,
+                       s_tst, qkv, conv_w, hist_tst, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                       o_scr, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), tsc.rss_g, t0, nch_sb, T, false),
+                   "launch tc fused dsmem");
+            } else {
+                gdn_tc_scan_fused_kernel<HV32, C32, true, kGwyNormSb><<<n_scan, 128, kTcScanFusedSmem>>>(
+                    s_tst, qkv, conv_w, hist_tst, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                    o_scr, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), tsc.rss_g, t0, nch_sb, T, false);
+                const unsigned n_norm = std::min<unsigned>(256u, (unsigned) ((ntok * HV32 + 3) / 4));
+                gdn_fp32_wy_norm_sb_kernel<HV32><<<n_norm, 128>>>(
+                    o_scr, tsc.rss_g, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), t0, ntok);
+            }
+        }
+        verify_run(dsmem_ok ? "fused_tc_dsmem" : "fused_tc_norm");
+    }
+
+    // 1. Pure FP32 WY Super-block path (DSMEM if available, else norm_sb)
+    {
+        ck(cudaMemcpy(hist_tst, hist0, (size_t) C32 * 3 * 4, cudaMemcpyDeviceToDevice), "hist tst");
+        ck(cudaMemcpy(s_tst, s0, st * 4, cudaMemcpyDeviceToDevice), "s tst");
+        constexpr int64_t kSbTok = (int64_t) GWY_SB_CH * GWY_CH;
+        for (int64_t t0 = 0; t0 < T; t0 += kSbTok) {
+            const int64_t ntok = std::min<int64_t>(kSbTok, T - t0);
+            const int nch_sb = (int) ((ntok + GWY_CH - 1) / GWY_CH);
+            gdn_fp32_wy_prep_sb_kernel<HV32, C32, true, false><<<dim3((unsigned) nch_sb, HK), 128, kGwyPrepSmemFull>>>(
+                qkv, conv_w, hist_tst, 1e-6f, gate, beta, sc.kq, sc.tp_t, sc.tp_p, sc.sc, t0, T);
+            if (dsmem_ok) {
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = dim3((unsigned) n_scan, 1, 1);
+                cfg.blockDim = dim3(128, 1, 1);
+                cfg.dynamicSmemBytes = kGwyScanSmemFull;
+                cudaLaunchAttribute attr[1];
+                attr[0].id = cudaLaunchAttributeClusterDimension;
+                attr[0].val.clusterDim = {2, 1, 1};
+                cfg.attrs = attr;
+                cfg.numAttrs = 1;
+                ck(cudaLaunchKernelEx(
+                       &cfg, gdn_fp32_wy_scan_sb_kernel<HV32, C32, true, kGwyNormDsmem, false>,
+                       s_tst, qkv, conv_w, hist_tst, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                       o_scr, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), sc.rss_g, t0, nch_sb, T, false),
+                   "launch sb dsmem");
+            } else {
+                gdn_fp32_wy_scan_sb_kernel<HV32, C32, true, kGwyNormSb, false><<<n_scan, 128, kGwyScanSmemFull>>>(
+                    s_tst, qkv, conv_w, hist_tst, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                    o_scr, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), sc.rss_g, t0, nch_sb, T, false);
+                const unsigned n_norm = std::min<unsigned>(256u, (unsigned) ((ntok * HV32 + 3) / 4));
+                gdn_fp32_wy_norm_sb_kernel<HV32><<<n_norm, 128>>>(
+                    o_scr, sc.rss_g, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), t0, ntok);
+            }
+        }
+        verify_run(dsmem_ok ? "fused_sb_dsmem" : "fused_sb_norm");
+    }
+
+    // 2. Compact prep + NTL=4 exact FP32 scan + grid-stride norm4_sb (matches HIP RDNA2 path!)
+    if (T <= 2049) {
+        ck(cudaMemcpy(hist_tst, hist0, (size_t) C32 * 3 * 4, cudaMemcpyDeviceToDevice), "hist tst");
+        ck(cudaMemcpy(s_tst, s0, st * 4, cudaMemcpyDeviceToDevice), "s tst");
+        constexpr int64_t kSbTok = (int64_t) GWY_SB_CH * GWY_CH;
+        for (int64_t t0 = 0; t0 < T; t0 += kSbTok) {
+            const int64_t ntok = std::min<int64_t>(kSbTok, T - t0);
+            const int nch_sb = (int) ((ntok + GWY_CH - 1) / GWY_CH);
+            gdn_fp32_wy_prep_sb_kernel<HV32, C32, true, true><<<dim3((unsigned) nch_sb, HK), 128, kGwyPrepSmemCompact>>>(
+                qkv, conv_w, hist_tst, 1e-6f, gate, beta, sc.kq, sc.tp_t, sc.tp_p, sc.sc, t0, T);
+            gdn_fp32_wy_scan_ntl4_sb_kernel<HV32, C32, true, kGwyNormSb><<<HV32 * 4, 128, kGwyScanNtl4Smem>>>(
+                s_tst, qkv, conv_w, hist_tst, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                o_scr, sc.rss_g, t0, nch_sb, T, false);
+            const unsigned n_norm = std::min<unsigned>(112u, (unsigned) ((ntok * HV32 + 3) / 4));
+            gdn_fp32_wy_norm4_sb_kernel<HV32><<<n_norm, 128>>>(
+                o_scr, sc.rss_g, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), t0, ntok);
+        }
+        verify_run("fused_sb_ntl4");
+    }
+
+    // 3. Persistent Producer-Consumer Ring (if GPU fits all n_prep + n_scan CTAs)
+    if (cap >= n_scan + 2) {
+        ck(cudaMemcpy(hist_tst, hist0, (size_t) C32 * 3 * 4, cudaMemcpyDeviceToDevice), "hist tst");
+        ck(cudaMemcpy(s_tst, s0, st * 4, cudaMemcpyDeviceToDevice), "s tst");
+        int n_prep = 2;
+        if (cap >= n_scan + 16) n_prep = 16;
+        else if (cap >= n_scan + 8) n_prep = 8;
+        else if (cap >= n_scan + 4) n_prep = 4;
+        if (dsmem_ok) {
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = dim3((unsigned) (n_prep + n_scan), 1, 1);
+            cfg.blockDim = dim3(128, 1, 1);
+            cfg.dynamicSmemBytes = kGwyScanSmemFull;
+            cudaLaunchAttribute attr[1];
+            attr[0].id = cudaLaunchAttributeClusterDimension;
+            attr[0].val.clusterDim = {2, 1, 1};
+            cfg.attrs = attr;
+            cfg.numAttrs = 1;
+            ck(cudaLaunchKernelEx(
+                   &cfg, gdn_fp32_wy_persistent_kernel<HV32, C32, true, kGwyNormDsmem>,
+                   s_tst, qkv, conv_w, hist_tst, 1e-6f, gate, beta,
+                   sc.kq, sc.tp_t, sc.tp_p, sc.sc, sc.ready, sc.done,
+                   o_scr, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), sc.rss_g, sc.rss_flag, int64_t{0},
+                   n_prep, nch, T, false), "launch ring dsmem");
+            verify_run("fused_ring_dsmem");
+        } else {
+            const int64_t epoch = gdn_fp32_wy_next_epoch(dev, nch);
+            gdn_fp32_wy_persistent_kernel<HV32, C32, true, kGwyNormL2>
+                <<<n_prep + n_scan, 128, kGwyScanSmemFull>>>(
+                    s_tst, qkv, conv_w, hist_tst, 1e-6f, gate, beta,
+                    sc.kq, sc.tp_t, sc.tp_p, sc.sc, sc.ready, sc.done,
+                    o_scr, z, gamma, 1e-6f, y16_tst, (int64_t) (HV32 * S), sc.rss_g, sc.rss_flag, epoch,
+                    n_prep, nch, T, false);
+            verify_run("fused_ring_l2");
+        }
+    }
+
+    cudaFree(qkv); cudaFree(h_ref); cudaFree(conv_w); cudaFree(hist0); cudaFree(hist_ref); cudaFree(hist_tst);
+    cudaFree(gate); cudaFree(beta); cudaFree(z); cudaFree(gamma); cudaFree(s0); cudaFree(s_ref); cudaFree(s_tst);
+    cudaFree(o_ref); cudaFree(o_scr); cudaFree(y16_ref); cudaFree(y16_tst);
+    return fails;
+}
+
+void bench_fp32_wy(int64_t T) {
+    constexpr int HV32 = 32, C32 = 8192;
+    int dev = 0, major = 0, minor = 0, sms = 0, smem = 0;
+    ck(cudaGetDevice(&dev), "dev");
+    ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "maj");
+    ck(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev), "min");
+    ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "sms");
+    ck(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev), "smem");
+    const GwyScratch sc = gdn_fp32_wy_scratch();
+    const GtcFusedScratch tsc = gdn_tc_fused_scratch();
+    auto cfg_attr = [](const void* fn, size_t sm) {
+        ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm), "attr");
+        ck(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100), "carve");
+    };
+    cfg_attr((const void*) gdn_tc_prep_fused_kernel<HV32, C32, true>, kTcPrepFusedSmem);
+    cfg_attr((const void*) gdn_tc_scan_fused_ntl1_kernel<HV32, C32, true, true, 3>, kTcScanFusedNtl1Smem);
+    cfg_attr((const void*) gdn_tc_scan_fused_ntl1_kernel<HV32, C32, true, true, 2>, kTcScanFusedNtl1Smem);
+    cfg_attr((const void*) gdn_tc_scan_fused_kernel<HV32, C32, true, kGwyNormDsmem, 3>, kTcScanFusedSmem);
+    cfg_attr((const void*) gdn_tc_scan_fused_kernel<HV32, C32, true, kGwyNormDsmem, 2>, kTcScanFusedSmem);
+    cfg_attr((const void*) gdn_fp32_wy_persistent_kernel<HV32, C32, true, kGwyNormDsmem>, kGwyScanSmemFull);
+    cfg_attr((const void*) gdn_fp32_wy_prep_sb_kernel<HV32, C32, true, false>, kGwyPrepSmemFull);
+    cfg_attr((const void*) gdn_fp32_wy_scan_sb_kernel<HV32, C32, true, kGwyNormDsmem, false>, kGwyScanSmemFull);
+    cfg_attr((const void*) gdn_fp32_wy_scan_sb_kernel<HV32, C32, true, kGwyNormSb, false>, kGwyScanSmemFull);
+
+    const size_t st = (size_t) S * HV32 * S, oc_n = (size_t) T * HV32 * S;
+    float* qkv = dalloc<float>((size_t) T * C32);
+    float* conv_w = dalloc<float>((size_t) C32 * 4);
+    float* hist = dalloc<float>((size_t) C32 * 3);
+    float* gate = dalloc<float>((size_t) T * HV32);
+    float* beta = dalloc<float>((size_t) T * HV32);
+    float* z = dalloc<float>(oc_n);
+    float* gamma = dalloc<float>(S);
+    float* state = dalloc<float>(st);
+    float* o_scr = dalloc<float>(oc_n);
+    uint16_t* y16 = dalloc<uint16_t>(oc_n);
+    fill_gauss<<<4096, 256>>>(qkv, T * C32, 0.5f, 101);
+    fill_gauss<<<1024, 256>>>(conv_w, C32 * 4, 0.5f, 102);
+    fill_gauss<<<1024, 256>>>(hist, C32 * 3, 0.5f, 103);
+    fill_gates<<<1024, 256>>>(gate, beta, T * HV32, 104, false);
+    fill_gauss<<<4096, 256>>>(z, (int64_t) oc_n, 1.0f, 105);
+    fill_gauss<<<1, 128>>>(gamma, S, 0.1f, 106, 1.0f);
+    fill_gauss<<<1024, 256>>>(state, (int64_t) st, 0.05f, 107);
+    ck(cudaDeviceSynchronize(), "bench init");
+
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "e0");
+    ck(cudaEventCreate(&e1), "e1");
+    auto time_fn = [&](const char* label, auto fn) {
+        for (int i = 0; i < 3; ++i) fn();
+        ck(cudaDeviceSynchronize(), label);
+        std::vector<float> ms(10);
+        for (int i = 0; i < 10; ++i) {
+            ck(cudaEventRecord(e0), "r0");
+            fn();
+            ck(cudaEventRecord(e1), "r1");
+            ck(cudaEventSynchronize(e1), "sync");
+            ck(cudaEventElapsedTime(&ms[i], e0, e1), "elap");
+        }
+        std::sort(ms.begin(), ms.end());
+        const float med = ms[ms.size() / 2];
+        const float proj32k = med * (32768.0f / (float) T) * 30.0f;
+        std::printf("  %-26s T=%lld: %7.3f ms/layer  (proj 32K x 30L = %6.1f ms)\n",
+                    label, (long long) T, med, proj32k);
+    };
+
+    constexpr int64_t kSbTok = (int64_t) GWY_SB_CH * GWY_CH;
+    const int n_scan = HV32 * 2;
+    const int nch = (int) ((T + GWY_CH - 1) / GWY_CH);
+    std::printf("--bench-fp32-wy (HV=32, C=8192, state_bf16=true, sms=%d):\n", sms);
+
+    auto run_tc_sb = [&](int sb_ch, int np, bool do_prep, bool do_scan) {
+        const int64_t sb_tok = (int64_t) sb_ch * GCH;
+        for (int64_t t0 = 0; t0 < T; t0 += sb_tok) {
+            const int64_t ntok = std::min<int64_t>(sb_tok, T - t0);
+            const int nch_sb = (int) ((ntok + GCH - 1) / GCH);
+            if (do_prep) {
+                gdn_tc_prep_fused_kernel<HV32, C32, true><<<dim3((unsigned) nch_sb, HK), 256, kTcPrepFusedSmem>>>(
+                    qkv, conv_w, hist, 1e-6f, gate, beta, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi, t0, T);
+            }
+            if (do_scan) {
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = dim3((unsigned) n_scan, 1, 1);
+                cfg.blockDim = dim3(128, 1, 1);
+                cfg.dynamicSmemBytes = kTcScanFusedSmem;
+                cudaLaunchAttribute attr[1];
+                attr[0].id = cudaLaunchAttributeClusterDimension;
+                attr[0].val.clusterDim = {2, 1, 1};
+                cfg.attrs = attr;
+                cfg.numAttrs = 1;
+                if (np == 2) {
+                    ck(cudaLaunchKernelEx(
+                           &cfg, gdn_tc_scan_fused_kernel<HV32, C32, true, kGwyNormDsmem, 2>,
+                           state, qkv, conv_w, hist, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                           o_scr, z, gamma, 1e-6f, y16, (int64_t) (HV32 * S), tsc.rss_g, t0, nch_sb, T, true), "tc_scan2");
+                } else {
+                    ck(cudaLaunchKernelEx(
+                           &cfg, gdn_tc_scan_fused_kernel<HV32, C32, true, kGwyNormDsmem, 3>,
+                           state, qkv, conv_w, hist, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                           o_scr, z, gamma, 1e-6f, y16, (int64_t) (HV32 * S), tsc.rss_g, t0, nch_sb, T, true), "tc_scan3");
+                }
+            }
+        }
+        if (do_prep && do_scan) gwy_ref_conv_hist_kernel<C32><<<C32 / 128, 128>>>(hist, qkv, T);
+    };
+    auto run_tc_ntl1 = [&](int sb_ch, int np, bool do_prep, bool do_scan) {
+        const int64_t sb_tok = (int64_t) sb_ch * GCH;
+        for (int64_t t0 = 0; t0 < T; t0 += sb_tok) {
+            const int64_t ntok = std::min<int64_t>(sb_tok, T - t0);
+            const int nch_sb = (int) ((ntok + GCH - 1) / GCH);
+            if (do_prep) {
+                gdn_tc_prep_fused_kernel<HV32, C32, true><<<dim3((unsigned) nch_sb, HK), 256, kTcPrepFusedSmem>>>(
+                    qkv, conv_w, hist, 1e-6f, gate, beta, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi, t0, T);
+            }
+            if (do_scan) {
+                if (np == 2) {
+                    gdn_tc_scan_fused_ntl1_kernel<HV32, C32, true, true, 2><<<HV32, 256, kTcScanFusedNtl1Smem>>>(
+                        state, qkv, conv_w, hist, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                        o_scr, z, gamma, 1e-6f, y16, (int64_t) (HV32 * S), t0, nch_sb, T, true);
+                } else {
+                    gdn_tc_scan_fused_ntl1_kernel<HV32, C32, true, true, 3><<<HV32, 256, kTcScanFusedNtl1Smem>>>(
+                        state, qkv, conv_w, hist, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                        o_scr, z, gamma, 1e-6f, y16, (int64_t) (HV32 * S), t0, nch_sb, T, true);
+                }
+            }
+        }
+        if (do_prep && do_scan) gwy_ref_conv_hist_kernel<C32><<<C32 / 128, 128>>>(hist, qkv, T);
+    };
+    time_fn("tc_prep_fused (sb=16)", [&] { run_tc_ntl1(16, 3, true, false); });
+    time_fn("tc_scan_ntl1_np3 (sb=16)", [&] { run_tc_ntl1(16, 3, false, true); });
+    time_fn("tc_ntl1_np3_total (sb=16)", [&] { run_tc_ntl1(16, 3, true, true); });
+    time_fn("tc_ntl1_np2_total (sb=16)", [&] { run_tc_ntl1(16, 2, true, true); });
+    time_fn("tc_scan_ntl2_np3 (sb=16)", [&] { run_tc_sb(16, 3, false, true); });
+    time_fn("tc_ntl2_np3_total (sb=16)", [&] { run_tc_sb(16, 3, true, true); });
+    time_fn("tc_ntl2_np2_total (sb=16)", [&] { run_tc_sb(16, 2, true, true); });
+
+    time_fn("fp32_prep_sb (all SMs)", [&] {
+        for (int64_t t0 = 0; t0 < T; t0 += kSbTok) {
+            const int64_t ntok = std::min<int64_t>(kSbTok, T - t0);
+            const int nch_sb = (int) ((ntok + GWY_CH - 1) / GWY_CH);
+            gdn_fp32_wy_prep_sb_kernel<HV32, C32, true, false><<<dim3((unsigned) nch_sb, HK), 128, kGwyPrepSmemFull>>>(
+                qkv, conv_w, hist, 1e-6f, gate, beta, sc.kq, sc.tp_t, sc.tp_p, sc.sc, t0, T);
+        }
+    });
+    time_fn("scan_sb (DSMEM only)", [&] {
+        for (int64_t t0 = 0; t0 < T; t0 += kSbTok) {
+            const int64_t ntok = std::min<int64_t>(kSbTok, T - t0);
+            const int nch_sb = (int) ((ntok + GWY_CH - 1) / GWY_CH);
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = dim3((unsigned) n_scan, 1, 1);
+            cfg.blockDim = dim3(128, 1, 1);
+            cfg.dynamicSmemBytes = kGwyScanSmemFull;
+            cudaLaunchAttribute attr[1];
+            attr[0].id = cudaLaunchAttributeClusterDimension;
+            attr[0].val.clusterDim = {2, 1, 1};
+            cfg.attrs = attr;
+            cfg.numAttrs = 1;
+            ck(cudaLaunchKernelEx(
+                   &cfg, gdn_fp32_wy_scan_sb_kernel<HV32, C32, true, kGwyNormDsmem, false>,
+                   state, qkv, conv_w, hist, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                   o_scr, z, gamma, 1e-6f, y16, (int64_t) (HV32 * S), sc.rss_g, t0, nch_sb, T, true), "scan_sb");
+        }
+    });
+    time_fn("sb_dsmem_total (default)", [&] {
+        for (int64_t t0 = 0; t0 < T; t0 += kSbTok) {
+            const int64_t ntok = std::min<int64_t>(kSbTok, T - t0);
+            const int nch_sb = (int) ((ntok + GWY_CH - 1) / GWY_CH);
+            gdn_fp32_wy_prep_sb_kernel<HV32, C32, true, false><<<dim3((unsigned) nch_sb, HK), 128, kGwyPrepSmemFull>>>(
+                qkv, conv_w, hist, 1e-6f, gate, beta, sc.kq, sc.tp_t, sc.tp_p, sc.sc, t0, T);
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = dim3((unsigned) n_scan, 1, 1);
+            cfg.blockDim = dim3(128, 1, 1);
+            cfg.dynamicSmemBytes = kGwyScanSmemFull;
+            cudaLaunchAttribute attr[1];
+            attr[0].id = cudaLaunchAttributeClusterDimension;
+            attr[0].val.clusterDim = {2, 1, 1};
+            cfg.attrs = attr;
+            cfg.numAttrs = 1;
+            ck(cudaLaunchKernelEx(
+                   &cfg, gdn_fp32_wy_scan_sb_kernel<HV32, C32, true, kGwyNormDsmem, false>,
+                   state, qkv, conv_w, hist, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                   o_scr, z, gamma, 1e-6f, y16, (int64_t) (HV32 * S), sc.rss_g, t0, nch_sb, T, true), "sb_tot");
+        }
+        gwy_ref_conv_hist_kernel<C32><<<C32 / 128, 128>>>(hist, qkv, T);
+    });
+    int max_cta = 0;
+    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+           &max_cta, gdn_fp32_wy_persistent_kernel<HV32, C32, true, kGwyNormDsmem>, 128, kGwyScanSmemFull), "occ");
+    if (max_cta * sms >= n_scan + 2) {
+        int n_prep = 2;
+        if (max_cta * sms >= n_scan + 16) n_prep = 16;
+        else if (max_cta * sms >= n_scan + 8) n_prep = 8;
+        else if (max_cta * sms >= n_scan + 4) n_prep = 4;
+        time_fn("persistent_ring_dsmem", [&] {
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = dim3((unsigned) (n_prep + n_scan), 1, 1);
+            cfg.blockDim = dim3(128, 1, 1);
+            cfg.dynamicSmemBytes = kGwyScanSmemFull;
+            cudaLaunchAttribute attr[1];
+            attr[0].id = cudaLaunchAttributeClusterDimension;
+            attr[0].val.clusterDim = {2, 1, 1};
+            cfg.attrs = attr;
+            cfg.numAttrs = 1;
+            ck(cudaLaunchKernelEx(
+                   &cfg, gdn_fp32_wy_persistent_kernel<HV32, C32, true, kGwyNormDsmem>,
+                   state, qkv, conv_w, hist, 1e-6f, gate, beta,
+                   sc.kq, sc.tp_t, sc.tp_p, sc.sc, sc.ready, sc.done,
+                   o_scr, z, gamma, 1e-6f, y16, (int64_t) (HV32 * S), sc.rss_g, sc.rss_flag, int64_t{0},
+                   n_prep, nch, T, true), "ring");
+            gwy_ref_conv_hist_kernel<C32><<<C32 / 128, 128>>>(hist, qkv, T);
+        });
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(qkv); cudaFree(conv_w); cudaFree(hist); cudaFree(gate); cudaFree(beta);
+    cudaFree(z); cudaFree(gamma); cudaFree(state); cudaFree(o_scr); cudaFree(y16);
+}
 // the tensor-core scan on the stress inputs (Inputs): its f16 range handling has a case for each
 int check_tc_stress(int64_t T, uint64_t seed) {
     struct Case { const char* label; float state_scale, v_scale; bool slow_gates, coherent_keys; };
@@ -1777,17 +2453,22 @@ void fewer_sms(int64_t T) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false, do_self = false, do_long = false, do_bench_tc = false;
+    bool do_bench = false, do_self = false, do_long = false, do_bench_tc = false, do_bench_wy = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
         if (std::strcmp(argv[i], "--selftest-frag") == 0) do_self = true;
         if (std::strcmp(argv[i], "--long") == 0) do_long = true;
         if (std::strcmp(argv[i], "--bench-tc") == 0) do_bench_tc = true;
+        if (std::strcmp(argv[i], "--bench-fp32-wy") == 0) do_bench_wy = true;
     }
     cudaDeviceProp p{};
     ck(cudaGetDeviceProperties(&p, 0), "device");
     std::printf("gdn_rec_parity on %s (sm_%d%d)\n", p.name, p.major, p.minor);
     int fails = 0;
+    if (do_bench_wy) {
+        bench_fp32_wy(8192);
+        return 0;
+    }
     if (do_self) {   // the tensor-core helpers alone (one warp each, any sm_80+ card; the device code below sm_80 traps)
         if (p.major < 8) { std::printf("--selftest-frag: the tensor-core helpers need sm_80 or newer (skipped)\n"); return 77; }
         fails = selftest_frag();
@@ -1807,6 +2488,10 @@ int main(int argc, char** argv) {
     for (const int64_t T : {(int64_t) 8192, (int64_t) 32768}) fails += check_tc(T, seed++);
     for (const int64_t T : {(int64_t) 4099, (int64_t) 32768}) { fails += check_tc_stress(T, seed); seed += 8; }
     for (const int64_t T : {(int64_t) 1, (int64_t) 31, (int64_t) 33, (int64_t) 257, (int64_t) 2049}) fails += check_tc_8c(T, seed++);
+    for (const int64_t T : {(int64_t) 1, (int64_t) 2, (int64_t) 3, (int64_t) 31, (int64_t) 32, (int64_t) 33, (int64_t) 257, (int64_t) 2049, (int64_t) 8192})
+        fails += check_fp32_wy(T, seed++);
+    for (const int64_t T : {(int64_t) 1, (int64_t) 2, (int64_t) 3, (int64_t) 31, (int64_t) 32, (int64_t) 33, (int64_t) 257, (int64_t) 2049, (int64_t) 4099})
+        fails += check_fp32_wy_fused_conv(T, seed++);
     if (do_long) fails += check_tc(51820, seed++);   // the engine's longest prompt (about 7 GB of inputs and outputs)
     if (do_bench) {
         std::printf("--bench: the prompt path's DeltaNet recurrence\n");

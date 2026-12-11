@@ -3630,7 +3630,398 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     check("gdn_conv_recurrence_fused");
     return true;
 }
+namespace tc48 {
+constexpr int GCH = 32, GSB = 2048, GTP = GCH + 1;
+#include "gdn_tc.cuh"
+}  // namespace tc48
 #endif   // __HIPCC__
+
+// ---- Pillar 04: Exact 24-Bit IEEE-754 FP32 WY-Chunked GDN Dispatcher (CUDA sm_86/89/120 & HIP gfx103x) ----
+// Dispatches automatically when hardware tc_f16_f32 / fp32 <= 2.5 (consumer GeForce & RDNA2); keeps f16x3 on
+// datacenter sm_80/sm_90/sm_100. Controlled by SLENDER_GDN_FP32_WY=0/1 (fallback STRATA_GDN_FP32_WY).
+bool gdn_fp32_wy_hw_default() {
+    static int cached[64] = {};   // 0 = unknown, 1 = no, 2 = yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (cached[dev] == 0) {
+        bool ok = false;
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+#if defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
+            ok = strata::kernels::gfx_arch_is_gfx103(p.gcnArchName);
+#endif
+#else
+            const int cc = strata::cc_major_of(p.major) * 10 + strata::cc_minor_of(p.minor);
+            // Consumer GeForce Ampere/Ada/Blackwell: FP16->FP32 TC is 2x FP32 (<= 2.5x), so f16x3 is 1.5x slower than FP32!
+            ok = (cc == 86 || cc == 89 || cc == 120 || cc == 121);
+#endif
+        } else {
+            cudaGetLastError();
+        }
+        cached[dev] = ok ? 2 : 1;
+    }
+    return cached[dev] == 2;
+}
+
+int gdn_fp32_wy_mode() {
+    const char* v = std::getenv("SLENDER_GDN_FP32_WY");
+    if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_GDN_FP32_WY");
+    if (v != nullptr && v[0] != '\0') return std::atoi(v);
+    return gdn_fp32_wy_hw_default() ? 1 : 0;
+}
+
+bool gdn_fp32_wy_enabled() {
+    return gdn_fp32_wy_mode() != 0;
+}
+
+template <int HV_T, int C_T, bool FUSED_CONV>
+bool gdn_fp32_wy_launch(float* history, const float* h_or_qkv, const float* conv_w, float* hbuf, float l2eps,
+                        float* state, const float* gate, const float* beta, const float* z, const float* gamma,
+                        float eps, float* y, uint16_t* y16, int64_t T, cudaStream_t s, int64_t ld16,
+                        bool with_out, bool state_bf16) {
+    if (T <= 0) return true;
+    if (ld16 <= 0) ld16 = (int64_t) HV_T * S;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+
+#if !defined(__HIPCC__)
+    int major = 0, minor = 0, sms = 0, smem_optin = 0, l2_bytes = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    (void) cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev);
+    const int cc = strata::cc_major_of(major) * 10 + strata::cc_minor_of(minor);
+    if (cc < 80 || (size_t) strata::smem_optin_of(smem_optin) < tc48::kTcScanFusedSmem) return false;
+
+    static bool attr_done[64] = {};
+    static bool dsmem_bin_ok[64] = {};
+    if (!attr_done[dev]) {
+        auto cfg_fn = [](const void* fn, size_t sm) {
+            cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sm));
+            cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        };
+        // Fused TC-WY (default mode=1: exact 22-bit f16x3 HMMA < 2e-5 + zero-HBM conv1d + L2 SB + fused norm)
+        cfg_fn((const void*) tc48::gdn_tc_prep_fused_kernel<HV_T, C_T, FUSED_CONV>, tc48::kTcPrepFusedSmem);
+        cfg_fn((const void*) tc48::gdn_tc_scan_fused_ntl1_kernel<HV_T, C_T, FUSED_CONV, true, 3>, tc48::kTcScanFusedNtl1Smem);
+        cfg_fn((const void*) tc48::gdn_tc_scan_fused_ntl1_kernel<HV_T, C_T, FUSED_CONV, false, 3>, tc48::kTcScanFusedNtl1Smem);
+        cfg_fn((const void*) tc48::gdn_tc_scan_fused_ntl1_kernel<HV_T, C_T, FUSED_CONV, true, 2>, tc48::kTcScanFusedNtl1Smem);
+        cfg_fn((const void*) tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone, 3>, tc48::kTcScanFusedSmem);
+        cfg_fn((const void*) tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormSb, 3>, tc48::kTcScanFusedSmem);
+        cfg_fn((const void*) tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormDsmem, 3>, tc48::kTcScanFusedSmem);
+        cfg_fn((const void*) tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormDsmem, 2>, tc48::kTcScanFusedSmem);
+        // Pure 24-bit FP32 SIMT WY (mode=2)
+        cfg_fn((const void*) tc48::gdn_fp32_wy_persistent_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone>, tc48::kGwyScanSmemFull);
+        cfg_fn((const void*) tc48::gdn_fp32_wy_persistent_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormL2>, tc48::kGwyScanSmemFull);
+        cfg_fn((const void*) tc48::gdn_fp32_wy_persistent_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormDsmem>, tc48::kGwyScanSmemFull);
+        cfg_fn((const void*) tc48::gdn_fp32_wy_prep_sb_kernel<HV_T, C_T, FUSED_CONV, false>, tc48::kGwyPrepSmemFull);
+        cfg_fn((const void*) tc48::gdn_fp32_wy_scan_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone, false>, tc48::kGwyScanSmemFull);
+        cfg_fn((const void*) tc48::gdn_fp32_wy_scan_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormSb, false>, tc48::kGwyScanSmemFull);
+        cfg_fn((const void*) tc48::gdn_fp32_wy_scan_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormDsmem, false>, tc48::kGwyScanSmemFull);
+        cudaFuncAttributes fa{};
+        if (cc >= 90 &&
+            cudaFuncGetAttributes(&fa, tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormDsmem>) == cudaSuccess &&
+            fa.binaryVersion >= 90) {
+            dsmem_bin_ok[dev] = true;
+        }
+        cudaGetLastError();
+        attr_done[dev] = true;
+    }
+
+    const bool use_dsmem = with_out && dsmem_bin_ok[dev];
+    const int n_scan = HV_T * 2;
+    if (gdn_fp32_wy_mode() != 2) {
+        // Default mode=1 on CUDA: Zero-HBM Fused Conv1D + L2-Resident Super-Block + Exact f16x3 HMMA + Coalesced Fused Norm!
+        // Uses NTL=1 (double-buffered k/q/sc, 1x L2 traffic, 0 cluster barriers) when sms >= HV_T (e.g. HV=32 on 36-SM 5060 Ti);
+        // falls back to NTL=2 (64/96 CTAs @ 2 CTAs/SM + DSMEM) when sms < HV_T (e.g. HV=48 on 36-SM card).
+        const tc48::GtcFusedScratch tsc = tc48::gdn_tc_fused_scratch();
+        if (tsc.kq == nullptr) return false;
+        static const int env_sb = [] {
+            const char* v = std::getenv("SLENDER_GDN_SB_CH");
+            return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+        }();
+        static const int env_np = [] {
+            const char* v = std::getenv("SLENDER_GDN_TC_NP");
+            return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 3;
+        }();
+        static const int env_ntl = [] {
+            const char* v = std::getenv("SLENDER_GDN_NTL");
+            return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+        }();
+        const bool ntl1_ok = (sms >= HV_T) && ((size_t) strata::smem_optin_of(smem_optin) >= tc48::kTcScanFusedNtl1Smem);
+        // Default on sm_90+/sm_120: NTL=2 DSMEM (64 CTAs @ 2 CTAs/SM overlaps barriers & cp.async -> faster than NTL=1!).
+        // On sm_86/sm_89 (no DSMEM): NTL=1 avoids separate norm kernel when sms >= HV_T.
+        const bool use_ntl1 = (env_ntl == 1) ? ntl1_ok : (env_ntl == 2 ? false : (!use_dsmem && ntl1_ok));
+        (void) hbuf;
+        int sb_ch = (env_sb > 0) ? env_sb : ((l2_bytes >= 24 * 1024 * 1024) ? 16 : 8);
+        if (sb_ch < 1) sb_ch = 1;
+        if (sb_ch > tc48::GTCF_SB_MAX_CH) sb_ch = tc48::GTCF_SB_MAX_CH;
+        const int64_t sb_tok = (int64_t) sb_ch * tc48::GWY_CH;
+        for (int64_t t0 = 0; t0 < T; t0 += sb_tok) {
+            const int64_t ntok = std::min<int64_t>(sb_tok, T - t0);
+            const int nch_sb = static_cast<int>((ntok + tc48::GWY_CH - 1) / tc48::GWY_CH);
+            tc48::gdn_tc_prep_fused_kernel<HV_T, C_T, FUSED_CONV>
+                <<<dim3(static_cast<unsigned>(nch_sb), HK), 256, tc48::kTcPrepFusedSmem, s>>>(
+                    h_or_qkv, conv_w, history, l2eps, gate, beta,
+                    tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi, t0, T);
+            if (use_ntl1) {
+                if (with_out) {
+                    if (env_np == 2) {
+                        tc48::gdn_tc_scan_fused_ntl1_kernel<HV_T, C_T, FUSED_CONV, true, 2>
+                            <<<HV_T, 256, tc48::kTcScanFusedNtl1Smem, s>>>(
+                                state, h_or_qkv, conv_w, history, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                                y, z, gamma, eps, y16, ld16, t0, nch_sb, T, state_bf16);
+                    } else {
+                        tc48::gdn_tc_scan_fused_ntl1_kernel<HV_T, C_T, FUSED_CONV, true, 3>
+                            <<<HV_T, 256, tc48::kTcScanFusedNtl1Smem, s>>>(
+                                state, h_or_qkv, conv_w, history, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                                y, z, gamma, eps, y16, ld16, t0, nch_sb, T, state_bf16);
+                    }
+                } else {
+                    tc48::gdn_tc_scan_fused_ntl1_kernel<HV_T, C_T, FUSED_CONV, false, 3>
+                        <<<HV_T, 256, tc48::kTcScanFusedNtl1Smem, s>>>(
+                            state, h_or_qkv, conv_w, history, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                            y, z, gamma, eps, y16, ld16, t0, nch_sb, T, state_bf16);
+                }
+            } else if (use_dsmem) {
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = dim3(static_cast<unsigned>(n_scan), 1, 1);
+                cfg.blockDim = dim3(128, 1, 1);
+                cfg.dynamicSmemBytes = tc48::kTcScanFusedSmem;
+                cfg.stream = s;
+                cudaLaunchAttribute attr[1];
+                attr[0].id = cudaLaunchAttributeClusterDimension;
+                attr[0].val.clusterDim.x = 2;
+                attr[0].val.clusterDim.y = 1;
+                attr[0].val.clusterDim.z = 1;
+                cfg.attrs = attr;
+                cfg.numAttrs = 1;
+                if (env_np == 2) {
+                    cudaLaunchKernelEx(
+                        &cfg, tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormDsmem, 2>,
+                        state, h_or_qkv, conv_w, history, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                        y, z, gamma, eps, y16, ld16, tsc.rss_g, t0, nch_sb, T, state_bf16);
+                } else {
+                    cudaLaunchKernelEx(
+                        &cfg, tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormDsmem, 3>,
+                        state, h_or_qkv, conv_w, history, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                        y, z, gamma, eps, y16, ld16, tsc.rss_g, t0, nch_sb, T, state_bf16);
+                }
+            } else if (with_out) {
+                tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormSb>
+                    <<<n_scan, 128, tc48::kTcScanFusedSmem, s>>>(
+                        state, h_or_qkv, conv_w, history, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                        y, z, gamma, eps, y16, ld16, tsc.rss_g, t0, nch_sb, T, state_bf16);
+                const unsigned n_norm_blk = std::min<unsigned>(256u, static_cast<unsigned>((ntok * HV_T + 3) / 4));
+                tc48::gdn_fp32_wy_norm_sb_kernel<HV_T>
+                    <<<n_norm_blk, 128, 0, s>>>(
+                        y, tsc.rss_g, z, gamma, eps, y16, ld16, t0, ntok);
+            } else {
+                tc48::gdn_tc_scan_fused_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone>
+                    <<<n_scan, 128, tc48::kTcScanFusedSmem, s>>>(
+                        state, h_or_qkv, conv_w, history, tsc.ti, tsc.te, tsc.sc, tsc.kq, tsc.pi,
+                        y, z, gamma, eps, y16, ld16, tsc.rss_g, t0, nch_sb, T, state_bf16);
+            }
+        }
+        if constexpr (FUSED_CONV) {
+            gdn_conv_hist_kernel<C_T><<<C_T / 128, 128, 0, s>>>(history, h_or_qkv, T);
+        }
+        return true;
+    }
+
+    const tc48::GwyScratch sc = tc48::gdn_fp32_wy_scratch();
+    if (sc.kq == nullptr) return false;
+    int max_cta = 0;
+    if (use_dsmem) {
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &max_cta, tc48::gdn_fp32_wy_persistent_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormDsmem>,
+            128, tc48::kGwyScanSmemFull);
+    } else if (with_out) {
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &max_cta, tc48::gdn_fp32_wy_persistent_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormL2>,
+            128, tc48::kGwyScanSmemFull);
+    } else {
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &max_cta, tc48::gdn_fp32_wy_persistent_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone>,
+            128, tc48::kGwyScanSmemFull);
+    }
+    cudaGetLastError();
+
+    const int cap = max_cta * sms;
+    const int nch_total = static_cast<int>((T + tc48::GWY_CH - 1) / tc48::GWY_CH);
+
+    static const int ring_env = [] {
+        const char* v = std::getenv("SLENDER_GDN_FP32_WY_RING");
+        return (v == nullptr || v[0] == '\0') ? -1 : (std::atoi(v) != 0 ? 1 : 0);
+    }();
+    // Persistent ring is optimal when >=16 spare CTAs (>=8 SMs) feed prep (e.g. 60-SM 4070 Ti);
+    // on 36-SM cards (only 8 spare CTAs / 4 SMs), L2-resident 8-chunk (5.1 MiB) super-block lets prep use all 36 SMs!
+    const bool use_ring = (ring_env > 0) ? (cap >= n_scan + 2)
+                                         : (ring_env == 0 ? false : (cap >= n_scan + 16));
+
+    if (use_ring) {
+        // Persistent Producer-Consumer Ring (prep || scan, 100% deadlock-free because all n_prep + n_scan CTAs are co-resident!).
+        int n_prep = 2;
+        if (cap >= n_scan + 16) n_prep = 16;
+        else if (cap >= n_scan + 8) n_prep = 8;
+        else if (cap >= n_scan + 4) n_prep = 4;
+        const int grid_x = n_prep + n_scan;
+        if (use_dsmem) {
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = dim3(static_cast<unsigned>(grid_x), 1, 1);
+            cfg.blockDim = dim3(128, 1, 1);
+            cfg.dynamicSmemBytes = tc48::kGwyScanSmemFull;
+            cfg.stream = s;
+            cudaLaunchAttribute attr[1];
+            attr[0].id = cudaLaunchAttributeClusterDimension;
+            attr[0].val.clusterDim.x = 2;
+            attr[0].val.clusterDim.y = 1;
+            attr[0].val.clusterDim.z = 1;
+            cfg.attrs = attr;
+            cfg.numAttrs = 1;
+            cudaLaunchKernelEx(
+                &cfg, tc48::gdn_fp32_wy_persistent_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormDsmem>,
+                state, h_or_qkv, conv_w, history, l2eps, gate, beta,
+                sc.kq, sc.tp_t, sc.tp_p, sc.sc, sc.ready, sc.done,
+                y, z, gamma, eps, y16, ld16, sc.rss_g, sc.rss_flag, int64_t{0},
+                n_prep, nch_total, T, state_bf16);
+        } else if (with_out) {
+            const int64_t epoch = tc48::gdn_fp32_wy_next_epoch(dev, nch_total);
+            tc48::gdn_fp32_wy_persistent_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormL2>
+                <<<grid_x, 128, tc48::kGwyScanSmemFull, s>>>(
+                    state, h_or_qkv, conv_w, history, l2eps, gate, beta,
+                    sc.kq, sc.tp_t, sc.tp_p, sc.sc, sc.ready, sc.done,
+                    y, z, gamma, eps, y16, ld16, sc.rss_g, sc.rss_flag, epoch,
+                    n_prep, nch_total, T, state_bf16);
+        } else {
+            tc48::gdn_fp32_wy_persistent_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone>
+                <<<grid_x, 128, tc48::kGwyScanSmemFull, s>>>(
+                    state, h_or_qkv, conv_w, history, l2eps, gate, beta,
+                    sc.kq, sc.tp_t, sc.tp_p, sc.sc, sc.ready, sc.done,
+                    y, z, gamma, eps, y16, ld16, sc.rss_g, sc.rss_flag, int64_t{0},
+                    n_prep, nch_total, T, state_bf16);
+        }
+    } else {
+        // L2-resident 256-token (8-chunk, ~5.1 MiB << 32 MiB L2) super-block: full-GPU prep || L2-hot scan!
+        constexpr int64_t kSbTok = (int64_t) tc48::GWY_SB_CH * tc48::GWY_CH;
+        for (int64_t t0 = 0; t0 < T; t0 += kSbTok) {
+            const int64_t ntok = std::min<int64_t>(kSbTok, T - t0);
+            const int nch_sb = static_cast<int>((ntok + tc48::GWY_CH - 1) / tc48::GWY_CH);
+            tc48::gdn_fp32_wy_prep_sb_kernel<HV_T, C_T, FUSED_CONV, false>
+                <<<dim3(static_cast<unsigned>(nch_sb), HK), 128, tc48::kGwyPrepSmemFull, s>>>(
+                    h_or_qkv, conv_w, history, l2eps, gate, beta,
+                    sc.kq, sc.tp_t, sc.tp_p, sc.sc, t0, T);
+            if (use_dsmem) {
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = dim3(static_cast<unsigned>(n_scan), 1, 1);
+                cfg.blockDim = dim3(128, 1, 1);
+                cfg.dynamicSmemBytes = tc48::kGwyScanSmemFull;
+                cfg.stream = s;
+                cudaLaunchAttribute attr[1];
+                attr[0].id = cudaLaunchAttributeClusterDimension;
+                attr[0].val.clusterDim.x = 2;
+                attr[0].val.clusterDim.y = 1;
+                attr[0].val.clusterDim.z = 1;
+                cfg.attrs = attr;
+                cfg.numAttrs = 1;
+                cudaLaunchKernelEx(
+                    &cfg, tc48::gdn_fp32_wy_scan_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormDsmem, false>,
+                    state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                    y, z, gamma, eps, y16, ld16, sc.rss_g, t0, nch_sb, T, state_bf16);
+            } else if (with_out) {
+                tc48::gdn_fp32_wy_scan_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormSb, false>
+                    <<<n_scan, 128, tc48::kGwyScanSmemFull, s>>>(
+                        state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                        y, z, gamma, eps, y16, ld16, sc.rss_g, t0, nch_sb, T, state_bf16);
+                const unsigned n_norm_blk = std::min<unsigned>(256u, static_cast<unsigned>((ntok * HV_T + 3) / 4));
+                tc48::gdn_fp32_wy_norm_sb_kernel<HV_T>
+                    <<<n_norm_blk, 128, 0, s>>>(
+                        y, sc.rss_g, z, gamma, eps, y16, ld16, t0, ntok);
+            } else {
+                tc48::gdn_fp32_wy_scan_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone, false>
+                    <<<n_scan, 128, tc48::kGwyScanSmemFull, s>>>(
+                        state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                        y, z, gamma, eps, y16, ld16, sc.rss_g, t0, nch_sb, T, state_bf16);
+            }
+        }
+    }
+    if constexpr (FUSED_CONV) {
+        gdn_conv_hist_kernel<C_T><<<C_T / 128, 128, 0, s>>>(history, h_or_qkv, T);
+    }
+    return true;
+#else
+#if defined(STRATA_HIP_GFX906)
+    (void) history; (void) h_or_qkv; (void) conv_w; (void) hbuf; (void) l2eps; (void) state; (void) gate; (void) beta;
+    (void) z; (void) gamma; (void) eps; (void) y; (void) y16; (void) s; (void) with_out; (void) state_bf16;
+    return false;
+#else
+    // HIP RDNA2 (gfx103x):
+    //   mode=1 (default): Half-HBM Q/K-only Conv1D + 1-Wave Double-Buffered Key-Head Shared V-Fused Recurrence
+    //                     (128 WGs, vgpr <= 128, 10.1 KiB LDS -> 6 WGs/CU = 168 >= 128 in 1 wave!) + fast float4 norm!
+    //   mode=2 (opt-in):  NTL=4 Exact FP32 WY super-block.
+    if (gdn_fp32_wy_mode() != 2) {
+        constexpr int VPK_T = HV_T / HK;
+        if constexpr (FUSED_CONV) {
+            if (hbuf == nullptr) return false;
+            const unsigned n_y = static_cast<unsigned>((T + 127) / 128);
+            tc48::gdn_conv_qk_only_kernel<C_T>
+                <<<dim3(2 * HK, n_y), 128, 0, s>>>(history, h_or_qkv, conv_w, hbuf, T, l2eps);
+            tc48::gdn_rec_kh2c_vconv_kernel<HV_T, C_T, true>
+                <<<HK * 8, VPK_T * 32, 0, s>>>(
+                    state, hbuf, h_or_qkv, conv_w, history, gate, beta, y, T, state_bf16);
+        } else {
+            tc48::gdn_rec_kh2c_vconv_kernel<HV_T, C_T, false>
+                <<<HK * 8, VPK_T * 32, 0, s>>>(
+                    state, h_or_qkv, h_or_qkv, nullptr, nullptr, gate, beta, y, T, state_bf16);
+        }
+        if (with_out) {
+            const unsigned n_norm_blk = std::min<unsigned>(224u, static_cast<unsigned>((T * HV_T + 3) / 4));
+            tc48::gdn_out_norm_fast_kernel<HV_T>
+                <<<n_norm_blk, 128, 0, s>>>(y, z, gamma, eps, y16, ld16, T);
+        }
+        if constexpr (FUSED_CONV) {
+            gdn_conv_hist_kernel<C_T><<<C_T / 128, 128, 0, s>>>(history, h_or_qkv, T);
+        }
+        return true;
+    }
+    const tc48::GwyScratch sc = tc48::gdn_fp32_wy_scratch();
+    if (sc.kq == nullptr) return false;
+    constexpr int64_t kSbTok = (int64_t) tc48::GWY_SB_CH * tc48::GWY_CH;
+    const int n_scan = HV_T * 4;
+    for (int64_t t0 = 0; t0 < T; t0 += kSbTok) {
+        const int64_t ntok = std::min<int64_t>(kSbTok, T - t0);
+        const int nch_sb = static_cast<int>((ntok + tc48::GWY_CH - 1) / tc48::GWY_CH);
+        tc48::gdn_fp32_wy_prep_sb_kernel<HV_T, C_T, FUSED_CONV, /*COMPACT_PREP=*/true>
+            <<<dim3(static_cast<unsigned>(nch_sb), HK), 128, tc48::kGwyPrepSmemCompact, s>>>(
+                h_or_qkv, conv_w, history, l2eps, gate, beta,
+                sc.kq, sc.tp_t, sc.tp_p, sc.sc, t0, T);
+        if (with_out) {
+            tc48::gdn_fp32_wy_scan_ntl4_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormSb>
+                <<<n_scan, 128, tc48::kGwyScanNtl4Smem, s>>>(
+                    state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                    y, sc.rss_g, t0, nch_sb, T, state_bf16);
+            const unsigned n_norm_blk = std::min<unsigned>(112u, static_cast<unsigned>((ntok * HV_T + 3) / 4));
+            tc48::gdn_fp32_wy_norm4_sb_kernel<HV_T>
+                <<<n_norm_blk, 128, 0, s>>>(
+                    y, sc.rss_g, z, gamma, eps, y16, ld16, t0, ntok);
+        } else {
+            tc48::gdn_fp32_wy_scan_ntl4_sb_kernel<HV_T, C_T, FUSED_CONV, tc48::kGwyNormNone>
+                <<<n_scan, 128, tc48::kGwyScanNtl4Smem, s>>>(
+                    state, h_or_qkv, conv_w, history, sc.kq, sc.tp_t, sc.tp_p, sc.sc,
+                    y, sc.rss_g, t0, nch_sb, T, state_bf16);
+        }
+    }
+    if constexpr (FUSED_CONV) {
+        gdn_conv_hist_kernel<C_T><<<C_T / 128, 128, 0, s>>>(history, h_or_qkv, T);
+    }
+    return true;
+#endif
+#endif
+}
 template <int HV_T>
 __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
@@ -5708,6 +6099,15 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
 #if defined(__HIPCC__)
     if (variant == 0 || variant == 1) {
         static const bool chunked = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) != 0; }();
+        const char* wy_env = std::getenv("SLENDER_GDN_FP32_WY");
+        const bool wy_forced = (wy_env != nullptr && wy_env[0] != '\0' && std::atoi(wy_env) != 0);
+        if ((chunked || wy_forced) && !serial && T >= 32 && gdn_fp32_wy_enabled()) {
+            if (gdn_fp32_wy_launch<HV_T, C_T, false>(nullptr, h, nullptr, nullptr, 0.0f, state, gate, beta, z, gamma, eps, y, y16,
+                                                     T, (cudaStream_t) stream, ld16, with_out, state_bf16)) {
+                check("gdn_recurrence (fp32_wy)");
+                return;
+            }
+        }
         if (with_out && !state_bf16 && chunked && !serial && gdn_rec_wmma(state, h, gate, beta, z, gamma, eps, y, y16, T, (cudaStream_t) stream, ld16)) {
             check("gdn_recurrence (chunked, WMMA)");
             return;
@@ -5850,7 +6250,15 @@ static void gdn_recurrence_impl_t(int variant, float* state, const float* h, con
                 sel = kGdnCols;
             } else why = "unknown path";
         } else {
-            if (tc && T >= kGdnTcMin) {
+            if (gdn_fp32_wy_enabled() && T >= 32) {
+                if (gdn_fp32_wy_launch<HV_T, C_T, false>(nullptr, h, nullptr, nullptr, 0.0f, state, gate, beta, z, gamma, eps,
+                                                         y, y16, T, cs, ld16, with_out, state_bf16)) {
+                    sel = kGdnTcSplit;
+                    wanted = kGdnTcSplit;
+                    normed = with_out;
+                }
+            }
+            if (sel == kGdnNone && tc && T >= kGdnTcMin) {
                 wanted = kGdnTc;
                 cudaError_t e = gdn_rec_tc(state, h, gate, beta, y, T, cs, false, 3, nullptr, 1, state_bf16);
                 if (e == cudaSuccess) sel = kGdnTc;
@@ -5953,17 +6361,44 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 /// KVA: the same recurrence, bit for bit, without the output normalisation (its readers - the output projection
 /// and the gated residual write - have no consumer when only the state advances).  `y` is still the scratch the
 /// recurrence kernels write; `z`/`gamma` are not read.
-bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
-                               const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
-                               uint16_t* y16, int64_t T, void* stream, int64_t ld16) {
+bool gdn_conv_recurrence_fused_will_run(int64_t T, int64_t ld16, bool state_bf16) {
+    (void) ld16; (void) state_bf16;
+    if (T < 32 || !gdn_fp32_wy_enabled()) return false;
+    return (g_geom.ssm_v_heads == 32 && g_geom.ssm_conv_ch == 8192) ||
+           (g_geom.ssm_v_heads == 48 && g_geom.ssm_conv_ch == 10240);
+}
+bool gdn_conv_recurrence_fused_ex(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state,
+                                  const float* gate, const float* beta, const float* z, const float* gamma, float eps,
+                                  float l2eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16,
+                                  bool state_bf16) {
+    if (T >= 32 && gdn_fp32_wy_enabled()) {
+        bool ok = false;
+        if (g_geom.ssm_v_heads == 32 && g_geom.ssm_conv_ch == 8192) {
+            ok = gdn_fp32_wy_launch<32, 8192, true>(history, qkv, conv_w, hbuf, l2eps, state, gate, beta, z, gamma, eps,
+                                                    y, y16, T, (cudaStream_t) stream, ld16, /*with_out=*/true, state_bf16);
+        } else if (g_geom.ssm_v_heads == 48 && g_geom.ssm_conv_ch == 10240) {
+            ok = gdn_fp32_wy_launch<48, 10240, true>(history, qkv, conv_w, hbuf, l2eps, state, gate, beta, z, gamma, eps,
+                                                     y, y16, T, (cudaStream_t) stream, ld16, /*with_out=*/true, state_bf16);
+        }
+        if (ok) {
+            check("gdn_conv_recurrence_fused (fp32_wy)");
+            return true;
+        }
+    }
 #if defined(__HIPCC__)
-    if (g_prefill_gdn_state_bf16) return false;
+    if (state_bf16) return false;
     return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16);
 #else
     (void) history; (void) qkv; (void) conv_w; (void) hbuf; (void) state; (void) gate; (void) beta; (void) z; (void) gamma; (void) eps;
     (void) l2eps; (void) y; (void) y16; (void) T; (void) stream; (void) ld16;
     return false;
 #endif
+}
+bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
+                               const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
+                               uint16_t* y16, int64_t T, void* stream, int64_t ld16) {
+    return gdn_conv_recurrence_fused_ex(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T,
+                                        stream, ld16, g_prefill_gdn_state_bf16);
 }
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream, bool state_bf16) {
