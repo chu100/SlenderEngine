@@ -297,8 +297,8 @@ __device__ __forceinline__ void exl3_pf_kchunk_mma_2m_reg(
     uint32_t hl10 = 0u, hl11 = 0u, hr10 = 0u, hr11 = 0u;
 
     const uint32_t* t_lane = tp + lane;
-    uint32_t w_cur  = exl3_load_tile_reg_lane<BPW_X2>(t_lane, lane); t_lane += tile_step;
-    uint32_t w_next = exl3_load_tile_reg_lane<BPW_X2>(t_lane, lane); t_lane += tile_step;
+    Exl3RegTileWord<BPW_X2> w_cur  = exl3_load_tile_reg_lane<BPW_X2>(t_lane, lane); t_lane += tile_step;
+    Exl3RegTileWord<BPW_X2> w_next = exl3_load_tile_reg_lane<BPW_X2>(t_lane, lane); t_lane += tile_step;
 #pragma unroll 1
     for (int kt_loc = 0; kt_loc < 8; ++kt_loc) {
         uint32_t bl0, bl1, br0, br1;
@@ -352,6 +352,9 @@ __device__ __forceinline__ void exl3_pf_kchunk_mma_2m_dispatch(
             case 6: exl3_pf_kchunk_mma_2m_reg<6, F16ACC>(xrot, tp, tile_step, lane, two_m, dl00, dl01, dl02, dl03, dr00, dr01, dr02, dr03, dl10, dl11, dl12, dl13, dr10, dr11, dr12, dr13); return;
             case 7: exl3_pf_kchunk_mma_2m_reg<7, F16ACC>(xrot, tp, tile_step, lane, two_m, dl00, dl01, dl02, dl03, dr00, dr01, dr02, dr03, dl10, dl11, dl12, dl13, dr10, dr11, dr12, dr13); return;
             case 8: exl3_pf_kchunk_mma_2m_reg<8, F16ACC>(xrot, tp, tile_step, lane, two_m, dl00, dl01, dl02, dl03, dr00, dr01, dr02, dr03, dl10, dl11, dl12, dl13, dr10, dr11, dr12, dr13); return;
+            case 9: exl3_pf_kchunk_mma_2m_reg<9, F16ACC>(xrot, tp, tile_step, lane, two_m, dl00, dl01, dl02, dl03, dr00, dr01, dr02, dr03, dl10, dl11, dl12, dl13, dr10, dr11, dr12, dr13); return;
+            case 10: exl3_pf_kchunk_mma_2m_reg<10, F16ACC>(xrot, tp, tile_step, lane, two_m, dl00, dl01, dl02, dl03, dr00, dr01, dr02, dr03, dl10, dl11, dl12, dl13, dr10, dr11, dr12, dr13); return;
+            case 12: exl3_pf_kchunk_mma_2m_reg<12, F16ACC>(xrot, tp, tile_step, lane, two_m, dl00, dl01, dl02, dl03, dr00, dr01, dr02, dr03, dl10, dl11, dl12, dl13, dr10, dr11, dr12, dr13); return;
             default: break;
         }
     }
@@ -525,8 +528,8 @@ __device__ __forceinline__ void exl3_pf_kchunk_mma_4m_reg(
 
     const bool full64 = (chunk_tok == kExl3PrefillTileRows);
     const uint32_t* t_lane = tp + lane;
-    uint32_t w_cur  = exl3_load_tile_reg_lane<BPW_X2>(t_lane, lane); t_lane += tile_step;
-    uint32_t w_next = exl3_load_tile_reg_lane<BPW_X2>(t_lane, lane); t_lane += tile_step;
+    Exl3RegTileWord<BPW_X2> w_cur  = exl3_load_tile_reg_lane<BPW_X2>(t_lane, lane); t_lane += tile_step;
+    Exl3RegTileWord<BPW_X2> w_next = exl3_load_tile_reg_lane<BPW_X2>(t_lane, lane); t_lane += tile_step;
 #pragma unroll 1
     for (int kt_loc = 0; kt_loc < 8; ++kt_loc) {
         uint32_t bl0, bl1, br0, br1;
@@ -582,6 +585,9 @@ __device__ __forceinline__ void exl3_pf_kchunk_mma_dispatch(
             case 6: exl3_pf_kchunk_mma_4m_reg<6, F16ACC>(xrot, tp, tile_step, lane, chunk_tok, dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3); return;
             case 7: exl3_pf_kchunk_mma_4m_reg<7, F16ACC>(xrot, tp, tile_step, lane, chunk_tok, dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3); return;
             case 8: exl3_pf_kchunk_mma_4m_reg<8, F16ACC>(xrot, tp, tile_step, lane, chunk_tok, dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3); return;
+            case 9: exl3_pf_kchunk_mma_4m_reg<9, F16ACC>(xrot, tp, tile_step, lane, chunk_tok, dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3); return;
+            case 10: exl3_pf_kchunk_mma_4m_reg<10, F16ACC>(xrot, tp, tile_step, lane, chunk_tok, dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3); return;
+            case 12: exl3_pf_kchunk_mma_4m_reg<12, F16ACC>(xrot, tp, tile_step, lane, chunk_tok, dl0, dl1, dl2, dl3, dr0, dr1, dr2, dr3); return;
             default: break;
         }
     }
